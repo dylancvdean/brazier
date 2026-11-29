@@ -59,7 +59,7 @@ pub fn definitions_for(data_dir: &std::path::Path) -> Value {
             "generate_video" => Some(describe_video_model(data_dir, &settings)),
             "generate_image" => Some(describe_image_model(&settings)),
             "wikipedia" => Some(crate::wikipedia::describe_for_model(data_dir)),
-            "knowledge_search" | "knowledge_read" => {
+            "knowledge_search" | "knowledge_read" | "knowledge_query" | "knowledge_entity" => {
                 Some(crate::knowledge::describe_for_model(data_dir))
             }
             "run_javascript" => Some(
@@ -219,6 +219,31 @@ pub fn definitions() -> Value {
                 },
                     "required": ["document"]
                 }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "knowledge_query",
+                "description": "Query the tables of an installed offline knowledge pack with read-only SQL (SQLite dialect), for exact figures such as populations, statistics or nutrient values. Call it without `sql` first to see the tables, columns and units. Only a single SELECT is allowed. Cite the source and snapshot date shown with the result.",
+                "parameters": { "type": "object", "properties": {
+                    "source": { "type": "string", "description": "Pack id. Required when more than one pack has tables." },
+                    "sql": { "type": "string", "description": "One SELECT statement. Omit to list the tables and columns." },
+                    "max_rows": { "type": "integer", "minimum": 1, "maximum": 500 }
+                } }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "knowledge_entity",
+                "description": "Look up an entity in an installed offline knowledge graph: its description and facts (property, value, unit, date). Pass `query` with a name, or `id` to open a specific entity; `property` narrows the facts, for example `population`. Cite the source and snapshot date shown with the result.",
+                "parameters": { "type": "object", "properties": {
+                    "query": { "type": "string", "description": "Name to look for, for example `Paris`." },
+                    "id": { "type": "string", "description": "Entity id from an earlier result." },
+                    "property": { "type": "string", "description": "Only return facts with this property id or label." },
+                    "source": { "type": "string", "description": "Optional pack id." }
+                } }
             }
         },
         {
@@ -443,6 +468,20 @@ fn catalog_for_config(js_config: &crate::js_sandbox::JsSandboxConfig) -> Value {
                 "source": "builtin"
             },
             {
+                "name": "knowledge_query",
+                "title": "Knowledge query",
+                "description": "Run read-only SQL over the tables of an installed knowledge pack.",
+                "network": false,
+                "source": "builtin"
+            },
+            {
+                "name": "knowledge_entity",
+                "title": "Knowledge graph",
+                "description": "Look up an entity and its facts in an installed knowledge graph.",
+                "network": false,
+                "source": "builtin"
+            },
+            {
                 "name": "run_javascript",
                 "title": "JavaScript sandbox",
                 "description": js_config.describe_for_catalog(),
@@ -484,6 +523,8 @@ pub fn is_builtin(name: &str) -> bool {
             | "wikipedia"
             | "knowledge_search"
             | "knowledge_read"
+            | "knowledge_query"
+            | "knowledge_entity"
             | "run_javascript"
             | "doc_read"
             | "generate_image"
@@ -575,6 +616,17 @@ pub async fn execute_with_context(
                 .map(ToolOutput::from),
             None => Err(anyhow::anyhow!(
                 "wikipedia requires daemon data directory context"
+            )),
+        },
+        "knowledge_query" | "knowledge_entity" => match data_dir {
+            Some(dir) if name == "knowledge_query" => crate::knowledge::query_tool(dir, &parsed)
+                .await
+                .map(ToolOutput::from),
+            Some(dir) => crate::knowledge::entity_tool(dir, &parsed)
+                .await
+                .map(ToolOutput::from),
+            None => Err(anyhow::anyhow!(
+                "{name} requires daemon data directory context"
             )),
         },
         "knowledge_search" | "knowledge_read" => match data_dir {

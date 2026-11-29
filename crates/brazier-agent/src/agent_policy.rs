@@ -72,6 +72,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec { name: "wikipedia", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "knowledge_search", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "knowledge_read", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
+    ToolSpec { name: "knowledge_query", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
+    ToolSpec { name: "knowledge_entity", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     // Power tools: the optional "Powerful" mode surface. They run as host
     // actions (see `is_host_tool`), so approvals gate them.
     ToolSpec { name: "web_search", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: false },
@@ -597,6 +599,16 @@ fn summarize(
         "knowledge_read" => format!(
             "Read offline document `{}`",
             argument_str(arguments, "document").unwrap_or("(no document)")
+        ),
+        "knowledge_query" => match argument_str(arguments, "sql") {
+            Some(sql) => format!("Query offline knowledge: `{sql}`"),
+            None => "List offline knowledge tables".to_owned(),
+        },
+        "knowledge_entity" => format!(
+            "Look up offline facts about `{}`",
+            argument_str(arguments, "query")
+                .or_else(|| argument_str(arguments, "id"))
+                .unwrap_or("(nothing)")
         ),
         "wikipedia" => format!(
             "Look up Wikipedia article `{}`",

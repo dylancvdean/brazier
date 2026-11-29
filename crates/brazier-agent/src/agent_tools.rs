@@ -90,6 +90,8 @@ fn label(name: &str) -> &'static str {
         "wikipedia" => "Wikipedia",
         "knowledge_search" => "Knowledge search",
         "knowledge_read" => "Knowledge reader",
+        "knowledge_query" => "Knowledge query",
+        "knowledge_entity" => "Knowledge graph",
         "web_search" => "Search web",
         "web_fetch" => "Fetch URL",
         "lsp_diagnostics" => "LSP diagnostics",
@@ -652,6 +654,31 @@ fn raw_definitions() -> Vec<RawDefinition> {
             ),
         ),
         (
+            "knowledge_query",
+            "Query the tables of an installed offline knowledge pack with read-only SQL (SQLite dialect), for exact figures such as populations, statistics or nutrient values. Call it without `sql` first to see the tables, columns and units. Only a single SELECT is allowed. Cite the source and snapshot date shown with the result.",
+            object(
+                json!({
+                    "source": { "type": "string", "description": "Pack id. Required when more than one pack has tables." },
+                    "sql": { "type": "string", "description": "One SELECT statement. Omit to list the tables and columns." },
+                    "max_rows": { "type": "integer", "minimum": 1, "maximum": 500 }
+                }),
+                vec![],
+            ),
+        ),
+        (
+            "knowledge_entity",
+            "Look up an entity in an installed offline knowledge graph: its description and facts (property, value, unit, date). Pass `query` with a name, or `id` to open a specific entity; `property` narrows the facts, for example `population`. Cite the source and snapshot date shown with the result.",
+            object(
+                json!({
+                    "query": { "type": "string", "description": "Name to look for, for example `Paris`." },
+                    "id": { "type": "string", "description": "Entity id from an earlier result." },
+                    "property": { "type": "string", "description": "Only return facts with this property id or label." },
+                    "source": { "type": "string", "description": "Optional pack id." }
+                }),
+                vec![],
+            ),
+        ),
+        (
             "wikipedia",
             "Look up an article in an offline Wikipedia archive installed on this machine. \
              `query` is the article title, such as \"Quantum mechanics\", not a web-style \
@@ -863,7 +890,9 @@ pub fn system_prompt_components(
     let knowledge_line = if tool_names.iter().any(|name| name == "knowledge_search") {
         "- Use knowledge_search and knowledge_read for facts from the offline knowledge sources \
            installed on this machine. Search matches document titles. When you rely on a \
-           document, say which source and snapshot date it came from.\n"
+           document, say which source and snapshot date it came from. For exact figures prefer \
+           knowledge_query (SQL over a pack's tables) or knowledge_entity (facts about a named \
+           thing) over recalling a number.\n"
     } else {
         ""
     };

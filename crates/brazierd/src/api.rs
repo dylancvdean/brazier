@@ -548,6 +548,16 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         .route("/api/v1/knowledge/sources", get(knowledge_sources))
         .route("/api/v1/knowledge/search", post(knowledge_search))
         .route("/api/v1/knowledge/read", post(knowledge_read))
+        .route("/api/v1/knowledge/query", post(knowledge_query))
+        .route("/api/v1/knowledge/entity", post(knowledge_entity))
+        .route("/api/v1/knowledge/packs", get(pack_library))
+        .route("/api/v1/knowledge/packs/install", post(install_pack))
+        .route("/api/v1/knowledge/packs/{id}", delete(remove_pack))
+        .route(
+            "/api/v1/knowledge/registry",
+            get(knowledge_registry).put(update_knowledge_registry),
+        )
+        .route("/api/v1/knowledge/imports", post(import_knowledge))
         .route("/api/v1/knowledge/kiwix", get(kiwix_library))
         .route(
             "/api/v1/knowledge/kiwix/install",
@@ -1214,7 +1224,7 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             "model_download_jobs": true,
             "model_download_queue": true,
             "model_download_cancel": true,
-            "knowledge_bases": { "wikipedia": true, "kiwix": true, "tools": true },
+            "knowledge_bases": { "wikipedia": true, "kiwix": true, "tools": true, "packs": true, "imports": true },
             "model_trust_acknowledgement": true,
             "video_preprocess": features_pipeline.video_preprocess,
             "audio_interfaces": {
@@ -6487,6 +6497,98 @@ async fn knowledge_read(
     Ok(Json(json!({ "text": text })))
 }
 
+async fn knowledge_query(
+    State(state): State<AppState>,
+    Json(arguments): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let text = knowledge::query_tool(&state.data_dir, &arguments)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "text": text })))
+}
+
+async fn knowledge_entity(
+    State(state): State<AppState>,
+    Json(arguments): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let text = knowledge::entity_tool(&state.data_dir, &arguments)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "text": text })))
+}
+
+async fn pack_library(
+    State(state): State<AppState>,
+    Query(query): Query<WikipediaLibraryQuery>,
+) -> ApiResult<Json<knowledge::packs::PackLibrary>> {
+    let library = knowledge::packs::library(&state.http, &state.data_dir, query.refresh)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(library))
+}
+
+async fn install_pack(
+    State(state): State<AppState>,
+    Json(request): Json<WikipediaInstallRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    if let Some(job) = active_knowledge_job(&state, &request.id).await? {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "job_id": job.id, "status": job.status })),
+        ));
+    }
+    let pack = knowledge::packs::resolve_install(&state.http, &state.data_dir, &request.id)
+        .await
+        .map_err(ApiError::bad_request)?;
+    let body = enqueue_work(
+        &state,
+        crate::download_queue::QueuedWork::Knowledge(knowledge::InstallRequest::Pack(pack)),
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, body))
+}
+
+async fn remove_pack(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if active_knowledge_job(&state, &id).await?.is_some() {
+        return Err(ApiError::conflict(
+            "that pack is still downloading; cancel it before removing it",
+        ));
+    }
+    knowledge::packs::remove(&state.data_dir, &id).map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "removed": id })))
+}
+
+async fn knowledge_registry(
+    State(state): State<AppState>,
+) -> Json<knowledge::packs::RegistrySettings> {
+    Json(knowledge::packs::settings(&state.data_dir))
+}
+
+async fn update_knowledge_registry(
+    State(state): State<AppState>,
+    Json(settings): Json<knowledge::packs::RegistrySettings>,
+) -> ApiResult<Json<knowledge::packs::RegistrySettings>> {
+    knowledge::packs::save_settings(&state.data_dir, &settings)
+        .map(Json)
+        .map_err(ApiError::bad_request)
+}
+
+/// Build a searchable pack from a folder or file on this machine.
+async fn import_knowledge(
+    State(state): State<AppState>,
+    Json(request): Json<knowledge::packs::ImportRequest>,
+) -> ApiResult<Json<knowledge::packs::PackView>> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || knowledge::packs::import_documents(&data_dir, &request))
+        .await
+        .map_err(ApiError::internal)?
+        .map(Json)
+        .map_err(ApiError::bad_request)
+}
+
 async fn kiwix_library(
     State(state): State<AppState>,
     Query(query): Query<WikipediaLibraryQuery>,
@@ -8227,7 +8329,9 @@ fn agent_tool_definitions(data_dir: &std::path::Path) -> Value {
     for entry in &mut definitions {
         let note = match entry["name"].as_str() {
             Some("wikipedia") => &installed,
-            Some("knowledge_search" | "knowledge_read") => &knowledge_sources,
+            Some(
+                "knowledge_search" | "knowledge_read" | "knowledge_query" | "knowledge_entity",
+            ) => &knowledge_sources,
             _ => continue,
         };
         if let Some(text) = entry["description"].as_str() {

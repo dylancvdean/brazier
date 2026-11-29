@@ -697,6 +697,12 @@ async fn run_tool(
         "knowledge_search" => Ok(ToolOutcome::text(
             brazier_runtime::knowledge::search_tool(context.data_dir, arguments).await?,
         )),
+        "knowledge_query" => Ok(ToolOutcome::text(
+            brazier_runtime::knowledge::query_tool(context.data_dir, arguments).await?,
+        )),
+        "knowledge_entity" => Ok(ToolOutcome::text(
+            brazier_runtime::knowledge::entity_tool(context.data_dir, arguments).await?,
+        )),
         "knowledge_read" => Ok(ToolOutcome::text(
             brazier_runtime::knowledge::read_tool(context.data_dir, arguments).await?,
         )),

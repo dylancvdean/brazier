@@ -209,6 +209,245 @@ pub async fn read_tool(data_dir: &Path, arguments: &Value) -> anyhow::Result<Str
         .context("knowledge read task failed")?
 }
 
+pub async fn query_tool(data_dir: &Path, arguments: &Value) -> anyhow::Result<String> {
+    let data_dir = data_dir.to_path_buf();
+    let arguments = arguments.clone();
+    tokio::task::spawn_blocking(move || query(&data_dir, &arguments))
+        .await
+        .context("knowledge query task failed")?
+}
+
+pub async fn entity_tool(data_dir: &Path, arguments: &Value) -> anyhow::Result<String> {
+    let data_dir = data_dir.to_path_buf();
+    let arguments = arguments.clone();
+    tokio::task::spawn_blocking(move || entity(&data_dir, &arguments))
+        .await
+        .context("knowledge entity task failed")?
+}
+
+fn argument<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn describe_tables(provider: &dyn KnowledgeProvider) -> anyhow::Result<String> {
+    let mut out = format!("{}\n", citation(provider.info()));
+    for table in provider.tables()? {
+        out.push_str(&format!("\nTable {} ({} rows)", table.name, table.rows));
+        if !table.description.is_empty() {
+            out.push_str(&format!(": {}", table.description));
+        }
+        out.push('\n');
+        for column in &table.columns {
+            out.push_str(&format!("  {} {}", column.name, column.kind));
+            if !column.unit.is_empty() {
+                out.push_str(&format!(" [{}]", column.unit));
+            }
+            if !column.description.is_empty() {
+                out.push_str(&format!(" — {}", column.description));
+            }
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+fn cell(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_owned(),
+        Value::String(text) => text.replace('|', "\\|").replace('\n', " "),
+        other => other.to_string(),
+    }
+}
+
+/// Without `sql`: the tables and columns available. With it: the rows.
+fn query(data_dir: &Path, arguments: &Value) -> anyhow::Result<String> {
+    let providers = providers(data_dir);
+    let with_tables: Vec<&dyn KnowledgeProvider> = providers
+        .iter()
+        .map(|provider| provider.as_ref())
+        .filter(|provider| provider.info().capabilities.sql)
+        .collect();
+    if with_tables.is_empty() {
+        return Ok(
+            "No installed knowledge pack has tables to query. The user can install packs in \
+             Manage → Knowledge bases."
+                .to_owned(),
+        );
+    }
+    let source = argument(arguments, "source");
+    let Some(sql) = argument(arguments, "sql") else {
+        let mut out = String::new();
+        for provider in with_tables
+            .iter()
+            .filter(|provider| source.is_none_or(|id| provider.info().id == id))
+        {
+            out.push_str(&describe_tables(*provider)?);
+            out.push('\n');
+        }
+        if out.is_empty() {
+            bail!(
+                "No installed pack with tables has the id `{}`.",
+                source.unwrap_or_default()
+            );
+        }
+        out.push_str("Pass `source` and a SELECT statement in `sql` to query (SQLite dialect).");
+        return Ok(out);
+    };
+    let provider = match source {
+        Some(id) => with_tables
+            .iter()
+            .find(|provider| provider.info().id == id)
+            .with_context(|| {
+                format!(
+                    "No installed pack with tables has the id `{id}`. Available: {}.",
+                    with_tables
+                        .iter()
+                        .map(|provider| provider.info().id.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?,
+        None if with_tables.len() == 1 => &with_tables[0],
+        None => bail!(
+            "`source` is required: {} packs have tables ({}).",
+            with_tables.len(),
+            with_tables
+                .iter()
+                .map(|provider| provider.info().id.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    let max_rows = arguments
+        .get("max_rows")
+        .and_then(Value::as_u64)
+        .unwrap_or(50)
+        .clamp(1, 500) as usize;
+    let result = provider.query(sql, max_rows)?;
+    let mut out = format!("{}\n\n", citation(provider.info()));
+    out.push_str(&format!("| {} |\n", result.columns.join(" | ")));
+    out.push_str(&format!("|{}\n", " --- |".repeat(result.columns.len())));
+    for row in &result.rows {
+        let cells: Vec<String> = row.iter().map(cell).collect();
+        out.push_str(&format!("| {} |\n", cells.join(" | ")));
+    }
+    if result.rows.is_empty() {
+        out.push_str("(no rows)\n");
+    }
+    if result.truncated {
+        out.push_str(&format!(
+            "\n[only the first {max_rows} rows are shown; add a LIMIT, a WHERE clause or an aggregate]"
+        ));
+    }
+    Ok(out)
+}
+
+fn claim_line(claim: &brazier_knowledge::Claim, incoming: bool) -> String {
+    let value = if claim.value_is_entity && !claim.value_label.is_empty() {
+        format!("{} ({})", claim.value_label, claim.value)
+    } else {
+        claim.value.clone()
+    };
+    let mut line = if incoming {
+        format!("- {value} → {}", claim.property_label)
+    } else {
+        format!("- {}: {value}", claim.property_label)
+    };
+    if !claim.unit.is_empty() {
+        line.push_str(&format!(" {}", claim.unit));
+    }
+    if !claim.qualifier.is_empty() {
+        line.push_str(&format!(" [{}]", claim.qualifier));
+    }
+    line
+}
+
+/// `id` opens one entity with its facts; `query` finds entities by name.
+fn entity(data_dir: &Path, arguments: &Value) -> anyhow::Result<String> {
+    let providers = providers(data_dir);
+    let source = argument(arguments, "source");
+    let graphs: Vec<&dyn KnowledgeProvider> = providers
+        .iter()
+        .map(|provider| provider.as_ref())
+        .filter(|provider| provider.info().capabilities.graph)
+        .filter(|provider| source.is_none_or(|id| provider.info().id == id))
+        .collect();
+    if graphs.is_empty() {
+        return Ok(
+            "No installed knowledge pack has a knowledge graph. The user can install packs in \
+             Manage → Knowledge bases."
+                .to_owned(),
+        );
+    }
+    let property = argument(arguments, "property");
+    let mut id = argument(arguments, "id").map(str::to_owned);
+    let name = argument(arguments, "query");
+    if id.is_none() && name.is_none() {
+        bail!("pass `query` (a name) or `id`");
+    }
+    let mut out = String::new();
+    for provider in &graphs {
+        let mut others = Vec::new();
+        if id.is_none()
+            && let Some(name) = name
+        {
+            let mut found = provider.find_entities(name, 8)?;
+            if found.is_empty() {
+                continue;
+            }
+            id = Some(found.remove(0).id);
+            others = found;
+        }
+        let Some(found) = provider.entity(id.as_deref().unwrap_or_default(), property)? else {
+            id = argument(arguments, "id").map(str::to_owned);
+            continue;
+        };
+        out.push_str(&format!("{} ({})", found.label, found.id));
+        if !found.description.is_empty() {
+            out.push_str(&format!(" — {}", found.description));
+        }
+        out.push_str(&format!("\n{}\n", citation(provider.info())));
+        if !found.aliases.is_empty() {
+            out.push_str(&format!("Also known as: {}\n", found.aliases.join(", ")));
+        }
+        for claim in &found.claims {
+            out.push_str(&claim_line(claim, false));
+            out.push('\n');
+        }
+        if !found.incoming.is_empty() {
+            out.push_str("Referenced by:\n");
+            for claim in &found.incoming {
+                out.push_str(&claim_line(claim, true));
+                out.push('\n');
+            }
+        }
+        if found.claims.is_empty() && found.incoming.is_empty() {
+            out.push_str(match property {
+                Some(_) => "(no fact with that property)\n",
+                None => "(no facts recorded)\n",
+            });
+        }
+        if !others.is_empty() {
+            out.push_str("Other matches (pass `id` to open one):\n");
+            for other in &others {
+                out.push_str(&format!(
+                    "- {} ({}) — {}\n",
+                    other.label, other.id, other.description
+                ));
+            }
+        }
+        return Ok(out);
+    }
+    Ok(format!(
+        "No entity matches `{}`.",
+        argument(arguments, "id").or(name).unwrap_or_default()
+    ))
+}
+
 fn search(data_dir: &Path, arguments: &Value) -> anyhow::Result<String> {
     let query = arguments
         .get("query")
@@ -421,6 +660,53 @@ mod tests {
         .unwrap();
         assert!(other.contains("No installed source matches that filter"));
         assert!(describe_for_model(dir.path()).contains("wikibooks_en_all (Wikibooks)"));
+    }
+
+    #[tokio::test]
+    async fn packs_answer_sql_and_graph_questions_with_a_citation() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = query_tool(dir.path(), &json!({})).await.unwrap();
+        assert!(none.contains("No installed knowledge pack has tables"));
+        let built = dir.path().join("built.bkp");
+        packs::tests::write_sample(&built, "world-cities");
+        packs::install_local_file(dir.path(), &built).unwrap();
+
+        let schema = query_tool(dir.path(), &json!({})).await.unwrap();
+        assert!(schema.contains("Table cities (2 rows): Cities with population."));
+        assert!(schema.contains("population integer [people] — Residents"));
+
+        let rows = query_tool(
+            dir.path(),
+            &json!({ "sql": "SELECT name, population FROM cities ORDER BY population DESC" }),
+        )
+        .await
+        .unwrap();
+        assert!(rows.starts_with(
+            "Source: World cities [world-cities] · snapshot 2026-10-01 · licence CC BY 4.0 · by GeoNames"
+        ));
+        assert!(rows.contains("| Paris | 2102650 |\n| Lyon | 522969 |"));
+        assert!(
+            query_tool(dir.path(), &json!({ "sql": "DELETE FROM cities" }))
+                .await
+                .is_err()
+        );
+
+        let paris = entity_tool(dir.path(), &json!({ "query": "paris" }))
+            .await
+            .unwrap();
+        assert!(paris.starts_with("Paris (Q90) — capital of France\nSource: World cities"));
+        assert!(paris.contains("- population: 2102650 people [2023]"));
+        let missing = entity_tool(dir.path(), &json!({ "query": "atlantis" }))
+            .await
+            .unwrap();
+        assert!(missing.contains("No entity matches"));
+
+        // Pack documents are searched by body text, alongside other sources.
+        let found = search_tool(dir.path(), &json!({ "query": "capital" }))
+            .await
+            .unwrap();
+        assert!(found.contains("- Paris — document: paris"));
+        assert!(found.contains("Paris is the capital of"));
     }
 
     /// Opt-in check against real Kiwix archives: point `BRAZIER_KIWIX_DIR` at a
