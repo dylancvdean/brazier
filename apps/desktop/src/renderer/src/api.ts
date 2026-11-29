@@ -1021,6 +1021,54 @@ export async function removeWikipediaArchive(id: string): Promise<void> {
   })
 }
 
+export type KiwixCategory = { key: string; label: string }
+
+/** One Kiwix archive other than Wikipedia, whether or not it is on disk. */
+export type KiwixSource = {
+  id: string
+  family: string
+  family_label: string
+  category: string
+  language: string
+  language_name: string
+  flavour: string
+  title: string
+  summary: string
+  article_count: number
+  size_bytes: number
+  filename: string
+  snapshot: string
+  license: string
+  license_url: string
+  in_catalog: boolean
+  installed: (InstalledWikipediaArchive & { indexed: boolean }) | null
+}
+
+export type KiwixLibrary = {
+  categories: KiwixCategory[]
+  sources: KiwixSource[]
+  fetched_at: number | null
+  catalog_error: string | null
+}
+
+export function fetchKiwixLibrary(refresh = false): Promise<KiwixLibrary> {
+  const query = refresh ? '?refresh=true' : ''
+  return request(`/api/v1/knowledge/kiwix${query}`)
+}
+
+export function installKiwixSource(id: string): Promise<{ job_id: string; status: string }> {
+  return request('/api/v1/knowledge/kiwix/install', {
+    method: 'POST',
+    body: JSON.stringify({ id })
+  })
+}
+
+export async function removeKiwixSource(id: string): Promise<void> {
+  await request(`/api/v1/knowledge/kiwix/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  })
+}
+
 /** Cancel a source build represented by a row in the shared activity tray. */
 export async function cancelBuildJob(jobId: string): Promise<void> {
   await request('/api/v1/runtimes/build/cancel-job', {

@@ -15,6 +15,14 @@ export type WikipediaArchive = {
   title: string; summary: string; article_count: number; size_bytes: number; filename: string; snapshot: string;
   in_catalog: boolean; installed: InstalledWikipediaArchive | null;
 };
+export type KiwixSource = {
+  id: string; family: string; family_label: string; category: string; language: string; language_name: string;
+  title: string; summary: string; article_count: number; size_bytes: number; filename: string; snapshot: string;
+  license: string; in_catalog: boolean; installed: InstalledWikipediaArchive | null;
+};
+export type KiwixLibrary = {
+  categories: { key: string; label: string }[]; sources: KiwixSource[]; catalog_error: string | null;
+};
 export type WikipediaLibrary = { archives: WikipediaArchive[]; fetched_at: string; catalog_error: string | null };
 export type DownloadJob = {
   id: string; kind: string; repo_id: string; filename: string; status: string; bytes_downloaded: number;
@@ -225,6 +233,12 @@ export function daemonClient(fetch: Request, credential: Credential) {
       json<{ job_id: string; status: string }>('/api/v1/knowledge/wikipedia/install', post({ id })),
     removeWikipedia: (id: string) =>
       json<{ removed: string }>(`/api/v1/knowledge/wikipedia/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    kiwixLibrary: (refresh = false) =>
+      json<KiwixLibrary>(`/api/v1/knowledge/kiwix${refresh ? '?refresh=true' : ''}`),
+    installKiwix: (id: string) =>
+      json<{ job_id: string; status: string }>('/api/v1/knowledge/kiwix/install', post({ id })),
+    removeKiwix: (id: string) =>
+      json<{ removed: string }>(`/api/v1/knowledge/kiwix/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     downloadJobs: () => json<{ data: DownloadJob[] }>('/api/v1/models/downloads').then((body) => body.data),
     pauseDownload: (jobId: string) => json('/api/v1/models/download/pause', post({ job_id: jobId })),
     resumeDownload: (jobId: string) => json('/api/v1/models/download/resume', post({ job_id: jobId })),

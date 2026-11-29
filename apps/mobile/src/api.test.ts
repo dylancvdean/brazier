@@ -142,6 +142,25 @@ test('manages Wikipedia archives and their download jobs on the host', async () 
   assert.equal(JSON.parse(calls[1]?.[2] ?? '').id, 'wikipedia_en_top');
 });
 
+test('Kiwix sources use their own library, install and remove routes', async () => {
+  const calls: Array<[string, string]> = [];
+  const library = { categories: [], sources: [], catalog_error: null };
+  const client = daemonClient(async (url, init) => {
+    calls.push([init.method ?? 'GET', url.slice(origin.length)]);
+    if (url.endsWith('/install')) return Response.json({ job_id: 'job', status: 'pending' }, { status: 202 });
+    if (init.method === 'DELETE') return Response.json({ removed: 'law.stackexchange.com_en_all' });
+    return Response.json(library);
+  }, credential);
+  assert.deepEqual(await client.kiwixLibrary(), library);
+  assert.deepEqual(await client.installKiwix('law.stackexchange.com_en_all'), { job_id: 'job', status: 'pending' });
+  await client.removeKiwix('law.stackexchange.com_en_all');
+  assert.deepEqual(calls, [
+    ['GET', '/api/v1/knowledge/kiwix'],
+    ['POST', '/api/v1/knowledge/kiwix/install'],
+    ['DELETE', '/api/v1/knowledge/kiwix/law.stackexchange.com_en_all'],
+  ]);
+});
+
 test('chat follows the current history branch and omits non-text content from completion context', () => {
   const history = chatBranch([
     { id: 'root', parent_id: null, role: 'user', content: 'question' },

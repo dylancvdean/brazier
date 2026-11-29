@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { DownloadJob, WikipediaArchive } from './api.ts';
-import { groupWikipediaArchives, jobForArchive, selectWikipediaArchives } from './knowledge.ts';
+import type { DownloadJob, KiwixSource, WikipediaArchive } from './api.ts';
+import {
+  groupKiwixSources, groupWikipediaArchives, jobForArchive, kiwixSourceLabel, selectKiwixSources, selectWikipediaArchives,
+} from './knowledge.ts';
 
 function archive(patch: Partial<WikipediaArchive> & Pick<WikipediaArchive, 'id' | 'language' | 'variant'>): WikipediaArchive {
   return {
@@ -49,4 +51,29 @@ test('an active download is preferred over an older completed job for the same a
   assert.equal(jobForArchive(jobs, 'wikipedia_en_top')?.id, 'live');
   assert.equal(jobForArchive(jobs, 'wikipedia_fr_all')?.id, 'other');
   assert.equal(jobForArchive(jobs, 'wikipedia_ja_all'), null);
+});
+
+test('Kiwix sources show English and installed ones, grouped by category in host order', () => {
+  const source = (id: string, overrides: Partial<KiwixSource> = {}): KiwixSource => ({
+    id, family: 'wiktionary', family_label: 'Wiktionary', category: 'general', language: 'en', language_name: 'English',
+    title: '', summary: '', article_count: 1, size_bytes: 1, filename: `${id}_2026-10.zim`, snapshot: '2026-10',
+    license: 'CC BY-SA 4.0', in_catalog: true, installed: null, ...overrides,
+  });
+  const sources = [
+    source('wiktionary_en_all'),
+    source('wiktionary_fr_all', { language: 'fr', language_name: 'French' }),
+    source('law.stackexchange.com_en_all', { family: 'stackexchange', family_label: 'Stack Exchange', category: 'legal', title: 'Law Stack Exchange' }),
+  ];
+  const categories = [{ key: 'general', label: 'General' }, { key: 'technical', label: 'Technical' }, { key: 'legal', label: 'Legal' }];
+  assert.deepEqual(selectKiwixSources(sources, '').map(({ id }) => id), ['wiktionary_en_all', 'law.stackexchange.com_en_all']);
+  assert.deepEqual(selectKiwixSources(sources, 'french').map(({ id }) => id), ['wiktionary_fr_all']);
+  assert.deepEqual(groupKiwixSources(categories, sources).map((group) => [group.label, group.sources.length]), [['General', 2], ['Legal', 1]]);
+  assert.equal(kiwixSourceLabel(sources[1]!), 'Wiktionary · French');
+  assert.equal(kiwixSourceLabel(sources[2]!), 'Law Stack Exchange');
+  const job: DownloadJob = {
+    id: 'j', kind: 'knowledge', repo_id: 'wiktionary_en_all', filename: 'a.zim', status: 'downloading',
+    bytes_downloaded: 1, total_bytes: 2, error: null, label: null,
+  };
+  assert.equal(jobForArchive([job], 'wiktionary_en_all'), null);
+  assert.equal(jobForArchive([job], 'wiktionary_en_all', 'knowledge')?.id, 'j');
 });

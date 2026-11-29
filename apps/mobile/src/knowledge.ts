@@ -1,4 +1,4 @@
-import type { DownloadJob, WikipediaArchive } from './api.ts';
+import type { DownloadJob, KiwixLibrary, KiwixSource, WikipediaArchive } from './api.ts';
 
 const FEATURED_LANGUAGES = [
   'en', 'en-simple', 'es', 'fr', 'de', 'pt', 'ru', 'zh', 'ja', 'ar', 'hi', 'it', 'nl', 'pl', 'uk', 'sv', 'ko', 'vi',
@@ -48,11 +48,41 @@ export function articleCount(count: number): string | null {
 }
 
 /** The newest job for an archive, preferring one that is still running. */
-export function jobForArchive(jobs: readonly DownloadJob[], archiveId: string): DownloadJob | null {
-  const matches = jobs.filter((job) => job.kind === 'wikipedia' && job.repo_id === archiveId);
+export function jobForArchive(
+  jobs: readonly DownloadJob[], archiveId: string, kind: 'wikipedia' | 'knowledge' = 'wikipedia',
+): DownloadJob | null {
+  const matches = jobs.filter((job) => job.kind === kind && job.repo_id === archiveId);
   return matches.find((job) => ACTIVE.has(job.status)) ?? matches[0] ?? null;
 }
 
 export function jobIsActive(job: DownloadJob | null): boolean {
   return job != null && ACTIVE.has(job.status);
+}
+
+export type KiwixCategoryGroup = { key: string; label: string; sources: KiwixSource[] };
+
+export function kiwixSourceLabel(source: KiwixSource): string {
+  const name = source.title || source.family_label;
+  return source.language === 'en' ? name : `${name} · ${source.language_name}`;
+}
+
+/** Installed sources plus the English ones, or every match for a search. */
+export function selectKiwixSources(sources: readonly KiwixSource[], query: string): KiwixSource[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return sources.filter((source) => source.installed != null || source.language === 'en');
+  return sources.filter((source) => [
+    source.id, source.title, source.family_label, source.language, source.language_name, source.summary, source.category,
+  ].some((value) => value.toLowerCase().includes(needle)));
+}
+
+/** One group per roadmap category, in the order the host lists them. */
+export function groupKiwixSources(
+  categories: KiwixLibrary['categories'], sources: readonly KiwixSource[],
+): KiwixCategoryGroup[] {
+  return categories.map((category) => ({
+    key: category.key,
+    label: category.label,
+    sources: sources.filter((source) => source.category === category.key).sort((left, right) =>
+      left.family_label.localeCompare(right.family_label) || kiwixSourceLabel(left).localeCompare(kiwixSourceLabel(right))),
+  })).filter((group) => group.sources.length > 0);
 }
