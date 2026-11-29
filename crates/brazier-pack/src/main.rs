@@ -7,6 +7,8 @@
 
 mod adapters;
 mod publish;
+#[cfg(test)]
+mod tests;
 
 use std::path::PathBuf;
 

@@ -53,7 +53,11 @@ fn sha256_file(path: &Path) -> anyhow::Result<(String, u64)> {
         total += read as u64;
         hasher.update(&buffer[..read]);
     }
-    let digest = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    let digest = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     Ok((digest, total))
 }
 
@@ -90,9 +94,7 @@ pub fn publish(args: &PublishArgs) -> anyhow::Result<PathBuf> {
             unpacked_sha256,
         },
     };
-    let entry_path = args
-        .out
-        .join(format!("{}{ENTRY_SUFFIX}", entry.meta.id));
+    let entry_path = args.out.join(format!("{}{ENTRY_SUFFIX}", entry.meta.id));
     std::fs::write(&entry_path, serde_json::to_vec_pretty(&entry)?)
         .with_context(|| format!("write {}", entry_path.display()))?;
     Ok(entry_path)
@@ -116,7 +118,11 @@ pub fn index(args: &IndexArgs) -> anyhow::Result<PathBuf> {
             .with_context(|| format!("read {}", path.display()))?;
         packs.push(entry);
     }
-    ensure!(!packs.is_empty(), "no *{ENTRY_SUFFIX} files in {}", args.dir.display());
+    ensure!(
+        !packs.is_empty(),
+        "no *{ENTRY_SUFFIX} files in {}",
+        args.dir.display()
+    );
     let index = RegistryIndex {
         spec_version: pack::SPEC_VERSION,
         generated_at: args.generated_at.clone(),
@@ -125,7 +131,10 @@ pub fn index(args: &IndexArgs) -> anyhow::Result<PathBuf> {
     let text = serde_json::to_string_pretty(&index)?;
     // What a client would refuse must not be published.
     RegistryIndex::parse(&text)?;
-    let out = args.out.clone().unwrap_or_else(|| args.dir.join("index.json"));
+    let out = args
+        .out
+        .clone()
+        .unwrap_or_else(|| args.dir.join("index.json"));
     std::fs::write(&out, text).with_context(|| format!("write {}", out.display()))?;
     Ok(out)
 }

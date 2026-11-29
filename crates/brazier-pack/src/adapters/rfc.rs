@@ -114,8 +114,7 @@ pub fn build(args: &BuildArgs) -> anyhow::Result<PathBuf> {
     let mut writer = args.writer(PackMeta {
         id: "rfc".to_owned(),
         title: "RFCs".to_owned(),
-        summary: "Internet standards and related documents published by the RFC Editor."
-            .to_owned(),
+        summary: "Internet standards and related documents published by the RFC Editor.".to_owned(),
         category: "technical".to_owned(),
         language: "en".to_owned(),
         license: "IETF Trust Legal Provisions".to_owned(),
@@ -126,8 +125,7 @@ pub fn build(args: &BuildArgs) -> anyhow::Result<PathBuf> {
     })?;
     writer.create_table(&TableSpec {
         name: "rfcs".to_owned(),
-        description: "One row per RFC. `document` is the id to pass to knowledge_read."
-            .to_owned(),
+        description: "One row per RFC. `document` is the id to pass to knowledge_read.".to_owned(),
         columns: vec![
             ColumnSpec::new("number", "integer", "RFC number"),
             ColumnSpec::new("document", "text", "Document id in this pack"),
@@ -135,10 +133,18 @@ pub fn build(args: &BuildArgs) -> anyhow::Result<PathBuf> {
             ColumnSpec::new("authors", "text", "Authors, comma-separated"),
             ColumnSpec::new("year", "integer", "Year of publication"),
             ColumnSpec::new("month", "text", "Month of publication"),
-            ColumnSpec::new("status", "text", "Current status, e.g. INTERNET STANDARD, HISTORIC"),
+            ColumnSpec::new(
+                "status",
+                "text",
+                "Current status, e.g. INTERNET STANDARD, HISTORIC",
+            ),
             ColumnSpec::new("stream", "text", "Publishing stream, e.g. IETF, IRTF"),
             ColumnSpec::new("pages", "integer", "Page count").unit("pages"),
-            ColumnSpec::new("obsoleted_by", "text", "RFC numbers that replace this one, comma-separated"),
+            ColumnSpec::new(
+                "obsoleted_by",
+                "text",
+                "RFC numbers that replace this one, comma-separated",
+            ),
         ],
         indexes: vec!["number".to_owned(), "status".to_owned()],
     })?;
@@ -191,7 +197,11 @@ pub fn build(args: &BuildArgs) -> anyhow::Result<PathBuf> {
         match text {
             Some(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
-                body.push_str(text.trim_start_matches('\u{feff}').replace('\u{c}', "").trim());
+                body.push_str(
+                    text.trim_start_matches('\u{feff}')
+                        .replace('\u{c}', "")
+                        .trim(),
+                );
             }
             None if !entry.abstract_text.is_empty() => {
                 body.push_str("Abstract\n\n");

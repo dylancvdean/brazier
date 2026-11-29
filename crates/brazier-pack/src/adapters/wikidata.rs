@@ -42,7 +42,11 @@ fn time_text(value: &Value) -> Option<String> {
         10 => format!("{year}-{month}"),
         _ => year.to_owned(),
     };
-    Some(if sign == "-" { format!("{text} BCE") } else { text })
+    Some(if sign == "-" {
+        format!("{text} BCE")
+    } else {
+        text
+    })
 }
 
 /// A statement value as text, whether it names an entity, and its unit.
@@ -107,9 +111,10 @@ pub fn build(
     let input: Box<dyn BufRead> = if args.input.as_os_str() == "-" {
         Box::new(BufReader::new(std::io::stdin()))
     } else {
-        Box::new(BufReader::new(std::fs::File::open(&args.input).with_context(
-            || format!("open {}", args.input.display()),
-        )?))
+        Box::new(BufReader::new(
+            std::fs::File::open(&args.input)
+                .with_context(|| format!("open {}", args.input.display()))?,
+        ))
     };
     for (number, line) in input.lines().enumerate() {
         let line = line?;
@@ -161,14 +166,27 @@ pub fn build(
             if !properties.is_empty() && !properties.contains(property.as_str()) {
                 continue;
             }
-            for statement in statements.as_array().into_iter().flatten() {
-                if statement["rank"] == "deprecated" {
-                    continue;
-                }
+            // Wikidata marks the value to prefer (usually the latest) with a
+            // rank; those go first so a reader meets the current figure first.
+            let mut ranked: Vec<&Value> = statements
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|statement| statement["rank"] != "deprecated")
+                .collect();
+            ranked.sort_by_key(|statement| statement["rank"] != "preferred");
+            for statement in ranked {
                 let Some((value, is_entity, unit)) = value_of(&statement["mainsnak"]) else {
                     continue;
                 };
-                writer.add_claim(id, property, &value, is_entity, &unit, &qualifier(statement))?;
+                writer.add_claim(
+                    id,
+                    property,
+                    &value,
+                    is_entity,
+                    &unit,
+                    &qualifier(statement),
+                )?;
             }
         }
     }
