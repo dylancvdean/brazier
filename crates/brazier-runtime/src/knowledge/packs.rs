@@ -706,30 +706,54 @@ fn import_kind(path: &Path) -> Option<&'static str> {
 /// that file become document ids, which are relative to the collection.
 fn relink(document: &str, text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut fenced = false;
+    // The character and length of the fence that opened the current block.
+    let mut fence: Option<(char, usize)> = None;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            out.push_str(line);
-        } else if fenced || line.starts_with("    ") || line.starts_with('\t') {
-            // Code is quoted as written, link examples included.
-            out.push_str(line);
-        } else {
-            // Odd pieces between backticks are inline code.
-            for (index, piece) in line.split('`').enumerate() {
-                if index > 0 {
-                    out.push('`');
-                }
-                if index % 2 == 0 {
-                    relink_span(document, piece, &mut out);
-                } else {
-                    out.push_str(piece);
-                }
+        let marker = trimmed.chars().next().filter(|ch| matches!(ch, '`' | '~'));
+        let run = marker.map_or(0, |ch| {
+            trimmed.chars().take_while(|next| *next == ch).count()
+        });
+        match (fence, marker) {
+            // Only the same character, at least as long, closes a block.
+            (Some((open, length)), Some(ch)) if ch == open && run >= length => {
+                fence = None;
+                out.push_str(line);
             }
+            (None, Some(ch)) if run >= 3 => {
+                fence = Some((ch, run));
+                out.push_str(line);
+            }
+            // Code is quoted as written, link examples included.
+            (Some(_), _) => out.push_str(line),
+            _ if line.starts_with("    ") || line.starts_with('\t') => out.push_str(line),
+            _ => relink_line(document, line, &mut out),
         }
     }
     out
+}
+
+/// One line of prose: text between unescaped backticks is inline code.
+fn relink_line(document: &str, line: &str, out: &mut String) {
+    let mut code = false;
+    let mut start = 0;
+    let bytes = line.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        let escaped = index > 0 && bytes[index - 1] == b'\\' && !code;
+        if *byte != b'`' || escaped {
+            continue;
+        }
+        if code {
+            out.push_str(&line[start..index]);
+        } else {
+            relink_span(document, &line[start..index], out);
+        }
+        out.push('`');
+        code = !code;
+        start = index + 1;
+    }
+    // An unclosed backtick does not start code.
+    relink_span(document, &line[start..], out);
 }
 
 fn relink_span(document: &str, text: &str, out: &mut String) {
@@ -1171,7 +1195,9 @@ pub(crate) mod tests {
             source.path().join("notes/ethics/duty.md"),
             "# Duty\n\nSee [virtue](../virtue.md), [the web](https://example.org/a) and [here](#top).\n\
              Also [my notes](<../my notes.md>) and `[code](../virtue.md)`.\n\
-             ```\n[example](../virtue.md)\n```\n",
+             ```\n[example](../virtue.md)\n```\n\
+             A tick \\` then [after](../virtue.md).\n\
+             ~~~\n```\n[inner](../virtue.md)\n~~~\n[last](../virtue.md)\n",
         )
         .unwrap();
         std::fs::write(
@@ -1215,6 +1241,13 @@ pub(crate) mod tests {
             duty.text
         );
         assert!(found[0].read("notes/virtue.md").unwrap().is_some());
+        assert!(
+            duty.text.contains(
+                "A tick \\` then [after](notes/virtue.md).\n~~~\n```\n[inner](../virtue.md)\n~~~\n[last](notes/virtue.md)"
+            ),
+            "{}",
+            duty.text
+        );
         assert!(
             duty.text.contains(
                 "[my notes](<notes/my notes.md>) and `[code](../virtue.md)`.\n```\n[example](../virtue.md)\n```"
