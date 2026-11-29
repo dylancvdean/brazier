@@ -720,12 +720,19 @@ impl KnowledgeProvider for PackProvider {
                 break;
             };
             let expression = format!("{column}({expression})");
-            let mut statement = conn.prepare_cached(
+            // Among titles holding every word the shortest is the closest
+            // to the query; bm25 alone would let body length decide.
+            let order = if column.is_empty() {
+                "bm25(documents_fts, 8.0, 1.0), d.id"
+            } else {
+                "length(d.title), bm25(documents_fts, 8.0, 1.0), d.id"
+            };
+            let mut statement = conn.prepare_cached(&format!(
                 "SELECT d.id, d.title, snippet(documents_fts, 1, '', '', ' … ', 24)
                  FROM documents_fts JOIN documents d ON d.rowid = documents_fts.rowid
                  WHERE documents_fts MATCH ?1
-                 ORDER BY bm25(documents_fts, 8.0, 1.0), d.id LIMIT ?2",
-            )?;
+                 ORDER BY {order} LIMIT ?2"
+            ))?;
             let rows = statement.query_map(params![expression, limit as i64], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -1165,6 +1172,9 @@ pub(crate) mod tests {
         let hits = provider.search("http semantics", 2).unwrap();
         assert_eq!(hits[0].document, "new");
         assert_eq!(hits[1].document, "old");
+        // With room for one result, it is the exact title.
+        let hits = provider.search("http semantics", 1).unwrap();
+        assert!(hits[0].exact && hits[0].document == "new");
     }
 
     #[test]
