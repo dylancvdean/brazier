@@ -96,13 +96,23 @@ impl ZimProvider {
         }
     }
 
+    /// An index older than its archive describes a replaced snapshot.
+    fn index_is_current(&self) -> bool {
+        let modified = |path: &Path| std::fs::metadata(path).and_then(|file| file.modified());
+        title_index::is_current(&self.index)
+            && match (modified(&self.index), modified(&self.archive)) {
+                (Ok(index), Ok(archive)) => index >= archive,
+                _ => true,
+            }
+    }
+
     fn open(&self) -> anyhow::Result<Zim> {
         Zim::open(&self.archive)
     }
 
     /// Start building the keyword index unless one exists or is under way.
     fn index_in_background(&self) {
-        if title_index::is_current(&self.index) {
+        if self.index_is_current() {
             return;
         }
         let Ok(mut building) = BUILDING.lock() else {
@@ -203,7 +213,7 @@ impl KnowledgeProvider for ZimProvider {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        if title_index::is_current(&self.index) {
+        if self.index_is_current() {
             return Ok(title_index::search(&self.index, &query, limit)?
                 .into_iter()
                 .map(|hit| SearchHit {
