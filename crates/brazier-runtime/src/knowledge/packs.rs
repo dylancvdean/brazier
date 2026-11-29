@@ -710,6 +710,12 @@ fn relink(document: &str, text: &str) -> String {
     let mut fence: Option<(char, usize)> = None;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();
+        // Outside a fence, an indented line is code and cannot open one.
+        let indented = line.starts_with("    ") || line.starts_with('\t');
+        if fence.is_none() && indented {
+            out.push_str(line);
+            continue;
+        }
         let marker = trimmed.chars().next().filter(|ch| matches!(ch, '`' | '~'));
         let run = marker.map_or(0, |ch| {
             trimmed.chars().take_while(|next| *next == ch).count()
@@ -726,7 +732,6 @@ fn relink(document: &str, text: &str) -> String {
             }
             // Code is quoted as written, link examples included.
             (Some(_), _) => out.push_str(line),
-            _ if line.starts_with("    ") || line.starts_with('\t') => out.push_str(line),
             _ => relink_line(document, line, &mut out),
         }
     }
