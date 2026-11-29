@@ -64,6 +64,18 @@ fn sha256_file(path: &Path) -> anyhow::Result<(String, u64)> {
 pub fn publish(args: &PublishArgs) -> anyhow::Result<PathBuf> {
     let meta = pack::read_meta(&args.pack)?;
     let counts = pack::read_counts(&args.pack)?;
+    // Both become part of file names, and the pack may not be one we built.
+    ensure!(
+        pack::valid_id(&meta.id) && pack::valid_version(&meta.version),
+        "the pack's id `{}` or version `{}` is not valid",
+        meta.id,
+        meta.version
+    );
+    ensure!(
+        !meta.id.starts_with(pack::LOCAL_ID_PREFIX),
+        "ids starting `{}` are reserved for local imports and cannot be published",
+        pack::LOCAL_ID_PREFIX
+    );
     ensure!((1..=22).contains(&args.level), "--level is 1 to 22");
     std::fs::create_dir_all(&args.out).with_context(|| format!("create {}", args.out.display()))?;
     let name = format!("{}-{}.{}.zst", meta.id, meta.version, pack::EXTENSION);

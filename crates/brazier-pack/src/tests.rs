@@ -390,6 +390,35 @@ fn publishing_gives_a_registry_a_client_accepts() {
     assert_eq!(listed.file.unpacked_bytes, unpacked.len() as u64);
     assert!(publish::describe(&pack).unwrap().contains("2 tables"));
 
+    // A pack whose version would escape the output directory, or whose id
+    // is reserved for local imports, is not published.
+    for (id, version) in [("escape", "../../2026"), ("import-notes", "1")] {
+        let odd = out.path().join(format!("{id}.bkp"));
+        let meta = brazier_knowledge::pack::PackMeta {
+            id: id.to_owned(),
+            version: "1".to_owned(),
+            title: "Odd".to_owned(),
+            ..Default::default()
+        };
+        let mut writer = brazier_knowledge::pack::PackWriter::create(&odd, &meta).unwrap();
+        writer.add_document("a", "A", "", "text").unwrap();
+        writer.finish().unwrap();
+        let conn = rusqlite::Connection::open(&odd).unwrap();
+        conn.execute(
+            "UPDATE pack_meta SET value = ?1 WHERE key = 'version'",
+            [version],
+        )
+        .unwrap();
+        drop(conn);
+        let refused = publish::publish(&PublishArgs {
+            pack: odd,
+            out: registry.clone(),
+            base_url: None,
+            level: 3,
+        });
+        assert!(refused.is_err(), "{id} {version}");
+    }
+
     let empty = tempfile::tempdir().unwrap();
     assert!(
         publish::index(&IndexArgs {
