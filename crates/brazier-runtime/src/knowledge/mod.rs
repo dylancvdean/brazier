@@ -409,6 +409,7 @@ mod tests {
     /// Opt-in check against real Kiwix archives: point `BRAZIER_KIWIX_DIR` at a
     /// directory holding `archlinux_en_all*.zim` and
     /// `law.stackexchange.com_en_all*.zim`.
+    #[cfg(unix)]
     #[tokio::test]
     async fn reads_real_archives_when_provided() {
         let Ok(source) = std::env::var("BRAZIER_KIWIX_DIR") else {
