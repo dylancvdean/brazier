@@ -713,11 +713,13 @@ impl KnowledgeProvider for PackProvider {
         let conn = self.conn()?;
         let folded = query.trim().to_lowercase();
         let mut hits: Vec<SearchHit> = Vec::new();
-        for joiner in [" ", " OR "] {
+        // Titles holding every word come first: a long document's body
+        // otherwise outranks the document the query names.
+        for (column, joiner) in [("title : ", " "), ("", " "), ("", " OR ")] {
             let Some(expression) = fts_query(query, joiner) else {
                 break;
             };
-            // A match in the title outweighs one in the body.
+            let expression = format!("{column}({expression})");
             let mut statement = conn.prepare_cached(
                 "SELECT d.id, d.title, snippet(documents_fts, 1, '', '', ' … ', 24)
                  FROM documents_fts JOIN documents d ON d.rowid = documents_fts.rowid
@@ -748,8 +750,8 @@ impl KnowledgeProvider for PackProvider {
                 break;
             }
         }
-        hits.truncate(limit);
         hits.sort_by_key(|hit| !hit.exact);
+        hits.truncate(limit);
         Ok(hits)
     }
 
@@ -1130,6 +1132,39 @@ pub(crate) mod tests {
         let only = pack.entity("Q90", Some("Population")).unwrap().unwrap();
         assert_eq!(only.claims.len(), 1);
         assert_eq!(only.claims[0].value, "2102650");
+    }
+
+    #[test]
+    fn a_title_match_outranks_a_long_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docs.bkp");
+        let meta = PackMeta {
+            id: "docs".to_owned(),
+            version: "1".to_owned(),
+            title: "Docs".to_owned(),
+            ..PackMeta::default()
+        };
+        let mut writer = PackWriter::create(&path, &meta).unwrap();
+        writer
+            .add_document(
+                "old",
+                "HTTP/1.1 Semantics and Content",
+                "",
+                "HTTP semantics.",
+            )
+            .unwrap();
+        let long = "Filler text about other things. ".repeat(4000);
+        writer
+            .add_document("new", "HTTP Semantics", "", &format!("{long} protocol"))
+            .unwrap();
+        writer
+            .add_document("other", "QUIC", "", "Maps HTTP semantics over QUIC.")
+            .unwrap();
+        writer.finish().unwrap();
+        let provider = PackProvider::open(&path, "pack").unwrap();
+        let hits = provider.search("http semantics", 2).unwrap();
+        assert_eq!(hits[0].document, "new");
+        assert_eq!(hits[1].document, "old");
     }
 
     #[test]
