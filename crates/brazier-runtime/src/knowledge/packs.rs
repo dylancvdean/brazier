@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::render;
-use crate::active_downloads::StopFlag;
+use crate::active_downloads::{StopFlag, StopReason};
 use crate::db::Database;
 use crate::wikipedia::unix_now;
 
@@ -450,26 +450,41 @@ pub async fn download(
         Some(request.bytes),
         Some(&request.sha256),
         job.clone(),
-        cancel,
+        cancel.clone(),
     )
     .await?;
     if let Some((db, job_id)) = &job {
         let _ = db.update_download_job_message(job_id, "Unpacking").await;
     }
-    let request = request.clone();
+    let unpack_request = request.clone();
     let unpack_root = root.clone();
     let unpack_source = downloaded.clone();
-    let result =
-        tokio::task::spawn_blocking(move || unpack(&unpack_source, &unpack_root, &request))
-            .await
-            .context("unpack task failed")?;
-    let _ = tokio::fs::remove_file(&downloaded).await;
+    let unpack_stop = cancel.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        unpack(&unpack_source, &unpack_root, &unpack_request, &|| {
+            unpack_stop.as_ref().is_some_and(|stop| stop.should_stop())
+        })
+    })
+    .await
+    .context("unpack task failed")?;
+    // A pause keeps the verified download so resuming does not fetch it again.
+    let paused = cancel
+        .as_ref()
+        .is_some_and(|stop| stop.reason() == Some(StopReason::Pause));
+    if !paused {
+        let _ = tokio::fs::remove_file(&downloaded).await;
+    }
     result
 }
 
 /// Decompress a download, check it is the pack the registry promised, and
 /// only then put it where providers look.
-fn unpack(downloaded: &Path, root: &Path, request: &PackRequest) -> anyhow::Result<()> {
+fn unpack(
+    downloaded: &Path,
+    root: &Path,
+    request: &PackRequest,
+    stopped: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
     let staging = root.join(format!("{}.unpacking", request.id));
     let outcome = (|| {
         let source = std::fs::File::open(downloaded).context("open downloaded pack")?;
@@ -487,6 +502,7 @@ fn unpack(downloaded: &Path, root: &Path, request: &PackRequest) -> anyhow::Resu
             if read == 0 {
                 break;
             }
+            ensure!(!stopped(), "the install was stopped");
             written += read as u64;
             // The registry states the size, so a decompression bomb stops here.
             ensure!(
@@ -515,6 +531,8 @@ fn unpack(downloaded: &Path, root: &Path, request: &PackRequest) -> anyhow::Resu
             request.id,
             request.version
         );
+        // Nothing is installed once a pause or cancel has been accepted.
+        ensure!(!stopped(), "the install was stopped");
         std::fs::rename(&staging, pack_path(root, &request.id)).context("install pack")
     })();
     if outcome.is_err() {
@@ -935,6 +953,22 @@ pub(crate) mod tests {
             2,
             "only the pack and the cached index remain"
         );
+
+        // A stop accepted while unpacking leaves the installed pack alone.
+        let stop = Arc::new(StopFlag::default());
+        stop.request(StopReason::Cancel);
+        let before = std::fs::read(pack_path(&packs_root(data.path()), "world-cities")).unwrap();
+        std::fs::write(pack_path(&packs_root(data.path()), "world-cities"), b"old").unwrap();
+        assert!(
+            download(data.path(), &request, None, Some(stop))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(pack_path(&packs_root(data.path()), "world-cities")).unwrap(),
+            b"old"
+        );
+        std::fs::write(pack_path(&packs_root(data.path()), "world-cities"), before).unwrap();
 
         // A queue row rewritten to point elsewhere is refused before fetching.
         let mut elsewhere = request.clone();
