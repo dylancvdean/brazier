@@ -474,7 +474,12 @@ pub async fn download(
     if !paused {
         let _ = tokio::fs::remove_file(&downloaded).await;
     }
-    result
+    result?;
+    if let Some((db, job_id)) = &job {
+        db.complete_download_job(job_id, &request.sha256, request.bytes)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Decompress a download, check it is the pack the registry promised, and
