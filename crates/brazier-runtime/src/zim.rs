@@ -135,6 +135,24 @@ impl Zim {
         Ok(found)
     }
 
+    /// Number of directory entries, in every namespace.
+    pub fn entry_count(&self) -> u32 {
+        self.header.article_count
+    }
+
+    /// Directory entry `index`, in URL order.
+    pub fn entry_at(&self, index: u32) -> anyhow::Result<Article> {
+        self.article_at(index)
+    }
+
+    /// A value from the archive's `M` namespace, such as `Date` or `License`.
+    pub fn metadata(&self, key: &str) -> Option<String> {
+        let article = self.find_url('M', key).ok()??;
+        let (_, bytes) = self.read(&article).ok()?;
+        let text = String::from_utf8_lossy(&bytes).trim().to_owned();
+        (!text.is_empty()).then_some(text)
+    }
+
     /// Follow redirects and return the target entry plus its raw bytes.
     pub fn read(&self, article: &Article) -> anyhow::Result<(Article, Vec<u8>)> {
         let resolved = self.resolve(article)?;
@@ -587,7 +605,7 @@ fn extract_article_html(html: &str) -> Option<String> {
     None
 }
 
-fn element_inner_at_marker(html: &str, marker: &str) -> Option<String> {
+pub(crate) fn element_inner_at_marker(html: &str, marker: &str) -> Option<String> {
     let at = html.find(marker)?;
     let start = html[..at].rfind('<')?;
     let tag = read_tag(&html[start..])?;
@@ -599,15 +617,15 @@ fn element_inner_at_marker(html: &str, marker: &str) -> Option<String> {
     Some(html[inner_start..inner_end].to_owned())
 }
 
-struct Tag {
-    name: String,
-    raw: String,
-    closing: bool,
-    self_closing: bool,
-    consumed: usize,
+pub(crate) struct Tag {
+    pub(crate) name: String,
+    pub(crate) raw: String,
+    pub(crate) closing: bool,
+    pub(crate) self_closing: bool,
+    pub(crate) consumed: usize,
 }
 
-fn read_tag(input: &str) -> Option<Tag> {
+pub(crate) fn read_tag(input: &str) -> Option<Tag> {
     let mut chars = input.char_indices().peekable();
     if chars.next()?.1 != '<' {
         return None;
@@ -651,7 +669,7 @@ fn read_tag(input: &str) -> Option<Tag> {
     })
 }
 
-fn matching_close(html: &str, from: usize, name: &str) -> Option<usize> {
+pub(crate) fn matching_close(html: &str, from: usize, name: &str) -> Option<usize> {
     let mut depth = 1usize;
     let mut cursor = from;
     while cursor < html.len() {
@@ -725,7 +743,7 @@ fn is_skipped(tag: &Tag) -> bool {
         || class_is_chrome(&tag.raw)
 }
 
-fn class_is_chrome(raw: &str) -> bool {
+pub(crate) fn class_is_chrome(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     let Some(start) = lower.find("class=") else {
         return false;
@@ -759,7 +777,7 @@ fn class_is_chrome(raw: &str) -> bool {
         .any(|token| CHROME.contains(&token))
 }
 
-fn is_block(name: &str) -> bool {
+pub(crate) fn is_block(name: &str) -> bool {
     matches!(
         name,
         "p" | "div"
@@ -788,13 +806,13 @@ fn is_block(name: &str) -> bool {
     )
 }
 
-fn push_break(out: &mut String) {
+pub(crate) fn push_break(out: &mut String) {
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
 }
 
-fn decode_entity(input: &str) -> (char, usize) {
+pub(crate) fn decode_entity(input: &str) -> (char, usize) {
     let Some(end) = input.find(';') else {
         return ('&', 1);
     };
@@ -826,7 +844,7 @@ fn char_from_u32(value: Option<u32>) -> char {
     value.and_then(char::from_u32).unwrap_or(' ')
 }
 
-fn tidy_plain(text: &str) -> String {
+pub(crate) fn tidy_plain(text: &str) -> String {
     let mut lines = Vec::new();
     for line in text.replace('\r', "").lines() {
         let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
