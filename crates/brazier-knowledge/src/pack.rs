@@ -453,6 +453,10 @@ impl PackWriter {
 impl Drop for PackWriter {
     fn drop(&mut self) {
         if !self.finished {
+            // Close the file first: Windows will not delete one that is open.
+            if let Ok(closed) = Connection::open_in_memory() {
+                drop(std::mem::replace(&mut self.conn, closed));
+            }
             let _ = std::fs::remove_file(&self.building);
         }
     }
