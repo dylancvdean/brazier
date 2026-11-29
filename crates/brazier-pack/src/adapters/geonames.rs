@@ -166,6 +166,11 @@ pub fn build(args: &BuildArgs) -> anyhow::Result<PathBuf> {
             places.display(),
             fields.len()
         );
+        // `allCountries.txt` also lists mountains, rivers and regions;
+        // feature class P is cities, towns and villages.
+        if fields[6] != "P" {
+            continue;
+        }
         let row: Vec<Value> = picks
             .iter()
             .map(|(at, kind)| typed(kind, fields[*at]))

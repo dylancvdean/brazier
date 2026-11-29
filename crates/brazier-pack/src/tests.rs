@@ -47,7 +47,8 @@ fn geonames_input(dir: &Path) {
     std::fs::write(
         dir.join("cities15000.txt"),
         "3041563\tAndorra la Vella\tAndorra la Vella\tALV,Andorra\t42.50779\t1.52109\tP\tPPLC\tAD\t\t07\t\t\t\t20430\t\t1037\tEurope/Andorra\t2020-03-03\n\
-         2988507\tParis\tParis\tLutece,Paname\t48.85341\t2.3488\tP\tPPLC\tFR\t\t11\t75\t751\t75056\t2138551\t\t42\tEurope/Paris\t2024-06-24\n",
+         2988507\tParis\tParis\tLutece,Paname\t48.85341\t2.3488\tP\tPPLC\tFR\t\t11\t75\t751\t75056\t2138551\t\t42\tEurope/Paris\t2024-06-24\n\
+         3017382\tFrance\tFrance\t\t46\t2\tA\tPCLI\tFR\t\t00\t\t\t\t66987244\t\t543\tEurope/Paris\t2024-01-01\n",
     )
     .unwrap();
 }
