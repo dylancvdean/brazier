@@ -13,11 +13,11 @@ export function hostLabel(index: HostIndex, id: string, origin: string): string 
   return index.hosts.find((host) => host.id === id)?.name || new URL(origin).host;
 }
 
-export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onRemove, onAdd, onModels, onClose }: {
+export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onRemove, onAdd, onModels, onKnowledge, onClose }: {
   saved: SavedHosts; theme: ThemePreference; error: string;
   onTheme: (theme: ThemePreference) => void; onSelect: (id: string) => void;
   onRename: (id: string, name: string) => void; onRemove: (id: string) => void;
-  onAdd: () => void; onModels: () => void; onClose?: () => void;
+  onAdd: () => void; onModels: () => void; onKnowledge: () => void; onClose?: () => void;
 }) {
   const styles = useStyles();
   const palette = useTheme();
@@ -37,6 +37,13 @@ export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onR
           style={[styles.segmentItem, theme === value && styles.segmentOn]} onPress={() => onTheme(value)}>
           <Text style={[styles.segmentText, theme === value && styles.segmentTextOn]}>{label}</Text>
         </Pressable>)}
+      </View>
+
+      <Text style={styles.section}>Knowledge bases</Text>
+      <View style={styles.card}>
+        <Text style={styles.body}>Wikipedia</Text>
+        <Text style={styles.listMeta}>Text-only archives for offline lookup in chat and the agent.</Text>
+        <Action label="Manage archives" quiet onPress={onKnowledge} />
       </View>
 
       <Text style={styles.section}>Hosts</Text>

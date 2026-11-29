@@ -111,6 +111,37 @@ test('prepares a selected text model for chat without management access', async 
   assert.deepEqual(await client.prepare('text'), { status: 'ready' });
 });
 
+test('manages Wikipedia archives and their download jobs on the host', async () => {
+  const calls: Array<[string, string, string | undefined]> = [];
+  const client = daemonClient(async (url, init) => {
+    calls.push([init.method ?? 'GET', url, init.body]);
+    if (url.endsWith('/models/downloads')) return Response.json({ data: [
+      { id: 'job', kind: 'wikipedia', repo_id: 'wikipedia_en_top', filename: 'wikipedia_en_top_nopic_2026-09.zim',
+        status: 'downloading', bytes_downloaded: 1, total_bytes: 2, error: null, label: 'Wikipedia' },
+    ] });
+    if (url.endsWith('/install')) return Response.json({ job_id: 'job', status: 'downloading' }, { status: 202 });
+    if (init.method === 'DELETE') return Response.json({ removed: 'wikipedia_en_top' });
+    return Response.json({ archives: [], fetched_at: 'now', catalog_error: null });
+  }, credential);
+  assert.deepEqual(await client.wikipediaLibrary(true), { archives: [], fetched_at: 'now', catalog_error: null });
+  assert.deepEqual(await client.installWikipedia('wikipedia_en_top'), { job_id: 'job', status: 'downloading' });
+  assert.equal((await client.downloadJobs())[0]?.repo_id, 'wikipedia_en_top');
+  await client.pauseDownload('job');
+  await client.resumeDownload('job');
+  await client.cancelDownload('job');
+  assert.deepEqual(await client.removeWikipedia('wikipedia_en_top'), { removed: 'wikipedia_en_top' });
+  assert.deepEqual(calls.map(([method, url]) => [method, url.slice(origin.length)]), [
+    ['GET', '/api/v1/knowledge/wikipedia?refresh=true'],
+    ['POST', '/api/v1/knowledge/wikipedia/install'],
+    ['GET', '/api/v1/models/downloads'],
+    ['POST', '/api/v1/models/download/pause'],
+    ['POST', '/api/v1/models/download/resume'],
+    ['POST', '/api/v1/models/download/cancel'],
+    ['DELETE', '/api/v1/knowledge/wikipedia/wikipedia_en_top'],
+  ]);
+  assert.equal(JSON.parse(calls[1]?.[2] ?? '').id, 'wikipedia_en_top');
+});
+
 test('chat follows the current history branch and omits non-text content from completion context', () => {
   const history = chatBranch([
     { id: 'root', parent_id: null, role: 'user', content: 'question' },

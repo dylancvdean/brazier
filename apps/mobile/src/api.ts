@@ -7,6 +7,19 @@ export type Preview = {
   pairing: { id: string; client_name: string; scopes: PairingScope[]; expires_at: number };
 };
 export type Host = { displayName: string; scopes: PairingScope[] };
+export type InstalledWikipediaArchive = {
+  bytes: number; filename: string; snapshot: string; sha256: string; installed_at: string;
+};
+export type WikipediaArchive = {
+  id: string; language: string; language_name: string; language_code: string; variant: string; variant_label: string;
+  title: string; summary: string; article_count: number; size_bytes: number; filename: string; snapshot: string;
+  in_catalog: boolean; installed: InstalledWikipediaArchive | null;
+};
+export type WikipediaLibrary = { archives: WikipediaArchive[]; fetched_at: string; catalog_error: string | null };
+export type DownloadJob = {
+  id: string; kind: string; repo_id: string; filename: string; status: string; bytes_downloaded: number;
+  total_bytes: number | null; error: string | null; label: string | null;
+};
 export type Model = { id: string; name?: string; engine?: string; owned_by?: string; capabilities?: { output_modalities: string[] } };
 export type Conversation = { id: string; title: string };
 export type Message = {
@@ -206,6 +219,16 @@ export function daemonClient(fetch: Request, credential: Credential) {
     async tools(): Promise<Tool[]> {
       return (await json<{ data: Tool[] }>('/api/v1/tools')).data;
     },
+    wikipediaLibrary: (refresh = false) =>
+      json<WikipediaLibrary>(`/api/v1/knowledge/wikipedia${refresh ? '?refresh=true' : ''}`),
+    installWikipedia: (id: string) =>
+      json<{ job_id: string; status: string }>('/api/v1/knowledge/wikipedia/install', post({ id })),
+    removeWikipedia: (id: string) =>
+      json<{ removed: string }>(`/api/v1/knowledge/wikipedia/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    downloadJobs: () => json<{ data: DownloadJob[] }>('/api/v1/models/downloads').then((body) => body.data),
+    pauseDownload: (jobId: string) => json('/api/v1/models/download/pause', post({ job_id: jobId })),
+    resumeDownload: (jobId: string) => json('/api/v1/models/download/resume', post({ job_id: jobId })),
+    cancelDownload: (jobId: string) => json('/api/v1/models/download/cancel', post({ job_id: jobId })),
     /** `tools` are the names the host may run for the model; omit or pass none for a plain chat. */
     async chat(
       model: string, messages: OpenAiMessage[], signal: AbortSignal, events: ChatEvents | ChatEvents['onToken'],

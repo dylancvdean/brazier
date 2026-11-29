@@ -8,6 +8,7 @@ import { hostGenerator } from './blobFiles.ts';
 import { Generate } from './Generate.tsx';
 import { defaultPreferences, DEVICE_ID, hostId, renameHost, selectHost, type Preferences } from './hosts.ts';
 import { deviceBackend, deviceEngine, deviceGenerator } from './local/device.ts';
+import { Knowledge } from './Knowledge.tsx';
 import { Models } from './Models.tsx';
 import { checkLocalNetwork } from './localNetwork';
 import { Pairing } from './Pairing.tsx';
@@ -45,7 +46,7 @@ function Shell({ preferences, onPreferences }: {
   const palette = useTheme();
   const [saved, setSaved] = useState<SavedHosts>({ index: emptyIndex, credentials: {} });
   const [starting, setStarting] = useState(true);
-  const [view, setView] = useState<'chat' | 'settings' | 'pairing' | 'generate' | 'models'>('chat');
+  const [view, setView] = useState<'chat' | 'settings' | 'pairing' | 'generate' | 'models' | 'knowledge'>('chat');
   const [generateOpened, setGenerateOpened] = useState(false);
   // Agent is mounted on first use and then kept, so a running task survives a visit to Chat.
   const [agent, setAgent] = useState<'unopened' | 'shown' | 'hidden'>('unopened');
@@ -170,15 +171,17 @@ function Shell({ preferences, onPreferences }: {
       onSelect={(id) => { void applyIndex(selectHost(saved.index, id)); setView('chat'); }}
       onRename={(id, next) => void applyIndex(renameHost(saved.index, id, next))}
       onRemove={(id) => void remove(id)} onAdd={() => setView('pairing')} onModels={() => setView('models')}
-      onClose={() => setView('chat')} />;
+      onKnowledge={() => setView('knowledge')} onClose={() => setView('chat')} />;
   const models = <Models onClose={() => setView(onDevice ? 'chat' : 'settings')}
     onChanged={() => setModelsRevision((value) => value + 1)} />;
+  const knowledge = <Knowledge client={onDevice ? null : hostBackend} scopes={host?.scopes ?? null} hostName={name}
+    blocked={access?.message ?? null} onClose={() => setView(onDevice ? 'chat' : 'settings')} />;
 
 
   // Chat stays mounted behind Settings and Models so a draft or a running reply survives the visit.
   if (onDevice || !credential || !hostBackend || !generator) {
     return <>
-      {view === 'settings' ? settings : view === 'models' ? models : null}
+      {view === 'settings' ? settings : view === 'models' ? models : view === 'knowledge' ? knowledge : null}
       {generateOpened ? <View style={view === 'generate' ? styles.flex : { display: 'none' }}>
         <Generate key={DEVICE_ID} generator={deviceGenerator} hostName="This device" visible={view === 'generate'}
           onUnauthorized={() => undefined} onClose={() => setView('chat')} onOpenModels={() => setView('models')} />
@@ -194,6 +197,7 @@ function Shell({ preferences, onPreferences }: {
 
   if (view === 'settings' && (access || !host)) return settings;
   if (view === 'models' && (access || !host)) return models;
+  if (view === 'knowledge' && (access || !host)) return knowledge;
 
   if (access) {
     return <View style={styles.panel}>
@@ -218,7 +222,7 @@ function Shell({ preferences, onPreferences }: {
   // Chat stays mounted behind Settings and Agent so a draft or a running reply survives the visit.
   const main = view !== 'chat' ? null : agent === 'shown' ? 'agent' : 'chat';
   return <>
-    {view === 'settings' ? settings : view === 'models' ? models : null}
+    {view === 'settings' ? settings : view === 'models' ? models : view === 'knowledge' ? knowledge : null}
     {/* Stays mounted once opened so a running generation is not lost on returning to the chat. */}
     {generateOpened ? <View style={view === 'generate' ? styles.flex : { display: 'none' }}>
       <Generate key={hostId(credential)} generator={generator} hostName={name} visible={view === 'generate'}
