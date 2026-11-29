@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::render;
-use crate::active_downloads::{StopFlag, StopReason};
+use crate::active_downloads::StopFlag;
 use crate::db::Database;
 use crate::wikipedia::unix_now;
 
@@ -495,13 +495,9 @@ pub async fn download(
     })
     .await
     .context("unpack task failed")?;
-    // A pause keeps the verified download so resuming does not fetch it again.
-    let paused = cancel
-        .as_ref()
-        .is_some_and(|stop| stop.reason() == Some(StopReason::Pause));
-    if !paused {
-        let _ = tokio::fs::remove_file(&downloaded).await;
-    }
+    // Removed even on a pause: a paused job cancelled later has no worker
+    // left to clean up, and unpacking is the short part to repeat.
+    let _ = tokio::fs::remove_file(&downloaded).await;
     result?;
     if let Some((db, job_id)) = &job {
         db.complete_download_job(job_id, &request.sha256, request.bytes)
@@ -710,26 +706,63 @@ fn import_kind(path: &Path) -> Option<&'static str> {
 /// that file become document ids, which are relative to the collection.
 fn relink(document: &str, text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut fenced = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            out.push_str(line);
+        } else if fenced || line.starts_with("    ") || line.starts_with('\t') {
+            // Code is quoted as written, link examples included.
+            out.push_str(line);
+        } else {
+            // Odd pieces between backticks are inline code.
+            for (index, piece) in line.split('`').enumerate() {
+                if index > 0 {
+                    out.push('`');
+                }
+                if index % 2 == 0 {
+                    relink_span(document, piece, &mut out);
+                } else {
+                    out.push_str(piece);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn relink_span(document: &str, text: &str, out: &mut String) {
     let mut rest = text;
     while let Some(at) = rest.find("](") {
         let (before, after) = rest.split_at(at + 2);
         out.push_str(before);
-        let Some(end) = after
-            .find([')', '\n'])
-            .filter(|end| after[*end..].starts_with(')'))
-        else {
-            rest = after;
-            continue;
+        // `<target with spaces>` or a bare target, optionally followed by a title.
+        let (target, tail) = match after.strip_prefix('<') {
+            Some(angled) => match angled.find('>') {
+                Some(end) => (&angled[..end], &angled[end + 1..]),
+                None => {
+                    rest = after;
+                    continue;
+                }
+            },
+            None => {
+                let end = after.find([')', ' ']).unwrap_or(after.len());
+                (&after[..end], &after[end..])
+            }
         };
-        let target = &after[..end];
         match render::resolve(document, target) {
+            Some((resolved, false)) if resolved.contains([' ', ')']) => {
+                out.push('<');
+                out.push_str(&resolved);
+                out.push('>');
+            }
             Some((resolved, false)) => out.push_str(&resolved),
-            _ => out.push_str(target),
+            _ => out.push_str(&after[..after.len() - tail.len()]),
         }
-        rest = &after[end..];
+        rest = tail;
     }
     out.push_str(rest);
-    out
 }
 
 fn html_title(html: &str) -> Option<String> {
@@ -855,6 +888,7 @@ pub fn import_documents(data_dir: &Path, request: &ImportRequest) -> anyhow::Res
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::active_downloads::StopReason;
     use brazier_knowledge::pack::{ColumnSpec, TableSpec};
     use serde_json::json;
     use std::collections::HashMap;
@@ -1135,7 +1169,9 @@ pub(crate) mod tests {
         std::fs::create_dir_all(source.path().join("notes/ethics")).unwrap();
         std::fs::write(
             source.path().join("notes/ethics/duty.md"),
-            "# Duty\n\nSee [virtue](../virtue.md), [the web](https://example.org/a) and [here](#top).\n",
+            "# Duty\n\nSee [virtue](../virtue.md), [the web](https://example.org/a) and [here](#top).\n\
+             Also [my notes](<../my notes.md>) and `[code](../virtue.md)`.\n\
+             ```\n[example](../virtue.md)\n```\n",
         )
         .unwrap();
         std::fs::write(
@@ -1143,6 +1179,7 @@ pub(crate) mod tests {
             "# Virtue\n\nHabit.\n",
         )
         .unwrap();
+        std::fs::write(source.path().join("notes/my notes.md"), "Scratch.\n").unwrap();
 
         let view = import_documents(
             data.path(),
@@ -1157,7 +1194,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(view.meta.id, "import-philosophy-notes");
-        assert_eq!(view.counts.documents, 5);
+        assert_eq!(view.counts.documents, 6);
         let found = providers(data.path());
         assert_eq!(found[0].info().backend, "import");
         let hits = found[0].search("empiricist", 5).unwrap();
@@ -1178,6 +1215,19 @@ pub(crate) mod tests {
             duty.text
         );
         assert!(found[0].read("notes/virtue.md").unwrap().is_some());
+        assert!(
+            duty.text.contains(
+                "[my notes](<notes/my notes.md>) and `[code](../virtue.md)`.\n```\n[example](../virtue.md)\n```"
+            ),
+            "{}",
+            duty.text
+        );
+        let spaced = duty
+            .links
+            .iter()
+            .find(|link| link.label == "my notes")
+            .unwrap();
+        assert!(found[0].read(&spaced.target).unwrap().is_some());
         assert_eq!(
             found[0].read("Reading notes").unwrap().unwrap().document,
             "notes.md"
