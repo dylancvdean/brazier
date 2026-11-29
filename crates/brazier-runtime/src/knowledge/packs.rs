@@ -604,6 +604,22 @@ pub struct ImportRequest {
     pub homepage: String,
 }
 
+/// The id of an imported collection. A name with no ASCII letters or digits
+/// (`読書メモ`) still gets a stable id, from a hash of the name.
+fn import_id(name: &str) -> String {
+    let slug = slug(name);
+    if !slug.is_empty() {
+        return format!("import-{slug}");
+    }
+    let digest = Sha256::digest(name.as_bytes());
+    let hex: String = digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("import-{hex}")
+}
+
 fn slug(name: &str) -> String {
     let mut slug = String::new();
     for ch in name.to_lowercase().chars() {
@@ -711,12 +727,7 @@ fn html_title(html: &str) -> Option<String> {
 pub fn import_documents(data_dir: &Path, request: &ImportRequest) -> anyhow::Result<PackView> {
     let name = request.name.trim();
     ensure!(!name.is_empty(), "give the collection a name");
-    let slug = slug(name);
-    ensure!(
-        !slug.is_empty(),
-        "the name needs at least one letter or digit"
-    );
-    let id = format!("import-{slug}");
+    let id = import_id(name);
     let source = PathBuf::from(request.path.trim());
     ensure!(
         source.is_absolute(),
@@ -760,7 +771,17 @@ pub fn import_documents(data_dir: &Path, request: &ImportRequest) -> anyhow::Res
         ..PackMeta::default()
     };
     let destination = pack_path(&root, &id);
+    // Importing under the same name again replaces that collection. A
+    // different name that happens to share its id must not.
+    if let Ok(existing) = pack::read_meta(&destination) {
+        ensure!(
+            existing.title == name,
+            "the collection `{}` already uses the id `{id}`; remove it or choose another name",
+            existing.title
+        );
+    }
     let mut writer = PackWriter::create(&destination, &meta)?;
+    let mut added = 0usize;
     for file in &files {
         let size = std::fs::metadata(file).map_or(0, |metadata| metadata.len());
         if size == 0 || size > MAX_IMPORT_FILE_BYTES {
@@ -797,10 +818,11 @@ pub fn import_documents(data_dir: &Path, request: &ImportRequest) -> anyhow::Res
             continue;
         }
         writer.add_document(&document, &title, "", &body)?;
+        added += 1;
     }
-    let path = writer.finish()?;
-    let counts = pack::read_counts(&path)?;
-    ensure!(counts.documents > 0, "none of those files had any text");
+    // Checked before `finish`, which is what replaces an earlier import.
+    ensure!(added > 0, "none of those files had any text");
+    writer.finish()?;
     installed_in(&root)
         .into_iter()
         .find(|(_, meta, _, _)| meta.id == id)
@@ -1148,6 +1170,38 @@ pub(crate) mod tests {
             homepage: String::new(),
         };
         assert!(import_documents(data.path(), &missing).is_err());
+
+        let request = |name: &str, path: &Path| ImportRequest {
+            name: name.to_owned(),
+            path: path.display().to_string(),
+            category: String::new(),
+            license: String::new(),
+            attribution: String::new(),
+            homepage: String::new(),
+        };
+        // A name that maps to the same id belongs to another collection.
+        let clash = import_documents(data.path(), &request("Philosophy-notes", source.path()));
+        assert!(
+            clash
+                .unwrap_err()
+                .to_string()
+                .contains("already uses the id")
+        );
+        // Re-importing a folder with no text keeps the earlier import.
+        let empty = tempfile::tempdir().unwrap();
+        std::fs::write(empty.path().join("blank.md"), "  \n").unwrap();
+        assert!(import_documents(data.path(), &request("Philosophy notes", empty.path())).is_err());
+        assert_eq!(
+            providers(data.path())[0]
+                .search("empiricist", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        // A name without ASCII letters still gets an id.
+        let japanese = import_documents(data.path(), &request("読書メモ", source.path())).unwrap();
+        assert!(japanese.meta.id.starts_with("import-") && japanese.meta.id.len() == 23);
+        remove(data.path(), &japanese.meta.id).unwrap();
         remove(data.path(), "import-philosophy-notes").unwrap();
     }
 
