@@ -161,6 +161,25 @@ test('Kiwix sources use their own library, install and remove routes', async () 
   ]);
 });
 
+test('knowledge packs use their own library, install and remove routes', async () => {
+  const calls: Array<[string, string]> = [];
+  const library = { registry_url: null, packs: [], imports: [], registry_error: null };
+  const client = daemonClient(async (url, init) => {
+    calls.push([init.method ?? 'GET', url.slice(origin.length)]);
+    if (url.endsWith('/install')) return Response.json({ job_id: 'job', status: 'pending' }, { status: 202 });
+    if (init.method === 'DELETE') return Response.json({ removed: 'geonames' });
+    return Response.json(library);
+  }, credential);
+  assert.deepEqual(await client.knowledgePacks(true), library);
+  assert.deepEqual(await client.installKnowledgePack('geonames'), { job_id: 'job', status: 'pending' });
+  await client.removeKnowledgePack('geonames');
+  assert.deepEqual(calls, [
+    ['GET', '/api/v1/knowledge/packs?refresh=true'],
+    ['POST', '/api/v1/knowledge/packs/install'],
+    ['DELETE', '/api/v1/knowledge/packs/geonames'],
+  ]);
+});
+
 test('chat follows the current history branch and omits non-text content from completion context', () => {
   const history = chatBranch([
     { id: 'root', parent_id: null, role: 'user', content: 'question' },

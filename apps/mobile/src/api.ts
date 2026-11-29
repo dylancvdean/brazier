@@ -23,6 +23,16 @@ export type KiwixSource = {
 export type KiwixLibrary = {
   categories: { key: string; label: string }[]; sources: KiwixSource[]; catalog_error: string | null;
 };
+/** A Brazier knowledge pack: documents, tables and facts in one file. */
+export type KnowledgePack = {
+  id: string; version: string; title: string; summary: string; category: string; group: string; partition: string;
+  snapshot: string; license: string; attribution: string; documents: number; tables: number; entities: number;
+  download_bytes: number; size_bytes: number; in_registry: boolean;
+  installed: { version: string; snapshot: string; bytes: number } | null;
+};
+export type KnowledgePackLibrary = {
+  registry_url: string | null; packs: KnowledgePack[]; imports: KnowledgePack[]; registry_error: string | null;
+};
 export type WikipediaLibrary = { archives: WikipediaArchive[]; fetched_at: string; catalog_error: string | null };
 export type DownloadJob = {
   id: string; kind: string; repo_id: string; filename: string; status: string; bytes_downloaded: number;
@@ -239,6 +249,12 @@ export function daemonClient(fetch: Request, credential: Credential) {
       json<{ job_id: string; status: string }>('/api/v1/knowledge/kiwix/install', post({ id })),
     removeKiwix: (id: string) =>
       json<{ removed: string }>(`/api/v1/knowledge/kiwix/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    knowledgePacks: (refresh = false) =>
+      json<KnowledgePackLibrary>(`/api/v1/knowledge/packs${refresh ? '?refresh=true' : ''}`),
+    installKnowledgePack: (id: string) =>
+      json<{ job_id: string; status: string }>('/api/v1/knowledge/packs/install', post({ id })),
+    removeKnowledgePack: (id: string) =>
+      json<{ removed: string }>(`/api/v1/knowledge/packs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     downloadJobs: () => json<{ data: DownloadJob[] }>('/api/v1/models/downloads').then((body) => body.data),
     pauseDownload: (jobId: string) => json('/api/v1/models/download/pause', post({ job_id: jobId })),
     resumeDownload: (jobId: string) => json('/api/v1/models/download/resume', post({ job_id: jobId })),
