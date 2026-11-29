@@ -16,7 +16,7 @@ pub use brazier_runtime::{
     github_releases, hardware, harmony, hf, hf_access, hf_auth, js_sandbox, llama, mcp, media, mlx,
     model_bindings, model_library, model_settings, models_store, recommendations, remote, rocm,
     runtime_settings, runtimes, sdcpp, sdcpp_arch, sdcpp_catalog, streaming_asr, tool_registry,
-    toolchain_hints, tools, voice, whisper, whisperkit,
+    toolchain_hints, tools, voice, whisper, whisperkit, wikipedia,
 };
 pub use brazier_storage::{agent_store, blob_store, client_auth, db, license_store};
 

@@ -49,7 +49,7 @@ use crate::{
         ChatCompletionRequest, CreateConversation, CreateMessage, OpenAiMessage, ResponsesRequest,
         text_from_content,
     },
-    voice, whisper, whisperkit,
+    voice, whisper, whisperkit, wikipedia,
 };
 
 type ApiResult<T> = Result<T, ApiError>;
@@ -545,6 +545,15 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         )
         .route("/api/v1/agent/workspace", post(validate_agent_workspace))
         .route("/api/v1/tools", get(list_tools))
+        .route("/api/v1/knowledge/wikipedia", get(wikipedia_library))
+        .route(
+            "/api/v1/knowledge/wikipedia/install",
+            post(install_wikipedia_archive),
+        )
+        .route(
+            "/api/v1/knowledge/wikipedia/{id}",
+            delete(remove_wikipedia_archive),
+        )
         .route(
             "/api/v1/mcp/servers",
             get(list_mcp_servers).post(create_mcp_server),
@@ -793,6 +802,7 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
         "/api/v1/auth",
         "/api/v1/support",
         "/api/v1/huggingface",
+        "/api/v1/knowledge",
         "/api/v1/remote",
         "/api/v1/engines",
         "/api/v1/runtime",
@@ -1195,6 +1205,7 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             "model_download_jobs": true,
             "model_download_queue": true,
             "model_download_cancel": true,
+            "knowledge_bases": { "wikipedia": true },
             "model_trust_acknowledgement": true,
             "video_preprocess": features_pipeline.video_preprocess,
             "audio_interfaces": {
@@ -6380,6 +6391,79 @@ async fn enqueue_work(
     Ok(Json(json!({ "job_id": job.id, "status": job.status })))
 }
 
+#[derive(Debug, Deserialize)]
+struct WikipediaLibraryQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct WikipediaInstallRequest {
+    id: String,
+}
+
+async fn wikipedia_library(
+    State(state): State<AppState>,
+    Query(query): Query<WikipediaLibraryQuery>,
+) -> ApiResult<Json<wikipedia::WikipediaLibrary>> {
+    let library = wikipedia::library(&state.http, &state.data_dir, query.refresh)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(library))
+}
+
+async fn install_wikipedia_archive(
+    State(state): State<AppState>,
+    Json(request): Json<WikipediaInstallRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    if let Some(job) = active_wikipedia_job(&state, &request.id).await? {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "job_id": job.id, "status": job.status })),
+        ));
+    }
+    let archive = wikipedia::resolve_install(&state.http, &state.data_dir, &request.id)
+        .await
+        .map_err(ApiError::bad_request)?;
+    let body = enqueue_work(
+        &state,
+        crate::download_queue::QueuedWork::Wikipedia(archive),
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, body))
+}
+
+async fn remove_wikipedia_archive(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if active_wikipedia_job(&state, &id).await?.is_some() {
+        return Err(ApiError::bad_request(
+            "that Wikipedia archive is still downloading; cancel it before removing it",
+        ));
+    }
+    wikipedia::remove(&state.data_dir, &id)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "removed": id })))
+}
+
+async fn active_wikipedia_job(
+    state: &AppState,
+    id: &str,
+) -> ApiResult<Option<crate::db::DownloadJob>> {
+    let jobs = state
+        .db
+        .list_download_jobs(500)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(jobs.into_iter().find(|job| {
+        job.kind == "wikipedia"
+            && job.repo_id == id
+            && matches!(job.status.as_str(), "pending" | "downloading" | "paused")
+    }))
+}
+
 async fn queue_model_download(
     State(state): State<AppState>,
     Json(request): Json<download::DownloadRequest>,
@@ -8037,6 +8121,14 @@ fn agent_tool_definitions(data_dir: &std::path::Path) -> Value {
         .as_array()
         .cloned()
         .unwrap_or_default();
+    let installed = wikipedia::describe_for_model(data_dir);
+    for entry in &mut definitions {
+        if entry["name"].as_str() == Some("wikipedia")
+            && let Some(text) = entry["description"].as_str()
+        {
+            entry["description"] = json!(format!("{text} {installed}"));
+        }
+    }
     for server in mcp::enabled_servers(data_dir) {
         for tool in server.tools {
             let tool_name = tool.name;

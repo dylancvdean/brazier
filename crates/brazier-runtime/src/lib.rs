@@ -41,6 +41,8 @@ pub mod voice;
 pub mod web;
 pub mod whisper;
 pub mod whisperkit;
+pub mod wikipedia;
+pub mod zim;
 
 mod persistence;
 

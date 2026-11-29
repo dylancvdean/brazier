@@ -971,6 +971,56 @@ export async function resumeDownloadJob(jobId: string): Promise<void> {
   })
 }
 
+export type InstalledWikipediaArchive = {
+  bytes: number
+  filename: string
+  snapshot: string
+  sha256: string
+  installed_at: number
+}
+
+/** One managed text-only Wikipedia ZIM, whether or not it is on disk. */
+export type WikipediaArchive = {
+  id: string
+  language: string
+  language_name: string
+  language_code: string
+  variant: string
+  variant_label: string
+  title: string
+  summary: string
+  article_count: number
+  size_bytes: number
+  filename: string
+  snapshot: string
+  in_catalog: boolean
+  installed: InstalledWikipediaArchive | null
+}
+
+export type WikipediaLibrary = {
+  archives: WikipediaArchive[]
+  fetched_at: number | null
+  catalog_error: string | null
+}
+
+export function fetchWikipediaLibrary(refresh = false): Promise<WikipediaLibrary> {
+  const query = refresh ? '?refresh=true' : ''
+  return request(`/api/v1/knowledge/wikipedia${query}`)
+}
+
+export function installWikipediaArchive(id: string): Promise<{ job_id: string; status: string }> {
+  return request('/api/v1/knowledge/wikipedia/install', {
+    method: 'POST',
+    body: JSON.stringify({ id })
+  })
+}
+
+export async function removeWikipediaArchive(id: string): Promise<void> {
+  await request(`/api/v1/knowledge/wikipedia/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  })
+}
+
 /** Cancel a source build represented by a row in the shared activity tray. */
 export async function cancelBuildJob(jobId: string): Promise<void> {
   await request('/api/v1/runtimes/build/cancel-job', {

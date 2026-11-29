@@ -87,6 +87,7 @@ fn label(name: &str) -> &'static str {
         "code_symbols" => "Symbols",
         "request_permission" => "Request access",
         "spawn_subagent" => "Spawn subagent",
+        "wikipedia" => "Wikipedia",
         "web_search" => "Search web",
         "web_fetch" => "Fetch URL",
         "lsp_diagnostics" => "LSP diagnostics",
@@ -622,6 +623,39 @@ fn raw_definitions() -> Vec<RawDefinition> {
                 vec![],
             ),
         ),
+        (
+            "wikipedia",
+            "Look up an article in an offline Wikipedia archive installed on this machine. \
+             `query` is the article title, such as \"Quantum mechanics\", not a web-style \
+             search and not a full-text search. Optional `language` selects an archive by \
+             name or code (`en`, `German`, `eng`). Pass `start` to continue a truncated \
+             article. If no archive is installed, tell the user they can download a text-only \
+             one in Manage → Knowledge bases.",
+            object(
+                json!({
+                    "query": {
+                        "type": "string",
+                        "description": "Article title to look up, for example `Quantum mechanics`."
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Optional language name or code, such as `en`, `eng`, or `German`."
+                    },
+                    "start": {
+                        "type": "integer",
+                        "description": "Character offset to start from. Default 0.",
+                        "minimum": 0
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Maximum characters to return. Default 8000.",
+                        "minimum": 500,
+                        "maximum": 50000
+                    }
+                }),
+                vec!["query"],
+            ),
+        ),
         // Power tools (Powerful mode). They run as host actions under the
         // policy broker, so each call is approval-gated.
         (
@@ -798,6 +832,14 @@ pub fn system_prompt_components(
         }
     };
 
+    let wikipedia_line = if tool_names.iter().any(|name| name == "wikipedia") {
+        "- Use wikipedia for encyclopedic facts from the offline archives installed on this \
+           machine. Pass the article title as query; this is a title lookup, not a full-text or \
+           web search. If no archive is installed, tell the user they can download a text-only \
+           Wikipedia archive in Manage → Knowledge bases.\n"
+    } else {
+        ""
+    };
     let spawn_line = if tool_names.iter().any(|name| name == "spawn_subagent") {
         "- Use spawn_subagent for focused parallel work. When tasks are independent, pass them \
            together in `prompts` (or issue several spawn_subagent calls in the same turn) so \
@@ -840,6 +882,7 @@ pub fn system_prompt_components(
                  - Never try to read credential files or ssh keys, or to edit files in Brazier's own data directory. \
                    Those calls are refused and the attempt is recorded.\n\
                  - When you need access you do not have, call request_permission and explain why.\n\
+                 {wikipedia_line}\
                  {spawn_line}\
                  - Stop and summarize when the task is done: what changed, what you ran, and what \
                    is still open."

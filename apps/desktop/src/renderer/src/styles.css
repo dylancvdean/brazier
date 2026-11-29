@@ -2591,6 +2591,31 @@ a.inline-link {
   margin-top: 6px;
 }
 
+.knowledge-toolbar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 12px 0;
+}
+
+.knowledge-toolbar input {
+  flex: 1;
+  min-width: 0;
+}
+
+.knowledge-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.knowledge-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
 .library-card,
 .runtime-card {
   display: grid;

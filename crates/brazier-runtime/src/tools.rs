@@ -58,6 +58,7 @@ pub fn definitions_for(data_dir: &std::path::Path) -> Value {
         let note = match name {
             "generate_video" => Some(describe_video_model(data_dir, &settings)),
             "generate_image" => Some(describe_image_model(&settings)),
+            "wikipedia" => Some(crate::wikipedia::describe_for_model(data_dir)),
             "run_javascript" => Some(
                 crate::js_sandbox::JsSandboxConfig::from_runtime_settings(&settings)
                     .describe_for_model(),
@@ -177,6 +178,38 @@ pub fn definitions() -> Value {
                             "type": "string",
                             "enum": ["moderate", "strict", "off"],
                             "description": "Filtering level. Default moderate."
+                        }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "wikipedia",
+                "description": "Look up an article in an installed offline Wikipedia archive. `query` is the article title, such as \"Quantum mechanics\", not a web-style search. Optional `language` is a name or code (`en`, `German`, `eng`). Pass `start` to continue a truncated article. If nothing is installed, tell the user to download a text-only archive in Manage → Knowledge bases.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Article title to look up, for example `Quantum mechanics`."
+                        },
+                        "language": {
+                            "type": "string",
+                            "description": "Optional language name or code, such as `en`, `eng`, or `German`. When omitted, an English archive is preferred."
+                        },
+                        "start": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Character offset to start from. Default 0."
+                        },
+                        "max_chars": {
+                            "type": "integer",
+                            "minimum": 500,
+                            "maximum": 50000,
+                            "description": "Maximum characters to return. Default 8000."
                         }
                     },
                     "required": ["query"]
@@ -352,6 +385,13 @@ fn catalog_for_config(js_config: &crate::js_sandbox::JsSandboxConfig) -> Value {
                 "source": "builtin"
             },
             {
+                "name": "wikipedia",
+                "title": "Wikipedia",
+                "description": "Look up an article by title in an installed text-only Wikipedia archive.",
+                "network": false,
+                "source": "builtin"
+            },
+            {
                 "name": "run_javascript",
                 "title": "JavaScript sandbox",
                 "description": js_config.describe_for_catalog(),
@@ -390,6 +430,7 @@ pub fn is_builtin(name: &str) -> bool {
             | "calculator"
             | "fetch_url"
             | "web_search"
+            | "wikipedia"
             | "run_javascript"
             | "doc_read"
             | "generate_image"
@@ -473,6 +514,14 @@ pub async fn execute_with_context(
             Some(dir) => web_search_tool(client, dir, &parsed).await,
             None => Err(anyhow::anyhow!(
                 "web_search requires daemon data directory context"
+            )),
+        },
+        "wikipedia" => match data_dir {
+            Some(dir) => crate::wikipedia::wikipedia_tool(dir, &parsed)
+                .await
+                .map(ToolOutput::from),
+            None => Err(anyhow::anyhow!(
+                "wikipedia requires daemon data directory context"
             )),
         },
         other => simple_tool(client, data_dir, other, &parsed)
