@@ -668,6 +668,32 @@ fn import_kind(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Rewrite `[label](target)` links in a text file so targets relative to
+/// that file become document ids, which are relative to the collection.
+fn relink(document: &str, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("](") {
+        let (before, after) = rest.split_at(at + 2);
+        out.push_str(before);
+        let Some(end) = after
+            .find([')', '\n'])
+            .filter(|end| after[*end..].starts_with(')'))
+        else {
+            rest = after;
+            continue;
+        };
+        let target = &after[..end];
+        match render::resolve(document, target) {
+            Some((resolved, false)) => out.push_str(&resolved),
+            _ => out.push_str(target),
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn html_title(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let start = lower.find("<title")?;
@@ -765,7 +791,7 @@ pub fn import_documents(data_dir: &Path, request: &ImportRequest) -> anyhow::Res
                 .find_map(|line| line.strip_prefix("# "))
                 .map(|heading| heading.trim().to_owned())
                 .filter(|heading| !heading.is_empty());
-            (heading.unwrap_or(stem), text)
+            (heading.unwrap_or(stem), relink(&document, &text))
         };
         if body.trim().is_empty() {
             continue;
@@ -1062,6 +1088,17 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(source.path().join("photo.jpg"), b"\xff\xd8").unwrap();
+        std::fs::create_dir_all(source.path().join("notes/ethics")).unwrap();
+        std::fs::write(
+            source.path().join("notes/ethics/duty.md"),
+            "# Duty\n\nSee [virtue](../virtue.md), [the web](https://example.org/a) and [here](#top).\n",
+        )
+        .unwrap();
+        std::fs::write(
+            source.path().join("notes/virtue.md"),
+            "# Virtue\n\nHabit.\n",
+        )
+        .unwrap();
 
         let view = import_documents(
             data.path(),
@@ -1076,7 +1113,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(view.meta.id, "import-philosophy-notes");
-        assert_eq!(view.counts.documents, 3);
+        assert_eq!(view.counts.documents, 5);
         let found = providers(data.path());
         assert_eq!(found[0].info().backend, "import");
         let hits = found[0].search("empiricist", 5).unwrap();
@@ -1088,6 +1125,15 @@ pub(crate) mod tests {
             kant.text
         );
         assert!(found[0].read(&kant.links[0].target).unwrap().is_some());
+        let duty = found[0].read("notes/ethics/duty.md").unwrap().unwrap();
+        assert!(
+            duty.text.contains(
+                "[virtue](notes/virtue.md), [the web](https://example.org/a) and [here](#top)"
+            ),
+            "{}",
+            duty.text
+        );
+        assert!(found[0].read("notes/virtue.md").unwrap().is_some());
         assert_eq!(
             found[0].read("Reading notes").unwrap().unwrap().document,
             "notes.md"
