@@ -130,6 +130,10 @@ Rules a client enforces:
 
 - The registry address is `https`, or `http` on a loopback address for local
   testing. No credentials in the address.
+- Redirects are not followed, for the index or for pack files, and the index
+  may be at most 16 MB.
+- Ids starting `import-` are reserved for collections built on the user's
+  machine; a registry pack may not use one.
 - `file.url` is relative to the index or absolute. An absolute address must be
   on the registry's own origin or on a host the user listed as a download host.
 - `compression` is `zstd` or `none`.

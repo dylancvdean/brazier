@@ -6521,7 +6521,7 @@ async fn pack_library(
     State(state): State<AppState>,
     Query(query): Query<WikipediaLibraryQuery>,
 ) -> ApiResult<Json<knowledge::packs::PackLibrary>> {
-    let library = knowledge::packs::library(&state.http, &state.data_dir, query.refresh)
+    let library = knowledge::packs::library(&state.data_dir, query.refresh)
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(library))
@@ -6537,7 +6537,7 @@ async fn install_pack(
             Json(json!({ "job_id": job.id, "status": job.status })),
         ));
     }
-    let pack = knowledge::packs::resolve_install(&state.http, &state.data_dir, &request.id)
+    let pack = knowledge::packs::resolve_install(&state.data_dir, &request.id)
         .await
         .map_err(ApiError::bad_request)?;
     let body = enqueue_work(
@@ -6579,8 +6579,16 @@ async fn update_knowledge_registry(
 /// Build a searchable pack from a folder or file on this machine.
 async fn import_knowledge(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(request): Json<knowledge::packs::ImportRequest>,
 ) -> ApiResult<Json<knowledge::packs::PackView>> {
+    // The request names a path on this machine and its text becomes readable
+    // through the knowledge tools, so a paired device may not start one.
+    if !auth.owner {
+        return Err(ApiError::forbidden(
+            "documents can only be imported from the computer that holds them",
+        ));
+    }
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || knowledge::packs::import_documents(&data_dir, &request))
         .await

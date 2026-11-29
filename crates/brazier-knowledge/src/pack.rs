@@ -637,6 +637,43 @@ fn fts_query(text: &str, joiner: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(joiner))
 }
 
+/// True when anything but whitespace, comments or `;` follows the first
+/// statement's terminating `;`.
+fn has_second_statement(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut index = 0;
+    let mut ended = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let next = bytes.get(index + 1).copied();
+        match byte {
+            b'-' if next == Some(b'-') => {
+                index = sql[index..].find('\n').map_or(bytes.len(), |at| index + at);
+                continue;
+            }
+            b'/' if next == Some(b'*') => {
+                index = sql[index + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |at| index + 2 + at + 2);
+                continue;
+            }
+            _ if byte.is_ascii_whitespace() => {}
+            b';' => ended = true,
+            _ if ended => return true,
+            b'\'' | b'"' | b'`' | b'[' => {
+                let close = if byte == b'[' { b']' } else { byte };
+                index += 1;
+                while index < bytes.len() && bytes[index] != close {
+                    index += 1;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    false
+}
+
 /// Links written `[label](target)` in a Markdown body.
 pub fn links_in(body: &str) -> Vec<Link> {
     let mut links = Vec::new();
@@ -815,6 +852,12 @@ impl KnowledgeProvider for PackProvider {
         }));
         let started = Instant::now();
         conn.progress_handler(10_000, Some(move || started.elapsed() > QUERY_TIME_LIMIT));
+        // SQLite prepares the first statement and ignores the rest, which
+        // would drop part of what was asked without saying so.
+        ensure!(
+            !has_second_statement(sql),
+            "only a single SELECT statement is allowed"
+        );
         let mut statement = conn
             .prepare(sql)
             .map_err(|error| anyhow::anyhow!("{}", query_error(&error)))?;
@@ -1099,6 +1142,17 @@ pub(crate) mod tests {
         let only = pack.entity("Q90", Some("Population")).unwrap().unwrap();
         assert_eq!(only.claims.len(), 1);
         assert_eq!(only.claims[0].value, "2102650");
+    }
+
+    #[test]
+    fn a_second_statement_is_refused_not_dropped() {
+        assert!(!has_second_statement("SELECT 1"));
+        assert!(!has_second_statement(
+            "SELECT ';' AS a, \"b;\" FROM t; -- done\n ; /* x; */"
+        ));
+        assert!(has_second_statement("SELECT 1; SELECT 2"));
+        assert!(has_second_statement("SELECT 'it''s'; SELECT 2"));
+        assert!(has_second_statement("SELECT 1 /* a */; DROP TABLE t"));
     }
 
     #[test]

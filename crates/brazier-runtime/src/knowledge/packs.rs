@@ -13,13 +13,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::render;
-use crate::active_downloads::StopFlag;
+use crate::active_downloads::{StopFlag, StopReason};
 use crate::db::Database;
-use crate::wikipedia::{fetch_text, unix_now};
+use crate::wikipedia::unix_now;
 
 /// Environment variable naming a registry when none is saved in settings.
 pub const REGISTRY_ENV: &str = "BRAZIER_KNOWLEDGE_REGISTRY";
 const REGISTRY_TTL_SECS: u64 = 12 * 60 * 60;
+const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IMPORT_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_IMPORT_FILES: usize = 50_000;
 
@@ -29,6 +30,31 @@ pub fn packs_root(data_dir: &Path) -> PathBuf {
 
 pub fn imports_root(data_dir: &Path) -> PathBuf {
     data_dir.join("knowledge").join("imports")
+}
+
+/// Ids starting `import-` are reserved for collections built on this
+/// machine, so an id names exactly one file.
+const IMPORT_PREFIX: &str = "import-";
+
+fn root_for(data_dir: &Path, id: &str) -> PathBuf {
+    if id.starts_with(IMPORT_PREFIX) {
+        imports_root(data_dir)
+    } else {
+        packs_root(data_dir)
+    }
+}
+
+/// True when `id` belongs in the other directory than `root`.
+fn root_for_is_other(root: &Path, id: &str) -> bool {
+    id.starts_with(IMPORT_PREFIX) != root.ends_with("imports")
+}
+
+fn not_an_import(id: &str) -> anyhow::Result<()> {
+    ensure!(
+        !id.starts_with(IMPORT_PREFIX),
+        "pack ids starting `{IMPORT_PREFIX}` are reserved for local imports"
+    );
+    Ok(())
 }
 
 fn pack_path(root: &Path, id: &str) -> PathBuf {
@@ -112,6 +138,44 @@ fn effective_registry(settings: &RegistrySettings) -> Option<(String, &'static s
         .map(|url| (url, "environment"))
 }
 
+/// Registry and pack addresses are checked before the request, so a redirect
+/// would carry it somewhere unchecked: none is followed.
+static DIRECT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build HTTP client")
+});
+
+async fn fetch_index(url: &str) -> anyhow::Result<String> {
+    let mut response = DIRECT
+        .get(url)
+        .timeout(std::time::Duration::from_secs(60))
+        .header(
+            "user-agent",
+            format!("brazier/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .send()
+        .await
+        .with_context(|| format!("request {url}"))?;
+    let status = response.status();
+    ensure!(status.is_success(), "{url} returned {status}");
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("read {url}"))?
+    {
+        ensure!(
+            body.len() + chunk.len() <= MAX_INDEX_BYTES,
+            "the registry index is larger than {} MB",
+            MAX_INDEX_BYTES / (1024 * 1024)
+        );
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).context("the registry index is not UTF-8")
+}
+
 fn cache_path(data_dir: &Path) -> PathBuf {
     packs_root(data_dir).join("registry-cache.json")
 }
@@ -129,12 +193,7 @@ struct LoadedIndex {
     error: Option<String>,
 }
 
-async fn load_index(
-    http: &reqwest::Client,
-    data_dir: &Path,
-    url: &str,
-    refresh: bool,
-) -> LoadedIndex {
+async fn load_index(data_dir: &Path, url: &str, refresh: bool) -> LoadedIndex {
     let cached: Option<CachedIndex> = std::fs::read(cache_path(data_dir))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -152,7 +211,7 @@ async fn load_index(
     }
     let fetched = async {
         registry::parse_registry_url(url)?;
-        let text = fetch_text(http, url).await?;
+        let text = fetch_index(url).await?;
         let index = RegistryIndex::parse(&text)?;
         Ok::<_, anyhow::Error>((text, index))
     }
@@ -238,7 +297,9 @@ fn installed_in(root: &Path) -> Vec<(PathBuf, PackMeta, PackCounts, InstalledPac
             continue;
         };
         // The file name is what tools address; a pack renamed on disk is ignored.
-        if path.file_stem().and_then(|stem| stem.to_str()) != Some(meta.id.as_str()) {
+        if path.file_stem().and_then(|stem| stem.to_str()) != Some(meta.id.as_str())
+            || root_for_is_other(root, &meta.id)
+        {
             continue;
         }
         let file = entry.metadata().ok();
@@ -270,15 +331,11 @@ fn local_view(
     }
 }
 
-pub async fn library(
-    http: &reqwest::Client,
-    data_dir: &Path,
-    refresh: bool,
-) -> anyhow::Result<PackLibrary> {
+pub async fn library(data_dir: &Path, refresh: bool) -> anyhow::Result<PackLibrary> {
     let settings = settings(data_dir);
     let registry = effective_registry(&settings);
     let loaded = match &registry {
-        Some((url, _)) => load_index(http, data_dir, url, refresh).await,
+        Some((url, _)) => load_index(data_dir, url, refresh).await,
         None => LoadedIndex {
             index: None,
             fetched_at: None,
@@ -354,17 +411,13 @@ fn check_download_url(data_dir: &Path, url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn resolve_install(
-    http: &reqwest::Client,
-    data_dir: &Path,
-    id: &str,
-) -> anyhow::Result<PackRequest> {
+pub async fn resolve_install(data_dir: &Path, id: &str) -> anyhow::Result<PackRequest> {
     ensure!(pack::valid_id(id), "`{id}` is not a pack id");
     let settings = settings(data_dir);
     let (registry_url, _) = effective_registry(&settings).context(
         "No knowledge registry is configured. Set its address in Manage → Knowledge bases.",
     )?;
-    let loaded = load_index(http, data_dir, &registry_url, false).await;
+    let loaded = load_index(data_dir, &registry_url, false).await;
     let index = match (loaded.index, loaded.error) {
         (Some(index), _) => index,
         (None, error) => bail!(
@@ -395,7 +448,6 @@ pub async fn resolve_install(
 }
 
 pub async fn download(
-    http: &reqwest::Client,
     data_dir: &Path,
     request: &PackRequest,
     job: Option<(Database, String)>,
@@ -406,6 +458,7 @@ pub async fn download(
         "`{}` is not a pack id",
         request.id
     );
+    not_an_import(&request.id)?;
     check_download_url(data_dir, &request.url)?;
     let root = packs_root(data_dir);
     tokio::fs::create_dir_all(&root)
@@ -416,7 +469,7 @@ pub async fn download(
         let _ = db.start_download_job(job_id).await;
     }
     crate::download::download_external_file(
-        http,
+        &DIRECT,
         data_dir,
         "knowledge-packs",
         &request.filename(),
@@ -425,26 +478,46 @@ pub async fn download(
         Some(request.bytes),
         Some(&request.sha256),
         job.clone(),
-        cancel,
+        cancel.clone(),
     )
     .await?;
     if let Some((db, job_id)) = &job {
         let _ = db.update_download_job_message(job_id, "Unpacking").await;
     }
-    let request = request.clone();
+    let unpack_request = request.clone();
     let unpack_root = root.clone();
     let unpack_source = downloaded.clone();
-    let result =
-        tokio::task::spawn_blocking(move || unpack(&unpack_source, &unpack_root, &request))
-            .await
-            .context("unpack task failed")?;
-    let _ = tokio::fs::remove_file(&downloaded).await;
-    result
+    let unpack_stop = cancel.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        unpack(&unpack_source, &unpack_root, &unpack_request, &|| {
+            unpack_stop.as_ref().is_some_and(|stop| stop.should_stop())
+        })
+    })
+    .await
+    .context("unpack task failed")?;
+    // A pause keeps the verified download so resuming does not fetch it again.
+    let paused = cancel
+        .as_ref()
+        .is_some_and(|stop| stop.reason() == Some(StopReason::Pause));
+    if !paused {
+        let _ = tokio::fs::remove_file(&downloaded).await;
+    }
+    result?;
+    if let Some((db, job_id)) = &job {
+        db.complete_download_job(job_id, &request.sha256, request.bytes)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Decompress a download, check it is the pack the registry promised, and
 /// only then put it where providers look.
-fn unpack(downloaded: &Path, root: &Path, request: &PackRequest) -> anyhow::Result<()> {
+fn unpack(
+    downloaded: &Path,
+    root: &Path,
+    request: &PackRequest,
+    stopped: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
     let staging = root.join(format!("{}.unpacking", request.id));
     let outcome = (|| {
         let source = std::fs::File::open(downloaded).context("open downloaded pack")?;
@@ -462,6 +535,7 @@ fn unpack(downloaded: &Path, root: &Path, request: &PackRequest) -> anyhow::Resu
             if read == 0 {
                 break;
             }
+            ensure!(!stopped(), "the install was stopped");
             written += read as u64;
             // The registry states the size, so a decompression bomb stops here.
             ensure!(
@@ -490,6 +564,8 @@ fn unpack(downloaded: &Path, root: &Path, request: &PackRequest) -> anyhow::Resu
             request.id,
             request.version
         );
+        // Nothing is installed once a pause or cancel has been accepted.
+        ensure!(!stopped(), "the install was stopped");
         std::fs::rename(&staging, pack_path(root, &request.id)).context("install pack")
     })();
     if outcome.is_err() {
@@ -502,6 +578,7 @@ fn unpack(downloaded: &Path, root: &Path, request: &PackRequest) -> anyhow::Resu
 /// `brazier-pack`.
 pub fn install_local_file(data_dir: &Path, file: &Path) -> anyhow::Result<PackMeta> {
     let meta = pack::read_meta(file)?;
+    not_an_import(&meta.id)?;
     let root = packs_root(data_dir);
     std::fs::create_dir_all(&root).context("create packs directory")?;
     let staging = root.join(format!("{}.unpacking", meta.id));
@@ -512,16 +589,9 @@ pub fn install_local_file(data_dir: &Path, file: &Path) -> anyhow::Result<PackMe
 
 pub fn remove(data_dir: &Path, id: &str) -> anyhow::Result<()> {
     ensure!(pack::valid_id(id), "`{id}` is not a pack id");
-    let mut removed = false;
-    for root in [packs_root(data_dir), imports_root(data_dir)] {
-        let path = pack_path(&root, id);
-        if path.is_file() {
-            std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
-            removed = true;
-        }
-    }
-    ensure!(removed, "pack `{id}` is not installed");
-    Ok(())
+    let path = pack_path(&root_for(data_dir, id), id);
+    ensure!(path.is_file(), "pack `{id}` is not installed");
+    std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))
 }
 
 pub fn providers(data_dir: &Path) -> Vec<Box<dyn KnowledgeProvider>> {
@@ -554,6 +624,22 @@ pub struct ImportRequest {
     pub attribution: String,
     #[serde(default)]
     pub homepage: String,
+}
+
+/// The id of an imported collection. A name with no ASCII letters or digits
+/// (`読書メモ`) still gets a stable id, from a hash of the name.
+fn import_id(name: &str) -> String {
+    let slug = slug(name);
+    if !slug.is_empty() {
+        return format!("import-{slug}");
+    }
+    let digest = Sha256::digest(name.as_bytes());
+    let hex: String = digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("import-{hex}")
 }
 
 fn slug(name: &str) -> String {
@@ -620,6 +706,32 @@ fn import_kind(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Rewrite `[label](target)` links in a text file so targets relative to
+/// that file become document ids, which are relative to the collection.
+fn relink(document: &str, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("](") {
+        let (before, after) = rest.split_at(at + 2);
+        out.push_str(before);
+        let Some(end) = after
+            .find([')', '\n'])
+            .filter(|end| after[*end..].starts_with(')'))
+        else {
+            rest = after;
+            continue;
+        };
+        let target = &after[..end];
+        match render::resolve(document, target) {
+            Some((resolved, false)) => out.push_str(&resolved),
+            _ => out.push_str(target),
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn html_title(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let start = lower.find("<title")?;
@@ -637,12 +749,7 @@ fn html_title(html: &str) -> Option<String> {
 pub fn import_documents(data_dir: &Path, request: &ImportRequest) -> anyhow::Result<PackView> {
     let name = request.name.trim();
     ensure!(!name.is_empty(), "give the collection a name");
-    let slug = slug(name);
-    ensure!(
-        !slug.is_empty(),
-        "the name needs at least one letter or digit"
-    );
-    let id = format!("import-{slug}");
+    let id = import_id(name);
     let source = PathBuf::from(request.path.trim());
     ensure!(
         source.is_absolute(),
@@ -686,7 +793,17 @@ pub fn import_documents(data_dir: &Path, request: &ImportRequest) -> anyhow::Res
         ..PackMeta::default()
     };
     let destination = pack_path(&root, &id);
+    // Importing under the same name again replaces that collection. A
+    // different name that happens to share its id must not.
+    if let Ok(existing) = pack::read_meta(&destination) {
+        ensure!(
+            existing.title == name,
+            "the collection `{}` already uses the id `{id}`; remove it or choose another name",
+            existing.title
+        );
+    }
     let mut writer = PackWriter::create(&destination, &meta)?;
+    let mut added = 0usize;
     for file in &files {
         let size = std::fs::metadata(file).map_or(0, |metadata| metadata.len());
         if size == 0 || size > MAX_IMPORT_FILE_BYTES {
@@ -717,16 +834,17 @@ pub fn import_documents(data_dir: &Path, request: &ImportRequest) -> anyhow::Res
                 .find_map(|line| line.strip_prefix("# "))
                 .map(|heading| heading.trim().to_owned())
                 .filter(|heading| !heading.is_empty());
-            (heading.unwrap_or(stem), text)
+            (heading.unwrap_or(stem), relink(&document, &text))
         };
         if body.trim().is_empty() {
             continue;
         }
         writer.add_document(&document, &title, "", &body)?;
+        added += 1;
     }
-    let path = writer.finish()?;
-    let counts = pack::read_counts(&path)?;
-    ensure!(counts.documents > 0, "none of those files had any text");
+    // Checked before `finish`, which is what replaces an earlier import.
+    ensure!(added > 0, "none of those files had any text");
+    writer.finish()?;
     installed_in(&root)
         .into_iter()
         .find(|(_, meta, _, _)| meta.id == id)
@@ -866,14 +984,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn installs_a_pack_from_a_configured_registry_and_removes_it() {
         let data = tempfile::tempdir().unwrap();
-        let http = reqwest::Client::new();
-        let empty = library(&http, data.path(), false).await.unwrap();
+        let empty = library(data.path(), false).await.unwrap();
         assert!(empty.registry_url.is_none() && empty.packs.is_empty());
-        assert!(
-            resolve_install(&http, data.path(), "world-cities")
-                .await
-                .is_err()
-        );
+        assert!(resolve_install(data.path(), "world-cities").await.is_err());
 
         let url = fixture_registry(&sample_bytes(), None).await;
         save_settings(
@@ -884,26 +997,18 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let listed = library(&http, data.path(), false).await.unwrap();
+        let listed = library(data.path(), false).await.unwrap();
         assert_eq!(listed.registry_source, "settings");
         assert_eq!(listed.registry_error, None);
         assert_eq!(listed.packs.len(), 1);
         assert!(listed.packs[0].in_registry && listed.packs[0].installed.is_none());
 
-        assert!(
-            resolve_install(&http, data.path(), "missing")
-                .await
-                .is_err()
-        );
-        let request = resolve_install(&http, data.path(), "world-cities")
-            .await
-            .unwrap();
+        assert!(resolve_install(data.path(), "missing").await.is_err());
+        let request = resolve_install(data.path(), "world-cities").await.unwrap();
         assert!(request.url.ends_with("/packs/world-cities-2026.10.bkp.zst"));
-        download(&http, data.path(), &request, None, None)
-            .await
-            .unwrap();
+        download(data.path(), &request, None, None).await.unwrap();
 
-        let installed = library(&http, data.path(), false).await.unwrap();
+        let installed = library(data.path(), false).await.unwrap();
         assert_eq!(
             installed.packs[0].installed.as_ref().unwrap().version,
             "2026.10"
@@ -924,14 +1029,26 @@ pub(crate) mod tests {
             "only the pack and the cached index remain"
         );
 
-        // A queue row rewritten to point elsewhere is refused before fetching.
-        let mut elsewhere = request.clone();
-        elsewhere.url = "https://other.example/pack.bkp.zst".to_owned();
+        // A stop accepted while unpacking leaves the installed pack alone.
+        let stop = Arc::new(StopFlag::default());
+        stop.request(StopReason::Cancel);
+        let before = std::fs::read(pack_path(&packs_root(data.path()), "world-cities")).unwrap();
+        std::fs::write(pack_path(&packs_root(data.path()), "world-cities"), b"old").unwrap();
         assert!(
-            download(&http, data.path(), &elsewhere, None, None)
+            download(data.path(), &request, None, Some(stop))
                 .await
                 .is_err()
         );
+        assert_eq!(
+            std::fs::read(pack_path(&packs_root(data.path()), "world-cities")).unwrap(),
+            b"old"
+        );
+        std::fs::write(pack_path(&packs_root(data.path()), "world-cities"), before).unwrap();
+
+        // A queue row rewritten to point elsewhere is refused before fetching.
+        let mut elsewhere = request.clone();
+        elsewhere.url = "https://other.example/pack.bkp.zst".to_owned();
+        assert!(download(data.path(), &elsewhere, None, None).await.is_err());
 
         remove(data.path(), "world-cities").unwrap();
         assert!(providers(data.path()).is_empty());
@@ -941,7 +1058,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_pack_that_does_not_match_its_checksum_is_not_installed() {
         let data = tempfile::tempdir().unwrap();
-        let http = reqwest::Client::new();
         let url = fixture_registry(&sample_bytes(), Some("0".repeat(64))).await;
         save_settings(
             data.path(),
@@ -951,10 +1067,8 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let request = resolve_install(&http, data.path(), "world-cities")
-            .await
-            .unwrap();
-        let error = download(&http, data.path(), &request, None, None)
+        let request = resolve_install(data.path(), "world-cities").await.unwrap();
+        let error = download(data.path(), &request, None, None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("checksum"), "{error}");
@@ -978,9 +1092,7 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let listed = library(&reqwest::Client::new(), data.path(), true)
-            .await
-            .unwrap();
+        let listed = library(data.path(), true).await.unwrap();
         assert!(listed.registry_error.is_some());
         assert_eq!(listed.packs.len(), 1);
         assert!(!listed.packs[0].in_registry);
@@ -1020,6 +1132,17 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(source.path().join("photo.jpg"), b"\xff\xd8").unwrap();
+        std::fs::create_dir_all(source.path().join("notes/ethics")).unwrap();
+        std::fs::write(
+            source.path().join("notes/ethics/duty.md"),
+            "# Duty\n\nSee [virtue](../virtue.md), [the web](https://example.org/a) and [here](#top).\n",
+        )
+        .unwrap();
+        std::fs::write(
+            source.path().join("notes/virtue.md"),
+            "# Virtue\n\nHabit.\n",
+        )
+        .unwrap();
 
         let view = import_documents(
             data.path(),
@@ -1034,7 +1157,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(view.meta.id, "import-philosophy-notes");
-        assert_eq!(view.counts.documents, 3);
+        assert_eq!(view.counts.documents, 5);
         let found = providers(data.path());
         assert_eq!(found[0].info().backend, "import");
         let hits = found[0].search("empiricist", 5).unwrap();
@@ -1046,6 +1169,15 @@ pub(crate) mod tests {
             kant.text
         );
         assert!(found[0].read(&kant.links[0].target).unwrap().is_some());
+        let duty = found[0].read("notes/ethics/duty.md").unwrap().unwrap();
+        assert!(
+            duty.text.contains(
+                "[virtue](notes/virtue.md), [the web](https://example.org/a) and [here](#top)"
+            ),
+            "{}",
+            duty.text
+        );
+        assert!(found[0].read("notes/virtue.md").unwrap().is_some());
         assert_eq!(
             found[0].read("Reading notes").unwrap().unwrap().document,
             "notes.md"
@@ -1060,6 +1192,38 @@ pub(crate) mod tests {
             homepage: String::new(),
         };
         assert!(import_documents(data.path(), &missing).is_err());
+
+        let request = |name: &str, path: &Path| ImportRequest {
+            name: name.to_owned(),
+            path: path.display().to_string(),
+            category: String::new(),
+            license: String::new(),
+            attribution: String::new(),
+            homepage: String::new(),
+        };
+        // A name that maps to the same id belongs to another collection.
+        let clash = import_documents(data.path(), &request("Philosophy-notes", source.path()));
+        assert!(
+            clash
+                .unwrap_err()
+                .to_string()
+                .contains("already uses the id")
+        );
+        // Re-importing a folder with no text keeps the earlier import.
+        let empty = tempfile::tempdir().unwrap();
+        std::fs::write(empty.path().join("blank.md"), "  \n").unwrap();
+        assert!(import_documents(data.path(), &request("Philosophy notes", empty.path())).is_err());
+        assert_eq!(
+            providers(data.path())[0]
+                .search("empiricist", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        // A name without ASCII letters still gets an id.
+        let japanese = import_documents(data.path(), &request("読書メモ", source.path())).unwrap();
+        assert!(japanese.meta.id.starts_with("import-") && japanese.meta.id.len() == 23);
+        remove(data.path(), &japanese.meta.id).unwrap();
         remove(data.path(), "import-philosophy-notes").unwrap();
     }
 
