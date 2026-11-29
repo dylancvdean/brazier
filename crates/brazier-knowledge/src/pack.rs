@@ -115,6 +115,21 @@ pub fn valid_id(id: &str) -> bool {
         && !id.contains("..")
 }
 
+/// Ids with this prefix belong to collections built on the user's machine;
+/// a registry may not list one.
+pub const LOCAL_ID_PREFIX: &str = "import-";
+
+/// A version is part of file names, so it is held to letters, digits and
+/// `.`, `_`, `-`, `+`.
+pub fn valid_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && !version.contains("..")
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'))
+}
+
 fn valid_identifier(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes.next().is_some_and(|first| first.is_ascii_lowercase())
@@ -181,7 +196,11 @@ impl PackWriter {
             "pack id `{}` must be lowercase letters, digits, `.`, `_` or `-`",
             meta.id
         );
-        ensure!(!meta.version.trim().is_empty(), "a pack needs a version");
+        ensure!(
+            valid_version(&meta.version),
+            "pack version `{}` must be letters, digits, `.`, `_`, `-` or `+`",
+            meta.version
+        );
         ensure!(!meta.title.trim().is_empty(), "a pack needs a title");
         let building = destination.with_extension("building");
         let _ = std::fs::remove_file(&building);
