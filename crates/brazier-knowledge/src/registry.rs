@@ -8,7 +8,7 @@ use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::pack::{PackCounts, PackMeta, SPEC_VERSION, valid_id};
+use crate::pack::{LOCAL_ID_PREFIX, PackCounts, PackMeta, SPEC_VERSION, valid_id, valid_version};
 
 /// The downloadable file of one pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,7 +72,15 @@ impl RegistryIndex {
             let id = &pack.meta.id;
             ensure!(valid_id(id), "the registry lists an invalid pack id `{id}`");
             ensure!(seen.insert(id.clone()), "the registry lists `{id}` twice");
-            ensure!(!pack.meta.version.is_empty(), "`{id}` has no version");
+            ensure!(
+                !id.starts_with(LOCAL_ID_PREFIX),
+                "`{id}`: ids starting `{LOCAL_ID_PREFIX}` are reserved for local imports"
+            );
+            ensure!(
+                valid_version(&pack.meta.version),
+                "`{id}` has an invalid version `{}`",
+                pack.meta.version
+            );
             ensure!(!pack.meta.title.is_empty(), "`{id}` has no title");
             ensure!(
                 is_sha256(&pack.file.sha256) && is_sha256(&pack.file.unpacked_sha256),
@@ -192,6 +200,8 @@ mod tests {
         for (from, to) in [
             ("\"spec_version\":1", "\"spec_version\":2"),
             ("us-case-law-ca9", "../etc"),
+            ("us-case-law-ca9", "import-notes"),
+            ("2026.10", "../../2026"),
             (&"a".repeat(64), "abc"),
             ("\"bytes\":100", "\"bytes\":0"),
         ] {
