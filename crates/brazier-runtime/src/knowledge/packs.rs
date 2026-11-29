@@ -32,6 +32,31 @@ pub fn imports_root(data_dir: &Path) -> PathBuf {
     data_dir.join("knowledge").join("imports")
 }
 
+/// Ids starting `import-` are reserved for collections built on this
+/// machine, so an id names exactly one file.
+const IMPORT_PREFIX: &str = "import-";
+
+fn root_for(data_dir: &Path, id: &str) -> PathBuf {
+    if id.starts_with(IMPORT_PREFIX) {
+        imports_root(data_dir)
+    } else {
+        packs_root(data_dir)
+    }
+}
+
+/// True when `id` belongs in the other directory than `root`.
+fn root_for_is_other(root: &Path, id: &str) -> bool {
+    id.starts_with(IMPORT_PREFIX) != root.ends_with("imports")
+}
+
+fn not_an_import(id: &str) -> anyhow::Result<()> {
+    ensure!(
+        !id.starts_with(IMPORT_PREFIX),
+        "pack ids starting `{IMPORT_PREFIX}` are reserved for local imports"
+    );
+    Ok(())
+}
+
 fn pack_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{id}.{}", pack::EXTENSION))
 }
@@ -272,7 +297,9 @@ fn installed_in(root: &Path) -> Vec<(PathBuf, PackMeta, PackCounts, InstalledPac
             continue;
         };
         // The file name is what tools address; a pack renamed on disk is ignored.
-        if path.file_stem().and_then(|stem| stem.to_str()) != Some(meta.id.as_str()) {
+        if path.file_stem().and_then(|stem| stem.to_str()) != Some(meta.id.as_str())
+            || root_for_is_other(root, &meta.id)
+        {
             continue;
         }
         let file = entry.metadata().ok();
@@ -431,6 +458,7 @@ pub async fn download(
         "`{}` is not a pack id",
         request.id
     );
+    not_an_import(&request.id)?;
     check_download_url(data_dir, &request.url)?;
     let root = packs_root(data_dir);
     tokio::fs::create_dir_all(&root)
@@ -550,6 +578,7 @@ fn unpack(
 /// `brazier-pack`.
 pub fn install_local_file(data_dir: &Path, file: &Path) -> anyhow::Result<PackMeta> {
     let meta = pack::read_meta(file)?;
+    not_an_import(&meta.id)?;
     let root = packs_root(data_dir);
     std::fs::create_dir_all(&root).context("create packs directory")?;
     let staging = root.join(format!("{}.unpacking", meta.id));
@@ -560,16 +589,9 @@ pub fn install_local_file(data_dir: &Path, file: &Path) -> anyhow::Result<PackMe
 
 pub fn remove(data_dir: &Path, id: &str) -> anyhow::Result<()> {
     ensure!(pack::valid_id(id), "`{id}` is not a pack id");
-    let mut removed = false;
-    for root in [packs_root(data_dir), imports_root(data_dir)] {
-        let path = pack_path(&root, id);
-        if path.is_file() {
-            std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
-            removed = true;
-        }
-    }
-    ensure!(removed, "pack `{id}` is not installed");
-    Ok(())
+    let path = pack_path(&root_for(data_dir, id), id);
+    ensure!(path.is_file(), "pack `{id}` is not installed");
+    std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))
 }
 
 pub fn providers(data_dir: &Path) -> Vec<Box<dyn KnowledgeProvider>> {
