@@ -16,7 +16,7 @@ use quick_xml::events::Event;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::active_downloads::StopFlag;
+use crate::active_downloads::{StopFlag, StopReason};
 use crate::db::Database;
 use crate::wikipedia::{
     METALINK_HOSTS, MIRROR_HOSTS, attribute_value, fetch_text, language_name, local_name,
@@ -693,7 +693,10 @@ pub async fn download_archive(
     tokio::fs::create_dir_all(&directory)
         .await
         .context("create Kiwix directory")?;
-    let destination = archive_path(data_dir, &request.id);
+    // Fetch and index beside the installed snapshot, which stays readable
+    // until its replacement is complete.
+    let destination = directory.join(format!("{}.incoming.zim", request.id));
+    let incoming_index = directory.join(format!("{}.incoming.titles.sqlite", request.id));
     let _ = db.start_download_job(job_id).await;
     let bytes = crate::download::download_external_file(
         http,
@@ -712,8 +715,7 @@ pub async fn download_archive(
     let _ = db
         .update_download_job_message(job_id, "Indexing titles")
         .await;
-    let index = index_path(data_dir, &request.id);
-    let _ = tokio::fs::remove_file(&index).await;
+    let index = incoming_index.clone();
     let layout = family.layout;
     let archive = destination.clone();
     let metadata = tokio::task::spawn_blocking(move || -> anyhow::Result<ArchiveMetadata> {
@@ -723,7 +725,29 @@ pub async fn download_archive(
         Ok(metadata)
     })
     .await
-    .context("index task failed")??;
+    .context("index task failed")?;
+    let metadata = match metadata {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&incoming_index).await;
+            return Err(error);
+        }
+    };
+    // A stop requested while indexing must not install anything. A pause
+    // keeps the verified download so resuming does not fetch it again.
+    if let Some(reason) = cancel.reason() {
+        let _ = tokio::fs::remove_file(&incoming_index).await;
+        if reason == StopReason::Cancel {
+            let _ = tokio::fs::remove_file(&destination).await;
+        }
+        bail!("the download was stopped before it was installed");
+    }
+    tokio::fs::rename(&destination, archive_path(data_dir, &request.id))
+        .await
+        .context("install Kiwix archive")?;
+    tokio::fs::rename(&incoming_index, index_path(data_dir, &request.id))
+        .await
+        .context("install title index")?;
 
     let record = InstalledRecord {
         id: request.id.clone(),
@@ -791,7 +815,12 @@ pub async fn remove(data_dir: &Path, id: &str) -> anyhow::Result<()> {
     if !files.iter().any(|path| path.is_file()) {
         bail!("Kiwix archive `{id}` is not installed");
     }
-    for path in files.iter().chain([&index_path(data_dir, id)]) {
+    let leftovers = [
+        index_path(data_dir, id),
+        directory.join(format!("{id}.incoming.zim")),
+        directory.join(format!("{id}.incoming.titles.sqlite")),
+    ];
+    for path in files.iter().chain(&leftovers) {
         if path.is_file() {
             tokio::fs::remove_file(path)
                 .await
@@ -930,6 +959,7 @@ fn parse_catalog(xml: &str) -> anyhow::Result<Vec<CatalogEntry>> {
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut in_entry = false;
+    let mut in_person = false;
     let mut field = String::new();
     let mut draft = EntryDraft::default();
     let mut best: Vec<CatalogEntry> = Vec::new();
@@ -944,6 +974,10 @@ fn parse_catalog(xml: &str) -> anyhow::Result<Vec<CatalogEntry>> {
                 if in_entry && name == "link" {
                     capture_link(&event, &mut draft);
                 }
+                // `<author>` and `<publisher>` carry a `<name>` of their own.
+                if matches!(name.as_str(), "author" | "publisher") {
+                    in_person = true;
+                }
                 field = name;
             }
             Ok(Event::Empty(event)) => {
@@ -952,7 +986,7 @@ fn parse_catalog(xml: &str) -> anyhow::Result<Vec<CatalogEntry>> {
                 }
             }
             Ok(Event::Text(event)) => {
-                if in_entry {
+                if in_entry && !in_person {
                     let text = event.unescape().context("decode catalogue text")?;
                     match field.as_str() {
                         "title" => draft.title.push_str(&text),
@@ -966,6 +1000,9 @@ fn parse_catalog(xml: &str) -> anyhow::Result<Vec<CatalogEntry>> {
                 }
             }
             Ok(Event::End(event)) => {
+                if matches!(local_name(event.name()).as_str(), "author" | "publisher") {
+                    in_person = false;
+                }
                 if local_name(event.name()) == "entry" && in_entry {
                     if let Some(entry) = finish_entry(std::mem::take(&mut draft)) {
                         keep_best(&mut best, entry);
@@ -1120,7 +1157,8 @@ mod tests {
 
     fn entry(name: &str, flavour: &str, directory: &str, file: &str, size: u64) -> String {
         format!(
-            r#"<entry><title>T {name}</title><name>{name}</name><flavour>{flavour}</flavour>
+            r#"<entry><title>T {name}</title><name>{name}</name><author><name>Someone</name></author>
+               <publisher><name>openZIM</name></publisher><flavour>{flavour}</flavour>
             <language>eng</language><summary>S</summary><articleCount>10</articleCount>
             <link rel="http://opds-spec.org/acquisition/open-access" type="application/x-zim"
               href="https://lb.download.kiwix.org/zim/{directory}/{file}.meta4" length="{size}"/></entry>"#
