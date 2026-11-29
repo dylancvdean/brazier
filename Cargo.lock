@@ -378,6 +378,7 @@ dependencies = [
  "clap",
  "csv",
  "quick-xml 0.37.5",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

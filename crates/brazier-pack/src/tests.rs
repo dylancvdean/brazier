@@ -195,7 +195,21 @@ fn wikidata_becomes_a_filtered_graph_with_units_and_dates() {
         entity(
             "Q142",
             "France",
-            json!({ "P31": [statement("P31", json!({ "id": "Q6256" }), "wikibase-entityid")] }),
+            json!({
+                "P31": [statement("P31", json!({ "id": "Q6256" }), "wikibase-entityid")],
+                "P571": [
+                    statement("P571", json!({ "time": "+0840-00-00T00:00:00Z", "precision": 8 }), "time"),
+                    statement("P571", json!({ "time": "+0800-00-00T00:00:00Z", "precision": 7 }), "time")
+                ]
+            }),
+        ),
+        entity(
+            "Q7",
+            "Former country",
+            json!({ "P31": [{
+                "mainsnak": { "snaktype": "value", "property": "P31",
+                              "datavalue": { "value": { "id": "Q6256" }, "type": "wikibase-entityid" } },
+                "rank": "deprecated" }] }),
         ),
         entity(
             "Q90",
@@ -272,8 +286,24 @@ fn wikidata_becomes_a_filtered_graph_with_units_and_dates() {
     let countries =
         adapters::wikidata::build(&args(&dump, only.path()), &[], &["Q6256".to_owned()]).unwrap();
     let provider = open(&countries);
-    assert!(provider.entity("Q142", None).unwrap().is_some());
+    let france = provider.entity("Q142", None).unwrap().unwrap();
+    let founded: Vec<&str> = france
+        .claims
+        .iter()
+        .filter(|claim| claim.property == "P571")
+        .map(|claim| claim.value.as_str())
+        .collect();
+    assert_eq!(founded, ["840s", "around 800"]);
     assert!(provider.entity("Q90", None).unwrap().is_none());
+    assert!(
+        provider.entity("Q7", None).unwrap().is_none(),
+        "a deprecated classification does not count"
+    );
+
+    let cut = input.path().join("cut.json");
+    std::fs::write(&cut, format!("[\n{}\n", body.join("\n"))).unwrap();
+    let error = adapters::wikidata::build(&args(&cut, only.path()), &[], &[]).unwrap_err();
+    assert!(error.to_string().contains("incomplete"), "{error}");
 }
 
 #[test]

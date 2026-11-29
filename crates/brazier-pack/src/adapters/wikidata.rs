@@ -40,7 +40,10 @@ fn time_text(value: &Value) -> Option<String> {
     let text = match value["precision"].as_u64().unwrap_or(11) {
         11.. => format!("{year}-{month}-{day}"),
         10 => format!("{year}-{month}"),
-        _ => year.to_owned(),
+        9 => year.to_owned(),
+        // A decade; anything coarser is only a rough position in time.
+        8 => format!("{}0s", year.parse::<u64>().ok()? / 10),
+        _ => format!("around {year}"),
     };
     Some(if sign == "-" {
         format!("{text} BCE")
@@ -116,10 +119,17 @@ pub fn build(
                 .with_context(|| format!("open {}", args.input.display()))?,
         ))
     };
+    // A dump is one JSON array; one cut short has no closing bracket.
+    let (mut opened, mut closed) = (false, false);
     for (number, line) in input.lines().enumerate() {
         let line = line?;
         let line = line.trim().trim_end_matches(',');
-        if line.len() < 2 || line == "[" || line == "]" {
+        match line {
+            "[" => opened = true,
+            "]" => closed = true,
+            _ => {}
+        }
+        if line.len() < 2 {
             continue;
         }
         let entity: Value =
@@ -143,9 +153,10 @@ pub fn build(
                 .and_then(Value::as_array)
                 .is_some_and(|statements| {
                     statements.iter().any(|statement| {
-                        statement["mainsnak"]["datavalue"]["value"]["id"]
-                            .as_str()
-                            .is_some_and(|class| instance_of.contains(class))
+                        statement["rank"] != "deprecated"
+                            && statement["mainsnak"]["datavalue"]["value"]["id"]
+                                .as_str()
+                                .is_some_and(|class| instance_of.contains(class))
                     })
                 });
             if !kept {
@@ -190,6 +201,10 @@ pub fn build(
             }
         }
     }
+    anyhow::ensure!(
+        closed || !opened,
+        "the dump ends without its closing `]`; it is incomplete"
+    );
     writer.resolve_claim_units()?;
     writer.finish()
 }
