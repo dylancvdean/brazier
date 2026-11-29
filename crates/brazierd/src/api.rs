@@ -6521,7 +6521,7 @@ async fn pack_library(
     State(state): State<AppState>,
     Query(query): Query<WikipediaLibraryQuery>,
 ) -> ApiResult<Json<knowledge::packs::PackLibrary>> {
-    let library = knowledge::packs::library(&state.http, &state.data_dir, query.refresh)
+    let library = knowledge::packs::library(&state.data_dir, query.refresh)
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(library))
@@ -6537,7 +6537,7 @@ async fn install_pack(
             Json(json!({ "job_id": job.id, "status": job.status })),
         ));
     }
-    let pack = knowledge::packs::resolve_install(&state.http, &state.data_dir, &request.id)
+    let pack = knowledge::packs::resolve_install(&state.data_dir, &request.id)
         .await
         .map_err(ApiError::bad_request)?;
     let body = enqueue_work(

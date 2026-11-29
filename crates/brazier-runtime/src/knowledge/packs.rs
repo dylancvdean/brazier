@@ -15,11 +15,12 @@ use sha2::{Digest, Sha256};
 use super::render;
 use crate::active_downloads::StopFlag;
 use crate::db::Database;
-use crate::wikipedia::{fetch_text, unix_now};
+use crate::wikipedia::unix_now;
 
 /// Environment variable naming a registry when none is saved in settings.
 pub const REGISTRY_ENV: &str = "BRAZIER_KNOWLEDGE_REGISTRY";
 const REGISTRY_TTL_SECS: u64 = 12 * 60 * 60;
+const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IMPORT_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_IMPORT_FILES: usize = 50_000;
 
@@ -112,6 +113,44 @@ fn effective_registry(settings: &RegistrySettings) -> Option<(String, &'static s
         .map(|url| (url, "environment"))
 }
 
+/// Registry and pack addresses are checked before the request, so a redirect
+/// would carry it somewhere unchecked: none is followed.
+static DIRECT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build HTTP client")
+});
+
+async fn fetch_index(url: &str) -> anyhow::Result<String> {
+    let mut response = DIRECT
+        .get(url)
+        .timeout(std::time::Duration::from_secs(60))
+        .header(
+            "user-agent",
+            format!("brazier/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .send()
+        .await
+        .with_context(|| format!("request {url}"))?;
+    let status = response.status();
+    ensure!(status.is_success(), "{url} returned {status}");
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("read {url}"))?
+    {
+        ensure!(
+            body.len() + chunk.len() <= MAX_INDEX_BYTES,
+            "the registry index is larger than {} MB",
+            MAX_INDEX_BYTES / (1024 * 1024)
+        );
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).context("the registry index is not UTF-8")
+}
+
 fn cache_path(data_dir: &Path) -> PathBuf {
     packs_root(data_dir).join("registry-cache.json")
 }
@@ -129,12 +168,7 @@ struct LoadedIndex {
     error: Option<String>,
 }
 
-async fn load_index(
-    http: &reqwest::Client,
-    data_dir: &Path,
-    url: &str,
-    refresh: bool,
-) -> LoadedIndex {
+async fn load_index(data_dir: &Path, url: &str, refresh: bool) -> LoadedIndex {
     let cached: Option<CachedIndex> = std::fs::read(cache_path(data_dir))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -152,7 +186,7 @@ async fn load_index(
     }
     let fetched = async {
         registry::parse_registry_url(url)?;
-        let text = fetch_text(http, url).await?;
+        let text = fetch_index(url).await?;
         let index = RegistryIndex::parse(&text)?;
         Ok::<_, anyhow::Error>((text, index))
     }
@@ -270,15 +304,11 @@ fn local_view(
     }
 }
 
-pub async fn library(
-    http: &reqwest::Client,
-    data_dir: &Path,
-    refresh: bool,
-) -> anyhow::Result<PackLibrary> {
+pub async fn library(data_dir: &Path, refresh: bool) -> anyhow::Result<PackLibrary> {
     let settings = settings(data_dir);
     let registry = effective_registry(&settings);
     let loaded = match &registry {
-        Some((url, _)) => load_index(http, data_dir, url, refresh).await,
+        Some((url, _)) => load_index(data_dir, url, refresh).await,
         None => LoadedIndex {
             index: None,
             fetched_at: None,
@@ -354,17 +384,13 @@ fn check_download_url(data_dir: &Path, url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn resolve_install(
-    http: &reqwest::Client,
-    data_dir: &Path,
-    id: &str,
-) -> anyhow::Result<PackRequest> {
+pub async fn resolve_install(data_dir: &Path, id: &str) -> anyhow::Result<PackRequest> {
     ensure!(pack::valid_id(id), "`{id}` is not a pack id");
     let settings = settings(data_dir);
     let (registry_url, _) = effective_registry(&settings).context(
         "No knowledge registry is configured. Set its address in Manage → Knowledge bases.",
     )?;
-    let loaded = load_index(http, data_dir, &registry_url, false).await;
+    let loaded = load_index(data_dir, &registry_url, false).await;
     let index = match (loaded.index, loaded.error) {
         (Some(index), _) => index,
         (None, error) => bail!(
@@ -395,7 +421,6 @@ pub async fn resolve_install(
 }
 
 pub async fn download(
-    http: &reqwest::Client,
     data_dir: &Path,
     request: &PackRequest,
     job: Option<(Database, String)>,
@@ -416,7 +441,7 @@ pub async fn download(
         let _ = db.start_download_job(job_id).await;
     }
     crate::download::download_external_file(
-        http,
+        &DIRECT,
         data_dir,
         "knowledge-packs",
         &request.filename(),
@@ -866,14 +891,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn installs_a_pack_from_a_configured_registry_and_removes_it() {
         let data = tempfile::tempdir().unwrap();
-        let http = reqwest::Client::new();
-        let empty = library(&http, data.path(), false).await.unwrap();
+        let empty = library(data.path(), false).await.unwrap();
         assert!(empty.registry_url.is_none() && empty.packs.is_empty());
-        assert!(
-            resolve_install(&http, data.path(), "world-cities")
-                .await
-                .is_err()
-        );
+        assert!(resolve_install(data.path(), "world-cities").await.is_err());
 
         let url = fixture_registry(&sample_bytes(), None).await;
         save_settings(
@@ -884,26 +904,18 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let listed = library(&http, data.path(), false).await.unwrap();
+        let listed = library(data.path(), false).await.unwrap();
         assert_eq!(listed.registry_source, "settings");
         assert_eq!(listed.registry_error, None);
         assert_eq!(listed.packs.len(), 1);
         assert!(listed.packs[0].in_registry && listed.packs[0].installed.is_none());
 
-        assert!(
-            resolve_install(&http, data.path(), "missing")
-                .await
-                .is_err()
-        );
-        let request = resolve_install(&http, data.path(), "world-cities")
-            .await
-            .unwrap();
+        assert!(resolve_install(data.path(), "missing").await.is_err());
+        let request = resolve_install(data.path(), "world-cities").await.unwrap();
         assert!(request.url.ends_with("/packs/world-cities-2026.10.bkp.zst"));
-        download(&http, data.path(), &request, None, None)
-            .await
-            .unwrap();
+        download(data.path(), &request, None, None).await.unwrap();
 
-        let installed = library(&http, data.path(), false).await.unwrap();
+        let installed = library(data.path(), false).await.unwrap();
         assert_eq!(
             installed.packs[0].installed.as_ref().unwrap().version,
             "2026.10"
@@ -927,11 +939,7 @@ pub(crate) mod tests {
         // A queue row rewritten to point elsewhere is refused before fetching.
         let mut elsewhere = request.clone();
         elsewhere.url = "https://other.example/pack.bkp.zst".to_owned();
-        assert!(
-            download(&http, data.path(), &elsewhere, None, None)
-                .await
-                .is_err()
-        );
+        assert!(download(data.path(), &elsewhere, None, None).await.is_err());
 
         remove(data.path(), "world-cities").unwrap();
         assert!(providers(data.path()).is_empty());
@@ -941,7 +949,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_pack_that_does_not_match_its_checksum_is_not_installed() {
         let data = tempfile::tempdir().unwrap();
-        let http = reqwest::Client::new();
         let url = fixture_registry(&sample_bytes(), Some("0".repeat(64))).await;
         save_settings(
             data.path(),
@@ -951,10 +958,8 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let request = resolve_install(&http, data.path(), "world-cities")
-            .await
-            .unwrap();
-        let error = download(&http, data.path(), &request, None, None)
+        let request = resolve_install(data.path(), "world-cities").await.unwrap();
+        let error = download(data.path(), &request, None, None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("checksum"), "{error}");
@@ -978,9 +983,7 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let listed = library(&reqwest::Client::new(), data.path(), true)
-            .await
-            .unwrap();
+        let listed = library(data.path(), true).await.unwrap();
         assert!(listed.registry_error.is_some());
         assert_eq!(listed.packs.len(), 1);
         assert!(!listed.packs[0].in_registry);

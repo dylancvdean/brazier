@@ -78,7 +78,6 @@ pub async fn install(
         }
         InstallRequest::Pack(request) => {
             packs::download(
-                http,
                 data_dir,
                 request,
                 Some((db.clone(), job_id.to_owned())),
