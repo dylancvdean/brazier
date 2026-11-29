@@ -1,7 +1,7 @@
 //! Each adapter against a small sample in the upstream format, then the
 //! publish and index steps a registry is made from.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use brazier_knowledge::KnowledgeProvider;
 use brazier_knowledge::pack::PackProvider;
@@ -32,7 +32,7 @@ fn args(input: &Path, out: &Path) -> BuildArgs {
     }
 }
 
-fn open(path: &PathBuf) -> PackProvider {
+fn open(path: &Path) -> PackProvider {
     PackProvider::open(path, "pack").unwrap()
 }
 

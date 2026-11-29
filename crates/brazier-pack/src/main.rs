@@ -28,7 +28,7 @@ enum Command {
     /// Build a pack from upstream files.
     Build {
         #[command(subcommand)]
-        source: Source,
+        source: Box<Source>,
     },
     /// Compress a pack and write its registry entry next to it.
     Publish(publish::PublishArgs),
@@ -146,7 +146,7 @@ impl BuildArgs {
 fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Build { source } => {
-            let path = match source {
+            let path = match *source {
                 Source::Geonames(args) => adapters::geonames::build(&args)?,
                 Source::Rfc(args) => adapters::rfc::build(&args)?,
                 Source::Wikidata {
