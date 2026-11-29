@@ -1069,6 +1069,78 @@ export async function removeKiwixSource(id: string): Promise<void> {
   })
 }
 
+/** A Brazier knowledge pack: documents, tables and facts in one file. */
+export type KnowledgePack = {
+  id: string
+  version: string
+  title: string
+  summary: string
+  category: string
+  /** Shared by the partitions of one large collection. */
+  group: string
+  partition_kind: string
+  partition: string
+  language: string
+  snapshot: string
+  license: string
+  license_url: string
+  attribution: string
+  homepage: string
+  documents: number
+  tables: number
+  entities: number
+  download_bytes: number
+  size_bytes: number
+  in_registry: boolean
+  installed: { version: string; snapshot: string; bytes: number; installed_at: number } | null
+}
+
+export type KnowledgePackLibrary = {
+  registry_url: string | null
+  /** `settings`, `environment`, or empty when no registry is configured. */
+  registry_source: string
+  download_hosts: string[]
+  packs: KnowledgePack[]
+  imports: KnowledgePack[]
+  fetched_at: number | null
+  registry_error: string | null
+}
+
+export function fetchKnowledgePacks(refresh = false): Promise<KnowledgePackLibrary> {
+  const query = refresh ? '?refresh=true' : ''
+  return request(`/api/v1/knowledge/packs${query}`)
+}
+
+export function installKnowledgePack(id: string): Promise<{ job_id: string; status: string }> {
+  return request('/api/v1/knowledge/packs/install', {
+    method: 'POST',
+    body: JSON.stringify({ id })
+  })
+}
+
+export async function removeKnowledgePack(id: string): Promise<void> {
+  await request(`/api/v1/knowledge/packs/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export function saveKnowledgeRegistry(
+  url: string,
+  downloadHosts: readonly string[]
+): Promise<{ url: string | null; download_hosts: string[] }> {
+  return request('/api/v1/knowledge/registry', {
+    method: 'PUT',
+    body: JSON.stringify({ url: url.trim() || null, download_hosts: downloadHosts })
+  })
+}
+
+/** Make a folder or file on the daemon's machine searchable. */
+export function importKnowledgeDocuments(input: {
+  name: string
+  path: string
+  license?: string
+}): Promise<KnowledgePack> {
+  return request('/api/v1/knowledge/imports', { method: 'POST', body: JSON.stringify(input) })
+}
+
 /** Cancel a source build represented by a row in the shared activity tray. */
 export async function cancelBuildJob(jobId: string): Promise<void> {
   await request('/api/v1/runtimes/build/cancel-job', {
