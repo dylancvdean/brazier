@@ -59,6 +59,9 @@ pub fn definitions_for(data_dir: &std::path::Path) -> Value {
             "generate_video" => Some(describe_video_model(data_dir, &settings)),
             "generate_image" => Some(describe_image_model(&settings)),
             "wikipedia" => Some(crate::wikipedia::describe_for_model(data_dir)),
+            "knowledge_search" | "knowledge_read" => {
+                Some(crate::knowledge::describe_for_model(data_dir))
+            }
             "run_javascript" => Some(
                 crate::js_sandbox::JsSandboxConfig::from_runtime_settings(&settings)
                     .describe_for_model(),
@@ -181,6 +184,40 @@ pub fn definitions() -> Value {
                         }
                     },
                     "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "knowledge_search",
+                "description": "Search the offline knowledge sources installed on this machine (Kiwix archives such as Wiktionary, Stack Exchange or ArchWiki, and Brazier knowledge packs). Matches words in document titles; it is not a web search. Results name the source, its snapshot date and licence, and a `document` id to open with knowledge_read. Cite the source and snapshot date when you use a result.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                    "query": { "type": "string", "description": "Words to look for in document titles, for example `pacman mirror`." },
+                    "source": { "type": "string", "description": "Optional source id to search only that source." },
+                    "category": { "type": "string", "enum": ["general", "technical", "scientific", "legal", "literature"], "description": "Optional category to search only those sources." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 25 }
+                },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "knowledge_read",
+                "description": "Read one document from an installed offline knowledge source. `document` is an id from knowledge_search or a link target from a document already read. Links come back as [label](target); a target without http is another document in the same source. Pass `start` to continue a truncated document. Cite the source and snapshot date shown at the top.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                    "document": { "type": "string", "description": "Document id or link target." },
+                    "source": { "type": "string", "description": "Source id the document belongs to." },
+                    "start": { "type": "integer", "minimum": 0, "description": "Character offset to continue from." },
+                    "max_chars": { "type": "integer", "minimum": 500, "maximum": 50000 }
+                },
+                    "required": ["document"]
                 }
             }
         },
@@ -392,6 +429,20 @@ fn catalog_for_config(js_config: &crate::js_sandbox::JsSandboxConfig) -> Value {
                 "source": "builtin"
             },
             {
+                "name": "knowledge_search",
+                "title": "Knowledge search",
+                "description": "Search document titles in the offline knowledge sources installed on this machine.",
+                "network": false,
+                "source": "builtin"
+            },
+            {
+                "name": "knowledge_read",
+                "title": "Knowledge reader",
+                "description": "Read a document from an offline knowledge source, with links, source and snapshot date.",
+                "network": false,
+                "source": "builtin"
+            },
+            {
                 "name": "run_javascript",
                 "title": "JavaScript sandbox",
                 "description": js_config.describe_for_catalog(),
@@ -431,6 +482,8 @@ pub fn is_builtin(name: &str) -> bool {
             | "fetch_url"
             | "web_search"
             | "wikipedia"
+            | "knowledge_search"
+            | "knowledge_read"
             | "run_javascript"
             | "doc_read"
             | "generate_image"
@@ -522,6 +575,17 @@ pub async fn execute_with_context(
                 .map(ToolOutput::from),
             None => Err(anyhow::anyhow!(
                 "wikipedia requires daemon data directory context"
+            )),
+        },
+        "knowledge_search" | "knowledge_read" => match data_dir {
+            Some(dir) if name == "knowledge_search" => crate::knowledge::search_tool(dir, &parsed)
+                .await
+                .map(ToolOutput::from),
+            Some(dir) => crate::knowledge::read_tool(dir, &parsed)
+                .await
+                .map(ToolOutput::from),
+            None => Err(anyhow::anyhow!(
+                "{name} requires daemon data directory context"
             )),
         },
         other => simple_tool(client, data_dir, other, &parsed)

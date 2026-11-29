@@ -70,6 +70,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec { name: "request_permission", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "spawn_subagent", risk: ToolRiskLevel::Execute, executes: false, needs_workspace: false },
     ToolSpec { name: "wikipedia", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
+    ToolSpec { name: "knowledge_search", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
+    ToolSpec { name: "knowledge_read", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     // Power tools: the optional "Powerful" mode surface. They run as host
     // actions (see `is_host_tool`), so approvals gate them.
     ToolSpec { name: "web_search", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: false },
@@ -588,6 +590,14 @@ fn summarize(
             };
             format!("Spawn subagent(s) {where_}: {preview}")
         }
+        "knowledge_search" => format!(
+            "Search offline knowledge for `{}`",
+            argument_str(arguments, "query").unwrap_or("(no query)")
+        ),
+        "knowledge_read" => format!(
+            "Read offline document `{}`",
+            argument_str(arguments, "document").unwrap_or("(no document)")
+        ),
         "wikipedia" => format!(
             "Look up Wikipedia article `{}`",
             argument_str(arguments, "query").unwrap_or("(no title)")

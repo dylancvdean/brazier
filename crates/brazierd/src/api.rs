@@ -41,7 +41,7 @@ use crate::{
     engine::{Engine, StreamEvent},
     fork_hints::{self, ModelLoadError, RuntimeForkHint},
     hf::{self, SearchQuery},
-    hf_auth, llama, mcp, media, model_bindings, model_settings, models_store,
+    hf_auth, knowledge, llama, mcp, media, model_bindings, model_settings, models_store,
     progress::ProgressEvent,
     recommendations, remote, runtimes, sdcpp, sdcpp_arch, sdcpp_catalog, streaming_asr, support,
     tool_registry, toolchain_hints,
@@ -545,6 +545,15 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         )
         .route("/api/v1/agent/workspace", post(validate_agent_workspace))
         .route("/api/v1/tools", get(list_tools))
+        .route("/api/v1/knowledge/sources", get(knowledge_sources))
+        .route("/api/v1/knowledge/search", post(knowledge_search))
+        .route("/api/v1/knowledge/read", post(knowledge_read))
+        .route("/api/v1/knowledge/kiwix", get(kiwix_library))
+        .route(
+            "/api/v1/knowledge/kiwix/install",
+            post(install_kiwix_archive),
+        )
+        .route("/api/v1/knowledge/kiwix/{id}", delete(remove_kiwix_archive))
         .route("/api/v1/knowledge/wikipedia", get(wikipedia_library))
         .route(
             "/api/v1/knowledge/wikipedia/install",
@@ -1205,7 +1214,7 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             "model_download_jobs": true,
             "model_download_queue": true,
             "model_download_cancel": true,
-            "knowledge_bases": { "wikipedia": true },
+            "knowledge_bases": { "wikipedia": true, "kiwix": true, "tools": true },
             "model_trust_acknowledgement": true,
             "video_preprocess": features_pipeline.video_preprocess,
             "audio_interfaces": {
@@ -6448,6 +6457,98 @@ async fn remove_wikipedia_archive(
     Ok(Json(json!({ "removed": id })))
 }
 
+/// Installed knowledge sources with their provenance.
+async fn knowledge_sources(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let data_dir = state.data_dir.clone();
+    let sources = tokio::task::spawn_blocking(move || knowledge::sources(&data_dir))
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "sources": sources })))
+}
+
+/// The provider API over HTTP: the same search the tools run.
+async fn knowledge_search(
+    State(state): State<AppState>,
+    Json(arguments): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let text = knowledge::search_tool(&state.data_dir, &arguments)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "text": text })))
+}
+
+async fn knowledge_read(
+    State(state): State<AppState>,
+    Json(arguments): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let text = knowledge::read_tool(&state.data_dir, &arguments)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "text": text })))
+}
+
+async fn kiwix_library(
+    State(state): State<AppState>,
+    Query(query): Query<WikipediaLibraryQuery>,
+) -> ApiResult<Json<knowledge::kiwix::KiwixLibrary>> {
+    let library = knowledge::kiwix::library(&state.http, &state.data_dir, query.refresh)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(library))
+}
+
+async fn install_kiwix_archive(
+    State(state): State<AppState>,
+    Json(request): Json<WikipediaInstallRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    if let Some(job) = active_knowledge_job(&state, &request.id).await? {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "job_id": job.id, "status": job.status })),
+        ));
+    }
+    let archive = knowledge::kiwix::resolve_install(&state.http, &state.data_dir, &request.id)
+        .await
+        .map_err(ApiError::bad_request)?;
+    let body = enqueue_work(
+        &state,
+        crate::download_queue::QueuedWork::Knowledge(knowledge::InstallRequest::Kiwix(archive)),
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, body))
+}
+
+async fn remove_kiwix_archive(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if active_knowledge_job(&state, &id).await?.is_some() {
+        return Err(ApiError::conflict(
+            "that archive is still downloading; cancel it before removing it",
+        ));
+    }
+    knowledge::kiwix::remove(&state.data_dir, &id)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "removed": id })))
+}
+
+async fn active_knowledge_job(
+    state: &AppState,
+    id: &str,
+) -> ApiResult<Option<crate::db::DownloadJob>> {
+    let jobs = state
+        .db
+        .list_download_jobs(500)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(jobs.into_iter().find(|job| {
+        job.kind == "knowledge"
+            && job.repo_id == id
+            && matches!(job.status.as_str(), "pending" | "downloading" | "paused")
+    }))
+}
+
 async fn active_wikipedia_job(
     state: &AppState,
     id: &str,
@@ -8122,11 +8223,15 @@ fn agent_tool_definitions(data_dir: &std::path::Path) -> Value {
         .cloned()
         .unwrap_or_default();
     let installed = wikipedia::describe_for_model(data_dir);
+    let knowledge_sources = knowledge::describe_for_model(data_dir);
     for entry in &mut definitions {
-        if entry["name"].as_str() == Some("wikipedia")
-            && let Some(text) = entry["description"].as_str()
-        {
-            entry["description"] = json!(format!("{text} {installed}"));
+        let note = match entry["name"].as_str() {
+            Some("wikipedia") => &installed,
+            Some("knowledge_search" | "knowledge_read") => &knowledge_sources,
+            _ => continue,
+        };
+        if let Some(text) = entry["description"].as_str() {
+            entry["description"] = json!(format!("{text} {note}"));
         }
     }
     for server in mcp::enabled_servers(data_dir) {

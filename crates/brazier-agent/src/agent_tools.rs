@@ -88,6 +88,8 @@ fn label(name: &str) -> &'static str {
         "request_permission" => "Request access",
         "spawn_subagent" => "Spawn subagent",
         "wikipedia" => "Wikipedia",
+        "knowledge_search" => "Knowledge search",
+        "knowledge_read" => "Knowledge reader",
         "web_search" => "Search web",
         "web_fetch" => "Fetch URL",
         "lsp_diagnostics" => "LSP diagnostics",
@@ -624,6 +626,32 @@ fn raw_definitions() -> Vec<RawDefinition> {
             ),
         ),
         (
+            "knowledge_search",
+            "Search the offline knowledge sources installed on this machine (Kiwix archives such as Wiktionary, Stack Exchange or ArchWiki, and Brazier knowledge packs). Matches words in document titles; it is not a web search. Results name the source, its snapshot date and licence, and a `document` id to open with knowledge_read. Cite the source and snapshot date when you use a result.",
+            object(
+                json!({
+                    "query": { "type": "string", "description": "Words to look for in document titles, for example `pacman mirror`." },
+                    "source": { "type": "string", "description": "Optional source id to search only that source." },
+                    "category": { "type": "string", "enum": ["general", "technical", "scientific", "legal", "literature"], "description": "Optional category to search only those sources." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 25 }
+                }),
+                vec!["query"],
+            ),
+        ),
+        (
+            "knowledge_read",
+            "Read one document from an installed offline knowledge source. `document` is an id from knowledge_search or a link target from a document already read. Links come back as [label](target); a target without http is another document in the same source. Pass `start` to continue a truncated document. Cite the source and snapshot date shown at the top.",
+            object(
+                json!({
+                    "document": { "type": "string", "description": "Document id or link target." },
+                    "source": { "type": "string", "description": "Source id the document belongs to." },
+                    "start": { "type": "integer", "minimum": 0, "description": "Character offset to continue from." },
+                    "max_chars": { "type": "integer", "minimum": 500, "maximum": 50000 }
+                }),
+                vec!["document"],
+            ),
+        ),
+        (
             "wikipedia",
             "Look up an article in an offline Wikipedia archive installed on this machine. \
              `query` is the article title, such as \"Quantum mechanics\", not a web-style \
@@ -832,6 +860,13 @@ pub fn system_prompt_components(
         }
     };
 
+    let knowledge_line = if tool_names.iter().any(|name| name == "knowledge_search") {
+        "- Use knowledge_search and knowledge_read for facts from the offline knowledge sources \
+           installed on this machine. Search matches document titles. When you rely on a \
+           document, say which source and snapshot date it came from.\n"
+    } else {
+        ""
+    };
     let wikipedia_line = if tool_names.iter().any(|name| name == "wikipedia") {
         "- Use wikipedia for encyclopedic facts from the offline archives installed on this \
            machine. Pass the article title as query; this is a title lookup, not a full-text or \
@@ -883,6 +918,7 @@ pub fn system_prompt_components(
                    Those calls are refused and the attempt is recorded.\n\
                  - When you need access you do not have, call request_permission and explain why.\n\
                  {wikipedia_line}\
+                 {knowledge_line}\
                  {spawn_line}\
                  - Stop and summarize when the task is done: what changed, what you ran, and what \
                    is still open."
