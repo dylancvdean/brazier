@@ -8,7 +8,9 @@
 //! Nothing here needs a network connection or an embedding model: search is
 //! keyword search over a local SQLite FTS5 index.
 
+pub mod pack;
 pub mod provider;
+pub mod registry;
 pub mod title_index;
 
 pub use provider::{
