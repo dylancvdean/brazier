@@ -80,14 +80,24 @@ pub fn publish(args: &PublishArgs) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&args.out).with_context(|| format!("create {}", args.out.display()))?;
     let name = format!("{}-{}.{}.zst", meta.id, meta.version, pack::EXTENSION);
     let compressed = args.out.join(&name);
-    {
+    // Written beside the target and renamed, so a failed run leaves an
+    // already published archive as it was.
+    let partial = args.out.join(format!("{name}.partial"));
+    let written = (|| {
         let source = std::fs::File::open(&args.pack)?;
-        let target = std::fs::File::create(&compressed)
-            .with_context(|| format!("create {}", compressed.display()))?;
-        // One thread and no embedded checksum options that vary: the same
-        // pack and level always give the same bytes.
-        zstd::stream::copy_encode(source, target, args.level).context("compress pack")?;
+        let target = std::fs::File::create(&partial)
+            .with_context(|| format!("create {}", partial.display()))?;
+        // One thread and no options that vary: the same pack and level
+        // always give the same bytes.
+        zstd::stream::copy_encode(source, &target, args.level).context("compress pack")?;
+        target.sync_all().context("write compressed pack")?;
+        std::fs::rename(&partial, &compressed)
+            .with_context(|| format!("write {}", compressed.display()))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
     }
+    written?;
     let (sha256, bytes) = sha256_file(&compressed)?;
     let (unpacked_sha256, unpacked_bytes) = sha256_file(&args.pack)?;
     let url = match &args.base_url {
