@@ -701,6 +701,7 @@ fn parse_catalog(xml: &str) -> anyhow::Result<Vec<CatalogEntry>> {
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut in_entry = false;
+    let mut in_person = false;
     let mut field = String::new();
     let mut draft = EntryDraft::default();
     let mut archives = Vec::new();
@@ -715,6 +716,10 @@ fn parse_catalog(xml: &str) -> anyhow::Result<Vec<CatalogEntry>> {
                 if in_entry && name == "link" {
                     capture_link(&event, &mut draft)?;
                 }
+                // `<author>` and `<publisher>` carry a `<name>` of their own.
+                if matches!(name.as_str(), "author" | "publisher") {
+                    in_person = true;
+                }
                 field = name;
             }
             Ok(Event::Empty(event)) => {
@@ -723,7 +728,7 @@ fn parse_catalog(xml: &str) -> anyhow::Result<Vec<CatalogEntry>> {
                 }
             }
             Ok(Event::Text(event)) => {
-                if in_entry {
+                if in_entry && !in_person {
                     let text = event.unescape().context("decode catalog text")?;
                     match field.as_str() {
                         "title" => draft.title.push_str(&text),
@@ -737,6 +742,9 @@ fn parse_catalog(xml: &str) -> anyhow::Result<Vec<CatalogEntry>> {
                 }
             }
             Ok(Event::End(event)) => {
+                if matches!(local_name(event.name()).as_str(), "author" | "publisher") {
+                    in_person = false;
+                }
                 if local_name(event.name()) == "entry" && in_entry {
                     if let Some(entry) = finish_entry(draft) {
                         archives.push(entry);
@@ -1311,6 +1319,8 @@ mod tests {
     <summary>Simple English</summary>
     <language>eng</language>
     <name>wikipedia_en-simple_all</name>
+    <author><name>Wikipedia</name></author>
+    <publisher><name>openZIM</name></publisher>
     <flavour>nopic</flavour>
     <articleCount>50</articleCount>
     <link href="https://evil.example/zim/wikipedia/wikipedia_en-simple_all_nopic_2026-06.zim.meta4" length="9"/>
