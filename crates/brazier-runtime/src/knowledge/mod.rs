@@ -5,6 +5,7 @@
 //! names its source, snapshot date and licence so an answer can be cited.
 
 pub mod kiwix;
+pub mod packs;
 pub mod render;
 pub mod zim_provider;
 
@@ -30,30 +31,35 @@ const MAX_HITS: u64 = 25;
 #[serde(tag = "backend", rename_all = "kebab-case")]
 pub enum InstallRequest {
     Kiwix(kiwix::KiwixRequest),
+    Pack(packs::PackRequest),
 }
 
 impl InstallRequest {
     pub fn id(&self) -> String {
         match self {
             Self::Kiwix(request) => request.id.clone(),
+            Self::Pack(request) => request.id.clone(),
         }
     }
 
     pub fn filename(&self) -> String {
         match self {
             Self::Kiwix(request) => request.filename.clone(),
+            Self::Pack(request) => request.filename(),
         }
     }
 
     pub fn label(&self) -> String {
         match self {
             Self::Kiwix(request) => request.label(),
+            Self::Pack(request) => request.label(),
         }
     }
 
     pub fn snapshot(&self) -> String {
         match self {
             Self::Kiwix(request) => request.snapshot(),
+            Self::Pack(request) => request.snapshot.clone(),
         }
     }
 }
@@ -69,6 +75,16 @@ pub async fn install(
     match request {
         InstallRequest::Kiwix(request) => {
             kiwix::download_archive(http, data_dir, db, request, job_id, cancel).await
+        }
+        InstallRequest::Pack(request) => {
+            packs::download(
+                http,
+                data_dir,
+                request,
+                Some((db.clone(), job_id.to_owned())),
+                Some(Arc::clone(cancel)),
+            )
+            .await
         }
     }
 }
@@ -86,6 +102,7 @@ pub fn providers(data_dir: &Path) -> Vec<Box<dyn KnowledgeProvider>> {
             providers.push(Box::new(provider));
         }
     }
+    providers.extend(packs::providers(data_dir));
     providers
 }
 
