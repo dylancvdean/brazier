@@ -149,3 +149,18 @@ Rules a client enforces:
   the route for sources Brazier does not redistribute.
 - A `.bkp` file placed in `<data dir>/knowledge/packs/` and named `<id>.bkp`
   is picked up as an installed pack.
+
+## Feature flag
+
+Knowledge packs are off by default. The daemon reads `BRAZIER_KNOWLEDGE_PACKS`:
+
+| Value | Effect |
+| --- | --- |
+| unset, empty, `0`, `off` | No pack feature: no registry, installs, imports, pack tools or pack UI. |
+| `all` (or `1`, `true`, `on`) | Every pack the registry lists is offered. |
+| `geonames,rfc` | Only the named pack ids are offered; imports of the user's own files are also on. |
+
+With the flag off the `knowledge_query` and `knowledge_entity` tools are not
+offered to models, installed packs are not served, and the pack routes answer
+404 (`GET /api/v1/knowledge/packs` answers `{"enabled": false}` so clients can
+hide the section). Kiwix archives are not packs and are unaffected.

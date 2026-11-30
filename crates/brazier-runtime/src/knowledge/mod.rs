@@ -663,6 +663,7 @@ mod tests {
 
     #[tokio::test]
     async fn packs_answer_sql_and_graph_questions_with_a_citation() {
+        packs::PackFlag::set_for_process(packs::PackFlag::All);
         let dir = tempfile::tempdir().unwrap();
         let none = query_tool(dir.path(), &json!({})).await.unwrap();
         assert!(none.contains("No installed knowledge pack has tables"));

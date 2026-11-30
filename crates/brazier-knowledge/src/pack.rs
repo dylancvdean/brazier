@@ -419,6 +419,18 @@ impl PackWriter {
         Ok(())
     }
 
+    /// Replace units given as an entity id with that entity's label, for
+    /// sources such as Wikidata that name units by reference.
+    pub fn resolve_claim_units(&mut self) -> anyhow::Result<()> {
+        self.conn.execute_batch(
+            "CREATE INDEX entity_units ON claims(unit) WHERE unit != '';
+             UPDATE claims SET unit = (SELECT label FROM entities WHERE id = claims.unit)
+                 WHERE unit != '' AND unit IN (SELECT id FROM entities);
+             DROP INDEX entity_units;",
+        )?;
+        Ok(())
+    }
+
     /// Build the search indexes and move the pack into place.
     pub fn finish(mut self) -> anyhow::Result<PathBuf> {
         self.conn.flush_prepared_statement_cache();

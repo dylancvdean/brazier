@@ -102,7 +102,7 @@ export function PackSources({
   setBusyId,
   onError,
   onControl
-}: PackSourcesProps): React.JSX.Element {
+}: PackSourcesProps): React.JSX.Element | null {
   const [library, setLibrary] = useState<KnowledgePackLibrary | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [query, setQuery] = useState('')
@@ -175,6 +175,8 @@ export function PackSources({
   }
 
   const fromEnvironment = library?.registry_source === 'environment'
+
+  if (!library?.enabled) return null
 
   return (
     <div className="settings-group">

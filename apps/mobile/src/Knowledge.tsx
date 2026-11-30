@@ -69,7 +69,7 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
     ]);
     setLibrary(nextLibrary);
     setJobs(nextJobs);
-    setKiwix(nextKiwix); setPacks(nextPacks);
+    setKiwix(nextKiwix); setPacks(nextPacks?.enabled ? nextPacks : null);
   }
 
   useEffect(() => {
@@ -83,7 +83,7 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
         if (!active) return;
         setLibrary(nextLibrary);
         setJobs(nextJobs);
-        setKiwix(nextKiwix); setPacks(nextPacks);
+        setKiwix(nextKiwix); setPacks(nextPacks?.enabled ? nextPacks : null);
         setLoadError('');
       }, (cause: unknown) => {
         if (active) setLoadError(accessError(cause, hostName));

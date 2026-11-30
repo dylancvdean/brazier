@@ -18,6 +18,8 @@ use crate::db::Database;
 use crate::wikipedia::unix_now;
 
 /// Environment variable naming a registry when none is saved in settings.
+pub use brazier_protocol::knowledge_packs::PackFlag;
+
 pub const REGISTRY_ENV: &str = "BRAZIER_KNOWLEDGE_REGISTRY";
 const REGISTRY_TTL_SECS: u64 = 12 * 60 * 60;
 const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
@@ -271,6 +273,9 @@ pub struct PackView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PackLibrary {
+    /// Whether the knowledge packs feature is on for this host. When it is
+    /// not, every other field is empty.
+    pub enabled: bool,
     /// The registry in effect, if any.
     pub registry_url: Option<String>,
     /// `settings`, `environment`, or empty when no registry is configured.
@@ -332,6 +337,26 @@ fn local_view(
 }
 
 pub async fn library(data_dir: &Path, refresh: bool) -> anyhow::Result<PackLibrary> {
+    library_with(data_dir, refresh, &PackFlag::current()).await
+}
+
+pub async fn library_with(
+    data_dir: &Path,
+    refresh: bool,
+    flag: &PackFlag,
+) -> anyhow::Result<PackLibrary> {
+    if !flag.enabled() {
+        return Ok(PackLibrary {
+            enabled: false,
+            registry_url: None,
+            registry_source: String::new(),
+            download_hosts: Vec::new(),
+            packs: Vec::new(),
+            imports: Vec::new(),
+            fetched_at: None,
+            registry_error: None,
+        });
+    }
     let settings = settings(data_dir);
     let registry = effective_registry(&settings);
     let loaded = match &registry {
@@ -344,7 +369,11 @@ pub async fn library(data_dir: &Path, refresh: bool) -> anyhow::Result<PackLibra
     };
     let mut installed = installed_in(&packs_root(data_dir));
     let mut packs = Vec::new();
+    installed.retain(|(_, meta, _, _)| flag.allows(&meta.id));
     for listed in loaded.index.iter().flat_map(|index| &index.packs) {
+        if !flag.allows(&listed.meta.id) {
+            continue;
+        }
         let position = installed
             .iter()
             .position(|(_, meta, _, _)| meta.id == listed.meta.id);
@@ -359,6 +388,7 @@ pub async fn library(data_dir: &Path, refresh: bool) -> anyhow::Result<PackLibra
     }
     packs.extend(installed.into_iter().map(local_view));
     Ok(PackLibrary {
+        enabled: true,
         registry_url: registry.as_ref().map(|(url, _)| url.clone()),
         registry_source: registry.map_or("", |(_, source)| source).to_owned(),
         download_hosts: settings.download_hosts,
@@ -413,6 +443,10 @@ fn check_download_url(data_dir: &Path, url: &str) -> anyhow::Result<()> {
 
 pub async fn resolve_install(data_dir: &Path, id: &str) -> anyhow::Result<PackRequest> {
     ensure!(pack::valid_id(id), "`{id}` is not a pack id");
+    ensure!(
+        PackFlag::current().allows(id),
+        "the knowledge pack `{id}` is not enabled on this host"
+    );
     let settings = settings(data_dir);
     let (registry_url, _) = effective_registry(&settings).context(
         "No knowledge registry is configured. Set its address in Manage → Knowledge bases.",
@@ -591,12 +625,24 @@ pub fn remove(data_dir: &Path, id: &str) -> anyhow::Result<()> {
 }
 
 pub fn providers(data_dir: &Path) -> Vec<Box<dyn KnowledgeProvider>> {
+    providers_with(data_dir, &PackFlag::current())
+}
+
+/// Installed packs the flag offers. Imports are the user's own files, so
+/// they are offered whenever the feature is on at all.
+pub fn providers_with(data_dir: &Path, flag: &PackFlag) -> Vec<Box<dyn KnowledgeProvider>> {
     let mut providers: Vec<Box<dyn KnowledgeProvider>> = Vec::new();
+    if !flag.enabled() {
+        return providers;
+    }
     for (root, backend) in [
         (packs_root(data_dir), "pack"),
         (imports_root(data_dir), "import"),
     ] {
-        for (path, ..) in installed_in(&root) {
+        for (path, meta, ..) in installed_in(&root) {
+            if backend == "pack" && !flag.allows(&meta.id) {
+                continue;
+            }
             if let Ok(provider) = PackProvider::open(&path, backend) {
                 providers.push(Box::new(provider));
             }
@@ -1046,6 +1092,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn installs_a_pack_from_a_configured_registry_and_removes_it() {
+        PackFlag::set_for_process(PackFlag::All);
         let data = tempfile::tempdir().unwrap();
         let empty = library(data.path(), false).await.unwrap();
         assert!(empty.registry_url.is_none() && empty.packs.is_empty());
@@ -1079,6 +1126,28 @@ pub(crate) mod tests {
         let found = providers(data.path());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].info().backend, "pack");
+
+        // With the flag off, or naming another pack, the installed pack is
+        // neither listed nor served.
+        let other = PackFlag::parse(Some("some-other-pack"));
+        assert!(providers_with(data.path(), &PackFlag::Off).is_empty());
+        assert!(providers_with(data.path(), &other).is_empty());
+        let off = library_with(data.path(), false, &PackFlag::Off)
+            .await
+            .unwrap();
+        assert!(!off.enabled && off.packs.is_empty() && off.registry_url.is_none());
+        let narrowed = library_with(data.path(), false, &other).await.unwrap();
+        assert!(narrowed.enabled && narrowed.packs.is_empty());
+        let named = PackFlag::parse(Some("world-cities"));
+        assert_eq!(providers_with(data.path(), &named).len(), 1);
+        assert_eq!(
+            library_with(data.path(), false, &named)
+                .await
+                .unwrap()
+                .packs
+                .len(),
+            1
+        );
         assert_eq!(
             found[0]
                 .query("SELECT count(*) FROM cities", 5)
@@ -1120,6 +1189,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_pack_that_does_not_match_its_checksum_is_not_installed() {
+        PackFlag::set_for_process(PackFlag::All);
         let data = tempfile::tempdir().unwrap();
         let url = fixture_registry(&sample_bytes(), Some("0".repeat(64))).await;
         save_settings(
@@ -1140,6 +1210,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_unreachable_registry_keeps_installed_packs_listed() {
+        PackFlag::set_for_process(PackFlag::All);
         let data = tempfile::tempdir().unwrap();
         let built = data.path().join("built.bkp");
         write_sample(&built, "local-pack");
@@ -1173,6 +1244,7 @@ pub(crate) mod tests {
 
     #[test]
     fn imports_a_folder_of_the_users_documents() {
+        PackFlag::set_for_process(PackFlag::All);
         let data = tempfile::tempdir().unwrap();
         let source = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(source.path().join("entries/kant")).unwrap();

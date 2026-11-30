@@ -12,11 +12,18 @@ use crate::{
     agent_sandbox::SandboxBackendCapabilities,
 };
 use brazier_protocol::agent_types::{AgentPermissionMode, AgentSessionRecord};
+use brazier_protocol::knowledge_packs::PackFlag;
 
 /// Full catalog: JSON Schema for the model, risk metadata for the UI.
 pub fn definitions() -> Value {
+    definitions_with(&PackFlag::current())
+}
+
+/// The catalog without the tools a turned-off knowledge packs flag hides.
+pub fn definitions_with(flag: &PackFlag) -> Value {
     let entries: Vec<Value> = raw_definitions()
         .into_iter()
+        .filter(|(name, ..)| flag.allows_tool(name))
         .map(|(name, description, schema)| {
             let spec = tool_spec(name).expect("every definition has a policy spec");
             json!({
@@ -1001,7 +1008,12 @@ pub fn system_prompt(
 
 /// Names of every tool the daemon can execute.
 pub fn tool_names() -> Vec<String> {
-    TOOL_SPECS.iter().map(|spec| spec.name.to_owned()).collect()
+    let flag = PackFlag::current();
+    TOOL_SPECS
+        .iter()
+        .filter(|spec| flag.allows_tool(spec.name))
+        .map(|spec| spec.name.to_owned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -1029,8 +1041,30 @@ mod tests {
     }
 
     #[test]
+    fn knowledge_pack_tools_are_only_offered_with_the_flag() {
+        let names = |flag: &PackFlag| -> Vec<String> {
+            definitions_with(flag)["data"]
+                .as_array()
+                .expect("array")
+                .iter()
+                .map(|entry| entry["name"].as_str().expect("name").to_owned())
+                .collect()
+        };
+        let off = names(&PackFlag::Off);
+        assert!(
+            !off.iter()
+                .any(|name| name == "knowledge_query" || name == "knowledge_entity")
+        );
+        assert!(off.iter().any(|name| name == "knowledge_search"));
+        assert!(off.iter().any(|name| name == "wikipedia"));
+        let on = names(&PackFlag::parse(Some("geonames")));
+        assert!(on.iter().any(|name| name == "knowledge_query"));
+        assert!(on.iter().any(|name| name == "knowledge_entity"));
+    }
+
+    #[test]
     fn every_definition_has_a_policy_spec_and_vice_versa() {
-        let catalog = definitions();
+        let catalog = definitions_with(&PackFlag::All);
         let names: Vec<&str> = catalog["data"]
             .as_array()
             .expect("array")

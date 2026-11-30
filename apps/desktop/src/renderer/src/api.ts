@@ -261,9 +261,10 @@ export type MemoryInput = {
   source_message_id?: string | null
 }
 
-export async function listMemories(query?: string): Promise<Memory[]> {
+export async function listMemories(query?: string, limit?: number): Promise<Memory[]> {
   const parameters = new URLSearchParams()
   if (query?.trim()) parameters.set('q', query.trim())
+  if (limit != null) parameters.set('limit', String(limit))
   return (
     await request<{ data: Memory[] }>(`/api/v1/memories?${parameters.toString()}`)
   ).data
@@ -1096,6 +1097,8 @@ export type KnowledgePack = {
 }
 
 export type KnowledgePackLibrary = {
+  /** False while the host's knowledge packs feature flag is off. */
+  enabled: boolean
   registry_url: string | null
   /** `settings`, `environment`, or empty when no registry is configured. */
   registry_source: string
