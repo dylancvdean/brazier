@@ -22,10 +22,15 @@ function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
 }
 
-/** Installed sources plus the English ones, or every match for a search. */
-export function selectKiwixSources(sources: readonly KiwixSource[], query: string): KiwixSource[] {
+/** English and installed sources, every language once asked for, or every match for a search. */
+export function selectKiwixSources(
+  sources: readonly KiwixSource[],
+  query: string,
+  otherLanguages = false
+): KiwixSource[] {
   const needle = query.trim().toLowerCase()
   if (!needle) {
+    if (otherLanguages) return [...sources]
     return sources.filter((source) => source.installed != null || source.language === 'en')
   }
   return sources.filter((source) =>
@@ -55,6 +60,7 @@ export function groupKiwixSources(
         .sort(
           (left, right) =>
             left.family_label.localeCompare(right.family_label) ||
+            Number(left.language !== 'en') - Number(right.language !== 'en') ||
             kiwixSourceLabel(left).localeCompare(kiwixSourceLabel(right))
         )
     }))
@@ -85,6 +91,7 @@ export function KiwixSources({
   const [library, setLibrary] = useState<KiwixLibrary | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [query, setQuery] = useState('')
+  const [otherLanguages, setOtherLanguages] = useState(false)
 
   const load = useCallback(
     async (refresh: boolean) => {
@@ -116,9 +123,9 @@ export function KiwixSources({
     () =>
       groupKiwixSources(
         library?.categories ?? [],
-        selectKiwixSources(library?.sources ?? [], query)
+        selectKiwixSources(library?.sources ?? [], query, otherLanguages)
       ),
-    [library, query]
+    [library, query, otherLanguages]
   )
 
   async function run(id: string, action: () => Promise<unknown>): Promise<void> {
@@ -152,6 +159,14 @@ export function KiwixSources({
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
+        <button
+          type="button"
+          className="secondary-action"
+          aria-pressed={otherLanguages}
+          onClick={() => setOtherLanguages((shown) => !shown)}
+        >
+          {otherLanguages ? 'Show English only' : 'Install other languages'}
+        </button>
         <button
           type="button"
           className="secondary-action"
