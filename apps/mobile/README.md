@@ -134,14 +134,56 @@ bash apps/mobile/scripts/smoke-ios.sh <simulator-udid> <path-to-Brazier.app>
 ## Models on this device
 
 **This device** sits next to the paired hosts in Settings and works with no
-host paired. Its chats are text only: tools, web access, Agent, video and
-voice need a host and are not shown. **Generate** makes images on the phone. Conversations are saved in the app's
+host paired. Its chats are text; Agent, video and voice need a host and are
+not shown. **Generate** makes images on the phone. Conversations are saved in the app's
 documents on the phone, and so are the models.
 
-Open **Models** to add one: type a Hugging Face repository as `owner/name`,
-choose **List files**, and download a GGUF file. The screen shows each file's
-size and the free space, and lists what is stored with a **Delete** action.
-Only public repositories work; there is no search.
+Open **Models** to add one. **Recommended** lists models chosen for the
+phone: only ones a runtime on it can load, ordered by quality among those that
+fit its memory, with one best pick for chat and one for images, each with its
+size and what it is good at. **Search Hugging Face** finds others: results are
+limited to formats the phone can run (GGUF chat models, MLX repositories on
+iOS, image checkpoints), can be sorted by downloads, trend, likes or date, and
+page with **Show more results**. Tap a result to see its files with their
+quantisation, size and whether each fits the phone's memory and free space,
+and download one. Typing `owner/name` or pasting a huggingface.co link opens
+that repository directly. The screen also lists what is stored, with a
+**Delete** action. Only public, ungated repositories work.
+
+The recommendations are the catalogue in `src/local/catalogue.ts`. After
+changing it, run `pnpm --filter @brazier/mobile catalogue:verify`, which checks
+each entry against Hugging Face: the repository is public, the file exists,
+the size matches, and a GGUF's architecture is one the bundled llama.cpp loads.
+
+### Tools on this device
+
+A GGUF model chatting on this device can call three tools that run on the
+phone, with no host involved (`src/local/tools.ts`):
+
+- **Web search** asks DuckDuckGo's HTML endpoint, which needs no account or
+  API key, and falls back to its lite endpoint. DuckDuckGo limits how often one
+  network may search; the tool then reports that instead of results.
+- **Web fetch** reads one public page and returns its readable text: the
+  article or main part, without scripts, styles and navigation. It reads at
+  most 512 KB, waits at most 15 seconds, and returns the first 3,000 characters,
+  because a phone model's context is small. Pages are requested over `https`
+  only (an `http` address is upgraded) and only from public names: loopback,
+  private, link-local and other reserved addresses, local-network names and
+  URLs with credentials are refused. Redirects are followed by the tool, at
+  most five, and each address is checked before it is contacted. A public name
+  that resolves to a private address is not detected.
+- **Current time** reads the phone's clock.
+
+The tools menu in the composer turns each one on or off; the choice is kept
+apart from the host tools of the same name. With every tool off, nothing but
+the model runs. A search query or page address leaves the phone only when the
+model calls a tool. Tool calls and results show in the conversation and are
+saved with it, as with a host. A reply makes at most three rounds of calls,
+and results from earlier turns are sent back to the model shortened. A page
+can contain text written to steer the model; turn the web tools off for a
+conversation that should stay on the phone.
+Apple Intelligence and MLX models chat without tools, and the menu is hidden
+for them.
 
 GGUF models run through llama.cpp (`llama.rn`, pinned to the latest stable
 release, 0.12.9), using Metal on an iPhone and the CPU in the iOS Simulator.
@@ -192,6 +234,27 @@ the library's C API, with a thin bridge per platform (`ios/BrazierSdcpp.mm`,
 loads one model and runs one job at a time; `Generator` in `src/media.ts` is
 what the Generate screen talks to, implemented by a paired host and by this
 device.
+
+## History
+
+**Generate** lists past generations under the form as a gallery by day, searchable by prompt and model. An entry
+opens with its media (**Save to Photos**, **Share**), prompt, negative prompt, model, settings and date; **Reuse
+settings** puts them back in the form and **Delete** removes the entry.
+
+- Paired host: the host records what its Generate endpoints produce (`GET /api/v1/generate/history`,
+  `DELETE /api/v1/generate/history/{id}`), so the phone lists what the desktop app and other phones generated as
+  well, and deleting an entry deletes it for all of them. The phone keeps a copy of the list
+  (`generate-history-<host>.json` in the app's documents) to show when the host cannot be reached. A host too old
+  to keep a history lists only what this phone generated on it. Media a chat model made with a tool is in its
+  conversation, not here.
+- This device: entries and their images are kept in the app's documents (`local/generate-history.json`,
+  `local/images/`); deleting an entry deletes its image.
+
+Both hold the newest 500. `src/history.ts` has the store and the host client, `src/Gallery.tsx` the gallery.
+
+The chat drawer (`src/Conversations.tsx`) lists conversations with the one written to last first, searches them
+by title and message text, and renames and deletes them (**⋯**), on a host through its conversation endpoints and
+on this device in `src/local/conversations.ts`.
 
 `src/local/engine.ts` is the interface Chat talks to; a paired host and this
 device both implement it, and each on-device runtime is a `Runtime` behind it.

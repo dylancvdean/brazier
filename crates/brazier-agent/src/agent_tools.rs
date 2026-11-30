@@ -12,11 +12,18 @@ use crate::{
     agent_sandbox::SandboxBackendCapabilities,
 };
 use brazier_protocol::agent_types::{AgentPermissionMode, AgentSessionRecord};
+use brazier_protocol::knowledge_packs::PackFlag;
 
 /// Full catalog: JSON Schema for the model, risk metadata for the UI.
 pub fn definitions() -> Value {
+    definitions_with(&PackFlag::current())
+}
+
+/// The catalog without the tools a turned-off knowledge packs flag hides.
+pub fn definitions_with(flag: &PackFlag) -> Value {
     let entries: Vec<Value> = raw_definitions()
         .into_iter()
+        .filter(|(name, ..)| flag.allows_tool(name))
         .map(|(name, description, schema)| {
             let spec = tool_spec(name).expect("every definition has a policy spec");
             json!({
@@ -90,6 +97,8 @@ fn label(name: &str) -> &'static str {
         "wikipedia" => "Wikipedia",
         "knowledge_search" => "Knowledge search",
         "knowledge_read" => "Knowledge reader",
+        "knowledge_query" => "Knowledge query",
+        "knowledge_entity" => "Knowledge graph",
         "web_search" => "Search web",
         "web_fetch" => "Fetch URL",
         "lsp_diagnostics" => "LSP diagnostics",
@@ -652,6 +661,31 @@ fn raw_definitions() -> Vec<RawDefinition> {
             ),
         ),
         (
+            "knowledge_query",
+            "Query the tables of an installed offline knowledge pack with read-only SQL (SQLite dialect), for exact figures such as populations, statistics or nutrient values. Call it without `sql` first to see the tables, columns and units. Only a single SELECT is allowed. Cite the source and snapshot date shown with the result.",
+            object(
+                json!({
+                    "source": { "type": "string", "description": "Pack id. Required when more than one pack has tables." },
+                    "sql": { "type": "string", "description": "One SELECT statement. Omit to list the tables and columns." },
+                    "max_rows": { "type": "integer", "minimum": 1, "maximum": 500 }
+                }),
+                vec![],
+            ),
+        ),
+        (
+            "knowledge_entity",
+            "Look up an entity in an installed offline knowledge graph: its description and facts (property, value, unit, date). Pass `query` with a name, or `id` to open a specific entity; `property` narrows the facts, for example `population`. Cite the source and snapshot date shown with the result.",
+            object(
+                json!({
+                    "query": { "type": "string", "description": "Name to look for, for example `Paris`." },
+                    "id": { "type": "string", "description": "Entity id from an earlier result." },
+                    "property": { "type": "string", "description": "Only return facts with this property id or label." },
+                    "source": { "type": "string", "description": "Optional pack id." }
+                }),
+                vec![],
+            ),
+        ),
+        (
             "wikipedia",
             "Look up an article in an offline Wikipedia archive installed on this machine. \
              `query` is the article title, such as \"Quantum mechanics\", not a web-style \
@@ -863,7 +897,9 @@ pub fn system_prompt_components(
     let knowledge_line = if tool_names.iter().any(|name| name == "knowledge_search") {
         "- Use knowledge_search and knowledge_read for facts from the offline knowledge sources \
            installed on this machine. Search matches document titles. When you rely on a \
-           document, say which source and snapshot date it came from.\n"
+           document, say which source and snapshot date it came from. For exact figures prefer \
+           knowledge_query (SQL over a pack's tables) or knowledge_entity (facts about a named \
+           thing) over recalling a number.\n"
     } else {
         ""
     };
@@ -972,7 +1008,12 @@ pub fn system_prompt(
 
 /// Names of every tool the daemon can execute.
 pub fn tool_names() -> Vec<String> {
-    TOOL_SPECS.iter().map(|spec| spec.name.to_owned()).collect()
+    let flag = PackFlag::current();
+    TOOL_SPECS
+        .iter()
+        .filter(|spec| flag.allows_tool(spec.name))
+        .map(|spec| spec.name.to_owned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -1000,8 +1041,30 @@ mod tests {
     }
 
     #[test]
+    fn knowledge_pack_tools_are_only_offered_with_the_flag() {
+        let names = |flag: &PackFlag| -> Vec<String> {
+            definitions_with(flag)["data"]
+                .as_array()
+                .expect("array")
+                .iter()
+                .map(|entry| entry["name"].as_str().expect("name").to_owned())
+                .collect()
+        };
+        let off = names(&PackFlag::Off);
+        assert!(
+            !off.iter()
+                .any(|name| name == "knowledge_query" || name == "knowledge_entity")
+        );
+        assert!(off.iter().any(|name| name == "knowledge_search"));
+        assert!(off.iter().any(|name| name == "wikipedia"));
+        let on = names(&PackFlag::parse(Some("geonames")));
+        assert!(on.iter().any(|name| name == "knowledge_query"));
+        assert!(on.iter().any(|name| name == "knowledge_entity"));
+    }
+
+    #[test]
     fn every_definition_has_a_policy_spec_and_vice_versa() {
-        let catalog = definitions();
+        let catalog = definitions_with(&PackFlag::All);
         let names: Vec<&str> = catalog["data"]
             .as_array()
             .expect("array")

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { DownloadJob, KiwixSource, WikipediaArchive } from './api.ts';
+import type { DownloadJob, KiwixSource, KnowledgePack, WikipediaArchive } from './api.ts';
 import {
-  groupKiwixSources, groupWikipediaArchives, jobForArchive, kiwixSourceLabel, selectKiwixSources, selectWikipediaArchives,
+  groupKiwixSources, groupPacks, groupWikipediaArchives, packArchiveItem, packDetail, packLabel, jobForArchive, kiwixSourceLabel, selectKiwixSources, selectWikipediaArchives,
 } from './knowledge.ts';
 
 function archive(patch: Partial<WikipediaArchive> & Pick<WikipediaArchive, 'id' | 'language' | 'variant'>): WikipediaArchive {
@@ -76,4 +76,26 @@ test('Kiwix sources show English and installed ones, grouped by category in host
   };
   assert.equal(jobForArchive([job], 'wiktionary_en_all'), null);
   assert.equal(jobForArchive([job], 'wiktionary_en_all', 'knowledge')?.id, 'j');
+});
+
+test('knowledge packs group by category, keep partitions together and flag newer versions', () => {
+  const pack = (id: string, overrides: Partial<KnowledgePack> = {}): KnowledgePack => ({
+    id, version: '2026.10', title: id, summary: '', category: 'geography', group: '', partition: '', snapshot: '2026-10-01',
+    license: 'CC BY 4.0', attribution: 'GeoNames', documents: 0, tables: 2, entities: 1, download_bytes: 1000,
+    size_bytes: 4000, in_registry: true, installed: null, ...overrides,
+  });
+  const packs = [
+    pack('caselaw-9th', { title: 'Case law', category: 'federal-law', group: 'caselaw', partition: '9th Circuit' }),
+    pack('usc', { title: 'US Code', category: 'federal-law' }),
+    pack('caselaw-2nd', { title: 'Case law', category: 'federal-law', group: 'caselaw', partition: '2nd Circuit' }),
+    pack('geonames', { installed: { version: '2026.07', snapshot: '2026-07-01', bytes: 4000 } }),
+  ];
+  const groups = groupPacks(packs, '');
+  assert.deepEqual(groups.map((group) => group.label), ['Federal law', 'Geography']);
+  assert.deepEqual(groups[0]!.packs.map(packLabel), ['Case law · 2nd Circuit', 'Case law · 9th Circuit', 'US Code']);
+  assert.deepEqual(groupPacks(packs, '9th').flatMap((group) => group.packs.map(({ id }) => id)), ['caselaw-9th']);
+  assert.equal(packDetail(packs[3]!), '2 tables · 1 entity · Licence: CC BY 4.0 · Source: GeoNames');
+  const item = packArchiveItem(packs[3]!);
+  assert.notEqual(item.installed?.filename, item.filename);
+  assert.equal(packArchiveItem(pack('local', { in_registry: false })).size_bytes, 4000);
 });

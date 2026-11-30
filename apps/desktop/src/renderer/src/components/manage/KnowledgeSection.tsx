@@ -14,6 +14,7 @@ import {
 import { useConnectionProfile } from '../../connectionProfile'
 import { ArchiveCard } from './KnowledgeArchiveCard'
 import { KiwixSources } from './KiwixSources'
+import { PackSources } from './PackSources'
 import { downloadJobsStore, useDownloadJobSettled, useDownloadJobs } from '../../downloadJobsStore'
 
 const FEATURED_LANGUAGES = [
@@ -274,6 +275,13 @@ export function KnowledgeSection({ onError }: KnowledgeSectionProps): React.JSX.
         )}
       </div>
       <KiwixSources
+        jobs={jobs}
+        busyId={busyId}
+        setBusyId={setBusyId}
+        onError={onError}
+        onControl={(action, jobId) => void control(action, jobId)}
+      />
+      <PackSources
         jobs={jobs}
         busyId={busyId}
         setBusyId={setBusyId}

@@ -72,6 +72,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec { name: "wikipedia", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "knowledge_search", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "knowledge_read", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
+    ToolSpec { name: "knowledge_query", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
+    ToolSpec { name: "knowledge_entity", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     // Power tools: the optional "Powerful" mode surface. They run as host
     // actions (see `is_host_tool`), so approvals gate them.
     ToolSpec { name: "web_search", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: false },
@@ -583,8 +585,8 @@ fn summarize(
                 })
                 .unwrap_or_else(|| "(no prompt)".to_owned());
             let trimmed = detail.trim();
-            let preview = if trimmed.len() > 80 {
-                format!("{}…", &trimmed[..80])
+            let preview = if trimmed.chars().count() > 80 {
+                format!("{}…", trimmed.chars().take(80).collect::<String>())
             } else {
                 trimmed.to_owned()
             };
@@ -597,6 +599,16 @@ fn summarize(
         "knowledge_read" => format!(
             "Read offline document `{}`",
             argument_str(arguments, "document").unwrap_or("(no document)")
+        ),
+        "knowledge_query" => match argument_str(arguments, "sql") {
+            Some(sql) => format!("Query offline knowledge: `{sql}`"),
+            None => "List offline knowledge tables".to_owned(),
+        },
+        "knowledge_entity" => format!(
+            "Look up offline facts about `{}`",
+            argument_str(arguments, "query")
+                .or_else(|| argument_str(arguments, "id"))
+                .unwrap_or("(nothing)")
         ),
         "wikipedia" => format!(
             "Look up Wikipedia article `{}`",
@@ -948,6 +960,31 @@ mod tests {
                             }])
                         )
                     )
+                );
+            }
+            other => panic!("expected approval, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_long_non_ascii_subagent_prompt_is_summarized_without_panicking() {
+        let backend = backend();
+        // Byte 80 falls inside a multi-byte character.
+        let prompt = "日".repeat(100);
+        let arguments = json!({ "prompt": prompt });
+        let request = base(
+            "spawn_subagent",
+            &arguments,
+            Path::new("/ws"),
+            &backend,
+            Path::new("/data"),
+            &[],
+        );
+        match decide(&request) {
+            PolicyDecision::RequireApproval { summary, .. } => {
+                assert!(
+                    summary.ends_with(&format!("{}…", "日".repeat(80))),
+                    "{summary}"
                 );
             }
             other => panic!("expected approval, got {other:?}"),

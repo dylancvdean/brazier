@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import { Alert, ScrollView, Text, TextInput, View } from 'react-native';
 import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
-import { DaemonError, type DownloadJob, type KiwixLibrary, type WikipediaArchive, type WikipediaLibrary } from './api.ts';
+import { DaemonError, type DownloadJob, type KiwixLibrary, type KnowledgePack, type KnowledgePackLibrary, type WikipediaArchive, type WikipediaLibrary } from './api.ts';
 import {
-  articleCount, groupKiwixSources, groupWikipediaArchives, jobForArchive, jobIsActive, kiwixSourceLabel, selectKiwixSources,
+  articleCount, groupKiwixSources, groupPacks, packArchiveItem, packDetail, packLabel, groupWikipediaArchives, jobForArchive, jobIsActive, kiwixSourceLabel, selectKiwixSources,
   selectWikipediaArchives,
 } from './knowledge.ts';
 import { formatBytes } from './local/huggingface.ts';
@@ -17,6 +17,9 @@ export type KnowledgeClient = {
   kiwixLibrary: (refresh?: boolean) => Promise<KiwixLibrary>;
   installKiwix: (id: string) => Promise<{ job_id: string; status: string }>;
   removeKiwix: (id: string) => Promise<{ removed: string }>;
+  knowledgePacks: (refresh?: boolean) => Promise<KnowledgePackLibrary>;
+  installKnowledgePack: (id: string) => Promise<{ job_id: string; status: string }>;
+  removeKnowledgePack: (id: string) => Promise<{ removed: string }>;
   downloadJobs: () => Promise<DownloadJob[]>;
   pauseDownload: (jobId: string) => Promise<unknown>;
   resumeDownload: (jobId: string) => Promise<unknown>;
@@ -51,6 +54,7 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
   const canManage = scopes?.includes('management') === true;
   const [library, setLibrary] = useState<WikipediaLibrary | null>(null);
   const [kiwix, setKiwix] = useState<KiwixLibrary | null>(null);
+  const [packs, setPacks] = useState<KnowledgePackLibrary | null>(null);
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [query, setQuery] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -59,12 +63,13 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
 
   async function load(refresh = false) {
     if (!client || !canManage) return;
-    const [nextLibrary, nextJobs, nextKiwix] = await Promise.all([
+    const [nextLibrary, nextJobs, nextKiwix, nextPacks] = await Promise.all([
       client.wikipediaLibrary(refresh), client.downloadJobs(), loadKiwix(client, refresh),
+      olderHostHasNone(client.knowledgePacks(refresh)),
     ]);
     setLibrary(nextLibrary);
     setJobs(nextJobs);
-    setKiwix(nextKiwix);
+    setKiwix(nextKiwix); setPacks(nextPacks?.enabled ? nextPacks : null);
   }
 
   useEffect(() => {
@@ -73,11 +78,12 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
     const tick = (refresh = false) => {
       void Promise.all([
         client.wikipediaLibrary(refresh), client.downloadJobs(), loadKiwix(client, refresh),
-      ]).then(([nextLibrary, nextJobs, nextKiwix]) => {
+        olderHostHasNone(client.knowledgePacks(refresh)),
+      ]).then(([nextLibrary, nextJobs, nextKiwix, nextPacks]) => {
         if (!active) return;
         setLibrary(nextLibrary);
         setJobs(nextJobs);
-        setKiwix(nextKiwix);
+        setKiwix(nextKiwix); setPacks(nextPacks?.enabled ? nextPacks : null);
         setLoadError('');
       }, (cause: unknown) => {
         if (active) setLoadError(accessError(cause, hostName));
@@ -101,6 +107,15 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
     }
   }
 
+  const packGroups = groupPacks(packs?.packs ?? [], query);
+  const imports = packs?.imports ?? [];
+  const packRow = (pack: KnowledgePack) => <ArchiveRow key={pack.id} archive={packArchiveItem(pack)} label={packLabel(pack)}
+    detail={packDetail(pack)} job={jobForArchive(jobs, pack.id, 'knowledge')} busy={busyId === pack.id}
+    onInstall={() => void run(pack.id, () => client!.installKnowledgePack(pack.id))}
+    onRemove={() => confirmRemove(packLabel(pack), () => void run(pack.id, () => client!.removeKnowledgePack(pack.id)))}
+    onPause={(jobId) => void run(pack.id, () => client!.pauseDownload(jobId))}
+    onResume={(jobId) => void run(pack.id, () => client!.resumeDownload(jobId))}
+    onCancel={(jobId) => void run(pack.id, () => client!.cancelDownload(jobId))} />;
   const kiwixGroups = groupKiwixSources(kiwix?.categories ?? [], selectKiwixSources(kiwix?.sources ?? [], query));
   const groups = groupWikipediaArchives(selectWikipediaArchives(library?.archives ?? [], query));
 
@@ -158,6 +173,23 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
             onResume={(jobId) => void run(source.id, () => client.resumeDownload(jobId))}
             onCancel={(jobId) => void run(source.id, () => client.cancelDownload(jobId))} />)}
         </View>)}
+        {packs ? <>
+          <Text style={styles.section}>Knowledge packs</Text>
+          <Text style={styles.listMeta}>
+            {packs.registry_url
+              ? 'Documents, tables and facts the model can query exactly. Results name their source, snapshot date and licence.'
+              : `No pack registry is set on ${hostName}. Set its address in Manage → Knowledge bases on the host.`}
+          </Text>
+          {packs.registry_error ? <Text style={styles.body}>{packs.registry_error}</Text> : null}
+        </> : null}
+        {packGroups.map((group) => <View key={group.key} style={styles.card}>
+          <Text style={styles.body}>{group.label}</Text>
+          {group.packs.map(packRow)}
+        </View>)}
+        {imports.length > 0 ? <View style={styles.card}>
+          <Text style={styles.body}>Imported on the host</Text>
+          {imports.map(packRow)}
+        </View> : null}
       </>}
       {actionError || loadError ? <Text accessibilityRole="alert" style={styles.error}>{actionError || loadError}</Text> : null}
     </ScrollView>
@@ -166,13 +198,19 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
 
 /** A host older than the Kiwix endpoints answers 404: show Wikipedia alone. */
 function loadKiwix(client: KnowledgeClient, refresh: boolean): Promise<KiwixLibrary | null> {
-  return client.kiwixLibrary(refresh).catch((cause: unknown) => {
+  return olderHostHasNone(client.kiwixLibrary(refresh));
+}
+
+function olderHostHasNone<T>(loading: Promise<T>): Promise<T | null> {
+  return loading.catch((cause: unknown) => {
     if (cause instanceof DaemonError && cause.status === 404) return null;
     throw cause;
   });
 }
 
-type ArchiveItem = Pick<WikipediaArchive, 'article_count' | 'size_bytes' | 'filename' | 'snapshot' | 'in_catalog' | 'installed'>;
+type ArchiveItem = Pick<WikipediaArchive, 'article_count' | 'size_bytes' | 'filename' | 'snapshot' | 'in_catalog'> & {
+  installed: Pick<NonNullable<WikipediaArchive['installed']>, 'filename' | 'snapshot' | 'bytes'> | null;
+};
 
 function confirmRemove(name: string, onRemove: () => void) {
   Alert.alert(`Remove ${name}?`, 'The archive is deleted from the host. Chat and the agent can no longer look it up.', [
