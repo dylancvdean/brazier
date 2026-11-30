@@ -168,11 +168,13 @@ export function KeyboardScreen({ children }: { children: ReactNode }) {
           });
         }
         // A hidden screen measures as empty and must not pad itself.
-        const { screenY, height: keyboard } = event.endCoordinates;
-        const screen = Dimensions.get('screen').height;
-        // With Prefer Cross-Fade Transitions iOS reports the top as 0; a floating iPad keyboard covers nothing.
-        const top = screenY || screen - keyboard;
-        const docked = keyboard > 0 && top + keyboard >= screen - 1;
+        const { screenY, height: keyboard, width } = event.endCoordinates;
+        const screen = Dimensions.get('screen');
+        // With Prefer Cross-Fade Transitions iOS reports the top as 0.
+        const top = screenY || screen.height - keyboard;
+        // A floating iPad keyboard is narrower than the display and covers nothing; a docked one spans it, even
+        // under a window that does not.
+        const docked = keyboard > 0 && width >= screen.width - 1;
         setIos(height && docked ? keyboardInset(y + height, top, 0) : 0);
       });
     });
