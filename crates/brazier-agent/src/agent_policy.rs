@@ -667,8 +667,9 @@ pub fn requested_paths(
 ) -> Vec<RequestedPath> {
     let fields: &[(&str, bool)] = match tool {
         "read" | "grep" | "find" | "ls" | "fs_read" | "doc_read" | "fs_list" | "fs_stat"
-        | "fs_search" | "fs_find" | "fs_tree"
-        | "code_symbols" | "lsp_diagnostics" => &[("path", false)],
+        | "fs_search" | "fs_find" | "fs_tree" | "code_symbols" | "lsp_diagnostics" => {
+            &[("path", false)]
+        }
         "write" | "edit" | "fs_write" | "fs_patch" | "fs_mkdir" => &[("path", true)],
         "fs_delete" => &[("path", true)],
         "fs_move" => &[("from", true), ("to", true)],

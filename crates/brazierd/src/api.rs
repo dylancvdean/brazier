@@ -8848,8 +8848,7 @@ fn validate_agent_enabled_tools(data_dir: &std::path::Path, enabled: &[String]) 
 /// Whether Simple mode offers a tool: the pi-shaped core, and the MCP tools
 /// the operator enabled, which are the counterpart of pi's extension tools.
 fn is_simple_mode_tool(name: &str) -> bool {
-    crate::agent_tools::SIMPLE_TOOLS.contains(&name)
-        || crate::agent_policy::is_mcp_tool_name(name)
+    crate::agent_tools::SIMPLE_TOOLS.contains(&name) || crate::agent_policy::is_mcp_tool_name(name)
 }
 
 /// The tool names a session gets by default for a given mode. `simple` is the
@@ -8899,10 +8898,7 @@ fn validate_agent_tools_for_runtime(
     let beyond_simple: Vec<&str> = enabled
         .iter()
         .map(String::as_str)
-        .filter(|name| {
-            !is_simple_mode_tool(name)
-                && !grandfathered.iter().any(|kept| kept == name)
-        })
+        .filter(|name| !is_simple_mode_tool(name) && !grandfathered.iter().any(|kept| kept == name))
         .collect();
     if beyond_simple.is_empty() {
         Ok(())
@@ -10622,11 +10618,30 @@ mod tests {
             .iter()
             .filter_map(|component| component["name"].as_str())
             .collect();
-        for name in ["preamble", "tool_list", "rules", "sandbox", "project_context", "cwd"] {
-            assert!(components.contains(&name), "{name} missing from {components:?}");
+        for name in [
+            "preamble",
+            "tool_list",
+            "rules",
+            "sandbox",
+            "project_context",
+            "cwd",
+        ] {
+            assert!(
+                components.contains(&name),
+                "{name} missing from {components:?}"
+            );
         }
-        for name in ["identity", "workspace", "permissions", "working_rules", "tools"] {
-            assert!(components.contains(&name), "{name} missing from {components:?}");
+        for name in [
+            "identity",
+            "workspace",
+            "permissions",
+            "working_rules",
+            "tools",
+        ] {
+            assert!(
+                components.contains(&name),
+                "{name} missing from {components:?}"
+            );
         }
 
         let (status, saved) = json_request(
@@ -12477,7 +12492,10 @@ mod tests {
         assert!(powerful_tools.iter().any(|entry| entry == "web_search"));
         // Powerful mode is a superset of Simple mode.
         for name in simple_tools {
-            assert!(powerful_tools.contains(name), "{name} missing from powerful");
+            assert!(
+                powerful_tools.contains(name),
+                "{name} missing from powerful"
+            );
         }
         assert!(powerful_tools.iter().any(|entry| entry == "git_status"));
         assert!(powerful_tools.iter().any(|entry| entry == "spawn_subagent"));

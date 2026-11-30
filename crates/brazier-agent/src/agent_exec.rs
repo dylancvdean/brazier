@@ -5348,11 +5348,16 @@ startxref
         assert_eq!(write.changed_paths, vec!["notes/todo.txt".to_owned()]);
 
         // No line numbers, as in pi.
-        let read = harness.call("read", json!({ "path": "notes/todo.txt" })).await;
+        let read = harness
+            .call("read", json!({ "path": "notes/todo.txt" }))
+            .await;
         assert_eq!(read.output, "first line\nsecond line\nthird line\n");
 
         let window = harness
-            .call("read", json!({ "path": "notes/todo.txt", "offset": 2, "limit": 1 }))
+            .call(
+                "read",
+                json!({ "path": "notes/todo.txt", "offset": 2, "limit": 1 }),
+            )
             .await;
         assert_eq!(
             window.output,
@@ -5362,7 +5367,11 @@ startxref
             .call("read", json!({ "path": "notes/todo.txt", "offset": 99 }))
             .await;
         assert!(beyond.is_error);
-        assert!(beyond.output.contains("Offset 99 is beyond end of file (4 lines total)"));
+        assert!(
+            beyond
+                .output
+                .contains("Offset 99 is beyond end of file (4 lines total)")
+        );
 
         let edit = harness
             .call(
@@ -5377,7 +5386,10 @@ startxref
             )
             .await;
         assert_eq!(edit.status, ToolExecStatus::Completed, "{}", edit.output);
-        assert_eq!(edit.output, "Successfully replaced 2 block(s) in notes/todo.txt.");
+        assert_eq!(
+            edit.output,
+            "Successfully replaced 2 block(s) in notes/todo.txt."
+        );
         assert_eq!(edit.changed_paths, vec!["notes/todo.txt".to_owned()]);
         let after = tokio::fs::read_to_string(harness.workspace.path().join("notes/todo.txt"))
             .await
@@ -5391,7 +5403,11 @@ startxref
             )
             .await;
         assert!(ambiguous.is_error);
-        assert!(ambiguous.output.contains("Found 3 occurrences of the text in notes/todo.txt."));
+        assert!(
+            ambiguous
+                .output
+                .contains("Found 3 occurrences of the text in notes/todo.txt.")
+        );
     }
 
     #[cfg(unix)]
@@ -5405,8 +5421,9 @@ startxref
         let read = harness.call("read", json!({ "path": "big.txt" })).await;
         assert!(read.output.starts_with("row 1\nrow 2\n"));
         assert!(
-            read.output
-                .ends_with("row 2000\n\n[Showing lines 1-2000 of 2501. Use offset=2001 to continue.]"),
+            read.output.ends_with(
+                "row 2000\n\n[Showing lines 1-2000 of 2501. Use offset=2001 to continue.]"
+            ),
             "{}",
             &read.output[read.output.len() - 120..]
         );
@@ -5456,7 +5473,9 @@ startxref
             (".git/config", "needle\n"),
             (".config/settings.rs", "needle = true\n"),
         ] {
-            tokio::fs::write(root.join(path), content).await.expect("write");
+            tokio::fs::write(root.join(path), content)
+                .await
+                .expect("write");
         }
 
         let grep = harness.call("grep", json!({ "pattern": "needle" })).await;
@@ -5514,7 +5533,9 @@ startxref
             ls.output,
             ".config/\n.git/\n.gitignore\nbuild/\ndebug.log\nsrc/"
         );
-        let limited = harness.call("ls", json!({ "path": "src", "limit": 2 })).await;
+        let limited = harness
+            .call("ls", json!({ "path": "src", "limit": 2 }))
+            .await;
         assert_eq!(
             limited.output,
             "deep/\nmain.rs\n\n[2 entries limit reached. Use limit=4 for more]"
@@ -5572,16 +5593,36 @@ startxref
         let pairs: [(&str, &str, Value, Value); 7] = [
             ("read", "fs_read", json!({}), json!({})),
             ("ls", "fs_list", json!({}), json!({})),
-            ("grep", "fs_search", json!({ "pattern": "x" }), json!({ "query": "x" })),
-            ("find", "fs_find", json!({ "pattern": "*" }), json!({ "pattern": "*" })),
-            ("write", "fs_write", json!({ "content": "x" }), json!({ "content": "x" })),
+            (
+                "grep",
+                "fs_search",
+                json!({ "pattern": "x" }),
+                json!({ "query": "x" }),
+            ),
+            (
+                "find",
+                "fs_find",
+                json!({ "pattern": "*" }),
+                json!({ "pattern": "*" }),
+            ),
+            (
+                "write",
+                "fs_write",
+                json!({ "content": "x" }),
+                json!({ "content": "x" }),
+            ),
             (
                 "edit",
                 "fs_patch",
                 json!({ "edits": [{ "oldText": "a", "newText": "b" }] }),
                 json!({ "old_string": "a", "new_string": "b" }),
             ),
-            ("bash", "shell_run", json!({ "command": "true" }), json!({ "command": "true" })),
+            (
+                "bash",
+                "shell_run",
+                json!({ "command": "true" }),
+                json!({ "command": "true" }),
+            ),
         ];
         let with_path = |mut arguments: Value, path: &str| {
             arguments["path"] = json!(path);
@@ -5605,13 +5646,22 @@ startxref
                 harness.workspace.path().join("link.txt"),
             )
             .expect("symlink");
-            let data_file = harness.data_dir.join("brazier.sqlite").display().to_string();
+            let data_file = harness
+                .data_dir
+                .join("brazier.sqlite")
+                .display()
+                .to_string();
 
             for (current, legacy, current_arguments, legacy_arguments) in &pairs {
                 if *current == "bash" {
                     continue; // has no path; covered below
                 }
-                for path in ["/etc/hosts", "link.txt", credential.as_str(), data_file.as_str()] {
+                for path in [
+                    "/etc/hosts",
+                    "link.txt",
+                    credential.as_str(),
+                    data_file.as_str(),
+                ] {
                     let new = harness
                         .call(current, with_path(current_arguments.clone(), path))
                         .await;
@@ -5640,7 +5690,10 @@ startxref
                         )),
                         "{current} and {legacy} ask differently for {path} in {mode:?}"
                     );
-                    assert!(!new.output.contains("classified"), "{current} read through {path}");
+                    assert!(
+                        !new.output.contains("classified"),
+                        "{current} read through {path}"
+                    );
                     assert_ne!(
                         new.status,
                         ToolExecStatus::Completed,
@@ -5673,7 +5726,11 @@ startxref
                 assert_eq!(new.status, ToolExecStatus::ApprovalRequired, "{current}");
             }
             if !matches!(*current, "read" | "ls" | "grep" | "find") {
-                assert_eq!(new.status, old.status, "{current} and {legacy}: {}", new.output);
+                assert_eq!(
+                    new.status, old.status,
+                    "{current} and {legacy}: {}",
+                    new.output
+                );
             }
             assert!(!harness.workspace.path().join("new.txt").exists());
         }
@@ -5688,8 +5745,10 @@ startxref
         assert_eq!(new.status, ToolExecStatus::ApprovalRequired);
         assert_eq!(new.status, old.status);
         assert_eq!(
-            new.approval.map(|approval| approval.elevation.requested_network_access),
-            old.approval.map(|approval| approval.elevation.requested_network_access)
+            new.approval
+                .map(|approval| approval.elevation.requested_network_access),
+            old.approval
+                .map(|approval| approval.elevation.requested_network_access)
         );
     }
 }

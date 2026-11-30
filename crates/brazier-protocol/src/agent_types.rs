@@ -624,7 +624,6 @@ mod tool_alias_tests {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1363,7 +1363,16 @@ mod tests {
         let restored = db.agent_session(&session.id).await.expect("session");
         assert_eq!(
             restored.enabled_tools.expect("selection"),
-            vec!["read", "edit", "bash", "git_status", "grep", "find", "ls", "write"]
+            vec![
+                "read",
+                "edit",
+                "bash",
+                "git_status",
+                "grep",
+                "find",
+                "ls",
+                "write"
+            ]
         );
     }
 

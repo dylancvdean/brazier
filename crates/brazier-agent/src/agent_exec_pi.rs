@@ -463,8 +463,8 @@ pub(super) async fn edit(
     let path = checked_path(context, plan, workspace, arguments, "path", true)?;
     let shown = raw_path(arguments);
     let edits = edit_list(arguments)?;
-    let mut file = secure_open_read_write(&path)
-        .with_context(|| format!("Could not edit file: {shown}"))?;
+    let mut file =
+        secure_open_read_write(&path).with_context(|| format!("Could not edit file: {shown}"))?;
     let bytes = read_bounded(file.try_clone()?, &path)?;
     let raw = String::from_utf8(bytes)
         .map_err(|_| anyhow::anyhow!("Could not edit file: {shown}. It is not UTF-8 text."))?;
@@ -1197,7 +1197,11 @@ mod tests {
         assert!(path.matches("src/a.ts"));
         assert!(path.matches("src/deep/er/a.ts"));
         assert!(!path.matches("lib/a.ts"));
-        assert!(!PathGlob::new("src/*.ts", false).unwrap().matches("src/deep/a.ts"));
+        assert!(
+            !PathGlob::new("src/*.ts", false)
+                .unwrap()
+                .matches("src/deep/a.ts")
+        );
 
         let braces = PathGlob::new("*.{rs,toml}", false).unwrap();
         assert!(braces.matches("Cargo.toml"));
@@ -1219,13 +1223,26 @@ mod tests {
         };
         let content = "alpha\nbeta\ngamma\n";
         assert_eq!(
-            apply_edits(content, &edits(&[("gamma", "GAMMA"), ("alpha", "beta2")]), "f").unwrap(),
+            apply_edits(
+                content,
+                &edits(&[("gamma", "GAMMA"), ("alpha", "beta2")]),
+                "f"
+            )
+            .unwrap(),
             "beta2\nbeta\nGAMMA\n"
         );
         let duplicate = apply_edits("x\nx\n", &edits(&[("x", "y")]), "f").unwrap_err();
-        assert!(duplicate.to_string().starts_with("Found 2 occurrences of the text in f."));
+        assert!(
+            duplicate
+                .to_string()
+                .starts_with("Found 2 occurrences of the text in f.")
+        );
         let missing = apply_edits(content, &edits(&[("delta", "y")]), "f").unwrap_err();
-        assert!(missing.to_string().starts_with("Could not find the exact text in f."));
+        assert!(
+            missing
+                .to_string()
+                .starts_with("Could not find the exact text in f.")
+        );
         let overlap = apply_edits(
             content,
             &edits(&[("alpha\nbeta", "a"), ("beta\ngamma", "b")]),
@@ -1237,8 +1254,12 @@ mod tests {
         assert!(unchanged.to_string().starts_with("No changes made to f."));
         // Typographic quotes and trailing spaces in the file do not defeat a match.
         assert_eq!(
-            apply_edits("say \u{201c}hi\u{201d}  \nend\n", &edits(&[("say \"hi\"\n", "bye\n")]), "f")
-                .unwrap(),
+            apply_edits(
+                "say \u{201c}hi\u{201d}  \nend\n",
+                &edits(&[("say \"hi\"\n", "bye\n")]),
+                "f"
+            )
+            .unwrap(),
             "bye\nend\n"
         );
     }

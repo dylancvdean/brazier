@@ -1161,10 +1161,7 @@ pub fn workspace_context_file(workspace: &std::path::Path) -> Option<(String, St
         }
         // A case-insensitive filesystem answers to both spellings; report the
         // name actually on disk.
-        let display = real
-            .file_name()
-            .map(|name| root.join(name))
-            .unwrap_or(path);
+        let display = real.file_name().map(|name| root.join(name)).unwrap_or(path);
         let Ok(bytes) = std::fs::read(&real) else {
             continue;
         };
@@ -1360,10 +1357,7 @@ pub fn system_prompt_components(
         ("project_context", project_context),
         (
             "cwd",
-            format!(
-                "<cwd>\n{}\n</cwd>",
-                workspace.replace('\\', "/")
-            ),
+            format!("<cwd>\n{}\n</cwd>", workspace.replace('\\', "/")),
         ),
         // The shortcuts below predate the pi-shaped prompt. The default no
         // longer uses them, but a stored workspace prompt may.
@@ -1717,7 +1711,8 @@ mod tests {
 
     #[test]
     fn the_prompt_loads_the_workspace_context_file() {
-        let workspace = std::env::temp_dir().join(format!("brazier-context-{}", uuid::Uuid::new_v4()));
+        let workspace =
+            std::env::temp_dir().join(format!("brazier-context-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&workspace).unwrap();
         let mut record = session(AgentPermissionMode::Ask);
         record.workspace_path = Some(workspace.display().to_string());
@@ -1741,7 +1736,8 @@ mod tests {
         // A context file that is a link out of the workspace is not loaded.
         #[cfg(unix)]
         {
-            let outside = std::env::temp_dir().join(format!("brazier-outside-{}", uuid::Uuid::new_v4()));
+            let outside =
+                std::env::temp_dir().join(format!("brazier-outside-{}", uuid::Uuid::new_v4()));
             std::fs::write(&outside, "Outside secret.").unwrap();
             std::fs::remove_file(workspace.join("AGENTS.md")).unwrap();
             std::os::unix::fs::symlink(&outside, workspace.join("AGENTS.md")).unwrap();
@@ -1793,15 +1789,33 @@ mod tests {
             properties.sort();
             (properties.join(","), schema["required"].clone())
         };
-        assert_eq!(shape("read"), ("limit,offset,path".to_owned(), json!(["path"])));
-        assert_eq!(shape("bash"), ("command,timeout".to_owned(), json!(["command"])));
-        assert_eq!(shape("edit"), ("edits,path".to_owned(), json!(["path", "edits"])));
-        assert_eq!(shape("write"), ("content,path".to_owned(), json!(["path", "content"])));
+        assert_eq!(
+            shape("read"),
+            ("limit,offset,path".to_owned(), json!(["path"]))
+        );
+        assert_eq!(
+            shape("bash"),
+            ("command,timeout".to_owned(), json!(["command"]))
+        );
+        assert_eq!(
+            shape("edit"),
+            ("edits,path".to_owned(), json!(["path", "edits"]))
+        );
+        assert_eq!(
+            shape("write"),
+            ("content,path".to_owned(), json!(["path", "content"]))
+        );
         assert_eq!(
             shape("grep"),
-            ("context,glob,ignoreCase,limit,literal,path,pattern".to_owned(), json!(["pattern"]))
+            (
+                "context,glob,ignoreCase,limit,literal,path,pattern".to_owned(),
+                json!(["pattern"])
+            )
         );
-        assert_eq!(shape("find"), ("limit,path,pattern".to_owned(), json!(["pattern"])));
+        assert_eq!(
+            shape("find"),
+            ("limit,path,pattern".to_owned(), json!(["pattern"]))
+        );
         assert_eq!(shape("ls"), ("limit,path".to_owned(), json!([])));
         assert_eq!(
             schema("edit")["properties"]["edits"]["items"]["required"],
@@ -1832,7 +1846,10 @@ mod tests {
     fn simple_mode_is_the_pi_tools_plus_request_permission() {
         let names = tool_names();
         for name in SIMPLE_TOOLS {
-            assert!(names.iter().any(|known| known == name), "{name} is not offered");
+            assert!(
+                names.iter().any(|known| known == name),
+                "{name} is not offered"
+            );
             assert!(!POWER_TOOLS.contains(name), "{name} is a power tool");
         }
         let extra: Vec<&&str> = SIMPLE_TOOLS
@@ -1843,7 +1860,10 @@ mod tests {
         // Every tool has a `<tools>` line, so Powerful mode's prompt lists its
         // whole superset.
         for name in &names {
-            assert!(prompt_snippet(name).is_some(), "{name} has no prompt snippet");
+            assert!(
+                prompt_snippet(name).is_some(),
+                "{name} has no prompt snippet"
+            );
         }
     }
 }
