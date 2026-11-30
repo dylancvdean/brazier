@@ -297,12 +297,16 @@ fn pi_definitions() -> Vec<OwnedDefinition> {
                 "Execute a bash command in the current working directory. Returns stdout and \
                  stderr. Output is truncated to last {PI_MAX_LINES} lines or {kb}KB (whichever \
                  is hit first). If truncated, full output is saved to a temp file. Optionally \
-                 provide a timeout in seconds."
+                 provide a timeout in seconds. Set network to true when the command needs \
+                 outbound network access; that needs approval."
             )),
             object(
                 json!({
                     "command": { "type": "string", "description": "Shell command to execute" },
-                    "timeout": { "type": "number", "description": "Timeout in seconds (optional, no default timeout)" }
+                    "timeout": { "type": "number", "description": "Timeout in seconds (optional, no default timeout)" },
+                    // Brazier's one addition to pi's schema: the sandbox has
+                    // no network unless a command asks for it.
+                    "network": { "type": "boolean", "description": "Request outbound network access for this command (optional, default false)" }
                 }),
                 vec!["command"],
             ),
@@ -1795,7 +1799,7 @@ mod tests {
         );
         assert_eq!(
             shape("bash"),
-            ("command,timeout".to_owned(), json!(["command"]))
+            ("command,network,timeout".to_owned(), json!(["command"]))
         );
         assert_eq!(
             shape("edit"),

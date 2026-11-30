@@ -5744,11 +5744,23 @@ startxref
             .await;
         assert_eq!(new.status, ToolExecStatus::ApprovalRequired);
         assert_eq!(new.status, old.status);
+        let requested = new
+            .approval
+            .map(|approval| approval.elevation.requested_network_access);
+        assert_eq!(requested, Some(true));
         assert_eq!(
-            new.approval
-                .map(|approval| approval.elevation.requested_network_access),
+            requested,
             old.approval
                 .map(|approval| approval.elevation.requested_network_access)
+        );
+        // Without the argument nothing is asked for, whatever ran before.
+        let plain = harness.call("bash", json!({ "command": "true" })).await;
+        assert!(
+            !plain
+                .approval
+                .is_some_and(|approval| approval.elevation.requested_network_access),
+            "{}",
+            plain.output
         );
     }
 }

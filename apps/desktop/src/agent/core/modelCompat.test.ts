@@ -252,6 +252,31 @@ describe('repairToolArguments for the pi-shaped edit tool', () => {
   })
 })
 
+describe('bash network request', () => {
+  const bash: Pick<AgentToolDefinition, 'inputSchema'> = {
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string' },
+        timeout: { type: 'number' },
+        network: { type: 'boolean' }
+      },
+      required: ['command'],
+      additionalProperties: false
+    }
+  }
+
+  it('reaches the daemon, which decides the sandbox profile and approval from it', () => {
+    const args = { command: 'git fetch', network: true }
+    expect(repairToolArguments(args, bash)).toEqual(args)
+    expect(repairToolArguments('{"command":"git fetch","network":"true"}', bash)).toEqual(args)
+  })
+
+  it('is absent unless the model asks', () => {
+    expect(repairToolArguments({ command: 'ls' }, bash)).toEqual({ command: 'ls' })
+  })
+})
+
 describe('resolveToolNameAlias', () => {
   const enabled = [
     'edit',
