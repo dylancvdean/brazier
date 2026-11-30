@@ -35,7 +35,7 @@ static ARCHIVE_FILE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^wikipedia_[a-z0-9_-]+_nopic_[0-9]{4}-[0-9]{2}\.zim$").expect("archive file")
 });
 
-const MIRROR_HOSTS: &[&str] = &[
+pub(crate) const MIRROR_HOSTS: &[&str] = &[
     "download.kiwix.org",
     "mirror.download.kiwix.org",
     "dumps.wikimedia.org",
@@ -45,7 +45,7 @@ const MIRROR_HOSTS: &[&str] = &[
     "lb.download.kiwix.org",
 ];
 
-const METALINK_HOSTS: &[&str] = &[
+pub(crate) const METALINK_HOSTS: &[&str] = &[
     "download.kiwix.org",
     "mirror.download.kiwix.org",
     "lb.download.kiwix.org",
@@ -582,7 +582,7 @@ fn push_unique(out: &mut Vec<String>, value: String) {
     }
 }
 
-fn slice_chars(text: &str, start: usize, max_chars: usize) -> (String, usize, bool) {
+pub(crate) fn slice_chars(text: &str, start: usize, max_chars: usize) -> (String, usize, bool) {
     let mut total = 0usize;
     let mut page = String::new();
     let mut taken = 0usize;
@@ -678,7 +678,7 @@ fn fallback_cache(
     }
 }
 
-async fn fetch_text(http: &reqwest::Client, url: &str) -> anyhow::Result<String> {
+pub(crate) async fn fetch_text(http: &reqwest::Client, url: &str) -> anyhow::Result<String> {
     let response = http
         .get(url)
         .timeout(Duration::from_secs(60))
@@ -701,6 +701,7 @@ fn parse_catalog(xml: &str) -> anyhow::Result<Vec<CatalogEntry>> {
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut in_entry = false;
+    let mut in_person = false;
     let mut field = String::new();
     let mut draft = EntryDraft::default();
     let mut archives = Vec::new();
@@ -715,6 +716,10 @@ fn parse_catalog(xml: &str) -> anyhow::Result<Vec<CatalogEntry>> {
                 if in_entry && name == "link" {
                     capture_link(&event, &mut draft)?;
                 }
+                // `<author>` and `<publisher>` carry a `<name>` of their own.
+                if matches!(name.as_str(), "author" | "publisher") {
+                    in_person = true;
+                }
                 field = name;
             }
             Ok(Event::Empty(event)) => {
@@ -723,7 +728,7 @@ fn parse_catalog(xml: &str) -> anyhow::Result<Vec<CatalogEntry>> {
                 }
             }
             Ok(Event::Text(event)) => {
-                if in_entry {
+                if in_entry && !in_person {
                     let text = event.unescape().context("decode catalog text")?;
                     match field.as_str() {
                         "title" => draft.title.push_str(&text),
@@ -737,6 +742,9 @@ fn parse_catalog(xml: &str) -> anyhow::Result<Vec<CatalogEntry>> {
                 }
             }
             Ok(Event::End(event)) => {
+                if matches!(local_name(event.name()).as_str(), "author" | "publisher") {
+                    in_person = false;
+                }
                 if local_name(event.name()) == "entry" && in_entry {
                     if let Some(entry) = finish_entry(draft) {
                         archives.push(entry);
@@ -837,6 +845,28 @@ struct ResolvedMirror {
 }
 
 fn parse_metalink(xml: &str, expected_filename: &str) -> anyhow::Result<ResolvedMirror> {
+    let file = parse_metalink_file(xml, expected_filename)?;
+    let url = choose_mirror(&file.urls, expected_filename)
+        .unwrap_or_else(|| format!("https://download.kiwix.org/zim/wikipedia/{expected_filename}"));
+    validate_archive_url(&url, expected_filename)?;
+    Ok(ResolvedMirror {
+        url,
+        sha256: file.sha256,
+        size_bytes: file.size_bytes,
+    })
+}
+
+/// The one file a Kiwix metalink describes: its mirrors, size and SHA-256.
+pub(crate) struct MetalinkFile {
+    pub(crate) urls: Vec<String>,
+    pub(crate) sha256: String,
+    pub(crate) size_bytes: u64,
+}
+
+pub(crate) fn parse_metalink_file(
+    xml: &str,
+    expected_filename: &str,
+) -> anyhow::Result<MetalinkFile> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
@@ -907,11 +937,8 @@ fn parse_metalink(xml: &str, expected_filename: &str) -> anyhow::Result<Resolved
     if sha256.len() != 64 || !sha256.chars().all(|ch| ch.is_ascii_hexdigit()) {
         bail!("Wikipedia metalink has no SHA-256 checksum");
     }
-    let url = choose_mirror(&urls, expected_filename)
-        .unwrap_or_else(|| format!("https://download.kiwix.org/zim/wikipedia/{expected_filename}"));
-    validate_archive_url(&url, expected_filename)?;
-    Ok(ResolvedMirror {
-        url,
+    Ok(MetalinkFile {
+        urls,
         sha256,
         size_bytes,
     })
@@ -924,7 +951,7 @@ fn choose_mirror(urls: &[String], filename: &str) -> Option<String> {
         .cloned()
 }
 
-fn mirror_rank(url: &str) -> usize {
+pub(crate) fn mirror_rank(url: &str) -> usize {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return usize::MAX;
     };
@@ -969,11 +996,14 @@ fn allowed_metalink_url(url: &str) -> bool {
     path.starts_with("/zim/wikipedia/") && path.ends_with(".zim.meta4")
 }
 
-fn local_name(name: quick_xml::name::QName<'_>) -> String {
+pub(crate) fn local_name(name: quick_xml::name::QName<'_>) -> String {
     String::from_utf8_lossy(name.local_name().as_ref()).into_owned()
 }
 
-fn attribute_value(event: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
+pub(crate) fn attribute_value(
+    event: &quick_xml::events::BytesStart<'_>,
+    key: &str,
+) -> Option<String> {
     for attribute in event.attributes().flatten() {
         let name = String::from_utf8_lossy(attribute.key.local_name().as_ref()).into_owned();
         if name == key {
@@ -1038,6 +1068,32 @@ fn installed_view(record: &InstalledRecord) -> InstalledArchive {
     }
 }
 
+/// One installed archive, for the knowledge provider layer.
+pub struct InstalledSource {
+    pub id: String,
+    pub summary: String,
+    pub language: String,
+    pub language_name: String,
+    pub variant_label: &'static str,
+    pub article_count: u64,
+    pub snapshot: String,
+}
+
+pub fn installed_sources(data_dir: &Path) -> Vec<InstalledSource> {
+    installed_records(data_dir)
+        .into_iter()
+        .map(|record| InstalledSource {
+            variant_label: variant_label(&record.variant),
+            id: record.id,
+            summary: record.summary,
+            language: record.language,
+            language_name: record.language_name,
+            article_count: record.article_count,
+            snapshot: record.snapshot,
+        })
+        .collect()
+}
+
 fn installed_records(data_dir: &Path) -> Vec<InstalledRecord> {
     let directory = root(data_dir);
     let Ok(entries) = std::fs::read_dir(&directory) else {
@@ -1086,7 +1142,7 @@ async fn write_record(path: &Path, record: &InstalledRecord) -> anyhow::Result<(
     write_json(path, record).await
 }
 
-async fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
+pub(crate) async fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
     let temporary = path.with_extension("json.tmp");
     tokio::fs::write(&temporary, &bytes)
@@ -1130,14 +1186,14 @@ fn snapshot_of(filename: &str) -> String {
         .to_owned()
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
 }
 
-fn language_name(code: &str) -> String {
+pub(crate) fn language_name(code: &str) -> String {
     let name = match code {
         "en" => "English",
         "en-simple" => "Simple English",
@@ -1263,6 +1319,8 @@ mod tests {
     <summary>Simple English</summary>
     <language>eng</language>
     <name>wikipedia_en-simple_all</name>
+    <author><name>Wikipedia</name></author>
+    <publisher><name>openZIM</name></publisher>
     <flavour>nopic</flavour>
     <articleCount>50</articleCount>
     <link href="https://evil.example/zim/wikipedia/wikipedia_en-simple_all_nopic_2026-06.zim.meta4" length="9"/>

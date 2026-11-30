@@ -142,6 +142,44 @@ test('manages Wikipedia archives and their download jobs on the host', async () 
   assert.equal(JSON.parse(calls[1]?.[2] ?? '').id, 'wikipedia_en_top');
 });
 
+test('Kiwix sources use their own library, install and remove routes', async () => {
+  const calls: Array<[string, string]> = [];
+  const library = { categories: [], sources: [], catalog_error: null };
+  const client = daemonClient(async (url, init) => {
+    calls.push([init.method ?? 'GET', url.slice(origin.length)]);
+    if (url.endsWith('/install')) return Response.json({ job_id: 'job', status: 'pending' }, { status: 202 });
+    if (init.method === 'DELETE') return Response.json({ removed: 'law.stackexchange.com_en_all' });
+    return Response.json(library);
+  }, credential);
+  assert.deepEqual(await client.kiwixLibrary(), library);
+  assert.deepEqual(await client.installKiwix('law.stackexchange.com_en_all'), { job_id: 'job', status: 'pending' });
+  await client.removeKiwix('law.stackexchange.com_en_all');
+  assert.deepEqual(calls, [
+    ['GET', '/api/v1/knowledge/kiwix'],
+    ['POST', '/api/v1/knowledge/kiwix/install'],
+    ['DELETE', '/api/v1/knowledge/kiwix/law.stackexchange.com_en_all'],
+  ]);
+});
+
+test('knowledge packs use their own library, install and remove routes', async () => {
+  const calls: Array<[string, string]> = [];
+  const library = { registry_url: null, packs: [], imports: [], registry_error: null };
+  const client = daemonClient(async (url, init) => {
+    calls.push([init.method ?? 'GET', url.slice(origin.length)]);
+    if (url.endsWith('/install')) return Response.json({ job_id: 'job', status: 'pending' }, { status: 202 });
+    if (init.method === 'DELETE') return Response.json({ removed: 'geonames' });
+    return Response.json(library);
+  }, credential);
+  assert.deepEqual(await client.knowledgePacks(true), library);
+  assert.deepEqual(await client.installKnowledgePack('geonames'), { job_id: 'job', status: 'pending' });
+  await client.removeKnowledgePack('geonames');
+  assert.deepEqual(calls, [
+    ['GET', '/api/v1/knowledge/packs?refresh=true'],
+    ['POST', '/api/v1/knowledge/packs/install'],
+    ['DELETE', '/api/v1/knowledge/packs/geonames'],
+  ]);
+});
+
 test('chat follows the current history branch and omits non-text content from completion context', () => {
   const history = chatBranch([
     { id: 'root', parent_id: null, role: 'user', content: 'question' },
@@ -258,7 +296,11 @@ test('carries the daemon certificate pin from the invite into the stored credent
 
 test('chat with tools asks the host to run them and reports each call and transcript step', async () => {
   const frames = [
+    { choices: [{ delta: {} }], brazier: { load: { phase: 'loading', message: 'Loading small…' } } },
+    { choices: [{ delta: {} }], brazier: { prefill: { total: 200, cached: 50, processed: 50 } } },
     { choices: [{ delta: { content: 'Let me look. ' } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'web_search', arguments: '' } }] }, finish_reason: null }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '{"query":"x"}' } }] }, finish_reason: null }] },
     { brazier: { tool_call: { call_id: 'c1', name: 'web_search', arguments: '{"query":"x"}', output: 'hits', is_error: false } } },
     { brazier: { transcript_message: { role: 'assistant', content: '', tool_calls: [{ id: 'c1', function: { name: 'web_search', arguments: '{"query":"x"}' } }] } } },
     { brazier: { transcript_message: { role: 'tool', content: 'hits', tool_call_id: 'c1' } } },
@@ -267,6 +309,7 @@ test('chat with tools asks the host to run them and reports each call and transc
   const body = new Blob([frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('') + 'data: [DONE]\n\n']).stream();
   const calls: string[] = [];
   const transcript: string[] = [];
+  const statuses: string[] = [];
   const client = daemonClient(async (_url, init) => {
     const sent = JSON.parse(init.body!);
     assert.equal(sent.builtin_tools, true);
@@ -275,8 +318,10 @@ test('chat with tools asks the host to run them and reports each call and transc
   }, credential);
   const answer = await client.chat('small', [{ role: 'user', content: 'search' }], new AbortController().signal, {
     onToken: () => undefined, onToolCall: (call) => calls.push(call.name), onTranscript: (message) => transcript.push(message.role),
+    onStatus: (status) => statuses.push(status),
   }, ['web_search']);
   assert.equal(answer, 'done');
+  assert.deepEqual(statuses, ['Loading small…', 'Reading the conversation… 50%', 'Calling web_search…']);
   assert.deepEqual(calls, ['web_search']);
   assert.deepEqual(transcript, ['assistant', 'tool']);
 });
@@ -296,5 +341,38 @@ test('saved tool steps are sent back to the model and shown with their results',
   ]);
   assert.deepEqual(toolCallsOf(messages).get('a'), [
     { call_id: 'c1', name: 'web_search', arguments: '{}', output: 'hits', is_error: false },
+  ]);
+  // A saved result has no error flag of its own; a failed call is recognised by its text.
+  const failed = [messages[1], { ...messages[2], content: 'Error: rate limited' }];
+  assert.equal(toolCallsOf(failed).get('a')?.[0].is_error, true);
+});
+
+test('conversations are searched, renamed and deleted on the host', async () => {
+  const calls: string[] = [];
+  let missing = false;
+  const client = daemonClient(async (url, init) => {
+    calls.push(`${init?.method ?? 'GET'} ${url} ${init?.body ?? ''}`.trim());
+    if (init?.method === 'DELETE') {
+      return missing ? Response.json({ error: { message: 'conversation not found' } }, { status: 404 })
+        : Response.json({ deleted: true });
+    }
+    if (init?.method === 'PATCH') return Response.json({ id: 'c 1', title: 'Trip plans', updated_at: '2026-03-10 09:00:00' });
+    return Response.json({ data: [{ id: 'c 1', title: 'Old', updated_at: '2026-03-10 09:00:00' }] });
+  }, { origin: 'http://host:1', instanceId: 'i', apiKey: 'key' });
+
+  assert.equal((await client.conversations()).length, 1);
+  await client.conversations('  lisbon & more ');
+  assert.equal((await client.renameConversation('c 1', '  Trip\n plans ')).title, 'Trip plans');
+  await assert.rejects(client.renameConversation('c 1', '  '), /Enter a title/);
+  await client.deleteConversation('c 1');
+  // Deleted elsewhere in the meantime: still done.
+  missing = true;
+  await client.deleteConversation('c 1');
+  assert.deepEqual(calls, [
+    'GET http://host:1/api/v1/conversations',
+    'GET http://host:1/api/v1/conversations?q=lisbon%20%26%20more',
+    'PATCH http://host:1/api/v1/conversations/c%201 {"title":"Trip plans"}',
+    'DELETE http://host:1/api/v1/conversations/c%201',
+    'DELETE http://host:1/api/v1/conversations/c%201',
   ]);
 });

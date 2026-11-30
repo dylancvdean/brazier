@@ -40,8 +40,9 @@ use crate::{
     download::{self},
     engine::{Engine, StreamEvent},
     fork_hints::{self, ModelLoadError, RuntimeForkHint},
+    generation_log,
     hf::{self, SearchQuery},
-    hf_auth, llama, mcp, media, model_bindings, model_settings, models_store,
+    hf_auth, knowledge, llama, mcp, media, model_bindings, model_settings, models_store,
     progress::ProgressEvent,
     recommendations, remote, runtimes, sdcpp, sdcpp_arch, sdcpp_catalog, streaming_asr, support,
     tool_registry, toolchain_hints,
@@ -263,6 +264,10 @@ pub fn parse_origins(origins: &[String]) -> anyhow::Result<Vec<HeaderValue>> {
     Ok(values)
 }
 
+/// An export embeds every attachment as base64, so an import is far larger
+/// than the default request body limit as soon as it carries one photo.
+const CONVERSATION_IMPORT_MAX_BYTES: usize = 256 * 1024 * 1024;
+
 pub fn router(state: AppState) -> Router {
     router_with_origins(
         state,
@@ -305,7 +310,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/conversations/{id}/export",
             get(export_conversation),
         )
-        .route("/api/v1/conversations/import", post(import_conversation))
+        .route(
+            "/api/v1/conversations/import",
+            post(import_conversation).layer(DefaultBodyLimit::max(CONVERSATION_IMPORT_MAX_BYTES)),
+        )
         .route(
             "/api/v1/conversations/{id}/runs",
             get(list_run_snapshots).post(create_run_snapshot),
@@ -483,6 +491,11 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         .route("/api/v1/generate/video", post(generate_video))
         .route("/api/v1/generate/active", get(active_generation))
         .route("/api/v1/generate/cancel", post(cancel_generation))
+        .route("/api/v1/generate/history", get(list_generation_history))
+        .route(
+            "/api/v1/generate/history/{id}",
+            delete(delete_generation_history),
+        )
         .route(
             "/api/v1/voice/sessions",
             get(list_voice_session).post(create_voice_session),
@@ -545,6 +558,25 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         )
         .route("/api/v1/agent/workspace", post(validate_agent_workspace))
         .route("/api/v1/tools", get(list_tools))
+        .route("/api/v1/knowledge/sources", get(knowledge_sources))
+        .route("/api/v1/knowledge/search", post(knowledge_search))
+        .route("/api/v1/knowledge/read", post(knowledge_read))
+        .route("/api/v1/knowledge/query", post(knowledge_query))
+        .route("/api/v1/knowledge/entity", post(knowledge_entity))
+        .route("/api/v1/knowledge/packs", get(pack_library))
+        .route("/api/v1/knowledge/packs/install", post(install_pack))
+        .route("/api/v1/knowledge/packs/{id}", delete(remove_pack))
+        .route(
+            "/api/v1/knowledge/registry",
+            get(knowledge_registry).put(update_knowledge_registry),
+        )
+        .route("/api/v1/knowledge/imports", post(import_knowledge))
+        .route("/api/v1/knowledge/kiwix", get(kiwix_library))
+        .route(
+            "/api/v1/knowledge/kiwix/install",
+            post(install_kiwix_archive),
+        )
+        .route("/api/v1/knowledge/kiwix/{id}", delete(remove_kiwix_archive))
         .route("/api/v1/knowledge/wikipedia", get(wikipedia_library))
         .route(
             "/api/v1/knowledge/wikipedia/install",
@@ -1205,7 +1237,7 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             "model_download_jobs": true,
             "model_download_queue": true,
             "model_download_cancel": true,
-            "knowledge_bases": { "wikipedia": true },
+            "knowledge_bases": { "wikipedia": true, "kiwix": true, "tools": true, "packs": knowledge_packs_on(), "imports": knowledge_packs_on() },
             "model_trust_acknowledgement": true,
             "video_preprocess": features_pipeline.video_preprocess,
             "audio_interfaces": {
@@ -1459,6 +1491,11 @@ async fn update_message(
     Path((id, message_id)): Path<(String, String)>,
     Json(request): Json<crate::types::UpdateMessage>,
 ) -> ApiResult<Json<Value>> {
+    if let Some(content) = request.content.as_ref() {
+        register_message_blobs(&state, content)
+            .await
+            .map_err(ApiError::bad_request)?;
+    }
     let message = state
         .db
         .update_message(&id, &message_id, request)
@@ -5375,11 +5412,83 @@ async fn generate_image(
         .await
         .map_err(ApiError::internal)?;
     let _ = tokio::fs::remove_file(&result.output_path).await;
+    let history_id = record_generation(
+        &state,
+        "image",
+        &blob,
+        &result.metadata,
+        (&job.prompt, job.negative_prompt.as_deref()),
+    )
+    .await;
     Ok(Json(json!({
         "blob": blob,
         "metadata": result.metadata,
         "engine": "stable-diffusion.cpp",
+        "history_id": history_id,
     })))
+}
+
+/// List a finished Generate job in the host's history. The job succeeded
+/// either way, so a log that cannot be written only costs the entry.
+async fn record_generation(
+    state: &AppState,
+    modality: &'static str,
+    blob: &blob_store::StoredBlob,
+    metadata: &Value,
+    (prompt, negative_prompt): (&str, Option<&str>),
+) -> Option<String> {
+    let data_dir = state.data_dir.clone();
+    let (blob, mut metadata) = (blob.clone(), metadata.clone());
+    // The engine reports the prompts it ran, with the model's own prompt
+    // defaults and LoRA tags merged in. The history keeps what was asked for,
+    // so reusing an entry does not apply those a second time.
+    if let Some(reported) = metadata.as_object_mut() {
+        reported.insert("prompt".to_owned(), json!(prompt));
+        reported.insert(
+            "negative_prompt".to_owned(),
+            json!(negative_prompt.unwrap_or_default()),
+        );
+    }
+    let recorded = tokio::task::spawn_blocking(move || {
+        generation_log::record(&data_dir, modality, &blob, &metadata)
+    })
+    .await;
+    match recorded {
+        Ok(Ok(entry)) => Some(entry.id),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not record the generation in history");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// What the Generate endpoints have produced on this host, newest first, for
+/// every client: a phone lists what the desktop made and the other way round.
+/// Media a chat model made with a tool is kept in its conversation instead.
+async fn list_generation_history(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let data_dir = state.data_dir.clone();
+    let entries = tokio::task::spawn_blocking(move || generation_log::list(&data_dir))
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "data": entries })))
+}
+
+/// Remove one entry. The blob stays: a conversation may reference it too.
+async fn delete_generation_history(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let data_dir = state.data_dir.clone();
+    let deleted = tokio::task::spawn_blocking(move || generation_log::delete(&data_dir, &id))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    if deleted {
+        Ok(Json(json!({ "deleted": true })))
+    } else {
+        Err(ApiError::not_found("generation not found"))
+    }
 }
 
 /// The generation running right now, if any.
@@ -5588,10 +5697,19 @@ async fn generate_video(
     .await
     .map_err(ApiError::internal)?;
     let _ = tokio::fs::remove_file(&result.output_path).await;
+    let history_id = record_generation(
+        &state,
+        "video",
+        &blob,
+        &result.metadata,
+        (&job.prompt, job.negative_prompt.as_deref()),
+    )
+    .await;
     Ok(Json(json!({
         "blob": blob,
         "metadata": result.metadata,
         "engine": "stable-diffusion.cpp",
+        "history_id": history_id,
     })))
 }
 
@@ -6446,6 +6564,220 @@ async fn remove_wikipedia_archive(
         .await
         .map_err(ApiError::bad_request)?;
     Ok(Json(json!({ "removed": id })))
+}
+
+/// Installed knowledge sources with their provenance.
+async fn knowledge_sources(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let data_dir = state.data_dir.clone();
+    let sources = tokio::task::spawn_blocking(move || knowledge::sources(&data_dir))
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "sources": sources })))
+}
+
+/// The provider API over HTTP: the same search the tools run.
+async fn knowledge_search(
+    State(state): State<AppState>,
+    Json(arguments): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let text = knowledge::search_tool(&state.data_dir, &arguments)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "text": text })))
+}
+
+async fn knowledge_read(
+    State(state): State<AppState>,
+    Json(arguments): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let text = knowledge::read_tool(&state.data_dir, &arguments)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "text": text })))
+}
+
+async fn knowledge_query(
+    State(state): State<AppState>,
+    Json(arguments): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    require_knowledge_packs()?;
+    let text = knowledge::query_tool(&state.data_dir, &arguments)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "text": text })))
+}
+
+async fn knowledge_entity(
+    State(state): State<AppState>,
+    Json(arguments): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    require_knowledge_packs()?;
+    let text = knowledge::entity_tool(&state.data_dir, &arguments)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "text": text })))
+}
+
+fn knowledge_packs_on() -> bool {
+    knowledge::packs::PackFlag::current().enabled()
+}
+
+/// Every pack route but the library answers this while the flag is off; the
+/// library reports `enabled: false` so clients can hide the feature.
+fn require_knowledge_packs() -> ApiResult<()> {
+    if knowledge_packs_on() {
+        Ok(())
+    } else {
+        Err(ApiError::not_found(
+            brazier_protocol::knowledge_packs::DISABLED_MESSAGE,
+        ))
+    }
+}
+
+async fn pack_library(
+    State(state): State<AppState>,
+    Query(query): Query<WikipediaLibraryQuery>,
+) -> ApiResult<Json<knowledge::packs::PackLibrary>> {
+    let library = knowledge::packs::library(&state.data_dir, query.refresh)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(library))
+}
+
+async fn install_pack(
+    State(state): State<AppState>,
+    Json(request): Json<WikipediaInstallRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    require_knowledge_packs()?;
+    if let Some(job) = active_knowledge_job(&state, &request.id).await? {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "job_id": job.id, "status": job.status })),
+        ));
+    }
+    let pack = knowledge::packs::resolve_install(&state.data_dir, &request.id)
+        .await
+        .map_err(ApiError::bad_request)?;
+    let body = enqueue_work(
+        &state,
+        crate::download_queue::QueuedWork::Knowledge(knowledge::InstallRequest::Pack(pack)),
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, body))
+}
+
+async fn remove_pack(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_knowledge_packs()?;
+    if active_knowledge_job(&state, &id).await?.is_some() {
+        return Err(ApiError::conflict(
+            "that pack is still downloading; cancel it before removing it",
+        ));
+    }
+    knowledge::packs::remove(&state.data_dir, &id).map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "removed": id })))
+}
+
+async fn knowledge_registry(
+    State(state): State<AppState>,
+) -> Json<knowledge::packs::RegistrySettings> {
+    Json(knowledge::packs::settings(&state.data_dir))
+}
+
+async fn update_knowledge_registry(
+    State(state): State<AppState>,
+    Json(settings): Json<knowledge::packs::RegistrySettings>,
+) -> ApiResult<Json<knowledge::packs::RegistrySettings>> {
+    require_knowledge_packs()?;
+    knowledge::packs::save_settings(&state.data_dir, &settings)
+        .map(Json)
+        .map_err(ApiError::bad_request)
+}
+
+/// Build a searchable pack from a folder or file on this machine.
+async fn import_knowledge(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<knowledge::packs::ImportRequest>,
+) -> ApiResult<Json<knowledge::packs::PackView>> {
+    require_knowledge_packs()?;
+    // The request names a path on this machine and its text becomes readable
+    // through the knowledge tools, so a paired device may not start one.
+    if !auth.owner {
+        return Err(ApiError::forbidden(
+            "documents can only be imported from the computer that holds them",
+        ));
+    }
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || knowledge::packs::import_documents(&data_dir, &request))
+        .await
+        .map_err(ApiError::internal)?
+        .map(Json)
+        .map_err(ApiError::bad_request)
+}
+
+async fn kiwix_library(
+    State(state): State<AppState>,
+    Query(query): Query<WikipediaLibraryQuery>,
+) -> ApiResult<Json<knowledge::kiwix::KiwixLibrary>> {
+    let library = knowledge::kiwix::library(&state.http, &state.data_dir, query.refresh)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(library))
+}
+
+async fn install_kiwix_archive(
+    State(state): State<AppState>,
+    Json(request): Json<WikipediaInstallRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    if let Some(job) = active_knowledge_job(&state, &request.id).await? {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "job_id": job.id, "status": job.status })),
+        ));
+    }
+    let archive = knowledge::kiwix::resolve_install(&state.http, &state.data_dir, &request.id)
+        .await
+        .map_err(ApiError::bad_request)?;
+    let body = enqueue_work(
+        &state,
+        crate::download_queue::QueuedWork::Knowledge(knowledge::InstallRequest::Kiwix(archive)),
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, body))
+}
+
+async fn remove_kiwix_archive(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if active_knowledge_job(&state, &id).await?.is_some() {
+        return Err(ApiError::conflict(
+            "that archive is still downloading; cancel it before removing it",
+        ));
+    }
+    knowledge::kiwix::remove(&state.data_dir, &id)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({ "removed": id })))
+}
+
+async fn active_knowledge_job(
+    state: &AppState,
+    id: &str,
+) -> ApiResult<Option<crate::db::DownloadJob>> {
+    let jobs = state
+        .db
+        .list_download_jobs(500)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(jobs.into_iter().find(|job| {
+        job.kind == "knowledge"
+            && job.repo_id == id
+            && matches!(job.status.as_str(), "pending" | "downloading" | "paused")
+    }))
 }
 
 async fn active_wikipedia_job(
@@ -8122,11 +8454,17 @@ fn agent_tool_definitions(data_dir: &std::path::Path) -> Value {
         .cloned()
         .unwrap_or_default();
     let installed = wikipedia::describe_for_model(data_dir);
+    let knowledge_sources = knowledge::describe_for_model(data_dir);
     for entry in &mut definitions {
-        if entry["name"].as_str() == Some("wikipedia")
-            && let Some(text) = entry["description"].as_str()
-        {
-            entry["description"] = json!(format!("{text} {installed}"));
+        let note = match entry["name"].as_str() {
+            Some("wikipedia") => &installed,
+            Some(
+                "knowledge_search" | "knowledge_read" | "knowledge_query" | "knowledge_entity",
+            ) => &knowledge_sources,
+            _ => continue,
+        };
+        if let Some(text) = entry["description"].as_str() {
+            entry["description"] = json!(format!("{text} {note}"));
         }
     }
     for server in mcp::enabled_servers(data_dir) {
@@ -9705,6 +10043,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finalizing_a_message_registers_its_tool_generated_blob() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let conversation = state.db.create_conversation("Streamed").await.unwrap();
+        let (status, message) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v1/conversations/{}/messages", conversation.id),
+            json!({ "parent_id": null, "role": "assistant", "content": "", "model": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        // Written straight to the blob store, as generation tools do.
+        let stored = blob_store::store_bytes(
+            dir.path(),
+            b"\x89PNG\r\n\x1a\nfinal image",
+            "image/png",
+            None,
+        )
+        .await
+        .unwrap();
+
+        let (status, updated) = json_request(
+            &app,
+            "PATCH",
+            &format!(
+                "/api/v1/conversations/{}/messages/{}",
+                conversation.id,
+                message["id"].as_str().unwrap()
+            ),
+            json!({ "content": [{
+                "type": "brazier_blob",
+                "brazier_blob": { "sha256": stored.sha256, "mime_type": "image/png" }
+            }] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(
+            updated["content"][0]["brazier_blob"]["sha256"],
+            stored.sha256
+        );
+    }
+
+    #[tokio::test]
+    async fn an_export_with_a_large_attachment_can_be_imported() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
+        image.resize(3 * 1024 * 1024, 7);
+        let stored = blob_store::store_bytes(dir.path(), &image, "image/png", None)
+            .await
+            .unwrap();
+        let conversation = state.db.create_conversation("Photo").await.unwrap();
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v1/conversations/{}/messages", conversation.id),
+            json!({ "parent_id": null, "role": "user", "model": null, "content": [{
+                "type": "brazier_blob",
+                "brazier_blob": { "sha256": stored.sha256, "mime_type": "image/png" }
+            }] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let export = state
+            .db
+            .export_conversation(dir.path(), &conversation.id)
+            .await
+            .unwrap();
+
+        let (status, imported) = json_request(
+            &app,
+            "POST",
+            "/api/v1/conversations/import",
+            serde_json::to_value(export).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{imported}");
+    }
+
+    #[tokio::test]
     async fn download_controls_reject_false_success_and_cancel_paused_jobs() {
         let dir = tempdir().unwrap();
         let state = test_state(dir.path()).await;
@@ -10090,6 +10511,65 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{parsed}");
         assert_eq!(parsed["actions"][0]["type"], "visit_url");
+    }
+
+    #[tokio::test]
+    async fn generation_history_lists_and_deletes_recorded_jobs() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let blob = blob_store::store_bytes(
+            dir.path(),
+            b"\x89PNG\r\n\x1a\nfake image",
+            "image/png",
+            Some("generated.png"),
+        )
+        .await
+        .unwrap();
+        let metadata = json!({
+            "prompt": "a lighthouse <lora:style:1>",
+            "negative_prompt": "blurry, model default",
+            "model_id": "sdcpp-image:test",
+            "seed": 7
+        });
+        let id = record_generation(&state, "image", &blob, &metadata, ("a lighthouse", None))
+            .await
+            .expect("history id");
+        let app = router(state);
+
+        let (status, listed) = get_request(&app, "/api/v1/generate/history").await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+        let entry = &listed["data"][0];
+        assert_eq!(entry["id"], id);
+        assert_eq!(entry["modality"], "image");
+        assert_eq!(entry["blob"]["sha256"], blob.sha256);
+        // What was asked for, not what the model's defaults turned it into.
+        assert_eq!(entry["metadata"]["prompt"], "a lighthouse");
+        assert_eq!(entry["metadata"]["negative_prompt"], "");
+        assert_eq!(entry["metadata"]["seed"], 7);
+
+        let delete = |app: Router, id: String| async move {
+            app.oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/generate/history/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        };
+        assert_eq!(delete(app.clone(), id.clone()).await, StatusCode::OK);
+        assert_eq!(delete(app.clone(), id).await, StatusCode::NOT_FOUND);
+        let (_, listed) = get_request(&app, "/api/v1/generate/history").await;
+        assert_eq!(listed["data"], json!([]));
+        // The media outlives its history entry.
+        assert!(
+            blob_store::blob_path(dir.path(), &blob.sha256)
+                .unwrap()
+                .exists()
+        );
     }
 
     async fn get_request(app: &Router, uri: &str) -> (StatusCode, Value) {

@@ -37,6 +37,8 @@ pub enum QueuedWork {
     SdcppBundle(Box<crate::sdcpp_catalog::Bundle>),
     /// One managed text-only Wikipedia ZIM archive.
     Wikipedia(crate::wikipedia::WikipediaArchiveRequest),
+    /// One knowledge source other than the Wikipedia archives above.
+    Knowledge(crate::knowledge::InstallRequest),
 }
 
 impl QueuedWork {
@@ -49,6 +51,7 @@ impl QueuedWork {
             Self::StreamingAsr(_) => "streaming-asr",
             Self::SdcppBundle(_) => "sdcpp-bundle",
             Self::Wikipedia(_) => "wikipedia",
+            Self::Knowledge(_) => "knowledge",
         }
     }
 
@@ -65,6 +68,7 @@ impl QueuedWork {
                 .map(|component| component.repo_id.clone())
                 .unwrap_or_else(|| bundle.key.clone()),
             Self::Wikipedia(request) => request.id.clone(),
+            Self::Knowledge(request) => request.id(),
         }
     }
 
@@ -75,6 +79,7 @@ impl QueuedWork {
             Self::Mlx(_) | Self::Personaplex(_) | Self::StreamingAsr(_) => "snapshot".to_owned(),
             Self::SdcppBundle(bundle) => format!("{} files", bundle.components.len()),
             Self::Wikipedia(request) => request.filename.clone(),
+            Self::Knowledge(request) => request.filename(),
         }
     }
 
@@ -92,6 +97,7 @@ impl QueuedWork {
             }
             Self::SdcppBundle(bundle) => bundle.label.clone(),
             Self::Wikipedia(request) => request.label(),
+            Self::Knowledge(request) => request.label(),
         }
     }
 
@@ -103,6 +109,7 @@ impl QueuedWork {
             }
             Self::SdcppBundle(_) => "main".to_owned(),
             Self::Wikipedia(request) => request.snapshot(),
+            Self::Knowledge(request) => request.snapshot(),
         }
     }
 }
@@ -365,6 +372,9 @@ async fn run_work(
         QueuedWork::Wikipedia(request) => {
             crate::wikipedia::download_archive(http, data_dir, db, &request, &work.job_id, cancel)
                 .await
+        }
+        QueuedWork::Knowledge(request) => {
+            crate::knowledge::install(http, data_dir, db, &request, &work.job_id, cancel).await
         }
     }
 }
