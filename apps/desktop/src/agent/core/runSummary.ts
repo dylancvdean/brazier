@@ -28,7 +28,7 @@ export function accumulate(summary: AgentRunSummary, event: AgentEvent): AgentRu
     }
     case 'tool-started': {
       const command =
-        event.tool === 'shell_run' || event.tool === 'shell_start'
+        event.tool === 'bash' || event.tool === 'shell_run' || event.tool === 'shell_start'
           ? String(event.args.command ?? '')
           : undefined
       const commandsRun =

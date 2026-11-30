@@ -1332,7 +1332,11 @@ export function buildCompactionSummary(
   const commands: string[] = []
   for (const execution of state.toolExecutions) {
     for (const path of execution.changed_paths ?? []) changed.add(path)
-    if (execution.tool === 'shell_run' || execution.tool === 'shell_start') {
+    if (
+      execution.tool === 'bash' ||
+      execution.tool === 'shell_run' ||
+      execution.tool === 'shell_start'
+    ) {
       const command = execution.arguments?.command
       if (typeof command === 'string') commands.push(command)
     }
