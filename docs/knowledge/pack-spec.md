@@ -164,3 +164,9 @@ With the flag off the `knowledge_query` and `knowledge_entity` tools are not
 offered to models, installed packs are not served, and the pack routes answer
 404 (`GET /api/v1/knowledge/packs` answers `{"enabled": false}` so clients can
 hide the section). Kiwix archives are not packs and are unaffected.
+
+## Building packs
+
+Packs and registry indexes are built with `brazier-pack`, which lives in
+[brazier-knowledge](https://github.com/dylancvdean/brazier-knowledge) along
+with the status of each roadmap source.

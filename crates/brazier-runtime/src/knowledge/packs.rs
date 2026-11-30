@@ -605,7 +605,7 @@ fn unpack(
 }
 
 /// Install a pack file already on this machine, such as one built with
-/// `brazier-pack`.
+/// `brazier-pack` (https://github.com/dylancvdean/brazier-knowledge).
 pub fn install_local_file(data_dir: &Path, file: &Path) -> anyhow::Result<PackMeta> {
     let meta = pack::read_meta(file)?;
     not_an_import(&meta.id)?;

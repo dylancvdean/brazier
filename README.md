@@ -29,7 +29,7 @@ models. It features LLMs with llama.cpp, mlx-lm, mlx-vlm, and vLLM backends; ima
 | Chat | ✅ Persistent branching conversations, search, attachments, cancellation, run history, and import/export |
 | API | ✅ OpenAI-compatible Models, Chat Completions, and Responses, plus transcription, generation, and agent endpoints |
 | Tools and MCP | ✅ Built-in utilities, media generation, multi-round tool use, and custom stdio MCP servers |
-| Knowledge bases | ✅ Desktop Manage and phone Settings download offline Wikipedia and other Kiwix archives, and knowledge packs from a registry you configure; chat and agent search, read and query them with citations ([status](docs/knowledge/roadmap-status.md)) |
+| Knowledge bases | ✅ Desktop Manage and phone Settings download offline Wikipedia and other Kiwix archives, and knowledge packs from a registry you configure; chat and agent search, read and query them with citations ([status](https://github.com/dylancvdean/brazier-knowledge/blob/master/docs/roadmap-status.md)) |
 | Multimodal input | ✅ Image, audio, and sampled video input with capability-aware fallback |
 | Agent | 🟨 Sandboxed native agent harness on macOS, Linux, and Windows with brokered MCP tools |
 | Computer Use | 🟨 Browser-first observe–act mode with multi-dialect VLM adapters (OpenAI tools, Fara1.5 XML, UI-TARS, prompted JSON), isolated Chromium/CDP sessions, and durable task recovery on macOS/Linux; desktop OS control probes X11/Wayland/macOS and fails closed; Computer Use is unavailable on Windows in this beta |
