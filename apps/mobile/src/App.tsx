@@ -1,6 +1,6 @@
 import { fetch } from 'expo/fetch';
 import { Agent, AgentUnavailable } from './Agent.tsx';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, AppState, BackHandler, ScrollView, Text, useColorScheme, View } from 'react-native';
 import { daemonClient, DaemonError, UnreachableError, type Credential, type Host } from './api.ts';
 import { Chat } from './Chat.tsx';
@@ -79,7 +79,11 @@ function Shell({ preferences, onPreferences }: {
     return () => { active = false; };
   }, []);
 
+  // A request to a host that was switched away from can still fail; that says nothing about this one.
+  const latestCredential = useRef(credential);
+  latestCredential.current = credential;
   function reportAccess(error: unknown) {
+    if (credential !== latestCredential.current) return;
     setAccess({
       message: errorText(error),
       pairAgain: error instanceof DaemonError && [401, 409].includes(error.status ?? 0),
@@ -100,6 +104,8 @@ function Shell({ preferences, onPreferences }: {
         const result = await daemonClient(fetch, credential).verify();
         if (!active) return;
         setVerified({ credential, host: result });
+        // A check on return to the foreground can succeed after an earlier one failed.
+        setAccess(null);
         // A host migrated from a single-host build has no name until it is first reached.
         setSaved((current) => {
           const id = hostId(credential);
