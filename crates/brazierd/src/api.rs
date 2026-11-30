@@ -8428,10 +8428,19 @@ fn relay_turn(
             if ended {
                 // A turn that hands tool calls back to the client is not complete.
                 if !client_tools {
-                    let saved = save_turn(&turn, transcript, answer, media).await;
-                    *saved_turn
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(json!(saved));
+                    match save_turn(&turn, transcript, answer, media).await {
+                        Ok(saved) => {
+                            *saved_turn
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                Some(json!(saved));
+                        }
+                        Err(error) => {
+                            // The client must not take a reply that was not kept for a saved one.
+                            let _ = tx.send(Err(error.context("the reply could not be saved")));
+                            break;
+                        }
+                    }
                 }
                 let _ = tx.send(item);
                 break;
@@ -8450,7 +8459,7 @@ async fn save_turn(
     transcript: Vec<OpenAiMessage>,
     answer: String,
     media: Vec<(String, brazier_runtime::tools::ToolMedia)>,
-) -> Vec<Value> {
+) -> anyhow::Result<Vec<Value>> {
     let mut saved = Vec::new();
     let mut parent = turn.parent_id.clone();
     let mut drafts = Vec::new();
@@ -8539,23 +8548,15 @@ async fn save_turn(
         if let Err(error) = register_message_blobs(&turn.state, &draft.content).await {
             tracing::warn!(error = %error, "could not index the media of a saved turn");
         }
-        match turn
+        let message = turn
             .state
             .db
             .create_message(&turn.conversation_id, draft)
-            .await
-        {
-            Ok(message) => {
-                parent = Some(message.id.clone());
-                saved.push(json!(message));
-            }
-            Err(error) => {
-                tracing::error!(error = %error, "could not save a chat turn");
-                break;
-            }
-        }
+            .await?;
+        parent = Some(message.id.clone());
+        saved.push(json!(message));
     }
-    saved
+    Ok(saved)
 }
 
 /// The longest a client may hold a request open waiting for a job.

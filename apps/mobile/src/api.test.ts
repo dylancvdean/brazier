@@ -407,4 +407,5 @@ test('a turn named for its conversation is saved by the host, which reports what
 test('a host too old to save turns is treated as not running one', async () => {
   const client = daemonClient(async () => new Response('', { status: 404 }), credential);
   assert.equal(await client.turnActive('c1'), false);
+  assert.equal(await client.turnState('c1'), 'unsupported');
 });

@@ -41,10 +41,20 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   const [showModels, setShowModels] = useState(false);
   const alive = useRef(true);
   // When a host job this screen is still owed the result of was started.
-  const awaited = useRef<number | null>(null);
+  const awaited = useRef<{ started: number; known: Set<string> } | null>(null);
   const [resumed, setResumed] = useState(0);
   // The request this screen is waiting on; replaced or cleared once its answer no longer matters.
-  const waiting = useRef<{ started: number } | null>(null);
+  const waiting = useRef<{ started: number; known: Set<string> } | null>(null);
+  // Set once the app has been suspended under that request: it may never answer, so the host is asked instead.
+  const orphan = useRef<object | null>(null);
+  const settle = (found: ActiveGeneration | null) => {
+    const job = waiting.current;
+    if (found || !job || orphan.current !== job || !alive.current) return;
+    waiting.current = null;
+    awaited.current = job;
+    setRunning(false); setCancelling(false);
+    setResumed((count) => count + 1);
+  };
   const scroll = useRef<ScrollView>(null);
   // Android does not move the history search above the keyboard by itself: leave room under the list and bring
   // the field to the top while it is being typed in.
@@ -93,7 +103,8 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       setHistory(saved);
       // A job whose answer never arrived (the app was suspended or closed) is shown from the host's history.
       const since = awaited.current;
-      const made = since === null ? undefined : saved.find(({ createdAt }) => Date.parse(createdAt) >= since);
+      const made = since === null ? undefined : saved.find(({ id, createdAt }) =>
+        !since.known.has(id) && Date.parse(createdAt) >= since.started);
       if (made) { awaited.current = null; setError(''); setShown(made); }
     }, () => undefined);
   }, [api, visible, !!active, resumed]);
@@ -106,14 +117,9 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
         cancelCompletionNotice();
         // A request open when the app was suspended can stay silent for good. If the host is no longer
         // working, stop waiting for it and read the result from the host's history.
-        const job = waiting.current;
-        if (job && api.watch) {
-          void api.active().then((found) => {
-            if (found || waiting.current !== job || !alive.current) return;
-            waiting.current = null;
-            awaited.current = job.started;
-            setRunning(false); setCancelling(false);
-          }, () => undefined);
+        if (waiting.current && api.watch) {
+          orphan.current = waiting.current;
+          void api.active().then(settle, () => undefined);
         }
         setResumed((count) => count + 1);
       } else if (state === 'background' && busyNow.current && api.watch) {
@@ -135,7 +141,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   useEffect(() => {
     if (api.local && !running) return undefined;
     let current = true;
-    const poll = () => api.active().then((found) => { if (current) setActive(found); }, () => undefined);
+    const poll = () => api.active().then((found) => { if (current) { setActive(found); settle(found); } }, () => undefined);
     void poll();
     const timer = setInterval(poll, running || active ? 1000 : 5000);
     return () => { current = false; clearInterval(timer); };
@@ -160,7 +166,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
     Keyboard.dismiss();
     setRunning(true);
     // A minute's allowance for a host whose clock differs from this device's.
-    const job = { started: Date.now() - 60_000 };
+    const job = { started: Date.now() - 60_000, known: new Set(history.map(({ id }) => id)) };
     waiting.current = job;
     awaited.current = null;
     if (api.watch) allowCompletionNotice();
@@ -179,7 +185,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       if (isCancellation(cause)) setError('Generation stopped.');
       else if (api.watch && !(cause instanceof DaemonError && cause.status !== undefined)) {
         // The connection broke, not the job: follow it on the host and show what it makes.
-        awaited.current = job.started;
+        awaited.current = job;
         setResumed((count) => count + 1);
       } else report(cause);
     } finally {

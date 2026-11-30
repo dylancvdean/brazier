@@ -34,6 +34,7 @@ export type ChatBackend = ChatEngine & {
   loadWarning?(modelId: string): Promise<string | null>;
   /** On a host: whether it is still writing a reply it will save to the conversation. */
   turnActive?(id: string, waitSeconds?: number): Promise<boolean>;
+  turnState?(id: string, waitSeconds?: number): Promise<'active' | 'idle' | 'unsupported'>;
   /** On a host: stop the reply it is writing for the conversation. */
   cancelTurn?(id: string): Promise<void>;
 };

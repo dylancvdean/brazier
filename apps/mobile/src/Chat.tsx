@@ -160,7 +160,17 @@ export function Chat({
   resume.current = () => {
     cancelCompletionNotice();
     // A stream open when the app was suspended is usually dead without saying so: wait for the saved reply instead.
-    if (hostTurn.current && currentTurn.current) { detached.current = true; currentTurn.current.abort(); return; }
+    // A host too old to save replies is left alone: its stream is the only copy.
+    const turn = currentTurn.current;
+    const chat = hostTurn.current;
+    if (chat && turn) {
+      void api.turnState?.(chat.id).then((state) => {
+        if (state === 'unsupported' || currentTurn.current !== turn) return;
+        detached.current = true;
+        turn.abort();
+      }, () => undefined);
+      return;
+    }
     if (local || !selected || busy || currentTurn.current) return;
     void follow(selected, messages.length).catch(() => undefined);
   };
