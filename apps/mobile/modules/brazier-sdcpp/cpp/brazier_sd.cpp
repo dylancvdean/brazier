@@ -2,6 +2,7 @@
 
 #include "stable-diffusion.h"
 
+#include <atomic>
 #include <stdexcept>
 
 // From ggml.h, which the library's public headers do not include.
@@ -16,6 +17,9 @@ namespace {
 
 std::mutex log_mutex;
 std::string last_log_error;
+// The library turns most exceptions into a failed status itself, so the hook
+// also records that it fired.
+std::atomic<bool> assertion_hit{false};
 
 // A failed assertion inside the library would otherwise abort the whole app.
 // Thrown as an exception it unwinds to generate() or load(), which report it
@@ -27,10 +31,14 @@ struct AssertionFailed : std::runtime_error {
 void install_hooks() {
     static std::once_flag once;
     std::call_once(once, [] {
-        ggml_set_abort_callback([](const char* message) { throw AssertionFailed(message ? message : "assertion failed"); });
+        ggml_set_abort_callback([](const char* message) {
+            assertion_hit = true;
+            throw AssertionFailed(message ? message : "assertion failed");
+        });
         sd_set_log_callback(
             [](sd_log_level_t level, const char* text, void*) {
-                if (level != SD_LOG_ERROR || !text) return;
+                // Errors logged after the assertion only repeat it.
+                if (level != SD_LOG_ERROR || !text || assertion_hit) return;
                 std::lock_guard<std::mutex> lock(log_mutex);
                 last_log_error = text;
                 while (!last_log_error.empty() && (last_log_error.back() == '\n' || last_log_error.back() == '\r')) {
@@ -42,15 +50,16 @@ void install_hooks() {
 }
 
 void clear_log_error() {
+    assertion_hit = false;
     std::lock_guard<std::mutex> lock(log_mutex);
     last_log_error.clear();
 }
 
 // The library's assertions only name a source line; the error it logged just
 // before says what went wrong.
-std::string assertion_error(const AssertionFailed& failure) {
+std::string assertion_error(const std::string& assertion) {
     std::lock_guard<std::mutex> lock(log_mutex);
-    std::string reason = last_log_error.empty() ? failure.what() : last_log_error + " (" + failure.what() + ")";
+    std::string reason = last_log_error.empty() ? assertion : last_log_error + " (" + assertion + ")";
     return "The image model stopped with an internal error: " + reason;
 }
 
@@ -75,12 +84,18 @@ bool ImageEngine::load(const std::string& model_path, bool gpu, int threads, std
     install_hooks();
     clear_log_error();
     Options options{sd_ctx_opt_create()};
+    bool opened = false;
     try {
-        return open(options.value, model_path, gpu, threads, error);
+        opened = open(options.value, model_path, gpu, threads, error);
     } catch (const AssertionFailed& failure) {
-        error = assertion_error(failure);
+        error = failure.what();
+    }
+    if (assertion_hit) {
+        error = assertion_error(error);
+        unload();
         return false;
     }
+    return opened;
 }
 
 bool ImageEngine::open(sd_opt* options, const std::string& model_path, bool gpu, int threads, std::string& error) {
@@ -140,16 +155,21 @@ Outcome ImageEngine::generate(const ImageRequest& request, const Progress& progr
     sd_cancel_generation(ctx_, SD_CANCEL_RESET);
     clear_log_error();
     sd_result_t* result = nullptr;
-    sd_status_t status;
+    sd_status_t status = SD_STATUS_OK;
+    std::string assertion;
     try {
         status = sd_generate_image(ctx_, options.value, &result);
+        if (assertion_hit) assertion = last_error("assertion failed");
     } catch (const AssertionFailed& failure) {
-        progress_ = nullptr;
-        error = assertion_error(failure);
+        assertion = failure.what();
+    }
+    progress_ = nullptr;
+    if (assertion_hit) {
+        sd_result_free(result);
+        error = assertion_error(assertion);
         unload();
         return Outcome::Failed;
     }
-    progress_ = nullptr;
     if (status == SD_STATUS_CANCELLED) {
         sd_result_free(result);
         return Outcome::Cancelled;

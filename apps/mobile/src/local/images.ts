@@ -95,9 +95,12 @@ export function imageEngine(runtime: ImageRuntime, deps: {
     }, current.abort.signal, ({ stage, completed, total }) => {
       if (stage !== 'sampling' || total <= 0) return;
       current.state = { ...current.state, current_step: Math.min(completed, total), total_steps: total };
-        }).catch((error: unknown) => {
-      // The native side drops a model that failed mid-run, so load it again next time.
-      if (!(error instanceof ImageCancelled)) loaded = null;
+        }).catch(async (error: unknown) => {
+      // A model that failed mid-run may be in a bad state: drop it and load it again next time.
+      if (!(error instanceof ImageCancelled)) {
+        loaded = null;
+        await runtime.unload().catch(() => undefined);
+      }
       throw error;
     });
     deps.keep(output, file);

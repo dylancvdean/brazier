@@ -180,6 +180,7 @@ test('a model whose generation fails is loaded again for the next image', async 
   const generate = runtime.generate;
   runtime.generate = async () => { throw new Error('internal error'); };
   await assert.rejects(engine.generate(body('sd--v15')), /internal error/);
+  assert.equal(log.at(-1), 'unload');
   runtime.generate = generate;
   await engine.generate(body('sd--v15'));
   assert.equal(log.filter((line) => line.startsWith('load')).length, 2);
