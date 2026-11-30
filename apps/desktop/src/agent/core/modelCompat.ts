@@ -104,13 +104,16 @@ export function inferModelCapabilities(modelId: string): AgentModelCapabilities 
  * Tool names a model may reach for, mapped to Brazier's canonical tools: the
  * names Brazier used before its pi-shaped core (still present in restored
  * transcripts), and common training-set names.
+ *
+ * `shell_run` and `fs_search` are left out on purpose. Their arguments do not
+ * carry over (`cwd` has no place in `bash`, and a literal `query` is not a
+ * regex `pattern`), so a repeated call is reported as an unknown tool and the
+ * model makes it again in the current shape.
  */
 const TOOL_NAME_ALIASES: Record<string, string> = {
   fs_read: 'read',
   fs_write: 'write',
   fs_patch: 'edit',
-  shell_run: 'bash',
-  fs_search: 'grep',
   fs_find: 'find',
   fs_list: 'ls',
   fs_edit: 'edit',

@@ -289,11 +289,11 @@ describe('resolveToolNameAlias', () => {
     expect(resolveToolNameAlias('fs_read', enabled)).toBe('read')
     expect(resolveToolNameAlias('fs_write', enabled)).toBe('write')
     expect(resolveToolNameAlias('fs_patch', enabled)).toBe('edit')
-    expect(resolveToolNameAlias('shell_run', enabled)).toBe('bash')
-    expect(resolveToolNameAlias('fs_search', enabled)).toBe('grep')
     expect(resolveToolNameAlias('fs_find', enabled)).toBe('find')
     expect(resolveToolNameAlias('fs_list', enabled)).toBe('ls')
-    expect(resolveToolNameAlias('shell_run', ['read'])).toBe('shell_run')
+    // Their arguments would change meaning, so these two are not redirected.
+    expect(resolveToolNameAlias('shell_run', enabled)).toBe('shell_run')
+    expect(resolveToolNameAlias('fs_search', enabled)).toBe('fs_search')
   })
 
   it('strips Harmony functions.* prefix when target is enabled', () => {
