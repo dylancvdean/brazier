@@ -143,7 +143,8 @@ fn source_line(source: &SourceInfo, summary_chars: usize) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    if !summary.is_empty() && summary != source.title {
+    // An import's summary is the host path it came from, which a remote model has no business seeing.
+    if !summary.is_empty() && summary != source.title && source.backend != "import" {
         let cut: String = summary.chars().take(summary_chars).collect();
         let ellipsis = if cut.len() < summary.len() { "…" } else { "" };
         line.push_str(&format!(" — {cut}{ellipsis}"));
@@ -182,6 +183,16 @@ pub fn describe_for_model(data_dir: &Path) -> String {
     text
 }
 
+/// The category a source is listed under and filtered by.
+fn heading(source: &SourceInfo) -> String {
+    let category = source.category.trim().to_lowercase();
+    if category.is_empty() {
+        "other".to_owned()
+    } else {
+        category
+    }
+}
+
 /// `knowledge_sources`: every installed source, optionally one category.
 pub async fn sources_tool(data_dir: &Path, arguments: &Value) -> anyhow::Result<String> {
     let dir = data_dir.to_owned();
@@ -195,14 +206,15 @@ pub async fn sources_tool(data_dir: &Path, arguments: &Value) -> anyhow::Result<
         if all.is_empty() {
             return nothing_installed();
         }
-        let shown: Vec<&SourceInfo> = all
+        let mut shown: Vec<&SourceInfo> = all
             .iter()
             .filter(|source| {
                 category
                     .as_deref()
-                    .is_none_or(|wanted| source.category == wanted)
+                    .is_none_or(|wanted| heading(source) == wanted)
             })
             .collect();
+        shown.sort_by_key(|source| heading(source));
         if shown.is_empty() {
             return format!(
                 "No installed source is in that category. {} installed in other categories; \
@@ -215,18 +227,11 @@ pub async fn sources_tool(data_dir: &Path, arguments: &Value) -> anyhow::Result<
              that answer from it]`. Pass the id as `source`.\n",
             shown.len()
         );
-        let mut category = "";
+        let mut category = String::new();
         for source in shown {
-            if source.category != category {
-                category = &source.category;
-                text.push_str(&format!(
-                    "\n{}\n",
-                    if category.is_empty() {
-                        "other"
-                    } else {
-                        category
-                    }
-                ));
+            if heading(source) != category {
+                category = heading(source);
+                text.push_str(&format!("\n{category}\n"));
             }
             text.push_str(&source_line(source, 240));
             text.push('\n');

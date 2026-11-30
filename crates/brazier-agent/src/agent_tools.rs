@@ -905,15 +905,22 @@ pub fn system_prompt_components(
         }
     };
 
-    let knowledge_line = if tool_names.iter().any(|name| name == "knowledge_search") {
-        "- Use knowledge_search and knowledge_read for facts from the offline knowledge sources \
-           installed on this machine; knowledge_sources says what is installed, what each \
-           source covers and which tool answers from it. Search matches document titles. When you rely on a \
-           document, say which source and snapshot date it came from. For exact figures prefer \
-           knowledge_query (SQL over a pack's tables) or knowledge_entity (facts about a named \
-           thing) over recalling a number.\n"
+    let knowledge_list = if tool_names.iter().any(|name| name == "knowledge_sources") {
+        " knowledge_sources says what is installed, what each source covers and which tool \
+         answers from it."
     } else {
         ""
+    };
+    let knowledge_line = if tool_names.iter().any(|name| name == "knowledge_search") {
+        format!(
+            "- Use knowledge_search and knowledge_read for facts from the offline knowledge \
+             sources installed on this machine.{knowledge_list} Search matches document titles. \
+             When you rely on a document, say which source and snapshot date it came from. For \
+             exact figures prefer knowledge_query (SQL over a pack's tables) or knowledge_entity \
+             (facts about a named thing) over recalling a number.\n"
+        )
+    } else {
+        String::new()
     };
     let wikipedia_line = if tool_names.iter().any(|name| name == "wikipedia") {
         "- Use wikipedia for encyclopedic facts from the offline archives installed on this \
