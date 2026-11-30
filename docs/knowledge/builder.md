@@ -30,7 +30,7 @@ place plain `http` is accepted:
 
 ```sh
 python3 -m http.server 8765 --bind 127.0.0.1 --directory ./site
-BRAZIER_KNOWLEDGE_REGISTRY=http://127.0.0.1:8765/index.json cargo run -p brazierd -- --no-auth
+BRAZIER_KNOWLEDGE_PACKS=all BRAZIER_KNOWLEDGE_REGISTRY=http://127.0.0.1:8765/index.json cargo run -p brazierd -- --no-auth
 ```
 
 `brazier-pack inspect <pack>` prints a pack's provenance, counts and checksum.

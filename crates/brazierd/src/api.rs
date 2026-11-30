@@ -1237,7 +1237,7 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             "model_download_jobs": true,
             "model_download_queue": true,
             "model_download_cancel": true,
-            "knowledge_bases": { "wikipedia": true, "kiwix": true, "tools": true, "packs": true, "imports": true },
+            "knowledge_bases": { "wikipedia": true, "kiwix": true, "tools": true, "packs": knowledge_packs_on(), "imports": knowledge_packs_on() },
             "model_trust_acknowledgement": true,
             "video_preprocess": features_pipeline.video_preprocess,
             "audio_interfaces": {
@@ -6600,6 +6600,7 @@ async fn knowledge_query(
     State(state): State<AppState>,
     Json(arguments): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    require_knowledge_packs()?;
     let text = knowledge::query_tool(&state.data_dir, &arguments)
         .await
         .map_err(ApiError::bad_request)?;
@@ -6610,10 +6611,27 @@ async fn knowledge_entity(
     State(state): State<AppState>,
     Json(arguments): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    require_knowledge_packs()?;
     let text = knowledge::entity_tool(&state.data_dir, &arguments)
         .await
         .map_err(ApiError::bad_request)?;
     Ok(Json(json!({ "text": text })))
+}
+
+fn knowledge_packs_on() -> bool {
+    knowledge::packs::PackFlag::current().enabled()
+}
+
+/// Every pack route but the library answers this while the flag is off; the
+/// library reports `enabled: false` so clients can hide the feature.
+fn require_knowledge_packs() -> ApiResult<()> {
+    if knowledge_packs_on() {
+        Ok(())
+    } else {
+        Err(ApiError::not_found(
+            brazier_protocol::knowledge_packs::DISABLED_MESSAGE,
+        ))
+    }
 }
 
 async fn pack_library(
@@ -6630,6 +6648,7 @@ async fn install_pack(
     State(state): State<AppState>,
     Json(request): Json<WikipediaInstallRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    require_knowledge_packs()?;
     if let Some(job) = active_knowledge_job(&state, &request.id).await? {
         return Ok((
             StatusCode::OK,
@@ -6651,6 +6670,7 @@ async fn remove_pack(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    require_knowledge_packs()?;
     if active_knowledge_job(&state, &id).await?.is_some() {
         return Err(ApiError::conflict(
             "that pack is still downloading; cancel it before removing it",
@@ -6670,6 +6690,7 @@ async fn update_knowledge_registry(
     State(state): State<AppState>,
     Json(settings): Json<knowledge::packs::RegistrySettings>,
 ) -> ApiResult<Json<knowledge::packs::RegistrySettings>> {
+    require_knowledge_packs()?;
     knowledge::packs::save_settings(&state.data_dir, &settings)
         .map(Json)
         .map_err(ApiError::bad_request)
@@ -6681,6 +6702,7 @@ async fn import_knowledge(
     Extension(auth): Extension<AuthContext>,
     Json(request): Json<knowledge::packs::ImportRequest>,
 ) -> ApiResult<Json<knowledge::packs::PackView>> {
+    require_knowledge_packs()?;
     // The request names a path on this machine and its text becomes readable
     // through the knowledge tools, so a paired device may not start one.
     if !auth.owner {

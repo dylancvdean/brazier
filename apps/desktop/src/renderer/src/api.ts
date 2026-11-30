@@ -1097,6 +1097,8 @@ export type KnowledgePack = {
 }
 
 export type KnowledgePackLibrary = {
+  /** False while the host's knowledge packs feature flag is off. */
+  enabled: boolean
   registry_url: string | null
   /** `settings`, `environment`, or empty when no registry is configured. */
   registry_source: string

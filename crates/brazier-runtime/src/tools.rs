@@ -51,6 +51,12 @@ pub fn definitions_for(data_dir: &std::path::Path) -> Value {
     let Some(items) = defs.as_array_mut() else {
         return defs;
     };
+    let flag = crate::knowledge::packs::PackFlag::current();
+    items.retain(|item| {
+        item.pointer("/function/name")
+            .and_then(Value::as_str)
+            .is_none_or(|name| flag.allows_tool(name))
+    });
     for item in items {
         let Some(name) = item.pointer("/function/name").and_then(Value::as_str) else {
             continue;
@@ -406,9 +412,18 @@ pub fn catalog() -> Value {
 /// Catalog entries reflecting the live JavaScript sandbox configuration.
 pub fn catalog_for(data_dir: &std::path::Path) -> Value {
     let settings = crate::runtime_settings::load(data_dir);
-    catalog_for_config(&crate::js_sandbox::JsSandboxConfig::from_runtime_settings(
-        &settings,
-    ))
+    let mut catalog = catalog_for_config(
+        &crate::js_sandbox::JsSandboxConfig::from_runtime_settings(&settings),
+    );
+    let flag = crate::knowledge::packs::PackFlag::current();
+    if let Some(items) = catalog.get_mut("data").and_then(Value::as_array_mut) {
+        items.retain(|item| {
+            item.get("name")
+                .and_then(Value::as_str)
+                .is_none_or(|name| flag.allows_tool(name))
+        });
+    }
+    catalog
 }
 
 fn catalog_for_config(js_config: &crate::js_sandbox::JsSandboxConfig) -> Value {
@@ -618,6 +633,13 @@ pub async fn execute_with_context(
                 "wikipedia requires daemon data directory context"
             )),
         },
+        "knowledge_query" | "knowledge_entity"
+            if !crate::knowledge::packs::PackFlag::current().enabled() =>
+        {
+            Err(anyhow::anyhow!(
+                brazier_protocol::knowledge_packs::DISABLED_MESSAGE
+            ))
+        }
         "knowledge_query" | "knowledge_entity" => match data_dir {
             Some(dir) if name == "knowledge_query" => crate::knowledge::query_tool(dir, &parsed)
                 .await

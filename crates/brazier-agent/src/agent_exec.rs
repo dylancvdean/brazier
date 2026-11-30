@@ -697,6 +697,11 @@ async fn run_tool(
         "knowledge_search" => Ok(ToolOutcome::text(
             brazier_runtime::knowledge::search_tool(context.data_dir, arguments).await?,
         )),
+        "knowledge_query" | "knowledge_entity"
+            if !brazier_protocol::knowledge_packs::PackFlag::current().enabled() =>
+        {
+            anyhow::bail!(brazier_protocol::knowledge_packs::DISABLED_MESSAGE)
+        }
         "knowledge_query" => Ok(ToolOutcome::text(
             brazier_runtime::knowledge::query_tool(context.data_dir, arguments).await?,
         )),

@@ -31,6 +31,8 @@ export type KnowledgePack = {
   installed: { version: string; snapshot: string; bytes: number } | null;
 };
 export type KnowledgePackLibrary = {
+  /** False while the host's knowledge packs feature flag is off. */
+  enabled?: boolean;
   registry_url: string | null; packs: KnowledgePack[]; imports: KnowledgePack[]; registry_error: string | null;
 };
 export type WikipediaLibrary = { archives: WikipediaArchive[]; fetched_at: string; catalog_error: string | null };
