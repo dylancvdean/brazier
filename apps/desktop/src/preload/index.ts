@@ -164,6 +164,8 @@ contextBridge.exposeInMainWorld('brazier', {
     invoke('brazier:connection-profiles:verify-pairing-origin', origin),
   localPairingOrigin: (): Promise<string | null> =>
     invoke('brazier:connection-profiles:local-pairing-origin'),
+  tailscalePairingOrigin: (): Promise<string | null> =>
+    invoke('brazier:connection-profiles:tailscale-pairing-origin'),
   listConnectionProfiles: (): Promise<BrazierConnectionProfile[]> =>
     invoke('brazier:connection-profiles:list'),
   getCurrentConnectionProfile: (): Promise<BrazierConnectionProfileSummary> =>

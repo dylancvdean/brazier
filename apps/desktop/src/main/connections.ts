@@ -680,11 +680,28 @@ export function localNetworkAddress(
     .find(Boolean)?.address ?? null
 }
 
+const TAILSCALE_INTERFACE = /^(tailscale|utun|tun)/i
+
+/** This computer's Tailscale IPv4 address (100.64.0.0/10 on a tunnel interface), if it has one. */
+export function tailscaleAddress(
+  interfaces: ReturnType<typeof networkInterfaces> = networkInterfaces()
+): string | null {
+  for (const [name, entries] of Object.entries(interfaces)) {
+    if (!TAILSCALE_INTERFACE.test(name)) continue
+    for (const entry of entries ?? []) {
+      const [a, b] = entry.address.split('.').map(Number)
+      if (entry.family === 'IPv4' && !entry.internal && a === 100 && b >= 64 && b <= 127) return entry.address
+    }
+  }
+  return null
+}
+
 export function localPairingOrigin(
   activeAddress: string,
-  interfaces?: ReturnType<typeof networkInterfaces>
+  interfaces?: ReturnType<typeof networkInterfaces>,
+  network: 'lan' | 'tailscale' = 'lan'
 ): string | null {
-  const address = localNetworkAddress(interfaces)
+  const address = network === 'tailscale' ? tailscaleAddress(interfaces) : localNetworkAddress(interfaces)
   if (!address) return null
   const url = new URL(normalizeDaemonBaseUrl(activeAddress))
   const port = url.port || (url.protocol === 'http:' ? '80' : '')
