@@ -396,8 +396,11 @@ export function VoiceSessionConfig(props: Props): React.JSX.Element {
   }
 
   // A Simple session offers the pi-shaped core and MCP tools, plus whatever
-  // it already has enabled.
-  const simpleSession = (agentSession?.runtime_id ?? defaultRuntimeId) === 'simple'
+  // it already has enabled. A daemon from before Simple was narrowed marks no
+  // core, and there every tool is offered.
+  const simpleSession =
+    (agentSession?.runtime_id ?? defaultRuntimeId) === 'simple' &&
+    agentTools.some((tool) => tool.simple_tool === true)
   const offeredAgentTools = simpleSession
     ? agentTools.filter(
         (tool) =>

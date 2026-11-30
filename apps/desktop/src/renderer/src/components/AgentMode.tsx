@@ -840,20 +840,21 @@ export function AgentMode(props: Props): React.JSX.Element {
   const powerfulMode = activeRuntimeId === 'powerful'
   /**
    * Tools this mode exposes. Simple sessions get the pi-shaped core and MCP
-   * tools, plus whatever an older session already has enabled.
+   * tools, plus whatever an older session already has enabled. A daemon from
+   * before the core was marked hides only the power tools.
    */
-  const visibleTools = useMemo(
-    () =>
-      powerfulMode
-        ? tools
-        : tools.filter(
-            (tool) =>
-              tool.simple_tool === true ||
-              tool.name.startsWith('mcp/') ||
-              (session?.enabled_tools?.includes(tool.name) ?? false)
-          ),
-    [tools, powerfulMode, session?.enabled_tools]
-  )
+  const visibleTools = useMemo(() => {
+    if (powerfulMode) return tools
+    if (!tools.some((tool) => tool.simple_tool === true)) {
+      return tools.filter((tool) => tool.power_tool !== true)
+    }
+    return tools.filter(
+      (tool) =>
+        tool.simple_tool === true ||
+        tool.name.startsWith('mcp/') ||
+        (session?.enabled_tools?.includes(tool.name) ?? false)
+    )
+  }, [tools, powerfulMode, session?.enabled_tools])
   const availableToolNames = useMemo(() => visibleTools.map((tool) => tool.name), [visibleTools])
   const enabledToolNames = useMemo(() => {
     const selected = session?.enabled_tools ?? pendingEnabledTools ?? availableToolNames

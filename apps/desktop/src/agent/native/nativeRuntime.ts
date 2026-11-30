@@ -1544,8 +1544,11 @@ export class NativeAgentRuntime implements AgentRuntime {
     const parentToolNames = parentState.enabledTools ?? catalog.map((tool) => tool.name)
     // A child is a new session in the parent's mode. A Simple parent from
     // before that mode was narrowed may hold tools a new Simple session cannot.
+    // A daemon from before the narrowing marks no core and refuses nothing.
+    const narrowed =
+      this.descriptor.id !== 'powerful' && catalog.some((tool) => tool.simpleTool === true)
     const offered = (tool: AgentToolDefinition): boolean =>
-      this.descriptor.id === 'powerful' || tool.simpleTool === true || tool.name.startsWith('mcp/')
+      !narrowed || tool.simpleTool === true || tool.name.startsWith('mcp/')
     const childTools = catalog.filter(
       (tool) => childEnabledTools(parentToolNames).includes(tool.name) && offered(tool)
     )
