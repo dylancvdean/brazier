@@ -18,6 +18,8 @@ export type CatalogueEntry = {
 const restrictedTerms: [RegExp, string][] = [
   [/(^|\/)LFM/i, 'LFM Open License 1.0'], [/SD-Turbo/i, 'Stability AI Community License'],
   [/stable-diffusion-v1-5/i, 'CreativeML OpenRAIL-M'], [/gemma-3/i, 'Gemma Terms of Use'],
+  // Google publishes Gemma 4 under Apache 2.0, but these conversions' cards state the Gemma terms, which is what a download shows.
+  [/mlx-community\/gemma-4/i, 'Gemma Terms of Use'],
 ];
 const terms = (slug: string) => restrictedTerms.find(([pattern]) => pattern.test(slug))?.[1];
 

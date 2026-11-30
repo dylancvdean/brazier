@@ -18,7 +18,7 @@ const fail = (id: string, message: string) => { failures += 1; console.error(`FA
 
 for (const entry of catalogue) {
   try {
-    const response = await fetch(`https://huggingface.co/api/models/${entry.slug}?expand[]=gguf&expand[]=gated&expand[]=private`);
+    const response = await fetch(`https://huggingface.co/api/models/${entry.slug}?expand[]=gguf&expand[]=gated&expand[]=private&expand[]=cardData`);
     if (!response.ok) { fail(entry.id, `${entry.slug} returned HTTP ${response.status}`); continue; }
     const info = await response.json() as { gated?: unknown; private?: unknown; gguf?: { architecture?: string }; cardData?: unknown };
     if (info.gated || info.private) { fail(entry.id, `${entry.slug} is gated or private`); continue; }
