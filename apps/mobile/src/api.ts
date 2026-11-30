@@ -313,10 +313,14 @@ export function daemonClient(fetch: Request, credential: Credential) {
     },
     /** Whether the host is still writing a reply it will save to the conversation. Hosts without this say no. */
     async turnActive(id: string, waitSeconds = 0): Promise<boolean> {
+      return await this.turnState(id, waitSeconds) === 'active';
+    },
+    /** As `turnActive`, telling a host that does not save replies itself (`unsupported`) from an idle one. */
+    async turnState(id: string, waitSeconds = 0): Promise<'active' | 'idle' | 'unsupported'> {
       try {
-        return (await json<{ active?: boolean }>(turnPath(id, waitSeconds))).active === true;
+        return (await json<{ active?: boolean }>(turnPath(id, waitSeconds))).active === true ? 'active' : 'idle';
       } catch (cause) {
-        if (cause instanceof DaemonError && (cause.status === 404 || cause.status === 405)) return false;
+        if (cause instanceof DaemonError && (cause.status === 404 || cause.status === 405)) return 'unsupported';
         throw cause;
       }
     },
