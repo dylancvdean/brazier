@@ -1347,6 +1347,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_selections_stored_under_old_names_are_read_under_the_current_ones() {
+        let (_dir, db) = database().await;
+        let session = db
+            .create_agent_session(session_request(None))
+            .await
+            .expect("create session");
+        sqlx::query("UPDATE agent_sessions SET enabled_tools_json = ? WHERE id = ?")
+            .bind(r#"["fs_read","fs_patch","shell_run","git_status","fs_search","fs_find","fs_list","fs_write"]"#)
+            .bind(&session.id)
+            .execute(&db.pool)
+            .await
+            .expect("old fixture");
+
+        let restored = db.agent_session(&session.id).await.expect("session");
+        assert_eq!(
+            restored.enabled_tools.expect("selection"),
+            vec!["read", "edit", "bash", "git_status", "grep", "find", "ls", "write"]
+        );
+    }
+
+    #[tokio::test]
     async fn messages_append_in_order_and_can_be_replaced_by_compaction() {
         let (_dir, db) = database().await;
         let session = db

@@ -10608,15 +10608,26 @@ mod tests {
             default["system_prompt"]
                 .as_str()
                 .unwrap()
-                .contains("{identity}")
+                .contains("{preamble}")
         );
-        assert!(
-            default["resolved_prompt"]
-                .as_str()
-                .unwrap()
-                .contains("You are Brazier's coding and system agent")
-        );
-        assert_eq!(default["components"].as_array().unwrap().len(), 6);
+        let resolved = default["resolved_prompt"].as_str().unwrap();
+        assert!(resolved.starts_with("You are a coding assistant running inside Brazier"));
+        assert!(resolved.contains("<tools>\n- read: Read file contents\n"));
+        assert!(resolved.contains("</permissions>\n\n<cwd>\n"));
+        // The pi-shaped sections, and the older shortcuts a stored workspace
+        // prompt may still use.
+        let components: Vec<&str> = default["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|component| component["name"].as_str())
+            .collect();
+        for name in ["preamble", "tool_list", "rules", "sandbox", "project_context", "cwd"] {
+            assert!(components.contains(&name), "{name} missing from {components:?}");
+        }
+        for name in ["identity", "workspace", "permissions", "working_rules", "tools"] {
+            assert!(components.contains(&name), "{name} missing from {components:?}");
+        }
 
         let (status, saved) = json_request(
             &app,
@@ -10672,7 +10683,9 @@ mod tests {
             restricted_prompt["system_prompt"]
                 .as_str()
                 .unwrap()
-                .contains("Available tools: fs_read."),
+                // A selection sent under a name from before the pi-shaped
+                // core is stored under the current name.
+                .contains("Available tools: read."),
             "{restricted_prompt}"
         );
 
@@ -10693,7 +10706,7 @@ mod tests {
             reset["system_prompt"]
                 .as_str()
                 .unwrap()
-                .contains("You are Brazier's coding and system agent")
+                .contains("You are a coding assistant running inside Brazier")
         );
     }
 
@@ -12436,7 +12449,12 @@ mod tests {
         let simple_tools = simple_session["enabled_tools"]
             .as_array()
             .expect("stored tool list");
-        assert!(simple_tools.iter().any(|entry| entry == "shell_run"));
+        // Simple mode is the pi-shaped core and nothing else.
+        let expected: Vec<Value> = crate::agent_tools::SIMPLE_TOOLS
+            .iter()
+            .map(|name| json!(name))
+            .collect();
+        assert_eq!(simple_tools, &expected);
         assert!(
             !simple_tools.iter().any(|entry| entry == "web_search"),
             "simple mode must not expose power tools"
@@ -12457,6 +12475,12 @@ mod tests {
             .as_array()
             .expect("stored tool list");
         assert!(powerful_tools.iter().any(|entry| entry == "web_search"));
+        // Powerful mode is a superset of Simple mode.
+        for name in simple_tools {
+            assert!(powerful_tools.contains(name), "{name} missing from powerful");
+        }
+        assert!(powerful_tools.iter().any(|entry| entry == "git_status"));
+        assert!(powerful_tools.iter().any(|entry| entry == "spawn_subagent"));
         assert!(
             !powerful_tools.iter().any(|entry| entry == "web_fetch"),
             "only the enabled power tools are on by default"
@@ -12471,7 +12495,21 @@ mod tests {
                 "workspace_path": workspace.path().display().to_string(),
                 "model": "gguf:test",
                 "runtime_id": "simple",
-                "enabled_tools": ["shell_run", "web_search"]
+                "enabled_tools": ["bash", "web_search"]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // So is any Brazier tool outside the pi-shaped core.
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": "gguf:test",
+                "runtime_id": "simple",
+                "enabled_tools": ["bash", "git_status"]
             }),
         )
         .await;
@@ -12485,7 +12523,8 @@ mod tests {
         let (status, catalog) = get_request(&app, "/api/v1/agent/tools").await;
         assert_eq!(status, StatusCode::OK);
         let tools = catalog["data"].as_array().unwrap();
-        assert!(tools.iter().any(|tool| tool["name"] == "shell_run"));
+        assert!(tools.iter().any(|tool| tool["name"] == "bash"));
+        assert!(!tools.iter().any(|tool| tool["name"] == "shell_run"));
         for tool in tools {
             assert!(tool["description"].as_str().unwrap().len() > 20);
             assert_eq!(tool["input_schema"]["type"], "object");
@@ -12789,6 +12828,48 @@ done
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+        // The selection was sent under the old names and is stored under the
+        // current ones; a call under either name reaches the same tool.
+        assert_eq!(session["enabled_tools"], json!(["read", "ls"]));
+        tokio::fs::write(workspace.path().join("note.txt"), "hello")
+            .await
+            .unwrap();
+        for tool in ["read", "fs_read"] {
+            let (status, allowed) = json_request(
+                &app,
+                "POST",
+                "/api/v1/agent/exec",
+                json!({
+                    "session_id": session_id,
+                    "tool": tool,
+                    "arguments": { "path": "note.txt" }
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{allowed}");
+            if cfg!(unix) {
+                assert!(
+                    allowed["output"].as_str().unwrap().contains("hello"),
+                    "{allowed}"
+                );
+            }
+        }
+        // The old name of a tool that is not enabled is refused like the new one.
+        for tool in ["bash", "shell_run", "write", "fs_write"] {
+            let (status, refused) = json_request(
+                &app,
+                "POST",
+                "/api/v1/agent/exec",
+                json!({
+                    "session_id": session_id,
+                    "tool": tool,
+                    "arguments": { "command": "echo nope", "path": "x", "content": "x" }
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{tool}: {refused}");
+        }
     }
 
     #[tokio::test]
@@ -12892,7 +12973,8 @@ done
             "/api/v1/agent/sessions",
             json!({
                 "workspace_path": workspace.path().display().to_string(),
-                "model": "gguf:test"
+                "model": "gguf:test",
+                "runtime_id": "powerful"
             }),
         )
         .await;
