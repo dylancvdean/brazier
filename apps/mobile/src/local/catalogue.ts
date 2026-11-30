@@ -27,10 +27,10 @@ const image = (id: string, slug: string, entry: string, name: string, detail: st
 
 /** To add a model: add a line here, then run `pnpm --filter @brazier/mobile catalogue:verify`. */
 export const catalogue: readonly CatalogueEntry[] = [
-  gguf('ornith-1.5-9b', 'ornith-ai/Ornith-1.5-9B-GGUF', 'Ornith-1.5-9B-Q4_K_M.gguf', 'Ornith 1.5 9B', '9B', 5_780_090_816, 92,
-    'Qwen3.5 9B trained further for multi-step problem solving and tool use. For devices with plenty of memory.'),
   gguf('qwen3.5-9b', 'unsloth/Qwen3.5-9B-GGUF', 'Qwen3.5-9B-Q4_K_M.gguf', 'Qwen3.5 9B', '9B', 5_680_522_464, 90,
-    'Strong reasoning and writing, for devices with plenty of memory. Slower to reply.'),
+    'The strongest pick: better reasoning and writing, for devices with plenty of memory. Slower to reply.'),
+  gguf('ornith-1.5-9b', 'ornith-ai/Ornith-1.5-9B-GGUF', 'Ornith-1.5-9B-Q4_K_M.gguf', 'Ornith 1.5 9B', '9B', 5_780_090_816, 88,
+    'Qwen3.5 9B trained further for multi-step problem solving and tool use. For devices with plenty of memory.'),
   gguf('gemma-4-e4b', 'unsloth/gemma-4-E4B-it-GGUF', 'gemma-4-E4B-it-Q4_K_M.gguf', 'Gemma 4 E4B', 'E4B', 4_977_171_584, 86,
     'Google\'s current on-device model: natural writing and solid reasoning. A large download for its speed.'),
   gguf('lfm2.5-8b-a1b', 'LiquidAI/LFM2.5-8B-A1B-GGUF', 'LFM2.5-8B-A1B-Q4_K_M.gguf', 'LFM2.5 8B A1B', '8B', 5_155_564_768, 82,
