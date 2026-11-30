@@ -1,6 +1,7 @@
 import { fetch } from 'expo/fetch';
 import { Agent, AgentUnavailable } from './Agent.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { withReconnect } from './reconnect.ts';
 import { Alert, AppState, BackHandler, ScrollView, Text, useColorScheme, View } from 'react-native';
 import { daemonClient, DaemonError, UnreachableError, type Credential, type Host } from './api.ts';
 import { Chat } from './Chat.tsx';
@@ -98,11 +99,30 @@ function Shell({ preferences, onPreferences }: {
     if (!credential) return;
     let active = true;
     let checking = false;
+    let again = false;
     const verify = async () => {
-      if (checking) return;
+      // A check started before the app was backgrounded can still be waiting on a dead connection.
+      if (checking) { again = true; return; }
       checking = true;
       try {
-        const result = await daemonClient(fetch, credential).verify();
+        // The first request after returning to the foreground often fails before the network is back.
+        const result = await withReconnect({
+          attempt: async () => {
+            // A connection that died in the background can otherwise wait indefinitely.
+            const timeout = new AbortController();
+            const timer = setTimeout(() => timeout.abort(), 8_000);
+            try {
+              return await daemonClient((url, init) => fetch(url, { ...init, signal: timeout.signal }), credential).verify();
+            } catch (error) {
+              if (!timeout.signal.aborted) throw error;
+              throw new UnreachableError('The host did not answer. Check the network and that Brazier is running there.');
+            } finally {
+              clearTimeout(timer);
+            }
+          },
+          transient: (error) => error instanceof UnreachableError,
+          wanted: () => active,
+        });
         if (!active) return;
         setVerified({ credential, host: result });
         // A check on return to the foreground can succeed after an earlier one failed.
@@ -119,9 +139,11 @@ function Shell({ preferences, onPreferences }: {
         const reason = error instanceof UnreachableError
           ? await checkLocalNetwork(credential.origin, 5_000).then(() => error, (cause: unknown) => cause)
           : error;
-        if (active) reportAccess(reason);
+        // A check cut off by the app leaving the foreground is repeated on return.
+        if (active && AppState.currentState === 'active') reportAccess(reason);
       } finally {
         checking = false;
+        if (active && again) { again = false; void verify(); }
       }
     };
     void verify();
