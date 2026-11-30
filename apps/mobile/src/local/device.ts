@@ -64,20 +64,30 @@ function changeInstalled(change: (models: InstalledModel[]) => InstalledModel[])
 
 const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
-// Written in one step, unlike `textFiles`: it is rewritten for every log line of a load.
+// Rewritten for every log line of a load, and the app may die during any of those writes: the new text goes
+// beside the note and is then moved into place, so a complete note is always on disk.
 const loadNote: TraceStore = {
   read() {
     const file = new File(root(), 'loading.json');
-    return file.exists ? file.textSync() : null;
+    if (file.exists) return file.textSync();
+    // The app died between removing the old note and moving the new one into place.
+    const next = new File(root(), 'loading.json.next');
+    return next.exists ? next.textSync() : null;
   },
   write(text) {
-    const file = new File(root(), 'loading.json');
-    if (!file.exists) file.create({ intermediates: true });
-    file.write(text);
-  },
-  remove() {
+    const next = new File(root(), 'loading.json.next');
+    if (next.exists) next.delete();
+    next.create({ intermediates: true });
+    next.write(text);
     const file = new File(root(), 'loading.json');
     if (file.exists) file.delete();
+    next.move(file);
+  },
+  remove() {
+    for (const name of ['loading.json', 'loading.json.next']) {
+      const file = new File(root(), name);
+      if (file.exists) file.delete();
+    }
   },
 };
 
