@@ -68,6 +68,17 @@ std::string last_error(const char* fallback) {
     return text && *text ? text : fallback;
 }
 
+// A failed generation reports where it stopped; the error logged on the way says why.
+std::string generation_error() {
+    std::string error = last_error("Image generation failed.");
+    std::lock_guard<std::mutex> lock(log_mutex);
+    if (!last_log_error.empty() && error.find(last_log_error) == std::string::npos &&
+        last_log_error.find(error) == std::string::npos) {
+        error += " (" + last_log_error + ")";
+    }
+    return error;
+}
+
 struct Options {
     sd_opt_t* value;
     ~Options() { sd_opt_free(value); }
@@ -177,7 +188,7 @@ Outcome ImageEngine::generate(const ImageRequest& request, const Progress& progr
     const sd_tensor_t* tensor =
         status == SD_STATUS_OK && result && sd_result_get_image_count(result) > 0 ? sd_result_get_image(result, 0) : nullptr;
     if (!tensor || sd_tensor_type(tensor) != SD_TENSOR_U8 || sd_tensor_rank(tensor) != 3) {
-        error = last_error("Image generation failed.");
+        error = generation_error();
         sd_result_free(result);
         return Outcome::Failed;
     }
