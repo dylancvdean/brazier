@@ -112,7 +112,55 @@ pub fn sources(data_dir: &Path) -> Vec<SourceInfo> {
         .collect()
 }
 
-/// Sentence appended to the tool descriptions so the model knows what is on disk.
+/// How many sources the tool description lists before pointing at the tool.
+const LISTED_SOURCES: usize = 20;
+
+/// Which tools a source answers, in the words the model calls them by.
+fn tools_for(source: &SourceInfo) -> String {
+    let capabilities = source.capabilities;
+    let packs = packs::PackFlag::current().enabled();
+    let mut tools = Vec::new();
+    if capabilities.search {
+        tools.push("knowledge_search");
+    }
+    if capabilities.documents {
+        tools.push("knowledge_read");
+    }
+    if capabilities.sql && packs {
+        tools.push("knowledge_query");
+    }
+    if capabilities.graph && packs {
+        tools.push("knowledge_entity");
+    }
+    tools.join(", ")
+}
+
+/// One source on one line: its id, what it covers and which tools answer from it.
+fn source_line(source: &SourceInfo, summary_chars: usize) -> String {
+    let mut line = format!("- {}: {}", source.id, source.title);
+    let summary: String = source
+        .summary
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // An import's summary is the host path it came from, which a remote model has no business seeing.
+    if !summary.is_empty() && summary != source.title && source.backend != "import" {
+        let cut: String = summary.chars().take(summary_chars).collect();
+        let ellipsis = if cut.len() < summary.len() { "…" } else { "" };
+        line.push_str(&format!(" — {cut}{ellipsis}"));
+    }
+    if !source.snapshot.is_empty() {
+        line.push_str(&format!(" (snapshot {})", source.snapshot));
+    }
+    let tools = tools_for(source);
+    if !tools.is_empty() {
+        line.push_str(&format!(" [{tools}]"));
+    }
+    line
+}
+
+/// The installed sources, appended once to the `knowledge_sources` description
+/// so the model knows what is on disk and which tool answers from each.
 pub fn describe_for_model(data_dir: &Path) -> String {
     let sources = sources(data_dir);
     if sources.is_empty() {
@@ -120,18 +168,78 @@ pub fn describe_for_model(data_dir: &Path) -> String {
                 Knowledge bases."
             .to_owned();
     }
-    let list = sources
-        .iter()
-        .take(40)
-        .map(|source| format!("{} ({})", source.id, source.title))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let more = if sources.len() > 40 {
-        format!(", and {} more", sources.len() - 40)
+    let mut text =
+        "Installed now, as `id: title — what it covers [tools that answer from it]`:".to_owned();
+    for source in sources.iter().take(LISTED_SOURCES) {
+        text.push('\n');
+        text.push_str(&source_line(source, 80));
+    }
+    if sources.len() > LISTED_SOURCES {
+        text.push_str(&format!(
+            "\nand {} more: call this tool to list them.",
+            sources.len() - LISTED_SOURCES
+        ));
+    }
+    text
+}
+
+/// The category a source is listed under and filtered by.
+fn heading(source: &SourceInfo) -> String {
+    let category = source.category.trim().to_lowercase();
+    if category.is_empty() {
+        "other".to_owned()
     } else {
-        String::new()
-    };
-    format!("Installed sources: {list}{more}.")
+        category
+    }
+}
+
+/// `knowledge_sources`: every installed source, optionally one category.
+pub async fn sources_tool(data_dir: &Path, arguments: &Value) -> anyhow::Result<String> {
+    let dir = data_dir.to_owned();
+    let category = arguments
+        .get("category")
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_lowercase())
+        .filter(|value| !value.is_empty());
+    tokio::task::spawn_blocking(move || {
+        let all = sources(&dir);
+        if all.is_empty() {
+            return nothing_installed();
+        }
+        let mut shown: Vec<&SourceInfo> = all
+            .iter()
+            .filter(|source| {
+                category
+                    .as_deref()
+                    .is_none_or(|wanted| heading(source) == wanted)
+            })
+            .collect();
+        shown.sort_by_key(|source| heading(source));
+        if shown.is_empty() {
+            return format!(
+                "No installed source is in that category. {} installed in other categories; \
+                 call again without `category`.",
+                all.len()
+            );
+        }
+        let mut text = format!(
+            "{} installed offline knowledge source(s), as `id: title — what it covers [tools \
+             that answer from it]`. Pass the id as `source`.\n",
+            shown.len()
+        );
+        let mut category = String::new();
+        for source in shown {
+            if heading(source) != category {
+                category = heading(source);
+                text.push_str(&format!("\n{category}\n"));
+            }
+            text.push_str(&source_line(source, 240));
+            text.push('\n');
+        }
+        text
+    })
+    .await
+    .map_err(Into::into)
 }
 
 /// One line of provenance: what, when, under which licence.
@@ -658,7 +766,26 @@ mod tests {
         .await
         .unwrap();
         assert!(other.contains("No installed source matches that filter"));
-        assert!(describe_for_model(dir.path()).contains("wikibooks_en_all (Wikibooks)"));
+        let described = describe_for_model(dir.path());
+        assert!(
+            described.contains("- wikibooks_en_all: Wikibooks"),
+            "{described}"
+        );
+        assert!(
+            described.contains("[knowledge_search, knowledge_read]"),
+            "{described}"
+        );
+        let listed = sources_tool(dir.path(), &json!({ "category": "general" }))
+            .await
+            .unwrap();
+        assert!(listed.contains("- wikibooks_en_all: Wikibooks"), "{listed}");
+        let none = sources_tool(dir.path(), &json!({ "category": "legal" }))
+            .await
+            .unwrap();
+        assert!(
+            none.contains("No installed source is in that category"),
+            "{none}"
+        );
     }
 
     #[tokio::test]

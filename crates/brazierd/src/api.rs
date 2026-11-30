@@ -8778,9 +8778,7 @@ fn agent_tool_definitions(data_dir: &std::path::Path) -> Value {
     for entry in &mut definitions {
         let note = match entry["name"].as_str() {
             Some("wikipedia") => &installed,
-            Some(
-                "knowledge_search" | "knowledge_read" | "knowledge_query" | "knowledge_entity",
-            ) => &knowledge_sources,
+            Some("knowledge_sources") => &knowledge_sources,
             _ => continue,
         };
         if let Some(text) = entry["description"].as_str() {

@@ -95,6 +95,7 @@ fn label(name: &str) -> &'static str {
         "request_permission" => "Request access",
         "spawn_subagent" => "Spawn subagent",
         "wikipedia" => "Wikipedia",
+        "knowledge_sources" => "Knowledge sources",
         "knowledge_search" => "Knowledge search",
         "knowledge_read" => "Knowledge reader",
         "knowledge_query" => "Knowledge query",
@@ -635,8 +636,18 @@ fn raw_definitions() -> Vec<RawDefinition> {
             ),
         ),
         (
+            "knowledge_sources",
+            "List the offline knowledge sources installed on this machine: each one's id, what it covers, its snapshot date and which knowledge tools answer from it. Use an id as `source` in the other knowledge tools.",
+            object(
+                json!({
+                    "category": { "type": "string", "description": "Only sources in this category, for example `general`, `technical`, `scientific`, `legal`, `literature` or `geography`." }
+                }),
+                vec![],
+            ),
+        ),
+        (
             "knowledge_search",
-            "Search the offline knowledge sources installed on this machine (Kiwix archives such as Wiktionary, Stack Exchange or ArchWiki, and Brazier knowledge packs). Matches words in document titles; it is not a web search. Results name the source, its snapshot date and licence, and a `document` id to open with knowledge_read. Cite the source and snapshot date when you use a result.",
+            "Search the offline knowledge sources installed on this machine (listed under knowledge_sources). Matches words in document titles; it is not a web search. Results name the source, its snapshot date and licence, and a `document` id to open with knowledge_read. Cite the source and snapshot date when you use a result.",
             object(
                 json!({
                     "query": { "type": "string", "description": "Words to look for in document titles, for example `pacman mirror`." },
@@ -665,7 +676,7 @@ fn raw_definitions() -> Vec<RawDefinition> {
             "Query the tables of an installed offline knowledge pack with read-only SQL (SQLite dialect), for exact figures such as populations, statistics or nutrient values. Call it without `sql` first to see the tables, columns and units. Only a single SELECT is allowed. Cite the source and snapshot date shown with the result.",
             object(
                 json!({
-                    "source": { "type": "string", "description": "Pack id. Required when more than one pack has tables." },
+                    "source": { "type": "string", "description": "Pack id from knowledge_sources. Required when more than one pack has tables." },
                     "sql": { "type": "string", "description": "One SELECT statement. Omit to list the tables and columns." },
                     "max_rows": { "type": "integer", "minimum": 1, "maximum": 500 }
                 }),
@@ -894,14 +905,22 @@ pub fn system_prompt_components(
         }
     };
 
-    let knowledge_line = if tool_names.iter().any(|name| name == "knowledge_search") {
-        "- Use knowledge_search and knowledge_read for facts from the offline knowledge sources \
-           installed on this machine. Search matches document titles. When you rely on a \
-           document, say which source and snapshot date it came from. For exact figures prefer \
-           knowledge_query (SQL over a pack's tables) or knowledge_entity (facts about a named \
-           thing) over recalling a number.\n"
+    let knowledge_list = if tool_names.iter().any(|name| name == "knowledge_sources") {
+        " knowledge_sources says what is installed, what each source covers and which tool \
+         answers from it."
     } else {
         ""
+    };
+    let knowledge_line = if tool_names.iter().any(|name| name == "knowledge_search") {
+        format!(
+            "- Use knowledge_search and knowledge_read for facts from the offline knowledge \
+             sources installed on this machine.{knowledge_list} Search matches document titles. \
+             When you rely on a document, say which source and snapshot date it came from. For \
+             exact figures prefer knowledge_query (SQL over a pack's tables) or knowledge_entity \
+             (facts about a named thing) over recalling a number.\n"
+        )
+    } else {
+        String::new()
     };
     let wikipedia_line = if tool_names.iter().any(|name| name == "wikipedia") {
         "- Use wikipedia for encyclopedic facts from the offline archives installed on this \
