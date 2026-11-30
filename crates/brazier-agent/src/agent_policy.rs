@@ -28,6 +28,15 @@ pub struct ToolSpec {
 /// refused before it reaches an executor.
 #[rustfmt::skip]
 pub const TOOL_SPECS: &[ToolSpec] = &[
+    // The pi-shaped core: the whole Simple mode surface, and the base of
+    // Powerful mode. Names and arguments follow pi's coding agent.
+    ToolSpec { name: "read", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
+    ToolSpec { name: "bash", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: true },
+    ToolSpec { name: "edit", risk: ToolRiskLevel::Write, executes: false, needs_workspace: true },
+    ToolSpec { name: "write", risk: ToolRiskLevel::Write, executes: false, needs_workspace: true },
+    ToolSpec { name: "grep", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
+    ToolSpec { name: "find", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
+    ToolSpec { name: "ls", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
     ToolSpec { name: "workspace_info", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "fs_list", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
     ToolSpec { name: "fs_read", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
@@ -81,6 +90,57 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec { name: "web_fetch", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: false },
     ToolSpec { name: "lsp_diagnostics", risk: ToolRiskLevel::Read, executes: true, needs_workspace: true },
 ];
+
+/// Tool names from before the pi-shaped core, with the tool that replaced each.
+/// They are no longer offered to models, but stay executable with their old
+/// arguments so a restored session that calls one keeps working, and a stored
+/// tool selection that names one is read as its replacement.
+pub const LEGACY_TOOL_ALIASES: &[(&str, &str)] = &[
+    ("fs_read", "read"),
+    ("shell_run", "bash"),
+    ("fs_patch", "edit"),
+    ("fs_write", "write"),
+    ("fs_search", "grep"),
+    ("fs_find", "find"),
+    ("fs_list", "ls"),
+];
+
+/// The current name of a tool: the replacement of a legacy name, or the name
+/// itself.
+pub fn canonical_tool_name(name: &str) -> &str {
+    LEGACY_TOOL_ALIASES
+        .iter()
+        .find(|(legacy, _)| *legacy == name)
+        .map_or(name, |(_, current)| current)
+}
+
+pub fn is_legacy_tool_name(name: &str) -> bool {
+    LEGACY_TOOL_ALIASES
+        .iter()
+        .any(|(legacy, _)| *legacy == name)
+}
+
+/// Rewrite legacy names in a stored tool selection to their replacements,
+/// keeping order and dropping the duplicates that produces.
+pub fn canonical_tool_selection(names: &[String]) -> Vec<String> {
+    let mut canonical: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        let current = canonical_tool_name(name);
+        if !canonical.iter().any(|seen| seen == current) {
+            canonical.push(current.to_owned());
+        }
+    }
+    canonical
+}
+
+/// Whether a selection enables `tool`, treating a legacy name and its
+/// replacement as the same tool in both directions.
+pub fn selection_enables(selection: &[String], tool: &str) -> bool {
+    let wanted = canonical_tool_name(tool);
+    selection
+        .iter()
+        .any(|name| canonical_tool_name(name) == wanted)
+}
 
 const MCP_TOOL_SPEC: ToolSpec = ToolSpec {
     name: "mcp/*",
@@ -549,15 +609,15 @@ fn summarize(
     }
 
     let mut summary = match tool {
-        "shell_run" | "shell_start" => format!(
+        "bash" | "shell_run" | "shell_start" => format!(
             "Run `{}` {where_}",
             argument_str(arguments, "command").unwrap_or("(no command)")
         ),
-        "fs_write" => format!(
+        "write" | "fs_write" => format!(
             "Write {} {where_}",
             argument_str(arguments, "path").unwrap_or("a file")
         ),
-        "fs_patch" => format!(
+        "edit" | "fs_patch" => format!(
             "Patch {} {where_}",
             argument_str(arguments, "path").unwrap_or("a file")
         ),
@@ -652,9 +712,10 @@ pub fn requested_paths(
     data_dir: &Path,
 ) -> Vec<RequestedPath> {
     let fields: &[(&str, bool)] = match tool {
-        "fs_read" | "doc_read" | "fs_list" | "fs_stat" | "fs_search" | "fs_find" | "fs_tree"
+        "read" | "grep" | "find" | "ls" | "fs_read" | "doc_read" | "fs_list" | "fs_stat"
+        | "fs_search" | "fs_find" | "fs_tree"
         | "code_symbols" | "lsp_diagnostics" => &[("path", false)],
-        "fs_write" | "fs_patch" | "fs_mkdir" => &[("path", true)],
+        "write" | "edit" | "fs_write" | "fs_patch" | "fs_mkdir" => &[("path", true)],
         "fs_delete" => &[("path", true)],
         "fs_move" => &[("from", true), ("to", true)],
         "fs_copy" => &[("from", false), ("to", true)],
