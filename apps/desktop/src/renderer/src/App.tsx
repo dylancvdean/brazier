@@ -316,7 +316,8 @@ function assistantTurnRootId(messages: Message[], branchId: string): string {
   let current = byId.get(branchId)
   while (current?.parent_id) {
     const parent = byId.get(current.parent_id)
-    if (!parent || (parent.role === 'user' && !isHostMediaContext(parent))) break
+    const grandparent = parent?.parent_id ? byId.get(parent.parent_id) : undefined
+    if (!parent || (parent.role === 'user' && !isHostMediaContext(parent, grandparent))) break
     current = parent
   }
   return current?.id ?? branchId

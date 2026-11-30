@@ -52,10 +52,11 @@ const HOST_MEDIA_NOTICES = ['The requested media was generated', 'The requested 
 /**
  * After a media tool call the host hands a vision model the result in a
  * user-role message that opens with a notice. It is part of the assistant
- * turn, not something the person sent.
+ * turn, not something the person sent. `previous` is the message before it
+ * (its parent): the host only ever sends this straight after a tool result.
  */
-export function isHostMediaContext(message: Message): boolean {
-  if (message.role !== 'user' || typeof message.content === 'string') return false
+export function isHostMediaContext(message: Message, previous: Message | undefined): boolean {
+  if (previous?.role !== 'tool' || message.role !== 'user' || typeof message.content === 'string') return false
   const first = message.content[0]
   return (
     first?.type === 'text' &&
@@ -206,8 +207,8 @@ export function buildChatDisplayItems(messages: Message[]): ChatDisplayItem[] {
     })
   }
 
-  for (const message of messages) {
-    if (message.role === 'user' && !isHostMediaContext(message)) {
+  for (const [index, message] of messages.entries()) {
+    if (message.role === 'user' && !isHostMediaContext(message, messages[index - 1])) {
       flush()
       items.push({ kind: 'message', message })
       continue
