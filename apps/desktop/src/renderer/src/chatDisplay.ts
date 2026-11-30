@@ -47,6 +47,23 @@ function messageText(message: Message): string {
     .join('\n')
 }
 
+const HOST_MEDIA_NOTICES = ['The requested media was generated', 'The requested document pages were rendered']
+
+/**
+ * After a media tool call the host hands a vision model the result in a
+ * user-role message that opens with a notice. It is part of the assistant
+ * turn, not something the person sent.
+ */
+export function isHostMediaContext(message: Message): boolean {
+  if (message.role !== 'user' || typeof message.content === 'string') return false
+  const first = message.content[0]
+  return (
+    first?.type === 'text' &&
+    HOST_MEDIA_NOTICES.some((notice) => first.text.startsWith(notice)) &&
+    message.content.some((part) => part.type === 'brazier_blob')
+  )
+}
+
 function messageBlobs(message: Message): DisplayBlob[] {
   if (typeof message.content === 'string') return []
   return message.content.flatMap((part) =>
@@ -190,7 +207,7 @@ export function buildChatDisplayItems(messages: Message[]): ChatDisplayItem[] {
   }
 
   for (const message of messages) {
-    if (message.role === 'user') {
+    if (message.role === 'user' && !isHostMediaContext(message)) {
       flush()
       items.push({ kind: 'message', message })
       continue
@@ -266,7 +283,7 @@ export function buildChatDisplayItems(messages: Message[]): ChatDisplayItem[] {
       continue
     }
 
-    // Generated-media system context is model plumbing, but its blob belongs
+    // Generated-media context is model plumbing, but its blob belongs
     // visually at this exact point in the preceding tool segment.
     addMedia(message, messageBlobs(message))
   }

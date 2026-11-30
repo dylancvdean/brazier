@@ -159,7 +159,7 @@ import {
   withMergedCapabilities
 } from './model-utils'
 import { branchSiblings, messageChain, refreshedMessageTip, ROOT_TIP } from './graph'
-import { buildChatDisplayItems } from './chatDisplay'
+import { buildChatDisplayItems, isHostMediaContext } from './chatDisplay'
 import {
   CHAT_SLASH_SUGGESTIONS,
   composerCompletionsFor,
@@ -316,7 +316,7 @@ function assistantTurnRootId(messages: Message[], branchId: string): string {
   let current = byId.get(branchId)
   while (current?.parent_id) {
     const parent = byId.get(current.parent_id)
-    if (!parent || parent.role === 'user') break
+    if (!parent || (parent.role === 'user' && !isHostMediaContext(parent))) break
     current = parent
   }
   return current?.id ?? branchId
