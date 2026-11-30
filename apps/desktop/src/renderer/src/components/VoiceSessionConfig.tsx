@@ -240,6 +240,7 @@ export function VoiceSessionConfig(props: Props): React.JSX.Element {
   const [sandbox, setSandbox] = useState<AgentSandboxCapabilities | null>(null)
   const [agentSession, setAgentSession] = useState<AgentSessionSummary | null>(null)
   const [agentTools, setAgentTools] = useState<AgentToolCatalogEntry[]>([])
+  const [defaultRuntimeId, setDefaultRuntimeId] = useState<string | undefined>(undefined)
   const [pendingAgentTools, setPendingAgentTools] = useState<string[] | null>(null)
   const [chatTools, setChatTools] = useState<BundledTool[]>(props.tools)
   const [pending, setPending] = useState<PendingAgentSetup>({
@@ -310,6 +311,7 @@ export function VoiceSessionConfig(props: Props): React.JSX.Element {
     void Promise.all([fetchAgentCapabilities(), fetchAgentTools()])
       .then(([capabilities, tools]) => {
         setSandbox(capabilities.sandbox)
+        setDefaultRuntimeId(capabilities.default_runtime_id)
         setAgentTools(tools)
       })
       .catch(() => {
@@ -393,7 +395,18 @@ export function VoiceSessionConfig(props: Props): React.JSX.Element {
     setPending((current) => ({ ...current, permissionMode: mode }))
   }
 
-  const availableAgentToolNames = agentTools.map((tool) => tool.name)
+  // A Simple session offers the pi-shaped core and MCP tools, plus whatever
+  // it already has enabled.
+  const simpleSession = (agentSession?.runtime_id ?? defaultRuntimeId) === 'simple'
+  const offeredAgentTools = simpleSession
+    ? agentTools.filter(
+        (tool) =>
+          tool.simple_tool === true ||
+          tool.name.startsWith('mcp/') ||
+          (agentSession?.enabled_tools?.includes(tool.name) ?? false)
+      )
+    : agentTools
+  const availableAgentToolNames = offeredAgentTools.map((tool) => tool.name)
   const enabledAgentTools = (
     agentSession?.enabled_tools ?? pendingAgentTools ?? availableAgentToolNames
   ).filter((name) => availableAgentToolNames.includes(name))
@@ -733,11 +746,11 @@ export function VoiceSessionConfig(props: Props): React.JSX.Element {
             <span className="section-label">
               <Wrench size={12} /> Agent tools
             </span>
-            {agentTools.length === 0 ? (
+            {offeredAgentTools.length === 0 ? (
               <p className="voice-notice">No agent tools available.</p>
             ) : (
               <div className="voice-tool-list">
-                {agentTools.map((tool) => {
+                {offeredAgentTools.map((tool) => {
                   const on = enabledAgentTools.includes(tool.name)
                   return (
                     <label key={tool.name} title={tool.description}>

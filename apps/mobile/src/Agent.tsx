@@ -131,7 +131,8 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   const model = active?.model ?? draft.model;
   const workspace = active?.workspace_path ?? draft.workspace;
   const mode = active?.permission_mode ?? draft.mode;
-  const offered = selectableTools(catalog, active?.enabled_tools);
+  const offered = selectableTools(
+    catalog, active?.enabled_tools, active?.runtime_id ?? capabilities?.default_runtime_id);
   const enabled = active ? active.enabled_tools ?? null : draft.tools;
   const isOn = (name: string) => enabled ? enabled.includes(name) : true;
   const enabledCount = offered.filter((tool) => isOn(tool.name)).length;
