@@ -694,6 +694,9 @@ async fn run_tool(
             "`spawn_subagent` runs in the agent worker, not through the daemon exec path"
         ),
         "wikipedia" => wikipedia(context, arguments).await,
+        "knowledge_sources" => Ok(ToolOutcome::text(
+            brazier_runtime::knowledge::sources_tool(context.data_dir, arguments).await?,
+        )),
         "knowledge_search" => Ok(ToolOutcome::text(
             brazier_runtime::knowledge::search_tool(context.data_dir, arguments).await?,
         )),

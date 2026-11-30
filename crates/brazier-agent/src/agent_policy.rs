@@ -70,6 +70,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec { name: "request_permission", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "spawn_subagent", risk: ToolRiskLevel::Execute, executes: false, needs_workspace: false },
     ToolSpec { name: "wikipedia", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
+    ToolSpec { name: "knowledge_sources", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "knowledge_search", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "knowledge_read", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "knowledge_query", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
@@ -592,6 +593,7 @@ fn summarize(
             };
             format!("Spawn subagent(s) {where_}: {preview}")
         }
+        "knowledge_sources" => "List offline knowledge sources".to_owned(),
         "knowledge_search" => format!(
             "Search offline knowledge for `{}`",
             argument_str(arguments, "query").unwrap_or("(no query)")

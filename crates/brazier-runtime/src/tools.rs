@@ -65,9 +65,7 @@ pub fn definitions_for(data_dir: &std::path::Path) -> Value {
             "generate_video" => Some(describe_video_model(data_dir, &settings)),
             "generate_image" => Some(describe_image_model(&settings)),
             "wikipedia" => Some(crate::wikipedia::describe_for_model(data_dir)),
-            "knowledge_search" | "knowledge_read" | "knowledge_query" | "knowledge_entity" => {
-                Some(crate::knowledge::describe_for_model(data_dir))
-            }
+            "knowledge_sources" => Some(crate::knowledge::describe_for_model(data_dir)),
             "run_javascript" => Some(
                 crate::js_sandbox::JsSandboxConfig::from_runtime_settings(&settings)
                     .describe_for_model(),
@@ -196,8 +194,18 @@ pub fn definitions() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "knowledge_sources",
+                "description": "List the offline knowledge sources installed on this machine: each one's id, what it covers, its snapshot date and which knowledge tools answer from it. Use an id as `source` in the other knowledge tools.",
+                "parameters": { "type": "object", "properties": {
+                    "category": { "type": "string", "description": "Only sources in this category, for example `general`, `technical`, `scientific`, `legal`, `literature` or `geography`." }
+                } }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "knowledge_search",
-                "description": "Search the offline knowledge sources installed on this machine (Kiwix archives such as Wiktionary, Stack Exchange or ArchWiki, and Brazier knowledge packs). Matches words in document titles; it is not a web search. Results name the source, its snapshot date and licence, and a `document` id to open with knowledge_read. Cite the source and snapshot date when you use a result.",
+                "description": "Search the offline knowledge sources installed on this machine (listed under knowledge_sources). Matches words in document titles; it is not a web search. Results name the source, its snapshot date and licence, and a `document` id to open with knowledge_read. Cite the source and snapshot date when you use a result.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -233,7 +241,7 @@ pub fn definitions() -> Value {
                 "name": "knowledge_query",
                 "description": "Query the tables of an installed offline knowledge pack with read-only SQL (SQLite dialect), for exact figures such as populations, statistics or nutrient values. Call it without `sql` first to see the tables, columns and units. Only a single SELECT is allowed. Cite the source and snapshot date shown with the result.",
                 "parameters": { "type": "object", "properties": {
-                    "source": { "type": "string", "description": "Pack id. Required when more than one pack has tables." },
+                    "source": { "type": "string", "description": "Pack id from knowledge_sources. Required when more than one pack has tables." },
                     "sql": { "type": "string", "description": "One SELECT statement. Omit to list the tables and columns." },
                     "max_rows": { "type": "integer", "minimum": 1, "maximum": 500 }
                 } }
@@ -469,6 +477,13 @@ fn catalog_for_config(js_config: &crate::js_sandbox::JsSandboxConfig) -> Value {
                 "source": "builtin"
             },
             {
+                "name": "knowledge_sources",
+                "title": "Knowledge sources",
+                "description": "List the offline knowledge sources installed on this machine and what each covers.",
+                "network": false,
+                "source": "builtin"
+            },
+            {
                 "name": "knowledge_search",
                 "title": "Knowledge search",
                 "description": "Search document titles in the offline knowledge sources installed on this machine.",
@@ -536,6 +551,7 @@ pub fn is_builtin(name: &str) -> bool {
             | "fetch_url"
             | "web_search"
             | "wikipedia"
+            | "knowledge_sources"
             | "knowledge_search"
             | "knowledge_read"
             | "knowledge_query"
@@ -645,6 +661,14 @@ pub async fn execute_with_context(
                 .await
                 .map(ToolOutput::from),
             Some(dir) => crate::knowledge::entity_tool(dir, &parsed)
+                .await
+                .map(ToolOutput::from),
+            None => Err(anyhow::anyhow!(
+                "{name} requires daemon data directory context"
+            )),
+        },
+        "knowledge_sources" => match data_dir {
+            Some(dir) => crate::knowledge::sources_tool(dir, &parsed)
                 .await
                 .map(ToolOutput::from),
             None => Err(anyhow::anyhow!(
