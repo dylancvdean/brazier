@@ -680,17 +680,21 @@ export function localNetworkAddress(
     .find(Boolean)?.address ?? null
 }
 
-const TAILSCALE_INTERFACE = /^(tailscale|utun|tun)/i
-
-/** This computer's Tailscale IPv4 address (100.64.0.0/10 on a tunnel interface), if it has one. */
+/**
+ * This computer's Tailscale IPv4 address (100.64.0.0/10), if it has one. An
+ * interface named for Tailscale (Linux, Windows) wins; macOS only calls its
+ * tunnels `utunN`, so there the address range is the only evidence.
+ */
 export function tailscaleAddress(
   interfaces: ReturnType<typeof networkInterfaces> = networkInterfaces()
 ): string | null {
-  for (const [name, entries] of Object.entries(interfaces)) {
-    if (!TAILSCALE_INTERFACE.test(name)) continue
-    for (const entry of entries ?? []) {
-      const [a, b] = entry.address.split('.').map(Number)
-      if (entry.family === 'IPv4' && !entry.internal && a === 100 && b >= 64 && b <= 127) return entry.address
+  for (const named of [/^tailscale/i, /^utun/i]) {
+    for (const [name, entries] of Object.entries(interfaces)) {
+      if (!named.test(name)) continue
+      for (const entry of entries ?? []) {
+        const [a, b] = entry.address.split('.').map(Number)
+        if (entry.family === 'IPv4' && !entry.internal && a === 100 && b >= 64 && b <= 127) return entry.address
+      }
     }
   }
   return null

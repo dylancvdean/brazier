@@ -1012,6 +1012,8 @@ describe('local pairing origin', () => {
     expect(localPairingOrigin('http://127.0.0.1:7614', interfaces)).toBe('https://192.168.1.23:7614')
     expect(tailscaleAddress({ utun4: [entry('100.64.0.9')] })).toBe('100.64.0.9')
     expect(tailscaleAddress({ utun4: [entry('10.8.0.2')], wlan0: [entry('100.70.1.1')] })).toBeNull()
+    expect(tailscaleAddress({ tun0: [entry('100.64.1.2')] })).toBeNull()
+    expect(tailscaleAddress({ utun2: [entry('100.64.1.2')], Tailscale: [entry('100.90.1.1')] })).toBe('100.90.1.1')
     expect(localPairingOrigin('http://127.0.0.1:7614', { wlan0: [entry('192.168.1.23')] }, 'tailscale')).toBeNull()
   })
 
