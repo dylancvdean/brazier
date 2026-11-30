@@ -38,9 +38,10 @@ static NSString *BrazierLeafSha256(SecTrustRef trust)
   return hex;
 }
 
+// Also answers for the background session in BrazierBackgroundWait.m.
 typedef void (^BrazierChallengeCompletion)(NSURLSessionAuthChallengeDisposition, NSURLCredential *);
 
-static void BrazierHandleChallenge(id self, SEL _cmd, NSURLSession *session,
+void BrazierHandleChallenge(id self, SEL _cmd, NSURLSession *session,
                                    NSURLAuthenticationChallenge *challenge, BrazierChallengeCompletion completion)
 {
   NSURLProtectionSpace *space = challenge.protectionSpace;

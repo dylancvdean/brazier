@@ -1,4 +1,4 @@
-import { DaemonError, type ChatEvents, type Conversation, type Message, type Model, type OpenAiMessage, type Tool } from '../api.ts';
+import { DaemonError, type ChatEvents, type Conversation, type HostTurn, type Message, type Model, type OpenAiMessage, type Tool } from '../api.ts';
 import type { ToolResult } from './tools.ts';
 import type { NewMessage } from './conversations.ts';
 import type { RuntimeId } from './huggingface.ts';
@@ -12,7 +12,7 @@ export type ChatEngine = {
   /** Streams the reply through `events`; aborting `signal` stops it. */
   chat(
     model: string, messages: OpenAiMessage[], signal: AbortSignal, events: ChatEvents | ChatEvents['onToken'],
-    tools?: readonly string[],
+    tools?: readonly string[], turn?: HostTurn,
   ): Promise<string>;
 };
 
@@ -32,6 +32,10 @@ export type ChatBackend = ChatEngine & {
   supportsTools?(modelId: string): Promise<boolean>;
   /** On this device: a reason to ask before loading the model, such as one too large for memory. */
   loadWarning?(modelId: string): Promise<string | null>;
+  /** On a host: whether it is still writing a reply it will save to the conversation. */
+  turnActive?(id: string, waitSeconds?: number): Promise<boolean>;
+  /** On a host: stop the reply it is writing for the conversation. */
+  cancelTurn?(id: string): Promise<void>;
 };
 
 export type ChatTurn = { role: 'system' | 'user' | 'assistant'; content: string };

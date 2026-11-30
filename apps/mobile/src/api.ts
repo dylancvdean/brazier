@@ -65,7 +65,16 @@ export type ChatEvents = {
   onTranscript?: (message: TranscriptMessage) => void;
   /** What is happening before any text arrives: the model loading, or the tool being called. */
   onStatus?: (status: string) => void;
+  /** The host stored the turn itself: these are its messages, and the caller must not store them again. */
+  onSaved?: (messages: Message[]) => void;
 };
+
+/** Names the conversation a reply belongs to, so the host saves the reply even if this app goes away. */
+export type HostTurn = { conversation: string; parent: string };
+
+/** Answers when the conversation's reply ends, or after `waitSeconds`. */
+export const turnPath = (id: string, waitSeconds = 0) =>
+  `/api/v1/conversations/${encodeURIComponent(id)}/turn${waitSeconds ? `?wait=${waitSeconds}` : ''}`;
 
 export class DaemonError extends Error {
   readonly status?: number;
@@ -287,17 +296,33 @@ export function daemonClient(fetch: Request, credential: Credential) {
     /** `tools` are the names the host may run for the model; omit or pass none for a plain chat. */
     async chat(
       model: string, messages: OpenAiMessage[], signal: AbortSignal, events: ChatEvents | ChatEvents['onToken'],
-      tools: readonly string[] = [],
+      tools: readonly string[] = [], turn?: HostTurn,
     ): Promise<string> {
       const response = await request(fetch, credential.origin, '/v1/chat/completions', {
         ...post({
           model, messages, stream: true,
           ...(tools.length ? { builtin_tools: true, builtin_tool_names: tools } : {}),
         }, signal),
-        headers: { accept: 'text/event-stream', 'x-brazier-mode': 'chat' },
+        headers: {
+          accept: 'text/event-stream', 'x-brazier-mode': 'chat',
+          ...(turn ? { 'x-brazier-conversation': turn.conversation, 'x-brazier-parent-message': turn.parent } : {}),
+        },
       }, credential.apiKey);
       if (!response.body) throw new DaemonError('The host did not return a chat stream.');
       return consumeChatStream(response.body, signal, events);
+    },
+    /** Whether the host is still writing a reply it will save to the conversation. Hosts without this say no. */
+    async turnActive(id: string, waitSeconds = 0): Promise<boolean> {
+      try {
+        return (await json<{ active?: boolean }>(turnPath(id, waitSeconds))).active === true;
+      } catch (cause) {
+        if (cause instanceof DaemonError && (cause.status === 404 || cause.status === 405)) return false;
+        throw cause;
+      }
+    },
+    /** Stops the reply the host is writing for the conversation. */
+    async cancelTurn(id: string): Promise<void> {
+      await json(`/api/v1/conversations/${encodeURIComponent(id)}/turn/cancel`, post({}));
     },
   };
 }
@@ -371,7 +396,7 @@ export function toolCallsOf(messages: readonly Message[]): Map<string, ToolCall[
 export async function consumeChatStream(
   body: ReadableStream<Uint8Array>, signal: AbortSignal, events: ChatEvents | ChatEvents['onToken'],
 ): Promise<string> {
-  const { onToken, onToolCall, onTranscript, onStatus } = typeof events === 'function' ? { onToken: events } as ChatEvents : events;
+  const { onToken, onToolCall, onTranscript, onStatus, onSaved } = typeof events === 'function' ? { onToken: events } as ChatEvents : events;
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let result = '';
@@ -405,6 +430,7 @@ export async function consumeChatStream(
           choices?: { delta?: { content?: string; tool_calls?: { function?: { name?: string } }[] }; finish_reason?: string | null }[];
           brazier?: {
             tool_call?: ToolCall; transcript_message?: TranscriptMessage;
+            saved_messages?: Message[];
             load?: { message?: string }; prefill?: { total?: number; cached?: number; processed?: number };
           };
         };
@@ -416,6 +442,7 @@ export async function consumeChatStream(
           onStatus?.(`Reading the conversation… ${Math.min(100,
             Math.round(100 * ((prefill.cached ?? 0) + (prefill.processed ?? 0)) / prefill.total))}%`);
         }
+        if (payload.brazier?.saved_messages) onSaved?.(payload.brazier.saved_messages);
         if (payload.brazier?.tool_call) onToolCall?.(payload.brazier.tool_call);
         if (payload.brazier?.transcript_message) {
           // Text the model wrote before calling tools is saved with that round, so the reply restarts after it.

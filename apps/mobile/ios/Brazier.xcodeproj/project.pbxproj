@@ -18,6 +18,7 @@
 		97590E5CD8B7C59F0F94B76F /* ExpoModulesProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4EF1A9E5B04B3F37F6FC741B /* ExpoModulesProvider.swift */; };
 		9DF93B2DD4AC8C71A8BB6EA3 /* Tokenizers in Frameworks */ = {isa = PBXBuildFile; productRef = BB6D20ADA58FAA04EAB5C042 /* Tokenizers */; };
 		B7A1C0DE2E00000000000001 /* BrazierTLSPinning.m in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE2E00000000000002 /* BrazierTLSPinning.m */; };
+		B7A1C0DE2E00000000000011 /* BrazierBackgroundWait.m in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE2E00000000000012 /* BrazierBackgroundWait.m */; };
 		B7A1C0DE2E00000000000003 /* BrazierLocalNetwork.m in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE2E00000000000004 /* BrazierLocalNetwork.m */; };
 		B7A1C0DE2E00000000000005 /* BrazierOnDevice.m in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE2E00000000000006 /* BrazierOnDevice.m */; };
 		B7A1C0DE2E00000000000007 /* BrazierAppleModelEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7A1C0DE2E00000000000008 /* BrazierAppleModelEngine.swift */; };
@@ -64,6 +65,7 @@
 		AA286B85B6C04FC6940260E9 /* SplashScreen.storyboard */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = file.storyboard; name = SplashScreen.storyboard; path = Brazier/SplashScreen.storyboard; sourceTree = "<group>"; };
 		AF8C8FE87DD33A5A3AB53D3F /* BrazierMLX.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = BrazierMLX.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		B7A1C0DE2E00000000000002 /* BrazierTLSPinning.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = BrazierTLSPinning.m; path = Brazier/BrazierTLSPinning.m; sourceTree = "<group>"; };
+		B7A1C0DE2E00000000000012 /* BrazierBackgroundWait.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = BrazierBackgroundWait.m; path = Brazier/BrazierBackgroundWait.m; sourceTree = "<group>"; };
 		B7A1C0DE2E00000000000004 /* BrazierLocalNetwork.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = BrazierLocalNetwork.m; path = Brazier/BrazierLocalNetwork.m; sourceTree = "<group>"; };
 		B7A1C0DE2E00000000000006 /* BrazierOnDevice.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = BrazierOnDevice.m; path = Brazier/BrazierOnDevice.m; sourceTree = "<group>"; };
 		B7A1C0DE2E00000000000008 /* BrazierAppleModelEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = BrazierAppleModelEngine.swift; path = Brazier/BrazierAppleModelEngine.swift; sourceTree = "<group>"; };
@@ -111,6 +113,7 @@
 			children = (
 				F11748412D0307B40044C1D9 /* AppDelegate.swift */,
 				B7A1C0DE2E00000000000002 /* BrazierTLSPinning.m */,
+				B7A1C0DE2E00000000000012 /* BrazierBackgroundWait.m */,
 				B7A1C0DE2E00000000000004 /* BrazierLocalNetwork.m */,
 				B7A1C0DE2E00000000000006 /* BrazierOnDevice.m */,
 				B7A1C0DE2E00000000000008 /* BrazierAppleModelEngine.swift */,
@@ -479,6 +482,7 @@
 			files = (
 				F11748422D0307B40044C1D9 /* AppDelegate.swift in Sources */,
 				B7A1C0DE2E00000000000001 /* BrazierTLSPinning.m in Sources */,
+				B7A1C0DE2E00000000000011 /* BrazierBackgroundWait.m in Sources */,
 				B7A1C0DE2E00000000000003 /* BrazierLocalNetwork.m in Sources */,
 				B7A1C0DE2E00000000000005 /* BrazierOnDevice.m in Sources */,
 				B7A1C0DE2E00000000000007 /* BrazierAppleModelEngine.swift in Sources */,
