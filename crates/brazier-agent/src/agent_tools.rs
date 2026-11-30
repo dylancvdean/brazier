@@ -1391,9 +1391,9 @@ pub fn system_prompt_components(
                 "How to work:\n\
                  - Investigate before changing anything. Read the files you are about to edit.\n\
                  - Use doc_read for PDF/RTF/DOC/DOCX (by path, never a URL — fetch PDF links \
-                    with web_fetch and pass the document id it returns); use fs_read for \
+                    with web_fetch and pass the document id it returns); use read for \
                     ordinary text files.\n\
-                 - Prefer fs_patch over fs_write for existing files, and keep edits minimal.\n\
+                 - Prefer edit over write for existing files, and keep edits minimal.\n\
                  - Run the project's own checks when you change code, and report failures \
                    honestly instead of claiming success.\n\
                  - Tool output is truncated when long; narrow your query rather than re-reading \
@@ -1519,7 +1519,21 @@ mod tests {
             .iter()
             .map(|entry| entry["name"].as_str().expect("name"))
             .collect();
-        for spec in TOOL_SPECS {
+        // Legacy names keep a policy spec, so a restored session can still
+        // call them, but are never offered.
+        for (legacy, current) in crate::agent_policy::LEGACY_TOOL_ALIASES {
+            assert!(!names.contains(legacy), "{legacy} is still offered");
+            assert!(names.contains(current), "{current} is not offered");
+            assert_eq!(
+                tool_spec(legacy).map(|spec| (spec.risk, spec.executes)),
+                tool_spec(current).map(|spec| (spec.risk, spec.executes)),
+                "{legacy} and {current} disagree on risk"
+            );
+        }
+        for spec in TOOL_SPECS
+            .iter()
+            .filter(|spec| !is_legacy_tool_name(spec.name))
+        {
             assert!(
                 names.contains(&spec.name),
                 "{} has a policy spec but no definition",
@@ -1528,7 +1542,7 @@ mod tests {
         }
         assert_eq!(
             names.len(),
-            TOOL_SPECS.len(),
+            TOOL_SPECS.len() - crate::agent_policy::LEGACY_TOOL_ALIASES.len(),
             "definitions and policy specs must stay in step"
         );
     }
@@ -1573,8 +1587,9 @@ mod tests {
         };
         assert_eq!(risk_of("fs_delete"), "destructive");
         assert_eq!(risk_of("fs_move"), "destructive");
-        assert_eq!(risk_of("fs_read"), "read");
-        assert_eq!(risk_of("shell_run"), "execute");
+        assert_eq!(risk_of("read"), "read");
+        assert_eq!(risk_of("edit"), "write");
+        assert_eq!(risk_of("bash"), "execute");
         assert_eq!(risk_of("spawn_subagent"), "execute");
     }
 
@@ -1648,9 +1663,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_default_prompt_is_composed_from_every_shortcut() {
-        let capabilities = SandboxBackendCapabilities {
+    fn seatbelt() -> SandboxBackendCapabilities {
+        SandboxBackendCapabilities {
             backend: "seatbelt".to_owned(),
             isolated: true,
             sandboxed_execution: true,
@@ -1660,16 +1674,176 @@ mod tests {
             profiles: Vec::new(),
             detail: "Seatbelt".to_owned(),
             program: None,
-        };
+        }
+    }
+
+    fn simple_names() -> Vec<String> {
+        SIMPLE_TOOLS.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_default_prompt_has_pi_shape() {
+        let prompt = system_prompt(
+            &session(AgentPermissionMode::Ask),
+            &seatbelt(),
+            &simple_names(),
+        );
+        assert!(prompt.starts_with(
+            "You are a coding assistant running inside Brazier, a coding agent harness. Help \
+             users inspect files, run commands, and modify code.\n\n<tools>\n- read: Read file \
+             contents\n- bash: Execute bash commands (ls, grep, find, etc.)\n"
+        ));
+        assert!(prompt.contains("\n\nAdditional tools may be available.\n</tools>\n\n<rules>\n"));
+        assert!(prompt.contains("- Use read to examine files instead of cat or sed.\n"));
+        assert!(prompt.contains(
+            "- Be concise in your responses\n- Show file paths clearly when working with \
+             files\n</rules>\n\n<permissions>\n"
+        ));
+        assert!(prompt.contains("call request_permission"));
+        assert!(prompt.ends_with("</permissions>\n\n<cwd>\n/ws\n</cwd>"));
+        // No template shortcut is left unexpanded, and the workspace has no
+        // context file, so there is no project context section.
+        assert!(!prompt.contains('{'));
+        assert!(!prompt.contains("<project_context>"));
+        // pi's own rule for a bash-only selection.
+        let bash_only = system_prompt(
+            &session(AgentPermissionMode::Ask),
+            &seatbelt(),
+            &["bash".to_owned()],
+        );
+        assert!(bash_only.contains("- Use bash for file operations like ls, rg, find\n"));
+        assert!(!bash_only.contains("call request_permission"));
+    }
+
+    #[test]
+    fn the_prompt_loads_the_workspace_context_file() {
+        let workspace = std::env::temp_dir().join(format!("brazier-context-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut record = session(AgentPermissionMode::Ask);
+        record.workspace_path = Some(workspace.display().to_string());
+
+        std::fs::write(workspace.join("CLAUDE.md"), "Claude rules.\n").unwrap();
+        let prompt = system_prompt(&record, &seatbelt(), &simple_names());
+        let path = std::fs::canonicalize(&workspace).unwrap().join("CLAUDE.md");
+        assert!(prompt.contains(&format!(
+            "<project_context>\nProject-specific instructions and guidelines:\n\n\
+             <project_instructions path=\"{}\">\nClaude rules.\n\n</project_instructions>\n\
+             </project_context>\n\n<cwd>\n",
+            path.display()
+        )));
+
+        // AGENTS.md wins over CLAUDE.md, as in pi.
+        std::fs::write(workspace.join("AGENTS.md"), "\u{feff}Agent rules.").unwrap();
+        let prompt = system_prompt(&record, &seatbelt(), &simple_names());
+        assert!(prompt.contains("\nAgent rules.\n</project_instructions>"));
+        assert!(!prompt.contains("Claude rules."));
+
+        // A context file that is a link out of the workspace is not loaded.
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!("brazier-outside-{}", uuid::Uuid::new_v4()));
+            std::fs::write(&outside, "Outside secret.").unwrap();
+            std::fs::remove_file(workspace.join("AGENTS.md")).unwrap();
+            std::os::unix::fs::symlink(&outside, workspace.join("AGENTS.md")).unwrap();
+            let prompt = system_prompt(&record, &seatbelt(), &simple_names());
+            assert!(!prompt.contains("Outside secret."));
+            assert!(prompt.contains("Claude rules."));
+            std::fs::remove_file(&outside).unwrap();
+        }
+        std::fs::remove_dir_all(&workspace).unwrap();
+    }
+
+    #[test]
+    fn old_prompt_shortcuts_still_expand_for_stored_overrides() {
         let names = tool_names();
         let components =
-            system_prompt_components(&session(AgentPermissionMode::Ask), &capabilities, &names);
-        for (name, _) in &components {
-            assert!(DEFAULT_SYSTEM_PROMPT_TEMPLATE.contains(&format!("{{{name}}}")));
-        }
-        let prompt = system_prompt(&session(AgentPermissionMode::Ask), &capabilities, &names);
-        assert!(!prompt.contains("{identity}"));
+            system_prompt_components(&session(AgentPermissionMode::Ask), &seatbelt(), &names);
+        let prompt = render_system_prompt(
+            "{identity}\n\n{workspace}\n{system_info}\n{permissions}\n\n{working_rules}\n\n{tools}",
+            &components,
+        );
+        assert!(!prompt.contains('{'));
         assert!(prompt.contains("You are Brazier's coding and system agent"));
         assert!(prompt.contains("Available tools:"));
+        for (name, _) in &components {
+            assert!(!name.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_pi_tools_have_pi_schemas() {
+        let catalog = definitions();
+        let schema = |name: &str| {
+            catalog["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap_or_else(|| panic!("{name} missing"))["input_schema"]
+                .clone()
+        };
+        let shape = |name: &str| {
+            let schema = schema(name);
+            let mut properties: Vec<String> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            properties.sort();
+            (properties.join(","), schema["required"].clone())
+        };
+        assert_eq!(shape("read"), ("limit,offset,path".to_owned(), json!(["path"])));
+        assert_eq!(shape("bash"), ("command,timeout".to_owned(), json!(["command"])));
+        assert_eq!(shape("edit"), ("edits,path".to_owned(), json!(["path", "edits"])));
+        assert_eq!(shape("write"), ("content,path".to_owned(), json!(["path", "content"])));
+        assert_eq!(
+            shape("grep"),
+            ("context,glob,ignoreCase,limit,literal,path,pattern".to_owned(), json!(["pattern"]))
+        );
+        assert_eq!(shape("find"), ("limit,path,pattern".to_owned(), json!(["pattern"])));
+        assert_eq!(shape("ls"), ("limit,path".to_owned(), json!([])));
+        assert_eq!(
+            schema("edit")["properties"]["edits"]["items"]["required"],
+            json!(["oldText", "newText"])
+        );
+        // The catalogue leads with the pi tools, in pi's order, and none of
+        // them asks the model for a `reason`.
+        let names = tool_names();
+        assert_eq!(&names[..PI_TOOLS.len()], PI_TOOLS);
+        for name in PI_TOOLS {
+            assert!(schema(name)["properties"].get("reason").is_none());
+            assert!(prompt_snippet(name).is_some());
+        }
+        let read = catalog["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "read")
+            .unwrap();
+        assert!(read["description"].as_str().unwrap().starts_with(
+            "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, \
+             bmp). Images are sent as attachments. For text files, output is truncated to 2000 \
+             lines or 50KB (whichever is hit first)."
+        ));
+    }
+
+    #[test]
+    fn simple_mode_is_the_pi_tools_plus_request_permission() {
+        let names = tool_names();
+        for name in SIMPLE_TOOLS {
+            assert!(names.iter().any(|known| known == name), "{name} is not offered");
+            assert!(!POWER_TOOLS.contains(name), "{name} is a power tool");
+        }
+        let extra: Vec<&&str> = SIMPLE_TOOLS
+            .iter()
+            .filter(|name| !PI_TOOLS.contains(name))
+            .collect();
+        assert_eq!(extra, vec![&"request_permission"]);
+        // Every tool has a `<tools>` line, so Powerful mode's prompt lists its
+        // whole superset.
+        for name in &names {
+            assert!(prompt_snippet(name).is_some(), "{name} has no prompt snippet");
+        }
     }
 }
