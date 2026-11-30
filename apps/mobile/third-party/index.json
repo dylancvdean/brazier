@@ -42,6 +42,12 @@
     "file": "fmt.txt"
   },
   {
+    "name": "Folly",
+    "license": "Apache-2.0",
+    "source": "https://github.com/facebook/folly",
+    "file": "Folly.txt"
+  },
+  {
     "name": "ggml",
     "license": "MIT",
     "source": "https://github.com/ggml-org/ggml",
