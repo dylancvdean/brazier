@@ -40,6 +40,7 @@ use crate::{
     download::{self},
     engine::{Engine, StreamEvent},
     fork_hints::{self, ModelLoadError, RuntimeForkHint},
+    generation_log,
     hf::{self, SearchQuery},
     hf_auth, knowledge, llama, mcp, media, model_bindings, model_settings, models_store,
     progress::ProgressEvent,
@@ -263,6 +264,10 @@ pub fn parse_origins(origins: &[String]) -> anyhow::Result<Vec<HeaderValue>> {
     Ok(values)
 }
 
+/// An export embeds every attachment as base64, so an import is far larger
+/// than the default request body limit as soon as it carries one photo.
+const CONVERSATION_IMPORT_MAX_BYTES: usize = 256 * 1024 * 1024;
+
 pub fn router(state: AppState) -> Router {
     router_with_origins(
         state,
@@ -305,7 +310,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/conversations/{id}/export",
             get(export_conversation),
         )
-        .route("/api/v1/conversations/import", post(import_conversation))
+        .route(
+            "/api/v1/conversations/import",
+            post(import_conversation).layer(DefaultBodyLimit::max(CONVERSATION_IMPORT_MAX_BYTES)),
+        )
         .route(
             "/api/v1/conversations/{id}/runs",
             get(list_run_snapshots).post(create_run_snapshot),
@@ -483,6 +491,11 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         .route("/api/v1/generate/video", post(generate_video))
         .route("/api/v1/generate/active", get(active_generation))
         .route("/api/v1/generate/cancel", post(cancel_generation))
+        .route("/api/v1/generate/history", get(list_generation_history))
+        .route(
+            "/api/v1/generate/history/{id}",
+            delete(delete_generation_history),
+        )
         .route(
             "/api/v1/voice/sessions",
             get(list_voice_session).post(create_voice_session),
@@ -1478,6 +1491,11 @@ async fn update_message(
     Path((id, message_id)): Path<(String, String)>,
     Json(request): Json<crate::types::UpdateMessage>,
 ) -> ApiResult<Json<Value>> {
+    if let Some(content) = request.content.as_ref() {
+        register_message_blobs(&state, content)
+            .await
+            .map_err(ApiError::bad_request)?;
+    }
     let message = state
         .db
         .update_message(&id, &message_id, request)
@@ -5394,11 +5412,83 @@ async fn generate_image(
         .await
         .map_err(ApiError::internal)?;
     let _ = tokio::fs::remove_file(&result.output_path).await;
+    let history_id = record_generation(
+        &state,
+        "image",
+        &blob,
+        &result.metadata,
+        (&job.prompt, job.negative_prompt.as_deref()),
+    )
+    .await;
     Ok(Json(json!({
         "blob": blob,
         "metadata": result.metadata,
         "engine": "stable-diffusion.cpp",
+        "history_id": history_id,
     })))
+}
+
+/// List a finished Generate job in the host's history. The job succeeded
+/// either way, so a log that cannot be written only costs the entry.
+async fn record_generation(
+    state: &AppState,
+    modality: &'static str,
+    blob: &blob_store::StoredBlob,
+    metadata: &Value,
+    (prompt, negative_prompt): (&str, Option<&str>),
+) -> Option<String> {
+    let data_dir = state.data_dir.clone();
+    let (blob, mut metadata) = (blob.clone(), metadata.clone());
+    // The engine reports the prompts it ran, with the model's own prompt
+    // defaults and LoRA tags merged in. The history keeps what was asked for,
+    // so reusing an entry does not apply those a second time.
+    if let Some(reported) = metadata.as_object_mut() {
+        reported.insert("prompt".to_owned(), json!(prompt));
+        reported.insert(
+            "negative_prompt".to_owned(),
+            json!(negative_prompt.unwrap_or_default()),
+        );
+    }
+    let recorded = tokio::task::spawn_blocking(move || {
+        generation_log::record(&data_dir, modality, &blob, &metadata)
+    })
+    .await;
+    match recorded {
+        Ok(Ok(entry)) => Some(entry.id),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not record the generation in history");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// What the Generate endpoints have produced on this host, newest first, for
+/// every client: a phone lists what the desktop made and the other way round.
+/// Media a chat model made with a tool is kept in its conversation instead.
+async fn list_generation_history(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let data_dir = state.data_dir.clone();
+    let entries = tokio::task::spawn_blocking(move || generation_log::list(&data_dir))
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "data": entries })))
+}
+
+/// Remove one entry. The blob stays: a conversation may reference it too.
+async fn delete_generation_history(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let data_dir = state.data_dir.clone();
+    let deleted = tokio::task::spawn_blocking(move || generation_log::delete(&data_dir, &id))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    if deleted {
+        Ok(Json(json!({ "deleted": true })))
+    } else {
+        Err(ApiError::not_found("generation not found"))
+    }
 }
 
 /// The generation running right now, if any.
@@ -5607,10 +5697,19 @@ async fn generate_video(
     .await
     .map_err(ApiError::internal)?;
     let _ = tokio::fs::remove_file(&result.output_path).await;
+    let history_id = record_generation(
+        &state,
+        "video",
+        &blob,
+        &result.metadata,
+        (&job.prompt, job.negative_prompt.as_deref()),
+    )
+    .await;
     Ok(Json(json!({
         "blob": blob,
         "metadata": result.metadata,
         "engine": "stable-diffusion.cpp",
+        "history_id": history_id,
     })))
 }
 
@@ -9922,6 +10021,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finalizing_a_message_registers_its_tool_generated_blob() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let conversation = state.db.create_conversation("Streamed").await.unwrap();
+        let (status, message) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v1/conversations/{}/messages", conversation.id),
+            json!({ "parent_id": null, "role": "assistant", "content": "", "model": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        // Written straight to the blob store, as generation tools do.
+        let stored = blob_store::store_bytes(
+            dir.path(),
+            b"\x89PNG\r\n\x1a\nfinal image",
+            "image/png",
+            None,
+        )
+        .await
+        .unwrap();
+
+        let (status, updated) = json_request(
+            &app,
+            "PATCH",
+            &format!(
+                "/api/v1/conversations/{}/messages/{}",
+                conversation.id,
+                message["id"].as_str().unwrap()
+            ),
+            json!({ "content": [{
+                "type": "brazier_blob",
+                "brazier_blob": { "sha256": stored.sha256, "mime_type": "image/png" }
+            }] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(
+            updated["content"][0]["brazier_blob"]["sha256"],
+            stored.sha256
+        );
+    }
+
+    #[tokio::test]
+    async fn an_export_with_a_large_attachment_can_be_imported() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
+        image.resize(3 * 1024 * 1024, 7);
+        let stored = blob_store::store_bytes(dir.path(), &image, "image/png", None)
+            .await
+            .unwrap();
+        let conversation = state.db.create_conversation("Photo").await.unwrap();
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v1/conversations/{}/messages", conversation.id),
+            json!({ "parent_id": null, "role": "user", "model": null, "content": [{
+                "type": "brazier_blob",
+                "brazier_blob": { "sha256": stored.sha256, "mime_type": "image/png" }
+            }] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let export = state
+            .db
+            .export_conversation(dir.path(), &conversation.id)
+            .await
+            .unwrap();
+
+        let (status, imported) = json_request(
+            &app,
+            "POST",
+            "/api/v1/conversations/import",
+            serde_json::to_value(export).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{imported}");
+    }
+
+    #[tokio::test]
     async fn download_controls_reject_false_success_and_cancel_paused_jobs() {
         let dir = tempdir().unwrap();
         let state = test_state(dir.path()).await;
@@ -10307,6 +10489,65 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{parsed}");
         assert_eq!(parsed["actions"][0]["type"], "visit_url");
+    }
+
+    #[tokio::test]
+    async fn generation_history_lists_and_deletes_recorded_jobs() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let blob = blob_store::store_bytes(
+            dir.path(),
+            b"\x89PNG\r\n\x1a\nfake image",
+            "image/png",
+            Some("generated.png"),
+        )
+        .await
+        .unwrap();
+        let metadata = json!({
+            "prompt": "a lighthouse <lora:style:1>",
+            "negative_prompt": "blurry, model default",
+            "model_id": "sdcpp-image:test",
+            "seed": 7
+        });
+        let id = record_generation(&state, "image", &blob, &metadata, ("a lighthouse", None))
+            .await
+            .expect("history id");
+        let app = router(state);
+
+        let (status, listed) = get_request(&app, "/api/v1/generate/history").await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+        let entry = &listed["data"][0];
+        assert_eq!(entry["id"], id);
+        assert_eq!(entry["modality"], "image");
+        assert_eq!(entry["blob"]["sha256"], blob.sha256);
+        // What was asked for, not what the model's defaults turned it into.
+        assert_eq!(entry["metadata"]["prompt"], "a lighthouse");
+        assert_eq!(entry["metadata"]["negative_prompt"], "");
+        assert_eq!(entry["metadata"]["seed"], 7);
+
+        let delete = |app: Router, id: String| async move {
+            app.oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/generate/history/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        };
+        assert_eq!(delete(app.clone(), id.clone()).await, StatusCode::OK);
+        assert_eq!(delete(app.clone(), id).await, StatusCode::NOT_FOUND);
+        let (_, listed) = get_request(&app, "/api/v1/generate/history").await;
+        assert_eq!(listed["data"], json!([]));
+        // The media outlives its history entry.
+        assert!(
+            blob_store::blob_path(dir.path(), &blob.sha256)
+                .unwrap()
+                .exists()
+        );
     }
 
     async fn get_request(app: &Router, uri: &str) -> (StatusCode, Value) {
