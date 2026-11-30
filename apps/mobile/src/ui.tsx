@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  ActivityIndicator, Keyboard, KeyboardAvoidingView, Modal, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text,
+  ActivityIndicator, Keyboard, KeyboardAvoidingView, LayoutAnimation, Modal, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text,
   useWindowDimensions, View,
 } from 'react-native';
 import { keyboardInset } from './navigation.ts';
@@ -148,12 +148,32 @@ function useKeyboardInset(resting: number): number {
   return keyboardInset(height, top, resting);
 }
 
-/** A full screen whose content stays above the keyboard on both platforms. */
+/**
+ * A full screen whose content stays above the keyboard on both platforms. On iOS the screen sits inside the
+ * safe area, which KeyboardAvoidingView does not account for (it left the composer under the keyboard), so the
+ * padding is the overlap between the keyboard and where this view really is on screen.
+ */
 export function KeyboardScreen({ children }: { children: ReactNode }) {
   const styles = useStyles();
-  const inset = useKeyboardInset(androidBottom);
-  return <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-    style={[styles.container, { paddingBottom: inset }]}>{children}</KeyboardAvoidingView>;
+  const android = useKeyboardInset(androidBottom);
+  const view = useRef<View>(null);
+  const [ios, setIos] = useState(0);
+  useEffect(() => {
+    if (Platform.OS !== 'ios') return undefined;
+    const moved = Keyboard.addListener('keyboardWillChangeFrame', (event) => {
+      view.current?.measureInWindow((_x, y, _width, height) => {
+        if (event.duration) {
+          LayoutAnimation.configureNext({
+            duration: event.duration, update: { duration: event.duration, type: LayoutAnimation.Types.keyboard },
+          });
+        }
+        // A hidden screen measures as empty and must not pad itself.
+        setIos(height ? keyboardInset(y + height, event.endCoordinates.screenY, 0) : 0);
+      });
+    });
+    return () => moved.remove();
+  }, []);
+  return <View ref={view} style={[styles.container, { paddingBottom: Platform.OS === 'ios' ? ios : android }]}>{children}</View>;
 }
 
 /** A spinner with the words for what is happening, announced to screen readers. */
