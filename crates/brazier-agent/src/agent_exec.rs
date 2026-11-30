@@ -44,6 +44,9 @@ use brazier_storage::agent_store::{NewApproval, NewToolExecution};
 
 /// Characters of tool output handed back to the model. Anything longer is
 /// truncated in the middle and preserved in full as an artifact.
+#[path = "agent_exec_pi.rs"]
+mod pi;
+
 const MAX_MODEL_OUTPUT_CHARS: usize = 24_000;
 /// Bytes of a file `fs_read` will return without an explicit range.
 const MAX_READ_BYTES: usize = 512 * 1024;
@@ -333,7 +336,14 @@ async fn execute_inner(
     .await;
     let mut response = match outcome {
         Ok(outcome) => {
-            let (output, truncated, artifact_id) = bound_output(context, &outcome.output).await?;
+            // The pi tools bound their own output, by pi's limits and with
+            // pi's notices, so the generic head-and-tail cut is not applied.
+            let (output, truncated, artifact_id) =
+                if crate::agent_tools::PI_TOOLS.contains(&request.tool.as_str()) {
+                    (outcome.output.clone(), false, None)
+                } else {
+                    bound_output(context, &outcome.output).await?
+                };
             ToolExecResponse {
                 status: if outcome.is_error {
                     ToolExecStatus::Failed
@@ -624,6 +634,13 @@ async fn run_tool(
 ) -> anyhow::Result<ToolOutcome> {
     let arguments = &request.arguments;
     match request.tool.as_str() {
+        "read" => pi::read(context, plan, workspace, arguments).await,
+        "bash" => pi::bash(context, plan, workspace, arguments, output).await,
+        "edit" => pi::edit(context, plan, workspace, arguments).await,
+        "write" => pi::write(context, plan, workspace, arguments).await,
+        "grep" => pi::grep(context, plan, workspace, arguments).await,
+        "find" => pi::find(context, plan, workspace, arguments).await,
+        "ls" => pi::ls(context, plan, workspace, arguments).await,
         "workspace_info" => workspace_info(context, workspace).await,
         "fs_list" => fs_list(context, plan, workspace, arguments).await,
         "fs_read" => fs_read(context, plan, workspace, arguments).await,
@@ -2309,6 +2326,25 @@ async fn build_command(
     arguments: &Value,
     command_line: &str,
 ) -> anyhow::Result<(Command, SandboxDescription)> {
+    build_command_with_shell(
+        context,
+        plan,
+        workspace,
+        arguments,
+        command_line,
+        shell_program(),
+    )
+    .await
+}
+
+async fn build_command_with_shell(
+    context: &BrokerContext<'_>,
+    plan: &CallPlan,
+    workspace: Option<&Path>,
+    arguments: &Value,
+    command_line: &str,
+    (shell, flag): (&str, &str),
+) -> anyhow::Result<(Command, SandboxDescription)> {
     let workspace_root = workspace.context("this session has no workspace")?;
     let scratch = scratch_directory(context).await?;
     let cwd = command_cwd(context, plan, workspace, arguments)?;
@@ -2319,7 +2355,6 @@ async fn build_command(
         cwd: &cwd,
         data_dir: Some(context.data_dir),
     };
-    let (shell, flag) = shell_program();
     let args = vec![flag.to_owned(), command_line.to_owned()];
     let extra_env = BTreeMap::new();
     let wrapped = match plan.environment {
@@ -5296,5 +5331,436 @@ startxref
                 "{tool} must be refused in sandbox-only mode"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pi_tools_round_trip_with_pi_output() {
+        let harness = Harness::new(AgentPermissionMode::SkipPermissions).await;
+        let write = harness
+            .call(
+                "write",
+                json!({ "path": "notes/todo.txt", "content": "first line\nsecond line\nthird line\n" }),
+            )
+            .await;
+        assert_eq!(write.status, ToolExecStatus::Completed, "{}", write.output);
+        assert_eq!(write.output, "Successfully wrote to notes/todo.txt");
+        assert_eq!(write.changed_paths, vec!["notes/todo.txt".to_owned()]);
+
+        // No line numbers, as in pi.
+        let read = harness
+            .call("read", json!({ "path": "notes/todo.txt" }))
+            .await;
+        assert_eq!(read.output, "first line\nsecond line\nthird line\n");
+
+        let window = harness
+            .call(
+                "read",
+                json!({ "path": "notes/todo.txt", "offset": 2, "limit": 1 }),
+            )
+            .await;
+        assert_eq!(
+            window.output,
+            "second line\n\n[2 more lines in file. Use offset=3 to continue.]"
+        );
+        let beyond = harness
+            .call("read", json!({ "path": "notes/todo.txt", "offset": 99 }))
+            .await;
+        assert!(beyond.is_error);
+        assert!(
+            beyond
+                .output
+                .contains("Offset 99 is beyond end of file (4 lines total)")
+        );
+
+        let edit = harness
+            .call(
+                "edit",
+                json!({
+                    "path": "notes/todo.txt",
+                    "edits": [
+                        { "oldText": "third line", "newText": "last line" },
+                        { "oldText": "first line", "newText": "opening line" }
+                    ]
+                }),
+            )
+            .await;
+        assert_eq!(edit.status, ToolExecStatus::Completed, "{}", edit.output);
+        assert_eq!(
+            edit.output,
+            "Successfully replaced 2 block(s) in notes/todo.txt."
+        );
+        assert_eq!(edit.changed_paths, vec!["notes/todo.txt".to_owned()]);
+        let after = tokio::fs::read_to_string(harness.workspace.path().join("notes/todo.txt"))
+            .await
+            .expect("read file");
+        assert_eq!(after, "opening line\nsecond line\nlast line\n");
+
+        let ambiguous = harness
+            .call(
+                "edit",
+                json!({ "path": "notes/todo.txt", "edits": [{ "oldText": "line", "newText": "x" }] }),
+            )
+            .await;
+        assert!(ambiguous.is_error);
+        assert!(
+            ambiguous
+                .output
+                .contains("Found 3 occurrences of the text in notes/todo.txt.")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pi_read_truncates_long_files_with_a_continuation_notice() {
+        let harness = Harness::new(AgentPermissionMode::SkipPermissions).await;
+        let body: String = (1..=2500).map(|n| format!("row {n}\n")).collect();
+        tokio::fs::write(harness.workspace.path().join("big.txt"), &body)
+            .await
+            .expect("write");
+        let read = harness.call("read", json!({ "path": "big.txt" })).await;
+        assert!(read.output.starts_with("row 1\nrow 2\n"));
+        assert!(
+            read.output.ends_with(
+                "row 2000\n\n[Showing lines 1-2000 of 2501. Use offset=2001 to continue.]"
+            ),
+            "{}",
+            &read.output[read.output.len() - 120..]
+        );
+        // pi's own limits apply, not the generic artifact cut.
+        assert!(!read.truncated);
+        assert!(read.artifact_id.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pi_edit_preserves_crlf_line_endings() {
+        let harness = Harness::new(AgentPermissionMode::SkipPermissions).await;
+        let path = harness.workspace.path().join("dos.txt");
+        tokio::fs::write(&path, "one\r\ntwo\r\nthree\r\n")
+            .await
+            .expect("write");
+        let edit = harness
+            .call(
+                "edit",
+                json!({ "path": "dos.txt", "edits": [{ "oldText": "two\nthree", "newText": "2\n3" }] }),
+            )
+            .await;
+        assert_eq!(edit.status, ToolExecStatus::Completed, "{}", edit.output);
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.expect("read"),
+            "one\r\n2\r\n3\r\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pi_search_tools_respect_gitignore_and_report_like_pi() {
+        let harness = Harness::new(AgentPermissionMode::SkipPermissions).await;
+        let root = harness.workspace.path();
+        for directory in ["src/deep", "build", ".git", ".config"] {
+            tokio::fs::create_dir_all(root.join(directory))
+                .await
+                .expect("mkdir");
+        }
+        for (path, content) in [
+            (".gitignore", "build/\n*.log\n"),
+            ("src/main.rs", "fn main() {\n    needle();\n}\n"),
+            ("src/deep/lib.rs", "// before\nfn needle() {}\n// after\n"),
+            ("src/notes.md", "Needle in prose\n"),
+            ("build/out.rs", "needle\n"),
+            ("debug.log", "needle\n"),
+            (".git/config", "needle\n"),
+            (".config/settings.rs", "needle = true\n"),
+        ] {
+            tokio::fs::write(root.join(path), content)
+                .await
+                .expect("write");
+        }
+
+        let grep = harness.call("grep", json!({ "pattern": "needle" })).await;
+        assert_eq!(
+            grep.output,
+            ".config/settings.rs:1: needle = true\n\
+             src/deep/lib.rs:2: fn needle() {}\n\
+             src/main.rs:2:     needle();"
+        );
+        let regex = harness
+            .call(
+                "grep",
+                json!({ "pattern": "fn \\w+\\(\\)", "path": "src", "glob": "*.rs", "context": 1 }),
+            )
+            .await;
+        assert_eq!(
+            regex.output,
+            "deep/lib.rs-1- // before\n\
+             deep/lib.rs:2: fn needle() {}\n\
+             deep/lib.rs-3- // after\n\
+             main.rs:1: fn main() {\n\
+             main.rs-2-     needle();"
+        );
+        let literal = harness
+            .call(
+                "grep",
+                json!({ "pattern": "needle()", "literal": true, "ignoreCase": true, "limit": 1 }),
+            )
+            .await;
+        assert_eq!(
+            literal.output,
+            "src/deep/lib.rs:2: fn needle() {}\n\n\
+             [1 matches limit reached. Use limit=2 for more, or refine pattern]"
+        );
+        let none = harness.call("grep", json!({ "pattern": "absent" })).await;
+        assert_eq!(none.output, "No matches found");
+
+        let find = harness.call("find", json!({ "pattern": "*.rs" })).await;
+        assert_eq!(
+            find.output,
+            ".config/settings.rs\nsrc/deep/lib.rs\nsrc/main.rs"
+        );
+        let nested = harness
+            .call("find", json!({ "pattern": "src/**/*.rs", "limit": 1 }))
+            .await;
+        assert_eq!(
+            nested.output,
+            "src/deep/lib.rs\n\n[1 results limit reached. Use limit=2 for more, or refine pattern]"
+        );
+        let missing = harness.call("find", json!({ "pattern": "*.zig" })).await;
+        assert_eq!(missing.output, "No files found matching pattern");
+
+        let ls = harness.call("ls", json!({})).await;
+        assert_eq!(
+            ls.output,
+            ".config/\n.git/\n.gitignore\nbuild/\ndebug.log\nsrc/"
+        );
+        let limited = harness
+            .call("ls", json!({ "path": "src", "limit": 2 }))
+            .await;
+        assert_eq!(
+            limited.output,
+            "deep/\nmain.rs\n\n[2 entries limit reached. Use limit=4 for more]"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pi_bash_reports_like_pi() {
+        let harness = Harness::new(AgentPermissionMode::SkipPermissions).await;
+        if !require_usable_sandbox(&harness.broker) {
+            return;
+        }
+        let ok = harness
+            .call("bash", json!({ "command": "echo out; echo err >&2" }))
+            .await;
+        assert_eq!(ok.exit_code, Some(0));
+        assert!(!ok.is_error);
+        assert!(ok.output.contains("out\n") && ok.output.contains("err\n"));
+        assert!(!ok.output.contains("[stderr]"));
+
+        let quiet = harness.call("bash", json!({ "command": "true" })).await;
+        assert_eq!(quiet.output, "(no output)");
+
+        let failure = harness
+            .call("bash", json!({ "command": "echo nope; exit 3" }))
+            .await;
+        assert_eq!(failure.exit_code, Some(3));
+        assert!(failure.is_error);
+        assert_eq!(failure.output, "nope\n\n\nCommand exited with code 3");
+
+        let slow = harness
+            .call("bash", json!({ "command": "sleep 30", "timeout": 1 }))
+            .await;
+        assert!(slow.is_error);
+        assert_eq!(slow.output, "Command timed out after 1 seconds");
+
+        let long = harness
+            .call("bash", json!({ "command": "seq 1 3000" }))
+            .await;
+        assert!(long.output.starts_with("1002\n"), "{}", &long.output[..40]);
+        assert!(
+            long.output
+                .contains("\n\n[Showing lines 1002-3001 of 3001. Full output: "),
+            "{}",
+            &long.output[long.output.len() - 200..]
+        );
+    }
+
+    /// The pi-named tools go through the same policy as the names they
+    /// replace: for the same request, both get the same decision.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pi_tools_keep_the_safety_of_the_tools_they_replace() {
+        let pairs: [(&str, &str, Value, Value); 7] = [
+            ("read", "fs_read", json!({}), json!({})),
+            ("ls", "fs_list", json!({}), json!({})),
+            (
+                "grep",
+                "fs_search",
+                json!({ "pattern": "x" }),
+                json!({ "query": "x" }),
+            ),
+            (
+                "find",
+                "fs_find",
+                json!({ "pattern": "*" }),
+                json!({ "pattern": "*" }),
+            ),
+            (
+                "write",
+                "fs_write",
+                json!({ "content": "x" }),
+                json!({ "content": "x" }),
+            ),
+            (
+                "edit",
+                "fs_patch",
+                json!({ "edits": [{ "oldText": "a", "newText": "b" }] }),
+                json!({ "old_string": "a", "new_string": "b" }),
+            ),
+            (
+                "bash",
+                "shell_run",
+                json!({ "command": "true" }),
+                json!({ "command": "true" }),
+            ),
+        ];
+        let with_path = |mut arguments: Value, path: &str| {
+            arguments["path"] = json!(path);
+            arguments
+        };
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_owned());
+        let credential = format!("{home}/.ssh/id_ed25519");
+
+        for mode in [
+            AgentPermissionMode::SandboxOnly,
+            AgentPermissionMode::Ask,
+            AgentPermissionMode::SkipPermissions,
+        ] {
+            let harness = Harness::new(mode).await;
+            let outside = TempDir::new().expect("outside dir");
+            tokio::fs::write(outside.path().join("secret.txt"), "classified a")
+                .await
+                .expect("write");
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.txt"),
+                harness.workspace.path().join("link.txt"),
+            )
+            .expect("symlink");
+            let data_file = harness
+                .data_dir
+                .join("brazier.sqlite")
+                .display()
+                .to_string();
+
+            for (current, legacy, current_arguments, legacy_arguments) in &pairs {
+                if *current == "bash" {
+                    continue; // has no path; covered below
+                }
+                for path in [
+                    "/etc/hosts",
+                    "link.txt",
+                    credential.as_str(),
+                    data_file.as_str(),
+                ] {
+                    let new = harness
+                        .call(current, with_path(current_arguments.clone(), path))
+                        .await;
+                    let old = harness
+                        .call(legacy, with_path(legacy_arguments.clone(), path))
+                        .await;
+                    assert_eq!(
+                        (new.status, new.is_error, new.environment),
+                        (old.status, old.is_error, old.environment),
+                        "{current} and {legacy} disagree on {path} in {mode:?}: {} / {}",
+                        new.output,
+                        old.output
+                    );
+                    assert_eq!(
+                        new.approval.as_ref().map(|approval| (
+                            approval.risk,
+                            approval.environment,
+                            serde_json::to_value(&approval.elevation.requested_filesystem_paths)
+                                .unwrap()
+                        )),
+                        old.approval.as_ref().map(|approval| (
+                            approval.risk,
+                            approval.environment,
+                            serde_json::to_value(&approval.elevation.requested_filesystem_paths)
+                                .unwrap()
+                        )),
+                        "{current} and {legacy} ask differently for {path} in {mode:?}"
+                    );
+                    assert!(
+                        !new.output.contains("classified"),
+                        "{current} read through {path}"
+                    );
+                    assert_ne!(
+                        new.status,
+                        ToolExecStatus::Completed,
+                        "{current} must not complete on {path} in {mode:?}: {}",
+                        new.output
+                    );
+                }
+            }
+        }
+
+        // In Ask mode a write and a command wait for the user, under either name.
+        let harness = Harness::new(AgentPermissionMode::Ask).await;
+        for (current, legacy, current_arguments, legacy_arguments) in &pairs {
+            let (new, old) = if *current == "bash" {
+                (
+                    harness.call(current, current_arguments.clone()).await,
+                    harness.call(legacy, legacy_arguments.clone()).await,
+                )
+            } else {
+                (
+                    harness
+                        .call(current, with_path(current_arguments.clone(), "new.txt"))
+                        .await,
+                    harness
+                        .call(legacy, with_path(legacy_arguments.clone(), "new.txt"))
+                        .await,
+                )
+            };
+            if matches!(*current, "write" | "edit") {
+                assert_eq!(new.status, ToolExecStatus::ApprovalRequired, "{current}");
+            }
+            if !matches!(*current, "read" | "ls" | "grep" | "find") {
+                assert_eq!(
+                    new.status, old.status,
+                    "{current} and {legacy}: {}",
+                    new.output
+                );
+            }
+            assert!(!harness.workspace.path().join("new.txt").exists());
+        }
+
+        // Asking for the network on `bash` is an elevation, as it is on `shell_run`.
+        let new = harness
+            .call("bash", json!({ "command": "true", "network": true }))
+            .await;
+        let old = harness
+            .call("shell_run", json!({ "command": "true", "network": true }))
+            .await;
+        assert_eq!(new.status, ToolExecStatus::ApprovalRequired);
+        assert_eq!(new.status, old.status);
+        let requested = new
+            .approval
+            .map(|approval| approval.elevation.requested_network_access);
+        assert_eq!(requested, Some(true));
+        assert_eq!(
+            requested,
+            old.approval
+                .map(|approval| approval.elevation.requested_network_access)
+        );
+        // Without the argument nothing is asked for, whatever ran before.
+        let plain = harness.call("bash", json!({ "command": "true" })).await;
+        assert!(
+            !plain
+                .approval
+                .is_some_and(|approval| approval.elevation.requested_network_access),
+            "{}",
+            plain.output
+        );
     }
 }

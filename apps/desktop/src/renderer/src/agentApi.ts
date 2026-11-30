@@ -126,6 +126,8 @@ export type AgentToolCatalogEntry = {
   needs_workspace: boolean
   /** Optional "Powerful" mode surface. Simple mode never exposes these. */
   power_tool?: boolean
+  /** The pi-shaped core, plus `request_permission`: all Simple mode offers. */
+  simple_tool?: boolean
 }
 
 export async function fetchAgentCapabilities(): Promise<AgentCapabilities> {

@@ -22,10 +22,14 @@ export type AgentSessionDetail = {
 };
 export type AgentTool = {
   name: string; label: string; description: string; risk: string; needs_workspace: boolean; power_tool?: boolean;
+  /** The pi-shaped core: all a Simple session offers, besides MCP tools. */
+  simple_tool?: boolean;
 };
 export type AgentCapabilities = {
   sandbox: { backend: string; isolated: boolean; sandboxed_execution: boolean; detail: string };
   permission_modes: AgentPermissionMode[];
+  /** The mode a new task gets. Absent on hosts from before modes had different tool sets. */
+  default_runtime_id?: string;
 };
 
 export type TimelineStatus = 'running' | 'reviewing' | 'awaiting-approval' | 'completed' | 'failed' | 'denied';
@@ -76,9 +80,17 @@ export function permissionModesFor(capabilities: AgentCapabilities | null): Agen
     (mode !== 'sandbox-only' || capabilities.sandbox.sandboxed_execution)));
 }
 
-/** Tools a session can toggle: the standard set, plus any power tool the host already enabled for it. */
-export function selectableTools(catalog: readonly AgentTool[], enabled: readonly string[] | null | undefined): AgentTool[] {
-  return catalog.filter((tool) => !tool.power_tool || enabled?.includes(tool.name));
+/**
+ * Tools a session can toggle: what its mode offers, plus anything the host already enabled for it.
+ * Simple mode offers the core and MCP tools; Powerful offers everything but the power tools, which
+ * only the host turns on. An older host marks no core, so every mode gets the Powerful rule there.
+ */
+export function selectableTools(
+  catalog: readonly AgentTool[], enabled: readonly string[] | null | undefined, runtimeId?: string,
+): AgentTool[] {
+  const simple = runtimeId === 'simple' && catalog.some((tool) => tool.simple_tool);
+  return catalog.filter((tool) => enabled?.includes(tool.name)
+    || (simple ? tool.simple_tool === true || tool.name.startsWith('mcp/') : !tool.power_tool));
 }
 
 /** Daemon refusals a paired device cannot fix by itself, said in terms of what to do on the host. */

@@ -8,7 +8,7 @@
 use serde_json::{Value, json};
 
 use crate::{
-    agent_policy::{TOOL_SPECS, tool_spec},
+    agent_policy::{TOOL_SPECS, is_legacy_tool_name, tool_spec},
     agent_sandbox::SandboxBackendCapabilities,
 };
 use brazier_protocol::agent_types::{AgentPermissionMode, AgentSessionRecord};
@@ -23,7 +23,8 @@ pub fn definitions() -> Value {
 pub fn definitions_with(flag: &PackFlag) -> Value {
     let entries: Vec<Value> = raw_definitions()
         .into_iter()
-        .filter(|(name, ..)| flag.allows_tool(name))
+        // Legacy names stay executable but are never offered to a model.
+        .filter(|(name, ..)| flag.allows_tool(name) && !is_legacy_tool_name(name))
         .map(|(name, description, schema)| {
             let spec = tool_spec(name).expect("every definition has a policy spec");
             json!({
@@ -44,6 +45,11 @@ pub fn definitions_with(flag: &PackFlag) -> Value {
                 // Power tools are the optional "Powerful" mode surface. Simple
                 // mode never exposes them; the Manage → Agent page toggles them.
                 "power_tool": POWER_TOOLS.contains(&name),
+                // The pi-shaped core, which is all Simple mode offers besides
+                // `request_permission`.
+                "pi_tool": PI_TOOLS.contains(&name),
+                // Offered in Simple mode. Everything else needs Powerful mode.
+                "simple_tool": SIMPLE_TOOLS.contains(&name),
             })
         })
         .collect();
@@ -53,6 +59,13 @@ pub fn definitions_with(flag: &PackFlag) -> Value {
 /// Human label for the activity timeline.
 fn label(name: &str) -> &'static str {
     match name {
+        "read" => "Read",
+        "bash" => "Run",
+        "edit" => "Edit",
+        "write" => "Write",
+        "grep" => "Search",
+        "find" => "Find files",
+        "ls" => "List",
         "workspace_info" => "Workspace",
         "fs_list" => "List",
         "fs_read" => "Read",
@@ -135,7 +148,278 @@ fn path_property(description: &str) -> Value {
 
 type RawDefinition = (&'static str, &'static str, Value);
 
-fn raw_definitions() -> Vec<RawDefinition> {
+/// pi's output limits, which its tool descriptions quote to the model.
+pub const PI_MAX_LINES: usize = 2000;
+pub const PI_MAX_BYTES: usize = 50 * 1024;
+pub const PI_GREP_MAX_LINE_LENGTH: usize = 500;
+pub const PI_GREP_DEFAULT_LIMIT: usize = 100;
+pub const PI_FIND_DEFAULT_LIMIT: usize = 1000;
+pub const PI_LS_DEFAULT_LIMIT: usize = 500;
+
+/// The pi-shaped core. Names, argument names and descriptions are pi's
+/// (`packages/coding-agent/src/core/tools` in badlogic/pi-mono), so a model
+/// tuned on pi sees the interface it was tuned on. Order is pi's.
+pub const PI_TOOLS: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
+
+/// Everything Simple mode offers: the pi core, plus the one tool the sandbox
+/// needs that pi has no equivalent for.
+pub const SIMPLE_TOOLS: &[&str] = &[
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls",
+    "request_permission",
+];
+
+/// pi's one-line prompt snippet for a tool, shown in the `<tools>` section.
+/// Brazier's own tools get a short snippet in the same voice.
+pub fn prompt_snippet(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "read" => "Read file contents",
+        "bash" => "Execute bash commands (ls, grep, find, etc.)",
+        "edit" => {
+            "Make precise file edits with exact text replacement, including multiple disjoint \
+             edits in one call"
+        }
+        "write" => "Create or overwrite files",
+        "grep" => "Search file contents for patterns (respects .gitignore)",
+        "find" => "Find files by glob pattern (respects .gitignore)",
+        "ls" => "List directory contents",
+        "request_permission" => "Ask the user for access outside the workspace or the sandbox",
+        "workspace_info" => "Describe the workspace, sandbox and permission mode",
+        "doc_read" => "Read PDF, RTF, DOC and DOCX documents",
+        "fs_stat" => "Report a path's type and size",
+        "fs_read_many" => "Read several small files in one call",
+        "fs_tree" => "Render a directory tree",
+        "fs_mkdir" => "Create directories",
+        "fs_copy" => "Copy files and directories",
+        "fs_move" => "Move or rename files and directories",
+        "fs_delete" => "Delete files and directories",
+        "shell_start" => "Start a long-running command in the background",
+        "shell_output" => "Read output from a background process",
+        "shell_input" => "Send input to a background process",
+        "shell_terminate" => "Stop a background process",
+        "git_status" => "Show git status",
+        "git_diff" => "Show the working-tree or staged diff",
+        "git_log" => "Show commit history",
+        "git_show" => "Show a commit, tag or object",
+        "git_blame" => "Show line-by-line commit attribution",
+        "git_grep" => "Search tracked files",
+        "git_branch" => "List branches",
+        "git_tags" => "List tags",
+        "git_worktree" => "List worktrees",
+        "git_diff_check" => "Check a diff for whitespace errors",
+        "git_remote" => "List git remotes",
+        "project_test" => "Run the project's tests",
+        "project_build" => "Run the project's build",
+        "project_lint" => "Run the project's linter",
+        "project_typecheck" => "Run the project's type check",
+        "project_format" => "Check the project's formatting",
+        "env_info" => "Report platform, tool versions and project manifests",
+        "process_list" => "List the user's processes",
+        "code_symbols" => "Extract a symbol index from source files",
+        "spawn_subagent" => "Run focused tasks in parallel child agents",
+        "wikipedia" => "Look up an article in the offline Wikipedia archives",
+        "knowledge_sources" => "List the offline knowledge sources installed",
+        "knowledge_search" => "Search offline knowledge sources by title",
+        "knowledge_read" => "Read a document from an offline knowledge source",
+        "knowledge_query" => "Run SQL over an offline knowledge pack's tables",
+        "knowledge_entity" => "Look up facts about a named thing offline",
+        "web_search" => "Search the web",
+        "web_fetch" => "Fetch a URL as text",
+        "lsp_diagnostics" => "Get language-server diagnostics for a file",
+        _ => return None,
+    })
+}
+
+/// Rule bullets a tool contributes to the `<rules>` section. The pi tools
+/// carry pi's guidelines verbatim; pi's `bash` guideline about `PI_*`
+/// environment variables is left out because Brazier sets none.
+pub fn prompt_guidelines(name: &str) -> &'static [&'static str] {
+    match name {
+        "read" => &["Use read to examine files instead of cat or sed."],
+        "edit" => &[
+            "Use edit for targeted changes. Batch changes to one file in a single call.",
+            "Each edits[].oldText must exactly and uniquely match the original file. Keep matches \
+             short and non-overlapping; merge nearby changes without including large unchanged \
+             regions.",
+        ],
+        "write" => &["Use write only for new files or complete rewrites."],
+        "doc_read" => &[
+            "Use doc_read for PDF, RTF, DOC and DOCX files, by path and never by URL: fetch a \
+             PDF link with web_fetch and pass the document id it returns.",
+        ],
+        "wikipedia" => &[
+            "Use wikipedia for encyclopedic facts from the offline archives on this machine. \
+             Pass the article title as query; it is a title lookup, not a full-text search.",
+        ],
+        "knowledge_search" => &[
+            "Use knowledge_search and knowledge_read for facts from the offline knowledge \
+             sources on this machine, and say which source and snapshot date a fact came from. \
+             For exact figures prefer knowledge_query or knowledge_entity over recalling a \
+             number.",
+        ],
+        "spawn_subagent" => &[
+            "Use spawn_subagent for focused parallel work. Pass independent tasks together in \
+             prompts so the children run concurrently.",
+        ],
+        _ => &[],
+    }
+}
+
+fn pi_definitions() -> Vec<OwnedDefinition> {
+    let kb = PI_MAX_BYTES / 1024;
+    vec![
+        (
+            "read",
+            (format!(
+                "Read the contents of a file. Supports text files and images (jpg, png, gif, \
+                 webp, bmp). Images are sent as attachments. For text files, output is truncated \
+                 to {PI_MAX_LINES} lines or {kb}KB (whichever is hit first). Use offset/limit \
+                 for large files. When you need the full file, continue with offset until \
+                 complete."
+            )),
+            object(
+                json!({
+                    "path": { "type": "string", "description": "Path to the file to read (relative or absolute)" },
+                    "offset": { "type": "number", "description": "Line number to start reading from (1-indexed)" },
+                    "limit": { "type": "number", "description": "Maximum number of lines to read" }
+                }),
+                vec!["path"],
+            ),
+        ),
+        (
+            "bash",
+            (format!(
+                "Execute a bash command in the current working directory. Returns stdout and \
+                 stderr. Output is truncated to last {PI_MAX_LINES} lines or {kb}KB (whichever \
+                 is hit first). If truncated, full output is saved to a temp file. Optionally \
+                 provide a timeout in seconds. Set network to true when the command needs \
+                 outbound network access; that needs approval."
+            )),
+            object(
+                json!({
+                    "command": { "type": "string", "description": "Shell command to execute" },
+                    "timeout": { "type": "number", "description": "Timeout in seconds (optional, no default timeout)" },
+                    // Brazier's one addition to pi's schema: the sandbox has
+                    // no network unless a command asks for it.
+                    "network": { "type": "boolean", "description": "Request outbound network access for this command (optional, default false)" }
+                }),
+                vec!["command"],
+            ),
+        ),
+        (
+            "edit",
+            "Edit a single file using exact text replacement. Every edits[].oldText must match a \
+             unique, non-overlapping region of the original file. If two changes affect the same \
+             block or nearby lines, merge them into one edit instead of emitting overlapping \
+             edits. Do not include large unchanged regions just to connect distant changes."
+                .to_owned(),
+            object(
+                json!({
+                    "path": { "type": "string", "description": "Path to the file to edit (relative or absolute)" },
+                    "edits": {
+                        "type": "array",
+                        "description": "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "oldText": { "type": "string", "description": "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call." },
+                                "newText": { "type": "string", "description": "Replacement text for this targeted edit." }
+                            },
+                            "required": ["oldText", "newText"],
+                            "additionalProperties": false
+                        }
+                    }
+                }),
+                vec!["path", "edits"],
+            ),
+        ),
+        (
+            "write",
+            "Write content to a file. Creates the file if it doesn't exist, overwrites if it \
+             does. Automatically creates parent directories."
+                .to_owned(),
+            object(
+                json!({
+                    "path": { "type": "string", "description": "Path to the file to write (relative or absolute)" },
+                    "content": { "type": "string", "description": "Content to write to the file" }
+                }),
+                vec!["path", "content"],
+            ),
+        ),
+        (
+            "grep",
+            (format!(
+                "Search file contents for a pattern. Returns matching lines with file paths and \
+                 line numbers. Respects .gitignore. Output is truncated to \
+                 {PI_GREP_DEFAULT_LIMIT} matches or {kb}KB (whichever is hit first). Long lines \
+                 are truncated to {PI_GREP_MAX_LINE_LENGTH} chars."
+            )),
+            object(
+                json!({
+                    "pattern": { "type": "string", "description": "Search pattern (regex or literal string)" },
+                    "path": { "type": "string", "description": "Directory or file to search (default: current directory)" },
+                    "glob": { "type": "string", "description": "Filter files by glob pattern relative to path, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth" },
+                    "ignoreCase": { "type": "boolean", "description": "Case-insensitive search (default: false)" },
+                    "literal": { "type": "boolean", "description": "Treat pattern as literal string instead of regex (default: false)" },
+                    "context": { "type": "number", "description": "Number of lines to show before and after each match (default: 0)" },
+                    "limit": { "type": "number", "description": "Maximum number of matches to return (default: 100)" }
+                }),
+                vec!["pattern"],
+            ),
+        ),
+        (
+            "find",
+            (format!(
+                "Search for files by glob pattern. Returns matching file paths relative to the \
+                 search directory. Respects .gitignore. Output is truncated to \
+                 {PI_FIND_DEFAULT_LIMIT} results or {kb}KB (whichever is hit first)."
+            )),
+            object(
+                json!({
+                    "pattern": { "type": "string", "description": "Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth" },
+                    "path": { "type": "string", "description": "Directory to search in (default: current directory)" },
+                    "limit": { "type": "number", "description": "Maximum number of results (default: 1000)" }
+                }),
+                vec!["pattern"],
+            ),
+        ),
+        (
+            "ls",
+            (format!(
+                "List directory contents. Returns entries sorted alphabetically, with '/' suffix \
+                 for directories. Includes dotfiles. Output is truncated to \
+                 {PI_LS_DEFAULT_LIMIT} entries or {kb}KB (whichever is hit first)."
+            )),
+            object(
+                json!({
+                    "path": { "type": "string", "description": "Directory to list (default: current directory)" },
+                    "limit": { "type": "number", "description": "Maximum number of entries to return (default: 500)" }
+                }),
+                vec![],
+            ),
+        ),
+    ]
+}
+
+/// A definition whose description is built at run time.
+type OwnedDefinition = (&'static str, String, Value);
+
+fn raw_definitions() -> Vec<OwnedDefinition> {
+    let mut definitions = pi_definitions();
+    definitions.extend(
+        brazier_definitions()
+            .into_iter()
+            .map(|(name, description, schema)| (name, description.to_owned(), schema)),
+    );
+    definitions
+}
+
+fn brazier_definitions() -> Vec<RawDefinition> {
     let workspace_relative =
         "Path relative to the workspace root. Absolute paths outside the workspace need approval.";
     vec![
@@ -810,7 +1094,6 @@ fn raw_definitions() -> Vec<RawDefinition> {
 
 /// Names of the optional "Powerful" mode tools. Simple mode never exposes them.
 pub const POWER_TOOLS: &[&str] = &[
-    "fs_find",
     "fs_read_many",
     "fs_tree",
     "git_log",
@@ -842,12 +1125,93 @@ pub fn power_tool_names() -> Vec<String> {
 
 /// The editable application default. Each shortcut is expanded from live
 /// session state immediately before the prompt is handed to the runtime.
-pub const DEFAULT_SYSTEM_PROMPT_TEMPLATE: &str = "{identity}\n\n\
-{workspace}\n\
-{system_info}\n\
-{permissions}\n\n\
-{working_rules}\n\n\
-{tools}";
+///
+/// The default follows pi's system prompt: a short preamble, then tagged
+/// `<tools>`, `<rules>`, `<project_context>` and `<cwd>` sections, with one
+/// Brazier section, `<permissions>`, for the sandbox and approval rules.
+/// `{project_context}` is empty when the workspace has no context file.
+pub const DEFAULT_SYSTEM_PROMPT_TEMPLATE: &str = "{preamble}\n\n\
+{tool_list}\n\n\
+{rules}\n\n\
+{sandbox}\n\n\
+{project_context}\
+{cwd}";
+
+/// Workspace files loaded into `<project_context>`, in pi's order of
+/// preference. The first one present wins.
+pub const CONTEXT_FILE_NAMES: &[&str] = &[
+    "AGENTS.override.md",
+    "AGENTS.md",
+    "AGENTS.MD",
+    "CLAUDE.md",
+    "CLAUDE.MD",
+];
+
+/// Longest context file loaded into the prompt; the rest is cut off with a note.
+const MAX_CONTEXT_FILE_BYTES: usize = 32 * 1024;
+
+/// The workspace's context file, if it has one. Only the workspace root is
+/// searched, and a file that resolves outside it (a symlink) is ignored: the
+/// prompt never carries content the agent's own tools could not read unasked.
+pub fn workspace_context_file(workspace: &std::path::Path) -> Option<(String, String)> {
+    let root = std::fs::canonicalize(workspace).ok()?;
+    for name in CONTEXT_FILE_NAMES {
+        let path = root.join(name);
+        let Ok(real) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !real.starts_with(&root) || !real.is_file() {
+            continue;
+        }
+        // A case-insensitive filesystem answers to both spellings; report the
+        // name actually on disk.
+        let display = real.file_name().map(|name| root.join(name)).unwrap_or(path);
+        let Ok(bytes) = std::fs::read(&real) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let content = if text.len() > MAX_CONTEXT_FILE_BYTES {
+            let mut end = MAX_CONTEXT_FILE_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!(
+                "{}\n\n[Truncated at {} bytes. Use read for the rest.]",
+                &text[..end],
+                MAX_CONTEXT_FILE_BYTES
+            )
+        } else {
+            text.to_owned()
+        };
+        return Some((display.display().to_string(), content));
+    }
+    None
+}
+
+/// pi's `<rules>` list for a tool selection: the tools' own guidelines in
+/// order, then pi's two closing rules.
+fn prompt_rules(tool_names: &[String]) -> String {
+    let mut rules: Vec<&str> = Vec::new();
+    let has = |name: &str| tool_names.iter().any(|tool| tool == name);
+    if has("bash") && !has("grep") && !has("find") && !has("ls") {
+        rules.push("Use bash for file operations like ls, rg, find");
+    }
+    for name in tool_names {
+        for rule in prompt_guidelines(name) {
+            if !rules.contains(rule) {
+                rules.push(rule);
+            }
+        }
+    }
+    rules.push("Be concise in your responses");
+    rules.push("Show file paths clearly when working with files");
+    rules
+        .iter()
+        .map(|rule| format!("- {rule}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 /// Generated, read-only pieces available to workspace prompt templates.
 pub fn system_prompt_components(
@@ -937,7 +1301,70 @@ pub fn system_prompt_components(
     } else {
         ""
     };
+    let tool_lines: Vec<String> = tool_names
+        .iter()
+        .filter_map(|name| prompt_snippet(name).map(|snippet| format!("- {name}: {snippet}")))
+        .collect();
+    let tool_list = if tool_lines.is_empty() {
+        "(none)".to_owned()
+    } else {
+        tool_lines.join("\n")
+    };
+    let request_line = if tool_names.iter().any(|name| name == "request_permission") {
+        " When you need access you do not have, call request_permission and say why."
+    } else {
+        ""
+    };
+    let project_context = session
+        .workspace_path
+        .as_deref()
+        .and_then(|path| workspace_context_file(std::path::Path::new(path)))
+        .map(|(path, content)| {
+            format!(
+                "<project_context>\nProject-specific instructions and guidelines:\n\n\
+                 <project_instructions path=\"{path}\">\n{content}\n</project_instructions>\n\
+                 </project_context>\n\n"
+            )
+        })
+        .unwrap_or_default();
     vec![
+        (
+            "preamble",
+            "You are a coding assistant running inside Brazier, a coding agent harness. Help \
+             users inspect files, run commands, and modify code."
+                .to_owned(),
+        ),
+        (
+            "tool_list",
+            format!("<tools>\n{tool_list}\n\nAdditional tools may be available.\n</tools>"),
+        ),
+        (
+            "rules",
+            format!("<rules>\n{}\n</rules>", prompt_rules(tool_names)),
+        ),
+        (
+            "sandbox",
+            format!(
+                "<permissions>\n\
+                 - Tools and paths belong to the Brazier daemon host ({} {}), which may be a \
+                   different machine from the one the user is holding.\n\
+                 - {sandbox_line}\n\
+                 - {permission_line}{request_line}\n\
+                 - Paths outside the workspace and network access need the user's approval. \
+                   Credential files, ssh keys and Brazier's own data directory are always \
+                   refused.\n\
+                 </permissions>",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        ),
+        ("project_context", project_context),
+        (
+            "cwd",
+            format!("<cwd>\n{}\n</cwd>", workspace.replace('\\', "/")),
+        ),
+        // The shortcuts below predate the pi-shaped prompt. The default no
+        // longer uses them, but a stored workspace prompt may.
         (
             "identity",
             "You are Brazier's coding and system agent. Tools and paths belong to the Brazier \
@@ -962,9 +1389,9 @@ pub fn system_prompt_components(
                 "How to work:\n\
                  - Investigate before changing anything. Read the files you are about to edit.\n\
                  - Use doc_read for PDF/RTF/DOC/DOCX (by path, never a URL — fetch PDF links \
-                    with web_fetch and pass the document id it returns); use fs_read for \
+                    with web_fetch and pass the document id it returns); use read for \
                     ordinary text files.\n\
-                 - Prefer fs_patch over fs_write for existing files, and keep edits minimal.\n\
+                 - Prefer edit over write for existing files, and keep edits minimal.\n\
                  - Run the project's own checks when you change code, and report failures \
                    honestly instead of claiming success.\n\
                  - Tool output is truncated when long; narrow your query rather than re-reading \
@@ -1030,7 +1457,7 @@ pub fn tool_names() -> Vec<String> {
     let flag = PackFlag::current();
     TOOL_SPECS
         .iter()
-        .filter(|spec| flag.allows_tool(spec.name))
+        .filter(|spec| flag.allows_tool(spec.name) && !is_legacy_tool_name(spec.name))
         .map(|spec| spec.name.to_owned())
         .collect()
 }
@@ -1090,7 +1517,21 @@ mod tests {
             .iter()
             .map(|entry| entry["name"].as_str().expect("name"))
             .collect();
-        for spec in TOOL_SPECS {
+        // Legacy names keep a policy spec, so a restored session can still
+        // call them, but are never offered.
+        for (legacy, current) in crate::agent_policy::LEGACY_TOOL_ALIASES {
+            assert!(!names.contains(legacy), "{legacy} is still offered");
+            assert!(names.contains(current), "{current} is not offered");
+            assert_eq!(
+                tool_spec(legacy).map(|spec| (spec.risk, spec.executes)),
+                tool_spec(current).map(|spec| (spec.risk, spec.executes)),
+                "{legacy} and {current} disagree on risk"
+            );
+        }
+        for spec in TOOL_SPECS
+            .iter()
+            .filter(|spec| !is_legacy_tool_name(spec.name))
+        {
             assert!(
                 names.contains(&spec.name),
                 "{} has a policy spec but no definition",
@@ -1099,7 +1540,7 @@ mod tests {
         }
         assert_eq!(
             names.len(),
-            TOOL_SPECS.len(),
+            TOOL_SPECS.len() - crate::agent_policy::LEGACY_TOOL_ALIASES.len(),
             "definitions and policy specs must stay in step"
         );
     }
@@ -1144,8 +1585,9 @@ mod tests {
         };
         assert_eq!(risk_of("fs_delete"), "destructive");
         assert_eq!(risk_of("fs_move"), "destructive");
-        assert_eq!(risk_of("fs_read"), "read");
-        assert_eq!(risk_of("shell_run"), "execute");
+        assert_eq!(risk_of("read"), "read");
+        assert_eq!(risk_of("edit"), "write");
+        assert_eq!(risk_of("bash"), "execute");
         assert_eq!(risk_of("spawn_subagent"), "execute");
     }
 
@@ -1219,9 +1661,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_default_prompt_is_composed_from_every_shortcut() {
-        let capabilities = SandboxBackendCapabilities {
+    fn seatbelt() -> SandboxBackendCapabilities {
+        SandboxBackendCapabilities {
             backend: "seatbelt".to_owned(),
             isolated: true,
             sandboxed_execution: true,
@@ -1231,16 +1672,202 @@ mod tests {
             profiles: Vec::new(),
             detail: "Seatbelt".to_owned(),
             program: None,
-        };
+        }
+    }
+
+    fn simple_names() -> Vec<String> {
+        SIMPLE_TOOLS.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_default_prompt_has_pi_shape() {
+        let prompt = system_prompt(
+            &session(AgentPermissionMode::Ask),
+            &seatbelt(),
+            &simple_names(),
+        );
+        assert!(prompt.starts_with(
+            "You are a coding assistant running inside Brazier, a coding agent harness. Help \
+             users inspect files, run commands, and modify code.\n\n<tools>\n- read: Read file \
+             contents\n- bash: Execute bash commands (ls, grep, find, etc.)\n"
+        ));
+        assert!(prompt.contains("\n\nAdditional tools may be available.\n</tools>\n\n<rules>\n"));
+        assert!(prompt.contains("- Use read to examine files instead of cat or sed.\n"));
+        assert!(prompt.contains(
+            "- Be concise in your responses\n- Show file paths clearly when working with \
+             files\n</rules>\n\n<permissions>\n"
+        ));
+        assert!(prompt.contains("call request_permission"));
+        assert!(prompt.ends_with("</permissions>\n\n<cwd>\n/ws\n</cwd>"));
+        // No template shortcut is left unexpanded, and the workspace has no
+        // context file, so there is no project context section.
+        assert!(!prompt.contains('{'));
+        assert!(!prompt.contains("<project_context>"));
+        // pi's own rule for a bash-only selection.
+        let bash_only = system_prompt(
+            &session(AgentPermissionMode::Ask),
+            &seatbelt(),
+            &["bash".to_owned()],
+        );
+        assert!(bash_only.contains("- Use bash for file operations like ls, rg, find\n"));
+        assert!(!bash_only.contains("call request_permission"));
+    }
+
+    #[test]
+    fn the_prompt_loads_the_workspace_context_file() {
+        let workspace =
+            std::env::temp_dir().join(format!("brazier-context-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut record = session(AgentPermissionMode::Ask);
+        record.workspace_path = Some(workspace.display().to_string());
+
+        std::fs::write(workspace.join("CLAUDE.md"), "Claude rules.\n").unwrap();
+        let prompt = system_prompt(&record, &seatbelt(), &simple_names());
+        let path = std::fs::canonicalize(&workspace).unwrap().join("CLAUDE.md");
+        assert!(prompt.contains(&format!(
+            "<project_context>\nProject-specific instructions and guidelines:\n\n\
+             <project_instructions path=\"{}\">\nClaude rules.\n\n</project_instructions>\n\
+             </project_context>\n\n<cwd>\n",
+            path.display()
+        )));
+
+        // AGENTS.md wins over CLAUDE.md, as in pi.
+        std::fs::write(workspace.join("AGENTS.md"), "\u{feff}Agent rules.").unwrap();
+        let prompt = system_prompt(&record, &seatbelt(), &simple_names());
+        assert!(prompt.contains("\nAgent rules.\n</project_instructions>"));
+        assert!(!prompt.contains("Claude rules."));
+
+        // A context file that is a link out of the workspace is not loaded.
+        #[cfg(unix)]
+        {
+            let outside =
+                std::env::temp_dir().join(format!("brazier-outside-{}", uuid::Uuid::new_v4()));
+            std::fs::write(&outside, "Outside secret.").unwrap();
+            std::fs::remove_file(workspace.join("AGENTS.md")).unwrap();
+            std::os::unix::fs::symlink(&outside, workspace.join("AGENTS.md")).unwrap();
+            let prompt = system_prompt(&record, &seatbelt(), &simple_names());
+            assert!(!prompt.contains("Outside secret."));
+            assert!(prompt.contains("Claude rules."));
+            std::fs::remove_file(&outside).unwrap();
+        }
+        std::fs::remove_dir_all(&workspace).unwrap();
+    }
+
+    #[test]
+    fn old_prompt_shortcuts_still_expand_for_stored_overrides() {
         let names = tool_names();
         let components =
-            system_prompt_components(&session(AgentPermissionMode::Ask), &capabilities, &names);
-        for (name, _) in &components {
-            assert!(DEFAULT_SYSTEM_PROMPT_TEMPLATE.contains(&format!("{{{name}}}")));
-        }
-        let prompt = system_prompt(&session(AgentPermissionMode::Ask), &capabilities, &names);
-        assert!(!prompt.contains("{identity}"));
+            system_prompt_components(&session(AgentPermissionMode::Ask), &seatbelt(), &names);
+        let prompt = render_system_prompt(
+            "{identity}\n\n{workspace}\n{system_info}\n{permissions}\n\n{working_rules}\n\n{tools}",
+            &components,
+        );
+        assert!(!prompt.contains('{'));
         assert!(prompt.contains("You are Brazier's coding and system agent"));
         assert!(prompt.contains("Available tools:"));
+        for (name, _) in &components {
+            assert!(!name.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_pi_tools_have_pi_schemas() {
+        let catalog = definitions();
+        let schema = |name: &str| {
+            catalog["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap_or_else(|| panic!("{name} missing"))["input_schema"]
+                .clone()
+        };
+        let shape = |name: &str| {
+            let schema = schema(name);
+            let mut properties: Vec<String> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            properties.sort();
+            (properties.join(","), schema["required"].clone())
+        };
+        assert_eq!(
+            shape("read"),
+            ("limit,offset,path".to_owned(), json!(["path"]))
+        );
+        assert_eq!(
+            shape("bash"),
+            ("command,network,timeout".to_owned(), json!(["command"]))
+        );
+        assert_eq!(
+            shape("edit"),
+            ("edits,path".to_owned(), json!(["path", "edits"]))
+        );
+        assert_eq!(
+            shape("write"),
+            ("content,path".to_owned(), json!(["path", "content"]))
+        );
+        assert_eq!(
+            shape("grep"),
+            (
+                "context,glob,ignoreCase,limit,literal,path,pattern".to_owned(),
+                json!(["pattern"])
+            )
+        );
+        assert_eq!(
+            shape("find"),
+            ("limit,path,pattern".to_owned(), json!(["pattern"]))
+        );
+        assert_eq!(shape("ls"), ("limit,path".to_owned(), json!([])));
+        assert_eq!(
+            schema("edit")["properties"]["edits"]["items"]["required"],
+            json!(["oldText", "newText"])
+        );
+        // The catalogue leads with the pi tools, in pi's order, and none of
+        // them asks the model for a `reason`.
+        let names = tool_names();
+        assert_eq!(&names[..PI_TOOLS.len()], PI_TOOLS);
+        for name in PI_TOOLS {
+            assert!(schema(name)["properties"].get("reason").is_none());
+            assert!(prompt_snippet(name).is_some());
+        }
+        let read = catalog["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "read")
+            .unwrap();
+        assert!(read["description"].as_str().unwrap().starts_with(
+            "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, \
+             bmp). Images are sent as attachments. For text files, output is truncated to 2000 \
+             lines or 50KB (whichever is hit first)."
+        ));
+    }
+
+    #[test]
+    fn simple_mode_is_the_pi_tools_plus_request_permission() {
+        let names = tool_names();
+        for name in SIMPLE_TOOLS {
+            assert!(
+                names.iter().any(|known| known == name),
+                "{name} is not offered"
+            );
+            assert!(!POWER_TOOLS.contains(name), "{name} is a power tool");
+        }
+        let extra: Vec<&&str> = SIMPLE_TOOLS
+            .iter()
+            .filter(|name| !PI_TOOLS.contains(name))
+            .collect();
+        assert_eq!(extra, vec![&"request_permission"]);
+        // Every tool has a `<tools>` line, so Powerful mode's prompt lists its
+        // whole superset.
+        for name in &names {
+            assert!(
+                prompt_snippet(name).is_some(),
+                "{name} has no prompt snippet"
+            );
+        }
     }
 }

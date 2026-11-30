@@ -38,10 +38,10 @@ describe('ThinkStreamSplitter', () => {
 
   it('holds back <tool_call>, <function=, [TOOL_CALLS], and <|channel|>commentary prefixes', () => {
     for (const raw of [
-      'Checking file.\n<tool_call>{"name":"fs_read","arguments":{"path":"a.ts"}}</tool_call>',
-      'Patching.\n<function=fs_patch><parameter=path>a.ts</parameter></function>',
-      'Listing.\n[TOOL_CALLS] [{"name":"fs_list","arguments":{"path":"."}}]',
-      'Reading.\n<|channel|>commentary to=functions.fs_read <|constrain|>json<|message|>{"path":"a.ts"}<|call|>'
+      'Checking file.\n<tool_call>{"name":"read","arguments":{"path":"a.ts"}}</tool_call>',
+      'Patching.\n<function=edit><parameter=path>a.ts</parameter></function>',
+      'Listing.\n[TOOL_CALLS] [{"name":"ls","arguments":{"path":"."}}]',
+      'Reading.\n<|channel|>commentary to=functions.read <|constrain|>json<|message|>{"path":"a.ts"}<|call|>'
     ]) {
       const splitter = new ThinkStreamSplitter()
       // Stream 3 characters at a time to exercise prefix boundary buffering.
@@ -62,7 +62,7 @@ describe('ThinkStreamSplitter', () => {
 })
 
 describe('extractTextToolCalls', () => {
-  const enabled = ['fs_read', 'fs_patch', 'fs_list', 'shell_run', 'spawn_subagent']
+  const enabled = ['read', 'edit', 'ls', 'bash', 'spawn_subagent']
 
   it('extracts Qwen/Hermes <tool_call>{...}</tool_call> with alias mapping', () => {
     const input =
@@ -70,7 +70,7 @@ describe('extractTextToolCalls', () => {
     const { cleanedText, toolCalls } = extractTextToolCalls(input, enabled)
     expect(cleanedText).toBe('Let me read the file.')
     expect(toolCalls).toEqual([
-      { id: 'call_text_1', name: 'fs_read', arguments: { path: 'src/main.rs' } }
+      { id: 'call_text_1', name: 'read', arguments: { path: 'src/main.rs' } }
     ])
   })
 
@@ -97,7 +97,7 @@ describe('extractTextToolCalls', () => {
     expect(res1.toolCalls).toEqual([
       {
         id: 'call_text_1',
-        name: 'fs_patch',
+        name: 'edit',
         arguments: { path: 'src/app.ts', old_string: 'const x = 1', new_string: 'const x = 2' }
       }
     ])
@@ -116,11 +116,11 @@ describe('extractTextToolCalls', () => {
 
   it('extracts Harmony <|channel|>commentary to=functions.NAME ...<|message|>{...}', () => {
     const input =
-      '<|channel|>commentary to=functions.fs_read <|constrain|>json<|message|>{"path":"Cargo.toml"}<|call|>'
+      '<|channel|>commentary to=functions.read <|constrain|>json<|message|>{"path":"Cargo.toml"}<|call|>'
     const { cleanedText, toolCalls } = extractTextToolCalls(input, enabled)
     expect(cleanedText).toBe('')
     expect(toolCalls).toEqual([
-      { id: 'call_text_1', name: 'fs_read', arguments: { path: 'Cargo.toml' } }
+      { id: 'call_text_1', name: 'read', arguments: { path: 'Cargo.toml' } }
     ])
   })
 
@@ -139,7 +139,7 @@ describe('extractTextToolCalls', () => {
     const resValid = extractTextToolCalls(validFence, enabled)
     expect(resValid.cleanedText).toBe('')
     expect(resValid.toolCalls).toEqual([
-      { id: 'call_text_1', name: 'shell_run', arguments: { command: 'pwd' } }
+      { id: 'call_text_1', name: 'bash', arguments: { command: 'pwd' } }
     ])
 
     // Ordinary package.json prose must NOT be hijacked as a tool call.

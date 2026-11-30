@@ -100,27 +100,38 @@ export function inferModelCapabilities(modelId: string): AgentModelCapabilities 
   }
 }
 
-/** Common local-model tool-name hallucinations mapped to Brazier canonical tools. */
+/**
+ * Tool names a model may reach for, mapped to Brazier's canonical tools: the
+ * names Brazier used before its pi-shaped core (still present in restored
+ * transcripts), and common training-set names.
+ *
+ * `shell_run` and `fs_search` are left out on purpose. Their arguments do not
+ * carry over (`cwd` has no place in `bash`, and a literal `query` is not a
+ * regex `pattern`), so a repeated call is reported as an unknown tool and the
+ * model makes it again in the current shape.
+ */
 const TOOL_NAME_ALIASES: Record<string, string> = {
-  fs_edit: 'fs_patch',
-  edit_file: 'fs_patch',
-  str_replace_editor: 'fs_patch',
-  replace_in_file: 'fs_patch',
-  read_file: 'fs_read',
-  view_file: 'fs_read',
-  write_file: 'fs_write',
-  create_file: 'fs_write',
-  list_dir: 'fs_list',
-  ls: 'fs_list',
-  bash: 'shell_run',
-  sh: 'shell_run',
-  run_command: 'shell_run',
-  execute_command: 'shell_run',
-  grep: 'fs_search',
-  ripgrep: 'fs_search',
-  search_files: 'fs_search',
-  find_files: 'fs_find',
-  glob: 'fs_find'
+  fs_read: 'read',
+  fs_write: 'write',
+  fs_patch: 'edit',
+  fs_find: 'find',
+  fs_list: 'ls',
+  fs_edit: 'edit',
+  edit_file: 'edit',
+  str_replace_editor: 'edit',
+  replace_in_file: 'edit',
+  read_file: 'read',
+  view_file: 'read',
+  write_file: 'write',
+  create_file: 'write',
+  list_dir: 'ls',
+  sh: 'bash',
+  run_command: 'bash',
+  execute_command: 'bash',
+  ripgrep: 'grep',
+  search_files: 'grep',
+  find_files: 'find',
+  glob: 'find'
 }
 
 /**
@@ -156,6 +167,10 @@ const ARGUMENT_ALIASES: Record<string, string[]> = {
   content: ['contents', 'text', 'body', 'data', 'new_content', 'file_content'],
   command: ['cmd', 'shell', 'script', 'command_line', 'bash'],
   query: ['pattern', 'search', 'term', 'needle', 'text_to_find'],
+  pattern: ['query', 'regex', 'search', 'glob_pattern'],
+  offset: ['start_line', 'line', 'start'],
+  limit: ['line_count', 'max_results', 'max_lines'],
+  ignoreCase: ['ignore_case', 'case_insensitive'],
   old_string: ['old', 'old_text', 'search_string', 'find'],
   new_string: ['new', 'new_text', 'replace_string', 'replacement'],
   from: ['source', 'src', 'old_path'],
@@ -318,6 +333,16 @@ export function repairToolArguments(
 
   const source = value as Record<string, unknown>
   const repaired: Record<string, unknown> = {}
+
+  // A single replacement given flat, in pi's or an older spelling, where the
+  // schema asks for an `edits` list.
+  if (declaredKeys.includes('edits') && source.edits === undefined) {
+    const oldText = source.oldText ?? source.old_string ?? source.old_text
+    const newText = source.newText ?? source.new_string ?? source.new_text
+    if (typeof oldText === 'string' && typeof newText === 'string') {
+      repaired.edits = [{ oldText, newText }]
+    }
+  }
 
   for (const [key, entry] of Object.entries(source)) {
     if (declaredKeys.includes(key)) {

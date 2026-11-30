@@ -272,7 +272,13 @@ what is left is mostly the difference between working and trustworthy.
   network capability, and a kill-on-close Job Object. Capability probing is
   live and Sandbox-only fails closed when isolation is unavailable. Native
   Windows tests run explicitly in CI.
-- **Live output streaming for `shell_run` is in.** Foreground commands now
+- **The agent's core tools are pi-shaped.** Simple mode offers pi's `read`,
+  `bash`, `edit`, `write`, `grep`, `find` and `ls` with pi's argument names,
+  descriptions and output limits, under a pi-shaped system prompt that loads
+  the workspace's `AGENTS.md` / `CLAUDE.md`; Powerful mode adds Brazier's other
+  tools on top. The earlier names (`fs_read`, `shell_run`, ...) still execute
+  and stored selections are read under the new names.
+- **Live output streaming for `bash` (formerly `shell_run`) is in.** Foreground commands now
   publish stdout and labelled stderr chunks into the existing agent tool
   timeline while they run; the bounded, persisted final result remains the
   authoritative output handed back to the model. `shell_start` plus

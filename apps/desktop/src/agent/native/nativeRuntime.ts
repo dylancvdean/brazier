@@ -1332,7 +1332,11 @@ export function buildCompactionSummary(
   const commands: string[] = []
   for (const execution of state.toolExecutions) {
     for (const path of execution.changed_paths ?? []) changed.add(path)
-    if (execution.tool === 'shell_run' || execution.tool === 'shell_start') {
+    if (
+      execution.tool === 'bash' ||
+      execution.tool === 'shell_run' ||
+      execution.tool === 'shell_start'
+    ) {
       const command = execution.arguments?.command
       if (typeof command === 'string') commands.push(command)
     }
@@ -1538,8 +1542,17 @@ export class NativeAgentRuntime implements AgentRuntime {
 
     const catalog = await this.broker.tools()
     const parentToolNames = parentState.enabledTools ?? catalog.map((tool) => tool.name)
-    const enabled = childEnabledTools(parentToolNames)
-    const childTools = catalog.filter((tool) => enabled.includes(tool.name))
+    // A child is a new session in the parent's mode. A Simple parent from
+    // before that mode was narrowed may hold tools a new Simple session cannot.
+    // A daemon from before the narrowing marks no core and refuses nothing.
+    const narrowed =
+      this.descriptor.id !== 'powerful' && catalog.some((tool) => tool.simpleTool === true)
+    const offered = (tool: AgentToolDefinition): boolean =>
+      !narrowed || tool.simpleTool === true || tool.name.startsWith('mcp/')
+    const childTools = catalog.filter(
+      (tool) => childEnabledTools(parentToolNames).includes(tool.name) && offered(tool)
+    )
+    const enabled = childTools.map((tool) => tool.name)
     const capabilities = inferModelCapabilities(modelId)
 
     const settled = await runWithConcurrency(prompts, mode.concurrency, async (prompt) => {
@@ -1660,6 +1673,7 @@ export class NativeAgentRuntime implements AgentRuntime {
         model: modelId,
         permission_mode: parentState.permissionMode,
         permission_settings: parentState.permissionSettings,
+        runtime_id: this.descriptor.id,
         enabled_tools: options.enabled
       })
       const metadata = buildSubagentMetadata(

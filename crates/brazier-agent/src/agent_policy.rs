@@ -28,6 +28,15 @@ pub struct ToolSpec {
 /// refused before it reaches an executor.
 #[rustfmt::skip]
 pub const TOOL_SPECS: &[ToolSpec] = &[
+    // The pi-shaped core: the whole Simple mode surface, and the base of
+    // Powerful mode. Names and arguments follow pi's coding agent.
+    ToolSpec { name: "read", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
+    ToolSpec { name: "bash", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: true },
+    ToolSpec { name: "edit", risk: ToolRiskLevel::Write, executes: false, needs_workspace: true },
+    ToolSpec { name: "write", risk: ToolRiskLevel::Write, executes: false, needs_workspace: true },
+    ToolSpec { name: "grep", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
+    ToolSpec { name: "find", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
+    ToolSpec { name: "ls", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
     ToolSpec { name: "workspace_info", risk: ToolRiskLevel::Safe, executes: false, needs_workspace: false },
     ToolSpec { name: "fs_list", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
     ToolSpec { name: "fs_read", risk: ToolRiskLevel::Read, executes: false, needs_workspace: true },
@@ -81,6 +90,11 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec { name: "web_fetch", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: false },
     ToolSpec { name: "lsp_diagnostics", risk: ToolRiskLevel::Read, executes: true, needs_workspace: true },
 ];
+
+pub use brazier_protocol::agent_types::{
+    LEGACY_TOOL_ALIASES, canonical_tool_name, canonical_tool_selection, is_legacy_tool_name,
+    selection_enables,
+};
 
 const MCP_TOOL_SPEC: ToolSpec = ToolSpec {
     name: "mcp/*",
@@ -549,15 +563,15 @@ fn summarize(
     }
 
     let mut summary = match tool {
-        "shell_run" | "shell_start" => format!(
+        "bash" | "shell_run" | "shell_start" => format!(
             "Run `{}` {where_}",
             argument_str(arguments, "command").unwrap_or("(no command)")
         ),
-        "fs_write" => format!(
+        "write" | "fs_write" => format!(
             "Write {} {where_}",
             argument_str(arguments, "path").unwrap_or("a file")
         ),
-        "fs_patch" => format!(
+        "edit" | "fs_patch" => format!(
             "Patch {} {where_}",
             argument_str(arguments, "path").unwrap_or("a file")
         ),
@@ -652,9 +666,11 @@ pub fn requested_paths(
     data_dir: &Path,
 ) -> Vec<RequestedPath> {
     let fields: &[(&str, bool)] = match tool {
-        "fs_read" | "doc_read" | "fs_list" | "fs_stat" | "fs_search" | "fs_find" | "fs_tree"
-        | "code_symbols" | "lsp_diagnostics" => &[("path", false)],
-        "fs_write" | "fs_patch" | "fs_mkdir" => &[("path", true)],
+        "read" | "grep" | "find" | "ls" | "fs_read" | "doc_read" | "fs_list" | "fs_stat"
+        | "fs_search" | "fs_find" | "fs_tree" | "code_symbols" | "lsp_diagnostics" => {
+            &[("path", false)]
+        }
+        "write" | "edit" | "fs_write" | "fs_patch" | "fs_mkdir" => &[("path", true)],
         "fs_delete" => &[("path", true)],
         "fs_move" => &[("from", true), ("to", true)],
         "fs_copy" => &[("from", false), ("to", true)],

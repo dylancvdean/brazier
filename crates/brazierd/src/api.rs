@@ -8845,24 +8845,34 @@ fn validate_agent_enabled_tools(data_dir: &std::path::Path, enabled: &[String]) 
     }
 }
 
-/// The tool names a session gets by default for a given mode: the base set
-/// (everything but power tools) for `simple`, plus the operator-enabled power
-/// tools for `powerful`.
+/// Whether Simple mode offers a tool: the pi-shaped core, and the MCP tools
+/// the operator enabled, which are the counterpart of pi's extension tools.
+fn is_simple_mode_tool(name: &str) -> bool {
+    crate::agent_tools::SIMPLE_TOOLS.contains(&name) || crate::agent_policy::is_mcp_tool_name(name)
+}
+
+/// The tool names a session gets by default for a given mode. `simple` is the
+/// pi-shaped core (pi's tools, plus `request_permission`). `powerful` is a
+/// superset: the same core, every other Brazier tool, and the power tools the
+/// operator enabled.
 fn default_enabled_tools(
     runtime_id: &str,
     enabled_power_tools: &[String],
     data_dir: &std::path::Path,
 ) -> Vec<String> {
+    let available = agent_tool_names(data_dir);
+    if runtime_id != crate::agent_types::AGENT_RUNTIME_POWERFUL {
+        return available
+            .into_iter()
+            .filter(|name| is_simple_mode_tool(name))
+            .collect();
+    }
     let power: std::collections::HashSet<String> =
         crate::agent_tools::power_tool_names().into_iter().collect();
-    let base: Vec<String> = agent_tool_names(data_dir)
+    let mut tools: Vec<String> = available
         .into_iter()
         .filter(|name| !power.contains(name))
         .collect();
-    if runtime_id != crate::agent_types::AGENT_RUNTIME_POWERFUL {
-        return base;
-    }
-    let mut tools = base;
     for name in enabled_power_tools {
         if power.contains(name) && !tools.contains(name) {
             tools.push(name.clone());
@@ -8871,30 +8881,33 @@ fn default_enabled_tools(
     tools
 }
 
-/// `simple` mode never exposes power tools, even through an explicit per-session
-/// tool list. `powerful` accepts any known power tool.
+/// `simple` mode exposes only the pi-shaped core, even through an explicit
+/// per-session tool list. `powerful` accepts any known tool. A tool the
+/// session already has (`grandfathered`) stays allowed, so a session created
+/// before Simple mode was narrowed can still be edited.
 fn validate_agent_tools_for_runtime(
     runtime_id: &str,
     enabled: &[String],
+    grandfathered: &[String],
     data_dir: &std::path::Path,
 ) -> ApiResult<()> {
     validate_agent_enabled_tools(data_dir, enabled)?;
     if runtime_id == crate::agent_types::AGENT_RUNTIME_POWERFUL {
         return Ok(());
     }
-    let power: std::collections::HashSet<String> =
-        crate::agent_tools::power_tool_names().into_iter().collect();
-    let power_in_simple: Vec<&str> = enabled
+    let beyond_simple: Vec<&str> = enabled
         .iter()
         .map(String::as_str)
-        .filter(|name| power.contains(*name))
+        .filter(|name| !is_simple_mode_tool(name) && !grandfathered.iter().any(|kept| kept == name))
         .collect();
-    if power_in_simple.is_empty() {
+    if beyond_simple.is_empty() {
         Ok(())
     } else {
         Err(ApiError::bad_request(format!(
-            "`simple` mode does not expose power tools ({}). Switch to Powerful mode to use them.",
-            power_in_simple.join(", ")
+            "`simple` mode offers only the core tools ({}); it does not expose {}. Switch to \
+             Powerful mode to use them.",
+            crate::agent_tools::SIMPLE_TOOLS.join(", "),
+            beyond_simple.join(", ")
         )))
     }
 }
@@ -8963,12 +8976,28 @@ async fn create_agent_session(
                 .to_string(),
         );
     }
+    // Clients and stored drafts may still send the names from before the
+    // pi-shaped core.
+    if let Some(enabled) = request.enabled_tools.as_mut() {
+        *enabled = crate::agent_policy::canonical_tool_selection(enabled);
+    }
     if let Some(enabled) = request.enabled_tools.as_deref() {
         validate_agent_enabled_tools(&state.data_dir, enabled)?;
     }
     let default_runtime_id = load_default_agent_runtime_id(&state).await?;
+    let named_runtime = request.runtime_id.is_some();
     let runtime_id = resolve_agent_runtime_id(request.runtime_id.take(), &default_runtime_id);
     validate_agent_runtime_id(&runtime_id)?;
+    // A client that names no mode cannot know which tools the default mode
+    // offers: an older mobile app, or a subagent inheriting its parent's
+    // selection. Its list is narrowed to the mode rather than refused. Naming
+    // `simple` and asking for more is still an error.
+    if !named_runtime
+        && runtime_id != crate::agent_types::AGENT_RUNTIME_POWERFUL
+        && let Some(enabled) = request.enabled_tools.as_mut()
+    {
+        enabled.retain(|name| is_simple_mode_tool(name));
+    }
     let elevated = matches!(
         request.permission_mode,
         Some(crate::agent_types::AgentPermissionMode::SkipPermissions)
@@ -8988,7 +9017,9 @@ async fn create_agent_session(
     // An explicit per-session list still wins, but must respect the mode.
     let enabled_power_tools = load_enabled_power_tools(&state).await?;
     match request.enabled_tools.as_deref() {
-        Some(enabled) => validate_agent_tools_for_runtime(&runtime_id, enabled, &state.data_dir)?,
+        Some(enabled) => {
+            validate_agent_tools_for_runtime(&runtime_id, enabled, &[], &state.data_dir)?
+        }
         None => {
             request.enabled_tools = Some(default_enabled_tools(
                 &runtime_id,
@@ -9095,6 +9126,9 @@ async fn patch_agent_session(
             .to_string();
         update.workspace_path = Some(Some(resolved));
     }
+    if let Some(enabled) = update.enabled_tools.as_mut() {
+        *enabled = crate::agent_policy::canonical_tool_selection(enabled);
+    }
     if let Some(enabled) = update.enabled_tools.as_deref() {
         validate_agent_enabled_tools(&state.data_dir, enabled)?;
     }
@@ -9105,7 +9139,12 @@ async fn patch_agent_session(
     }
     let existing = authorized;
     if let Some(enabled) = update.enabled_tools.as_deref() {
-        validate_agent_tools_for_runtime(&existing.runtime_id, enabled, &state.data_dir)?;
+        validate_agent_tools_for_runtime(
+            &existing.runtime_id,
+            enabled,
+            existing.enabled_tools.as_deref().unwrap_or_default(),
+            &state.data_dir,
+        )?;
     }
     let elevating_mode = matches!(
         update.permission_mode,
@@ -9615,7 +9654,7 @@ async fn agent_exec_tool(
 ) -> ApiResult<Json<crate::agent_types::ToolExecResponse>> {
     let session = authorized_agent_session(&state, &auth, &request.session_id).await?;
     if let Some(enabled) = &session.enabled_tools
-        && !enabled.iter().any(|name| name == &request.tool)
+        && !crate::agent_policy::selection_enables(enabled, &request.tool)
     {
         return Err(ApiError::bad_request(format!(
             "tool `{}` is not enabled for this session",
@@ -9654,7 +9693,7 @@ async fn agent_exec_tool_stream(
 ) -> ApiResult<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>> {
     let session = authorized_agent_session(&state, &auth, &request.session_id).await?;
     if let Some(enabled) = &session.enabled_tools
-        && !enabled.iter().any(|name| name == &request.tool)
+        && !crate::agent_policy::selection_enables(enabled, &request.tool)
     {
         return Err(ApiError::bad_request(format!(
             "tool `{}` is not enabled for this session",
@@ -10576,15 +10615,45 @@ mod tests {
             default["system_prompt"]
                 .as_str()
                 .unwrap()
-                .contains("{identity}")
+                .contains("{preamble}")
         );
-        assert!(
-            default["resolved_prompt"]
-                .as_str()
-                .unwrap()
-                .contains("You are Brazier's coding and system agent")
-        );
-        assert_eq!(default["components"].as_array().unwrap().len(), 6);
+        let resolved = default["resolved_prompt"].as_str().unwrap();
+        assert!(resolved.starts_with("You are a coding assistant running inside Brazier"));
+        assert!(resolved.contains("<tools>\n- read: Read file contents\n"));
+        assert!(resolved.contains("</permissions>\n\n<cwd>\n"));
+        // The pi-shaped sections, and the older shortcuts a stored workspace
+        // prompt may still use.
+        let components: Vec<&str> = default["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|component| component["name"].as_str())
+            .collect();
+        for name in [
+            "preamble",
+            "tool_list",
+            "rules",
+            "sandbox",
+            "project_context",
+            "cwd",
+        ] {
+            assert!(
+                components.contains(&name),
+                "{name} missing from {components:?}"
+            );
+        }
+        for name in [
+            "identity",
+            "workspace",
+            "permissions",
+            "working_rules",
+            "tools",
+        ] {
+            assert!(
+                components.contains(&name),
+                "{name} missing from {components:?}"
+            );
+        }
 
         let (status, saved) = json_request(
             &app,
@@ -10640,7 +10709,9 @@ mod tests {
             restricted_prompt["system_prompt"]
                 .as_str()
                 .unwrap()
-                .contains("Available tools: fs_read."),
+                // A selection sent under a name from before the pi-shaped
+                // core is stored under the current name.
+                .contains("Available tools: read."),
             "{restricted_prompt}"
         );
 
@@ -10661,7 +10732,7 @@ mod tests {
             reset["system_prompt"]
                 .as_str()
                 .unwrap()
-                .contains("You are Brazier's coding and system agent")
+                .contains("You are a coding assistant running inside Brazier")
         );
     }
 
@@ -12404,7 +12475,12 @@ mod tests {
         let simple_tools = simple_session["enabled_tools"]
             .as_array()
             .expect("stored tool list");
-        assert!(simple_tools.iter().any(|entry| entry == "shell_run"));
+        // Simple mode is the pi-shaped core and nothing else.
+        let expected: Vec<Value> = crate::agent_tools::SIMPLE_TOOLS
+            .iter()
+            .map(|name| json!(name))
+            .collect();
+        assert_eq!(simple_tools, &expected);
         assert!(
             !simple_tools.iter().any(|entry| entry == "web_search"),
             "simple mode must not expose power tools"
@@ -12425,6 +12501,15 @@ mod tests {
             .as_array()
             .expect("stored tool list");
         assert!(powerful_tools.iter().any(|entry| entry == "web_search"));
+        // Powerful mode is a superset of Simple mode.
+        for name in simple_tools {
+            assert!(
+                powerful_tools.contains(name),
+                "{name} missing from powerful"
+            );
+        }
+        assert!(powerful_tools.iter().any(|entry| entry == "git_status"));
+        assert!(powerful_tools.iter().any(|entry| entry == "spawn_subagent"));
         assert!(
             !powerful_tools.iter().any(|entry| entry == "web_fetch"),
             "only the enabled power tools are on by default"
@@ -12439,7 +12524,44 @@ mod tests {
                 "workspace_path": workspace.path().display().to_string(),
                 "model": "gguf:test",
                 "runtime_id": "simple",
-                "enabled_tools": ["shell_run", "web_search"]
+                "enabled_tools": ["bash", "web_search"]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // A client that names no mode gets its list narrowed to the default
+        // mode instead.
+        json_request(
+            &app,
+            "PUT",
+            "/api/v1/preferences/agent",
+            json!({ "default_runtime_id": "simple" }),
+        )
+        .await;
+        let (status, narrowed) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": "gguf:test",
+                "enabled_tools": ["shell_run", "git_status", "web_search", "read"]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{narrowed}");
+        assert_eq!(narrowed["runtime_id"], "simple");
+        assert_eq!(narrowed["enabled_tools"], json!(["bash", "read"]));
+        // So is any Brazier tool outside the pi-shaped core.
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": "gguf:test",
+                "runtime_id": "simple",
+                "enabled_tools": ["bash", "git_status"]
             }),
         )
         .await;
@@ -12453,7 +12575,8 @@ mod tests {
         let (status, catalog) = get_request(&app, "/api/v1/agent/tools").await;
         assert_eq!(status, StatusCode::OK);
         let tools = catalog["data"].as_array().unwrap();
-        assert!(tools.iter().any(|tool| tool["name"] == "shell_run"));
+        assert!(tools.iter().any(|tool| tool["name"] == "bash"));
+        assert!(!tools.iter().any(|tool| tool["name"] == "shell_run"));
         for tool in tools {
             assert!(tool["description"].as_str().unwrap().len() > 20);
             assert_eq!(tool["input_schema"]["type"], "object");
@@ -12757,6 +12880,48 @@ done
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+        // The selection was sent under the old names and is stored under the
+        // current ones; a call under either name reaches the same tool.
+        assert_eq!(session["enabled_tools"], json!(["read", "ls"]));
+        tokio::fs::write(workspace.path().join("note.txt"), "hello")
+            .await
+            .unwrap();
+        for tool in ["read", "fs_read"] {
+            let (status, allowed) = json_request(
+                &app,
+                "POST",
+                "/api/v1/agent/exec",
+                json!({
+                    "session_id": session_id,
+                    "tool": tool,
+                    "arguments": { "path": "note.txt" }
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{allowed}");
+            if cfg!(unix) {
+                assert!(
+                    allowed["output"].as_str().unwrap().contains("hello"),
+                    "{allowed}"
+                );
+            }
+        }
+        // The old name of a tool that is not enabled is refused like the new one.
+        for tool in ["bash", "shell_run", "write", "fs_write"] {
+            let (status, refused) = json_request(
+                &app,
+                "POST",
+                "/api/v1/agent/exec",
+                json!({
+                    "session_id": session_id,
+                    "tool": tool,
+                    "arguments": { "command": "echo nope", "path": "x", "content": "x" }
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{tool}: {refused}");
+        }
     }
 
     #[tokio::test]
@@ -12860,7 +13025,8 @@ done
             "/api/v1/agent/sessions",
             json!({
                 "workspace_path": workspace.path().display().to_string(),
-                "model": "gguf:test"
+                "model": "gguf:test",
+                "runtime_id": "powerful"
             }),
         )
         .await;

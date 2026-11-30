@@ -168,6 +168,18 @@ test('lists power tools only when the host enabled them for the session', () => 
   assert.deepEqual(selectableTools(catalog, ['browser']).map(({ name }) => name), ['read_file', 'browser']);
 });
 
+test('lists only the core and MCP tools for a Simple session, plus what it already has', () => {
+  const tool = (name: string, simple_tool = false) => ({ name, label: name, description: '', risk: 'read', needs_workspace: true, simple_tool });
+  const catalog = [tool('read', true), tool('git_status'), tool('mcp/demo/lookup')];
+  const names = (...args: Parameters<typeof selectableTools>) => selectableTools(...args).map(({ name }) => name);
+  assert.deepEqual(names(catalog, null, 'simple'), ['read', 'mcp/demo/lookup']);
+  assert.deepEqual(names(catalog, ['git_status'], 'simple'), ['read', 'git_status', 'mcp/demo/lookup']);
+  assert.deepEqual(names(catalog, null, 'powerful'), ['read', 'git_status', 'mcp/demo/lookup']);
+  assert.deepEqual(names(catalog, null), ['read', 'git_status', 'mcp/demo/lookup']);
+  // A host from before the core was marked offers Simple sessions what it always did.
+  assert.deepEqual(names([tool('fs_read'), tool('git_status')], null, 'simple'), ['fs_read', 'git_status']);
+});
+
 test('explains host-only refusals and previews tool arguments', () => {
   assert.match(agentErrorText('paired clients cannot exercise local desktop authority'), /from the host itself/);
   assert.equal(agentErrorText('Something else.'), 'Something else.');

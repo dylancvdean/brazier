@@ -61,12 +61,15 @@ impl TryFrom<SessionRow> for AgentSessionRecord {
         let permission_settings: AgentPermissionSettings =
             serde_json::from_str(&row.permission_settings_json)
                 .context("decode agent permission settings")?;
+        // A selection stored before the pi-shaped tool names is read under
+        // the current ones, so an old session offers the tools it always did.
         let enabled_tools = row
             .enabled_tools_json
             .as_deref()
-            .map(serde_json::from_str)
+            .map(serde_json::from_str::<Vec<String>>)
             .transpose()
-            .context("decode enabled agent tools")?;
+            .context("decode enabled agent tools")?
+            .map(|names| brazier_protocol::agent_types::canonical_tool_selection(&names));
         let compaction = row
             .compaction_json
             .as_deref()
@@ -1341,6 +1344,36 @@ mod tests {
             .await
             .expect_err("corrupt restrictions must not become unrestricted");
         assert!(error.to_string().contains("decode enabled agent tools"));
+    }
+
+    #[tokio::test]
+    async fn tool_selections_stored_under_old_names_are_read_under_the_current_ones() {
+        let (_dir, db) = database().await;
+        let session = db
+            .create_agent_session(session_request(None))
+            .await
+            .expect("create session");
+        sqlx::query("UPDATE agent_sessions SET enabled_tools_json = ? WHERE id = ?")
+            .bind(r#"["fs_read","fs_patch","shell_run","git_status","fs_search","fs_find","fs_list","fs_write"]"#)
+            .bind(&session.id)
+            .execute(&db.pool)
+            .await
+            .expect("old fixture");
+
+        let restored = db.agent_session(&session.id).await.expect("session");
+        assert_eq!(
+            restored.enabled_tools.expect("selection"),
+            vec![
+                "read",
+                "edit",
+                "bash",
+                "git_status",
+                "grep",
+                "find",
+                "ls",
+                "write"
+            ]
+        );
     }
 
     #[tokio::test]

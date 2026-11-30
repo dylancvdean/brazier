@@ -228,7 +228,7 @@ export class AgentToolExecutor {
           approvalId
         }
         response =
-          request.tool === 'shell_run'
+          request.tool === 'bash' || request.tool === 'shell_run'
             ? await this.broker.execToolStreaming(
                 brokerRequest,
                 (chunk) =>

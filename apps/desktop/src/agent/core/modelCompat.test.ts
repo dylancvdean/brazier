@@ -216,52 +216,124 @@ describe('inferModelCapabilities', () => {
   })
 })
 
+describe('repairToolArguments for the pi-shaped edit tool', () => {
+  const edit = {
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        edits: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: { oldText: { type: 'string' }, newText: { type: 'string' } },
+            required: ['oldText', 'newText']
+          }
+        }
+      },
+      required: ['path', 'edits'],
+      additionalProperties: false
+    }
+  }
+
+  it('wraps a single flat replacement, in pi\'s or the older spelling, into edits', () => {
+    expect(repairToolArguments({ path: 'a.ts', oldText: '1', newText: '2' }, edit)).toEqual({
+      path: 'a.ts',
+      edits: [{ oldText: '1', newText: '2' }]
+    })
+    expect(
+      repairToolArguments({ file_path: 'a.ts', old_string: '1', new_string: '2' }, edit)
+    ).toEqual({ path: 'a.ts', edits: [{ oldText: '1', newText: '2' }] })
+  })
+
+  it('leaves a supplied edits list alone', () => {
+    const args = { path: 'a.ts', edits: [{ oldText: '1', newText: '2' }] }
+    expect(repairToolArguments(args, edit)).toEqual(args)
+  })
+})
+
+describe('bash network request', () => {
+  const bash: Pick<AgentToolDefinition, 'inputSchema'> = {
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string' },
+        timeout: { type: 'number' },
+        network: { type: 'boolean' }
+      },
+      required: ['command'],
+      additionalProperties: false
+    }
+  }
+
+  it('reaches the daemon, which decides the sandbox profile and approval from it', () => {
+    const args = { command: 'git fetch', network: true }
+    expect(repairToolArguments(args, bash)).toEqual(args)
+    expect(repairToolArguments('{"command":"git fetch","network":"true"}', bash)).toEqual(args)
+  })
+
+  it('is absent unless the model asks', () => {
+    expect(repairToolArguments({ command: 'ls' }, bash)).toEqual({ command: 'ls' })
+  })
+})
+
 describe('resolveToolNameAlias', () => {
   const enabled = [
-    'fs_patch',
-    'fs_read',
-    'fs_write',
-    'fs_list',
-    'shell_run',
-    'fs_search',
-    'fs_find'
+    'edit',
+    'read',
+    'write',
+    'ls',
+    'bash',
+    'grep',
+    'find'
   ]
 
   it('maps common hallucinated tool names onto canonical enabled tools', () => {
-    expect(resolveToolNameAlias('edit_file', enabled)).toBe('fs_patch')
-    expect(resolveToolNameAlias('fs_edit', enabled)).toBe('fs_patch')
-    expect(resolveToolNameAlias('str_replace_editor', enabled)).toBe('fs_patch')
-    expect(resolveToolNameAlias('replace_in_file', enabled)).toBe('fs_patch')
-    expect(resolveToolNameAlias('read_file', enabled)).toBe('fs_read')
-    expect(resolveToolNameAlias('view_file', enabled)).toBe('fs_read')
-    expect(resolveToolNameAlias('write_file', enabled)).toBe('fs_write')
-    expect(resolveToolNameAlias('create_file', enabled)).toBe('fs_write')
-    expect(resolveToolNameAlias('list_dir', enabled)).toBe('fs_list')
-    expect(resolveToolNameAlias('ls', enabled)).toBe('fs_list')
-    expect(resolveToolNameAlias('bash', enabled)).toBe('shell_run')
-    expect(resolveToolNameAlias('sh', enabled)).toBe('shell_run')
-    expect(resolveToolNameAlias('run_command', enabled)).toBe('shell_run')
-    expect(resolveToolNameAlias('execute_command', enabled)).toBe('shell_run')
-    expect(resolveToolNameAlias('grep', enabled)).toBe('fs_search')
-    expect(resolveToolNameAlias('ripgrep', enabled)).toBe('fs_search')
-    expect(resolveToolNameAlias('search_files', enabled)).toBe('fs_search')
-    expect(resolveToolNameAlias('find_files', enabled)).toBe('fs_find')
-    expect(resolveToolNameAlias('glob', enabled)).toBe('fs_find')
+    expect(resolveToolNameAlias('edit_file', enabled)).toBe('edit')
+    expect(resolveToolNameAlias('fs_edit', enabled)).toBe('edit')
+    expect(resolveToolNameAlias('str_replace_editor', enabled)).toBe('edit')
+    expect(resolveToolNameAlias('replace_in_file', enabled)).toBe('edit')
+    expect(resolveToolNameAlias('read_file', enabled)).toBe('read')
+    expect(resolveToolNameAlias('view_file', enabled)).toBe('read')
+    expect(resolveToolNameAlias('write_file', enabled)).toBe('write')
+    expect(resolveToolNameAlias('create_file', enabled)).toBe('write')
+    expect(resolveToolNameAlias('list_dir', enabled)).toBe('ls')
+    expect(resolveToolNameAlias('ls', enabled)).toBe('ls')
+    expect(resolveToolNameAlias('bash', enabled)).toBe('bash')
+    expect(resolveToolNameAlias('sh', enabled)).toBe('bash')
+    expect(resolveToolNameAlias('run_command', enabled)).toBe('bash')
+    expect(resolveToolNameAlias('execute_command', enabled)).toBe('bash')
+    expect(resolveToolNameAlias('grep', enabled)).toBe('grep')
+    expect(resolveToolNameAlias('ripgrep', enabled)).toBe('grep')
+    expect(resolveToolNameAlias('search_files', enabled)).toBe('grep')
+    expect(resolveToolNameAlias('find_files', enabled)).toBe('find')
+    expect(resolveToolNameAlias('glob', enabled)).toBe('find')
+  })
+
+  it('maps the tool names from before the pi-shaped core onto the current ones', () => {
+    expect(resolveToolNameAlias('fs_read', enabled)).toBe('read')
+    expect(resolveToolNameAlias('fs_write', enabled)).toBe('write')
+    expect(resolveToolNameAlias('fs_patch', enabled)).toBe('edit')
+    expect(resolveToolNameAlias('fs_find', enabled)).toBe('find')
+    expect(resolveToolNameAlias('fs_list', enabled)).toBe('ls')
+    // Their arguments would change meaning, so these two are not redirected.
+    expect(resolveToolNameAlias('shell_run', enabled)).toBe('shell_run')
+    expect(resolveToolNameAlias('fs_search', enabled)).toBe('fs_search')
   })
 
   it('strips Harmony functions.* prefix when target is enabled', () => {
-    expect(resolveToolNameAlias('functions.fs_read', enabled)).toBe('fs_read')
-    expect(resolveToolNameAlias('functions.edit_file', enabled)).toBe('fs_patch')
+    expect(resolveToolNameAlias('functions.read', enabled)).toBe('read')
+    expect(resolveToolNameAlias('functions.edit_file', enabled)).toBe('edit')
   })
 
   it('never rewrites a tool name that is already directly enabled', () => {
     expect(resolveToolNameAlias('bash', ['bash', 'shell_run'])).toBe('bash')
-    expect(resolveToolNameAlias('fs_read', enabled)).toBe('fs_read')
+    expect(resolveToolNameAlias('read', enabled)).toBe('read')
   })
 
   it('leaves rawName untouched when canonical target is not enabled', () => {
-    expect(resolveToolNameAlias('edit_file', ['fs_read'])).toBe('edit_file')
-    expect(resolveToolNameAlias('functions.shell_run', ['fs_read'])).toBe('functions.shell_run')
+    expect(resolveToolNameAlias('edit_file', ['read'])).toBe('edit_file')
+    expect(resolveToolNameAlias('functions.shell_run', ['read'])).toBe('functions.shell_run')
   })
 })
 
