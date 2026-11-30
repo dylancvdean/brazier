@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fileUrl, formatBytes, isImageRepo, listRepoFiles, modelChoices, parseSlug, parseTree } from './huggingface.ts';
+import { fileUrl, formatBytes, isImageRepo, listRepoFiles, modelChoices, parseLicense, parseSlug, parseTree, readRepoInfo, repoInfo } from './huggingface.ts';
 
 test('a slug is owner/name, typed or pasted as a link', () => {
   assert.equal(parseSlug(' unsloth/Qwen3-0.6B-GGUF '), 'unsloth/Qwen3-0.6B-GGUF');
@@ -107,6 +107,26 @@ test('a repository is an image repository by its Hugging Face tags', async () =>
   assert.equal(await isImageRepo(async () => { throw new Error('offline'); }, 'o/n'), false);
 });
 
+test('a model card licence is named, linked and marked when it restricts use', async () => {
+  assert.deepEqual(parseLicense('o/n', { license: 'apache-2.0' }),
+    { id: 'apache-2.0', name: 'Apache 2.0', url: 'https://huggingface.co/o/n', restricted: false });
+  assert.deepEqual(parseLicense('o/n', { license: 'other', license_name: 'lfm1.0', license_link: 'LICENSE' }),
+    { id: 'lfm1.0', name: 'LFM Open License 1.0', url: 'https://huggingface.co/o/n/blob/main/LICENSE', restricted: true });
+  assert.deepEqual(parseLicense('o/n', { license: 'other', license_name: 'stability-ai-community-license-agreement',
+    license_link: 'https://huggingface.co/stabilityai/sd-turbo/blob/main/LICENSE.md' }), {
+    id: 'stability-ai-community-license-agreement', name: 'Stability AI Community License',
+    url: 'https://huggingface.co/stabilityai/sd-turbo/blob/main/LICENSE.md', restricted: true,
+  });
+  assert.equal(parseLicense('o/n', { license: 'other', license_link: 'javascript:alert(1)' })?.url, 'https://huggingface.co/o/n');
+  assert.equal(parseLicense('o/n', { license: 'some-new-terms' })?.restricted, true);
+  assert.equal(parseLicense('o/n', {}), null);
+  assert.equal(parseLicense('o/n', undefined), null);
+  const fetch = async () => ({ ok: true, status: 200, headers: { get: () => null },
+    json: async () => ({ tags: ['gguf'], cardData: { license: 'mit' } }) });
+  assert.deepEqual(await repoInfo(fetch, 'o/n'),
+    { image: false, license: { id: 'mit', name: 'MIT', url: 'https://huggingface.co/o/n', restricted: false } });
+});
+
 test('an image repository offers its single-file checkpoints to stable-diffusion.cpp only', () => {
   const files = [
     { path: 'sd_turbo-f16.gguf', size: 2_500 },
@@ -140,4 +160,17 @@ test('ControlNet, UNet-only and adapter files are not image models', () => {
     'diffusion_pytorch_model.fp16.safetensors', 'control-lora-openposeXL2-rank256.safetensors', 'ip-adapter_sd15.safetensors']
     .map((path) => ({ path, size: 1 }));
   assert.deepEqual(modelChoices(files, ['sd.cpp'], true).map(({ name }) => name), ['sdxl_lightning_2step.safetensors']);
+});
+
+test('a licence file the repository lacks links to the model card, and copyleft licences are open', () => {
+  const card = { license: 'other', license_name: 'lfm1.0', license_link: 'LICENSE' };
+  assert.equal(parseLicense('o/n', card, ['README.md'])?.url, 'https://huggingface.co/o/n');
+  assert.equal(parseLicense('o/n', card, ['LICENSE'])?.url, 'https://huggingface.co/o/n/blob/main/LICENSE');
+  assert.equal(parseLicense('o/n', { license: 'gpl-3.0' })?.restricted, false);
+});
+
+test('readRepoInfo fails when the page cannot be read; repoInfo reports nothing', async () => {
+  const fetch = (async () => new Response('', { status: 503 })) as typeof globalThis.fetch;
+  await assert.rejects(readRepoInfo(fetch, 'o/n'));
+  assert.deepEqual(await repoInfo(fetch, 'o/n'), { image: false, license: null });
 });

@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, Keyboard, KeyboardAvoidingView, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { Alert, Keyboard, KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import type { Model } from './api.ts';
 import {
   catalogue, choiceContext, fitNote, memoryFit, quantisation, recommend, suggestedChoice, type CatalogueEntry, type Recommendation,
 } from './local/catalogue.ts';
 import {
   activeDownload, builtInModels, cancelDownload, deleteModel, DownloadCancelled, downloadModel, freeSpace, installedModels,
-  contextMemory, deviceMemory, repositoryChoices, usableRuntimes, watchDownload,
+  contextMemory, deviceMemory, repositoryChoices, repositoryLicense, usableRuntimes, watchDownload,
 } from './local/device.ts';
 import { downloadCatalogueModel, searchHub } from './local/discover.ts';
-import { formatBytes, type ModelChoice, type RuntimeId } from './local/huggingface.ts';
+import { formatBytes, type ModelChoice, type RepoLicense, type RuntimeId } from './local/huggingface.ts';
 import { memoryBudget, memoryWarning, type DeviceMemory } from './local/memory.ts';
 import { modelId, type InstalledModel } from './local/models.ts';
 import {
@@ -27,7 +27,17 @@ const kinds = [['chat', 'Chat'], ['image', 'Images']] as const;
 const SHORT_LIST = 3;
 const SEARCH_PAUSE = 400;
 
-type Opened = { loading: true } | { error: string } | { choices: ModelChoice[] };
+type Opened = { loading: true } | { error: string } | { choices: ModelChoice[]; license: RepoLicense | null };
+
+/** Asks before downloading a model whose licence limits its use. Resolves false when the user backs out or reads the terms. */
+const acceptLicense = (license: RepoLicense) => new Promise<boolean>((resolve) => Alert.alert(
+  license.name,
+  'This model is not under an open licence: its terms limit who may use it or what for. Read them before downloading.',
+  [
+    { text: 'Cancel', style: 'cancel', onPress: () => resolve(false) },
+    { text: 'Read the terms', onPress: () => { void Linking.openURL(license.url); resolve(false); } },
+    { text: 'Download', onPress: () => resolve(true) },
+  ], { cancelable: true, onDismiss: () => resolve(false) }));
 
 /** Models for "This device": recommendations for it, Hugging Face search, what is stored, delete. */
 export function Models({ onClose, onChanged }: { onClose: () => void; onChanged: () => void }) {
@@ -149,8 +159,8 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
     setOpened((all) => ({ ...all, [slug]: { loading: true } }));
     let next: Opened;
     try {
-      const { choices } = await repositoryChoices(slug);
-      next = { choices: [...choices].sort((a, b) => a.size - b.size) };
+      const { choices, license } = await repositoryChoices(slug);
+      next = { choices: [...choices].sort((a, b) => a.size - b.size), license };
     } catch (cause) {
       next = { error: errorText(cause) };
     }
@@ -158,10 +168,12 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
     setOpened((all) => all[slug] ? { ...all, [slug]: next } : all);
   }
 
-  async function start(id: string, download: () => Promise<unknown>) {
+  async function start(id: string, slug: string, download: () => Promise<unknown>) {
     setError('');
     setStarting(id);
     try {
+      const license = await repositoryLicense(slug);
+      if (license?.restricted && !await acceptLicense(license)) return;
       await download();
     } catch (cause) {
       if (!(cause instanceof DownloadCancelled)) setError(errorText(cause));
@@ -190,17 +202,21 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
     color: palette.accent, backgroundColor: palette.accentSoft, fontWeight: '700', borderRadius: 6, overflow: 'hidden',
     paddingHorizontal: 6, paddingVertical: 2,
   }]}>{label}</Text>;
+  const licenseLine = (license: RepoLicense | null) => <Text accessibilityRole="link" style={styles.listMeta}
+    onPress={license ? () => void Linking.openURL(license.url) : undefined}>
+    {license ? `Licence: ${license.name}${license.restricted ? '  ·  not an open licence' : ''}  ›` : 'Licence: not stated by the repository'}
+  </Text>;
   const chip = (label: string, on: boolean, onPress: () => void) => <Pressable key={label} accessibilityRole="button"
     accessibilityState={{ selected: on }} onPress={onPress}
     style={[styles.chip, on && { borderColor: palette.accent, backgroundColor: palette.accentSoft }]}>
     <Text style={[styles.chipText, on && { color: palette.accent }]}>{label}</Text>
   </Pressable>;
   /** The line under a download: its progress, that it is here already, or the button. */
-  const state = (id: string, blocked: boolean, download: () => Promise<unknown>, label: string) =>
+  const state = (id: string, slug: string, blocked: boolean, download: () => Promise<unknown>, label: string) =>
     active?.id === id || starting === id ? <Text style={styles.listMeta}>Downloading…</Text>
       : installed.some((model) => model.id === id) ? <Text style={styles.listMeta}>On this device</Text>
       : blocked ? null
-      : <View style={styles.row}><Action label={label} disabled={busy} onPress={() => void start(id, download)} /></View>;
+      : <View style={styles.row}><Action label={label} disabled={busy} onPress={() => void start(id, slug, download)} /></View>;
 
   const recommended = recommend(catalogue, { runtimes: usable, memory, free, installed: installed.map(({ id }) => id) });
   const budget = memoryBudget(memory);
@@ -214,8 +230,9 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
       </View>
       <Text style={styles.listMeta}>{entry.description}</Text>
       <Text style={styles.listMeta}>{formatBytes(entry.size)}  ·  {entry.detail}  ·  {runtimeNames[entry.runtime]}</Text>
+      {entry.terms ? <Text style={styles.listMeta}>{entry.terms}  ·  not an open licence</Text> : null}
       {note(fit)}
-      {state(item.modelId, !item.space, () => downloadCatalogueModel(entry as CatalogueEntry), `Download  ·  ${formatBytes(entry.size)}`)}
+      {state(item.modelId, entry.slug, !item.space, () => downloadCatalogueModel(entry as CatalogueEntry), `Download  ·  ${formatBytes(entry.size)}`)}
     </View>;
   };
 
@@ -241,7 +258,7 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
       {!files ? null : 'loading' in files ? <Text style={styles.listMeta}>Listing files…</Text>
         : 'error' in files ? <Text style={[styles.listMeta, { color: palette.danger }]}>{files.error} Tap to try again.</Text>
         : files.choices.length === 0 ? <Text style={styles.listMeta}>Nothing here that this device can run.</Text>
-        : files.choices.map((choice) => {
+        : <>{licenseLine(files.license)}{files.choices.map((choice) => {
           const id = modelId(result.slug, choice);
           const space = choice.size <= free;
           const quant = quantisation(choice.name);
@@ -255,9 +272,9 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
               {choice.files.length > 1 ? `  ·  ${choice.files.length} files` : ''}</Text>
             {installed.some((model) => model.id === id) ? null
               : note(fitNote(memoryFit(choice.size, memory, choiceContext(choice.runtime)), space))}
-            {state(id, !space, () => downloadModel(result.slug, choice), 'Download')}
+            {state(id, result.slug, !space, () => downloadModel(result.slug, choice), 'Download')}
           </View>;
-        })}
+        })}</>}
     </View>;
   };
 

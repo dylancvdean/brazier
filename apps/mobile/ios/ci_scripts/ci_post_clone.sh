@@ -40,6 +40,8 @@ export PATH="$tools/node_modules/.bin:$PATH"
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm --filter @brazier/mobile --fail-if-no-match check
 pnpm --filter @brazier/mobile --fail-if-no-match test
+# The licences screen reads this file, so it must exist before the app is bundled.
+pnpm --filter @brazier/mobile --fail-if-no-match run licenses
 # Installs skip package scripts; llama.rn's native libraries are fetched and checksum-verified here.
 pnpm --filter @brazier/mobile --fail-if-no-match llama:artifacts
 

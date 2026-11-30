@@ -10,20 +10,32 @@ import { modelId } from './models.ts';
 export type CatalogueEntry = {
   id: string; kind: 'chat' | 'image'; runtime: Exclude<RuntimeId, 'apple'>; slug: string; entry: string;
   name: string; detail: string; description: string; size: number; rank: number;
+  /** The licence's name when it is not an open one; `scripts/verify-catalogue.ts` checks it against the model card. */
+  terms?: string;
 };
+
+// Families published under terms that limit use. Everything else in the catalogue is Apache 2.0 or MIT.
+const restrictedTerms: [RegExp, string][] = [
+  [/(^|\/)LFM/i, 'LFM Open License 1.0'], [/SD-Turbo/i, 'Stability AI Community License'],
+  [/stable-diffusion-v1-5/i, 'CreativeML OpenRAIL-M'], [/gemma-3/i, 'Gemma Terms of Use'],
+  // Google publishes Gemma 4 under Apache 2.0, but these conversions' cards state the Gemma terms, which is what a download shows.
+  [/mlx-community\/gemma-4/i, 'Gemma Terms of Use'],
+];
+const terms = (slug: string) => restrictedTerms.find(([pattern]) => pattern.test(slug))?.[1];
 
 const gguf = (id: string, slug: string, entry: string, name: string, parameters: string, size: number, rank: number,
   description: string): CatalogueEntry => ({
-  id, kind: 'chat', runtime: 'llama.cpp', slug, entry, name, size, rank, description,
+  id, kind: 'chat', runtime: 'llama.cpp', slug, entry, name, size, rank, description, terms: terms(slug),
   detail: `${parameters}  ·  ${/-(Q\d\w*)\.gguf$/.exec(entry)?.[1] ?? 'GGUF'}`,
 });
 // An MLX build ranks just under the GGUF of the same model, which is the path this app exercises most.
 const mlx = (id: string, slug: string, name: string, parameters: string, size: number, rank: number,
   description: string): CatalogueEntry => ({
-  id, kind: 'chat', runtime: 'mlx', slug, entry: '', name, size, rank: rank - 0.5, description, detail: `${parameters}  ·  4-bit`,
+  id, kind: 'chat', runtime: 'mlx', slug, entry: '', name, size, rank: rank - 0.5, description, terms: terms(slug),
+  detail: `${parameters}  ·  4-bit`,
 });
 const image = (id: string, slug: string, entry: string, name: string, detail: string, size: number, rank: number,
-  description: string): CatalogueEntry => ({ id, kind: 'image', runtime: 'sd.cpp', slug, entry, name, detail, size, rank, description });
+  description: string): CatalogueEntry => ({ id, kind: 'image', runtime: 'sd.cpp', slug, entry, name, detail, size, rank, description, terms: terms(slug) });
 
 /** To add a model: add a line here, then run `pnpm --filter @brazier/mobile catalogue:verify`. */
 export const catalogue: readonly CatalogueEntry[] = [
