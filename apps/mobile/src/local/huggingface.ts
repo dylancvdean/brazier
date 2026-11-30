@@ -66,9 +66,10 @@ const imageTags = ['text-to-image', 'image-to-image', 'stable-diffusion', 'stabl
 export type RepoLicense = { id: string; name: string; url: string; restricted: boolean };
 export type RepoInfo = { image: boolean; license: RepoLicense | null };
 
-// Licences that let anyone use the model for any purpose.
+// Licences that let anyone use the model for any purpose (copyleft ones included: they limit redistribution, not use).
 const openLicenses = new Set(['apache-2.0', 'mit', 'bsd', 'bsd-2-clause', 'bsd-3-clause', 'bsd-3-clause-clear', 'isc', 'zlib',
-  'unlicense', 'cc0-1.0', 'cc-by-4.0', 'cc-by-sa-4.0', 'cc-by-3.0', 'cc-by-sa-3.0', 'cdla-permissive-2.0', 'bsl-1.0', 'pddl', 'wtfpl']);
+  'unlicense', 'cc0-1.0', 'cc-by-4.0', 'cc-by-sa-4.0', 'cc-by-3.0', 'cc-by-sa-3.0', 'cdla-permissive-2.0', 'bsl-1.0', 'pddl', 'wtfpl',
+  'mpl-2.0', 'gpl', 'gpl-2.0', 'gpl-3.0', 'lgpl', 'lgpl-2.1', 'lgpl-3.0', 'agpl-3.0', 'epl-2.0', 'ofl-1.1', 'artistic-2.0']);
 const licenseNames: Record<string, string> = {
   'apache-2.0': 'Apache 2.0', mit: 'MIT', gemma: 'Gemma Terms of Use', 'creativeml-openrail-m': 'CreativeML OpenRAIL-M',
   openrail: 'OpenRAIL', 'openrail++': 'OpenRAIL++', llama2: 'Llama 2 Community License', llama3: 'Llama 3 Community License',
@@ -77,8 +78,11 @@ const licenseNames: Record<string, string> = {
   'stabilityai-ai-community': 'Stability AI Community License',
 };
 
-/** The licence in a model card's metadata, or null when it names none. */
-export function parseLicense(slug: string, card: unknown): RepoLicense | null {
+/**
+ * The licence in a model card's metadata, or null when it names none. `files` are the repository's file names:
+ * a card that points at a licence file the repository lacks (a conversion that copied the card) links to the card.
+ */
+export function parseLicense(slug: string, card: unknown, files?: readonly string[]): RepoLicense | null {
   const { license, license_name: named, license_link: link } = (card ?? {}) as Record<string, unknown>;
   const first = Array.isArray(license) ? license[0] : license;
   if (typeof first !== 'string' || !first) return null;
@@ -86,7 +90,7 @@ export function parseLicense(slug: string, card: unknown): RepoLicense | null {
   const page = `${origin}/${slug}`;
   const url = typeof link !== 'string' || !link ? page
     : /^https:\/\//i.test(link) ? link
-    : /^[\w.-]+$/.test(link) ? `${page}/blob/main/${link}` : page;
+    : /^[\w.-]+$/.test(link) && (!files || files.includes(link)) ? `${page}/blob/main/${link}` : page;
   return { id, name: licenseNames[id] ?? (id === 'other' ? 'Custom licence' : id), url, restricted: !openLicenses.has(id) };
 }
 
@@ -96,16 +100,23 @@ export function parseLicense(slug: string, card: unknown): RepoLicense | null {
  */
 export async function repoInfo(fetch: Fetch, slug: string): Promise<RepoInfo> {
   try {
-    const response = await fetch(`${origin}/api/models/${slug}`, { headers: { accept: 'application/json' } });
-    if (!response.ok) return { image: false, license: null };
-    const { pipeline_tag: pipeline, tags, cardData } = await response.json() as { pipeline_tag?: unknown; tags?: unknown; cardData?: unknown };
-    return {
-      image: [pipeline, ...(Array.isArray(tags) ? tags : [])].some((tag) => imageTags.includes(tag as string)),
-      license: parseLicense(slug, cardData),
-    };
+    return await readRepoInfo(fetch, slug);
   } catch {
     return { image: false, license: null };
   }
+}
+
+/** As `repoInfo`, but fails when the page cannot be read, for callers that must not mistake that for "no licence". */
+export async function readRepoInfo(fetch: Fetch, slug: string): Promise<RepoInfo> {
+  const response = await fetch(`${origin}/api/models/${slug}`, { headers: { accept: 'application/json' } });
+  if (!response.ok) throw new Error(`Hugging Face returned HTTP ${response.status} for ${slug}.`);
+  const { pipeline_tag: pipeline, tags, cardData, siblings } = await response.json() as {
+    pipeline_tag?: unknown; tags?: unknown; cardData?: unknown; siblings?: { rfilename?: string }[];
+  };
+  return {
+    image: [pipeline, ...(Array.isArray(tags) ? tags : [])].some((tag) => imageTags.includes(tag as string)),
+    license: parseLicense(slug, cardData, Array.isArray(siblings) ? siblings.map((file) => file.rfilename ?? '') : undefined),
+  };
 }
 
 export const isImageRepo = async (fetch: Fetch, slug: string) => (await repoInfo(fetch, slug)).image;

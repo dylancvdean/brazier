@@ -8,7 +8,7 @@ import { blobFileName, parseHistory, type Generator } from '../media.ts';
 import { availableRuntimes, localEngine, type ChatBackend, type LocalEngine, type Runtime } from './engine.ts';
 import { imageEngine } from './images.ts';
 import {
-  fileUrl, listRepoFiles, modelChoices, parseSlug, repoInfo, type ModelChoice, type RepoLicense, type RuntimeId,
+  fileUrl, listRepoFiles, modelChoices, parseSlug, readRepoInfo, repoInfo, type ModelChoice, type RepoLicense, type RuntimeId,
 } from './huggingface.ts';
 import { IMAGE_WORKING, memoryWarning, type DeviceMemory } from './memory.ts';
 import { addInstalled, installedFrom, modelId, parseInstalled, removeInstalled, type InstalledModel } from './models.ts';
@@ -201,7 +201,14 @@ export async function repositoryChoices(input: string): Promise<{ slug: string; 
 }
 
 /** The licence a repository states, or null when it states none or cannot be reached. */
-export const repositoryLicense = async (slug: string) => (await repoInfo(fetch, slug)).license;
+/** The licence to check before a download. Fails when it cannot be read, so a restricted model is never fetched unasked. */
+export async function repositoryLicense(slug: string): Promise<RepoLicense | null> {
+  try {
+    return (await readRepoInfo(fetch, slug)).license;
+  } catch {
+    throw new Error('Could not read this model\u2019s licence from Hugging Face. Check the connection and try again.');
+  }
+}
 
 export type ActiveDownload = { id: string; name: string; size: number; bytes: number };
 
