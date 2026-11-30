@@ -29,7 +29,7 @@ const sandbox: SandboxDescription = {
 
 const tools: AgentToolDefinition[] = [
   {
-    name: 'fs_read',
+    name: 'read',
     label: 'Read',
     description: 'Read a file.',
     inputSchema: {
@@ -54,17 +54,24 @@ const tools: AgentToolDefinition[] = [
     defaultEnvironment: 'sandbox'
   },
   {
-    name: 'fs_patch',
-    label: 'Patch',
+    name: 'edit',
+    label: 'Edit',
     description: 'Edit a file.',
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string' },
-        old_string: { type: 'string' },
-        new_string: { type: 'string' }
+        edits: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: { oldText: { type: 'string' }, newText: { type: 'string' } },
+            required: ['oldText', 'newText'],
+            additionalProperties: false
+          }
+        }
       },
-      required: ['path', 'old_string', 'new_string'],
+      required: ['path', 'edits'],
       additionalProperties: false
     },
     risk: 'write',
@@ -73,7 +80,7 @@ const tools: AgentToolDefinition[] = [
     defaultEnvironment: 'sandbox'
   },
   {
-    name: 'shell_run',
+    name: 'bash',
     label: 'Shell',
     description: 'Run a shell command.',
     inputSchema: {
@@ -175,13 +182,13 @@ describe('partitionToolWaves', () => {
 
   it('groups consecutive read-only and spawn_subagent calls into concurrent waves and isolates writes/executes', () => {
     const calls = [
-      { id: '1', name: 'fs_read' },
+      { id: '1', name: 'read' },
       { id: '2', name: 'git_status' },
       { id: '3', name: 'spawn_subagent' },
-      { id: '4', name: 'fs_patch' },
-      { id: '5', name: 'fs_patch' },
-      { id: '6', name: 'fs_read' },
-      { id: '7', name: 'shell_run' }
+      { id: '4', name: 'edit' },
+      { id: '5', name: 'edit' },
+      { id: '6', name: 'read' },
+      { id: '7', name: 'bash' }
     ]
     const waves = partitionToolWaves(calls, defsMap, true)
     expect(waves.map((wave) => wave.map((c) => c.id))).toEqual([
@@ -195,7 +202,7 @@ describe('partitionToolWaves', () => {
 
   it('keeps all calls 1-per-wave when parallelToolCalling is false', () => {
     const calls = [
-      { id: '1', name: 'fs_read' },
+      { id: '1', name: 'read' },
       { id: '2', name: 'git_status' }
     ]
     const waves = partitionToolWaves(calls, defsMap, false)
@@ -221,7 +228,7 @@ describe('NativeAgentRuntime & NativeAgentSession', () => {
     expect(restoredExplicit.getState().model.contextWindow).toBe(131072)
   })
 
-  it('runs read tools in parallel waves while serializing fs_patch writes', async () => {
+  it('runs read tools in parallel waves while serializing edit writes', async () => {
     let inFlightReads = 0
     let maxConcurrentReads = 0
     let inFlightWrites = 0
@@ -230,12 +237,12 @@ describe('NativeAgentRuntime & NativeAgentSession', () => {
 
     const broker = makeMockBroker({
       execTool: vi.fn(async (req: { tool: string; arguments: Record<string, unknown> }) => {
-        if (req.tool === 'fs_read' || req.tool === 'git_status') {
+        if (req.tool === 'read' || req.tool === 'git_status') {
           inFlightReads += 1
           maxConcurrentReads = Math.max(maxConcurrentReads, inFlightReads)
           await new Promise((r) => setTimeout(r, 20))
           inFlightReads -= 1
-        } else if (req.tool === 'fs_patch') {
+        } else if (req.tool === 'edit') {
           inFlightWrites += 1
           maxConcurrentWrites = Math.max(maxConcurrentWrites, inFlightWrites)
           await new Promise((r) => setTimeout(r, 20))
@@ -245,11 +252,11 @@ describe('NativeAgentRuntime & NativeAgentSession', () => {
           status: 'completed',
           tool: req.tool,
           environment: 'sandbox',
-          risk: req.tool === 'fs_patch' ? 'write' : 'read',
+          risk: req.tool === 'edit' ? 'write' : 'read',
           sandbox,
           output: `ok:${req.tool}`,
           truncated: false,
-          changed_paths: req.tool === 'fs_patch' ? [String(req.arguments.path)] : [],
+          changed_paths: req.tool === 'edit' ? [String(req.arguments.path)] : [],
           duration_ms: 20,
           is_error: false
         }
@@ -261,17 +268,17 @@ describe('NativeAgentRuntime & NativeAgentSession', () => {
             content: '',
             reasoning: '',
             toolCalls: [
-              { id: 'c1', name: 'fs_read', arguments: '{"path":"a.ts"}' },
+              { id: 'c1', name: 'read', arguments: '{"path":"a.ts"}' },
               { id: 'c2', name: 'git_status', arguments: '{}' },
               {
                 id: 'c3',
-                name: 'fs_patch',
-                arguments: '{"path":"a.ts","old_string":"1","new_string":"2"}'
+                name: 'edit',
+                arguments: '{"path":"a.ts","edits":[{"oldText":"1","newText":"2"}]}'
               },
               {
                 id: 'c4',
-                name: 'fs_patch',
-                arguments: '{"path":"a.ts","old_string":"2","new_string":"3"}'
+                name: 'edit',
+                arguments: '{"path":"a.ts","edits":[{"oldText":"2","newText":"3"}]}'
               }
             ],
             finishReason: 'tool_calls'
@@ -312,13 +319,13 @@ describe('NativeAgentRuntime & NativeAgentSession', () => {
     priorHistory.push({
       role: 'assistant',
       text: '',
-      toolCalls: [{ id: 'big-1', name: 'fs_read', arguments: { path: 'huge.log' } }],
+      toolCalls: [{ id: 'big-1', name: 'read', arguments: { path: 'huge.log' } }],
       timestamp: '2026-01-01T00:00:00Z'
     })
     priorHistory.push({
       role: 'tool',
       toolCallId: 'big-1',
-      tool: 'fs_read',
+      tool: 'read',
       output: 'Z'.repeat(20_000),
       isError: false,
       timestamp: '2026-01-01T00:00:00Z'
@@ -419,7 +426,7 @@ describe('NativeAgentRuntime & NativeAgentSession', () => {
     let turn = 0
     const execSpy = vi.fn(async (_req: unknown) => ({
       status: 'completed' as const,
-      tool: 'fs_read',
+      tool: 'read',
       environment: 'sandbox' as const,
       risk: 'read' as const,
       sandbox,
@@ -442,12 +449,12 @@ describe('NativeAgentRuntime & NativeAgentSession', () => {
             return {
               content: '',
               reasoning: '',
-              toolCalls: [{ id: 'bad_1', name: 'fs_read', arguments: '{}' }],
+              toolCalls: [{ id: 'bad_1', name: 'read', arguments: '{}' }],
               finishReason: 'tool_calls'
             }
           }
           if (turn === 2) {
-            // Text fallback with alias `read_file` -> `fs_read`
+            // Text fallback with alias `read_file` -> `read`
             const raw = '<tool_call>{"name":"read_file","arguments":{"path":"a.ts"}}</tool_call>'
             callbacks?.onContentDelta?.(raw)
             return { content: raw, reasoning: '', toolCalls: [], finishReason: 'stop' }
@@ -471,10 +478,10 @@ describe('NativeAgentRuntime & NativeAgentSession', () => {
       events.push(event)
     }
 
-    // Turn 1 failed validation before broker.execTool; Turn 2 executed fs_read once!
+    // Turn 1 failed validation before broker.execTool; Turn 2 executed read once!
     expect(execSpy).toHaveBeenCalledTimes(1)
     expect(execSpy.mock.calls[0]?.[0]).toMatchObject({
-      tool: 'fs_read',
+      tool: 'read',
       arguments: { path: 'a.ts' }
     })
     // Raw <tool_call> markup must never have streamed onto visible text-delta!
@@ -539,7 +546,7 @@ describe('NativeAgentSession run lifecycle', () => {
       streamChatCompletion: vi.fn(async () => ({
         content: '',
         reasoning: '',
-        toolCalls: [{ id: 'c1', name: 'fs_read', arguments: '{"path":"a.ts"}' }],
+        toolCalls: [{ id: 'c1', name: 'read', arguments: '{"path":"a.ts"}' }],
         finishReason: 'tool_calls'
       }))
     })
