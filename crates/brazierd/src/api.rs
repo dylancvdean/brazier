@@ -8845,24 +8845,28 @@ fn validate_agent_enabled_tools(data_dir: &std::path::Path, enabled: &[String]) 
     }
 }
 
-/// The tool names a session gets by default for a given mode: the base set
-/// (everything but power tools) for `simple`, plus the operator-enabled power
-/// tools for `powerful`.
+/// The tool names a session gets by default for a given mode. `simple` is the
+/// pi-shaped core (pi's tools, plus `request_permission`). `powerful` is a
+/// superset: the same core, every other Brazier tool, and the power tools the
+/// operator enabled.
 fn default_enabled_tools(
     runtime_id: &str,
     enabled_power_tools: &[String],
     data_dir: &std::path::Path,
 ) -> Vec<String> {
+    let available = agent_tool_names(data_dir);
+    if runtime_id != crate::agent_types::AGENT_RUNTIME_POWERFUL {
+        return available
+            .into_iter()
+            .filter(|name| crate::agent_tools::SIMPLE_TOOLS.contains(&name.as_str()))
+            .collect();
+    }
     let power: std::collections::HashSet<String> =
         crate::agent_tools::power_tool_names().into_iter().collect();
-    let base: Vec<String> = agent_tool_names(data_dir)
+    let mut tools: Vec<String> = available
         .into_iter()
         .filter(|name| !power.contains(name))
         .collect();
-    if runtime_id != crate::agent_types::AGENT_RUNTIME_POWERFUL {
-        return base;
-    }
-    let mut tools = base;
     for name in enabled_power_tools {
         if power.contains(name) && !tools.contains(name) {
             tools.push(name.clone());
@@ -8871,30 +8875,36 @@ fn default_enabled_tools(
     tools
 }
 
-/// `simple` mode never exposes power tools, even through an explicit per-session
-/// tool list. `powerful` accepts any known power tool.
+/// `simple` mode exposes only the pi-shaped core, even through an explicit
+/// per-session tool list. `powerful` accepts any known tool. A tool the
+/// session already has (`grandfathered`) stays allowed, so a session created
+/// before Simple mode was narrowed can still be edited.
 fn validate_agent_tools_for_runtime(
     runtime_id: &str,
     enabled: &[String],
+    grandfathered: &[String],
     data_dir: &std::path::Path,
 ) -> ApiResult<()> {
     validate_agent_enabled_tools(data_dir, enabled)?;
     if runtime_id == crate::agent_types::AGENT_RUNTIME_POWERFUL {
         return Ok(());
     }
-    let power: std::collections::HashSet<String> =
-        crate::agent_tools::power_tool_names().into_iter().collect();
-    let power_in_simple: Vec<&str> = enabled
+    let beyond_simple: Vec<&str> = enabled
         .iter()
         .map(String::as_str)
-        .filter(|name| power.contains(*name))
+        .filter(|name| {
+            !crate::agent_tools::SIMPLE_TOOLS.contains(name)
+                && !grandfathered.iter().any(|kept| kept == name)
+        })
         .collect();
-    if power_in_simple.is_empty() {
+    if beyond_simple.is_empty() {
         Ok(())
     } else {
         Err(ApiError::bad_request(format!(
-            "`simple` mode does not expose power tools ({}). Switch to Powerful mode to use them.",
-            power_in_simple.join(", ")
+            "`simple` mode offers only the core tools ({}); it does not expose {}. Switch to \
+             Powerful mode to use them.",
+            crate::agent_tools::SIMPLE_TOOLS.join(", "),
+            beyond_simple.join(", ")
         )))
     }
 }
@@ -8963,6 +8973,11 @@ async fn create_agent_session(
                 .to_string(),
         );
     }
+    // Clients and stored drafts may still send the names from before the
+    // pi-shaped core.
+    if let Some(enabled) = request.enabled_tools.as_mut() {
+        *enabled = crate::agent_policy::canonical_tool_selection(enabled);
+    }
     if let Some(enabled) = request.enabled_tools.as_deref() {
         validate_agent_enabled_tools(&state.data_dir, enabled)?;
     }
@@ -8988,7 +9003,9 @@ async fn create_agent_session(
     // An explicit per-session list still wins, but must respect the mode.
     let enabled_power_tools = load_enabled_power_tools(&state).await?;
     match request.enabled_tools.as_deref() {
-        Some(enabled) => validate_agent_tools_for_runtime(&runtime_id, enabled, &state.data_dir)?,
+        Some(enabled) => {
+            validate_agent_tools_for_runtime(&runtime_id, enabled, &[], &state.data_dir)?
+        }
         None => {
             request.enabled_tools = Some(default_enabled_tools(
                 &runtime_id,
@@ -9095,6 +9112,9 @@ async fn patch_agent_session(
             .to_string();
         update.workspace_path = Some(Some(resolved));
     }
+    if let Some(enabled) = update.enabled_tools.as_mut() {
+        *enabled = crate::agent_policy::canonical_tool_selection(enabled);
+    }
     if let Some(enabled) = update.enabled_tools.as_deref() {
         validate_agent_enabled_tools(&state.data_dir, enabled)?;
     }
@@ -9105,7 +9125,12 @@ async fn patch_agent_session(
     }
     let existing = authorized;
     if let Some(enabled) = update.enabled_tools.as_deref() {
-        validate_agent_tools_for_runtime(&existing.runtime_id, enabled, &state.data_dir)?;
+        validate_agent_tools_for_runtime(
+            &existing.runtime_id,
+            enabled,
+            existing.enabled_tools.as_deref().unwrap_or_default(),
+            &state.data_dir,
+        )?;
     }
     let elevating_mode = matches!(
         update.permission_mode,
@@ -9615,7 +9640,7 @@ async fn agent_exec_tool(
 ) -> ApiResult<Json<crate::agent_types::ToolExecResponse>> {
     let session = authorized_agent_session(&state, &auth, &request.session_id).await?;
     if let Some(enabled) = &session.enabled_tools
-        && !enabled.iter().any(|name| name == &request.tool)
+        && !crate::agent_policy::selection_enables(enabled, &request.tool)
     {
         return Err(ApiError::bad_request(format!(
             "tool `{}` is not enabled for this session",
@@ -9654,7 +9679,7 @@ async fn agent_exec_tool_stream(
 ) -> ApiResult<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>> {
     let session = authorized_agent_session(&state, &auth, &request.session_id).await?;
     if let Some(enabled) = &session.enabled_tools
-        && !enabled.iter().any(|name| name == &request.tool)
+        && !crate::agent_policy::selection_enables(enabled, &request.tool)
     {
         return Err(ApiError::bad_request(format!(
             "tool `{}` is not enabled for this session",

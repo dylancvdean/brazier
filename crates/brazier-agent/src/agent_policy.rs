@@ -91,56 +91,10 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec { name: "lsp_diagnostics", risk: ToolRiskLevel::Read, executes: true, needs_workspace: true },
 ];
 
-/// Tool names from before the pi-shaped core, with the tool that replaced each.
-/// They are no longer offered to models, but stay executable with their old
-/// arguments so a restored session that calls one keeps working, and a stored
-/// tool selection that names one is read as its replacement.
-pub const LEGACY_TOOL_ALIASES: &[(&str, &str)] = &[
-    ("fs_read", "read"),
-    ("shell_run", "bash"),
-    ("fs_patch", "edit"),
-    ("fs_write", "write"),
-    ("fs_search", "grep"),
-    ("fs_find", "find"),
-    ("fs_list", "ls"),
-];
-
-/// The current name of a tool: the replacement of a legacy name, or the name
-/// itself.
-pub fn canonical_tool_name(name: &str) -> &str {
-    LEGACY_TOOL_ALIASES
-        .iter()
-        .find(|(legacy, _)| *legacy == name)
-        .map_or(name, |(_, current)| current)
-}
-
-pub fn is_legacy_tool_name(name: &str) -> bool {
-    LEGACY_TOOL_ALIASES
-        .iter()
-        .any(|(legacy, _)| *legacy == name)
-}
-
-/// Rewrite legacy names in a stored tool selection to their replacements,
-/// keeping order and dropping the duplicates that produces.
-pub fn canonical_tool_selection(names: &[String]) -> Vec<String> {
-    let mut canonical: Vec<String> = Vec::with_capacity(names.len());
-    for name in names {
-        let current = canonical_tool_name(name);
-        if !canonical.iter().any(|seen| seen == current) {
-            canonical.push(current.to_owned());
-        }
-    }
-    canonical
-}
-
-/// Whether a selection enables `tool`, treating a legacy name and its
-/// replacement as the same tool in both directions.
-pub fn selection_enables(selection: &[String], tool: &str) -> bool {
-    let wanted = canonical_tool_name(tool);
-    selection
-        .iter()
-        .any(|name| canonical_tool_name(name) == wanted)
-}
+pub use brazier_protocol::agent_types::{
+    LEGACY_TOOL_ALIASES, canonical_tool_name, canonical_tool_selection, is_legacy_tool_name,
+    selection_enables,
+};
 
 const MCP_TOOL_SPEC: ToolSpec = ToolSpec {
     name: "mcp/*",

@@ -61,12 +61,15 @@ impl TryFrom<SessionRow> for AgentSessionRecord {
         let permission_settings: AgentPermissionSettings =
             serde_json::from_str(&row.permission_settings_json)
                 .context("decode agent permission settings")?;
+        // A selection stored before the pi-shaped tool names is read under
+        // the current ones, so an old session offers the tools it always did.
         let enabled_tools = row
             .enabled_tools_json
             .as_deref()
-            .map(serde_json::from_str)
+            .map(serde_json::from_str::<Vec<String>>)
             .transpose()
-            .context("decode enabled agent tools")?;
+            .context("decode enabled agent tools")?
+            .map(|names| brazier_protocol::agent_types::canonical_tool_selection(&names));
         let compaction = row
             .compaction_json
             .as_deref()
