@@ -78,7 +78,7 @@ PODS:
   - hermes-engine (0.81.5):
     - hermes-engine/Pre-built (= 0.81.5)
   - hermes-engine/Pre-built (0.81.5)
-  - llama-rn (0.12.9):
+  - llama-rn (0.13.0-rc.12):
     - hermes-engine
     - RCTRequired
     - RCTTypeSafety
@@ -1755,7 +1755,7 @@ DEPENDENCIES:
   - "ExpoVideo (from `../../../node_modules/.pnpm/expo-video@3.0.16_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-native@0._2a001439397884253d194db62287452e/node_modules/expo-video/ios`)"
   - "FBLazyVector (from `../../../node_modules/.pnpm/react-native@0.81.5_@babel+core@7.29.7_supports-color@8.1.1__@types+react@19.1.17_react@19.1.0_supports-color@8.1.1/node_modules/react-native/Libraries/FBLazyVector`)"
   - "hermes-engine (from `../../../node_modules/.pnpm/react-native@0.81.5_@babel+core@7.29.7_supports-color@8.1.1__@types+react@19.1.17_react@19.1.0_supports-color@8.1.1/node_modules/react-native/sdks/hermes-engine/hermes-engine.podspec`)"
-  - "llama-rn (from `../../../node_modules/.pnpm/llama.rn@0.12.9_react-native@0.81.5_@babel+core@7.29.7_supports-color@8.1.1__@types+rea_78539589917d025cc35a53c8866f6482/node_modules/llama.rn`)"
+  - "llama-rn (from `../../../node_modules/.pnpm/llama.rn@0.13.0-rc.12_react-native@0.81.5_@babel+core@7.29.7_supports-color@8.1.1__@typ_8bab61fa4da4a5cc03be3b62224bd626/node_modules/llama.rn`)"
   - "RCTDeprecation (from `../../../node_modules/.pnpm/react-native@0.81.5_@babel+core@7.29.7_supports-color@8.1.1__@types+react@19.1.17_react@19.1.0_supports-color@8.1.1/node_modules/react-native/ReactApple/Libraries/RCTFoundation/RCTDeprecation`)"
   - "RCTRequired (from `../../../node_modules/.pnpm/react-native@0.81.5_@babel+core@7.29.7_supports-color@8.1.1__@types+react@19.1.17_react@19.1.0_supports-color@8.1.1/node_modules/react-native/Libraries/Required`)"
   - "RCTTypeSafety (from `../../../node_modules/.pnpm/react-native@0.81.5_@babel+core@7.29.7_supports-color@8.1.1__@types+react@19.1.17_react@19.1.0_supports-color@8.1.1/node_modules/react-native/Libraries/TypeSafety`)"
@@ -1862,7 +1862,7 @@ EXTERNAL SOURCES:
     :podspec: "../../../node_modules/.pnpm/react-native@0.81.5_@babel+core@7.29.7_supports-color@8.1.1__@types+react@19.1.17_react@19.1.0_supports-color@8.1.1/node_modules/react-native/sdks/hermes-engine/hermes-engine.podspec"
     :tag: hermes-2025-07-07-RNv0.81.0-e0fc67142ec0763c6b6153ca2bf96df815539782
   llama-rn:
-    :path: "../../../node_modules/.pnpm/llama.rn@0.12.9_react-native@0.81.5_@babel+core@7.29.7_supports-color@8.1.1__@types+rea_78539589917d025cc35a53c8866f6482/node_modules/llama.rn"
+    :path: "../../../node_modules/.pnpm/llama.rn@0.13.0-rc.12_react-native@0.81.5_@babel+core@7.29.7_supports-color@8.1.1__@typ_8bab61fa4da4a5cc03be3b62224bd626/node_modules/llama.rn"
   RCTDeprecation:
     :path: "../../../node_modules/.pnpm/react-native@0.81.5_@babel+core@7.29.7_supports-color@8.1.1__@types+react@19.1.17_react@19.1.0_supports-color@8.1.1/node_modules/react-native/ReactApple/Libraries/RCTFoundation/RCTDeprecation"
   RCTRequired:
@@ -2011,7 +2011,7 @@ SPEC CHECKSUMS:
   ExpoVideo: 8d9e8a1acd0c4c210e538b4355e34ae8ff5e04f7
   FBLazyVector: e95a291ad2dadb88e42b06e0c5fb8262de53ec12
   hermes-engine: 9f4dfe93326146a1c99eb535b1cb0b857a3cd172
-  llama-rn: 047c75d1fa00e66ca19d000978a694c3fa0634e7
+  llama-rn: a04e4f27228b530d9976f880350df4bf54207b44
   RCTDeprecation: 943572d4be82d480a48f4884f670135ae30bf990
   RCTRequired: 8f3cfc90cc25cf6e420ddb3e7caaaabc57df6043
   RCTTypeSafety: 16a4144ca3f959583ab019b57d5633df10b5e97c
