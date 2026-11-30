@@ -62,20 +62,53 @@ export async function listRepoFiles(fetch: Fetch, slug: string): Promise<RepoFil
 
 const imageTags = ['text-to-image', 'image-to-image', 'stable-diffusion', 'stable-diffusion.cpp', 'sd.cpp', 'diffusers'];
 
+/** A repository's licence as its model card states it. `restricted` when it limits who may use the model or for what. */
+export type RepoLicense = { id: string; name: string; url: string; restricted: boolean };
+export type RepoInfo = { image: boolean; license: RepoLicense | null };
+
+// Licences that let anyone use the model for any purpose.
+const openLicenses = new Set(['apache-2.0', 'mit', 'bsd', 'bsd-2-clause', 'bsd-3-clause', 'bsd-3-clause-clear', 'isc', 'zlib',
+  'unlicense', 'cc0-1.0', 'cc-by-4.0', 'cc-by-sa-4.0', 'cc-by-3.0', 'cc-by-sa-3.0', 'cdla-permissive-2.0', 'bsl-1.0', 'pddl', 'wtfpl']);
+const licenseNames: Record<string, string> = {
+  'apache-2.0': 'Apache 2.0', mit: 'MIT', gemma: 'Gemma Terms of Use', 'creativeml-openrail-m': 'CreativeML OpenRAIL-M',
+  openrail: 'OpenRAIL', 'openrail++': 'OpenRAIL++', llama2: 'Llama 2 Community License', llama3: 'Llama 3 Community License',
+  'llama3.1': 'Llama 3.1 Community License', 'llama3.2': 'Llama 3.2 Community License', 'llama3.3': 'Llama 3.3 Community License',
+  'lfm1.0': 'LFM Open License 1.0', 'stability-ai-community-license-agreement': 'Stability AI Community License',
+  'stabilityai-ai-community': 'Stability AI Community License',
+};
+
+/** The licence in a model card's metadata, or null when it names none. */
+export function parseLicense(slug: string, card: unknown): RepoLicense | null {
+  const { license, license_name: named, license_link: link } = (card ?? {}) as Record<string, unknown>;
+  const first = Array.isArray(license) ? license[0] : license;
+  if (typeof first !== 'string' || !first) return null;
+  const id = (first === 'other' && typeof named === 'string' && named ? named : first).toLowerCase();
+  const page = `${origin}/${slug}`;
+  const url = typeof link !== 'string' || !link ? page
+    : /^https:\/\//i.test(link) ? link
+    : /^[\w.-]+$/.test(link) ? `${page}/blob/main/${link}` : page;
+  return { id, name: licenseNames[id] ?? (id === 'other' ? 'Custom licence' : id), url, restricted: !openLicenses.has(id) };
+}
+
 /**
- * Whether the repository holds image models, from its Hugging Face tags. A GGUF does not say in its name whether
- * it is a chat model or an image model. False when the tags cannot be read.
+ * What a repository's Hugging Face page says about it: whether it holds image models (a GGUF does not say in its
+ * name whether it is a chat model or an image model) and its licence. Both are empty when the page cannot be read.
  */
-export async function isImageRepo(fetch: Fetch, slug: string): Promise<boolean> {
+export async function repoInfo(fetch: Fetch, slug: string): Promise<RepoInfo> {
   try {
     const response = await fetch(`${origin}/api/models/${slug}`, { headers: { accept: 'application/json' } });
-    if (!response.ok) return false;
-    const { pipeline_tag: pipeline, tags } = await response.json() as { pipeline_tag?: unknown; tags?: unknown };
-    return [pipeline, ...(Array.isArray(tags) ? tags : [])].some((tag) => imageTags.includes(tag as string));
+    if (!response.ok) return { image: false, license: null };
+    const { pipeline_tag: pipeline, tags, cardData } = await response.json() as { pipeline_tag?: unknown; tags?: unknown; cardData?: unknown };
+    return {
+      image: [pipeline, ...(Array.isArray(tags) ? tags : [])].some((tag) => imageTags.includes(tag as string)),
+      license: parseLicense(slug, cardData),
+    };
   } catch {
-    return false;
+    return { image: false, license: null };
   }
 }
+
+export const isImageRepo = async (fetch: Fetch, slug: string) => (await repoInfo(fetch, slug)).image;
 
 const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 const split = /^(.*)-(\d{5})-of-(\d{5})\.gguf$/i;

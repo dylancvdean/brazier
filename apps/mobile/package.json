@@ -4,9 +4,10 @@
   "private": true,
   "main": "index.ts",
   "scripts": {
-    "start": "expo start",
-    "android": "expo run:android",
-    "ios": "expo run:ios",
+    "licenses": "node ../../scripts/third-party-licenses.mjs mobile src/licenses.generated.json",
+    "start": "pnpm run licenses && expo start",
+    "android": "pnpm run licenses && expo run:android",
+    "ios": "pnpm run licenses && expo run:ios",
     "check": "tsc --noEmit",
     "catalogue:verify": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/verify-catalogue.ts",
     "llama:artifacts": "node node_modules/llama.rn/install/download-native-artifacts.js",

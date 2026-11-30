@@ -1,0 +1,188 @@
+[
+  {
+    "name": "Boost",
+    "license": "BSL-1.0",
+    "source": "https://github.com/boostorg/boost",
+    "file": "Boost.txt"
+  },
+  {
+    "name": "codec.cpp",
+    "license": "MIT",
+    "source": "https://github.com/mybigday/llama.rn",
+    "file": "codec.cpp.txt"
+  },
+  {
+    "name": "darts-clone",
+    "license": "BSD-2-Clause",
+    "source": "https://github.com/s-yata/darts-clone",
+    "file": "darts-clone.txt"
+  },
+  {
+    "name": "double-conversion",
+    "license": "BSD-3-Clause",
+    "source": "https://github.com/google/double-conversion",
+    "file": "double-conversion.txt"
+  },
+  {
+    "name": "eventsource",
+    "license": "MIT",
+    "source": "https://github.com/mattt/EventSource",
+    "file": "eventsource.txt"
+  },
+  {
+    "name": "fast_float",
+    "license": "MIT",
+    "source": "https://github.com/fastfloat/fast_float",
+    "file": "fast_float.txt"
+  },
+  {
+    "name": "fmt",
+    "license": "MIT",
+    "source": "https://github.com/fmtlib/fmt",
+    "file": "fmt.txt"
+  },
+  {
+    "name": "ggml",
+    "license": "MIT",
+    "source": "https://github.com/ggml-org/ggml",
+    "file": "ggml.txt"
+  },
+  {
+    "name": "glog",
+    "license": "BSD-3-Clause",
+    "source": "https://github.com/google/glog",
+    "file": "glog.txt"
+  },
+  {
+    "name": "Hermes",
+    "license": "MIT",
+    "source": "https://github.com/facebook/hermes",
+    "file": "Hermes.txt"
+  },
+  {
+    "name": "JSON for Modern C++",
+    "license": "MIT",
+    "source": "https://github.com/nlohmann/json",
+    "file": "JSON-for-Modern-C++.txt"
+  },
+  {
+    "name": "llama.cpp",
+    "license": "MIT",
+    "source": "https://github.com/ggml-org/llama.cpp",
+    "file": "llama.cpp.txt"
+  },
+  {
+    "name": "miniz",
+    "license": "MIT",
+    "source": "https://github.com/richgel999/miniz",
+    "file": "miniz.txt"
+  },
+  {
+    "name": "mlx-swift",
+    "license": "MIT",
+    "source": "https://github.com/ml-explore/mlx-swift",
+    "file": "mlx-swift.txt"
+  },
+  {
+    "name": "mlx-swift-lm",
+    "license": "MIT",
+    "source": "https://github.com/ml-explore/mlx-swift-lm",
+    "file": "mlx-swift-lm.txt"
+  },
+  {
+    "name": "Oniguruma",
+    "license": "BSD-2-Clause",
+    "source": "https://github.com/kkos/oniguruma",
+    "file": "Oniguruma.txt"
+  },
+  {
+    "name": "SocketRocket",
+    "license": "BSD-3-Clause",
+    "source": "https://github.com/facebookincubator/SocketRocket",
+    "file": "SocketRocket.txt"
+  },
+  {
+    "name": "stable-diffusion.cpp",
+    "license": "MIT",
+    "source": "https://github.com/leejet/stable-diffusion.cpp",
+    "file": "stable-diffusion.cpp.txt"
+  },
+  {
+    "name": "stb",
+    "license": "MIT",
+    "source": "https://github.com/nothings/stb",
+    "file": "stb.txt"
+  },
+  {
+    "name": "swift-asn1",
+    "license": "Apache-2.0",
+    "source": "https://github.com/apple/swift-asn1",
+    "file": "swift-asn1.txt"
+  },
+  {
+    "name": "swift-collections",
+    "license": "Apache-2.0",
+    "source": "https://github.com/apple/swift-collections",
+    "file": "swift-collections.txt"
+  },
+  {
+    "name": "swift-crypto",
+    "license": "Apache-2.0",
+    "source": "https://github.com/apple/swift-crypto",
+    "file": "swift-crypto.txt"
+  },
+  {
+    "name": "swift-huggingface",
+    "license": "Apache-2.0",
+    "source": "https://github.com/huggingface/swift-huggingface",
+    "file": "swift-huggingface.txt"
+  },
+  {
+    "name": "swift-jinja",
+    "license": "Apache-2.0",
+    "source": "https://github.com/huggingface/swift-jinja",
+    "file": "swift-jinja.txt"
+  },
+  {
+    "name": "swift-numerics",
+    "license": "Apache-2.0",
+    "source": "https://github.com/apple/swift-numerics",
+    "file": "swift-numerics.txt"
+  },
+  {
+    "name": "swift-syntax",
+    "license": "Apache-2.0",
+    "source": "https://github.com/swiftlang/swift-syntax",
+    "file": "swift-syntax.txt"
+  },
+  {
+    "name": "swift-transformers",
+    "license": "Apache-2.0",
+    "source": "https://github.com/huggingface/swift-transformers",
+    "file": "swift-transformers.txt"
+  },
+  {
+    "name": "utf8proc",
+    "license": "MIT",
+    "source": "https://github.com/JuliaStrings/utf8proc",
+    "file": "utf8proc.txt"
+  },
+  {
+    "name": "yyjson",
+    "license": "MIT",
+    "source": "https://github.com/ibireme/yyjson",
+    "file": "yyjson.txt"
+  },
+  {
+    "name": "zip",
+    "license": "MIT",
+    "source": "https://github.com/kuba--/zip",
+    "file": "zip.txt"
+  },
+  {
+    "name": "ZXingObjC",
+    "license": "Apache-2.0",
+    "source": "https://github.com/zxingify/zxingify-objc",
+    "file": "ZXingObjC.txt"
+  }
+]

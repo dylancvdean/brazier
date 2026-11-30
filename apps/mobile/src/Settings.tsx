@@ -13,11 +13,11 @@ export function hostLabel(index: HostIndex, id: string, origin: string): string 
   return index.hosts.find((host) => host.id === id)?.name || new URL(origin).host;
 }
 
-export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onRemove, onAdd, onModels, onKnowledge, onClose }: {
+export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onRemove, onAdd, onModels, onKnowledge, onLicenses, onClose }: {
   saved: SavedHosts; theme: ThemePreference; error: string;
   onTheme: (theme: ThemePreference) => void; onSelect: (id: string) => void;
   onRename: (id: string, name: string) => void; onRemove: (id: string) => void;
-  onAdd: () => void; onModels: () => void; onKnowledge: () => void; onClose?: () => void;
+  onAdd: () => void; onModels: () => void; onKnowledge: () => void; onLicenses: () => void; onClose?: () => void;
 }) {
   const styles = useStyles();
   const palette = useTheme();
@@ -96,6 +96,9 @@ export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onR
         </View>;
       })}
       <Action label={saved.index.hosts.length ? 'Pair another host' : 'Pair a host'} quiet onPress={onAdd} />
+
+      <Text accessibilityRole="header" style={styles.section}>About</Text>
+      <Action label="Open-source licences" quiet onPress={onLicenses} />
     </ScrollView>
   </KeyboardScreen>;
 }

@@ -13,6 +13,7 @@
     "dev:x11": "pnpm run build:agent && ELECTRON_OZONE_PLATFORM_HINT=x11 electron-vite dev",
     "build": "pnpm run build:agent && electron-vite build",
     "build:agent": "node scripts/build-agent-worker.mjs",
+    "licenses": "node ../../scripts/third-party-licenses.mjs desktop ../../target/THIRD_PARTY_LICENSES.txt",
     "watch:agent": "node scripts/build-agent-worker.mjs --watch",
     "check": "tsc --noEmit",
     "test": "vitest run && node --test scripts/wrap-linux-launcher.node-test.mjs",
@@ -78,6 +79,10 @@
       {
         "from": "../../LICENSE",
         "to": "LICENSE"
+      },
+      {
+        "from": "../../target/THIRD_PARTY_LICENSES.txt",
+        "to": "THIRD_PARTY_LICENSES.txt"
       },
       {
         "from": "build/icon.png",

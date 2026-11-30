@@ -7,7 +7,9 @@ import { historyStore } from '../history.ts';
 import { blobFileName, parseHistory, type Generator } from '../media.ts';
 import { availableRuntimes, localEngine, type ChatBackend, type LocalEngine, type Runtime } from './engine.ts';
 import { imageEngine } from './images.ts';
-import { fileUrl, isImageRepo, listRepoFiles, modelChoices, parseSlug, type ModelChoice, type RuntimeId } from './huggingface.ts';
+import {
+  fileUrl, listRepoFiles, modelChoices, parseSlug, repoInfo, type ModelChoice, type RepoLicense, type RuntimeId,
+} from './huggingface.ts';
 import { IMAGE_WORKING, memoryWarning, type DeviceMemory } from './memory.ts';
 import { addInstalled, installedFrom, modelId, parseInstalled, removeInstalled, type InstalledModel } from './models.ts';
 import { LOCAL_TOOLS, runLocalTool, toolDefinitions, type ToolFetch } from './tools.ts';
@@ -192,11 +194,14 @@ export async function builtInModels() {
   return (await Promise.all((await availableRuntimes(runtimes)).map((runtime) => runtime.builtIn?.() ?? []))).flat();
 }
 
-export async function repositoryChoices(input: string): Promise<{ slug: string; choices: ModelChoice[] }> {
+export async function repositoryChoices(input: string): Promise<{ slug: string; choices: ModelChoice[]; license: RepoLicense | null }> {
   const slug = parseSlug(input);
-  const [files, image] = await Promise.all([listRepoFiles(fetch, slug), isImageRepo(fetch, slug)]);
-  return { slug, choices: modelChoices(files, await usableRuntimes(), image) };
+  const [files, info] = await Promise.all([listRepoFiles(fetch, slug), repoInfo(fetch, slug)]);
+  return { slug, choices: modelChoices(files, await usableRuntimes(), info.image), license: info.license };
 }
+
+/** The licence a repository states, or null when it states none or cannot be reached. */
+export const repositoryLicense = async (slug: string) => (await repoInfo(fetch, slug)).license;
 
 export type ActiveDownload = { id: string; name: string; size: number; bytes: number };
 

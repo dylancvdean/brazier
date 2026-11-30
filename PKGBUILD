@@ -57,6 +57,7 @@ build() {
   pnpm --filter @brazier/desktop run build:agent
   pnpm --filter @brazier/desktop exec electron-vite build
   cargo build --release --locked -p brazierd -p brazier-safety -p brazier-input-guard
+  pnpm --filter @brazier/desktop run licenses
 }
 
 package() {
@@ -74,6 +75,7 @@ package() {
   install -Dm644 apps/desktop/build/icon.png "${pkgdir}/usr/share/icons/hicolor/1024x1024/apps/${pkgname}.png"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 THIRD_PARTY_NOTICES.md "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
+  install -Dm644 target/THIRD_PARTY_LICENSES.txt "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_LICENSES.txt"
 
   install -dm755 "${pkgdir}/usr/bin"
   cat > "${pkgdir}/usr/bin/${pkgname}" <<'EOF'

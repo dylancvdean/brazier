@@ -3,13 +3,16 @@
 Brazier is MIT licensed. It ships and links against third-party components with
 their own terms. This file records the components Brazier depends on directly and
 the notices that must travel with a distribution. The complete transitive
-inventory is generated per release from `pnpm-lock.yaml` and `Cargo.lock`; this
-file covers the components that carry attribution requirements or that execute as
-part of the product.
+inventory, with every component's licence text, is generated per build by
+`scripts/third-party-licenses.mjs`: desktop packages ship it as
+`THIRD_PARTY_LICENSES.txt` beside this file, and the mobile app shows it under
+Settings > Open-source licences. This file covers the components that carry
+attribution requirements or that execute as part of the product.
 
 User-downloaded model weights are not covered here. Hugging Face repositories
 carry their own licenses, which the application surfaces and requires
-acknowledging before a download. The bundled Silero VAD model is listed below.
+acknowledging before a download; the mobile app names the licence and asks
+before downloading a model whose licence restricts use. The bundled Silero VAD model is listed below.
 
 ## Application shell
 

@@ -133,6 +133,7 @@ jobs:
         run: |
           cargo build --release --locked -p brazierd -p brazier-safety
           pnpm --filter @brazier/desktop run build
+          pnpm --filter @brazier/desktop run licenses
           # The final publish job creates exactly one GitHub Release after both
           # platform builds and signatures are available. Publishing here would
           # create a draft that races that final release creation.
@@ -190,6 +191,7 @@ jobs:
         run: |
           cargo build --release --locked -p brazierd -p brazier-safety -p brazier-input-guard
           pnpm --filter @brazier/desktop run build
+          pnpm --filter @brazier/desktop run licenses
           pnpm --filter @brazier/desktop exec electron-builder --linux AppImage --x64 --publish never
       - name: Smoke-test the AppImage
         env:
@@ -263,6 +265,7 @@ jobs:
         run: |
           cargo build --release --locked -p brazierd -p brazier-safety
           pnpm --filter @brazier/desktop run build
+          pnpm --filter @brazier/desktop run licenses
           pnpm --filter @brazier/desktop exec electron-builder --win nsis --x64 --publish never
       - name: Install and smoke-test the NSIS package
         shell: pwsh
