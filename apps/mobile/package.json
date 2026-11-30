@@ -22,7 +22,7 @@
     "expo-secure-store": "15.0.8",
     "expo-sharing": "14.0.8",
     "expo-video": "3.0.16",
-    "llama.rn": "0.12.9",
+    "llama.rn": "0.13.0-rc.12",
     "react": "19.1.0",
     "react-native": "0.81.5"
   },

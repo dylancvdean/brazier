@@ -7,7 +7,7 @@ import { listRepoFiles } from '../src/local/huggingface.ts';
 
 let architectures: Set<string> | null = null;
 try {
-  const source = readFileSync(new URL('../node_modules/llama.rn/cpp/llama-arch.cpp', import.meta.url), 'utf8');
+  const source = readFileSync(new URL('../node_modules/llama.rn/vendor/llama.cpp/src/llama-arch.cpp', import.meta.url), 'utf8');
   architectures = new Set([...source.matchAll(/LLM_ARCH_[A-Z0-9_]+,\s*"([^"]+)"/g)].map((match) => match[1]));
 } catch {
   console.warn('llama.rn is not installed; skipping the architecture check.');
