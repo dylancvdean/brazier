@@ -172,9 +172,9 @@ export function KeyboardScreen({ children }: { children: ReactNode }) {
         const screen = Dimensions.get('screen');
         // With Prefer Cross-Fade Transitions iOS reports the top as 0.
         const top = screenY || screen.height - keyboard;
-        // A floating iPad keyboard is narrower than the display and covers nothing; a docked one spans it, even
-        // under a window that does not.
-        const docked = keyboard > 0 && width >= screen.width - 1;
+        // Only a keyboard docked to the bottom of the display takes room: a floating iPad one is narrower than the
+        // display and an undocked one ends above its bottom edge. The frame is in display coordinates.
+        const docked = keyboard > 0 && width >= screen.width - 1 && top + keyboard >= screen.height - 1;
         setIos(height && docked ? keyboardInset(y + height, top, 0) : 0);
       });
     });
