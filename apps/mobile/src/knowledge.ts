@@ -88,7 +88,9 @@ export function groupKiwixSources(
     key: category.key,
     label: category.label,
     sources: sources.filter((source) => source.category === category.key).sort((left, right) =>
-      left.family_label.localeCompare(right.family_label) || kiwixSourceLabel(left).localeCompare(kiwixSourceLabel(right))),
+      left.family_label.localeCompare(right.family_label)
+      || Number(left.language !== 'en') - Number(right.language !== 'en')
+      || kiwixSourceLabel(left).localeCompare(kiwixSourceLabel(right))),
   })).filter((group) => group.sources.length > 0);
 }
 
