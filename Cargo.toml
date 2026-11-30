@@ -3,6 +3,8 @@ members = [
     "crates/brazier-agent",
     "crates/brazier-formats",
     "crates/brazier-input-guard",
+    "crates/brazier-knowledge",
+    "crates/brazier-pack",
     "crates/brazier-protocol",
     "crates/brazier-runtime",
     "crates/brazier-safety",

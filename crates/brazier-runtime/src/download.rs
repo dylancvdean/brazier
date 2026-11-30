@@ -732,10 +732,9 @@ async fn download_file_to_with_opts(
         let pointer = looks_like_lfs_pointer(destination).await;
         if !pointer && size_matches_expected(len, expected_size) {
             let checksum_matches = if expected_sha256.is_some() {
-                progress(ProgressEvent::phase(
-                    "hash",
-                    format!("Verifying {filename}"),
-                ));
+                let message = format!("Verifying {filename}");
+                progress(ProgressEvent::phase("hash", message.clone()));
+                note_job_message(job, &message);
                 sha256_matches(destination, expected_sha256).await?
             } else {
                 true
@@ -783,10 +782,9 @@ async fn download_file_to_with_opts(
     if let Some(expected) = expected_size.filter(|size| *size > 0) {
         if existing == expected && !looks_like_lfs_pointer(&partial).await {
             let checksum_matches = if expected_sha256.is_some() {
-                progress(ProgressEvent::phase(
-                    "hash",
-                    format!("Verifying {filename}"),
-                ));
+                let message = format!("Verifying {filename}");
+                progress(ProgressEvent::phase("hash", message.clone()));
+                note_job_message(job, &message);
                 sha256_matches(&partial, expected_sha256).await?
             } else {
                 true
@@ -844,12 +842,18 @@ async fn download_file_to_with_opts(
     let cancel_flag = cancel.map(Arc::as_ref);
     let mut existing = existing;
     let mut already_complete = false;
-    let mut response = send_with_connect_timeout(
-        make_file_request(existing),
-        "start Hugging Face download",
-        cancel_flag,
-    )
-    .await?;
+    let start_what = if source_url.is_some() {
+        "start download"
+    } else {
+        "start Hugging Face download"
+    };
+    let restart_what = if source_url.is_some() {
+        "restart download"
+    } else {
+        "restart Hugging Face download"
+    };
+    let mut response =
+        send_with_connect_timeout(make_file_request(existing), start_what, cancel_flag).await?;
     if response.status().as_u16() == 416 && existing > 0 {
         if parse_content_range_total(&response) == Some(existing)
             && !looks_like_lfs_pointer(&partial).await
@@ -858,12 +862,8 @@ async fn download_file_to_with_opts(
         } else {
             let _ = tokio::fs::remove_file(&partial).await;
             existing = 0;
-            response = send_with_connect_timeout(
-                make_file_request(0),
-                "restart Hugging Face download",
-                cancel_flag,
-            )
-            .await?;
+            response =
+                send_with_connect_timeout(make_file_request(0), restart_what, cancel_flag).await?;
         }
     }
 
@@ -877,6 +877,9 @@ async fn download_file_to_with_opts(
         }
         if !(status.is_success() || status.as_u16() == 206) {
             let body = response.text().await.unwrap_or_default();
+            if source_url.is_some() {
+                anyhow::bail!("download failed ({status}): {body}");
+            }
             if status.as_u16() == 401 || status.as_u16() == 403 {
                 if hf_auth::load_token(data_dir).is_none() {
                     anyhow::bail!(
@@ -966,10 +969,9 @@ async fn download_file_to_with_opts(
         );
     }
     if let Some(expected) = expected_sha256 {
-        progress(ProgressEvent::phase(
-            "hash",
-            format!("Verifying {filename}"),
-        ));
+        let message = format!("Verifying {filename}");
+        progress(ProgressEvent::phase("hash", message.clone()));
+        note_job_message(job, &message);
         let actual = hash_file(&partial).await?;
         if actual != expected {
             let _ = tokio::fs::remove_file(&partial).await;
@@ -983,6 +985,57 @@ async fn download_file_to_with_opts(
         .await
         .context("promote partial download")?;
     Ok(written)
+}
+
+fn note_job_message(job: Option<(&Database, &str)>, message: &str) {
+    let Some((db, job_id)) = job else {
+        return;
+    };
+    let db = db.clone();
+    let job_id = job_id.to_owned();
+    let message = message.to_owned();
+    tokio::spawn(async move {
+        let _ = db.update_download_job_message(&job_id, &message).await;
+    });
+}
+
+/// Download one file from an already-resolved https URL.
+///
+/// Hugging Face credentials are not sent. The caller owns the URL allowlist;
+/// this only fetches, resumes, and checks the expected size and SHA-256.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_external_file(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    partial_id: &str,
+    filename: &str,
+    url: &str,
+    destination: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    job: Option<(Database, String)>,
+    cancel: Option<Arc<StopFlag>>,
+) -> anyhow::Result<u64> {
+    let job_ref = job.as_ref().map(|(db, id)| (db, id.as_str()));
+    let mut progress: crate::progress::ProgressCallback = Box::new(|_| {});
+    download_file_to_with_opts(
+        FileDownload {
+            client,
+            data_dir,
+            repo_id: partial_id,
+            revision: "managed",
+            filename,
+            source_url: Some(url),
+            destination,
+            job: job_ref,
+            cancel: cancel.as_ref(),
+            expected_size,
+            expected_sha256,
+            snapshot: None,
+        },
+        &mut progress,
+    )
+    .await
 }
 
 /// Download the files required for a local MLX model snapshot.

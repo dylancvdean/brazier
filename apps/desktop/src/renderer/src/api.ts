@@ -972,6 +972,178 @@ export async function resumeDownloadJob(jobId: string): Promise<void> {
   })
 }
 
+export type InstalledWikipediaArchive = {
+  bytes: number
+  filename: string
+  snapshot: string
+  sha256: string
+  installed_at: number
+}
+
+/** One managed text-only Wikipedia ZIM, whether or not it is on disk. */
+export type WikipediaArchive = {
+  id: string
+  language: string
+  language_name: string
+  language_code: string
+  variant: string
+  variant_label: string
+  title: string
+  summary: string
+  article_count: number
+  size_bytes: number
+  filename: string
+  snapshot: string
+  in_catalog: boolean
+  installed: InstalledWikipediaArchive | null
+}
+
+export type WikipediaLibrary = {
+  archives: WikipediaArchive[]
+  fetched_at: number | null
+  catalog_error: string | null
+}
+
+export function fetchWikipediaLibrary(refresh = false): Promise<WikipediaLibrary> {
+  const query = refresh ? '?refresh=true' : ''
+  return request(`/api/v1/knowledge/wikipedia${query}`)
+}
+
+export function installWikipediaArchive(id: string): Promise<{ job_id: string; status: string }> {
+  return request('/api/v1/knowledge/wikipedia/install', {
+    method: 'POST',
+    body: JSON.stringify({ id })
+  })
+}
+
+export async function removeWikipediaArchive(id: string): Promise<void> {
+  await request(`/api/v1/knowledge/wikipedia/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  })
+}
+
+export type KiwixCategory = { key: string; label: string }
+
+/** One Kiwix archive other than Wikipedia, whether or not it is on disk. */
+export type KiwixSource = {
+  id: string
+  family: string
+  family_label: string
+  category: string
+  language: string
+  language_name: string
+  flavour: string
+  title: string
+  summary: string
+  article_count: number
+  size_bytes: number
+  filename: string
+  snapshot: string
+  license: string
+  license_url: string
+  in_catalog: boolean
+  installed: (InstalledWikipediaArchive & { indexed: boolean }) | null
+}
+
+export type KiwixLibrary = {
+  categories: KiwixCategory[]
+  sources: KiwixSource[]
+  fetched_at: number | null
+  catalog_error: string | null
+}
+
+export function fetchKiwixLibrary(refresh = false): Promise<KiwixLibrary> {
+  const query = refresh ? '?refresh=true' : ''
+  return request(`/api/v1/knowledge/kiwix${query}`)
+}
+
+export function installKiwixSource(id: string): Promise<{ job_id: string; status: string }> {
+  return request('/api/v1/knowledge/kiwix/install', {
+    method: 'POST',
+    body: JSON.stringify({ id })
+  })
+}
+
+export async function removeKiwixSource(id: string): Promise<void> {
+  await request(`/api/v1/knowledge/kiwix/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  })
+}
+
+/** A Brazier knowledge pack: documents, tables and facts in one file. */
+export type KnowledgePack = {
+  id: string
+  version: string
+  title: string
+  summary: string
+  category: string
+  /** Shared by the partitions of one large collection. */
+  group: string
+  partition_kind: string
+  partition: string
+  language: string
+  snapshot: string
+  license: string
+  license_url: string
+  attribution: string
+  homepage: string
+  documents: number
+  tables: number
+  entities: number
+  download_bytes: number
+  size_bytes: number
+  in_registry: boolean
+  installed: { version: string; snapshot: string; bytes: number; installed_at: number } | null
+}
+
+export type KnowledgePackLibrary = {
+  /** False while the host's knowledge packs feature flag is off. */
+  enabled: boolean
+  registry_url: string | null
+  /** `settings`, `environment`, or empty when no registry is configured. */
+  registry_source: string
+  download_hosts: string[]
+  packs: KnowledgePack[]
+  imports: KnowledgePack[]
+  fetched_at: number | null
+  registry_error: string | null
+}
+
+export function fetchKnowledgePacks(refresh = false): Promise<KnowledgePackLibrary> {
+  const query = refresh ? '?refresh=true' : ''
+  return request(`/api/v1/knowledge/packs${query}`)
+}
+
+export function installKnowledgePack(id: string): Promise<{ job_id: string; status: string }> {
+  return request('/api/v1/knowledge/packs/install', {
+    method: 'POST',
+    body: JSON.stringify({ id })
+  })
+}
+
+export async function removeKnowledgePack(id: string): Promise<void> {
+  await request(`/api/v1/knowledge/packs/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export function saveKnowledgeRegistry(
+  url: string,
+  downloadHosts: readonly string[]
+): Promise<{ url: string | null; download_hosts: string[] }> {
+  return request('/api/v1/knowledge/registry', {
+    method: 'PUT',
+    body: JSON.stringify({ url: url.trim() || null, download_hosts: downloadHosts })
+  })
+}
+
+/** Make a folder or file on the daemon's machine searchable. */
+export function importKnowledgeDocuments(input: {
+  name: string
+  path: string
+  license?: string
+}): Promise<KnowledgePack> {
+  return request('/api/v1/knowledge/imports', { method: 'POST', body: JSON.stringify(input) })
+}
+
 /** Cancel a source build represented by a row in the shared activity tray. */
 export async function cancelBuildJob(jobId: string): Promise<void> {
   await request('/api/v1/runtimes/build/cancel-job', {

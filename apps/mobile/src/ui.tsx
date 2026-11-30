@@ -101,6 +101,8 @@ const makeStyles = (p: Palette) => StyleSheet.create({
   segmentTextOn: { color: p.accent },
   mono: { color: p.soft, fontSize: 12, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace' },
   card: { borderRadius: 12, borderWidth: 1, borderColor: p.line, backgroundColor: p.panel, padding: 12, gap: 8 },
+  track: { height: 6, borderRadius: 3, backgroundColor: p.line, overflow: 'hidden' },
+  trackFill: { height: '100%', backgroundColor: p.accent },
 });
 
 export type Styles = ReturnType<typeof makeStyles>;

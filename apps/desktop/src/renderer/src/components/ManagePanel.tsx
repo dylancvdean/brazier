@@ -1,4 +1,5 @@
 import {
+  BookOpen,
   Bot,
   Box,
   Check,
@@ -180,6 +181,7 @@ import {
   type QuantFit
 } from './manage/quant'
 import { ConnectionsSection } from './manage/ConnectionsSection'
+import { KnowledgeSection } from './manage/KnowledgeSection'
 import { LibraryProjectors } from './manage/LibraryProjectors'
 import { downloadJobsStore, useDownloadJobSettled, useDownloadJobs } from '../downloadJobsStore'
 import {
@@ -309,6 +311,7 @@ export type ManageSection =
   | 'generate'
   | 'voice'
   | 'websearch'
+  | 'knowledge'
   | 'engine'
   | 'server'
   | 'mcp'
@@ -360,6 +363,7 @@ const SECTIONS: Array<{ id: ManageSection; label: string; icon: React.JSX.Elemen
   { id: 'generate', label: 'Generate', icon: <Image size={15} /> },
   { id: 'voice', label: 'Voice', icon: <Mic size={15} /> },
   { id: 'websearch', label: 'Web search', icon: <Search size={15} /> },
+  { id: 'knowledge', label: 'Knowledge bases', icon: <BookOpen size={15} /> },
   { id: 'mcp', label: 'MCP servers', icon: <Plug size={15} /> },
   { id: 'connections', label: 'Connections', icon: <Network size={15} /> },
   { id: 'remote', label: 'Remote servers', icon: <Globe size={15} /> },
@@ -389,7 +393,7 @@ export const MANAGE_NAV_GROUPS: ManageNavGroup[] = [
   {
     id: 'integrations-api',
     label: 'Integrations & API',
-    sections: ['websearch', 'mcp', 'remote', 'server']
+    sections: ['websearch', 'knowledge', 'mcp', 'remote', 'server']
   },
   {
     id: 'app',
@@ -626,6 +630,7 @@ export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
             {props.section === 'discover' && <DiscoverSection {...props} onError={setError} />}
             {props.section === 'runtimes' && <RuntimesSection {...props} onError={setError} />}
             {props.section === 'websearch' && <WebSearchSection {...props} onError={setError} />}
+            {props.section === 'knowledge' && <KnowledgeSection onError={setError} />}
             {props.section === 'mcp' && <McpSection {...props} onError={setError} />}
             {props.section === 'agent' && <AgentSection {...props} onError={setError} />}
             {props.section === 'computer' && (

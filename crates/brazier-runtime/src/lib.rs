@@ -16,6 +16,7 @@ pub mod hf;
 pub mod hf_access;
 pub mod hf_auth;
 pub mod js_sandbox;
+pub mod knowledge;
 pub mod llama;
 pub mod mcp;
 pub mod media;
@@ -41,6 +42,8 @@ pub mod voice;
 pub mod web;
 pub mod whisper;
 pub mod whisperkit;
+pub mod wikipedia;
+pub mod zim;
 
 mod persistence;
 

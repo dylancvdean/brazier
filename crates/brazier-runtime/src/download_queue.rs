@@ -35,6 +35,10 @@ pub enum QueuedWork {
     StreamingAsr(MlxDownloadRequest),
     /// A curated or custom stable-diffusion.cpp bundle.
     SdcppBundle(Box<crate::sdcpp_catalog::Bundle>),
+    /// One managed text-only Wikipedia ZIM archive.
+    Wikipedia(crate::wikipedia::WikipediaArchiveRequest),
+    /// One knowledge source other than the Wikipedia archives above.
+    Knowledge(crate::knowledge::InstallRequest),
 }
 
 impl QueuedWork {
@@ -46,6 +50,8 @@ impl QueuedWork {
             Self::Personaplex(_) => "personaplex",
             Self::StreamingAsr(_) => "streaming-asr",
             Self::SdcppBundle(_) => "sdcpp-bundle",
+            Self::Wikipedia(_) => "wikipedia",
+            Self::Knowledge(_) => "knowledge",
         }
     }
 
@@ -61,6 +67,8 @@ impl QueuedWork {
                 .first()
                 .map(|component| component.repo_id.clone())
                 .unwrap_or_else(|| bundle.key.clone()),
+            Self::Wikipedia(request) => request.id.clone(),
+            Self::Knowledge(request) => request.id(),
         }
     }
 
@@ -70,6 +78,8 @@ impl QueuedWork {
             Self::Gguf(request) => request.filename.clone(),
             Self::Mlx(_) | Self::Personaplex(_) | Self::StreamingAsr(_) => "snapshot".to_owned(),
             Self::SdcppBundle(bundle) => format!("{} files", bundle.components.len()),
+            Self::Wikipedia(request) => request.filename.clone(),
+            Self::Knowledge(request) => request.filename(),
         }
     }
 
@@ -86,6 +96,8 @@ impl QueuedWork {
                 request.repo_id.clone()
             }
             Self::SdcppBundle(bundle) => bundle.label.clone(),
+            Self::Wikipedia(request) => request.label(),
+            Self::Knowledge(request) => request.label(),
         }
     }
 
@@ -96,6 +108,8 @@ impl QueuedWork {
                 request.revision.clone()
             }
             Self::SdcppBundle(_) => "main".to_owned(),
+            Self::Wikipedia(request) => request.snapshot(),
+            Self::Knowledge(request) => request.snapshot(),
         }
     }
 }
@@ -355,6 +369,13 @@ async fn run_work(
         )
         .await
         .map(|_| ()),
+        QueuedWork::Wikipedia(request) => {
+            crate::wikipedia::download_archive(http, data_dir, db, &request, &work.job_id, cancel)
+                .await
+        }
+        QueuedWork::Knowledge(request) => {
+            crate::knowledge::install(http, data_dir, db, &request, &work.job_id, cancel).await
+        }
     }
 }
 
@@ -453,5 +474,32 @@ mod tests {
         // The engine decides where the file lands; losing it would resume a
         // whisper model into the llama.cpp store.
         assert_eq!(request.engine, "whisper.cpp");
+    }
+
+    #[test]
+    fn wikipedia_work_keeps_its_checksummed_url() {
+        let work = QueuedWork::Wikipedia(crate::wikipedia::WikipediaArchiveRequest {
+            id: "wikipedia_en_top".into(),
+            filename: "wikipedia_en_top_nopic_2026-09.zim".into(),
+            url: "https://download.kiwix.org/zim/wikipedia/wikipedia_en_top_nopic_2026-09.zim"
+                .into(),
+            sha256: "8369b95b6b2179051b56ebed0d43fd3646020d03367eb03d7fc34d84090c501b".into(),
+            size_bytes: 42,
+            language: "en".into(),
+            language_name: "English".into(),
+            language_code: "eng".into(),
+            variant: "top".into(),
+            title: "Wikipedia".into(),
+            summary: "Top articles".into(),
+            article_count: 50_000,
+        });
+        let payload = serde_json::to_string(&work).expect("serialize");
+        let restored: QueuedWork = serde_json::from_str(&payload).expect("deserialize");
+        assert_eq!(restored.kind(), "wikipedia");
+        assert_eq!(restored.repo_id(), "wikipedia_en_top");
+        assert_eq!(restored.filename(), "wikipedia_en_top_nopic_2026-09.zim");
+        assert_eq!(restored.label(), "Wikipedia · English · Top articles");
+        assert_eq!(restored.revision(), "2026-09");
+        assert!(payload.contains("\"kind\":\"wikipedia\""));
     }
 }

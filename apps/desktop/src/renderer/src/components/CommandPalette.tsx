@@ -156,6 +156,12 @@ export const MANAGE_PALETTE_ENTRIES: readonly ManagePaletteDescriptor[] = [
     keywords: ['web search', 'duckduckgo', 'brave', 'api key', 'safesearch', 'internet']
   },
   {
+    section: 'knowledge',
+    title: 'Manage · Knowledge bases',
+    subtitle: 'Download a text-only Wikipedia archive for offline lookup',
+    keywords: ['knowledge', 'wikipedia', 'zim', 'kiwix', 'offline', 'encyclopedia', 'archive']
+  },
+  {
     section: 'mcp',
     title: 'Manage · MCP servers',
     subtitle: 'Local Model Context Protocol stdio servers and tool refresh',

@@ -12,11 +12,18 @@ use crate::{
     agent_sandbox::SandboxBackendCapabilities,
 };
 use brazier_protocol::agent_types::{AgentPermissionMode, AgentSessionRecord};
+use brazier_protocol::knowledge_packs::PackFlag;
 
 /// Full catalog: JSON Schema for the model, risk metadata for the UI.
 pub fn definitions() -> Value {
+    definitions_with(&PackFlag::current())
+}
+
+/// The catalog without the tools a turned-off knowledge packs flag hides.
+pub fn definitions_with(flag: &PackFlag) -> Value {
     let entries: Vec<Value> = raw_definitions()
         .into_iter()
+        .filter(|(name, ..)| flag.allows_tool(name))
         .map(|(name, description, schema)| {
             let spec = tool_spec(name).expect("every definition has a policy spec");
             json!({
@@ -87,6 +94,11 @@ fn label(name: &str) -> &'static str {
         "code_symbols" => "Symbols",
         "request_permission" => "Request access",
         "spawn_subagent" => "Spawn subagent",
+        "wikipedia" => "Wikipedia",
+        "knowledge_search" => "Knowledge search",
+        "knowledge_read" => "Knowledge reader",
+        "knowledge_query" => "Knowledge query",
+        "knowledge_entity" => "Knowledge graph",
         "web_search" => "Search web",
         "web_fetch" => "Fetch URL",
         "lsp_diagnostics" => "LSP diagnostics",
@@ -622,6 +634,90 @@ fn raw_definitions() -> Vec<RawDefinition> {
                 vec![],
             ),
         ),
+        (
+            "knowledge_search",
+            "Search the offline knowledge sources installed on this machine (Kiwix archives such as Wiktionary, Stack Exchange or ArchWiki, and Brazier knowledge packs). Matches words in document titles; it is not a web search. Results name the source, its snapshot date and licence, and a `document` id to open with knowledge_read. Cite the source and snapshot date when you use a result.",
+            object(
+                json!({
+                    "query": { "type": "string", "description": "Words to look for in document titles, for example `pacman mirror`." },
+                    "source": { "type": "string", "description": "Optional source id to search only that source." },
+                    "category": { "type": "string", "enum": ["general", "technical", "scientific", "legal", "literature"], "description": "Optional category to search only those sources." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 25 }
+                }),
+                vec!["query"],
+            ),
+        ),
+        (
+            "knowledge_read",
+            "Read one document from an installed offline knowledge source. `document` is an id from knowledge_search or a link target from a document already read. Links come back as [label](target); a target without http is another document in the same source. Pass `start` to continue a truncated document. Cite the source and snapshot date shown at the top.",
+            object(
+                json!({
+                    "document": { "type": "string", "description": "Document id or link target." },
+                    "source": { "type": "string", "description": "Source id the document belongs to." },
+                    "start": { "type": "integer", "minimum": 0, "description": "Character offset to continue from." },
+                    "max_chars": { "type": "integer", "minimum": 500, "maximum": 50000 }
+                }),
+                vec!["document"],
+            ),
+        ),
+        (
+            "knowledge_query",
+            "Query the tables of an installed offline knowledge pack with read-only SQL (SQLite dialect), for exact figures such as populations, statistics or nutrient values. Call it without `sql` first to see the tables, columns and units. Only a single SELECT is allowed. Cite the source and snapshot date shown with the result.",
+            object(
+                json!({
+                    "source": { "type": "string", "description": "Pack id. Required when more than one pack has tables." },
+                    "sql": { "type": "string", "description": "One SELECT statement. Omit to list the tables and columns." },
+                    "max_rows": { "type": "integer", "minimum": 1, "maximum": 500 }
+                }),
+                vec![],
+            ),
+        ),
+        (
+            "knowledge_entity",
+            "Look up an entity in an installed offline knowledge graph: its description and facts (property, value, unit, date). Pass `query` with a name, or `id` to open a specific entity; `property` narrows the facts, for example `population`. Cite the source and snapshot date shown with the result.",
+            object(
+                json!({
+                    "query": { "type": "string", "description": "Name to look for, for example `Paris`." },
+                    "id": { "type": "string", "description": "Entity id from an earlier result." },
+                    "property": { "type": "string", "description": "Only return facts with this property id or label." },
+                    "source": { "type": "string", "description": "Optional pack id." }
+                }),
+                vec![],
+            ),
+        ),
+        (
+            "wikipedia",
+            "Look up an article in an offline Wikipedia archive installed on this machine. \
+             `query` is the article title, such as \"Quantum mechanics\", not a web-style \
+             search and not a full-text search. Optional `language` selects an archive by \
+             name or code (`en`, `German`, `eng`). Pass `start` to continue a truncated \
+             article. If no archive is installed, tell the user they can download a text-only \
+             one in Manage → Knowledge bases.",
+            object(
+                json!({
+                    "query": {
+                        "type": "string",
+                        "description": "Article title to look up, for example `Quantum mechanics`."
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Optional language name or code, such as `en`, `eng`, or `German`."
+                    },
+                    "start": {
+                        "type": "integer",
+                        "description": "Character offset to start from. Default 0.",
+                        "minimum": 0
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Maximum characters to return. Default 8000.",
+                        "minimum": 500,
+                        "maximum": 50000
+                    }
+                }),
+                vec!["query"],
+            ),
+        ),
         // Power tools (Powerful mode). They run as host actions under the
         // policy broker, so each call is approval-gated.
         (
@@ -798,6 +894,23 @@ pub fn system_prompt_components(
         }
     };
 
+    let knowledge_line = if tool_names.iter().any(|name| name == "knowledge_search") {
+        "- Use knowledge_search and knowledge_read for facts from the offline knowledge sources \
+           installed on this machine. Search matches document titles. When you rely on a \
+           document, say which source and snapshot date it came from. For exact figures prefer \
+           knowledge_query (SQL over a pack's tables) or knowledge_entity (facts about a named \
+           thing) over recalling a number.\n"
+    } else {
+        ""
+    };
+    let wikipedia_line = if tool_names.iter().any(|name| name == "wikipedia") {
+        "- Use wikipedia for encyclopedic facts from the offline archives installed on this \
+           machine. Pass the article title as query; this is a title lookup, not a full-text or \
+           web search. If no archive is installed, tell the user they can download a text-only \
+           Wikipedia archive in Manage → Knowledge bases.\n"
+    } else {
+        ""
+    };
     let spawn_line = if tool_names.iter().any(|name| name == "spawn_subagent") {
         "- Use spawn_subagent for focused parallel work. When tasks are independent, pass them \
            together in `prompts` (or issue several spawn_subagent calls in the same turn) so \
@@ -840,6 +953,8 @@ pub fn system_prompt_components(
                  - Never try to read credential files or ssh keys, or to edit files in Brazier's own data directory. \
                    Those calls are refused and the attempt is recorded.\n\
                  - When you need access you do not have, call request_permission and explain why.\n\
+                 {wikipedia_line}\
+                 {knowledge_line}\
                  {spawn_line}\
                  - Stop and summarize when the task is done: what changed, what you ran, and what \
                    is still open."
@@ -893,7 +1008,12 @@ pub fn system_prompt(
 
 /// Names of every tool the daemon can execute.
 pub fn tool_names() -> Vec<String> {
-    TOOL_SPECS.iter().map(|spec| spec.name.to_owned()).collect()
+    let flag = PackFlag::current();
+    TOOL_SPECS
+        .iter()
+        .filter(|spec| flag.allows_tool(spec.name))
+        .map(|spec| spec.name.to_owned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -921,8 +1041,30 @@ mod tests {
     }
 
     #[test]
+    fn knowledge_pack_tools_are_only_offered_with_the_flag() {
+        let names = |flag: &PackFlag| -> Vec<String> {
+            definitions_with(flag)["data"]
+                .as_array()
+                .expect("array")
+                .iter()
+                .map(|entry| entry["name"].as_str().expect("name").to_owned())
+                .collect()
+        };
+        let off = names(&PackFlag::Off);
+        assert!(
+            !off.iter()
+                .any(|name| name == "knowledge_query" || name == "knowledge_entity")
+        );
+        assert!(off.iter().any(|name| name == "knowledge_search"));
+        assert!(off.iter().any(|name| name == "wikipedia"));
+        let on = names(&PackFlag::parse(Some("geonames")));
+        assert!(on.iter().any(|name| name == "knowledge_query"));
+        assert!(on.iter().any(|name| name == "knowledge_entity"));
+    }
+
+    #[test]
     fn every_definition_has_a_policy_spec_and_vice_versa() {
-        let catalog = definitions();
+        let catalog = definitions_with(&PackFlag::All);
         let names: Vec<&str> = catalog["data"]
             .as_array()
             .expect("array")

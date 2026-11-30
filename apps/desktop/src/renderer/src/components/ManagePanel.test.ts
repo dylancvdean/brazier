@@ -170,7 +170,7 @@ describe('sortQuantGroups', () => {
 })
 
 describe('MANAGE_NAV_GROUPS', () => {
-  it('groups all 17 Manage sections into 4 logical groups without duplicates', () => {
+  it('groups all 18 Manage sections into 4 logical groups without duplicates', () => {
     expect(MANAGE_NAV_GROUPS.map((group) => group.label)).toEqual([
       'Models & Engine',
       'Workspace Modes',
@@ -190,6 +190,7 @@ describe('MANAGE_NAV_GROUPS', () => {
       'generate',
       'voice',
       'websearch',
+      'knowledge',
       'mcp',
       'remote',
       'server',

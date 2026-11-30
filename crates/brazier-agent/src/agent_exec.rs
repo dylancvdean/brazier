@@ -693,6 +693,24 @@ async fn run_tool(
         "spawn_subagent" => anyhow::bail!(
             "`spawn_subagent` runs in the agent worker, not through the daemon exec path"
         ),
+        "wikipedia" => wikipedia(context, arguments).await,
+        "knowledge_search" => Ok(ToolOutcome::text(
+            brazier_runtime::knowledge::search_tool(context.data_dir, arguments).await?,
+        )),
+        "knowledge_query" | "knowledge_entity"
+            if !brazier_protocol::knowledge_packs::PackFlag::current().enabled() =>
+        {
+            anyhow::bail!(brazier_protocol::knowledge_packs::DISABLED_MESSAGE)
+        }
+        "knowledge_query" => Ok(ToolOutcome::text(
+            brazier_runtime::knowledge::query_tool(context.data_dir, arguments).await?,
+        )),
+        "knowledge_entity" => Ok(ToolOutcome::text(
+            brazier_runtime::knowledge::entity_tool(context.data_dir, arguments).await?,
+        )),
+        "knowledge_read" => Ok(ToolOutcome::text(
+            brazier_runtime::knowledge::read_tool(context.data_dir, arguments).await?,
+        )),
         "web_search" => web_search(context, workspace, arguments).await,
         "web_fetch" => web_fetch(context, workspace, arguments).await,
         "lsp_diagnostics" => lsp_diagnostics(context, plan, workspace, arguments).await,
@@ -3408,6 +3426,11 @@ fn web_http_client() -> anyhow::Result<reqwest::Client> {
         .timeout(WEB_REQUEST_TIMEOUT)
         .build()
         .context("build HTTP client")
+}
+
+async fn wikipedia(context: &BrokerContext<'_>, arguments: &Value) -> anyhow::Result<ToolOutcome> {
+    let text = brazier_runtime::wikipedia::wikipedia_tool(context.data_dir, arguments).await?;
+    Ok(ToolOutcome::text(text))
 }
 
 async fn web_search(

@@ -11,11 +11,14 @@ anyhow.workspace = true
 async-trait.workspace = true
 base64 = "0.22"
 brazier-formats = { path = "../brazier-formats" }
+brazier-knowledge = { path = "../brazier-knowledge" }
 brazier-protocol = { path = "../brazier-protocol" }
 brazier-storage = { path = "../brazier-storage" }
 flate2 = "1.1"
 futures.workspace = true
 hex.workspace = true
+memmap2 = "0.9"
+quick-xml = "0.37"
 regex.workspace = true
 reqwest.workspace = true
 rquickjs = "0.12"
@@ -29,6 +32,7 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 zip = { version = "4.3", default-features = false, features = ["deflate"] }
+zstd = "0.13"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
