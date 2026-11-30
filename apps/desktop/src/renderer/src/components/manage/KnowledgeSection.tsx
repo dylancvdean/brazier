@@ -17,30 +17,7 @@ import { KiwixSources } from './KiwixSources'
 import { PackSources } from './PackSources'
 import { downloadJobsStore, useDownloadJobSettled, useDownloadJobs } from '../../downloadJobsStore'
 
-const FEATURED_LANGUAGES = [
-  'en',
-  'en-simple',
-  'es',
-  'fr',
-  'de',
-  'pt',
-  'ru',
-  'zh',
-  'ja',
-  'ar',
-  'hi',
-  'it',
-  'nl',
-  'pl',
-  'uk',
-  'sv',
-  'ko',
-  'vi',
-  'id',
-  'tr',
-  'fa',
-  'he'
-]
+const ENGLISH = new Set(['en', 'en-simple'])
 
 export type WikipediaLanguageGroup = {
   language: string
@@ -52,21 +29,27 @@ function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
 }
 
+function englishRank(language: string): number {
+  if (language === 'en') return 0
+  return ENGLISH.has(language) ? 1 : 2
+}
+
 function variantOrder(variant: string): number {
   if (variant === 'top') return 0
   if (variant === 'all') return 1
   return 2
 }
 
-/** Installed archives plus a short featured list, or every match for a search. */
+/** English and installed archives, every language once asked for, or every match for a search. */
 export function selectWikipediaArchives(
   archives: readonly WikipediaArchive[],
-  query: string
+  query: string,
+  otherLanguages = false
 ): WikipediaArchive[] {
   const needle = query.trim().toLowerCase()
   if (!needle) {
-    const featured = new Set(FEATURED_LANGUAGES)
-    return archives.filter((archive) => archive.installed != null || featured.has(archive.language))
+    if (otherLanguages) return [...archives]
+    return archives.filter((archive) => archive.installed != null || ENGLISH.has(archive.language))
   }
   return archives.filter((archive) =>
     [
@@ -80,7 +63,7 @@ export function selectWikipediaArchives(
   )
 }
 
-/** Group by the filename language code, with Top articles ahead of Complete. */
+/** Group by the filename language code, English first, with Top articles ahead of Complete. */
 export function groupWikipediaArchives(
   archives: readonly WikipediaArchive[]
 ): WikipediaLanguageGroup[] {
@@ -102,6 +85,7 @@ export function groupWikipediaArchives(
   }
   return [...groups.values()].sort(
     (left, right) =>
+      englishRank(left.language) - englishRank(right.language) ||
       left.languageName.localeCompare(right.languageName) ||
       left.language.localeCompare(right.language)
   )
@@ -118,6 +102,7 @@ export function KnowledgeSection({ onError }: KnowledgeSectionProps): React.JSX.
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [query, setQuery] = useState('')
+  const [otherLanguages, setOtherLanguages] = useState(false)
   const [busyId, setBusyId] = useState<string | null>(null)
 
   const load = useCallback(
@@ -146,8 +131,8 @@ export function KnowledgeSection({ onError }: KnowledgeSectionProps): React.JSX.
   useDownloadJobSettled(reloadInstalled)
 
   const groups = useMemo(
-    () => groupWikipediaArchives(selectWikipediaArchives(library?.archives ?? [], query)),
-    [library, query]
+    () => groupWikipediaArchives(selectWikipediaArchives(library?.archives ?? [], query, otherLanguages)),
+    [library, query, otherLanguages]
   )
 
   async function install(id: string): Promise<void> {
@@ -228,6 +213,14 @@ export function KnowledgeSection({ onError }: KnowledgeSectionProps): React.JSX.
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
+          <button
+            type="button"
+            className="secondary-action"
+            aria-pressed={otherLanguages}
+            onClick={() => setOtherLanguages((shown) => !shown)}
+          >
+            {otherLanguages ? 'Show English only' : 'Install other languages'}
+          </button>
           <button
             type="button"
             className="secondary-action"

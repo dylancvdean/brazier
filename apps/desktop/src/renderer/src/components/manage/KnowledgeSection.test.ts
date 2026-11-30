@@ -58,13 +58,18 @@ describe('Wikipedia archive list', () => {
     })
   ]
 
-  it('shows featured languages and installed archives before a search', () => {
+  it('shows English and installed archives before a search', () => {
     const visible = selectWikipediaArchives(archives, '')
     expect(visible.map((entry) => entry.id)).toEqual([
       'wikipedia_en_all',
       'wikipedia_en_top',
       'wikipedia_de_top'
     ])
+  })
+
+  it('lists every language, English first, once other languages are asked for', () => {
+    const groups = groupWikipediaArchives(selectWikipediaArchives(archives, '', true))
+    expect(groups.map((group) => group.language)).toEqual(['en', 'ady', 'de'])
   })
 
   it('searches names, codes, and native summaries', () => {

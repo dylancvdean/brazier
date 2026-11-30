@@ -57,6 +57,7 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
   const [packs, setPacks] = useState<KnowledgePackLibrary | null>(null);
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [query, setQuery] = useState('');
+  const [otherLanguages, setOtherLanguages] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -116,8 +117,8 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
     onPause={(jobId) => void run(pack.id, () => client!.pauseDownload(jobId))}
     onResume={(jobId) => void run(pack.id, () => client!.resumeDownload(jobId))}
     onCancel={(jobId) => void run(pack.id, () => client!.cancelDownload(jobId))} />;
-  const kiwixGroups = groupKiwixSources(kiwix?.categories ?? [], selectKiwixSources(kiwix?.sources ?? [], query));
-  const groups = groupWikipediaArchives(selectWikipediaArchives(library?.archives ?? [], query));
+  const kiwixGroups = groupKiwixSources(kiwix?.categories ?? [], selectKiwixSources(kiwix?.sources ?? [], query, otherLanguages));
+  const groups = groupWikipediaArchives(selectWikipediaArchives(library?.archives ?? [], query, otherLanguages));
 
   return <View style={styles.container}>
     <View style={styles.topBar}>
@@ -141,6 +142,8 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
         <TextInput value={query} onChangeText={setQuery} autoCapitalize="none" autoCorrect={false}
           accessibilityLabel="Search sources and languages" placeholder="Search sources and languages"
           placeholderTextColor={palette.muted} style={styles.input} />
+        <Action label={otherLanguages ? 'Show English only' : 'Install other languages'} quiet
+          onPress={() => setOtherLanguages((shown) => !shown)} />
         <Action label="Refresh catalog" quiet disabled={busyId != null} onPress={() => void load(true).then(() => setLoadError(''), (cause: unknown) => setLoadError(accessError(cause, hostName)))} />
         {library?.catalog_error ? <Text style={styles.body}>{library.catalog_error}</Text> : null}
         {groups.map((group) => <View key={group.language} style={styles.card}>

@@ -1,13 +1,15 @@
 import type { DownloadJob, KiwixLibrary, KiwixSource, KnowledgePack, WikipediaArchive } from './api.ts';
 
-const FEATURED_LANGUAGES = [
-  'en', 'en-simple', 'es', 'fr', 'de', 'pt', 'ru', 'zh', 'ja', 'ar', 'hi', 'it', 'nl', 'pl', 'uk', 'sv', 'ko', 'vi',
-  'id', 'tr', 'fa', 'he',
-];
+const ENGLISH = new Set(['en', 'en-simple']);
 
 const ACTIVE = new Set(['pending', 'downloading', 'paused']);
 
 export type WikipediaLanguageGroup = { language: string; languageName: string; archives: WikipediaArchive[] };
+
+function englishRank(language: string): number {
+  if (language === 'en') return 0;
+  return ENGLISH.has(language) ? 1 : 2;
+}
 
 function variantOrder(variant: string): number {
   if (variant === 'top') return 0;
@@ -15,19 +17,21 @@ function variantOrder(variant: string): number {
   return 2;
 }
 
-/** Installed archives plus a short featured list, or every match for a search. */
-export function selectWikipediaArchives(archives: readonly WikipediaArchive[], query: string): WikipediaArchive[] {
+/** English and installed archives, every language once asked for, or every match for a search. */
+export function selectWikipediaArchives(
+  archives: readonly WikipediaArchive[], query: string, otherLanguages = false,
+): WikipediaArchive[] {
   const needle = query.trim().toLowerCase();
   if (!needle) {
-    const featured = new Set(FEATURED_LANGUAGES);
-    return archives.filter((archive) => archive.installed != null || featured.has(archive.language));
+    if (otherLanguages) return [...archives];
+    return archives.filter((archive) => archive.installed != null || ENGLISH.has(archive.language));
   }
   return archives.filter((archive) => [
     archive.language, archive.language_name, archive.language_code, archive.title, archive.summary, archive.variant_label,
   ].some((value) => value.toLowerCase().includes(needle)));
 }
 
-/** Group by the filename language code, with Top articles ahead of Complete. */
+/** Group by the filename language code, English first, with Top articles ahead of Complete. */
 export function groupWikipediaArchives(archives: readonly WikipediaArchive[]): WikipediaLanguageGroup[] {
   const groups = new Map<string, WikipediaLanguageGroup>();
   for (const archive of archives) {
@@ -39,7 +43,7 @@ export function groupWikipediaArchives(archives: readonly WikipediaArchive[]): W
     group.archives.sort((left, right) => variantOrder(left.variant) - variantOrder(right.variant));
   }
   return [...groups.values()].sort((left, right) =>
-    left.languageName.localeCompare(right.languageName) || left.language.localeCompare(right.language));
+    englishRank(left.language) - englishRank(right.language) || left.languageName.localeCompare(right.languageName) || left.language.localeCompare(right.language));
 }
 
 export function articleCount(count: number): string | null {
@@ -66,9 +70,10 @@ export function kiwixSourceLabel(source: KiwixSource): string {
   return source.language === 'en' ? name : `${name} · ${source.language_name}`;
 }
 
-/** Installed sources plus the English ones, or every match for a search. */
-export function selectKiwixSources(sources: readonly KiwixSource[], query: string): KiwixSource[] {
+/** English and installed sources, every language once asked for, or every match for a search. */
+export function selectKiwixSources(sources: readonly KiwixSource[], query: string, otherLanguages = false): KiwixSource[] {
   const needle = query.trim().toLowerCase();
+  if (!needle && otherLanguages) return [...sources];
   if (!needle) return sources.filter((source) => source.installed != null || source.language === 'en');
   return sources.filter((source) => [
     source.id, source.title, source.family_label, source.language, source.language_name, source.summary, source.category,
@@ -83,7 +88,9 @@ export function groupKiwixSources(
     key: category.key,
     label: category.label,
     sources: sources.filter((source) => source.category === category.key).sort((left, right) =>
-      left.family_label.localeCompare(right.family_label) || kiwixSourceLabel(left).localeCompare(kiwixSourceLabel(right))),
+      left.family_label.localeCompare(right.family_label)
+      || Number(left.language !== 'en') - Number(right.language !== 'en')
+      || kiwixSourceLabel(left).localeCompare(kiwixSourceLabel(right))),
   })).filter((group) => group.sources.length > 0);
 }
 

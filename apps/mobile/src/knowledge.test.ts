@@ -13,21 +13,22 @@ function archive(patch: Partial<WikipediaArchive> & Pick<WikipediaArchive, 'id' 
   };
 }
 
-test('an empty search keeps installed archives and the featured languages', () => {
+test('an empty search keeps English and installed archives until other languages are asked for', () => {
   const ady = archive({ id: 'wikipedia_ady_all', language: 'ady', language_name: 'Adyghe', variant: 'all', installed: {
     bytes: 1, filename: 'wikipedia_ady_all_nopic_2026-11.zim', snapshot: '2026-11', sha256: 'abc', installed_at: 'now',
   } });
-  const selected = selectWikipediaArchives([
+  const all = [
     archive({ id: 'wikipedia_en_top', language: 'en', language_name: 'English', variant: 'top' }),
     archive({ id: 'wikipedia_en_all', language: 'en', language_name: 'English', variant: 'all' }),
     archive({ id: 'wikipedia_ja_all', language: 'ja', language_name: 'Japanese', variant: 'all' }),
     ady,
     archive({ id: 'wikipedia_ko_top', language: 'ko', language_name: 'Korean', variant: 'top' }),
-  ], '');
-  assert.deepEqual(selected.map(({ id }) => id), [
-    'wikipedia_en_top', 'wikipedia_en_all', 'wikipedia_ja_all', 'wikipedia_ady_all', 'wikipedia_ko_top',
-  ]);
-  assert.deepEqual(groupWikipediaArchives(selected).map((group) => group.language), ['ady', 'en', 'ja', 'ko']);
+  ];
+  const selected = selectWikipediaArchives(all, '');
+  assert.deepEqual(selected.map(({ id }) => id), ['wikipedia_en_top', 'wikipedia_en_all', 'wikipedia_ady_all']);
+  assert.deepEqual(groupWikipediaArchives(selected).map((group) => group.language), ['en', 'ady']);
+  assert.deepEqual(groupWikipediaArchives(selectWikipediaArchives(all, '', true)).map((group) => group.language),
+    ['en', 'ady', 'ja', 'ko']);
   assert.deepEqual(groupWikipediaArchives(selected).find((group) => group.language === 'en')?.archives.map(({ variant }) => variant),
     ['top', 'all']);
 });
@@ -66,6 +67,7 @@ test('Kiwix sources show English and installed ones, grouped by category in host
   ];
   const categories = [{ key: 'general', label: 'General' }, { key: 'technical', label: 'Technical' }, { key: 'legal', label: 'Legal' }];
   assert.deepEqual(selectKiwixSources(sources, '').map(({ id }) => id), ['wiktionary_en_all', 'law.stackexchange.com_en_all']);
+  assert.equal(selectKiwixSources(sources, '', true).length, sources.length);
   assert.deepEqual(selectKiwixSources(sources, 'french').map(({ id }) => id), ['wiktionary_fr_all']);
   assert.deepEqual(groupKiwixSources(categories, sources).map((group) => [group.label, group.sources.length]), [['General', 2], ['Legal', 1]]);
   assert.equal(kiwixSourceLabel(sources[1]!), 'Wiktionary · French');
