@@ -284,7 +284,7 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
       <Text style={styles.topTitle}>Models on this device</Text>
     </View>
     <ScrollView ref={scroll} contentContainerStyle={[styles.panel, keyboard > 0 && { paddingBottom: keyboard }]} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
-      {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
+      {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
       <Text style={styles.listMeta}>{formatBytes(free)} free on this device
         {budget ? `  ·  about ${formatBytes(budget)} of memory for a model` : ''}</Text>
 
@@ -319,7 +319,7 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
         {available.length > 1
           ? <View style={styles.row}>{available.map((item) => chip(formatNames[item], item === format, () => setFormat(item)))}</View> : null}
         <View style={styles.row}>{sorts.map((item) => chip(sortNames[item], item === sort, () => setSort(item)))}</View>
-        {searchError ? <Text accessibilityRole="alert" style={styles.error}>{searchError}</Text> : null}
+        {searchError ? <Text selectable accessibilityRole="alert" style={styles.error}>{searchError}</Text> : null}
         {!text ? <Text style={styles.listMeta}>Only models this device can run are listed: {available.map((item) => formatNames[item]).join(', ')}.</Text>
           : searching && listed.length === 0 ? <Text style={styles.listMeta}>Searching…</Text>
           : listed.length === 0 && !searchError ? <Text style={styles.emptyText}>No models this device can run match “{text}”.</Text> : null}

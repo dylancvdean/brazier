@@ -2,13 +2,13 @@ import { fetch } from 'expo/fetch';
 import { Agent, AgentUnavailable } from './Agent.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { withReconnect } from './reconnect.ts';
-import { Alert, AppState, BackHandler, ScrollView, Text, useColorScheme, View } from 'react-native';
+import { Alert, AppState, BackHandler, ScrollView, Share, Text, useColorScheme, View } from 'react-native';
 import { daemonClient, DaemonError, UnreachableError, type Credential, type Host } from './api.ts';
 import { Chat } from './Chat.tsx';
 import { hostGenerator } from './blobFiles.ts';
 import { Generate } from './Generate.tsx';
 import { defaultPreferences, DEVICE_ID, hostId, renameHost, selectHost, type Preferences } from './hosts.ts';
-import { deviceBackend, deviceEngine, deviceGenerator } from './local/device.ts';
+import { deviceBackend, deviceEngine, deviceGenerator, interruptedLoadReport } from './local/device.ts';
 import { Knowledge } from './Knowledge.tsx';
 import { Licenses } from './Licenses.tsx';
 import { Models } from './Models.tsx';
@@ -29,6 +29,17 @@ export function App() {
   const system = useColorScheme();
   const [preferences, setPreferences] = useState<Preferences>(defaultPreferences);
   useEffect(() => { void loadPreferences().then(setPreferences); }, []);
+  // A model load that closed the app last time left a note; offer it once as a report.
+  useEffect(() => {
+    void interruptedLoadReport().then((report) => {
+      if (!report) return;
+      Alert.alert(`Brazier closed while loading ${report.model}`,
+        'The model may need more memory than this device can give it. You can send the details as a bug report.', [
+          { text: 'Share report', onPress: () => void Share.share({ message: report.text }).catch(() => undefined) },
+          { text: 'OK', style: 'cancel' },
+        ]);
+    }).catch(() => undefined);
+  }, []);
   const palette = useMemo(() => resolvePalette(preferences.theme, system), [preferences.theme, system]);
 
   return <ThemeContext.Provider value={palette}>

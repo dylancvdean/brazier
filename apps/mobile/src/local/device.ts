@@ -13,6 +13,7 @@ import {
 import { IMAGE_WORKING, memoryWarning, type DeviceMemory } from './memory.ts';
 import { addInstalled, installedFrom, modelId, parseInstalled, removeInstalled, type InstalledModel } from './models.ts';
 import { LOCAL_TOOLS, runLocalTool, toolDefinitions, type ToolFetch } from './tools.ts';
+import { loadReport, takeInterruptedLoad, traceLoad, type TraceStore } from './loadTrace.ts';
 import { appMemoryLimit, appleRuntime, llamaContextBytes, llamaRuntime, mlxRuntime, sdcppRuntime } from './runtimes.ts';
 
 // Everything "This device" keeps lives under one directory in the app's documents.
@@ -63,17 +64,75 @@ function changeInstalled(change: (models: InstalledModel[]) => InstalledModel[])
 
 const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
+// Written in one step, unlike `textFiles`: it is rewritten for every log line of a load.
+const loadNote: TraceStore = {
+  read() {
+    const file = new File(root(), 'loading.json');
+    return file.exists ? file.textSync() : null;
+  },
+  write(text) {
+    const file = new File(root(), 'loading.json');
+    if (!file.exists) file.create({ intermediates: true });
+    file.write(text);
+  },
+  remove() {
+    const file = new File(root(), 'loading.json');
+    if (file.exists) file.delete();
+  },
+};
+
+/** Sends llama.cpp's own log to `log` until the returned function is called. Nothing when the build cannot. */
+async function llamaLog(log: (line: string) => void): Promise<() => void> {
+  try {
+    const { addNativeLogListener, toggleNativeLog } = await import('llama.rn');
+    await toggleNativeLog(true);
+    const listener = addNativeLogListener((_level, text) => log(text));
+    return () => { listener.remove(); void toggleNativeLog(false).catch(() => undefined); };
+  } catch {
+    return () => undefined;
+  }
+}
+
+/** The runtime with each load of a downloaded model leaving a note that says so if the app does not survive it. */
+function traced<R extends { id: RuntimeId; load(model: InstalledModel | null, signal?: AbortSignal): Promise<void> }>(runtime: R): R {
+  return {
+    ...runtime,
+    load: (model, signal) => !model ? runtime.load(model, signal) : traceLoad(loadNote,
+      { model: model.name, runtime: runtime.id, size: model.size, startedAt: Date.now() }, async (log) => {
+        const stop = runtime.id === 'llama.cpp' ? await llamaLog(log) : () => undefined;
+        try {
+          await runtime.load(model, signal);
+        } finally {
+          stop();
+        }
+      }),
+  };
+}
+
+/** A report of the model load the app closed during last time, or null. It is given once. */
+export async function interruptedLoadReport(): Promise<{ model: string; text: string } | null> {
+  const trace = takeInterruptedLoad(loadNote);
+  if (!trace) return null;
+  return {
+    model: trace.model,
+    text: loadReport(trace, {
+      model: Device.modelId ?? Device.modelName ?? 'unknown', system: `${Device.osName ?? ''} ${Device.osVersion ?? ''}`.trim(),
+      totalMemory: Device.totalMemory, memoryLimit: await appMemoryLimit(),
+    }),
+  };
+}
+
 export const runtimes: readonly Runtime[] = [
-  llamaRuntime((model) => filePath(new File(modelDirectory(model.id), model.entry))),
+  traced(llamaRuntime((model) => filePath(new File(modelDirectory(model.id), model.entry)))),
   appleRuntime(),
-  mlxRuntime((model) => filePath(modelDirectory(model.id))),
+  traced(mlxRuntime((model) => filePath(modelDirectory(model.id)))),
 ];
 
 const chatEngine = localEngine(runtimes, installedModels, {
   definitions: toolDefinitions,
   run: (name, args, signal) => runLocalTool(name, args, { fetch: fetch as unknown as ToolFetch }, signal),
 });
-const imageRuntime = sdcppRuntime((model) => filePath(new File(modelDirectory(model.id), model.entry)));
+const imageRuntime = traced(sdcppRuntime((model) => filePath(new File(modelDirectory(model.id), model.entry))));
 
 // Generated images are kept under their hash, like a host's blobs, so history entries have the same shape.
 const imagesRoot = () => {

@@ -92,7 +92,7 @@ export function Conversations({ api, conversations, selectedId, disabled, loadin
     </View> : null}
     <ScrollView style={styles.flex} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {loading || searching ? <ActivityIndicator style={{ padding: 8 }} color={palette.accent} /> : null}
-      {error && !menu ? <Text accessibilityRole="alert" style={[styles.error, { margin: 18 }]}>{error}</Text> : null}
+      {error && !menu ? <Text selectable accessibilityRole="alert" style={[styles.error, { margin: 18 }]}>{error}</Text> : null}
       {!listed.length && !loading && !searching ? <Text style={[styles.listMeta, { padding: 18 }]}>
         {words ? 'No conversation matches.' : 'No saved conversations yet.'}</Text> : null}
       {listed.map((chat) => {
@@ -121,7 +121,7 @@ export function Conversations({ api, conversations, selectedId, disabled, loadin
               </>}
               {working ? <ActivityIndicator color={palette.muted} /> : null}
             </View>
-            {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
+            {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
           </View> : null}
         </View>;
       })}

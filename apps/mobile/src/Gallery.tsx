@@ -117,7 +117,7 @@ export function Gallery({ source, history, label, emptyText, reuseDisabled, onRe
           <Text selectable style={styles.body}>{open.modelId ? label(open.modelId) : 'Unknown'}</Text>
           <Text style={styles.label}>Settings</Text>
           <Text selectable style={styles.body}>{entryDetails(open) || 'Not recorded'}</Text>
-          {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
+          {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
           <View style={styles.row}>
             <Action label="Reuse settings" quiet disabled={reuseDisabled || !open.prompt}
               onPress={() => { onReuse(open); setOpenId(null); }} />

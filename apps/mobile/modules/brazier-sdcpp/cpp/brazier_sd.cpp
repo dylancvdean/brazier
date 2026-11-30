@@ -3,6 +3,7 @@
 #include "stable-diffusion.h"
 
 #include <atomic>
+#include <deque>
 #include <stdexcept>
 
 // From ggml.h, which the library's public headers do not include.
@@ -17,6 +18,10 @@ namespace {
 
 std::mutex log_mutex;
 std::string last_log_error;
+// The warnings and errors that led up to a failure: the last error alone often
+// names only the step that failed, not why (memory figures are logged as warnings).
+std::deque<std::string> recent_log;
+constexpr size_t recent_log_limit = 8;
 // The library turns most exceptions into a failed status itself, so the hook
 // also records that it fired.
 std::atomic<bool> assertion_hit{false};
@@ -38,12 +43,16 @@ void install_hooks() {
         sd_set_log_callback(
             [](sd_log_level_t level, const char* text, void*) {
                 // Errors logged after the assertion only repeat it.
-                if (level != SD_LOG_ERROR || !text || assertion_hit) return;
-                std::lock_guard<std::mutex> lock(log_mutex);
-                last_log_error = text;
-                while (!last_log_error.empty() && (last_log_error.back() == '\n' || last_log_error.back() == '\r')) {
-                    last_log_error.pop_back();
+                if ((level != SD_LOG_ERROR && level != SD_LOG_WARN) || !text || assertion_hit) return;
+                std::string line = text;
+                while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+                    line.pop_back();
                 }
+                if (line.empty()) return;
+                std::lock_guard<std::mutex> lock(log_mutex);
+                if (level == SD_LOG_ERROR) last_log_error = line;
+                recent_log.push_back(std::move(line));
+                if (recent_log.size() > recent_log_limit) recent_log.pop_front();
             },
             nullptr);
     });
@@ -53,6 +62,16 @@ void clear_log_error() {
     assertion_hit = false;
     std::lock_guard<std::mutex> lock(log_mutex);
     last_log_error.clear();
+    recent_log.clear();
+}
+
+// The earlier log lines, for the end of an error message. Call with log_mutex held.
+std::string log_tail() {
+    std::string tail;
+    for (const auto& line : recent_log) {
+        if (line != last_log_error) tail += "\n" + line;
+    }
+    return tail.empty() ? tail : "\nLog:" + tail;
 }
 
 // The library's assertions only name a source line; the error it logged just
@@ -60,7 +79,7 @@ void clear_log_error() {
 std::string assertion_error(const std::string& assertion) {
     std::lock_guard<std::mutex> lock(log_mutex);
     std::string reason = last_log_error.empty() ? assertion : last_log_error + " (" + assertion + ")";
-    return "The image model stopped with an internal error: " + reason;
+    return "The image model stopped with an internal error: " + reason + log_tail();
 }
 
 std::string last_error(const char* fallback) {
@@ -76,7 +95,7 @@ std::string generation_error() {
         last_log_error.find(error) == std::string::npos) {
         error += " (" + last_log_error + ")";
     }
-    return error;
+    return error + log_tail();
 }
 
 struct Options {
