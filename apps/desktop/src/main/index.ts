@@ -1645,7 +1645,7 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
     if (profiles.current().id !== active.profile.id) throw new Error('The selected connection changed. Try again.')
     return { hostName: active.daemon.daemon?.display_name ?? active.profile.name, ...verified }
   })
-  handleTrusted('brazier:connection-profiles:local-pairing-origin', async () => {
+  const localOrigin = async (network: 'lan' | 'tailscale'): Promise<string | null> => {
     if (profiles.current().kind !== 'local') return null
     try {
       const ready = await readyConnection()
@@ -1653,12 +1653,16 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
       // Before the first invite the daemon may be on an ephemeral loopback
       // port; pairing reopens it on the configured one.
       return localPairingOrigin(
-        daemonLaunch(settings).remote ? ready.address : `http://127.0.0.1:${settings.port}`
+        daemonLaunch(settings).remote ? ready.address : `http://127.0.0.1:${settings.port}`,
+        undefined,
+        network
       )
     } catch {
       return null
     }
-  })
+  }
+  handleTrusted('brazier:connection-profiles:local-pairing-origin', () => localOrigin('lan'))
+  handleTrusted('brazier:connection-profiles:tailscale-pairing-origin', () => localOrigin('tailscale'))
   handleTrusted('brazier:connection-profiles:list', () => profiles.list())
   handleTrusted('brazier:connection-profiles:current', () => profiles.current())
   const revokeComputerUseBeforeSwitch = async (): Promise<void> => {

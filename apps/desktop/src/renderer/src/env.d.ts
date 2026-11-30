@@ -107,6 +107,7 @@ declare global {
       previewPairing(origin: string, id: string, code: string): Promise<PairingPreview>
       verifyPairingOrigin(origin: string): Promise<VerifiedPairingOrigin>
       localPairingOrigin(): Promise<string | null>
+      tailscalePairingOrigin(): Promise<string | null>
       selectConnectionProfile(id: string): Promise<BrazierConnectionProfileSummary>
       deleteConnectionProfile(id: string): Promise<boolean>
       onConnectionProfileChanged(

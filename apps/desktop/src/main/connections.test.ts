@@ -16,6 +16,7 @@ import {
   claimPairingCredential,
   fetchDaemonInfo,
   localNetworkAddress,
+  tailscaleAddress,
   localPairingOrigin,
   normalizeDaemonBaseUrl,
   normalizePairingDaemonBaseUrl,
@@ -999,6 +1000,21 @@ describe('local pairing origin', () => {
     expect(localNetworkAddress(interfaces)).toBe('192.168.1.23')
     expect(localNetworkAddress({ docker0: [entry('172.17.0.1')] })).toBe('172.17.0.1')
     expect(localPairingOrigin('http://127.0.0.1', interfaces)).toBe('https://192.168.1.23:80')
+  })
+
+  it('finds the Tailscale address only on a tunnel interface in the 100.64/10 range', () => {
+    const interfaces = {
+      wlan0: [entry('192.168.1.23')],
+      tailscale0: [entry('fe80::1', false, 'IPv6'), entry('100.101.102.103')]
+    }
+    expect(tailscaleAddress(interfaces)).toBe('100.101.102.103')
+    expect(localPairingOrigin('http://127.0.0.1:7614', interfaces, 'tailscale')).toBe('https://100.101.102.103:7614')
+    expect(localPairingOrigin('http://127.0.0.1:7614', interfaces)).toBe('https://192.168.1.23:7614')
+    expect(tailscaleAddress({ utun4: [entry('100.64.0.9')] })).toBe('100.64.0.9')
+    expect(tailscaleAddress({ utun4: [entry('10.8.0.2')], wlan0: [entry('100.70.1.1')] })).toBeNull()
+    expect(tailscaleAddress({ tun0: [entry('100.64.1.2')] })).toBeNull()
+    expect(tailscaleAddress({ utun2: [entry('100.64.1.2')], Tailscale: [entry('100.90.1.1')] })).toBe('100.90.1.1')
+    expect(localPairingOrigin('http://127.0.0.1:7614', { wlan0: [entry('192.168.1.23')] }, 'tailscale')).toBeNull()
   })
 
   it('returns null without a non-loopback IPv4 address', () => {

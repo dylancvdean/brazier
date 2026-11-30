@@ -71,6 +71,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
   const [pairingPreviewReachable, setPairingPreviewReachable] = useState(true)
   const [inviteOrigin, setInviteOrigin] = useState<string | null>(null)
   const [localOrigin, setLocalOrigin] = useState<string | null>(null)
+  const [tailscaleOrigin, setTailscaleOrigin] = useState<string | null>(null)
   const [pairingCopied, setPairingCopied] = useState(false)
   const [review, setReview] = useState<{
     draft: RemoteProfileDraft
@@ -106,12 +107,16 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
   useEffect(() => {
     if (current?.kind !== 'local') {
       setLocalOrigin(null)
+      setTailscaleOrigin(null)
       return
     }
     let cancelled = false
     void window.brazier.localPairingOrigin()
       .then((origin) => { if (!cancelled) setLocalOrigin(origin) })
       .catch(() => { if (!cancelled) setLocalOrigin(null) })
+    void window.brazier.tailscalePairingOrigin()
+      .then((origin) => { if (!cancelled) setTailscaleOrigin(origin) })
+      .catch(() => { if (!cancelled) setTailscaleOrigin(null) })
     return () => { cancelled = true }
   }, [current?.id, current?.kind])
 
@@ -687,6 +692,14 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
               Use the address the other device can reach through your HTTPS proxy or private network.
               {localOrigin ? ' Leave blank to use this computer’s local network address.' : null}
             </small>
+            {tailscaleOrigin && originInput.trim() !== tailscaleOrigin ? (
+              <button type="button" className="secondary-action" onClick={() => setInviteOrigin(tailscaleOrigin)}>
+                Use Tailscale address ({tailscaleOrigin})
+              </button>
+            ) : null}
+            {tailscaleOrigin && originInput.trim() === tailscaleOrigin ? (
+              <small>The other device must be signed in to the same tailnet. This address also works at home.</small>
+            ) : null}
           </label>
           <label>
             <span>Client name</span>
