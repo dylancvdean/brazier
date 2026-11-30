@@ -4,7 +4,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
@@ -45,7 +45,7 @@ use crate::{
     hf_auth, knowledge, llama, mcp, media, model_bindings, model_settings, models_store,
     progress::ProgressEvent,
     recommendations, remote, runtimes, sdcpp, sdcpp_arch, sdcpp_catalog, streaming_asr, support,
-    tool_registry, toolchain_hints,
+    tool_registry, toolchain_hints, turns,
     types::{
         ChatCompletionRequest, CreateConversation, CreateMessage, OpenAiMessage, ResponsesRequest,
         text_from_content,
@@ -313,6 +313,11 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         .route(
             "/api/v1/conversations/import",
             post(import_conversation).layer(DefaultBodyLimit::max(CONVERSATION_IMPORT_MAX_BYTES)),
+        )
+        .route("/api/v1/conversations/{id}/turn", get(conversation_turn))
+        .route(
+            "/api/v1/conversations/{id}/turn/cancel",
+            post(cancel_conversation_turn),
         )
         .route(
             "/api/v1/conversations/{id}/runs",
@@ -5352,9 +5357,26 @@ fn generation_model_bytes(data_dir: &std::path::Path, model_id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Runs a job to completion whether or not the client that asked for it stays
+/// connected: a phone that is backgrounded mid-generation drops its request,
+/// and the result must still reach the host's history. Stopping a job is
+/// explicit (`/api/v1/generate/cancel`).
+async fn detached<T: Send + 'static>(
+    job: impl std::future::Future<Output = ApiResult<T>> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::spawn(job).await.map_err(ApiError::internal)?
+}
+
 async fn generate_image(
     State(state): State<AppState>,
     Json(request): Json<GenerateImageApiRequest>,
+) -> ApiResult<Json<Value>> {
+    detached(generate_image_job(state, request)).await
+}
+
+async fn generate_image_job(
+    state: AppState,
+    request: GenerateImageApiRequest,
 ) -> ApiResult<Json<Value>> {
     let settings = state.runtime.settings().await;
     let model_id = request
@@ -5496,7 +5518,14 @@ async fn delete_generation_history(
 /// Polled by the interface so a job a model started is visible while it runs —
 /// prompt, conditioning image, and how long it has been going — rather than
 /// only when it finally produces something.
-async fn active_generation() -> Json<Value> {
+///
+/// With `wait`, the answer is held until nothing is running or that many
+/// seconds pass, so a client can leave one request open for the whole job.
+async fn active_generation(Query(query): Query<TurnQuery>) -> Json<Value> {
+    let deadline = Instant::now() + Duration::from_secs(query.wait.unwrap_or(0).min(MAX_WAIT_SECS));
+    while sdcpp::active_generation().is_some() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     Json(json!({ "active": sdcpp::active_generation() }))
 }
 
@@ -5508,6 +5537,13 @@ async fn cancel_generation() -> Json<Value> {
 async fn generate_video(
     State(state): State<AppState>,
     Json(request): Json<GenerateVideoApiRequest>,
+) -> ApiResult<Json<Value>> {
+    detached(generate_video_job(state, request)).await
+}
+
+async fn generate_video_job(
+    state: AppState,
+    request: GenerateVideoApiRequest,
 ) -> ApiResult<Json<Value>> {
     let settings = state.runtime.settings().await;
     let model_id = request
@@ -8041,11 +8077,33 @@ async fn chat_completions(
     }
 
     let model = request.model.clone();
-    let mut token_rx = state
+    let persisted = match persisted_turn(&headers) {
+        Some((conversation_id, parent_id)) => {
+            if conversation_is_incognito(&state, &conversation_id).await? {
+                return Err(ApiError::bad_request(
+                    "incognito conversations are ephemeral and cannot store messages",
+                ));
+            }
+            let running = turns::begin(&conversation_id).ok_or_else(|| {
+                ApiError::conflict("This conversation already has a reply in progress.")
+            })?;
+            Some(PersistedTurn {
+                state: state.clone(),
+                running,
+                conversation_id,
+                parent_id,
+                model: model.clone(),
+            })
+        }
+        None => None,
+    };
+    let source = state
         .runtime
         .generate_stream(&request)
         .await
         .map_err(ApiError::from_anyhow)?;
+    let saved_turn = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let mut token_rx = relay_turn(source, persisted, Arc::clone(&saved_turn));
     let events = stream! {
         // Set once a terminal finish_reason has been sent, so the closing chunk
         // does not overwrite `tool_calls` with `stop`. Clients that map the last
@@ -8201,6 +8259,25 @@ async fn chat_completions(
                 }
                 Ok(StreamEvent::End) => {
                     saw_end = true;
+                    let saved = saved_turn
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
+                    if let Some(saved) = saved {
+                        // The host stored the turn; the client must not store it again.
+                        let chunk = json!({
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": null
+                            }],
+                            "brazier": { "saved_messages": saved }
+                        });
+                        yield Ok::<Event, Infallible>(Event::default().data(chunk.to_string()));
+                    }
                     break;
                 }
                 Err(error) => {
@@ -8261,6 +8338,248 @@ async fn chat_completions(
     Ok(Sse::new(events)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
         .into_response())
+}
+
+/// A chat turn the host stores itself, so the reply is kept when the client
+/// that asked for it goes away mid-stream.
+struct PersistedTurn {
+    state: AppState,
+    running: turns::Running,
+    conversation_id: String,
+    parent_id: Option<String>,
+    model: String,
+}
+
+/// The conversation (and the message the reply follows) a client asked the
+/// host to save this turn into.
+fn persisted_turn(headers: &HeaderMap) -> Option<(String, Option<String>)> {
+    let text = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    Some((
+        text("x-brazier-conversation")?,
+        text("x-brazier-parent-message"),
+    ))
+}
+
+/// Passes the model's stream on to the client. With `persisted`, the turn no
+/// longer depends on that client: it runs to the end, is stored, and stops
+/// early only when asked to through the turn registry.
+fn relay_turn(
+    mut source: mpsc::Receiver<anyhow::Result<StreamEvent>>,
+    persisted: Option<PersistedTurn>,
+    saved_turn: Arc<std::sync::Mutex<Option<Value>>>,
+) -> mpsc::UnboundedReceiver<anyhow::Result<StreamEvent>> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let Some(turn) = persisted else {
+            while let Some(item) = source.recv().await {
+                if tx.send(item).is_err() {
+                    break;
+                }
+            }
+            return;
+        };
+        let mut transcript = Vec::new();
+        let mut answer = String::new();
+        let mut media = Vec::new();
+        let mut client_tools = false;
+        loop {
+            let item = tokio::select! {
+                () = turn.running.cancelled() => break,
+                item = source.recv() => item,
+            };
+            let Some(item) = item else { break };
+            let ended = match &item {
+                Ok(StreamEvent::Content(text)) => {
+                    answer.push_str(text);
+                    false
+                }
+                Ok(StreamEvent::TranscriptMessage(message)) => {
+                    // Text written before a tool round is kept with that round.
+                    if message.role == "assistant" {
+                        answer.clear();
+                    }
+                    transcript.push(message.clone());
+                    false
+                }
+                Ok(StreamEvent::Tool(invocation)) => {
+                    for blob in &invocation.media {
+                        media.push((invocation.call_id.clone(), blob.clone()));
+                    }
+                    false
+                }
+                Ok(StreamEvent::ClientToolCalls(_)) => {
+                    client_tools = true;
+                    false
+                }
+                Ok(StreamEvent::End) => true,
+                Ok(_) => false,
+                Err(_) => {
+                    let _ = tx.send(item);
+                    break;
+                }
+            };
+            if ended {
+                // A turn that hands tool calls back to the client is not complete.
+                if !client_tools {
+                    let saved = save_turn(&turn, transcript, answer, media).await;
+                    *saved_turn
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(json!(saved));
+                }
+                let _ = tx.send(item);
+                break;
+            }
+            // The client may be gone; the turn carries on without it.
+            let _ = tx.send(item);
+        }
+    });
+    rx
+}
+
+/// Stores a finished turn the way the clients do: each tool round, then the
+/// answer, then the media the tools made. Returns what was stored.
+async fn save_turn(
+    turn: &PersistedTurn,
+    transcript: Vec<OpenAiMessage>,
+    answer: String,
+    media: Vec<(String, brazier_runtime::tools::ToolMedia)>,
+) -> Vec<Value> {
+    let mut saved = Vec::new();
+    let mut parent = turn.parent_id.clone();
+    let mut drafts = Vec::new();
+    for message in transcript {
+        let role = match message.role.as_str() {
+            "assistant" => brazier_protocol::types::Role::Assistant,
+            "tool" => brazier_protocol::types::Role::Tool,
+            "user" => brazier_protocol::types::Role::User,
+            "system" => brazier_protocol::types::Role::System,
+            _ => continue,
+        };
+        let assistant = matches!(role, brazier_protocol::types::Role::Assistant);
+        drafts.push(CreateMessage {
+            parent_id: None,
+            role,
+            content: if message.content.is_null() {
+                json!("")
+            } else {
+                message.content
+            },
+            model: assistant.then(|| turn.model.clone()),
+            tool_calls: message.tool_calls,
+            tool_call_id: message.tool_call_id,
+            source: None,
+            correlation_id: None,
+            status: None,
+            metadata: None,
+        });
+    }
+    if !answer.trim().is_empty() {
+        drafts.push(CreateMessage {
+            parent_id: None,
+            role: brazier_protocol::types::Role::Assistant,
+            content: json!(answer),
+            model: Some(turn.model.clone()),
+            tool_calls: None,
+            tool_call_id: None,
+            source: None,
+            correlation_id: None,
+            status: None,
+            metadata: None,
+        });
+    }
+    let mut seen = std::collections::HashSet::new();
+    let blobs: Vec<Value> = media
+        .into_iter()
+        .filter(|(_, blob)| seen.insert((blob.sha256.clone(), blob.mime_type.clone())))
+        .enumerate()
+        .map(|(index, (call_id, blob))| {
+            let name = blob.name.clone().unwrap_or_else(|| {
+                if blob.mime_type == "application/pdf" {
+                    format!("document-{}.pdf", index + 1)
+                } else if blob.mime_type.starts_with("video/") {
+                    format!("generated-video-{}.mp4", index + 1)
+                } else {
+                    format!("generated-image-{}.png", index + 1)
+                }
+            });
+            json!({
+                "type": "brazier_blob",
+                "brazier_blob": {
+                    "sha256": blob.sha256,
+                    "mime_type": blob.mime_type,
+                    "call_id": call_id,
+                    "name": name,
+                },
+            })
+        })
+        .collect();
+    if !blobs.is_empty() {
+        drafts.push(CreateMessage {
+            parent_id: None,
+            role: brazier_protocol::types::Role::Assistant,
+            content: Value::Array(blobs),
+            model: Some(turn.model.clone()),
+            tool_calls: None,
+            tool_call_id: None,
+            source: Some("assistant_chat".to_owned()),
+            correlation_id: None,
+            status: None,
+            metadata: Some(json!({ "generated_media_display": true })),
+        });
+    }
+    for mut draft in drafts {
+        draft.parent_id = parent.clone();
+        if let Err(error) = register_message_blobs(&turn.state, &draft.content).await {
+            tracing::warn!(error = %error, "could not index the media of a saved turn");
+        }
+        match turn
+            .state
+            .db
+            .create_message(&turn.conversation_id, draft)
+            .await
+        {
+            Ok(message) => {
+                parent = Some(message.id.clone());
+                saved.push(json!(message));
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "could not save a chat turn");
+                break;
+            }
+        }
+    }
+    saved
+}
+
+/// The longest a client may hold a request open waiting for a job.
+const MAX_WAIT_SECS: u64 = 3600;
+
+#[derive(Debug, Deserialize)]
+struct TurnQuery {
+    /// Seconds to hold the request while the turn is running.
+    #[serde(default)]
+    wait: Option<u64>,
+}
+
+/// Whether the host is still working on a reply it will save to this
+/// conversation. With `wait`, answers when the turn ends or the time is up.
+async fn conversation_turn(Path(id): Path<String>, Query(query): Query<TurnQuery>) -> Json<Value> {
+    let active = match query.wait {
+        Some(seconds) => turns::wait(&id, Duration::from_secs(seconds.min(MAX_WAIT_SECS))).await,
+        None => turns::active(&id),
+    };
+    Json(json!({ "active": active }))
+}
+
+async fn cancel_conversation_turn(Path(id): Path<String>) -> Json<Value> {
+    Json(json!({ "cancelled": turns::cancel(&id) }))
 }
 
 fn responses_input_to_messages(input: &Value) -> Vec<OpenAiMessage> {
@@ -10511,6 +10830,153 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{parsed}");
         assert_eq!(parsed["actions"][0]["type"], "visit_url");
+    }
+
+    #[tokio::test]
+    async fn a_generation_finishes_after_the_request_that_started_it_is_dropped() {
+        let (finished, result) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let request = tokio::spawn(detached(async move {
+            let _ = held.await;
+            let _ = finished.send(());
+            Ok(())
+        }));
+        tokio::task::yield_now().await;
+        // What the server does to a handler whose client disconnected.
+        request.abort();
+        let _ = request.await;
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), result)
+            .await
+            .expect("the job outlives its request")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_turn_named_for_a_conversation_is_saved_after_its_client_leaves() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let conversation = state.db.create_conversation("Away").await.unwrap();
+        let user = state
+            .db
+            .create_message(
+                &conversation.id,
+                CreateMessage {
+                    parent_id: None,
+                    role: brazier_protocol::types::Role::User,
+                    content: json!("What is the capital of France?"),
+                    model: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    source: None,
+                    correlation_id: None,
+                    status: None,
+                    metadata: None,
+                },
+            )
+            .await
+            .unwrap();
+        let message =
+            |role: &str, content: Value, calls: Option<Value>, call: Option<&str>| OpenAiMessage {
+                role: role.to_owned(),
+                content,
+                tool_calls: calls,
+                tool_call_id: call.map(str::to_owned),
+                reasoning_content: None,
+            };
+        let turn = |parent: &str| PersistedTurn {
+            state: state.clone(),
+            running: turns::begin(&conversation.id).expect("no other turn"),
+            conversation_id: conversation.id.clone(),
+            parent_id: Some(parent.to_owned()),
+            model: "test-model".to_owned(),
+        };
+        let slot = || Arc::new(std::sync::Mutex::new(None::<Value>));
+
+        // The client drops its end at once; the turn must still be stored.
+        let (tx, source) = mpsc::channel(8);
+        drop(relay_turn(source, Some(turn(&user.id)), slot()));
+        let calls = json!([{ "id": "call-1", "type": "function",
+            "function": { "name": "web_search", "arguments": "{}" } }]);
+        for event in [
+            StreamEvent::Content("Let me look.".to_owned()),
+            StreamEvent::TranscriptMessage(message(
+                "assistant",
+                json!("Let me look."),
+                Some(calls),
+                None,
+            )),
+            StreamEvent::TranscriptMessage(message("tool", json!("Paris"), None, Some("call-1"))),
+            StreamEvent::Content("Paris.".to_owned()),
+            StreamEvent::End,
+        ] {
+            tx.send(Ok(event)).await.unwrap();
+        }
+        assert!(!turns::wait(&conversation.id, Duration::from_secs(5)).await);
+        let stored = state.db.list_messages(&conversation.id).await.unwrap();
+        let summary: Vec<(String, Value)> = stored
+            .iter()
+            .map(|message| (message.role.as_str().to_owned(), message.content.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("user".to_owned(), json!("What is the capital of France?")),
+                ("assistant".to_owned(), json!("Let me look.")),
+                ("tool".to_owned(), json!("Paris")),
+                ("assistant".to_owned(), json!("Paris.")),
+            ]
+        );
+        assert_eq!(stored[1].parent_id.as_deref(), Some(user.id.as_str()));
+        assert_eq!(stored[3].parent_id.as_deref(), Some(stored[2].id.as_str()));
+
+        // A connected client is told what was stored, so it stores nothing itself.
+        let (tx, source) = mpsc::channel(8);
+        let saved = slot();
+        let mut relayed = relay_turn(source, Some(turn(&stored[3].id)), Arc::clone(&saved));
+        tx.send(Ok(StreamEvent::Content("Again.".to_owned())))
+            .await
+            .unwrap();
+        tx.send(Ok(StreamEvent::End)).await.unwrap();
+        while let Some(item) = relayed.recv().await {
+            if matches!(item, Ok(StreamEvent::End)) {
+                break;
+            }
+        }
+        let reported = saved
+            .lock()
+            .unwrap()
+            .take()
+            .expect("reported to the client");
+        assert_eq!(reported.as_array().unwrap().len(), 1);
+        assert_eq!(reported[0]["content"], "Again.");
+
+        // A turn that is stopped saves nothing.
+        let (tx, source) = mpsc::channel(8);
+        let mut relayed = relay_turn(source, Some(turn(&stored[3].id)), slot());
+        tx.send(Ok(StreamEvent::Content("Never finished".to_owned())))
+            .await
+            .unwrap();
+        assert!(matches!(
+            relayed.recv().await,
+            Some(Ok(StreamEvent::Content(_)))
+        ));
+        assert!(turns::cancel(&conversation.id));
+        assert!(
+            relayed.recv().await.is_none(),
+            "the stream closes without an end"
+        );
+        assert!(!turns::wait(&conversation.id, Duration::from_secs(5)).await);
+        assert!(tx.is_closed(), "the model is no longer being read");
+        assert_eq!(
+            state
+                .db
+                .list_messages(&conversation.id)
+                .await
+                .unwrap()
+                .len(),
+            5
+        );
     }
 
     #[tokio::test]

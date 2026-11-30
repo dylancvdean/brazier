@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Keyboard, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { AppState, Keyboard, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { DaemonError, type Model } from './api.ts';
+import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
 import { Gallery } from './Gallery.tsx';
 import { whenLabel } from './history.ts';
 import { imageSizes } from './local/images.ts';
@@ -39,6 +40,11 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   const [error, setError] = useState('');
   const [showModels, setShowModels] = useState(false);
   const alive = useRef(true);
+  // When a host job this screen is still owed the result of was started.
+  const awaited = useRef<number | null>(null);
+  const [resumed, setResumed] = useState(0);
+  // The request this screen is waiting on; replaced or cleared once its answer no longer matters.
+  const waiting = useRef<{ started: number } | null>(null);
   const scroll = useRef<ScrollView>(null);
   // Android does not move the history search above the keyboard by itself: leave room under the list and bring
   // the field to the top while it is being typed in.
@@ -82,8 +88,40 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   // what its desktop app and other phones made.
   useEffect(() => {
     if (!visible || active) return;
-    api.history().then((saved) => { if (alive.current) setHistory(saved); }, () => undefined);
-  }, [api, visible, !!active]);
+    api.history().then((saved) => {
+      if (!alive.current) return;
+      setHistory(saved);
+      // A job whose answer never arrived (the app was suspended or closed) is shown from the host's history.
+      const since = awaited.current;
+      const made = since === null ? undefined : saved.find(({ createdAt }) => Date.parse(createdAt) >= since);
+      if (made) { awaited.current = null; setError(''); setShown(made); }
+    }, () => undefined);
+  }, [api, visible, !!active, resumed]);
+
+  // The system closes the connection of an app it suspends; the host finishes the job and keeps the result.
+  const busyNow = useRef(false);
+  useEffect(() => {
+    const listener = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        cancelCompletionNotice();
+        // A request open when the app was suspended can stay silent for good. If the host is no longer
+        // working, stop waiting for it and read the result from the host's history.
+        const job = waiting.current;
+        if (job && api.watch) {
+          void api.active().then((found) => {
+            if (found || waiting.current !== job || !alive.current) return;
+            waiting.current = null;
+            awaited.current = job.started;
+            setRunning(false); setCancelling(false);
+          }, () => undefined);
+        }
+        setResumed((count) => count + 1);
+      } else if (state === 'background' && busyNow.current && api.watch) {
+        noticeWhenDone(api.watch, 'Generation finished', 'Your image or video is ready.');
+      }
+    });
+    return () => listener.remove();
+  }, [api]);
 
   // The screen stays mounted behind the chat, so models installed on the host
   // since it was last open are picked up when it is shown again.
@@ -105,6 +143,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
 
   const choices = generationModels(models ?? [], form.modality);
   const busy = running || !!active;
+  busyNow.current = busy;
   const progress = generationProgress(active);
 
   function switchModality(modality: Modality) {
@@ -120,8 +159,14 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
     setError('');
     Keyboard.dismiss();
     setRunning(true);
+    // A minute's allowance for a host whose clock differs from this device's.
+    const job = { started: Date.now() - 60_000 };
+    waiting.current = job;
+    awaited.current = null;
+    if (api.watch) allowCompletionNotice();
     try {
       const result = await api.generate(form.modality, body);
+      if (waiting.current !== job) return;
       const entry = historyEntry(`${Date.now()}-${result.blob.sha256.slice(0, 8)}`, form.modality, body, result,
         new Date().toISOString());
       // The history is a convenience; a result that could not be listed is still shown.
@@ -130,11 +175,18 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       if (saved) setHistory(saved);
       setShown(entry);
     } catch (cause) {
-      if (!alive.current) return;
+      if (!alive.current || waiting.current !== job) return;
       if (isCancellation(cause)) setError('Generation stopped.');
-      else report(cause);
+      else if (api.watch && !(cause instanceof DaemonError && cause.status !== undefined)) {
+        // The connection broke, not the job: follow it on the host and show what it makes.
+        awaited.current = job.started;
+        setResumed((count) => count + 1);
+      } else report(cause);
     } finally {
-      if (alive.current) { setRunning(false); setCancelling(false); setActive(null); }
+      if (alive.current && waiting.current === job) {
+        waiting.current = null;
+        setRunning(false); setCancelling(false); setActive(null);
+      }
     }
   }
 

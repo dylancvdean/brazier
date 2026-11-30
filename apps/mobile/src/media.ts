@@ -40,6 +40,8 @@ export type Generator = {
   generate(modality: Modality, body: GenerateBody): Promise<GenerateResult>;
   active(): Promise<ActiveGeneration | null>;
   cancel(): Promise<boolean>;
+  /** On a host: a request that answers when the running job ends. The host finishes a job without this app. */
+  watch?: { url: string; apiKey: string };
   /** URI of a local file holding the blob. */
   file(blob: MediaBlob): Promise<string>;
   /** Past generations, newest first: this device's, or the host's whichever client started them. */

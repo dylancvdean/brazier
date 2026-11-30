@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
+  ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
 } from 'react-native';
 import {
-  chatBranch, chatContext, DaemonError, messageText, toolCallsOf,
+  chatBranch, chatContext, DaemonError, messageText, toolCallsOf, turnPath,
   type Conversation, type Credential, type Message, type Model, type Tool, type ToolCall, type TranscriptMessage,
 } from './api.ts';
+import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
 import { Conversations } from './Conversations.tsx';
 import type { ChatBackend } from './local/engine.ts';
 import { Markdown } from './Markdown.tsx';
@@ -64,6 +65,13 @@ export function Chat({
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const currentTurn = useRef<AbortController | null>(null);
+  // The conversation whose reply the host is writing and will save itself, with or without this app.
+  const hostTurn = useRef<Conversation | null>(null);
+  const mounted = useRef(true);
+  const detached = useRef(false);
+  const suspended = useRef(false);
+  const shownChat = useRef<Conversation | null>(null);
+  shownChat.current = selected;
   const scroll = useRef<ScrollView>(null);
   const afterDismiss = useRef<(() => void) | null>(null);
   // On iOS a modal whose screen is hidden while it is still closing never finishes, and no modal opens after it.
@@ -107,8 +115,75 @@ export function Chat({
 
   useEffect(() => {
     void refresh();
-    return () => currentTurn.current?.abort();
+    return () => { mounted.current = false; currentTurn.current?.abort(); };
   }, []);
+
+  /**
+   * Waits for the reply the host is writing for `chat` and shows what it saved. False when the host is not
+   * writing one and has nothing new.
+   */
+  async function follow(chat: Conversation, known: number): Promise<boolean> {
+    if (!api.turnActive) return false;
+    let active = await api.turnActive(chat.id);
+    if (active) {
+      hostTurn.current = chat;
+      setBusy('Generating…');
+      setStatus('Still writing on the host…');
+    }
+    try {
+      // A wait that fails is asked again: the network is often not back the moment the app is.
+      for (let failures = 0; active && mounted.current && shownChat.current?.id === chat.id;) {
+        try {
+          active = await api.turnActive(chat.id, 20);
+          failures = 0;
+        } catch (cause) {
+          if ((cause instanceof DaemonError && cause.status !== undefined) || (failures += 1) > 20) throw cause;
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+        }
+      }
+      if (!mounted.current || shownChat.current?.id !== chat.id) return true;
+      const saved = chatBranch(await api.messages(chat.id));
+      setMessages(saved);
+      return saved.length > known;
+    } finally {
+      if (hostTurn.current?.id === chat.id) {
+        hostTurn.current = null;
+        setStatus('');
+        setBusy((current) => current === 'Generating…' ? '' : current);
+      }
+    }
+  }
+
+  // The system closes the connection of an app it suspends; the host carries on and saves the reply. Ask for
+  // a notice when it is done, and catch up on return.
+  const resume = useRef<() => void>(() => undefined);
+  resume.current = () => {
+    cancelCompletionNotice();
+    // A stream open when the app was suspended is usually dead without saying so: wait for the saved reply instead.
+    if (hostTurn.current && currentTurn.current) { detached.current = true; currentTurn.current.abort(); return; }
+    if (local || !selected || busy || currentTurn.current) return;
+    void follow(selected, messages.length).catch(() => undefined);
+  };
+  useEffect(() => {
+    const listener = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        if (suspended.current) resume.current();
+        suspended.current = false;
+      } else if (state !== 'background') return;
+      else suspended.current = true;
+      if (state === 'background' && hostTurn.current && credential) {
+        noticeWhenDone({ url: credential.origin + turnPath(hostTurn.current.id, 3600), apiKey: credential.apiKey },
+          'Reply ready', hostTurn.current.title || 'Your chat has a new reply.');
+      }
+    });
+    return () => listener.remove();
+  }, [credential]);
+
+  function stop() {
+    const chat = hostTurn.current;
+    if (chat) void api.cancelTurn?.(chat.id).catch(() => undefined);
+    currentTurn.current?.abort();
+  }
 
   // The list is read again each time the drawer opens: the last conversation written to moves to the top, and a
   // host's list also changes from its desktop app and other phones.
@@ -159,12 +234,17 @@ export function Chat({
     setBusy('Loading conversation…');
     setError('');
     try {
-      setMessages(chatBranch(await api.messages(conversation.id)));
+      const saved = chatBranch(await api.messages(conversation.id));
+      setMessages(saved);
       setSelected(conversation);
+      shownChat.current = conversation;
+      setBusy('');
+      // A reply started before the app was closed, or from another device, may still be on its way.
+      if (!local) await follow(conversation, saved.length);
     } catch (cause) {
       report(cause);
     } finally {
-      setBusy('');
+      setBusy((current) => current === 'Loading conversation…' ? '' : current);
     }
   }
 
@@ -184,23 +264,32 @@ export function Chat({
     let stored = false;
     // Once the reply is complete, Stop no longer discards it: it is being saved.
     let answered = false;
+    let opened = selected;
+    let known = messages.length;
     try {
-      const chat = selected ?? await api.createConversation(prompt);
+      const chat = opened = selected ?? await api.createConversation(prompt);
       if (!selected) {
         setSelected(chat);
+        shownChat.current = chat;
         setConversations((previous) => [chat, ...previous]);
       }
       if (turn.signal.aborted) return;
       const { user, history } = await api.appendUserMessage(chat.id, selected ? messages : [], prompt);
       stored = true;
       setMessages(history);
+      known = history.length;
       if (turn.signal.aborted) return;
+      // Named for its conversation, the reply is saved by the host even if this app is closed meanwhile.
+      const saving = !local && api.turnActive ? { conversation: chat.id, parent: user.id } : undefined;
+      if (saving) { hostTurn.current = chat; allowCompletionNotice(); }
+      let hostSaved: Message[] | null = null;
       const transcript: TranscriptMessage[] = [];
       const calls: ToolCall[] = [];
       const answer = await api.chat(model, chatContext(history), turn.signal, {
         onToken: (token) => { setStatus(''); setStreamed((text) => text + token); },
         onToolCall: (call) => { calls.push(call); setRunning([...calls]); setStatus(''); },
         onStatus: setStatus,
+        onSaved: (stored) => { hostSaved = stored; },
         onTranscript: (message) => {
           transcript.push(message);
           if (message.role === 'assistant') {
@@ -210,7 +299,12 @@ export function Chat({
               ?.map(({ name }) => name).join(', ') ?? 'a tool'}…`);
           }
         },
-      }, enabledTools.map(({ name }) => name));
+      }, enabledTools.map(({ name }) => name), saving);
+      if (hostSaved) {
+        answered = true;
+        setMessages([...history, ...hostSaved as Message[]]);
+        return;
+      }
       if (turn.signal.aborted) return;
       answered = true;
       let parent = user.id;
@@ -231,8 +325,18 @@ export function Chat({
       if (generated) saved.push(await api.createMessage(chat.id, { parent_id: saved.at(-1)!.id, ...generated, model }));
       setMessages(saved);
     } catch (cause) {
+      // A stream that broke is not a reply that failed: the host may still be writing it, or have saved it.
+      const lost = hostTurn.current && opened && !answered && (detached.current || !turn.signal.aborted) &&
+        (detached.current || !(cause instanceof DaemonError) || cause.status === undefined || cause.status === 409);
+      if (lost) {
+        currentTurn.current = null;
+        setStreamed(''); setRunning([]);
+        if (await follow(opened!, known).catch(() => false)) { answered = true; return; }
+      }
       if (answered || !turn.signal.aborted) report(cause);
     } finally {
+      if (hostTurn.current?.id === opened?.id) hostTurn.current = null;
+      detached.current = false;
       if (!stored) setDraft(prompt);
       if (turn.signal.aborted && !answered) setError('Generation stopped. Unfinished replies are not saved.');
       currentTurn.current = null;
@@ -303,7 +407,7 @@ export function Chat({
         style={styles.composeInput} keyboardAppearance={palette.dark ? 'dark' : 'light'} value={draft} onChangeText={setDraft} editable={!busy} multiline />
       {generating
         ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send}
-          onPress={() => currentTurn.current?.abort()}><Text style={styles.sendText}>■</Text></Pressable>
+          onPress={stop}><Text style={styles.sendText}>■</Text></Pressable>
         : <Pressable accessibilityRole="button" accessibilityLabel="Send" hitSlop={6} disabled={!draft.trim() || !model || !!busy}
           style={[styles.send, (!draft.trim() || !model || !!busy) && styles.disabled]} onPress={() => void send()}>
           <Text style={styles.sendText}>↑</Text></Pressable>}

@@ -376,3 +376,35 @@ test('conversations are searched, renamed and deleted on the host', async () => 
     'DELETE http://host:1/api/v1/conversations/c%201',
   ]);
 });
+
+test('a turn named for its conversation is saved by the host, which reports what it stored', async () => {
+  const stored = [{ id: 'm2', parent_id: 'm1', role: 'assistant', content: 'Paris.' }];
+  const seen: { url: string; headers: Headers }[] = [];
+  const client = daemonClient(async (url, init) => {
+    seen.push({ url, headers: new Headers(init.headers) });
+    if (url.endsWith('/v1/chat/completions')) {
+      return new Response('data: {"choices":[{"delta":{"content":"Paris."}}]}\n\n' +
+        `data: ${JSON.stringify({ choices: [{ delta: {} }], brazier: { saved_messages: stored } })}\n\ndata: [DONE]\n\n`);
+    }
+    if (url.includes('/turn/cancel')) return Response.json({ cancelled: true });
+    return Response.json({ active: url.endsWith('?wait=20') });
+  }, credential);
+  let saved: unknown;
+  const answer = await client.chat('model', [], new AbortController().signal,
+    { onToken: () => {}, onSaved: (messages) => { saved = messages; } }, [], { conversation: 'c 1', parent: 'm1' });
+  assert.equal(answer, 'Paris.');
+  assert.deepEqual(saved, stored);
+  assert.equal(seen[0]!.headers.get('x-brazier-conversation'), 'c 1');
+  assert.equal(seen[0]!.headers.get('x-brazier-parent-message'), 'm1');
+
+  assert.equal(await client.turnActive('c 1'), false);
+  assert.equal(await client.turnActive('c 1', 20), true);
+  assert.equal(seen.at(-1)!.url, `${origin}/api/v1/conversations/c%201/turn?wait=20`);
+  await client.cancelTurn('c 1');
+  assert.equal(seen.at(-1)!.url, `${origin}/api/v1/conversations/c%201/turn/cancel`);
+});
+
+test('a host too old to save turns is treated as not running one', async () => {
+  const client = daemonClient(async () => new Response('', { status: 404 }), credential);
+  assert.equal(await client.turnActive('c1'), false);
+});
