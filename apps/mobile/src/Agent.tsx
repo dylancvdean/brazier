@@ -372,7 +372,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
         return <View key={row.key} style={styles.assistant}>
           {message.reasoning?.trim() ? <Text style={[styles.listMeta, { fontStyle: 'italic' }]}>{message.reasoning.trim()}</Text> : null}
           {message.text.trim() ? <Markdown text={message.text} /> : null}
-          {message.error ? <Text style={styles.error}>{message.error}</Text> : null}
+          {message.error ? <Text selectable style={styles.error}>{message.error}</Text> : null}
         </View>;
       })}
       {view.reasoning ? <Text style={[styles.listMeta, { fontStyle: 'italic' }]}>{view.reasoning}</Text> : null}
@@ -414,7 +414,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
         <TextInput accessibilityLabel="Folder path" placeholder="/Users/you/project" placeholderTextColor={palette.muted}
           autoCapitalize="none" autoCorrect={false} style={[styles.input, styles.mono, { fontSize: 14 }]}
           value={folder} onChangeText={setFolder} onSubmitEditing={() => void chooseWorkspace(folder)} />
-        {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
+        {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
         <Action label={busy || 'Use this folder'} disabled={!folder.trim() || !!busy} onPress={() => void chooseWorkspace(folder)} />
         {folders.length ? <Text style={styles.section}>Used before</Text> : null}
         {folders.map((path) => <Pressable key={path} accessibilityRole="button" style={[styles.listItem, { paddingHorizontal: 0 }]}

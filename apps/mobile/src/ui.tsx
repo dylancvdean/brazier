@@ -197,7 +197,7 @@ export function Busy({ label, inline = false }: { label: string; inline?: boolea
 /** An error message, announced when it appears. */
 export function ErrorText({ message, style }: { message: string; style?: object }) {
   const styles = useStyles();
-  return <Text accessibilityRole="alert" accessibilityLiveRegion="assertive" style={[styles.error, style]}>{message}</Text>;
+  return <Text selectable accessibilityRole="alert" accessibilityLiveRegion="assertive" style={[styles.error, style]}>{message}</Text>;
 }
 
 /** Bottom sheet for pickers, the mobile stand-in for the desktop's popovers. */

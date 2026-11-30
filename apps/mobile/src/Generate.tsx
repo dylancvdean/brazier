@@ -295,7 +295,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
         {field('Seed', form.seed, (seed) => set({ seed }), 'Random')}
         {form.modality === 'video' ? field('Frames', form.frames, (frames) => set({ frames }), 'Default') : null}
       </View>
-      {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
+      {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
       {busy ? <View style={styles.card}>
         <Text accessibilityRole="progressbar" style={styles.listText}>
           {cancelling ? 'Stopping…' : progress.label}

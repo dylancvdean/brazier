@@ -194,7 +194,7 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
           {imports.map(packRow)}
         </View> : null}
       </>}
-      {actionError || loadError ? <Text accessibilityRole="alert" style={styles.error}>{actionError || loadError}</Text> : null}
+      {actionError || loadError ? <Text selectable accessibilityRole="alert" style={styles.error}>{actionError || loadError}</Text> : null}
     </ScrollView>
   </View>;
 }
@@ -258,7 +258,7 @@ function ArchiveRow({ archive, label, detail, job, busy, onInstall, onRemove, on
         <Action label="Cancel" quiet disabled={busy} onPress={() => onCancel(job.id)} />
       </View>
     </> : null}
-    {job?.status === 'failed' && job.error ? <Text style={styles.error}>{job.error}</Text> : null}
+    {job?.status === 'failed' && job.error ? <Text selectable style={styles.error}>{job.error}</Text> : null}
     {!active ? <View style={styles.row}>
       {archive.in_catalog && (!installed || update)
         ? <Action label={update ? 'Update' : 'Download'} disabled={busy} onPress={onInstall} /> : null}
