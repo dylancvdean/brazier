@@ -5754,7 +5754,7 @@ function EngineSection(props: SectionProps): React.JSX.Element {
         <label className="settings-toggle">
           <input
             type="checkbox"
-            checked={draft.show_generated_images_to_model ?? true}
+            checked={draft.show_generated_images_to_model ?? false}
             onChange={(event) =>
               setDraft({ ...draft, show_generated_images_to_model: event.target.checked })
             }

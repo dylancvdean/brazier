@@ -47,6 +47,30 @@ function messageText(message: Message): string {
     .join('\n')
 }
 
+/** Opens the host's notes since they were labelled; saved conversations from before lack it. */
+const HOST_NOTE_PREFIX = '[Automatic note from Brazier, not written by the user] '
+const HOST_MEDIA_NOTICES = ['The requested media was generated', 'The requested document pages were rendered']
+
+function hostNoticeText(text: string): string {
+  return text.startsWith(HOST_NOTE_PREFIX) ? text.slice(HOST_NOTE_PREFIX.length) : text
+}
+
+/**
+ * After a media tool call the host hands a vision model the result in a
+ * user-role message that opens with a notice. It is part of the assistant
+ * turn, not something the person sent. `previous` is the message before it
+ * (its parent): the host only ever sends this straight after a tool result.
+ */
+export function isHostMediaContext(message: Message, previous: Message | undefined): boolean {
+  if (previous?.role !== 'tool' || message.role !== 'user' || typeof message.content === 'string') return false
+  const first = message.content[0]
+  return (
+    first?.type === 'text' &&
+    HOST_MEDIA_NOTICES.some((notice) => hostNoticeText(first.text).startsWith(notice)) &&
+    message.content.some((part) => part.type === 'brazier_blob')
+  )
+}
+
 function messageBlobs(message: Message): DisplayBlob[] {
   if (typeof message.content === 'string') return []
   return message.content.flatMap((part) =>
@@ -189,8 +213,8 @@ export function buildChatDisplayItems(messages: Message[]): ChatDisplayItem[] {
     })
   }
 
-  for (const message of messages) {
-    if (message.role === 'user') {
+  for (const [index, message] of messages.entries()) {
+    if (message.role === 'user' && !isHostMediaContext(message, messages[index - 1])) {
       flush()
       items.push({ kind: 'message', message })
       continue
@@ -266,7 +290,7 @@ export function buildChatDisplayItems(messages: Message[]): ChatDisplayItem[] {
       continue
     }
 
-    // Generated-media system context is model plumbing, but its blob belongs
+    // Generated-media context is model plumbing, but its blob belongs
     // visually at this exact point in the preceding tool segment.
     addMedia(message, messageBlobs(message))
   }

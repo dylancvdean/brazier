@@ -128,9 +128,15 @@ pub struct RuntimeSettings {
     pub sdcpp_binary: Option<String>,
     /// Default image generation model id (`sdcpp-image:…`) for tools and Generate mode.
     /// Show generated images back to the chat model when it can see images,
-    /// so it can critique or iterate on its own output.
-    #[serde(default = "default_true")]
+    /// so it can critique or iterate on its own output. Off by default: the
+    /// image travels in an extra user-role message, which confuses some models.
+    #[serde(default)]
     pub show_generated_images_to_model: bool,
+    /// Set once this file has been through the one-time reset that turned
+    /// `show_generated_images_to_model` off when it became opt-in. Files saved
+    /// before then stored the old default of `true`, not a choice.
+    #[serde(default)]
+    pub generated_images_opt_in_applied: bool,
     /// Same for video, by sampling frames. Off by default: a clip becomes
     /// several images, which costs far more context than a single picture.
     #[serde(default)]
@@ -280,7 +286,8 @@ impl Default for RuntimeSettings {
             streaming_asr_python: None,
             streaming_asr_model: None,
             sdcpp_binary: None,
-            show_generated_images_to_model: true,
+            show_generated_images_to_model: false,
+            generated_images_opt_in_applied: true,
             show_generated_video_to_model: false,
             default_image_gen_model: None,
             default_video_gen_model: None,
@@ -451,6 +458,10 @@ pub fn load(data_dir: &Path) -> RuntimeSettings {
                 );
                 settings.binary_override = None;
             }
+            if !settings.generated_images_opt_in_applied {
+                settings.show_generated_images_to_model = false;
+                settings.generated_images_opt_in_applied = true;
+            }
             settings
         }
         Err(error) => {
@@ -463,12 +474,36 @@ pub fn load(data_dir: &Path) -> RuntimeSettings {
 pub async fn save(data_dir: &Path, settings: &RuntimeSettings) -> anyhow::Result<()> {
     settings.validate()?;
     let path = settings_path(data_dir);
-    crate::persistence::write_json(&path, settings, "runtime settings").await
+    // Whatever is written now is a choice, including from a client that does
+    // not send the marker, so the one-time reset must not run on it again.
+    let settings = RuntimeSettings {
+        generated_images_opt_in_applied: true,
+        ..settings.clone()
+    };
+    crate::persistence::write_json(&path, &settings, "runtime settings").await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn showing_generated_images_is_reset_once_then_kept_as_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            settings_path(dir.path()),
+            r#"{"show_generated_images_to_model":true}"#,
+        )
+        .unwrap();
+        let mut settings = load(dir.path());
+        assert!(!settings.show_generated_images_to_model);
+
+        // Turned back on, saved by a client that does not send the marker.
+        settings.show_generated_images_to_model = true;
+        settings.generated_images_opt_in_applied = false;
+        save(dir.path(), &settings).await.unwrap();
+        assert!(load(dir.path()).show_generated_images_to_model);
+    }
 
     #[test]
     fn release_channels_default_to_stable_and_round_trip() {
