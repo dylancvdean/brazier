@@ -47,7 +47,13 @@ function messageText(message: Message): string {
     .join('\n')
 }
 
+/** Opens the host's notes since they were labelled; saved conversations from before lack it. */
+const HOST_NOTE_PREFIX = '[Automatic note from Brazier, not written by the user] '
 const HOST_MEDIA_NOTICES = ['The requested media was generated', 'The requested document pages were rendered']
+
+function hostNoticeText(text: string): string {
+  return text.startsWith(HOST_NOTE_PREFIX) ? text.slice(HOST_NOTE_PREFIX.length) : text
+}
 
 /**
  * After a media tool call the host hands a vision model the result in a
@@ -60,7 +66,7 @@ export function isHostMediaContext(message: Message, previous: Message | undefin
   const first = message.content[0]
   return (
     first?.type === 'text' &&
-    HOST_MEDIA_NOTICES.some((notice) => first.text.startsWith(notice)) &&
+    HOST_MEDIA_NOTICES.some((notice) => hostNoticeText(first.text).startsWith(notice)) &&
     message.content.some((part) => part.type === 'brazier_blob')
   )
 }

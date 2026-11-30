@@ -3173,6 +3173,10 @@ fn register_invocation_documents(ctx: &mut ToolContext<'_>, invocation: &tools::
     }
 }
 
+/// Opens every host-written note that travels in a user-role message. The
+/// desktop and mobile transcripts recognise it to keep these notes out of view.
+const HOST_NOTE_PREFIX: &str = "[Automatic note from Brazier, not written by the user] ";
+
 struct GeneratedMediaContext {
     live: OpenAiMessage,
     persisted: OpenAiMessage,
@@ -3292,9 +3296,11 @@ async fn generated_media_context_messages(
     } else {
         "The requested media was generated successfully and has already been displayed to the user. It is included here so you can see the completed result. Do not call a media-generation tool again unless the user explicitly asks for another version or requests a change. Briefly confirm completion."
     };
+    // The message has the user role because only user messages can carry
+    // images; the prefix tells the model the person did not write it.
     let status = serde_json::json!({
         "type": "text",
-        "text": status_text
+        "text": format!("{HOST_NOTE_PREFIX}{status_text}")
     });
     persisted_parts.insert(0, status.clone());
     live_parts.insert(0, status);

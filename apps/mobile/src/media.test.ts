@@ -146,6 +146,19 @@ test('media the host hands back to a vision model is not shown as an upload', ()
   assert.deepEqual([...moved], ['c1', 'm1']);
 });
 
+test('a labelled host notice is recognised too', () => {
+  const { moved } = mediaByMessage([
+    message('u1', 'user', 'draw a fox'),
+    message('a1', 'assistant', '', { tool_calls: [{ id: 'call-1' }] }),
+    message('t1', 'tool', 'done', { tool_call_id: 'call-1' }),
+    message('c1', 'user', [
+      { type: 'text', text: '[Automatic note from Brazier, not written by the user] The requested media was generated.' },
+      part(sha('a')),
+    ]),
+  ]);
+  assert.deepEqual([...moved], ['c1']);
+});
+
 test('an upload sent right after a tool result stays an upload', () => {
   const { media, moved } = mediaByMessage([
     message('u1', 'user', 'draw a fox'),

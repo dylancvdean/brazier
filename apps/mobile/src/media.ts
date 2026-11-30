@@ -224,7 +224,9 @@ export function generatedMediaMessage(calls: readonly ToolCall[]) {
 /** The host opens the media it hands back with a notice; a person's own message does not. */
 function isHostNotice(content: unknown): boolean {
   const first = Array.isArray(content) ? content[0] : null;
-  return first?.type === 'text' && typeof first.text === 'string' && first.text.startsWith('The requested ');
+  if (first?.type !== 'text' || typeof first.text !== 'string') return false;
+  // Newer hosts label the notice; older hosts and saved conversations do not.
+  return first.text.startsWith('[Automatic note from Brazier, not written by the user] The requested ') || first.text.startsWith('The requested ');
 }
 
 /**

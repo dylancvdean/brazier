@@ -30,7 +30,7 @@ describe('buildChatDisplayItems', () => {
         content: [
           {
             type: 'text',
-            text: 'The requested media was generated successfully and has already been displayed to the user.'
+            text: '[Automatic note from Brazier, not written by the user] The requested media was generated successfully and has already been displayed to the user.'
           },
           { type: 'brazier_blob', brazier_blob: { sha256: 'abc', mime_type: 'image/png', name: 'generated.png' } }
         ]
