@@ -1,8 +1,9 @@
 // Writes the licence texts of everything a build ships: the Rust crates linked into the daemon binaries, the
-// npm packages a workspace package depends on at run time, and the native components listed beside the mobile app.
+// npm packages a workspace package depends on, and the native components listed beside the mobile app.
+// The desktop list also holds its build tools, since the bundler does not say which packages reach the output.
 //
-//   node scripts/third-party-licenses.mjs desktop <out.txt>   crates + @brazier/desktop packages, as text
-//   node scripts/third-party-licenses.mjs mobile <out.json>   @brazier/mobile packages + native components, as JSON
+//   node scripts/third-party-licenses.mjs desktop <out.txt>   crates + every @brazier/desktop package, as text
+//   node scripts/third-party-licenses.mjs mobile <out.json>   @brazier/mobile run-time packages + native components, as JSON
 //
 // Components with the same licence text share one entry. Run after `pnpm install`.
 import { execFileSync } from 'node:child_process';
@@ -11,7 +12,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const run = (command, args) => execFileSync(command, args, { cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+// pnpm is a .cmd shim on Windows, which only a shell can start.
+const run = (command, args) => execFileSync(command, args, {
+  cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, shell: process.platform === 'win32',
+});
 const licenceFile = /^(licen[sc]e|copying|notice|unlicense)/i;
 
 /** The licence and notice files at the top of a package directory, joined. */
@@ -47,9 +51,9 @@ function crates(binaries) {
   });
 }
 
-/** The npm packages a workspace package needs at run time. */
-function packages(filter) {
-  const listed = JSON.parse(run('pnpm', ['--filter', filter, 'licenses', 'list', '--prod', '--json']));
+/** The npm packages a workspace package depends on: all of them, or only its run-time dependencies. */
+function packages(filter, scope) {
+  const listed = JSON.parse(run('pnpm', ['--filter', filter, 'licenses', 'list', ...(scope === 'runtime' ? ['--prod'] : []), '--json']));
   return Object.values(listed).flat().flatMap((item) => (item.paths ?? []).map((path, index) => ({
     name: item.name, version: item.versions?.[index] ?? item.versions?.[0] ?? '', license: item.license ?? 'see text',
     source: item.homepage ?? '', text: textIn(path),
@@ -84,15 +88,16 @@ if (!output || (target !== 'desktop' && target !== 'mobile')) {
   process.exit(2);
 }
 const groups = grouped(target === 'desktop'
-  ? [...crates(['brazierd', 'brazier-safety', 'brazier-input-guard']), ...packages('@brazier/desktop')]
-  : [...packages('@brazier/mobile'), ...native()]);
+  // The desktop bundler compiles devDependencies (React, KaTeX, Inter, ...) into the application, so they all count.
+  ? [...crates(['brazierd', 'brazier-safety', 'brazier-input-guard']), ...packages('@brazier/desktop', 'all')]
+  : [...packages('@brazier/mobile', 'runtime'), ...native()]);
 const count = groups.reduce((total, group) => total + group.components.length, 0);
 if (target === 'mobile') {
   writeFileSync(output, `${JSON.stringify(groups)}\n`);
 } else {
   const rule = '='.repeat(78);
   writeFileSync(output, [
-    `Third-party software distributed with Brazier (${count} components).`,
+    `Third-party software distributed with Brazier or used to build it (${count} components).`,
     'Electron and Chromium notices are in LICENSES.chromium.html beside the application.',
     ...groups.map((group) => [rule, ...group.components.map((item) =>
       `${item.name} ${item.version} (${item.license})${item.source ? ` ${item.source}` : ''}`), rule, '', group.text].join('\n')),
