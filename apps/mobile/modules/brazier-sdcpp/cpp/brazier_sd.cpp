@@ -2,9 +2,57 @@
 
 #include "stable-diffusion.h"
 
+#include <stdexcept>
+
+// From ggml.h, which the library's public headers do not include.
+extern "C" {
+typedef void (*ggml_abort_callback_t)(const char* error_message);
+ggml_abort_callback_t ggml_set_abort_callback(ggml_abort_callback_t callback);
+}
+
 namespace brazier {
 
 namespace {
+
+std::mutex log_mutex;
+std::string last_log_error;
+
+// A failed assertion inside the library would otherwise abort the whole app.
+// Thrown as an exception it unwinds to generate() or load(), which report it
+// and drop the model, whose state can no longer be trusted.
+struct AssertionFailed : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+void install_hooks() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        ggml_set_abort_callback([](const char* message) { throw AssertionFailed(message ? message : "assertion failed"); });
+        sd_set_log_callback(
+            [](sd_log_level_t level, const char* text, void*) {
+                if (level != SD_LOG_ERROR || !text) return;
+                std::lock_guard<std::mutex> lock(log_mutex);
+                last_log_error = text;
+                while (!last_log_error.empty() && (last_log_error.back() == '\n' || last_log_error.back() == '\r')) {
+                    last_log_error.pop_back();
+                }
+            },
+            nullptr);
+    });
+}
+
+void clear_log_error() {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    last_log_error.clear();
+}
+
+// The library's assertions only name a source line; the error it logged just
+// before says what went wrong.
+std::string assertion_error(const AssertionFailed& failure) {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    std::string reason = last_log_error.empty() ? failure.what() : last_log_error + " (" + failure.what() + ")";
+    return "The image model stopped with an internal error: " + reason;
+}
 
 std::string last_error(const char* fallback) {
     const char* text = sd_get_last_error();
@@ -24,16 +72,27 @@ ImageEngine::~ImageEngine() {
 
 bool ImageEngine::load(const std::string& model_path, bool gpu, int threads, std::string& error) {
     unload();
+    install_hooks();
+    clear_log_error();
     Options options{sd_ctx_opt_create()};
+    try {
+        return open(options.value, model_path, gpu, threads, error);
+    } catch (const AssertionFailed& failure) {
+        error = assertion_error(failure);
+        return false;
+    }
+}
+
+bool ImageEngine::open(sd_opt* options, const std::string& model_path, bool gpu, int threads, std::string& error) {
     sd_ctx_t* ctx = nullptr;
     // Weights stay memory-mapped so that they are file-backed pages the system
     // can evict, instead of counting against the app's memory limit.
-    if (!options.value ||
-        sd_opt_set_string(options.value, "model_path", model_path.c_str()) != SD_STATUS_OK ||
-        sd_opt_set_bool(options.value, "enable_mmap", true) != SD_STATUS_OK ||
-        (threads > 0 && sd_opt_set_int(options.value, "n_threads", threads) != SD_STATUS_OK) ||
-        (!gpu && sd_opt_set_string(options.value, "backend", "cpu") != SD_STATUS_OK) ||
-        sd_ctx_create(options.value, &ctx) != SD_STATUS_OK) {
+    if (!options ||
+        sd_opt_set_string(options, "model_path", model_path.c_str()) != SD_STATUS_OK ||
+        sd_opt_set_bool(options, "enable_mmap", true) != SD_STATUS_OK ||
+        (threads > 0 && sd_opt_set_int(options, "n_threads", threads) != SD_STATUS_OK) ||
+        (!gpu && sd_opt_set_string(options, "backend", "cpu") != SD_STATUS_OK) ||
+        sd_ctx_create(options, &ctx) != SD_STATUS_OK) {
         error = last_error("Could not open the model.");
         return false;
     }
@@ -79,8 +138,17 @@ Outcome ImageEngine::generate(const ImageRequest& request, const Progress& progr
     }
     progress_ = progress;
     sd_cancel_generation(ctx_, SD_CANCEL_RESET);
+    clear_log_error();
     sd_result_t* result = nullptr;
-    sd_status_t status = sd_generate_image(ctx_, options.value, &result);
+    sd_status_t status;
+    try {
+        status = sd_generate_image(ctx_, options.value, &result);
+    } catch (const AssertionFailed& failure) {
+        progress_ = nullptr;
+        error = assertion_error(failure);
+        unload();
+        return Outcome::Failed;
+    }
     progress_ = nullptr;
     if (status == SD_STATUS_CANCELLED) {
         sd_result_free(result);
