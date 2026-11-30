@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  ActivityIndicator, Keyboard, KeyboardAvoidingView, LayoutAnimation, Modal, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text,
+  ActivityIndicator, Dimensions, Keyboard, KeyboardAvoidingView, LayoutAnimation, Modal, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text,
   useWindowDimensions, View,
 } from 'react-native';
 import { keyboardInset } from './navigation.ts';
@@ -168,7 +168,12 @@ export function KeyboardScreen({ children }: { children: ReactNode }) {
           });
         }
         // A hidden screen measures as empty and must not pad itself.
-        setIos(height ? keyboardInset(y + height, event.endCoordinates.screenY, 0) : 0);
+        const { screenY, height: keyboard } = event.endCoordinates;
+        const screen = Dimensions.get('screen').height;
+        // With Prefer Cross-Fade Transitions iOS reports the top as 0; a floating iPad keyboard covers nothing.
+        const top = screenY || screen - keyboard;
+        const docked = keyboard > 0 && top + keyboard >= screen - 1;
+        setIos(height && docked ? keyboardInset(y + height, top, 0) : 0);
       });
     });
     return () => moved.remove();
