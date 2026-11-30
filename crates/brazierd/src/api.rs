@@ -8845,6 +8845,13 @@ fn validate_agent_enabled_tools(data_dir: &std::path::Path, enabled: &[String]) 
     }
 }
 
+/// Whether Simple mode offers a tool: the pi-shaped core, and the MCP tools
+/// the operator enabled, which are the counterpart of pi's extension tools.
+fn is_simple_mode_tool(name: &str) -> bool {
+    crate::agent_tools::SIMPLE_TOOLS.contains(&name)
+        || crate::agent_policy::is_mcp_tool_name(name)
+}
+
 /// The tool names a session gets by default for a given mode. `simple` is the
 /// pi-shaped core (pi's tools, plus `request_permission`). `powerful` is a
 /// superset: the same core, every other Brazier tool, and the power tools the
@@ -8858,7 +8865,7 @@ fn default_enabled_tools(
     if runtime_id != crate::agent_types::AGENT_RUNTIME_POWERFUL {
         return available
             .into_iter()
-            .filter(|name| crate::agent_tools::SIMPLE_TOOLS.contains(&name.as_str()))
+            .filter(|name| is_simple_mode_tool(name))
             .collect();
     }
     let power: std::collections::HashSet<String> =
@@ -8893,7 +8900,7 @@ fn validate_agent_tools_for_runtime(
         .iter()
         .map(String::as_str)
         .filter(|name| {
-            !crate::agent_tools::SIMPLE_TOOLS.contains(name)
+            !is_simple_mode_tool(name)
                 && !grandfathered.iter().any(|kept| kept == name)
         })
         .collect();
