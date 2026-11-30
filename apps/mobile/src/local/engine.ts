@@ -18,7 +18,10 @@ export type ChatEngine = {
 
 /** The engine plus where its conversations are kept: the host, or this device. */
 export type ChatBackend = ChatEngine & {
-  conversations(): Promise<Conversation[]>;
+  /** Newest first. With a query: those whose title or messages contain it. */
+  conversations(query?: string): Promise<Conversation[]>;
+  renameConversation(id: string, title: string): Promise<Conversation>;
+  deleteConversation(id: string): Promise<void>;
   createConversation(title: string): Promise<Conversation>;
   messages(id: string): Promise<Message[]>;
   createMessage(id: string, message: NewMessage): Promise<Message>;
@@ -169,7 +172,7 @@ export function answerDelta(shown: string, data: { token: string; content?: stri
 
 /** The local engine: picks the runtime for a model and keeps at most one model loaded. */
 export type LocalEngine = ChatEngine & {
-  /** Frees the loaded model; with an id, only if that model is the one loaded. */
+  /** Frees the loaded model; with an id, only if that model is the one loaded. Waits for a reply being written. */
   unload(modelId?: string): Promise<void>;
 };
 
@@ -191,19 +194,23 @@ export function localEngine(
     return { runtime, model };
   }
 
-  function prepare(modelId: string, signal?: AbortSignal): Promise<void> {
-    const next = loading.catch(() => undefined).then(async () => {
-      if (loaded?.id === modelId) return;
-      const { runtime, model } = await resolve(modelId);
-      // Phones rarely have memory for two models, so the previous one goes first.
-      const previous = loaded;
-      loaded = null;
-      await previous?.runtime.unload().catch(() => undefined);
-      await runtime.load(model, signal);
-      loaded = { id: modelId, runtime };
-    });
+  // Loads, replies and unloads run one at a time: a model freed or replaced under a reply ends it early,
+  // and the cut-off text would be kept as the answer.
+  function queued<T>(work: () => Promise<T>): Promise<T> {
+    const next = loading.catch(() => undefined).then(work);
     loading = next;
     return next;
+  }
+
+  async function load(modelId: string, signal?: AbortSignal): Promise<void> {
+    if (loaded?.id === modelId) return;
+    const { runtime, model } = await resolve(modelId);
+    // Phones rarely have memory for two models, so the previous one goes first.
+    const previous = loaded;
+    loaded = null;
+    await previous?.runtime.unload().catch(() => undefined);
+    await runtime.load(model, signal);
+    loaded = { id: modelId, runtime };
   }
 
   return {
@@ -214,58 +221,56 @@ export function localEngine(
         .map((model): Model => ({ id: model.id, name: model.name, engine: model.runtime }));
       return [...builtIn, ...downloaded];
     },
-    prepare,
+    prepare: (modelId, signal) => queued(() => load(modelId, signal)),
     async supportsTools(modelId) {
       return !!localTools && !!(await resolve(modelId).catch(() => null))?.runtime.generateWithTools;
     },
-    async chat(model, messages, signal, events, tools = []) {
+    chat(model, messages, signal, events, tools = []) {
       const { onToken, onToolCall, onTranscript } = typeof events === 'function' ? { onToken: events } as ChatEvents : events;
       const stopped = () => { if (signal.aborted) throw new DaemonError('Chat stopped.'); };
-      await prepare(model, signal);
-      stopped();
-      const current = loaded;
-      if (current?.id !== model) throw new DaemonError('The model was changed before it could reply.');
-      const { runtime } = current;
-      const definitions = localTools && runtime.generateWithTools ? localTools.definitions(tools) : [];
-      if (!definitions.length) {
-        const answer = await runtime.generate(chatTurns(messages), signal, onToken);
+      return queued(async () => {
+        await load(model, signal);
         stopped();
-        return answer;
-      }
-      const turns = toolTurns(messages);
-      for (let round = 1; ; round += 1) {
-        const { content, calls } = await runtime.generateWithTools!(
-          turns, round < MAX_TOOL_ROUNDS ? definitions : [], signal, onToken);
-        stopped();
-        if (!calls.length || round === MAX_TOOL_ROUNDS) return content;
-        const wire = calls.map((call): WireCall => ({
-          id: callId(), type: 'function',
-          function: { name: call.name, arguments: call.arguments || '{}' },
-        }));
-        turns.push({ role: 'assistant', content, tool_calls: wire });
-        onTranscript?.({ role: 'assistant', content, tool_calls: wire });
-        for (const call of wire) {
-          const { name, arguments: args } = call.function;
-          const result = tools.includes(name) ? await localTools!.run(name, args, signal)
-            : { output: `Error: the tool ${name} is not available.`, is_error: true };
+        const { runtime } = loaded!;
+        const definitions = localTools && runtime.generateWithTools ? localTools.definitions(tools) : [];
+        if (!definitions.length) {
+          const answer = await runtime.generate(chatTurns(messages), signal, onToken);
           stopped();
-          const output = result.output.length > MAX_RESULT_CHARS
-            ? `${result.output.slice(0, MAX_RESULT_CHARS)}\n[Cut short.]` : result.output;
-          turns.push({ role: 'tool', content: output, tool_call_id: call.id });
-          onToolCall?.({ call_id: call.id, name, arguments: args, output, is_error: result.is_error });
-          onTranscript?.({ role: 'tool', content: output, tool_call_id: call.id });
+          return answer;
         }
-      }
+        const turns = toolTurns(messages);
+        for (let round = 1; ; round += 1) {
+          const { content, calls } = await runtime.generateWithTools!(
+            turns, round < MAX_TOOL_ROUNDS ? definitions : [], signal, onToken);
+          stopped();
+          if (!calls.length || round === MAX_TOOL_ROUNDS) return content;
+          const wire = calls.map((call): WireCall => ({
+            id: callId(), type: 'function',
+            function: { name: call.name, arguments: call.arguments || '{}' },
+          }));
+          turns.push({ role: 'assistant', content, tool_calls: wire });
+          onTranscript?.({ role: 'assistant', content, tool_calls: wire });
+          for (const call of wire) {
+            const { name, arguments: args } = call.function;
+            const result = tools.includes(name) ? await localTools!.run(name, args, signal)
+              : { output: `Error: the tool ${name} is not available.`, is_error: true };
+            stopped();
+            const output = result.output.length > MAX_RESULT_CHARS
+              ? `${result.output.slice(0, MAX_RESULT_CHARS)}\n[Cut short.]` : result.output;
+            turns.push({ role: 'tool', content: output, tool_call_id: call.id });
+            onToolCall?.({ call_id: call.id, name, arguments: args, output, is_error: result.is_error });
+            onTranscript?.({ role: 'tool', content: output, tool_call_id: call.id });
+          }
+        }
+      });
     },
     unload(modelId) {
-      const next = loading.catch(() => undefined).then(async () => {
+      return queued(async () => {
         if (!loaded || (modelId && loaded.id !== modelId)) return;
         const previous = loaded;
         loaded = null;
         await previous.runtime.unload();
       });
-      loading = next;
-      return next;
     },
   };
 }
