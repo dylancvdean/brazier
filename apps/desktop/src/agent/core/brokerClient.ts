@@ -447,6 +447,7 @@ export class BrokerClient {
         needs_workspace: boolean
         default_environment: AgentEnvironment
         power_tool?: boolean
+        simple_tool?: boolean
       }>
     }>('/api/v1/agent/tools')
     return payload.data.map((entry) => ({
@@ -458,7 +459,8 @@ export class BrokerClient {
       executes: entry.executes,
       needsWorkspace: entry.needs_workspace,
       defaultEnvironment: entry.default_environment,
-      powerTool: entry.power_tool ?? false
+      powerTool: entry.power_tool ?? false,
+      simpleTool: entry.simple_tool ?? false
     }))
   }
 

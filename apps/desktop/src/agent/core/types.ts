@@ -103,6 +103,8 @@ export type AgentToolDefinition = {
   defaultEnvironment: AgentEnvironment
   /** Optional "Powerful" mode surface. Simple mode never exposes these. */
   powerTool?: boolean
+  /** The pi-shaped core, plus `request_permission`: all Simple mode offers. */
+  simpleTool?: boolean
 }
 
 export type AgentModelReference = {
