@@ -171,7 +171,8 @@ export function sdcppRuntime(modelPath: (model: InstalledModel) => string): Imag
       try {
         return await native!.generate(request);
       } catch (cause) {
-        if (signal.aborted || (cause as { code?: string })?.code === 'cancelled') throw new ImageCancelled();
+        if ((cause as { code?: string })?.code === 'cancelled') throw new ImageCancelled();
+        if (signal.aborted) throw new ImageCancelled(true);
         throw cause;
       } finally {
         signal.removeEventListener('abort', stop);

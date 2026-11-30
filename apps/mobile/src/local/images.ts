@@ -25,7 +25,12 @@ export type ImageRuntime = {
 
 export class ImageCancelled extends Error {
   // The wording the Generate screen recognises as a stop rather than a failure.
-  constructor() { super('Generation stopped by the user.'); }
+  /** True when the stop arrived with a native failure, so the model cannot be assumed still loaded. */
+  readonly modelFailed: boolean;
+  constructor(modelFailed = false) {
+    super('Generation stopped by the user.');
+    this.modelFailed = modelFailed;
+  }
 }
 
 const prefix = 'sdcpp-image:';
@@ -95,6 +100,13 @@ export function imageEngine(runtime: ImageRuntime, deps: {
     }, current.abort.signal, ({ stage, completed, total }) => {
       if (stage !== 'sampling' || total <= 0) return;
       current.state = { ...current.state, current_step: Math.min(completed, total), total_steps: total };
+        }).catch(async (error: unknown) => {
+      // A model that failed mid-run may be in a bad state: drop it and load it again next time.
+      if (!(error instanceof ImageCancelled) || error.modelFailed) {
+        loaded = null;
+        await runtime.unload().catch(() => undefined);
+      }
+      throw error;
     });
     deps.keep(output, file);
     return {

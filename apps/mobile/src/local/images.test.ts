@@ -175,6 +175,28 @@ test('a model that fails to load is not treated as loaded', async () => {
   assert.equal(log.filter((line) => line.startsWith('load')).length, 1);
 });
 
+test('a stop that arrives with a native failure drops the model', async () => {
+  const { engine, runtime, log } = setup();
+  const generate = runtime.generate;
+  runtime.generate = async () => { throw new ImageCancelled(true); };
+  await assert.rejects(engine.generate(body('sd--v15')), ImageCancelled);
+  assert.equal(log.at(-1), 'unload');
+  runtime.generate = generate;
+  await engine.generate(body('sd--v15'));
+  assert.equal(log.filter((line) => line.startsWith('load')).length, 2);
+});
+
+test('a model whose generation fails is loaded again for the next image', async () => {
+  const { engine, runtime, log } = setup();
+  const generate = runtime.generate;
+  runtime.generate = async () => { throw new Error('internal error'); };
+  await assert.rejects(engine.generate(body('sd--v15')), /internal error/);
+  assert.equal(log.at(-1), 'unload');
+  runtime.generate = generate;
+  await engine.generate(body('sd--v15'));
+  assert.equal(log.filter((line) => line.startsWith('load')).length, 2);
+});
+
 test('the form for this device makes the same request as for a host', () => {
   assert.deepEqual(generateBody({
     modality: 'image', modelId: 'sdcpp-image:sd--v15', prompt: ' a lighthouse ', negative: '', width: 512, height: 512,

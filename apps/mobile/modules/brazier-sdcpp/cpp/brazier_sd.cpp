@@ -2,13 +2,81 @@
 
 #include "stable-diffusion.h"
 
+#include <atomic>
+#include <stdexcept>
+
+// From ggml.h, which the library's public headers do not include.
+extern "C" {
+typedef void (*ggml_abort_callback_t)(const char* error_message);
+ggml_abort_callback_t ggml_set_abort_callback(ggml_abort_callback_t callback);
+}
+
 namespace brazier {
 
 namespace {
 
+std::mutex log_mutex;
+std::string last_log_error;
+// The library turns most exceptions into a failed status itself, so the hook
+// also records that it fired.
+std::atomic<bool> assertion_hit{false};
+
+// A failed assertion inside the library would otherwise abort the whole app.
+// Thrown as an exception it unwinds to generate() or load(), which report it
+// and drop the model, whose state can no longer be trusted.
+struct AssertionFailed : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+void install_hooks() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        ggml_set_abort_callback([](const char* message) {
+            assertion_hit = true;
+            throw AssertionFailed(message ? message : "assertion failed");
+        });
+        sd_set_log_callback(
+            [](sd_log_level_t level, const char* text, void*) {
+                // Errors logged after the assertion only repeat it.
+                if (level != SD_LOG_ERROR || !text || assertion_hit) return;
+                std::lock_guard<std::mutex> lock(log_mutex);
+                last_log_error = text;
+                while (!last_log_error.empty() && (last_log_error.back() == '\n' || last_log_error.back() == '\r')) {
+                    last_log_error.pop_back();
+                }
+            },
+            nullptr);
+    });
+}
+
+void clear_log_error() {
+    assertion_hit = false;
+    std::lock_guard<std::mutex> lock(log_mutex);
+    last_log_error.clear();
+}
+
+// The library's assertions only name a source line; the error it logged just
+// before says what went wrong.
+std::string assertion_error(const std::string& assertion) {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    std::string reason = last_log_error.empty() ? assertion : last_log_error + " (" + assertion + ")";
+    return "The image model stopped with an internal error: " + reason;
+}
+
 std::string last_error(const char* fallback) {
     const char* text = sd_get_last_error();
     return text && *text ? text : fallback;
+}
+
+// A failed generation reports where it stopped; the error logged on the way says why.
+std::string generation_error() {
+    std::string error = last_error("Image generation failed.");
+    std::lock_guard<std::mutex> lock(log_mutex);
+    if (!last_log_error.empty() && error.find(last_log_error) == std::string::npos &&
+        last_log_error.find(error) == std::string::npos) {
+        error += " (" + last_log_error + ")";
+    }
+    return error;
 }
 
 struct Options {
@@ -24,16 +92,33 @@ ImageEngine::~ImageEngine() {
 
 bool ImageEngine::load(const std::string& model_path, bool gpu, int threads, std::string& error) {
     unload();
+    install_hooks();
+    clear_log_error();
     Options options{sd_ctx_opt_create()};
+    bool opened = false;
+    try {
+        opened = open(options.value, model_path, gpu, threads, error);
+    } catch (const AssertionFailed& failure) {
+        error = failure.what();
+    }
+    if (assertion_hit) {
+        error = assertion_error(error);
+        unload();
+        return false;
+    }
+    return opened;
+}
+
+bool ImageEngine::open(sd_opt* options, const std::string& model_path, bool gpu, int threads, std::string& error) {
     sd_ctx_t* ctx = nullptr;
     // Weights stay memory-mapped so that they are file-backed pages the system
     // can evict, instead of counting against the app's memory limit.
-    if (!options.value ||
-        sd_opt_set_string(options.value, "model_path", model_path.c_str()) != SD_STATUS_OK ||
-        sd_opt_set_bool(options.value, "enable_mmap", true) != SD_STATUS_OK ||
-        (threads > 0 && sd_opt_set_int(options.value, "n_threads", threads) != SD_STATUS_OK) ||
-        (!gpu && sd_opt_set_string(options.value, "backend", "cpu") != SD_STATUS_OK) ||
-        sd_ctx_create(options.value, &ctx) != SD_STATUS_OK) {
+    if (!options ||
+        sd_opt_set_string(options, "model_path", model_path.c_str()) != SD_STATUS_OK ||
+        sd_opt_set_bool(options, "enable_mmap", true) != SD_STATUS_OK ||
+        (threads > 0 && sd_opt_set_int(options, "n_threads", threads) != SD_STATUS_OK) ||
+        (!gpu && sd_opt_set_string(options, "backend", "cpu") != SD_STATUS_OK) ||
+        sd_ctx_create(options, &ctx) != SD_STATUS_OK) {
         error = last_error("Could not open the model.");
         return false;
     }
@@ -79,9 +164,23 @@ Outcome ImageEngine::generate(const ImageRequest& request, const Progress& progr
     }
     progress_ = progress;
     sd_cancel_generation(ctx_, SD_CANCEL_RESET);
+    clear_log_error();
     sd_result_t* result = nullptr;
-    sd_status_t status = sd_generate_image(ctx_, options.value, &result);
+    sd_status_t status = SD_STATUS_OK;
+    std::string assertion;
+    try {
+        status = sd_generate_image(ctx_, options.value, &result);
+        if (assertion_hit) assertion = last_error("assertion failed");
+    } catch (const AssertionFailed& failure) {
+        assertion = failure.what();
+    }
     progress_ = nullptr;
+    if (assertion_hit) {
+        sd_result_free(result);
+        error = assertion_error(assertion);
+        unload();
+        return Outcome::Failed;
+    }
     if (status == SD_STATUS_CANCELLED) {
         sd_result_free(result);
         return Outcome::Cancelled;
@@ -89,7 +188,7 @@ Outcome ImageEngine::generate(const ImageRequest& request, const Progress& progr
     const sd_tensor_t* tensor =
         status == SD_STATUS_OK && result && sd_result_get_image_count(result) > 0 ? sd_result_get_image(result, 0) : nullptr;
     if (!tensor || sd_tensor_type(tensor) != SD_TENSOR_U8 || sd_tensor_rank(tensor) != 3) {
-        error = last_error("Image generation failed.");
+        error = generation_error();
         sd_result_free(result);
         return Outcome::Failed;
     }

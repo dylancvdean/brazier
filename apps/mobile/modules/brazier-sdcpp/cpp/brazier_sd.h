@@ -7,6 +7,7 @@
 #include <vector>
 
 struct sd_ctx_t;
+struct sd_opt;
 
 namespace brazier {
 
@@ -43,6 +44,7 @@ public:
     void unload();
 
 private:
+    bool open(sd_opt* options, const std::string& model_path, bool gpu, int threads, std::string& error);
     std::mutex cancel_mutex_;
     sd_ctx_t* ctx_ = nullptr;
     Progress progress_;
