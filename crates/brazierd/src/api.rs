@@ -8985,8 +8985,19 @@ async fn create_agent_session(
         validate_agent_enabled_tools(&state.data_dir, enabled)?;
     }
     let default_runtime_id = load_default_agent_runtime_id(&state).await?;
+    let named_runtime = request.runtime_id.is_some();
     let runtime_id = resolve_agent_runtime_id(request.runtime_id.take(), &default_runtime_id);
     validate_agent_runtime_id(&runtime_id)?;
+    // A client that names no mode cannot know which tools the default mode
+    // offers: an older mobile app, or a subagent inheriting its parent's
+    // selection. Its list is narrowed to the mode rather than refused. Naming
+    // `simple` and asking for more is still an error.
+    if !named_runtime
+        && runtime_id != crate::agent_types::AGENT_RUNTIME_POWERFUL
+        && let Some(enabled) = request.enabled_tools.as_mut()
+    {
+        enabled.retain(|name| is_simple_mode_tool(name));
+    }
     let elevated = matches!(
         request.permission_mode,
         Some(crate::agent_types::AgentPermissionMode::SkipPermissions)
@@ -12518,6 +12529,29 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // A client that names no mode gets its list narrowed to the default
+        // mode instead.
+        json_request(
+            &app,
+            "PUT",
+            "/api/v1/preferences/agent",
+            json!({ "default_runtime_id": "simple" }),
+        )
+        .await;
+        let (status, narrowed) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": "gguf:test",
+                "enabled_tools": ["shell_run", "git_status", "web_search", "read"]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{narrowed}");
+        assert_eq!(narrowed["runtime_id"], "simple");
+        assert_eq!(narrowed["enabled_tools"], json!(["bash", "read"]));
         // So is any Brazier tool outside the pi-shaped core.
         let (status, body) = json_request(
             &app,
