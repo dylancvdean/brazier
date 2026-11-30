@@ -3669,7 +3669,8 @@ mod tests {
     #[tokio::test]
     async fn generated_media_is_immediate_and_persisted_as_a_blob_reference() {
         let dir = tempdir().unwrap();
-        let settings = runtime_settings::load(dir.path());
+        let mut settings = runtime_settings::load(dir.path());
+        settings.show_generated_images_to_model = true;
         let blob = crate::blob_store::store_bytes(
             dir.path(),
             b"test image",
@@ -3733,6 +3734,11 @@ mod tests {
     async fn generated_media_context_requires_vision_and_the_setting() {
         let dir = tempdir().unwrap();
         let mut settings = runtime_settings::load(dir.path());
+        assert!(
+            !settings.show_generated_images_to_model,
+            "showing generated images to the model is opt-in"
+        );
+        settings.show_generated_images_to_model = true;
         let mut caps = ModelCapabilities {
             input_modalities: vec!["text".into()],
             output_modalities: vec!["text".into()],
