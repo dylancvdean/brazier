@@ -13,11 +13,11 @@ export function hostLabel(index: HostIndex, id: string, origin: string): string 
   return index.hosts.find((host) => host.id === id)?.name || new URL(origin).host;
 }
 
-export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onRemove, onAdd, onModels, onKnowledge, onLicenses, onClose }: {
+export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onRemove, onAdd, onModels, onKnowledge, onMemory, onLicenses, onClose }: {
   saved: SavedHosts; theme: ThemePreference; error: string;
   onTheme: (theme: ThemePreference) => void; onSelect: (id: string) => void;
   onRename: (id: string, name: string) => void; onRemove: (id: string) => void;
-  onAdd: () => void; onModels: () => void; onKnowledge: () => void; onLicenses: () => void; onClose?: () => void;
+  onAdd: () => void; onModels: () => void; onKnowledge: () => void; onMemory: () => void; onLicenses: () => void; onClose?: () => void;
 }) {
   const styles = useStyles();
   const palette = useTheme();
@@ -53,6 +53,13 @@ export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onR
         <Text style={styles.body}>Wikipedia</Text>
         <Text style={styles.listMeta}>Text-only archives for offline lookup in chat and the agent.</Text>
         <Action label="Manage archives" quiet onPress={onKnowledge} />
+      </View>
+
+      <Text accessibilityRole="header" style={styles.section}>Memory</Text>
+      <View style={styles.card}>
+        <Text style={styles.body}>What your host remembers</Text>
+        <Text style={styles.listMeta}>Facts saved from past conversations, used in chats with a paired host.</Text>
+        <Action label="View memories" quiet onPress={onMemory} />
       </View>
 
       <Text accessibilityRole="header" style={styles.section}>Hosts</Text>

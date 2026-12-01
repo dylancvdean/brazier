@@ -7,10 +7,12 @@ import { daemonClient, DaemonError, UnreachableError, type Credential, type Host
 import { Chat } from './Chat.tsx';
 import { hostGenerator } from './blobFiles.ts';
 import { Generate } from './Generate.tsx';
+import { HostSwitch } from './HostSwitch.tsx';
 import { defaultPreferences, DEVICE_ID, hostId, renameHost, selectHost, type Preferences } from './hosts.ts';
 import { deviceBackend, deviceEngine, deviceGenerator, interruptedLoadReport } from './local/device.ts';
 import { Knowledge } from './Knowledge.tsx';
 import { Licenses } from './Licenses.tsx';
+import { Memories } from './Memories.tsx';
 import { Models } from './Models.tsx';
 import { backStep, type AppView } from './navigation.ts';
 import { checkLocalNetwork } from './localNetwork';
@@ -234,18 +236,22 @@ function Shell({ preferences, onPreferences }: {
       onSelect={(id) => { void applyIndex(selectHost(saved.index, id)); setView('chat'); }}
       onRename={(id, next) => void applyIndex(renameHost(saved.index, id, next))}
       onRemove={(id) => void remove(id)} onAdd={() => setView('pairing')} onModels={() => setView('models')}
-      onKnowledge={() => setView('knowledge')} onLicenses={() => setView('licenses')} onClose={() => setView('chat')} />;
+      onKnowledge={() => setView('knowledge')} onMemory={() => setView('memory')} onLicenses={() => setView('licenses')} onClose={() => setView('chat')} />;
   const models = <Models onClose={() => setView(onDevice ? 'chat' : 'settings')}
     onChanged={() => setModelsRevision((value) => value + 1)} />;
   const knowledge = <Knowledge client={onDevice ? null : hostBackend} scopes={host?.scopes ?? null} hostName={name}
     blocked={access?.message ?? null} onClose={() => setView(onDevice ? 'chat' : 'settings')} />;
+  const choose = (id: string) => { void applyIndex(selectHost(saved.index, id)); setAgent('unopened'); setView('chat'); };
+  const location = (title?: string, busy?: boolean) => <HostSwitch saved={saved} title={title} busy={busy}
+    onSelect={choose} onManage={() => setView('settings')} />;
   const licenses = <Licenses onClose={() => setView('settings')} />;
+  const memory = <Memories client={onDevice || access || !host ? null : hostBackend} onDevice={onDevice} hostName={name} onClose={() => setView('settings')} />;
 
 
   // Chat stays mounted behind Settings and Models so a draft or a running reply survives the visit.
   if (onDevice || !credential || !hostBackend || !generator) {
     return <>
-      {view === 'settings' ? settings : view === 'models' ? models : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : null}
+      {view === 'settings' ? settings : view === 'models' ? models : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : view === 'memory' ? memory : null}
       {generateOpened ? <View style={view === 'generate' ? styles.flex : { display: 'none' }}>
         <Generate key={DEVICE_ID} generator={deviceGenerator} hostName="This device" visible={view === 'generate'}
           onUnauthorized={() => undefined} onClose={() => setView('chat')} onOpenModels={() => setView('models')} />
@@ -255,7 +261,7 @@ function Shell({ preferences, onPreferences }: {
           disabledTools={preferences.disabledLocalTools}
           onDisabledTools={(disabledLocalTools) => onPreferences({ disabledLocalTools })} onUnauthorized={() => undefined}
           onOpenSettings={() => setView('settings')} onOpenModels={() => setView('models')}
-          onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} onOpenAgent={() => undefined} />
+          onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} onOpenAgent={() => undefined} location={location} />
       </View>
     </>;
   }
@@ -267,6 +273,7 @@ function Shell({ preferences, onPreferences }: {
   if (view === 'models' && (blocked || !host)) return models;
   if (view === 'knowledge' && (blocked || !host)) return knowledge;
   if (view === 'licenses' && (blocked || !host)) return licenses;
+  if (view === 'memory' && (blocked || !host)) return memory;
 
   if (blocked) {
     const access = blocked;
@@ -276,6 +283,7 @@ function Shell({ preferences, onPreferences }: {
         {access.pairAgain ? `Pair with ${name} again` : `Can’t reach ${name}`}</Text>
       <Text accessibilityRole="alert" style={styles.body}>{access.message}</Text>
       {storageError ? <ErrorText message={storageError} /> : null}
+      {location()}
       {access.pairAgain
         ? <Action label="Pair again" onPress={() => setView('pairing')} />
         : <Action label="Retry connection" onPress={() => setRevision((value) => value + 1)} />}
@@ -290,6 +298,7 @@ function Shell({ preferences, onPreferences }: {
 
   if (!host) {
     return <View style={styles.empty}><Busy label={`Connecting to ${name}…`} />
+      {location()}
       <Action label="Hosts and settings" quiet onPress={() => setView('settings')} /></View>;
   }
 
@@ -300,7 +309,7 @@ function Shell({ preferences, onPreferences }: {
       style={{ paddingHorizontal: 12, paddingVertical: 6 }} onPress={() => setRevision((value) => value + 1)}>
       <Text accessibilityLiveRegion="polite" style={styles.listMeta}>Can’t reach {name}. Reconnecting… Tap to retry now.</Text>
     </Pressable> : null}
-    {view === 'settings' ? settings : view === 'models' ? models : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : null}
+    {view === 'settings' ? settings : view === 'models' ? models : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : view === 'memory' ? memory : null}
     {/* Stays mounted once opened so a running generation is not lost on returning to the chat. */}
     {generateOpened ? <View style={view === 'generate' ? styles.flex : { display: 'none' }}>
       <Generate key={hostId(credential)} generator={generator} hostName={name} visible={view === 'generate'}
@@ -310,7 +319,7 @@ function Shell({ preferences, onPreferences }: {
       <Chat key={hostId(credential)} backend={hostBackend} credential={credential} hostName={name}
         disabledTools={preferences.disabledTools} onDisabledTools={(disabledTools) => onPreferences({ disabledTools })}
         onUnauthorized={reportAccess} onOpenSettings={() => setView('settings')} onOpenAgent={() => setAgent('shown')}
-        onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} />
+        onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} location={location} />
     </View>
     {agent === 'unopened' ? null : <View style={main === 'agent' ? styles.flex : { display: 'none' }}>
       {host.scopes.includes('agent')

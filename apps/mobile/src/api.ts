@@ -1,4 +1,5 @@
 import { isCertificateSha256, normalizeShareableOrigin, PAIRING_SCOPES, type PairingScope } from '../../../packages/pairing/src/invite.ts';
+import { recallMemories, type Memory, type MemoryPreference } from './memories.ts';
 
 export type InviteInput = { origin: string; pairingId: string; code: string; certificateSha256?: string };
 export type Credential = { origin: string; instanceId: string; apiKey: string; certificateSha256?: string };
@@ -53,7 +54,14 @@ export const conversationTitle = (title: string) => Array.from(title.replace(/\s
 export type Message = {
   id: string; parent_id: string | null; role: string; content: unknown; status?: string;
   tool_calls?: unknown[] | null; tool_call_id?: string | null;
+  /** The model's reasoning is kept under `reasoning_content`, as the desktop app keeps it. */
+  metadata?: Record<string, unknown> | null;
 };
+/** The reasoning a model wrote before a saved reply, or '' when it wrote none. */
+export function reasoningOf(message: Pick<Message, 'metadata'>): string {
+  const reasoning = message.metadata?.reasoning_content;
+  return typeof reasoning === 'string' ? reasoning.trim() : '';
+}
 export type OpenAiMessage = { role: string; content: string; tool_calls?: unknown[]; tool_call_id?: string };
 export type Tool = { name: string; title: string; description?: string; network: boolean; source?: string; server_name?: string };
 export type ToolCall = {
@@ -62,9 +70,14 @@ export type ToolCall = {
   media?: { sha256: string; mime_type: string; name?: string | null }[];
 };
 /** A message the host produced while running tools; saved so later turns keep the tool results. */
-export type TranscriptMessage = { role: string; content: unknown; tool_calls?: unknown[] | null; tool_call_id?: string | null };
+export type TranscriptMessage = {
+  role: string; content: unknown; tool_calls?: unknown[] | null; tool_call_id?: string | null;
+  reasoning_content?: string | null;
+};
 export type ChatEvents = {
   onToken: (token: string) => void;
+  /** Reasoning the model writes before its answer; never part of the returned reply. */
+  onReasoning?: (text: string) => void;
   onToolCall?: (call: ToolCall) => void;
   onTranscript?: (message: TranscriptMessage) => void;
   /** What is happening before any text arrives: the model loading, or the tool being called. */
@@ -281,6 +294,17 @@ export function daemonClient(fetch: Request, credential: Credential) {
     async tools(): Promise<Tool[]> {
       return (await json<{ data: Tool[] }>('/api/v1/tools')).data;
     },
+    async memories(query?: string, limit = 100): Promise<Memory[]> {
+      const search = query ? `&q=${encodeURIComponent(query)}` : '';
+      return (await json<{ data: Memory[] }>(`/api/v1/memories?limit=${limit}${search}`)).data;
+    },
+    async removeMemory(id: string): Promise<void> {
+      await json(`/api/v1/memories/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+    memoryPreference: () => json<MemoryPreference>('/api/v1/preferences/memory'),
+    recall(prompt: string): Promise<string | null> {
+      return recallMemories(this, prompt);
+    },
     wikipediaLibrary: (refresh = false) =>
       json<WikipediaLibrary>(`/api/v1/knowledge/wikipedia${refresh ? '?refresh=true' : ''}`),
     installWikipedia: (id: string) =>
@@ -361,6 +385,18 @@ export function chatBranch(messages: Message[]): Message[] {
   return branch.reverse();
 }
 
+/**
+ * The conversation up to the user message the shown reply answers, for writing that reply again; null when
+ * there is no reply to redo. The old reply stays saved as another branch, as on the desktop app.
+ */
+export function regenerationPoint(branch: readonly Message[]): { user: Message; history: Message[] } | null {
+  // Media right after a tool result, in a user-role message, is the host handing it to the model, not something the user sent.
+  const at = branch.map(({ role, content }, index) =>
+    role === 'user' && !(branch[index - 1]?.role === 'tool' && typeof content !== 'string')).lastIndexOf(true);
+  if (at < 0 || at === branch.length - 1 || typeof branch[at].content !== 'string') return null;
+  return { user: branch[at], history: branch.slice(0, at + 1) };
+}
+
 const wireContent = (content: unknown) => typeof content === 'string' ? content : JSON.stringify(content ?? '');
 
 export function chatContext(messages: Message[]): OpenAiMessage[] {
@@ -432,7 +468,7 @@ async function readWithin(reader: ReadableStreamDefaultReader<Uint8Array>, stall
 export async function consumeChatStream(
   body: ReadableStream<Uint8Array>, signal: AbortSignal, events: ChatEvents | ChatEvents['onToken'], stallMs?: number,
 ): Promise<string> {
-  const { onToken, onToolCall, onTranscript, onStatus, onSaved } = typeof events === 'function' ? { onToken: events } as ChatEvents : events;
+  const { onToken, onReasoning, onToolCall, onTranscript, onStatus, onSaved } = typeof events === 'function' ? { onToken: events } as ChatEvents : events;
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let result = '';
@@ -463,7 +499,7 @@ export async function consumeChatStream(
         }
         const payload = JSON.parse(data) as {
           error?: { message?: string } | string;
-          choices?: { delta?: { content?: string; tool_calls?: { function?: { name?: string } }[] }; finish_reason?: string | null }[];
+          choices?: { delta?: { content?: string; reasoning_content?: string; tool_calls?: { function?: { name?: string } }[] }; finish_reason?: string | null }[];
           brazier?: {
             tool_call?: ToolCall; transcript_message?: TranscriptMessage;
             saved_messages?: Message[];
@@ -493,6 +529,7 @@ export async function consumeChatStream(
         // The host streams a call as the model writes it and runs it afterwards; name it while it runs.
         const calling = choice?.finish_reason ? undefined : choice?.delta?.tool_calls?.find((call) => call.function?.name);
         if (calling) onStatus?.(`Calling ${calling.function!.name}…`);
+        if (choice?.delta?.reasoning_content) onReasoning?.(choice.delta.reasoning_content);
         const token = choice?.delta?.content;
         if (token) {
           result += token;

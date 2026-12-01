@@ -271,6 +271,17 @@ device both implement it, and each on-device runtime is a `Runtime` behind it.
 4. Choose a text model to prepare it for chat. Open a saved conversation or start
    a new one, send a message, and use **Stop** to abort generation.
 
+A model's reasoning is shown folded above its reply, with a paired host or on
+this device, and is saved with the reply. **Regenerate** under the last reply
+writes it again; the earlier reply stays saved as another branch, which the
+desktop app can switch to.
+
+Chats with a paired host use what the host remembers: each turn recalls the
+host's saved memories with the host's memory settings (the defaults when the
+phone was paired without **management** access, which reading them needs).
+**Settings → Memory** lists, searches and forgets memories. New memories are
+saved from the desktop app; chats on this device do not use memory.
+
 For a local Android emulator smoke test, a **debug** build also accepts
 `http://10.0.2.2:7614` (the emulator's host-loopback alias). Start a local
 daemon on port 7614 with authentication enabled, then issue an inference invite

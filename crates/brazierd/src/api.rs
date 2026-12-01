@@ -8474,6 +8474,13 @@ async fn save_turn(
     reasoning: String,
     media: Vec<(String, brazier_runtime::tools::ToolMedia)>,
 ) -> anyhow::Result<Vec<Value>> {
+    // Kept where the desktop app keeps it, so every client shows the same reasoning.
+    let reasoning_metadata = |reasoning: Option<&str>| {
+        reasoning
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| json!({ "reasoning_content": text }))
+    };
     let mut saved = Vec::new();
     let mut parent = turn.parent_id.clone();
     let mut drafts = Vec::new();
@@ -8509,7 +8516,8 @@ async fn save_turn(
             metadata: thinking,
         });
     }
-    if !answer.trim().is_empty() {
+    // A reply cut off while the model was still reasoning is kept for that reasoning.
+    if !answer.trim().is_empty() || !reasoning.trim().is_empty() {
         drafts.push(CreateMessage {
             parent_id: None,
             role: brazier_protocol::types::Role::Assistant,
@@ -8520,8 +8528,7 @@ async fn save_turn(
             source: None,
             correlation_id: None,
             status: None,
-            metadata: (!reasoning.trim().is_empty())
-                .then(|| json!({ "reasoning_content": reasoning })),
+            metadata: reasoning_metadata(Some(&reasoning)),
         });
     }
     let mut seen = std::collections::HashSet::new();
@@ -11031,6 +11038,9 @@ mod tests {
         let (tx, source) = mpsc::channel(8);
         let saved = slot();
         let mut relayed = relay_turn(source, Some(turn(&stored[3].id)), Arc::clone(&saved));
+        tx.send(Ok(StreamEvent::Reasoning("Asked twice.".to_owned())))
+            .await
+            .unwrap();
         tx.send(Ok(StreamEvent::Content("Again.".to_owned())))
             .await
             .unwrap();
@@ -11047,6 +11057,10 @@ mod tests {
             .expect("reported to the client");
         assert_eq!(reported.as_array().unwrap().len(), 1);
         assert_eq!(reported[0]["content"], "Again.");
+        assert_eq!(
+            reported[0]["metadata"]["reasoning_content"], "Asked twice.",
+            "the reasoning is saved where the desktop app saves it"
+        );
 
         // A turn that is stopped saves nothing.
         let (tx, source) = mpsc::channel(8);
@@ -11073,6 +11087,21 @@ mod tests {
                 .unwrap()
                 .len(),
             5
+        );
+
+        // A reply that ran out while the model was still reasoning keeps that reasoning.
+        let (tx, source) = mpsc::channel(8);
+        drop(relay_turn(source, Some(turn(&stored[3].id)), slot()));
+        tx.send(Ok(StreamEvent::Reasoning("Still thinking".to_owned())))
+            .await
+            .unwrap();
+        tx.send(Ok(StreamEvent::End)).await.unwrap();
+        assert!(!turns::wait(&conversation.id, Duration::from_secs(5)).await);
+        let stored = state.db.list_messages(&conversation.id).await.unwrap();
+        assert_eq!(stored.len(), 6);
+        assert_eq!(
+            stored[5].metadata.as_ref().unwrap()["reasoning_content"],
+            "Still thinking"
         );
     }
 

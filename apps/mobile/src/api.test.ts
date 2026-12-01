@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { encodePairingInvite, parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
   chatBranch, chatContext, toolCallsOf, claimInvite, consumeChatStream, daemonClient, DaemonError,
-  pairingOrigin, parseCredential, previewInvite, UnreachableError,
+  pairingOrigin, parseCredential, previewInvite, reasoningOf, regenerationPoint, UnreachableError,
 } from './api.ts';
 
 const origin = 'https://brazier.example';
@@ -408,6 +408,43 @@ test('a host too old to save turns is treated as not running one', async () => {
   const client = daemonClient(async () => new Response('', { status: 404 }), credential);
   assert.equal(await client.turnActive('c1'), false);
   assert.equal(await client.turnState('c1'), 'unsupported');
+});
+
+test('reasoning is reported apart from the reply and read back from a saved message', async () => {
+  const frames = [
+    { choices: [{ delta: { reasoning_content: 'Two plus ' } }] },
+    { choices: [{ delta: { reasoning_content: 'two.' } }] },
+    { choices: [{ delta: { content: 'Four.' } }] },
+  ].map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('') + 'data: [DONE]\n\n';
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode(frames)); controller.close(); },
+  });
+  let reasoning = '';
+  const answer = await consumeChatStream(stream, new AbortController().signal, {
+    onToken: () => undefined, onReasoning: (text) => { reasoning += text; },
+  });
+  assert.equal(answer, 'Four.');
+  assert.equal(reasoning, 'Two plus two.');
+  const saved = { metadata: { reasoning_content: ' Two plus two. ' } };
+  assert.equal(reasoningOf(saved), 'Two plus two.');
+  assert.equal(reasoningOf({ metadata: null }), '');
+  assert.equal(reasoningOf({ metadata: { reasoning_content: 4 } }), '');
+});
+
+test('a reply is regenerated from the user message it answered', () => {
+  const message = (id: string, role: string, parent_id: string | null, content: unknown = id) => ({ id, role, parent_id, content });
+  const branch = [message('u1', 'user', null), message('a1', 'assistant', 'u1'), message('u2', 'user', 'a1'),
+    message('call', 'assistant', 'u2'), message('result', 'tool', 'call'), message('a2', 'assistant', 'result')];
+  const point = regenerationPoint(branch)!;
+  assert.equal(point.user.id, 'u2');
+  assert.deepEqual(point.history.map(({ id }) => id), ['u1', 'a1', 'u2']);
+  assert.equal(regenerationPoint(branch.slice(0, 3)), null, 'nothing answered the last message yet');
+  const withNote = [...branch.slice(0, 5), message('note', 'user', 'result', [{ type: 'brazier_blob' }]), message('a2', 'assistant', 'note')];
+  assert.equal(regenerationPoint(withNote)?.user.id, 'u2', 'media the host hands the model is not a user message');
+  const stopped = [...branch.slice(0, 5), message('u3', 'user', 'again'), message('a3', 'assistant', 'sure')];
+  assert.equal(regenerationPoint(stopped)?.user.id, 'u3', 'a prompt sent after a turn that ended on a tool result is the user’s');
+  assert.equal(regenerationPoint([]), null);
+  assert.equal(regenerationPoint([message('u', 'user', null, [{ type: 'image_url' }]), message('a', 'assistant', 'u')]), null);
 });
 
 test('a chat stream that goes quiet is given up as unreachable, and one that keeps talking is not', async () => {

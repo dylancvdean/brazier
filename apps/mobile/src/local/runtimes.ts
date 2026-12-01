@@ -1,6 +1,6 @@
 import type { LlamaContext } from 'llama.rn';
 import { NativeEventEmitter, NativeModules, Platform, type NativeModule } from 'react-native';
-import { answerDelta, type ChatTurn, type Runtime } from './engine.ts';
+import { answerDelta, reasoningDelta, type ChatTurn, type Runtime } from './engine.ts';
 import { CONTEXT_TOKENS, contextBytes } from './memory.ts';
 import { ImageCancelled, type ImageFile, type ImageProgress, type ImageRequest, type ImageRuntime } from './images.ts';
 import { videoFiles, type InstalledModel } from './models.ts';
@@ -17,16 +17,20 @@ export function llamaRuntime(modelPath: (model: InstalledModel) => string): Runt
       // llama.rn falls back to the CPU where the GPU cannot be used, such as the iOS Simulator.
       context = await initLlama({ model: modelPath(model), n_ctx: CONTEXT_TOKENS, n_gpu_layers: 99 });
     },
-    async generate(messages, signal, onToken) {
+    async generate(messages, signal, onToken, onReasoning) {
       const current = context;
       if (!current) throw new Error('The model is not loaded.');
       const stop = () => { void current.stopCompletion().catch(() => undefined); };
       signal.addEventListener('abort', stop, { once: true });
       let shown = '';
+      let thought = '';
       try {
         const result = await current.completion({ messages, jinja: true, reasoning_format: 'auto' }, (data) => {
+          if (signal.aborted) return;
+          const thinking = reasoningDelta(thought, data);
+          if (thinking) { thought += thinking; onReasoning?.(thinking); }
           const added = answerDelta(shown, data);
-          if (!added || signal.aborted) return;
+          if (!added) return;
           shown += added;
           onToken(added);
         });
@@ -35,19 +39,23 @@ export function llamaRuntime(modelPath: (model: InstalledModel) => string): Runt
         signal.removeEventListener('abort', stop);
       }
     },
-    async generateWithTools(messages, tools, signal, onToken) {
+    async generateWithTools(messages, tools, signal, onToken, onReasoning) {
       const current = context;
       if (!current) throw new Error('The model is not loaded.');
       const stop = () => { void current.stopCompletion().catch(() => undefined); };
       signal.addEventListener('abort', stop, { once: true });
       let shown = '';
+      let thought = '';
       try {
         const result = await current.completion({
           messages, jinja: true, reasoning_format: 'auto',
           ...(tools.length ? { tools, tool_choice: 'auto' } : {}),
         }, (data) => {
+          if (signal.aborted) return;
+          const thinking = reasoningDelta(thought, data);
+          if (thinking) { thought += thinking; onReasoning?.(thinking); }
           const added = answerDelta(shown, data);
-          if (!added || signal.aborted) return;
+          if (!added) return;
           shown += added;
           onToken(added);
         });

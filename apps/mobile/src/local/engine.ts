@@ -28,6 +28,8 @@ export type ChatBackend = ChatEngine & {
   appendUserMessage(id: string, viewedBranch: readonly Message[], content: string):
     Promise<{ user: Message; history: Message[] }>;
   tools(): Promise<Tool[]>;
+  /** What the host remembers about the user that this turn should see, as a system message; hosts only. */
+  recall?(prompt: string): Promise<string | null>;
   /** On this device: whether the model's runtime can call tools. A host decides this itself. */
   supportsTools?(modelId: string): Promise<boolean>;
   /** On this device: a reason to ask before loading the model, such as one too large for memory. */
@@ -50,13 +52,16 @@ export type Runtime = {
   builtIn?(): Promise<Model[]>;
   /** `model` is null for a built-in model. */
   load(model: InstalledModel | null, signal?: AbortSignal): Promise<void>;
-  generate(messages: ChatTurn[], signal: AbortSignal, onToken: (token: string) => void): Promise<string>;
+  generate(
+    messages: ChatTurn[], signal: AbortSignal, onToken: (token: string) => void, onReasoning?: (text: string) => void,
+  ): Promise<string>;
   /**
    * One round of a reply that may call tools: the text written and the calls asked for. Runtimes without
    * it chat without tools.
    */
   generateWithTools?(
     messages: ToolTurn[], tools: readonly object[], signal: AbortSignal, onToken: (token: string) => void,
+    onReasoning?: (text: string) => void,
   ): Promise<{ content: string; calls: RequestedCall[] }>;
   unload(): Promise<void>;
 };
@@ -207,6 +212,12 @@ export function answerDelta(shown: string, data: { token: string; content?: stri
   return content.startsWith(shown) ? content.slice(shown.length) : '';
 }
 
+/** Reasoning to show for a streamed llama.cpp token: what was added to the reasoning reported so far. */
+export function reasoningDelta(shown: string, data: { reasoning_content?: string }): string {
+  const reasoning = data.reasoning_content ?? '';
+  return reasoning.startsWith(shown) ? reasoning.slice(shown.length) : '';
+}
+
 /** The local engine: picks the runtime for a model and keeps at most one model loaded. */
 export type LocalEngine = ChatEngine & {
   /** Frees the loaded model; with an id, only if that model is the one loaded. Waits for a reply being written. */
@@ -263,7 +274,7 @@ export function localEngine(
       return !!localTools && !!(await resolve(modelId).catch(() => null))?.runtime.generateWithTools;
     },
     chat(model, messages, signal, events, tools = []) {
-      const { onToken, onToolCall, onTranscript } = typeof events === 'function' ? { onToken: events } as ChatEvents : events;
+      const { onToken, onReasoning, onToolCall, onTranscript } = typeof events === 'function' ? { onToken: events } as ChatEvents : events;
       const stopped = () => { if (signal.aborted) throw new DaemonError('Chat stopped.'); };
       return queued(async () => {
         await load(model, signal);
@@ -271,14 +282,14 @@ export function localEngine(
         const { runtime } = loaded!;
         const definitions = localTools && runtime.generateWithTools ? localTools.definitions(tools) : [];
         if (!definitions.length) {
-          const answer = await runtime.generate(chatTurns(messages), signal, onToken);
+          const answer = await runtime.generate(chatTurns(messages), signal, onToken, onReasoning);
           stopped();
           return answer;
         }
         const turns = toolTurns(messages);
         for (let round = 1; ; round += 1) {
           const { content, calls } = await runtime.generateWithTools!(
-            turns, round < MAX_TOOL_ROUNDS ? definitions : [], signal, onToken);
+            turns, round < MAX_TOOL_ROUNDS ? definitions : [], signal, onToken, onReasoning);
           stopped();
           if (!calls.length || round === MAX_TOOL_ROUNDS) return content;
           const wire = calls.map((call): WireCall => ({

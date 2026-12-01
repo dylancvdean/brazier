@@ -87,6 +87,14 @@ test('tool rounds are saved with their calls and results', async () => {
   assert.equal(toolCallsOf(saved).get(round.id)?.[0].output, 'hits');
 });
 
+test('a reply keeps the reasoning that led to it', async () => {
+  const { store } = memory();
+  const chat = await store().createConversation('Think');
+  const metadata = { reasoning_content: 'Two plus two.' };
+  await store().createMessage(chat.id, { parent_id: null, role: 'assistant', content: 'Four.', metadata });
+  assert.deepEqual((await store().messages(chat.id))[0].metadata, metadata);
+});
+
 test('the conversation written to last is listed first', async () => {
   const local = memory().store();
   const first = await local.createConversation('First');

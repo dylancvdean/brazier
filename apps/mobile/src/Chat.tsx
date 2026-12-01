@@ -1,10 +1,10 @@
 import { withReconnect } from './reconnect.ts';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
 } from 'react-native';
 import {
-  chatBranch, chatContext, DaemonError, messageText, toolCallsOf, turnPath,
+  chatBranch, chatContext, DaemonError, messageText, reasoningOf, regenerationPoint, toolCallsOf, turnPath,
   type Conversation, type Credential, type Message, type Model, type Tool, type ToolCall, type TranscriptMessage,
 } from './api.ts';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
@@ -30,18 +30,37 @@ function ToolCalls({ calls }: { calls: readonly ToolCall[] }) {
   </Pressable>)}</>;
 }
 
+const reasoningMetadata = (reasoning?: string | null) =>
+  reasoning?.trim() ? { metadata: { reasoning_content: reasoning.trim() } } : {};
+
+/** A model's reasoning, folded to one line until it is opened. */
+function Reasoning({ text, live = false }: { text: string; live?: boolean }) {
+  const styles = useStyles();
+  const [open, setOpen] = useState(false);
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  return <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }}
+    accessibilityLabel={live ? 'Reasoning, in progress' : 'Reasoning'} style={styles.card} onPress={() => setOpen(!open)}>
+    <Text style={styles.listMeta}>{open ? '▾' : '▸'} {live ? 'Reasoning…' : 'Reasoning'}</Text>
+    <Text selectable={open} numberOfLines={open ? undefined : 2} style={[styles.listMeta, { fontStyle: 'italic' }]}>
+      {open ? trimmed : trimmed.replace(/\s+/g, ' ').slice(live ? -160 : 0)}</Text>
+  </Pressable>;
+}
+
 /**
  * `backend` is a paired host or this device. With `onOpenModels` set the chat is on this device: its tools
  * run on the phone, and the host-only entry point (Agent) is not shown.
  */
 export function Chat({
   backend: api, credential, hostName, modelsRevision = 0, disabledTools, onDisabledTools, onUnauthorized, onOpenSettings,
-  onOpenGenerate, onOpenAgent, onOpenModels,
+  onOpenGenerate, onOpenAgent, onOpenModels, location,
 }: {
   backend: ChatBackend; credential: Credential | null; hostName: string; modelsRevision?: number;
   disabledTools: readonly string[];
   onDisabledTools: (names: string[]) => void; onUnauthorized: (error: unknown) => void; onOpenSettings: () => void;
   onOpenGenerate: () => void; onOpenAgent: () => void; onOpenModels?: () => void;
+  /** The conversation title with the switch for where inference runs under it. */
+  location?: (title: string, busy: boolean) => ReactNode;
 }) {
   const styles = useStyles();
   const palette = useTheme();
@@ -55,6 +74,7 @@ export function Chat({
   const [showDrawer, setShowDrawer] = useState(false);
   const [draft, setDraft] = useState('');
   const [streamed, setStreamed] = useState('');
+  const [thinking, setThinking] = useState('');
   const [tools, setTools] = useState<Tool[]>([]);
   const [showTools, setShowTools] = useState(false);
   const [running, setRunning] = useState<ToolCall[]>([]);
@@ -299,20 +319,24 @@ export function Chat({
     void send(queued[0]);
   }, [busy, model, queued]);
 
-  /** `prompt` null answers the message already at the end of the conversation, which was sent but never replied to. */
-  async function send(prompt: string | null) {
+  /**
+   * Sends `prompt`. Null answers the message already at the end of the conversation, which was sent but never
+   * replied to; with `again` the shown reply is written anew from the message it answered.
+   */
+  async function send(prompt: string | null, again?: { user: Message; history: Message[] }) {
     if (!model || busy || currentTurn.current) return;
     if (prompt === null && (!selected || messages.at(-1)?.role !== 'user')) return;
     const turn = new AbortController();
     currentTurn.current = turn;
     setBusy('Generating…');
     setError('');
-    let stored = false;
+    let stored = !!again;
     let failed = false;
     // Once the reply is complete, Stop no longer discards it: it is being saved.
     let answered = false;
     let opened = selected;
     let known = messages.length;
+    const shown = messages;
     try {
       const chat = opened = selected ?? await api.createConversation(prompt!);
       if (!selected) {
@@ -324,8 +348,8 @@ export function Chat({
       // The reply may have been saved, or still be on its way, without this app having heard: a second answer
       // would put the first on a branch nobody sees.
       if (prompt === null && !local && await follow(chat, messages.length)) { answered = true; return; }
-      const { user, history } = prompt === null ? { user: messages.at(-1)!, history: messages }
-        : await api.appendUserMessage(chat.id, selected ? messages : [], prompt);
+      const { user, history } = again ?? (prompt === null ? { user: messages.at(-1)!, history: messages }
+        : await api.appendUserMessage(chat.id, selected ? messages : [], prompt));
       stored = true;
       setMessages(history);
       known = history.length;
@@ -336,19 +360,28 @@ export function Chat({
       let hostSaved: Message[] | null = null;
       const transcript: TranscriptMessage[] = [];
       const calls: ToolCall[] = [];
-      const answer = await api.chat(model, chatContext(history), turn.signal, {
+      // What the model reasoned since its last tool round; saved with the message it led to.
+      let thought = '';
+      const remembered = await api.recall?.(prompt ?? messageText(user.content)).catch(() => null);
+      if (turn.signal.aborted) return;
+      // Sent with this turn only: memories are the host's to keep, not part of the conversation.
+      const context = [...(remembered ? [{ role: 'system', content: remembered }] : []), ...chatContext(history)];
+      const answer = await api.chat(model, context, turn.signal, {
         onToken: (token) => { setStatus(''); setStreamed((text) => text + token); },
+        onReasoning: (text) => { thought += text; setStatus(''); setThinking(thought); },
         onToolCall: (call) => { calls.push(call); setRunning([...calls]); setStatus(''); },
         onStatus: setStatus,
         onSaved: (stored) => { hostSaved = stored; },
         onTranscript: (message) => {
-          transcript.push(message);
           if (message.role === 'assistant') {
+            transcript.push({ ...message, reasoning_content: message.reasoning_content || thought });
+            thought = '';
+            setThinking('');
             setStreamed('');
             // A device runs the calls itself, one after another; a host names its calls as they stream.
             if (local) setStatus(`Calling ${toolCallsOf([{ ...message, id: '', parent_id: null }]).get('')
               ?.map(({ name }) => name).join(', ') ?? 'a tool'}…`);
-          }
+          } else transcript.push(message);
         },
       }, enabledTools.map(({ name }) => name), saving);
       if (hostSaved) {
@@ -364,13 +397,13 @@ export function Chat({
         const step = await api.createMessage(chat.id, {
           parent_id: parent, role: entry.role, content: entry.content ?? '',
           tool_calls: entry.tool_calls ?? null, tool_call_id: entry.tool_call_id ?? null,
-          ...(entry.role === 'assistant' ? { model } : {}),
+          ...(entry.role === 'assistant' ? { model, ...reasoningMetadata(entry.reasoning_content) } : {}),
         });
         saved.push(step);
         parent = step.id;
       }
       if (answer.trim()) {
-        saved.push(await api.createMessage(chat.id, { parent_id: parent, role: 'assistant', content: answer, model }));
+        saved.push(await api.createMessage(chat.id, { parent_id: parent, role: 'assistant', content: answer, model, ...reasoningMetadata(thought) }));
       }
       const generated = generatedMediaMessage(calls);
       if (generated) saved.push(await api.createMessage(chat.id, { parent_id: saved.at(-1)!.id, ...generated, model }));
@@ -392,8 +425,11 @@ export function Chat({
       // A turn that failed or was stopped does not carry on with the queue: what was not sent goes back to the composer.
       if (!stored || failed || stopped) unsend(stored || prompt === null ? [] : [prompt]);
       if (stopped) setError('Generation stopped. Unfinished replies are not saved.');
+      // The reply being replaced is still saved: show it again when no new one took its place.
+      if (again && (failed || stopped) && shownChat.current?.id === opened?.id) setMessages(shown);
       currentTurn.current = null;
       setStreamed('');
+      setThinking('');
       setRunning([]);
       setStatus('');
       setBusy('');
@@ -405,6 +441,7 @@ export function Chat({
   const unanswered = !!selected && !busy && !checking && !queued.length && messages.at(-1)?.role === 'user';
   const modelName = (id: string) => models.find((entry) => entry.id === id)?.name ?? id;
   const visible = messages.filter(({ role }) => role === 'user' || role === 'assistant');
+  const redo = useMemo(() => model && selected ? regenerationPoint(messages) : null, [model, selected, messages]);
   const savedCalls = useMemo(() => toolCallsOf(messages), [messages]);
   const savedMedia = useMemo(() => mediaByMessage(messages), [messages]);
   const toggleTool = (name: string) => onDisabledTools(disabledTools.includes(name)
@@ -415,7 +452,8 @@ export function Chat({
   return <KeyboardScreen>
     <View style={styles.topBar}>
       <IconButton glyph="☰" label="Conversations" onPress={() => { Keyboard.dismiss(); setShowDrawer(true); }} />
-      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{selected?.title ?? 'New chat'}</Text>
+      {location?.(selected?.title ?? 'New chat', !!busy)
+        ?? <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{selected?.title ?? 'New chat'}</Text>}
       <Pressable accessibilityRole="button" accessibilityLabel="Choose model" disabled={!!busy}
         hitSlop={6} style={[styles.chip, !!busy && styles.disabled]} onPress={() => setShowModels(true)}>
         <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{modelName(model) || 'Choose model'} ▾</Text>
@@ -423,7 +461,7 @@ export function Chat({
       <IconButton glyph="＋" label="New chat" disabled={!!busy} onPress={newChat} />
     </View>
     {error ? <ErrorText message={error} style={{ margin: 10 }} /> : null}
-    {visible.length === 0 && !streamed && !running.length && !queued.length ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
+    {visible.length === 0 && !streamed && !thinking && !running.length && !queued.length ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
       <Text style={styles.brand}>Brazier</Text>
       <Text style={styles.emptyText}>{model ? (local ? 'Replies are generated on this device.' : `Connected to ${hostName}.`)
         : local && !models.length && !busy ? 'Add a model to chat on this device.' : 'Choose a chat model to start.'}</Text>
@@ -436,7 +474,7 @@ export function Chat({
         const calls = savedCalls.get(message.id);
         const media = savedMedia.media.get(message.id);
         if (!media && savedMedia.moved.has(message.id)) return null;
-        const text = messageText(message.content) || (calls || media ? '' : 'Non-text message');
+        const text = messageText(message.content) || (calls || media || reasoningOf(message) ? '' : 'Non-text message');
         if (message.role === 'user') {
           return <View key={message.id} style={{ gap: 6 }}>
             {text ? <View style={styles.userBubble}><Text selectable style={styles.body}>{text}</Text></View> : null}
@@ -444,6 +482,7 @@ export function Chat({
           </View>;
         }
         return <View key={message.id} style={styles.assistant}>
+          <Reasoning text={reasoningOf(message)} />
           {text ? <Markdown text={text} /> : null}
           {calls ? <ToolCalls calls={calls} /> : null}
           {media && credential ? <MediaList credential={credential} blobs={media} /> : null}
@@ -453,7 +492,14 @@ export function Chat({
         <ToolCalls calls={running} />
         {credential ? <MediaList credential={credential} blobs={toolCallMedia(running)} /> : null}
       </View> : null}
-      {streamed ? <View style={styles.assistant}><Markdown text={streamed} /></View> : null}
+      {thinking || streamed ? <View style={styles.assistant}>
+        <Reasoning live={!streamed} text={thinking} />
+        {streamed ? <Markdown text={streamed} /> : null}
+      </View> : null}
+      {redo && !busy && !queued.length ? <Pressable accessibilityRole="button" accessibilityLabel="Regenerate reply"
+        hitSlop={6} style={{ alignSelf: 'flex-start' }} onPress={() => void send(messageText(redo.user.content), redo)}>
+        <Text style={styles.listMeta}>↻ Regenerate</Text>
+      </Pressable> : null}
       {unanswered ? <View style={{ gap: 6, alignItems: 'flex-start' }}>
         <Text style={styles.listMeta}>This message has no reply.</Text>
         <Action label="Retry" quiet disabled={!model} onPress={() => void send(null)} />

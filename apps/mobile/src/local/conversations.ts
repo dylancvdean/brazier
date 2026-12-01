@@ -8,7 +8,7 @@ export type TextFiles = {
 };
 export type NewMessage = {
   parent_id: string | null; role: string; content: unknown; model?: string;
-  tool_calls?: unknown[] | null; tool_call_id?: string | null;
+  tool_calls?: unknown[] | null; tool_call_id?: string | null; metadata?: Record<string, unknown>;
 };
 
 const indexFile = 'conversations.json';
@@ -42,6 +42,8 @@ export function parseMessages(raw: string | null): Message[] {
       parent_id: typeof message.parent_id === 'string' ? message.parent_id : null,
       ...(Array.isArray(message.tool_calls) && message.tool_calls.length ? { tool_calls: message.tool_calls } : {}),
       ...(typeof message.tool_call_id === 'string' ? { tool_call_id: message.tool_call_id } : {}),
+      ...(message.metadata && typeof message.metadata === 'object' && !Array.isArray(message.metadata)
+        ? { metadata: message.metadata } : {}),
     }];
   });
 }
@@ -79,6 +81,7 @@ export function conversationStore(files: TextFiles, newId: () => string, now: ()
       id: newId(), parent_id: message.parent_id, role: message.role, content: message.content,
       ...(message.tool_calls?.length ? { tool_calls: message.tool_calls } : {}),
       ...(message.tool_call_id ? { tool_call_id: message.tool_call_id } : {}),
+      ...(message.metadata ? { metadata: message.metadata } : {}),
     };
     await files.write(messagesFile(id), JSON.stringify([...await messages(id), saved]));
     // The message is saved: failing to move its conversation to the top must not report it as unsent.
