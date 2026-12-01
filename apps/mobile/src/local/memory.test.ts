@@ -37,8 +37,9 @@ test('a model needs its file size, its context cache and working memory', () => 
   assert.equal(memoryNeeded(5 * GB, null), 5.85 * GB);
 });
 
-test('the budget is what the system allows, or half of memory when it does not say', () => {
-  assert.equal(memoryBudget({ limit: 3.4 * GB, total: 12 * GB }), 3.4 * GB);
+test('the budget is what the system allows less a reserve, or half of memory when it does not say', () => {
+  assert.equal(memoryBudget({ limit: 4.4 * GB, total: 12 * GB }), 3.4 * GB);
+  assert.equal(memoryBudget({ limit: 0.5 * GB, total: 12 * GB }), 0);
   assert.equal(memoryBudget({ limit: null, total: 8 * GB }), 4 * GB);
   assert.equal(memoryBudget({ limit: 0, total: 8 * GB }), 4 * GB);
   assert.equal(memoryBudget({}), null);
@@ -46,15 +47,15 @@ test('the budget is what the system allows, or half of memory when it does not s
 });
 
 test('warns against the limit the system reports', () => {
-  // A 12 GB iPhone that allows this app 3.4 GB: a 2.5 GB file fits, a 3 GB file does not.
-  const phone = { limit: 3.4 * GB, total: 12 * GB };
+  // A 12 GB iPhone that allows this app 4.4 GB, 3.4 GB of it for a model: a 2.5 GB file fits, a 3 GB file does not.
+  const phone = { limit: 4.4 * GB, total: 12 * GB };
   assert.equal(memoryWarning(2.5 * GB, phone), null);
   assert.equal(memoryWarning(3 * GB, phone),
     "May be too large for this device's memory (3.0 GB model, 3.4 GB available)");
 });
 
 test('the model’s own context size decides near the limit', () => {
-  const phone = { limit: 4 * GB };
+  const phone = { limit: 5 * GB };
   assert.equal(memoryWarning(2.4 * GB, phone), null);
   assert.equal(memoryWarning(2.4 * GB, phone, 0.5 * GB), null);
   assert.ok(memoryWarning(2.4 * GB, phone, 1.6 * GB));
@@ -74,4 +75,9 @@ test('unknown memory or size never warns', () => {
   assert.equal(memoryWarning(50 * GB, { total: Number.NaN }), null);
   assert.equal(memoryWarning(0, { total: 8 * GB }), null);
   assert.equal(memoryWarning(Number.NaN, { total: 8 * GB }), null);
+});
+
+test('a model that only just fits under the system limit is too large', () => {
+  // LFM2.5 8B A1B (5.16 GB) on an iPhone 17 that allows the app 6.44 GB: the app was ended while loading it.
+  assert.ok(memoryWarning(5_155_564_768, { limit: 6.44 * GB, total: 8 * GB }));
 });
