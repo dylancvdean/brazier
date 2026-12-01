@@ -14,7 +14,7 @@ import {
 import { daemonClient, DaemonError, type Credential, type Model } from './api.ts';
 import { Markdown } from './Markdown.tsx';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, useStyles } from './ui.tsx';
+import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Queued, Sheet, useStyles } from './ui.tsx';
 
 type Draft = { model: string; workspace: string; mode: AgentPermissionMode; tools: string[] | null };
 
@@ -137,6 +137,16 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   const isOn = (name: string) => enabled ? enabled.includes(name) : true;
   const enabledCount = offered.filter((tool) => isOn(tool.name)).length;
   const locked = view.running || !!busy;
+  // Tasks sent while the agent is working; they run in order once it is done.
+  const [queued, setQueued] = useState<string[]>([]);
+  const queue = useRef<string[]>([]);
+  const setQueue = (next: string[]) => { queue.current = next; setQueued(next); };
+  /** Puts `first` and everything queued back in the composer, ahead of what is typed there. */
+  const unsend = (first: string[] = []) => {
+    const unsent = [...first, ...queue.current];
+    setQueue([]);
+    if (unsent.length) setText((current) => [...unsent, current].filter(Boolean).join('\n\n'));
+  };
 
   function report(cause: unknown) {
     if (cause instanceof DaemonError && cause.status === 401) onUnauthorized(cause);
@@ -187,6 +197,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   useEffect(() => { void refresh(); }, []);
 
   function newTask() {
+    unsend();
     setShowDrawer(false);
     select(null);
     setView(emptyView);
@@ -194,6 +205,8 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   }
 
   async function openSession(session: AgentSessionSummary) {
+    // Queued tasks were written for the task being left: they are not sent to another one.
+    unsend();
     setShowDrawer(false);
     await attempt('Loading task…', async () => {
       const detail = await api.session(session.id);
@@ -262,12 +275,26 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
     void setTools(current.includes(name) ? current.filter((other) => other !== name) : [...current, name]);
   };
 
-  async function send() {
+  function submit() {
     const prompt = text.trim();
-    if (!prompt || locked) return;
+    if (!prompt) return;
     if (!model) return setError('Choose a model before starting a task.');
     if (!workspace) return setError('Choose a folder on the host first. The agent works inside it.');
+    setText('');
+    if (locked) return setQueue([...queue.current, prompt]);
     Keyboard.dismiss();
+    void send(prompt);
+  }
+
+  // A run that failed or was stopped does not carry on with the queue: it goes back to the composer.
+  useEffect(() => {
+    if (locked || !queued.length) return;
+    if (view.error || error) return unsend();
+    setQueue(queued.slice(1));
+    void send(queued[0]);
+  }, [locked, queued]);
+
+  async function send(prompt: string) {
     let session = active;
     if (!session) {
       const created = await attempt('Starting task…', async () => {
@@ -278,10 +305,9 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
         select(session);
         setSessions((current) => [session!, ...current]);
       });
-      if (!created || !session) return;
+      if (!created || !session) return unsend([prompt]);
     }
     const id = session.id;
-    setText('');
     setError('');
     setView((current) => ({
       ...current, running: true, summary: null, error: '',
@@ -303,6 +329,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   }
 
   async function stop() {
+    unsend();
     if (!active) return;
     try {
       await controller.cancel(active.id);
@@ -328,7 +355,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   const folders = [...new Set(sessions.flatMap((session) => session.workspace_path ? [session.workspace_path] : []))];
   const status = busy || view.progress || (view.running
     ? view.approvals.length ? 'Waiting for your approval…' : 'Working…' : '');
-  const blank = rows.length === 0 && !view.running;
+  const blank = rows.length === 0 && !view.running && !queued.length;
   const chip = (label: string, hint: string, target: NonNullable<typeof sheet>) =>
     <Pressable accessibilityRole="button" accessibilityLabel={hint} disabled={locked}
       hitSlop={6} style={[styles.chip, locked && styles.disabled]} onPress={() => { setFolder(workspace); setSheet(target); }}>
@@ -380,17 +407,17 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
       {view.approvals.map((approval) =>
         <ApprovalCard key={approval.id} approval={approval} busy={deciding} onDecide={(...args) => void decide(...args)} />)}
       {view.summary && !view.running ? <Text style={styles.listMeta}>Done · {summaryLine(view.summary)}</Text> : null}
+      <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
     </ScrollView>}
     {status ? <Busy inline label={status} /> : null}
     <View style={styles.composer}>
       <TextInput accessibilityLabel="Task" placeholder={`Give ${hostName} a task`} placeholderTextColor={palette.muted}
-        style={styles.composeInput} keyboardAppearance={palette.dark ? 'dark' : 'light'} value={text} onChangeText={setText} editable={!locked} multiline />
-      {view.running
-        ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send} onPress={() => void stop()}>
-          <Text style={styles.sendText}>■</Text></Pressable>
-        : <Pressable accessibilityRole="button" accessibilityLabel="Send" hitSlop={6} disabled={!text.trim() || locked}
-          style={[styles.send, (!text.trim() || locked) && styles.disabled]} onPress={() => void send()}>
-          <Text style={styles.sendText}>↑</Text></Pressable>}
+        style={styles.composeInput} keyboardAppearance={palette.dark ? 'dark' : 'light'} value={text} onChangeText={setText} multiline />
+      {view.running ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send} onPress={() => void stop()}>
+        <Text style={styles.sendText}>■</Text></Pressable> : null}
+      {!view.running || text.trim() ? <Pressable accessibilityRole="button" accessibilityLabel={locked ? 'Queue task' : 'Send'} hitSlop={6}
+        disabled={!text.trim()} style={[styles.send, !text.trim() && styles.disabled]} onPress={submit}>
+        <Text style={styles.sendText}>↑</Text></Pressable> : null}
     </View>
 
     <Sheet title="Agent model" visible={sheet === 'models'} onClose={() => setSheet(null)}>
