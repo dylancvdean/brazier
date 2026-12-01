@@ -331,11 +331,13 @@ export const DEFAULT_MEMORY_PREFERENCE: MemoryPreference = {
 
 /**
  * Memory settings are each user's own. A host with users serves them to any
- * device that can chat; an older host only has the management route.
+ * device that can chat; an older host, and a device that only manages, use
+ * the management route to the same setting.
  */
 async function memorySettingsPath(): Promise<string> {
   const { daemon } = await connection()
-  return daemon.user ? '/api/v1/memories/settings' : '/api/v1/preferences/memory'
+  const chats = !daemon.client || daemon.client.owner || daemon.client.scopes.includes('inference')
+  return daemon.user && chats ? '/api/v1/memories/settings' : '/api/v1/preferences/memory'
 }
 
 export async function fetchMemoryPreference(): Promise<MemoryPreference> {
