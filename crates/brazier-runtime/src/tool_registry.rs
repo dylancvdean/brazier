@@ -16,6 +16,10 @@ pub struct ToolContext<'a> {
     pub images: Vec<ConversationImage>,
     /// Document blobs the model may pass to `doc_read`, oldest first.
     pub documents: Vec<ConversationDocument>,
+    /// Every blob the conversation names or a tool of this turn produced. A
+    /// tool resolves an explicit blob hash only against these, so a model
+    /// cannot be talked into reading a blob the conversation never held.
+    pub known_blobs: Vec<String>,
     /// The host's memory store, when this turn uses memory.
     pub memory: Option<MemoryTools>,
 }
@@ -64,6 +68,41 @@ pub fn conversation_images(
         }
     }
     images
+}
+
+/// Collect every blob a request names: attachment parts, and the
+/// `brazier_blob:<sha256>` form tool results and notices are written in.
+pub fn conversation_blob_ids(request: &crate::types::ChatCompletionRequest) -> Vec<String> {
+    const MARKER: &str = "brazier_blob:";
+    let mut ids = Vec::new();
+    for message in &request.messages {
+        if let serde_json::Value::Array(parts) = &message.content {
+            ids.extend(parts.iter().filter_map(|part| {
+                part.pointer("/brazier_blob/sha256")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_ascii_lowercase)
+            }));
+        }
+        let mut text = message.content.to_string();
+        if let Some(calls) = &message.tool_calls {
+            text.push_str(&calls.to_string());
+        }
+        let mut rest = text.as_str();
+        while let Some(index) = rest.find(MARKER) {
+            rest = &rest[index + MARKER.len()..];
+            let digest: String = rest
+                .chars()
+                .take_while(char::is_ascii_hexdigit)
+                .take(64)
+                .collect();
+            if digest.len() == 64 {
+                ids.push(digest.to_ascii_lowercase());
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// Collect PDF / Office attachments the model can read with `doc_read`.
@@ -429,6 +468,7 @@ async fn execute_unguarded(
             Some(ctx.data_dir),
             &ctx.images,
             &ctx.documents,
+            &ctx.known_blobs,
             call_id,
             &logical,
             arguments,
@@ -520,6 +560,7 @@ mod context_tests {
             http: &http,
             images: Vec::new(),
             documents: Vec::new(),
+            known_blobs: Vec::new(),
             memory: None,
         };
         let names = |names: &[&str]| {
@@ -562,6 +603,7 @@ mod context_tests {
             http: &http,
             images: Vec::new(),
             documents: Vec::new(),
+            known_blobs: Vec::new(),
             memory: None,
         };
         assert!(!can_execute(&ctx, "save_memory"));
@@ -570,16 +612,52 @@ mod context_tests {
         let db = brazier_storage::db::Database::open(&dir.path().join("brazier.sqlite"))
             .await
             .unwrap();
+        let turn_of = |user_id: &str| crate::types::MemoryTurn {
+            user_id: user_id.to_owned(),
+            ..Default::default()
+        };
+        let ben = db.create_user("Ben", false).await.unwrap();
         ctx.memory = Some(MemoryTools {
             db: db.clone(),
-            turn: Default::default(),
+            turn: turn_of("admin"),
         });
         assert!(can_execute(&ctx, "save_memory"));
         assert!(can_execute(&ctx, "recall_memory"));
 
         let saved = execute(&ctx, "c1", "save_memory", r#"{"memory":"Likes tea."}"#).await;
         assert!(!saved.is_error, "{}", saved.output);
-        assert_eq!(db.list_memories().await.unwrap()[0].text, "Likes tea.");
+        let owners = db.user("admin").list_memories().await.unwrap();
+        assert_eq!(owners[0].text, "Likes tea.");
+
+        // Another user's turn neither finds that memory nor adds to it.
+        ctx.memory = Some(MemoryTools {
+            db: db.clone(),
+            turn: turn_of(&ben.id),
+        });
+        let recalled = execute(&ctx, "c2", "recall_memory", r#"{"query":"tea"}"#).await;
+        assert_eq!(recalled.output, "No memories matched that search.");
+        let saved = execute(&ctx, "c3", "save_memory", r#"{"memory":"Likes coffee."}"#).await;
+        assert!(!saved.is_error, "{}", saved.output);
+        let bens = db.user(&ben.id).list_memories().await.unwrap();
+        assert_eq!(bens.len(), 1);
+        assert_eq!(bens[0].text, "Likes coffee.");
+        assert_eq!(db.user("admin").list_memories().await.unwrap().len(), 1);
+        ctx.memory = Some(MemoryTools {
+            db: db.clone(),
+            turn: turn_of("admin"),
+        });
+        let recalled = execute(&ctx, "c4", "recall_memory", r#"{"query":"coffee"}"#).await;
+        assert_eq!(recalled.output, "No memories matched that search.");
+
+        // A turn that outlives its user's removal saves nothing.
+        ctx.memory = Some(MemoryTools {
+            db: db.clone(),
+            turn: turn_of(&ben.id),
+        });
+        db.delete_user(&ben.id).await.unwrap();
+        let saved = execute(&ctx, "c5", "save_memory", r#"{"memory":"Likes cocoa."}"#).await;
+        assert!(saved.is_error, "{}", saved.output);
+        assert!(db.user(&ben.id).list_memories().await.unwrap().is_empty());
     }
 
     #[test]

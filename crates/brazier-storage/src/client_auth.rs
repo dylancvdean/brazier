@@ -58,6 +58,9 @@ impl ClientScope {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApiClient {
     pub id: String,
+    /// The user this device belongs to.
+    #[serde(default = "default_user_id")]
+    pub user_id: String,
     pub name: String,
     pub scopes: Vec<ClientScope>,
     pub created_at: String,
@@ -76,6 +79,9 @@ impl ApiClient {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairingRequest {
     pub id: String,
+    /// The user the claiming device will belong to.
+    #[serde(default = "default_user_id")]
+    pub user_id: String,
     pub client_name: String,
     pub scopes: Vec<ClientScope>,
     pub expires_at: u64,
@@ -113,9 +119,14 @@ impl DaemonIdentity {
     }
 }
 
+fn default_user_id() -> String {
+    crate::users::ADMIN_USER_ID.to_owned()
+}
+
 #[derive(FromRow)]
 struct ApiClientRow {
     id: String,
+    user_id: String,
     name: String,
     scopes_json: String,
     created_at: String,
@@ -126,6 +137,7 @@ struct ApiClientRow {
 #[derive(FromRow)]
 struct PairingRow {
     id: String,
+    user_id: String,
     client_name: String,
     code_hash: String,
     scopes_json: String,
@@ -175,6 +187,7 @@ fn valid_client_name(name: &str) -> anyhow::Result<String> {
 fn client_from_row(row: ApiClientRow) -> anyhow::Result<ApiClient> {
     Ok(ApiClient {
         id: row.id,
+        user_id: row.user_id,
         name: row.name,
         scopes: serde_json::from_str(&row.scopes_json).context("decode client scopes")?,
         created_at: row.created_at,
@@ -186,6 +199,7 @@ fn client_from_row(row: ApiClientRow) -> anyhow::Result<ApiClient> {
 fn pairing_from_row(row: &PairingRow) -> anyhow::Result<PairingRequest> {
     Ok(PairingRequest {
         id: row.id.clone(),
+        user_id: row.user_id.clone(),
         client_name: row.client_name.clone(),
         scopes: serde_json::from_str(&row.scopes_json).context("decode pairing scopes")?,
         expires_at: row.expires_at.max(0) as u64,
@@ -256,12 +270,34 @@ impl Database {
         })
     }
 
+    /// Invite a device for the host's owner.
     pub async fn create_pairing_request(
         &self,
         client_name: &str,
         scopes: &[ClientScope],
         ttl_seconds: u64,
     ) -> anyhow::Result<CreatedPairing> {
+        self.create_pairing_request_for(
+            crate::users::ADMIN_USER_ID,
+            client_name,
+            scopes,
+            ttl_seconds,
+        )
+        .await
+    }
+
+    /// Invite a device that will belong to `user_id`.
+    pub async fn create_pairing_request_for(
+        &self,
+        user_id: &str,
+        client_name: &str,
+        scopes: &[ClientScope],
+        ttl_seconds: u64,
+    ) -> anyhow::Result<CreatedPairing> {
+        anyhow::ensure!(
+            self.get_user(user_id).await?.is_some(),
+            crate::users::UserNotFound
+        );
         let client_name = valid_client_name(client_name)?;
         let scopes = normalized_scopes(scopes)?;
         let ttl_seconds = ttl_seconds.clamp(1, MAX_PAIRING_TTL_SECONDS);
@@ -270,10 +306,11 @@ impl Database {
         let expires_at = now_epoch_seconds().saturating_add(ttl_seconds);
         sqlx::query(
             r#"INSERT INTO api_pairing_requests(
-                   id, client_name, code_hash, scopes_json, expires_at, max_attempts)
-               VALUES(?, ?, ?, ?, ?, ?)"#,
+                   id, user_id, client_name, code_hash, scopes_json, expires_at, max_attempts)
+               VALUES(?, ?, ?, ?, ?, ?, ?)"#,
         )
         .bind(&id)
+        .bind(user_id)
         .bind(&client_name)
         .bind(digest(&code))
         .bind(serde_json::to_string(&scopes)?)
@@ -290,7 +327,7 @@ impl Database {
 
     pub async fn pairing_request(&self, id: &str) -> anyhow::Result<Option<PairingRequest>> {
         let row = sqlx::query_as::<_, PairingRow>(
-            r#"SELECT id, client_name, code_hash, scopes_json, expires_at, attempts,
+            r#"SELECT id, user_id, client_name, code_hash, scopes_json, expires_at, attempts,
                       max_attempts, consumed_at, created_at
                FROM api_pairing_requests WHERE id = ?"#,
         )
@@ -302,7 +339,7 @@ impl Database {
 
     pub async fn list_pairing_requests(&self) -> anyhow::Result<Vec<PairingRequest>> {
         let rows = sqlx::query_as::<_, PairingRow>(
-            r#"SELECT id, client_name, code_hash, scopes_json, expires_at, attempts,
+            r#"SELECT id, user_id, client_name, code_hash, scopes_json, expires_at, attempts,
                       max_attempts, consumed_at, created_at
                FROM api_pairing_requests
                ORDER BY created_at DESC"#,
@@ -350,7 +387,7 @@ impl Database {
     ) -> anyhow::Result<(PairingRequest, Option<IssuedClientCredential>)> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query_as::<_, PairingRow>(
-            r#"SELECT id, client_name, code_hash, scopes_json, expires_at, attempts,
+            r#"SELECT id, user_id, client_name, code_hash, scopes_json, expires_at, attempts,
                       max_attempts, consumed_at, created_at
                FROM api_pairing_requests WHERE id = ?"#,
         )
@@ -397,11 +434,12 @@ impl Database {
         let client_id = Uuid::new_v4().to_string();
         let api_key = client_token(&client_id);
         let client = sqlx::query_as::<_, ApiClientRow>(
-            r#"INSERT INTO api_clients(id, name, token_hash, scopes_json)
-               VALUES(?, ?, ?, ?)
-               RETURNING id, name, scopes_json, created_at, last_used_at, revoked_at"#,
+            r#"INSERT INTO api_clients(id, user_id, name, token_hash, scopes_json)
+               VALUES(?, ?, ?, ?, ?)
+               RETURNING id, user_id, name, scopes_json, created_at, last_used_at, revoked_at"#,
         )
         .bind(&client_id)
+        .bind(&row.user_id)
         .bind(&row.client_name)
         .bind(digest(&api_key))
         .bind(&row.scopes_json)
@@ -415,7 +453,7 @@ impl Database {
 
     pub async fn api_client(&self, id: &str) -> anyhow::Result<Option<ApiClient>> {
         let row = sqlx::query_as::<_, ApiClientRow>(
-            r#"SELECT id, name, scopes_json, created_at, last_used_at, revoked_at
+            r#"SELECT id, user_id, name, scopes_json, created_at, last_used_at, revoked_at
                FROM api_clients WHERE id = ?"#,
         )
         .bind(id)
@@ -426,7 +464,7 @@ impl Database {
 
     pub async fn list_api_clients(&self) -> anyhow::Result<Vec<ApiClient>> {
         let rows = sqlx::query_as::<_, ApiClientRow>(
-            r#"SELECT id, name, scopes_json, created_at, last_used_at, revoked_at
+            r#"SELECT id, user_id, name, scopes_json, created_at, last_used_at, revoked_at
                FROM api_clients ORDER BY created_at DESC"#,
         )
         .fetch_all(&self.pool)
@@ -443,7 +481,7 @@ impl Database {
     ) -> anyhow::Result<Option<ApiClient>> {
         let token_hash = digest(api_key);
         let row = sqlx::query_as::<_, ApiClientRow>(
-            r#"SELECT id, name, scopes_json, created_at, last_used_at, revoked_at
+            r#"SELECT id, user_id, name, scopes_json, created_at, last_used_at, revoked_at
                FROM api_clients WHERE token_hash = ? AND revoked_at IS NULL"#,
         )
         .bind(token_hash)
@@ -469,6 +507,16 @@ impl Database {
         .await?
         .rows_affected()
             == 1)
+    }
+
+    /// The user a device belongs to, revoked or not. `None` for an unknown id.
+    pub async fn api_client_user_id(&self, id: &str) -> anyhow::Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT user_id FROM api_clients WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
     }
 
     pub async fn api_client_is_active(&self, id: &str) -> anyhow::Result<bool> {
