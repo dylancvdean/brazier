@@ -195,6 +195,8 @@ import {
 } from './manage/library'
 import { readChatTitleMode, writeChatTitleMode, type ChatTitleMode } from '../chatTitleMode'
 import { useDialogOverlay } from '../hooks/useDialogOverlay'
+import { errorText } from '../errorText'
+import { ConfirmDelete } from './ConfirmDelete'
 
 export {
   appendBuildDiagnostics,
@@ -555,10 +557,6 @@ function JobProgressPanel({
   )
 }
 
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause)
-}
-
 /**
  * Full management surface: model library and downloads, runtime installs and
  * source builds, and engine launch configuration. Everything here is
@@ -567,10 +565,55 @@ function errorText(cause: unknown): string {
 export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
   const [error, setError] = useState<string | null>(null)
   const connectionProfile = useConnectionProfile()
+  const panelRef = useRef<HTMLElement>(null)
+
+  // Keyboard focus moves into the panel when it opens and returns to the
+  // control that opened it when it closes, instead of being dropped on <body>.
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    panelRef.current?.focus()
+    return () => {
+      if (opener?.isConnected) opener.focus()
+    }
+  }, [])
 
   return (
     <div className="drawer-backdrop" onMouseDown={props.onClose}>
-      <aside className="manage-panel" onMouseDown={(event) => event.stopPropagation()}>
+      <aside
+        ref={panelRef}
+        className="manage-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Manage"
+        tabIndex={-1}
+        onMouseDown={(event) => event.stopPropagation()}
+        onKeyDown={(event) => {
+          // Tab stays inside the dialog while it is open.
+          const panel = panelRef.current
+          if (event.key !== 'Tab' || !panel) return
+          // A dialog opened on top of Manage keeps Tab to itself.
+          if ([...document.querySelectorAll('[aria-modal="true"]')].some((dialog) => dialog !== panel)) return
+          const stops = [
+            ...panel.querySelectorAll<HTMLElement>(
+              'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])'
+            )
+          ].filter((element) => element.getClientRects().length > 0)
+          const first = stops[0]
+          const last = stops[stops.length - 1]
+          if (!first || !last) {
+            event.preventDefault()
+            return
+          }
+          const current = document.activeElement
+          if (event.shiftKey && (current === first || current === panel)) {
+            event.preventDefault()
+            last.focus()
+          } else if (!event.shiftKey && current === last) {
+            event.preventDefault()
+            first.focus()
+          }
+        }}
+      >
         <header className="manage-header">
           <span className="manage-header-title">Manage</span>
           <button
@@ -1091,6 +1134,7 @@ function ChatSection(props: SectionProps): React.JSX.Element {
           <button
             className="primary-action"
             disabled={!props.selectedModel}
+            title={props.selectedModel ? undefined : 'Choose a chat model first; dreaming runs on it'}
             onClick={() => props.onDreamRequest?.()}
           >
             Run dreaming now
@@ -1197,19 +1241,17 @@ function ChatSection(props: SectionProps): React.JSX.Element {
                     >
                       Edit
                     </button>
-                    <button
+                    <ConfirmDelete
                       className="secondary-action danger-action"
+                      label="Delete this memory"
                       disabled={busyId === memory.id}
-                      title="Delete"
-                      onClick={() => {
+                      onConfirm={() => {
                         setBusyId(memory.id)
                         void applyMemoryMutation(() => deleteMemory(memory.id).then(() => undefined)).finally(
                           () => setBusyId(null)
                         )
                       }}
-                    >
-                      <Trash2 size={13} />
-                    </button>
+                    />
                   </div>
                 </li>
               )
@@ -1652,6 +1694,7 @@ function CustomizationSection(props: SectionProps): React.JSX.Element {
           <button className="secondary-action"
             type="button"
             disabled={checkingUpdates || updateSettings?.supported === false}
+            title={updateSettings?.supported === false ? 'Updates are not available for this installation' : undefined}
             onClick={() => void checkUpdates()}
           >
             {checkingUpdates ? (
@@ -2095,7 +2138,7 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
             ) : null}
           </dl>
         ) : (
-          <p className="model-help">Could not read OS permission status from the daemon.</p>
+          <p className="model-help">Could not read OS permission status from the host. Reopen this section to try again.</p>
         )}
         {window.brazier.platform === 'linux' ? (
           <div style={{ marginTop: 14 }}>
@@ -2674,7 +2717,7 @@ function LibrarySection(props: SectionProps): React.JSX.Element {
               />
             </label>
             <button className="secondary-action" type="submit" disabled={!props.settings || addingPath != null || !daemonPathDraft.trim()}>
-              Add daemon path
+              Add host path
             </button>
           </form>
         ) : null}
@@ -3541,6 +3584,7 @@ function DiscoverSection(props: SectionProps): React.JSX.Element {
             className="secondary-action"
             type="submit"
             disabled={savingHfToken || !hfTokenDraft.trim()}
+            title={hfTokenDraft.trim() ? undefined : 'Paste a Hugging Face token first'}
           >
             {savingHfToken ? <LoaderCircle className="spin" size={14} /> : 'Save token'}
           </button>
@@ -5299,7 +5343,7 @@ function RuntimesSection(props: SectionProps): React.JSX.Element {
               type="button"
               className={showSystemBinaries ? 'chip-button selected' : 'chip-button subtle'}
               aria-pressed={showSystemBinaries}
-              title="Include compatible binaries discovered on the daemon system PATH"
+              title="Include compatible binaries discovered on the host system PATH"
               onClick={() => setShowSystemBinaries((current) => !current)}
             >
               Show system PATH binaries
@@ -5693,7 +5737,7 @@ function EngineSection(props: SectionProps): React.JSX.Element {
         </header>
         <div className="manage-placeholder">
           <LoaderCircle className="spin" size={16} />
-          Waiting for the daemon…
+          Waiting for Brazier to start…
         </div>
       </section>
     )
@@ -5937,7 +5981,7 @@ function EngineSection(props: SectionProps): React.JSX.Element {
         ))}
       </div>
       <div className="runtime-actions">
-        <button className="primary-action" disabled={saving || !dirty} onClick={() => void apply()}>
+        <button className="primary-action" disabled={saving || !dirty} title={saving ? 'Applying…' : dirty ? undefined : 'No changes to apply'} onClick={() => void apply()}>
           {saving ? <LoaderCircle className="spin" size={15} /> : 'Apply & restart'}
         </button>
       </div>
@@ -5990,7 +6034,7 @@ function WebSearchSection(props: SectionProps): React.JSX.Element {
         </header>
         <div className="manage-placeholder">
           <LoaderCircle className="spin" size={16} />
-          Waiting for the daemon…
+          Waiting for Brazier to start…
         </div>
       </section>
     )
@@ -6077,7 +6121,7 @@ function WebSearchSection(props: SectionProps): React.JSX.Element {
         )}
       </div>
       <div className="runtime-actions">
-        <button className="primary-action" disabled={saving || !dirty} onClick={() => void apply()}>
+        <button className="primary-action" disabled={saving || !dirty} title={saving ? 'Applying…' : dirty ? undefined : 'No changes to apply'} onClick={() => void apply()}>
           {saving ? <LoaderCircle className="spin" size={15} /> : 'Apply & restart'}
         </button>
       </div>
@@ -6200,7 +6244,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
         jitLoading: settings.jitLoading
       })
       setSettings(saved)
-      setNotice('Saved and applied. The local daemon restarted with these settings.')
+      setNotice('Saved and applied. Brazier restarted on this computer with these settings.')
     } catch (cause) {
       props.onError(errorText(cause))
     } finally {
@@ -6213,7 +6257,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
       <section>
         <header className="manage-heading">
           <h2>OpenAI-compatible server</h2>
-          <p>These settings control the daemon launched by this desktop app.</p>
+          <p>These settings control the Brazier service this app runs on this computer.</p>
         </header>
         <div className="settings-group">
           <p className="model-help">
@@ -6244,7 +6288,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
         <div className="section-label">Network access</div>
         <label className="settings-toggle">
           <input type="checkbox" checked={settings.enabled} onChange={(event) => setSettings({ ...settings, enabled: event.target.checked })} />
-          <span>Enable network server<small>Off keeps the daemon private to this desktop app. On serves the OpenAI-compatible API on the configured port.</small></span>
+          <span>Enable network server<small>Off keeps Brazier private to this desktop app. On serves the OpenAI-compatible API on the configured port.</small></span>
         </label>
         <label className="settings-toggle">
           <input type="checkbox" checked={settings.localhostOnly} disabled={!settings.enabled} onChange={(event) => setSettings({ ...settings, localhostOnly: event.target.checked, allowInsecureRemote: false, apiKeyEnabled: event.target.checked ? settings.apiKeyEnabled : true })} />
@@ -6252,7 +6296,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
         </label>
         {settings.pairedRemoteAccess && (!settings.enabled || settings.localhostOnly) ? (
           <p className="model-help">
-            Paired devices keep the daemon reachable from your network over HTTPS on port {settings.port}.
+            Paired devices keep this computer reachable from your network over HTTPS on port {settings.port}.
             After you revoke the last one in Connections, Brazier returns to local-only at next launch.
           </p>
         ) : null}
@@ -6268,7 +6312,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
             <span>
               Also allow plaintext HTTP from other devices
               <small>
-                Other devices use this daemon&apos;s HTTPS certificate, which pairing invites pin.
+                Other devices use this computer&apos;s HTTPS certificate, which pairing invites pin.
                 Turn this on only for clients that cannot use HTTPS: API keys are not encrypted over
                 plaintext. Anonymous non-loopback access is never allowed.
               </small>
@@ -6319,16 +6363,20 @@ function ServerSection(props: SectionProps): React.JSX.Element {
               <div className="server-key-row" key={key.id}>
                 <span className="server-key-name">{key.name || 'Unnamed key'}</span>
                 <span className="server-key-meta">Created {new Date(key.createdAt).toLocaleDateString()}</span>
-                <button className="chip-button subtle danger-hover" onClick={() => void removeKey(key.id)} title="Revoke this key" disabled={!settings.apiKeyEnabled}>
-                  <Trash2 size={13} />
-                </button>
+                <ConfirmDelete
+                  className="chip-button subtle danger-hover"
+                  label={settings.apiKeyEnabled ? 'Revoke this key' : 'Turn on Require API key to manage keys'}
+                  confirmLabel="Revoke?"
+                  disabled={!settings.apiKeyEnabled}
+                  onConfirm={() => void removeKey(key.id)}
+                />
               </div>
             ))}
           </div>
         )}
         <div className="server-key-add">
           <label className="setting-row"><span>New key name</span><input type="text" value={keyName} placeholder="e.g. VS Code extension" maxLength={60} disabled={!settings.enabled || !settings.apiKeyEnabled} onChange={(event) => setKeyName(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void addKey() }} /></label>
-          <div className="runtime-actions"><button className="chip-button" onClick={() => void addKey()} disabled={!settings.enabled || !settings.apiKeyEnabled || adding}>{adding ? <LoaderCircle className="spin" size={13} /> : <KeyRound size={13} />}Generate key</button></div>
+          <div className="runtime-actions"><button className="chip-button" onClick={() => void addKey()} disabled={!settings.enabled || !settings.apiKeyEnabled || adding} title={!settings.enabled ? 'Turn on Enable network server to create keys' : !settings.apiKeyEnabled ? 'Turn on Require API key to create keys' : undefined}>{adding ? <LoaderCircle className="spin" size={13} /> : <KeyRound size={13} />}Generate key</button></div>
         </div>
         {revealed && (
           <div className="server-key-reveal">
@@ -6841,7 +6889,7 @@ function AgentSection(props: SectionProps): React.JSX.Element {
             <div className="section-label">Trust boundary</div>
             <p className="model-help">
               The agent worker reaches the machine only through <code>POST /api/v1/agent/exec</code>.
-              The daemon applies Seatbelt or Bubblewrap when available, binds approvals to tool
+              The host applies Seatbelt or Bubblewrap when available, binds approvals to tool
               arguments, and can refuse host escape in sandbox-only mode.
             </p>
           </div>

@@ -2,7 +2,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { accessSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, type WriteStream } from 'node:fs'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
-import { homedir, totalmem } from 'node:os'
+import { homedir, hostname, totalmem } from 'node:os'
+import { hostDisplayName } from './hostName'
 import { join, resolve } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, safeStorage, screen, session, shell, type IpcMainInvokeEvent } from 'electron'
 
@@ -940,11 +941,13 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Conne
     if (launch.insecureRemote) args.push('--allow-insecure-remote')
     if (launch.jitLoading !== undefined) args.push('--jit-loading', String(launch.jitLoading))
   }
+  const localHostName = hostDisplayName(hostname())
   const child = spawn(command, args, {
     cwd: installedApp || useInstalledDaemon ? undefined : repositoryRoot(),
     env: {
       ...process.env,
       ...(COMPUTER_WAYLAND_DISPLAY ? { WAYLAND_DISPLAY: COMPUTER_WAYLAND_DISPLAY } : {}),
+      ...(process.env.BRAZIER_DAEMON_NAME || !localHostName ? {} : { BRAZIER_DAEMON_NAME: localHostName }),
       RUST_LOG: process.env.RUST_LOG ?? 'brazierd=info',
       RUSTUP_TOOLCHAIN: process.env.RUSTUP_TOOLCHAIN ?? 'stable'
     },
@@ -997,11 +1000,11 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Conne
       )
     }
     const timeout = setTimeout(() => {
-      fail(new Error('The Brazier daemon did not become ready in time.'))
+      fail(new Error('Brazier did not become ready in time.'))
     }, 30_000)
     child.once('error', fail)
     child.once('exit', (code) => {
-      if (!settled) fail(new Error(`The Brazier daemon exited before it was ready (status ${code ?? 'unknown'}).`))
+      if (!settled) fail(new Error(`Brazier exited before it was ready (status ${code ?? 'unknown'}).`))
     })
     child.stdout.on('data', (chunk) => {
       buffer += chunk.toString()
@@ -1025,7 +1028,7 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Conne
           clearTimeout(timeout)
           resolveConnection(connection)
         } catch (cause) {
-          fail(new Error(`The Brazier daemon returned invalid readiness data: ${cause instanceof Error ? cause.message : String(cause)}`))
+          fail(new Error(`Brazier returned invalid readiness data: ${cause instanceof Error ? cause.message : String(cause)}`))
         }
       }
     })
@@ -1664,7 +1667,7 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
     // Agent workspaces are on this computer when a remote serves only the model.
     if (current.kind === 'remote' && !(agentPaths && current.agentOnThisComputer)) {
       throw new Error(
-        `${action} is unavailable for ${current.name}; its filesystem is on ${current.hostLabel}. Enter a daemon-host path instead.`
+        `${action} is unavailable for ${current.name}; its filesystem is on ${current.hostLabel}. Enter a path on that host instead.`
       )
     }
   }
@@ -1874,7 +1877,7 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
           // Keep Brazier usable, e.g. when the new port is already taken.
           saveServerSettings({ ...previous, apiKeys: loadServerSettings().apiKeys })
           await restartLocalDaemon()
-          throw new Error(`The daemon could not start with these settings, so the previous settings were restored: ${cause instanceof Error ? cause.message : String(cause)}`)
+          throw new Error(`Brazier could not start with these settings, so the previous settings were restored: ${cause instanceof Error ? cause.message : String(cause)}`)
         }
       }
       return publicServerSettings(next)

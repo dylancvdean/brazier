@@ -37,6 +37,7 @@ import {
 } from '../api'
 import { modelDisplayName, modelKindFor } from '../model-utils'
 import { daemonPathLabel, useConnectionProfile } from '../connectionProfile'
+import { errorText } from '../errorText'
 
 /** Extensions a LoRA or ControlNet is published as. */
 const ADAPTER_FILTERS = [
@@ -73,10 +74,6 @@ const SCHEDULES = [
   'sgm_uniform',
   'simple'
 ]
-
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause)
-}
 
 // ---------------------------------------------------------------------------
 // Field primitives
@@ -346,7 +343,7 @@ function ChatTemplateField(props: {
         if (cancelled) return
         setBundled(null)
         setSource('missing')
-        setError(cause instanceof Error ? cause.message : String(cause))
+        setError(errorText(cause))
       })
     return () => {
       cancelled = true

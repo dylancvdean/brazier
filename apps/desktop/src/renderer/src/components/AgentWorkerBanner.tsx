@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { AgentWorkerStatus } from '../../../agent/core/protocol'
+import { errorText } from '../errorText'
 
 /** Visible worker lifecycle: shown only while the agent worker is restarting or stopped. */
 export function AgentWorkerBanner({ onError }: { onError: (message: string | null) => void }): React.JSX.Element | null {
@@ -16,7 +17,7 @@ export function AgentWorkerBanner({ onError }: { onError: (message: string | nul
         if (active) setStatus(next)
       })
       .catch((cause: unknown) => {
-        if (active) onError(cause instanceof Error ? cause.message : String(cause))
+        if (active) onError(errorText(cause))
       })
     return () => {
       active = false
@@ -45,7 +46,7 @@ export function AgentWorkerBanner({ onError }: { onError: (message: string | nul
             .restart()
             .then(setStatus)
             .catch((cause: unknown) =>
-              onError(cause instanceof Error ? cause.message : String(cause))
+              onError(errorText(cause))
             )
         }
       >

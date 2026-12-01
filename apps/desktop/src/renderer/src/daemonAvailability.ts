@@ -5,7 +5,7 @@ let connectionAbort = new AbortController()
 
 export class DaemonOfflineError extends Error {
   constructor() {
-    super('The selected Brazier daemon is not ready. Reconnect or switch connection profiles before making changes.')
+    super('Brazier is not ready on the selected connection. Reconnect or switch connections before making changes.')
     this.name = 'DaemonOfflineError'
   }
 }

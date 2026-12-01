@@ -8,7 +8,7 @@ import {
 } from './knowledge.ts';
 import { formatBytes } from './local/huggingface.ts';
 import { useTheme } from './theme.ts';
-import { Action, dragDismiss, errorText, IconButton, useStyles } from './ui.tsx';
+import { Action, barTextScale, Busy, dragDismiss, errorText, IconButton, useStyles } from './ui.tsx';
 
 export type KnowledgeClient = {
   wikipediaLibrary: (refresh?: boolean) => Promise<WikipediaLibrary>;
@@ -123,7 +123,7 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
   return <View style={styles.container}>
     <View style={styles.topBar}>
       <IconButton glyph="‹" label="Back" onPress={onClose} />
-      <Text style={styles.topTitle}>Knowledge bases</Text>
+      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Knowledge bases</Text>
     </View>
     <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       <Text style={styles.section}>Wikipedia</Text>
@@ -132,7 +132,7 @@ export function Knowledge({ client, scopes, hostName, blocked, onClose }: Knowle
           Offline Wikipedia is kept on a paired host. Chat and the agent there look articles up from the archives you download.
           Pair a host with management access to choose them from this phone.
         </Text>
-      </View> : scopes == null ? <Text style={styles.body}>Checking {hostName}…</Text> : !canManage ? <View style={styles.card}>
+      </View> : scopes == null ? <Busy label={`Checking ${hostName}…`} /> : !canManage ? <View style={styles.card}>
         <Text style={styles.body}>
           Chat and the agent on {hostName} can use Wikipedia archives already installed there.
           Downloading or removing one needs an invite with management access. Pair again from the host and turn management on.

@@ -495,8 +495,8 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
       <header className="manage-heading">
         <h2>Desktop connections</h2>
         <p>
-          Choose which Brazier daemon owns conversations, models, runtimes, tools, and filesystem
-          paths. Remote profiles never start or stop a daemon on this computer.
+          Choose which host owns conversations, models, runtimes, tools, and filesystem
+          paths. Remote connections never start or stop Brazier on this computer.
         </p>
       </header>
 
@@ -517,7 +517,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
                     {selected ? <span className="installed-badge">Current</span> : null}
                   </strong>
                   <span>
-                    {profile.kind === 'local' ? 'This computer · managed desktop daemon' : profile.baseUrl}
+                    {profile.kind === 'local' ? 'This computer · managed by this app' : profile.baseUrl}
                   </span>
                   {statuses[profile.id] ? (
                     <span className="connection-status" role="status">
@@ -602,7 +602,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
             />
           </label>
           <label>
-            <span>Daemon URL</span>
+            <span>Host address</span>
             <input
               required
               onPaste={pastePairing}
@@ -713,7 +713,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
       <div className="settings-group">
         <div className="settings-group-head">
           <div>
-            <div className="section-label">Pair clients with {current?.name ?? 'current daemon'}</div>
+            <div className="section-label">Pair clients with {current?.name ?? 'this host'}</div>
             <p className="model-help">
               Create a five-minute, one-time invite. Scan its QR code with another device, or copy
               the invite and share it through a trusted channel.
@@ -737,7 +737,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
         ) : (
         <form className="settings-grid" onSubmit={(event) => void createPairing(event)}>
           <label>
-            <span>Reachable daemon HTTPS address</span>
+            <span>Reachable host HTTPS address</span>
             <input
               required={!localOrigin}
               type="url"

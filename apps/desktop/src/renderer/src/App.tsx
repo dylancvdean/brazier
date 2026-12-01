@@ -195,6 +195,7 @@ import {
 } from './daemonConnection'
 import { cacheVerifiedConnection, connection } from './daemonClient'
 import { selectedConversationWasRemoved, startConversationSync } from './conversationSync'
+import { errorText, UNREACHABLE_TEXT } from './errorText'
 import { messagesAddedUnder, savedAnswer, waitForHostTurn } from './hostTurn'
 
 const ENABLED_TOOLS_KEY = 'brazier.enabledTools'
@@ -1770,7 +1771,7 @@ export function App(): React.JSX.Element {
     if (manual) updateDaemonConnection({ type: 'retry' })
     const result = await verifyDaemonConnection().catch(() => ({
       status: 'offline' as const,
-      message: 'Could not reach the selected daemon.'
+      message: UNREACHABLE_TEXT
     }))
     if (generation !== connectionCheckRef.current) return
     if (result.status !== 'healthy') {
@@ -4179,7 +4180,7 @@ export function App(): React.JSX.Element {
           {error && (
             <div className="error-banner">
               <div className="error-banner-body">
-                <span>{error}</span>
+                <span>{errorText(error)}</span>
                 {forkHints.length > 0 && (
                   <div className="fork-hints">
                     <div className="section-label">Runtime forks linked in model README</div>
@@ -4453,7 +4454,15 @@ export function App(): React.JSX.Element {
                 <button
                   className="send-button"
                   type="submit"
-                  title="Send"
+                  title={
+                    shellComposerMode
+                      ? shellComposer?.blockedReason || 'Send'
+                      : !selectedModel
+                        ? 'Choose a model to send a message'
+                        : !canChat
+                          ? 'Wait for the model to finish loading'
+                          : 'Send'
+                  }
                   aria-label="Send"
                   disabled={
                     shellComposerMode

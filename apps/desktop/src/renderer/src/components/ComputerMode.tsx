@@ -69,6 +69,7 @@ import {
   type ComputerTurnState,
   type PendingComputerApproval
 } from './computerHistory'
+import { errorText } from '../errorText'
 
 /**
  * Session list for the app sidebar while Computer Use is active. Replaces the
@@ -124,10 +125,6 @@ type LoopOutcome =
   | { kind: 'awaiting_approval'; approval: PendingComputerApproval }
   | { kind: 'awaiting_user'; question: string }
   | { kind: 'failed'; error: string }
-
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause)
-}
 
 function hasMissingOsPermissions(status: OsPermissionStatus | null): boolean {
   if (!status) return false
@@ -1092,14 +1089,14 @@ export function ComputerMode(props: Props): React.JSX.Element {
   const blockedReason =
     targetUnavailable ||
     (!modelId && !session?.model_id
-      ? 'Pick a computer-use model in the top bar'
+      ? 'Choose a computer-use model in the top bar'
       : pendingApproval
         ? 'Approve or deny the pending action first'
         : '')
   const composerPlaceholder =
     targetUnavailable ||
     (!modelId && !session?.model_id
-      ? 'Pick a computer-use model in the top bar'
+      ? 'Choose a computer-use model in the top bar'
       : running
         ? 'Working… stop it to send something else'
         : pendingApproval
@@ -1180,7 +1177,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
             >
               <option value="browser">Browser</option>
               <option value="desktop" disabled={connectionProfile.kind === 'remote'}>
-                Desktop{connectionProfile.kind === 'remote' ? ' (daemon-host activation required)' : ''}
+                Desktop{connectionProfile.kind === 'remote' ? ' (activation required on the host)' : ''}
               </option>
             </select>
           </label>
@@ -1294,7 +1291,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
                     <code>{pendingApproval.executionLocation.daemon_instance_id}</code>
                   </p>
                 ) : (
-                  <p>Daemon host details were not retained for this legacy approval.</p>
+                  <p>Host details were not retained for this legacy approval.</p>
                 )}
               </div>
               <div className="computer-approval-actions">
@@ -1312,7 +1309,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
                   disabled={resolvingApproval || !pendingApproval.executionLocation}
                   title={
                     pendingApproval.executionLocation
-                      ? 'Approve this action on the recorded daemon host.'
+                      ? 'Approve this action on the recorded host.'
                       : 'Legacy approval has no trustworthy execution host and can only be denied.'
                   }
                   onClick={() => void resolveApproval(true)}

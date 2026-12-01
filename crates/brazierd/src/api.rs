@@ -1104,7 +1104,7 @@ async fn claim_pairing_request(
             .map_err(ApiError::internal)?;
         if daemon.instance_id != expected {
             return Err(ApiError::conflict(
-                "daemon identity no longer matches the pairing preview",
+                "the host identity no longer matches the pairing preview; ask the host for a new invite",
             ));
         }
     }

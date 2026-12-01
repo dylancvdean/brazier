@@ -193,7 +193,7 @@ export const MANAGE_PALETTE_ENTRIES: readonly ManagePaletteDescriptor[] = [
   {
     section: 'connections',
     title: 'Manage · Connections',
-    subtitle: 'Switch between this computer and paired remote Brazier daemons',
+    subtitle: 'Switch between this computer and paired remote hosts',
     keywords: ['connections', 'daemon', 'pair', 'pairing', 'profile', 'host']
   },
   {

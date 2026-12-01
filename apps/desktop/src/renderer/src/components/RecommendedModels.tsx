@@ -46,6 +46,7 @@ import {
 } from '../api'
 import { useConnectionProfile } from '../connectionProfile'
 import { downloadJobsStore, useDownloadJobs } from '../downloadJobsStore'
+import { errorText } from '../errorText'
 
 export const CATEGORY_LABELS: Record<RecommendationCategory, string> = {
   text: 'Chat',
@@ -63,10 +64,6 @@ const CATEGORY_BLURBS: Record<RecommendationCategory, string> = {
   video: 'Makes short clips from a prompt.',
   voice: 'Speak and be answered out loud.',
   computer_use: 'Operates a browser or desktop from screenshots.'
-}
-
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause)
 }
 
 function formatContextTokens(tokens: number): string {

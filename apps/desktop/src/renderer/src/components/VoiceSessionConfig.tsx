@@ -54,6 +54,7 @@ import type { AgentPermissionMode } from '../../../agent/core/types'
 import { resolveAsrEngine, type AsrPreference, type VoiceSessionTarget } from '../session/config'
 import { modelDisplayName } from '../model-utils'
 import type { ManageSection } from './ManagePanel'
+import { errorText } from '../errorText'
 
 type Props = {
   target: VoiceSessionTarget
@@ -106,10 +107,6 @@ const ASR_LABELS: Record<AsrPreference, string> = {
   auto: 'Automatic',
   'whisper.cpp': 'Whisper',
   'streaming-asr': 'Nemotron streaming'
-}
-
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause)
 }
 
 function shortPath(path: string | null | undefined): string {

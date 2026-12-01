@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { saveBlobToDisk } from '../api'
 import { useBlobUrls } from '../useBlobUrls'
 import { MediaFullscreenExit, MediaFullscreenIcon, useFullscreen } from './FullscreenButton'
+import { errorText } from '../errorText'
 
 export type MessageBlob = {
   sha256: string
@@ -112,7 +113,7 @@ export function MessageMedia({
       const path = await saveBlobToDisk(blob.sha256, blob.mime_type, blob.original_name)
       if (path) setSaved((current) => ({ ...current, [blob.sha256]: true }))
     } catch (cause) {
-      onError?.(cause instanceof Error ? cause.message : String(cause))
+      onError?.(errorText(cause))
     } finally {
       setSaving((current) => ({ ...current, [blob.sha256]: false }))
     }

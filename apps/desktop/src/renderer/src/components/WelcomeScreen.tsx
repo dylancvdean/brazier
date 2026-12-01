@@ -28,6 +28,7 @@ import {
 } from '../api'
 import { CATEGORY_LABELS, RecommendedModels } from './RecommendedModels'
 import { InlineCode } from './InlineCode'
+import { errorText } from '../errorText'
 
 type WelcomeScreenProps = {
   onContinue: () => void
@@ -152,7 +153,7 @@ export function WelcomeScreen(props: WelcomeScreenProps) {
       })
       .catch((cause: unknown) => {
         setRecommendationsFailed(true)
-        setError(cause instanceof Error ? cause.message : String(cause))
+        setError(errorText(cause))
       })
       .finally(() => setLoadingRecommendations(false))
   }, [])
@@ -202,7 +203,7 @@ export function WelcomeScreen(props: WelcomeScreenProps) {
       setRecommendations(null)
       setRecommendationsFailed(false)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(errorText(cause))
     } finally {
       setSavingHfToken(false)
     }
@@ -219,7 +220,7 @@ export function WelcomeScreen(props: WelcomeScreenProps) {
       setToolchain(nextToolchain)
       setHardware(nextHardware)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(errorText(cause))
     } finally {
       setLoading(false)
     }
@@ -587,7 +588,7 @@ export function WelcomeScreen(props: WelcomeScreenProps) {
                     )
                   })
                   .catch((cause: unknown) =>
-                    setError(cause instanceof Error ? cause.message : String(cause))
+                    setError(errorText(cause))
                   )
                   .finally(() => setSettingUp(false))
               }}

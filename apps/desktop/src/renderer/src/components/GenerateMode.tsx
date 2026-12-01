@@ -37,6 +37,7 @@ import {
 import type { GenerateHistoryEntry } from './GenerateHistorySidebar'
 import type { ManageSection } from './ManagePanel'
 import { useBlobUrls } from '../useBlobUrls'
+import { errorText } from '../errorText'
 
 type Modality = 'image' | 'video'
 
@@ -103,10 +104,6 @@ function formatGenerationMetadata(meta: ParsedGenerationMeta): string | null {
   if (meta.steps != null) parts.push(`${meta.steps} steps`)
   if (meta.seed != null) parts.push(`seed ${meta.seed}`)
   return parts.length > 0 ? parts.join(' · ') : null
-}
-
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause)
 }
 
 function GenerateCard({
