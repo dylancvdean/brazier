@@ -5,10 +5,10 @@ import { withReconnect } from './reconnect.ts';
 import { Alert, AppState, BackHandler, Pressable, ScrollView, Share, Text, useColorScheme, View } from 'react-native';
 import { daemonClient, DaemonError, UnreachableError, type Credential, type Host } from './api.ts';
 import { Chat } from './Chat.tsx';
-import { hostGenerator } from './blobFiles.ts';
+import { forgetHostMedia, hostGenerator } from './blobFiles.ts';
 import { Generate } from './Generate.tsx';
 import { HostSwitch } from './HostSwitch.tsx';
-import { defaultPreferences, DEVICE_ID, hostId, identifyHost, renameHost, selectHost, type Preferences } from './hosts.ts';
+import { changesUser, defaultPreferences, DEVICE_ID, hostId, identifyHost, renameHost, userKey, selectHost, type Preferences } from './hosts.ts';
 import { deviceBackend, deviceEngine, deviceGenerator, interruptedLoadReport } from './local/device.ts';
 import { Knowledge } from './Knowledge.tsx';
 import { Licenses } from './Licenses.tsx';
@@ -157,7 +157,7 @@ function Shell({ preferences, onPreferences }: {
           // A host migrated from a single-host build has no name until it is first reached.
           const named = entry?.name === '' ? renameHost(current.index, id, result.displayName) : current.index;
           const index = identifyHost(named, id, result.user && {
-            name: result.user.name, role: result.user.role,
+            id: result.user.id, name: result.user.name, role: result.user.role,
             ...((shared ?? entry?.user?.shared) ? { shared: true } : {}),
           });
           if (index === current.index) return current;
@@ -232,7 +232,9 @@ function Shell({ preferences, onPreferences }: {
       </>} footer={!credential && !onDevice ? <Action label="Use models on this device instead" quiet
         onPress={() => { void applyIndex(selectHost(saved.index, DEVICE_ID)); setView('chat'); }} /> : null}
         onCancel={credential || onDevice ? () => setView('settings') : undefined} onPaired={async (issued, name, user) => {
-        const index = await saveHost(saved.index, issued, name, user && { name: user.name, role: user.role });
+        // Paired again as another person: what the phone kept from this host was the previous person's.
+        if (changesUser(saved.index, hostId(issued), user)) forgetHostMedia(issued);
+        const index = await saveHost(saved.index, issued, name, user && { id: user.id, name: user.name, role: user.role });
         setSaved({ index, credentials: { ...saved.credentials, [hostId(issued)]: issued } });
         setStorageError('');
         setView('chat');
@@ -331,18 +333,18 @@ function Shell({ preferences, onPreferences }: {
     {view === 'settings' ? settings : view === 'models' ? models : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : view === 'memory' ? memory : view === 'users' ? users : null}
     {/* Stays mounted once opened so a running generation is not lost on returning to the chat. */}
     {generateOpened ? <View style={view === 'generate' ? styles.flex : { display: 'none' }}>
-      <Generate key={hostId(credential)} generator={generator} hostName={name} visible={view === 'generate'}
+      <Generate key={hostId(credential) + userKey(identity)} generator={generator} hostName={name} visible={view === 'generate'}
         onUnauthorized={reportAccess} onClose={() => setView('chat')} />
     </View> : null}
     <View style={main === 'chat' ? styles.flex : { display: 'none' }}>
-      <Chat key={hostId(credential)} backend={hostBackend} credential={credential} hostName={name}
+      <Chat key={hostId(credential) + userKey(identity)} backend={hostBackend} credential={credential} hostName={name}
         disabledTools={preferences.disabledTools} onDisabledTools={(disabledTools) => onPreferences({ disabledTools })}
         onUnauthorized={reportAccess} onOpenSettings={() => setView('settings')} onOpenAgent={() => setAgent('shown')}
         onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} location={location} />
     </View>
     {agent === 'unopened' ? null : <View style={main === 'agent' ? styles.flex : { display: 'none' }}>
       {host.scopes.includes('agent')
-        ? <Agent key={hostId(credential)} credential={credential} hostName={name} onUnauthorized={reportAccess}
+        ? <Agent key={hostId(credential) + userKey(identity)} credential={credential} hostName={name} onUnauthorized={reportAccess}
           onOpenChat={() => setAgent('hidden')} onOpenSettings={() => setView('settings')} />
         : <AgentUnavailable hostName={name} userName={host.user?.role === 'member' && !host.user.agent_allowed ? host.user.name : undefined}
           onRetry={() => setRevision((value) => value + 1)} onBack={() => setAgent('hidden')} />}

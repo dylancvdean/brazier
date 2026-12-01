@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  DEVICE_ID, emptyIndex, hostId, identifyHost, identityName, locationChoices, parseIndex, parsePreferences, removeHost, renameHost, selectHost, upsertHost,
+  changesUser, DEVICE_ID, emptyIndex, hostId, identifyHost, identityName, locationChoices, userKey, parseIndex, parsePreferences, removeHost, renameHost, selectHost, upsertHost,
 } from './hosts.ts';
 
 test('pairing a host adds it and makes it active; pairing it again replaces it', () => {
@@ -81,4 +81,20 @@ test('a host remembers who this phone is on it, and names them only when the hos
   assert.equal(locationChoices(member, credentials).find(({ id }) => id === 'a')?.detail, 'desk.example:7614  ·  as Sam');
   assert.equal(locationChoices(owner, credentials).find(({ id }) => id === 'a')?.detail, 'desk.example:7614');
   assert.equal(identifyHost(member, 'a', undefined).hosts[0].user, undefined);
+});
+
+test('pairing as another person on a known host is told apart from pairing again as the same one', () => {
+  const before = upsertHost(emptyIndex, { id: 'a', name: 'Desk' });
+  // A host paired before users belonged to its owner.
+  assert.equal(changesUser(before, 'a', { id: 'admin' }), false);
+  assert.equal(changesUser(before, 'a', { id: 'u1' }), true);
+  assert.equal(changesUser(before, 'a', undefined), false);
+  assert.equal(changesUser(before, 'new', { id: 'u1' }), false);
+  const sam = identifyHost(before, 'a', { id: 'u1', name: 'Sam', role: 'member' });
+  assert.equal(changesUser(sam, 'a', { id: 'u1' }), false);
+  assert.equal(changesUser(sam, 'a', { id: 'u2' }), true);
+  assert.equal(changesUser(sam, 'a', { id: 'admin' }), true);
+  assert.equal(userKey(sam.hosts[0].user), ':u1');
+  assert.equal(userKey({ id: 'admin', name: 'Owner', role: 'admin' }), '');
+  assert.equal(userKey(undefined), '');
 });

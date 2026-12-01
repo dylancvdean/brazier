@@ -77,6 +77,14 @@ export async function share(uri: string, mimeType: string): Promise<void> {
 const historyFile = (credential: Credential) =>
   new File(Paths.document, `generate-history-${hostKey(credential)}.json`);
 
+/** Forgets the media and Generate history kept from a host, as when the phone is paired there as someone else. */
+export function forgetHostMedia(credential: Credential): void {
+  const cache = new Directory(Paths.cache, 'blobs', hostKey(credential));
+  if (cache.exists) cache.delete();
+  const history = historyFile(credential);
+  if (history.exists) history.delete();
+}
+
 /** The Generate screen for a paired host. */
 export function hostGenerator(credential: Credential): Generator {
   const api = mediaClient(fetch, credential);

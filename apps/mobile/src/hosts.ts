@@ -2,7 +2,7 @@ import type { Credential } from './api.ts';
 import type { ThemePreference } from './theme.ts';
 
 /** Who this phone is on a host, as last heard from it. `shared`: the owner's phone knows the host has other users. */
-export type HostIdentity = { name: string; role: 'admin' | 'member'; shared?: boolean };
+export type HostIdentity = { id?: string; name: string; role: 'admin' | 'member'; shared?: boolean };
 export type HostEntry = { id: string; name: string; user?: HostIdentity };
 export type HostIndex = { active: string | null; hosts: HostEntry[] };
 /** Tools are on unless listed in `disabledTools`, so tools a host adds later start enabled. */
@@ -41,10 +41,16 @@ export function parseIndex(raw: string | null): HostIndex {
   return { active, hosts };
 }
 
+/** The id every host gives its owner. */
+const ADMIN_USER_ID = 'admin';
+
 function parseIdentity(value: unknown): HostIdentity | undefined {
   const user = value as Partial<HostIdentity> | null | undefined;
   if (typeof user?.name !== 'string' || !user.name.trim()) return undefined;
-  return { name: user.name.trim(), role: user.role === 'admin' ? 'admin' : 'member', ...(user.shared === true ? { shared: true } : {}) };
+  return {
+    ...(typeof user.id === 'string' && user.id ? { id: user.id } : {}),
+    name: user.name.trim(), role: user.role === 'admin' ? 'admin' : 'member', ...(user.shared === true ? { shared: true } : {}),
+  };
 }
 
 /**
@@ -53,6 +59,21 @@ function parseIdentity(value: unknown): HostIdentity | undefined {
  */
 export function identityName(user: HostIdentity | undefined): string {
   return user && (user.role === 'member' || user.shared) ? user.name : '';
+}
+
+/**
+ * Whether pairing as `next` puts a different person on a host this phone already knows. What the phone kept
+ * from that host then belongs to someone else. A host paired before users was its owner's.
+ */
+export function changesUser(index: HostIndex, id: string, next: { id: string } | undefined): boolean {
+  const entry = index.hosts.find((host) => host.id === id);
+  if (!entry || !next) return false;
+  return (entry.user?.id ?? (entry.user?.role === 'member' ? '' : ADMIN_USER_ID)) !== next.id;
+}
+
+/** The part of a screen's key that changes when the phone becomes another person on the same host. */
+export function userKey(user: HostIdentity | undefined): string {
+  return user?.id && user.id !== ADMIN_USER_ID ? `:${user.id}` : '';
 }
 
 /** Records who this phone is on a host; the same index when nothing changed. */
