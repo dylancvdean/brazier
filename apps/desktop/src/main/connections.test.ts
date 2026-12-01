@@ -1052,6 +1052,29 @@ describe('agent execution location', () => {
     await expect(manager.rendererApiKeyForUrl(local)).resolves.toBeNull()
   })
 
+  it('runs agents here when the remote grants this device no agent scope', async () => {
+    const inferenceOnly = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify(
+            daemonInfo({
+              client: { id: 'c1', name: 'Laptop', owner: false, scopes: ['inference'] }
+            })
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+    ) as unknown as typeof fetch
+    const { manager, startLocal } = remoteSetup(inferenceOnly)
+    await expect(manager.agentConnection()).resolves.toMatchObject({
+      address: 'http://127.0.0.1:7614',
+      inference: { address: 'https://lab.example:7614', apiKey: 'remote-key' },
+      execution: 'local'
+    })
+    expect(startLocal).toHaveBeenCalledTimes(1)
+    expect(manager.agentExecution().mode).toBe('local')
+    expect((await manager.connection()).profile).toMatchObject({ agentOnThisComputer: true })
+  })
+
   it('has nothing to choose while this computer is selected', async () => {
     const store = new ConnectionProfileStore(temporarySettingsPath())
     const manager = new ConnectionProfileManager(store, {

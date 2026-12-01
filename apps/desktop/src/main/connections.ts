@@ -1263,8 +1263,24 @@ export class ConnectionProfileManager {
    * (started on demand) and the remote serves only the model.
    */
   async agentConnection(): Promise<AgentWorkerConnection & { execution: AgentExecutionMode }> {
-    const ready = await this.connection()
-    const profile = this.store.current()
+    let ready = await this.connection()
+    let profile = this.store.current()
+    const client = ready.daemon.client
+    if (
+      profile.kind === 'remote' &&
+      ready.profile.id === profile.id &&
+      !profile.agentOnThisComputer &&
+      client &&
+      !client.owner &&
+      !client.scopes.includes('agent')
+    ) {
+      // The host refuses agent work from this device, so the only place an
+      // agent can run is here, with the remote serving the model.
+      this.store.upsert({ ...profile, agentOnThisComputer: true })
+      this.refreshActiveSummary()
+      ready = await this.connection()
+      profile = this.store.current()
+    }
     if (profile.kind !== 'remote' || !profile.agentOnThisComputer || ready.profile.id !== profile.id) {
       return { address: ready.address, apiKey: ready.api_key, execution: 'host' }
     }
