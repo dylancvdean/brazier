@@ -41,7 +41,7 @@ test('fit uses the load warning\'s estimate, with a tight band below the budget'
   assert.equal(memoryFit(spare - 0.1 * GB, memory), 'tight');
   assert.equal(memoryFit(spare + 1, memory), 'too-large');
   assert.equal(memoryFit(1 * GB, {}), 'unknown');
-  assert.equal(memoryFit(2 * GB, { limit: 4 * GB, total: 64 * GB }, IMAGE_WORKING), 'fits');
+  assert.equal(memoryFit(2 * GB, { limit: 5 * GB, total: 64 * GB }, IMAGE_WORKING), 'fits');
   assert.equal(memoryFit(2 * GB, { limit: 2.5 * GB, total: 64 * GB }, IMAGE_WORKING), 'too-large');
 });
 

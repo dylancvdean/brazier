@@ -10,6 +10,9 @@ const TYPICAL_CONTEXT = 0.6e9;
 const WORKING = 0.25e9;
 // Where the system does not say how much one app may use, half of physical memory.
 const FALLBACK_SHARE = 0.5;
+// Kept free under the system's limit: the estimate is rough, and the limit is not all usable (iOS ends an app
+// that reaches it, and GPU buffers are counted against it too).
+const RESERVE = 1e9;
 
 /**
  * What stable-diffusion.cpp needs beyond an image model's file for a 512×512 image with the decoder run in
@@ -43,9 +46,12 @@ export const memoryNeeded = (size: number, context?: number | null): number =>
 /** `limit`: what the system lets this app use, where it says. `total`: physical memory. Both in bytes. */
 export type DeviceMemory = { limit?: number | null; total?: number | null };
 
-/** Memory this app can expect to use, or null when nothing is known. */
+/**
+ * Memory a model can expect to use, or null when nothing is known. Under the system's limit by RESERVE:
+ * a model estimated to just fit under the limit itself got the app ended while loading.
+ */
 export const memoryBudget = ({ limit, total }: DeviceMemory): number | null =>
-  positive(limit) ? limit : positive(total) ? total * FALLBACK_SHARE : null;
+  positive(limit) ? Math.max(limit - RESERVE, 0) : positive(total) ? total * FALLBACK_SHARE : null;
 
 /**
  * A warning when loading a model of `size` bytes may get the app ended, or null. It is an estimate, so it
