@@ -27,7 +27,7 @@ test('documents always attach; media needs a model and a host that can read it',
 test('a HEIC file and a file of no known kind are refused with the reason', () => {
   const heic = acceptAttachments([file('IMG_1.HEIC'), file('a.pdf')], { image: true, audio: false, video: false });
   assert.deepEqual(heic.accepted.map(({ name }) => name), ['a.pdf']);
-  assert.match(heic.error, /^IMG_1\.HEIC: choose HEIC photos from Photos/);
+  assert.equal(heic.error, 'IMG_1.HEIC could not be converted to JPEG. Choose HEIC photos from Photos instead.');
   assert.equal(acceptAttachments([file('app.zip', 'application/zip')], none).error,
     'Cannot attach app.zip: not a document, image, audio or video file.');
 });

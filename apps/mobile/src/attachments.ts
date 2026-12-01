@@ -24,6 +24,8 @@ export function attachmentType(name: string, reported?: string | null): string {
   return type && type !== 'application/octet-stream' ? type : byExtension[extension(name)] ?? 'application/octet-stream';
 }
 
+export const isHeic = (mimeType: string) => /^image\/hei[cf]/.test(mimeType);
+
 // The documents the desktop app attaches.
 const documentTypes = ['application/pdf', 'application/json', 'application/xml', 'application/rtf', 'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document'];
@@ -39,8 +41,9 @@ const isDocument = (file: { name: string; mimeType: string }) =>
 export function acceptAttachments<T extends { name: string; mimeType: string }>(
   files: readonly T[], support: AttachmentSupport,
 ): { accepted: T[]; error: string } {
-  // A host does not read HEIC. Photos hands one over as a JPEG; the Files app hands over the file as it is.
-  const heic = files.filter(({ mimeType }) => /^image\/hei[cf]/.test(mimeType));
+  // A host does not read HEIC. Photos hands one over as a JPEG, and one from the Files app is converted when it
+  // is picked; what is still HEIC here could not be converted.
+  const heic = files.filter(({ mimeType }) => isHeic(mimeType));
   const rest = files.filter((file) => !heic.includes(file));
   const accepted = rest.filter((file) => {
     if (file.mimeType.startsWith('image/')) return support.image;
@@ -58,7 +61,7 @@ export function acceptAttachments<T extends { name: string; mimeType: string }>(
   const named = (list: readonly T[]) => list.map(({ name }) => name).join(', ');
   const unknown = refused.filter(({ mimeType }) => !/^(image|audio|video)\//.test(mimeType));
   const error = [
-    heic.length ? `${named(heic)}: choose HEIC photos from Photos instead, which sends them as JPEG.` : '',
+    heic.length ? `${named(heic)} could not be converted to JPEG. Choose HEIC photos from Photos instead.` : '',
     reasons.length ? `Cannot attach that file yet. Need: ${reasons.join('; ')}.` : '',
     unknown.length ? `Cannot attach ${named(unknown)}: not a document, image, audio or video file.` : '',
   ].filter(Boolean).join(' ');

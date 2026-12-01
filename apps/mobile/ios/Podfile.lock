@@ -45,6 +45,10 @@ PODS:
     - ExpoModulesCore
   - ExpoFont (14.0.12):
     - ExpoModulesCore
+  - ExpoImageManipulator (14.0.8):
+    - EXImageLoader
+    - ExpoModulesCore
+    - SDWebImageWebPCoder
   - ExpoImagePicker (17.0.11):
     - ExpoModulesCore
   - ExpoKeepAwake (15.0.8):
@@ -85,6 +89,18 @@ PODS:
   - hermes-engine (0.81.5):
     - hermes-engine/Pre-built (= 0.81.5)
   - hermes-engine/Pre-built (0.81.5)
+  - libwebp (1.5.0):
+    - libwebp/demux (= 1.5.0)
+    - libwebp/mux (= 1.5.0)
+    - libwebp/sharpyuv (= 1.5.0)
+    - libwebp/webp (= 1.5.0)
+  - libwebp/demux (1.5.0):
+    - libwebp/webp
+  - libwebp/mux (1.5.0):
+    - libwebp/demux
+  - libwebp/sharpyuv (1.5.0)
+  - libwebp/webp (1.5.0):
+    - libwebp/sharpyuv
   - llama-rn (0.13.0-rc.12):
     - hermes-engine
     - RCTRequired
@@ -1738,6 +1754,12 @@ PODS:
     - React-utils (= 0.81.5)
     - ReactNativeDependencies
   - ReactNativeDependencies (0.81.5)
+  - SDWebImage (5.21.3):
+    - SDWebImage/Core (= 5.21.3)
+  - SDWebImage/Core (5.21.3)
+  - SDWebImageWebPCoder (0.15.0):
+    - libwebp (~> 1.0)
+    - SDWebImage/Core (~> 5.17)
   - Yoga (0.0.0)
   - ZXingObjC/Core (3.6.9)
   - ZXingObjC/OneD (3.6.9):
@@ -1756,6 +1778,7 @@ DEPENDENCIES:
   - "ExpoDocumentPicker (from `../../../node_modules/.pnpm/expo-document-picker@14.0.8_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react_a90ac78c57578fa5cead5c5fe4a69eec/node_modules/expo-document-picker/ios`)"
   - "ExpoFileSystem (from `../../../node_modules/.pnpm/expo-file-system@19.0.24_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-na_59ab24987bd8a350a64622d1e790cc73/node_modules/expo-file-system/ios`)"
   - "ExpoFont (from `../../../node_modules/.pnpm/expo-font@14.0.12_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-native@0._af8050fec9dc3ba4eca9370f884cffb6/node_modules/expo-font/ios`)"
+  - "ExpoImageManipulator (from `../../../node_modules/.pnpm/expo-image-manipulator@14.0.8_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__rea_49dfb7eeea71813187ff1852a1c9b8d1/node_modules/expo-image-manipulator/ios`)"
   - "ExpoImagePicker (from `../../../node_modules/.pnpm/expo-image-picker@17.0.11_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-n_2126489a2b675bdf8b69045e051d01a7/node_modules/expo-image-picker/ios`)"
   - "ExpoKeepAwake (from `../../../node_modules/.pnpm/expo-keep-awake@15.0.8_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-nati_1f60f77c0d6833cf9a9f8faec9b0f373/node_modules/expo-keep-awake/ios`)"
   - "ExpoMediaLibrary (from `../../../node_modules/.pnpm/expo-media-library@18.2.1_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-n_608abab1050de3df5fb0ba8674480902/node_modules/expo-media-library/ios`)"
@@ -1835,6 +1858,9 @@ DEPENDENCIES:
 
 SPEC REPOS:
   trunk:
+    - libwebp
+    - SDWebImage
+    - SDWebImageWebPCoder
     - ZXingObjC
 
 EXTERNAL SOURCES:
@@ -1858,6 +1884,8 @@ EXTERNAL SOURCES:
     :path: "../../../node_modules/.pnpm/expo-file-system@19.0.24_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-na_59ab24987bd8a350a64622d1e790cc73/node_modules/expo-file-system/ios"
   ExpoFont:
     :path: "../../../node_modules/.pnpm/expo-font@14.0.12_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-native@0._af8050fec9dc3ba4eca9370f884cffb6/node_modules/expo-font/ios"
+  ExpoImageManipulator:
+    :path: "../../../node_modules/.pnpm/expo-image-manipulator@14.0.8_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__rea_49dfb7eeea71813187ff1852a1c9b8d1/node_modules/expo-image-manipulator/ios"
   ExpoImagePicker:
     :path: "../../../node_modules/.pnpm/expo-image-picker@17.0.11_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-n_2126489a2b675bdf8b69045e051d01a7/node_modules/expo-image-picker/ios"
   ExpoKeepAwake:
@@ -2021,6 +2049,7 @@ SPEC CHECKSUMS:
   ExpoDocumentPicker: 7cd9e71a0f66fb19eb0a586d6f26eee1284692e0
   ExpoFileSystem: 8e87545aef1d8d31f244edbfdd0780df4e5bac2e
   ExpoFont: dfb7c572372b610da45b41e3b436321fd6a97215
+  ExpoImageManipulator: 0000000000000000000000000000000000000000
   ExpoImagePicker: ade85e148f735fc7e6f27dfe3eef28eb3887e90a
   ExpoKeepAwake: 55f75eca6499bb9e4231ebad6f3e9cb8f99c0296
   ExpoMediaLibrary: a3093b04365b245bb23b25b6eba84eb6ab55fecb
@@ -2030,6 +2059,7 @@ SPEC CHECKSUMS:
   ExpoVideo: 8d9e8a1acd0c4c210e538b4355e34ae8ff5e04f7
   FBLazyVector: e95a291ad2dadb88e42b06e0c5fb8262de53ec12
   hermes-engine: 9f4dfe93326146a1c99eb535b1cb0b857a3cd172
+  libwebp: 02b23773aedb6ff1fd38cec7a77b81414c6842a8
   llama-rn: a04e4f27228b530d9976f880350df4bf54207b44
   RCTDeprecation: 943572d4be82d480a48f4884f670135ae30bf990
   RCTRequired: 8f3cfc90cc25cf6e420ddb3e7caaaabc57df6043
@@ -2095,6 +2125,8 @@ SPEC CHECKSUMS:
   ReactCodegen: dd5d8ddf151b671a59efbcd5626c1ea98f65c614
   ReactCommon: 08810150b1206cc44aecf5f6ae19af32f29151a8
   ReactNativeDependencies: 71ce9c28beb282aa720ea7b46980fff9669f428a
+  SDWebImage: 16309af6d214ba3f77a7c6f6fdda888cb313a50a
+  SDWebImageWebPCoder: 0e06e365080397465cc73a7a9b472d8a3bd0f377
   Yoga: 5934998fbeaef7845dbf698f698518695ab4cd1a
   ZXingObjC: 8898711ab495761b2dbbdec76d90164a6d7e14c5
 

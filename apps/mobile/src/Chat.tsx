@@ -14,6 +14,7 @@ import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from '.
 import { Conversations } from './Conversations.tsx';
 import type { ChatBackend } from './local/engine.ts';
 import type { NewMessage } from './local/conversations.ts';
+import { extractText } from './local/documents.ts';
 import { Markdown } from './Markdown.tsx';
 import { generatedMediaMessage, mediaByMessage, toolCallMedia } from './media.ts';
 import { MediaList } from './Media.tsx';
@@ -126,6 +127,12 @@ export function Chat({
   // Files sent with the next message. They are on the host as soon as they are chosen.
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [support, setSupport] = useState(noAttachments);
+  // Files this app put on the host for the incognito chat. They are deleted there when the chat is discarded.
+  const privateFiles = useRef(new Set<string>());
+  const forgetPrivateFiles = () => {
+    for (const sha256 of privateFiles.current) void api.deleteAttachment?.(sha256).catch(() => undefined);
+    privateFiles.current.clear();
+  };
   const [showAttach, setShowAttach] = useState(false);
   const [attaching, setAttaching] = useState('');
   // While a sent message is being edited the conversation is shown up to it. Cancel goes back to the branch
@@ -211,7 +218,7 @@ export function Chat({
 
   useEffect(() => {
     void refresh();
-    return () => { mounted.current = false; currentTurn.current?.abort(); };
+    return () => { mounted.current = false; currentTurn.current?.abort(); forgetPrivateFiles(); };
   }, []);
 
   /**
@@ -348,7 +355,7 @@ export function Chat({
   function discardThen(proceed: () => void) {
     if (!incognito) return proceed();
     // What was typed for the incognito chat goes with it, not into the chat opened next.
-    const discard = () => { setQueue([]); setDraft(''); setAttachments([]); proceed(); };
+    const discard = () => { setQueue([]); setDraft(''); setAttachments([]); forgetPrivateFiles(); proceed(); };
     if (!messages.length) return discard();
     Alert.alert('Discard this chat?', 'An incognito chat is not saved.', [
       { text: 'Keep', style: 'cancel' },
@@ -402,19 +409,36 @@ export function Chat({
     return () => { current = false; };
   }, [model, models]);
 
-  /** Sends the files chosen with `pick` to the host and adds them to the next message. */
+  /**
+   * Adds the files chosen with `pick` to the next message. They are sent to the host at once; on this device
+   * their text is read instead.
+   */
   function attach(pick: () => Promise<PickedFile[]>) {
     const run = async () => {
       setError('');
+      const refused: string[] = [];
       try {
-        const { accepted, error: refused } = acceptAttachments(await pick(), support);
-        if (refused) setError(refused);
+        const picked = await pick();
+        const { accepted, error: unreadable } = local ? { accepted: picked, error: '' } : acceptAttachments(picked, support);
+        if (unreadable) refused.push(unreadable);
         for (const [index, file] of accepted.entries()) {
           if (!mounted.current) return;
+          if (local) {
+            setAttaching(`Reading ${file.name}…`);
+            try {
+              const text = extractText(file.name, file.mimeType, await file.bytes!());
+              setAttachments((current) => [...current, { id: `${Date.now()}-${index}-${file.name}`, name: file.name, type: file.mimeType, sha256: '', text }]);
+            } catch (cause) {
+              refused.push(errorText(cause));
+            }
+            continue;
+          }
           setAttaching(accepted.length > 1 ? `Sending file ${index + 1} of ${accepted.length} to ${hostName}…` : `Sending ${file.name} to ${hostName}…`);
           const stored = await api.uploadAttachment!({ base64: await file.read(), mimeType: file.mimeType, name: file.name });
+          if (stored.created && shownChat.current?.id === INCOGNITO.id) privateFiles.current.add(stored.sha256);
           setAttachments((current) => [...current, stored]);
         }
+        if (refused.length) setError(refused.join(' '));
       } catch (cause) {
         report(cause);
       } finally {
@@ -644,9 +668,15 @@ export function Chat({
         const written = message.role === 'user' || message.role === 'assistant';
         const text = messageText(message.content) || (calls || media || reasoningOf(message) ? '' : 'Non-text message');
         if (message.role === 'user' && root === message.id) {
+          const files = attachmentsOf(message.content).filter((file) => file.text);
           const editable = idle && (typeof message.content === 'string' || attachmentsOf(message.content).length > 0);
           return <View key={message.id} style={{ gap: 6 }}>
-            {text ? <View style={styles.userBubble}><Text selectable style={styles.body}>{text}</Text></View> : null}
+            {text && !(files.length && text === 'Non-text message') ? <View style={styles.userBubble}><Text selectable style={styles.body}>{text}</Text></View> : null}
+            {files.length ? <View style={[styles.row, { justifyContent: 'flex-end' }]}>
+              {files.map((file) => <View key={file.id} accessible accessibilityLabel={`Attached file ${file.name}`} style={styles.chip}>
+                <Text numberOfLines={1} style={styles.chipText}>{attachmentGlyph(file.type)} {file.name}{file.text?.truncated ? ' · cut short' : ''}</Text>
+              </View>)}
+            </View> : null}
             {media && credential ? <MediaList credential={credential} blobs={media} /> : null}
             <View style={{ flexDirection: 'row', alignSelf: 'flex-end', alignItems: 'center', gap: 14 }}>
               {editable ? <Pressable accessibilityRole="button" accessibilityLabel="Edit and resend as a new branch" hitSlop={10}
@@ -706,7 +736,7 @@ export function Chat({
       </Pressable>)}
     </View> : null}
     <View style={styles.composer}>
-      {api.uploadAttachment ? <IconButton glyph="📎" label="Attach files" disabled={!!attaching} onPress={() => setShowAttach(true)} /> : null}
+      {api.uploadAttachment || local ? <IconButton glyph="📎" label="Attach files" disabled={!!attaching} onPress={() => setShowAttach(true)} /> : null}
       {offeredTools.length ? <IconButton glyph={enabledTools.length ? '⚙' : '⊘'}
         label={`Tools, ${enabledTools.length} of ${offeredTools.length} on`} onPress={() => setShowTools(true)} /> : null}
       <TextInput accessibilityLabel="Message" placeholder={local ? 'Message a model on this device' : `Message ${hostName}`} placeholderTextColor={palette.muted}
@@ -734,19 +764,20 @@ export function Chat({
     </Sheet>
 
     <Sheet title="Attach files" visible={showAttach} onClose={() => setShowAttach(false)} onDismiss={dismissed}>
-      <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => attach(pickLibraryMedia)}>
+      {local ? null : <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => attach(pickLibraryMedia)}>
         <Text style={styles.iconText}>🖼</Text>
         <View style={styles.flex}>
           <Text style={styles.listText}>Photos</Text>
           <Text style={styles.listMeta}>{support.image ? (support.video ? 'Photos and videos' : 'Photos') + ' from your library.'
             : 'The chosen model does not read images.'}</Text>
         </View>
-      </Pressable>
+      </Pressable>}
       <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => attach(pickFiles)}>
         <Text style={styles.iconText}>📄</Text>
         <View style={styles.flex}>
           <Text style={styles.listText}>Files</Text>
-          <Text style={styles.listMeta}>Documents such as PDF, Word, text and CSV{support.audio ? ', and audio' : ''}.</Text>
+          <Text style={styles.listMeta}>{local ? 'Text files, and the text of Word (.docx), RTF and HTML documents. A long file is cut short.'
+            : `Documents such as PDF, Word, text and CSV${support.audio ? ', and audio' : ''}.`}</Text>
         </View>
       </Pressable>
     </Sheet>

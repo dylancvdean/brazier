@@ -29,6 +29,8 @@ export type ChatBackend = ChatEngine & {
     Promise<{ user: Message; history: Message[] }>;
   /** On a host: stores a file there for a message to name. */
   uploadAttachment?(file: { base64: string; mimeType: string; name: string }, signal?: AbortSignal): Promise<Attachment>;
+  /** On a host: deletes an uploaded file no saved message names. */
+  deleteAttachment?(sha256: string): Promise<void>;
   /** On a host: what `model` can be sent besides text and documents. */
   attachmentSupport?(model: Model | undefined): Promise<AttachmentSupport>;
   tools(): Promise<Tool[]>;

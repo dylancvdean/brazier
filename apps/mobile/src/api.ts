@@ -1,3 +1,4 @@
+import { inlineText, type TextAttachment } from './local/documents.ts';
 import { isCertificateSha256, normalizeShareableOrigin, PAIRING_SCOPES, type PairingScope } from '../../../packages/pairing/src/invite.ts';
 import { recallMemories, type Memory, type MemoryPreference } from './memories.ts';
 
@@ -64,8 +65,11 @@ export function reasoningOf(message: Pick<Message, 'metadata'>): string {
 }
 /** `parts` is the message with its attachments, as a host reads it; a model on this device reads `content` only. */
 export type OpenAiMessage = { role: string; content: string; parts?: unknown[]; tool_calls?: unknown[]; tool_call_id?: string };
-/** A file sent with a message. The host keeps it under `sha256`. */
-export type Attachment = { id: string; name: string; type: string; sha256: string };
+/**
+ * A file sent with a message. A host keeps it under `sha256`; `created` says this upload put it there, so it
+ * is this app's to delete. A model on this device is given the file's `text` instead, and there is no `sha256`.
+ */
+export type Attachment = { id: string; name: string; type: string; sha256: string; created?: boolean; text?: TextAttachment };
 /** What the host and the chosen model can be sent besides text and documents. */
 export type AttachmentSupport = { image: boolean; audio: boolean; video: boolean };
 export type Tool = { name: string; title: string; description?: string; network: boolean; source?: string; server_name?: string };
@@ -298,14 +302,23 @@ export function daemonClient(fetch: Request, credential: Credential) {
     },
     /** Stores a file on the host for a message to name. */
     async uploadAttachment(file: { base64: string; mimeType: string; name: string }, signal?: AbortSignal): Promise<Attachment> {
-      const stored = await json<{ sha256?: unknown; mime_type?: unknown }>('/api/v1/blobs', post({
+      const stored = await json<{ sha256?: unknown; mime_type?: unknown; created?: unknown }>('/api/v1/blobs', post({
         mime_type: file.mimeType || 'application/octet-stream', data_base64: file.base64, filename: file.name,
       }, signal));
       if (typeof stored?.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(stored.sha256)) throw new DaemonError('The host did not keep the file.');
       return {
         id: `${stored.sha256}-${Date.now()}-${Math.random().toString(36).slice(2)}`, name: file.name, sha256: stored.sha256,
         type: file.mimeType || (typeof stored.mime_type === 'string' ? stored.mime_type : 'application/octet-stream'),
+        ...(stored.created === true ? { created: true } : {}),
       };
+    },
+    /** Deletes an uploaded file no saved message names. A host too old to delete uploads keeps it. */
+    async deleteAttachment(sha256: string): Promise<void> {
+      try {
+        await json(`/api/v1/blobs/${encodeURIComponent(sha256)}`, { method: 'DELETE' });
+      } catch (cause) {
+        if (!(cause instanceof DaemonError && (cause.status === 404 || cause.status === 405))) throw cause;
+      }
     },
     /** What `model` can be sent on this host, as the desktop app decides it. A host that cannot say takes documents only. */
     async attachmentSupport(model: Model | undefined): Promise<AttachmentSupport> {
@@ -443,13 +456,23 @@ export function branchSiblings(messages: readonly Message[], id: string): Messag
 }
 
 const blobPart = (part: unknown) => (part as { type?: unknown })?.type === 'brazier_blob';
+/** A file read on this device: its text is in the message. */
+const filePart = (part: unknown): TextAttachment | null => {
+  const file = (part as { type?: unknown; brazier_text?: Partial<TextAttachment> })?.type === 'brazier_text'
+    ? (part as { brazier_text?: Partial<TextAttachment> }).brazier_text : null;
+  return typeof file?.name === 'string' && typeof file.text === 'string' ? {
+    name: file.name, text: file.text, mime_type: typeof file.mime_type === 'string' ? file.mime_type : 'text/plain',
+    lines: Number(file.lines) || file.text.split('\n').length, characters: Number(file.characters) || file.text.length,
+    truncated: file.truncated === true,
+  } : null;
+};
 const textPart = (part: unknown) => (part as { type?: unknown })?.type === 'text' && typeof (part as { text?: unknown }).text === 'string';
 // Media right after a tool result, in a user-role message, is the host handing it to the model, not something the user sent.
 const hostHandover = (branch: readonly Message[], index: number) =>
   branch[index].role === 'user' && branch[index - 1]?.role === 'tool' && typeof branch[index].content !== 'string';
 /** Whether the message is text, or text and attached files: what this app can send again. */
 const resendable = (content: unknown) => typeof content === 'string' ||
-  (Array.isArray(content) && content.length > 0 && content.every((part) => textPart(part) || blobPart(part)));
+  (Array.isArray(content) && content.length > 0 && content.every((part) => textPart(part) || blobPart(part) || filePart(part)));
 
 /**
  * Where a branch can be switched: each message the user sent, and the first message of each reply (a reply with
@@ -479,7 +502,8 @@ export function userContent(text: string, attachments: readonly Attachment[] = [
   if (!attachments.length) return text;
   return [
     ...(text ? [{ type: 'text', text }] : []),
-    ...attachments.map(({ sha256, type, name }) => ({ type: 'brazier_blob', brazier_blob: { sha256, mime_type: type, name } })),
+    ...attachments.map(({ sha256, type, name, text: file }) => file ? { type: 'brazier_text', brazier_text: file }
+      : { type: 'brazier_blob', brazier_blob: { sha256, mime_type: type, name } }),
   ];
 }
 
@@ -487,6 +511,8 @@ export function userContent(text: string, attachments: readonly Attachment[] = [
 export function attachmentsOf(content: unknown): Attachment[] {
   if (!Array.isArray(content)) return [];
   return content.flatMap((part, index): Attachment[] => {
+    const file = filePart(part);
+    if (file) return [{ id: `text-${index}-${file.name}`, sha256: '', type: file.mime_type, name: file.name, text: file }];
     const blob = blobPart(part) ? (part as { brazier_blob?: { sha256?: unknown; mime_type?: unknown; name?: unknown } }).brazier_blob : null;
     if (typeof blob?.sha256 !== 'string' || typeof blob.mime_type !== 'string') return [];
     const kind = blob.mime_type.split('/')[0];
@@ -518,8 +544,10 @@ export function chatContext(messages: Message[]): OpenAiMessage[] {
     if (message.role === 'assistant' && message.tool_calls?.length) {
       return [{ role: 'assistant', content: wireContent(message.content), tool_calls: message.tool_calls }];
     }
-    const content = messageText(message.content);
     if (!['system', 'user', 'assistant'].includes(message.role)) return [];
+    // A file read on this device is given to the model as its text, after what the user wrote.
+    const read = message.role === 'user' && Array.isArray(message.content) ? message.content.flatMap((part) => filePart(part) ?? []) : [];
+    const content = [messageText(message.content), ...read.map(inlineText)].filter(Boolean).join('\n\n');
     // Files the user attached go to a host as it saved them; it reads them for the model.
     const files = message.role === 'user' && Array.isArray(message.content) ? message.content.filter(blobPart) : [];
     if (files.length) return [{ role: 'user', content, parts: [...(content.trim() ? [{ type: 'text', text: content }] : []), ...files] }];

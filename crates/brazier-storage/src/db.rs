@@ -1381,6 +1381,28 @@ impl Database {
         Ok(())
     }
 
+    /// Forget an uploaded file unless a saved message names it. False when one
+    /// does, and the file must stay.
+    pub async fn delete_unreferenced_attachment(&self, sha256: &str) -> anyhow::Result<bool> {
+        blob_store::validate_sha256(sha256)?;
+        // One statement, so a message saved meanwhile either keeps the file or
+        // fails on its missing attachment; it never points at a deleted one.
+        sqlx::query(
+            r#"DELETE FROM attachments WHERE sha256 = ?
+               AND NOT EXISTS (SELECT 1 FROM message_attachments WHERE sha256 = ?)"#,
+        )
+        .bind(sha256)
+        .bind(sha256)
+        .execute(&self.pool)
+        .await?;
+        let kept: Option<String> =
+            sqlx::query_scalar("SELECT sha256 FROM message_attachments WHERE sha256 = ? LIMIT 1")
+                .bind(sha256)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(kept.is_none())
+    }
+
     pub async fn create_run_snapshot(
         &self,
         conversation_id: &str,

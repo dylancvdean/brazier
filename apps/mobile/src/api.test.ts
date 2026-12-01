@@ -532,16 +532,21 @@ test('attachments are saved as the desktop app saves them, sent to the host, and
 
 test('a host is sent attachments as message content, and uploads name the file', async () => {
   const bodies: Record<string, unknown> = {};
+  const deleted: string[] = [];
   const client = daemonClient(async (url, init) => {
     const path = url.slice(origin.length);
     if (init.body) bodies[path] = JSON.parse(init.body);
-    if (path === '/api/v1/blobs') return Response.json({ sha256: sha, mime_type: 'image/jpeg' }, { status: 201 });
+    if (path === '/api/v1/blobs') return Response.json({ sha256: sha, mime_type: 'image/jpeg', created: true }, { status: 201 });
+    if (init.method === 'DELETE') { deleted.push(path); return Response.json({ error: { message: 'gone' } }, { status: deleted.length > 1 ? 405 : 200 }); }
     if (path === '/api/v1/capabilities') return Response.json({ features: { video_preprocess: true, audio_interfaces: { batch_asr: { available: false } } } });
     return new Response('data: [DONE]\n\n');
   }, credential);
   const stored = await client.uploadAttachment({ base64: 'AAAA', mimeType: 'image/jpeg', name: 'IMG_1.jpg' });
   assert.deepEqual(bodies['/api/v1/blobs'], { mime_type: 'image/jpeg', data_base64: 'AAAA', filename: 'IMG_1.jpg' });
-  assert.deepEqual({ ...stored, id: '' }, { id: '', name: 'IMG_1.jpg', type: 'image/jpeg', sha256: sha });
+  assert.deepEqual({ ...stored, id: '' }, { id: '', name: 'IMG_1.jpg', type: 'image/jpeg', sha256: sha, created: true });
+  await client.deleteAttachment(sha);
+  await client.deleteAttachment(sha);
+  assert.deepEqual(deleted, [`/api/v1/blobs/${sha}`, `/api/v1/blobs/${sha}`], 'a host too old to delete uploads is not an error');
   const parts = userContent('what is this?', [stored]);
   await client.chat('m', chatContext([node('q', 'user', null, parts)]), new AbortController().signal, () => undefined);
   assert.deepEqual((bodies['/v1/chat/completions'] as { messages: unknown }).messages, [{ role: 'user', content: parts }]);
