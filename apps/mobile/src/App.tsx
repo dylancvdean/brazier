@@ -7,6 +7,7 @@ import { daemonClient, DaemonError, UnreachableError, type Credential, type Host
 import { Chat } from './Chat.tsx';
 import { hostGenerator } from './blobFiles.ts';
 import { Generate } from './Generate.tsx';
+import { HostSwitch } from './HostSwitch.tsx';
 import { defaultPreferences, DEVICE_ID, hostId, renameHost, selectHost, type Preferences } from './hosts.ts';
 import { deviceBackend, deviceEngine, deviceGenerator, interruptedLoadReport } from './local/device.ts';
 import { Knowledge } from './Knowledge.tsx';
@@ -230,6 +231,9 @@ function Shell({ preferences, onPreferences }: {
     onChanged={() => setModelsRevision((value) => value + 1)} />;
   const knowledge = <Knowledge client={onDevice ? null : hostBackend} scopes={host?.scopes ?? null} hostName={name}
     blocked={access?.message ?? null} onClose={() => setView(onDevice ? 'chat' : 'settings')} />;
+  const choose = (id: string) => { void applyIndex(selectHost(saved.index, id)); setAgent('unopened'); setView('chat'); };
+  const location = (title?: string, busy?: boolean) => <HostSwitch saved={saved} title={title} busy={busy}
+    onSelect={choose} onManage={() => setView('settings')} />;
   const licenses = <Licenses onClose={() => setView('settings')} />;
   const memory = <Memories client={onDevice || access || !host ? null : hostBackend} onDevice={onDevice} hostName={name} onClose={() => setView('settings')} />;
 
@@ -247,7 +251,7 @@ function Shell({ preferences, onPreferences }: {
           disabledTools={preferences.disabledLocalTools}
           onDisabledTools={(disabledLocalTools) => onPreferences({ disabledLocalTools })} onUnauthorized={() => undefined}
           onOpenSettings={() => setView('settings')} onOpenModels={() => setView('models')}
-          onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} onOpenAgent={() => undefined} />
+          onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} onOpenAgent={() => undefined} location={location} />
       </View>
     </>;
   }
@@ -265,6 +269,7 @@ function Shell({ preferences, onPreferences }: {
         {access.pairAgain ? `Pair with ${name} again` : `Can’t reach ${name}`}</Text>
       <Text accessibilityRole="alert" style={styles.body}>{access.message}</Text>
       {storageError ? <ErrorText message={storageError} /> : null}
+      {location()}
       {access.pairAgain
         ? <Action label="Pair again" onPress={() => setView('pairing')} />
         : <Action label="Retry connection" onPress={() => setRevision((value) => value + 1)} />}
@@ -279,6 +284,7 @@ function Shell({ preferences, onPreferences }: {
 
   if (!host) {
     return <View style={styles.empty}><Busy label={`Connecting to ${name}…`} />
+      {location()}
       <Action label="Hosts and settings" quiet onPress={() => setView('settings')} /></View>;
   }
 
@@ -295,7 +301,7 @@ function Shell({ preferences, onPreferences }: {
       <Chat key={hostId(credential)} backend={hostBackend} credential={credential} hostName={name}
         disabledTools={preferences.disabledTools} onDisabledTools={(disabledTools) => onPreferences({ disabledTools })}
         onUnauthorized={reportAccess} onOpenSettings={() => setView('settings')} onOpenAgent={() => setAgent('shown')}
-        onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} />
+        onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} location={location} />
     </View>
     {agent === 'unopened' ? null : <View style={main === 'agent' ? styles.flex : { display: 'none' }}>
       {host.scopes.includes('agent')

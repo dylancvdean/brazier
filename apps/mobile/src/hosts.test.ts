@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  DEVICE_ID, emptyIndex, hostId, parseIndex, parsePreferences, removeHost, renameHost, selectHost, upsertHost,
+  DEVICE_ID, emptyIndex, hostId, locationChoices, parseIndex, parsePreferences, removeHost, renameHost, selectHost, upsertHost,
 } from './hosts.ts';
 
 test('pairing a host adds it and makes it active; pairing it again replaces it', () => {
@@ -48,4 +48,15 @@ test('"This device" can be the active entry with or without paired hosts', () =>
   assert.equal(paired.active, 'a');
   assert.equal(removeHost(selectHost(paired, DEVICE_ID), 'a').active, DEVICE_ID);
   assert.equal(removeHost(paired, 'a').active, null);
+});
+
+test('the inference switch lists this device, then each host that still has a credential', () => {
+  const index = { active: 'b', hosts: [{ id: 'a', name: 'Studio' }, { id: 'b', name: '' }, { id: 'gone', name: 'Gone' }] };
+  const choices = locationChoices(index, { a: { origin: 'https://10.0.0.2:8443' }, b: { origin: 'https://desk.local:8443' } });
+  assert.deepEqual(choices.map(({ id, name, detail, selected }) => [id, name, detail, selected]), [
+    [DEVICE_ID, 'This device', 'Models on this phone', false],
+    ['a', 'Studio', '10.0.0.2:8443', false],
+    ['b', 'desk.local:8443', 'desk.local:8443', true],
+  ]);
+  assert.equal(locationChoices(emptyIndex, {})[0]!.selected, false);
 });

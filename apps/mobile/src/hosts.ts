@@ -56,6 +56,21 @@ export function renameHost(index: HostIndex, id: string, name: string): HostInde
   return { ...index, hosts: index.hosts.map((host) => host.id === id ? { id, name: trimmed } : host) };
 }
 
+export type LocationChoice = { id: string; name: string; detail: string; selected: boolean };
+
+/** Where inference can run, this device first: the choices of the switch at the top of the chat. */
+export function locationChoices(index: HostIndex, credentials: Readonly<Record<string, Pick<Credential, 'origin'>>>): LocationChoice[] {
+  return [
+    { id: DEVICE_ID, name: 'This device', detail: 'Models on this phone', selected: index.active === DEVICE_ID },
+    ...index.hosts.flatMap(({ id, name }) => {
+      const origin = credentials[id]?.origin;
+      if (!origin) return [];
+      const address = new URL(origin).host;
+      return [{ id, name: name || address, detail: address, selected: index.active === id }];
+    }),
+  ];
+}
+
 export function selectHost(index: HostIndex, id: string): HostIndex {
   return id === DEVICE_ID || index.hosts.some((host) => host.id === id) ? { ...index, active: id } : index;
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
 } from 'react-native';
@@ -52,12 +52,14 @@ function Reasoning({ text, live = false }: { text: string; live?: boolean }) {
  */
 export function Chat({
   backend: api, credential, hostName, modelsRevision = 0, disabledTools, onDisabledTools, onUnauthorized, onOpenSettings,
-  onOpenGenerate, onOpenAgent, onOpenModels,
+  onOpenGenerate, onOpenAgent, onOpenModels, location,
 }: {
   backend: ChatBackend; credential: Credential | null; hostName: string; modelsRevision?: number;
   disabledTools: readonly string[];
   onDisabledTools: (names: string[]) => void; onUnauthorized: (error: unknown) => void; onOpenSettings: () => void;
   onOpenGenerate: () => void; onOpenAgent: () => void; onOpenModels?: () => void;
+  /** The conversation title with the switch for where inference runs under it. */
+  location?: (title: string, busy: boolean) => ReactNode;
 }) {
   const styles = useStyles();
   const palette = useTheme();
@@ -430,7 +432,8 @@ export function Chat({
   return <KeyboardScreen>
     <View style={styles.topBar}>
       <IconButton glyph="☰" label="Conversations" onPress={() => { Keyboard.dismiss(); setShowDrawer(true); }} />
-      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{selected?.title ?? 'New chat'}</Text>
+      {location?.(selected?.title ?? 'New chat', !!busy)
+        ?? <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{selected?.title ?? 'New chat'}</Text>}
       <Pressable accessibilityRole="button" accessibilityLabel="Choose model" disabled={!!busy}
         hitSlop={6} style={[styles.chip, !!busy && styles.disabled]} onPress={() => setShowModels(true)}>
         <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{modelName(model) || 'Choose model'} ▾</Text>
