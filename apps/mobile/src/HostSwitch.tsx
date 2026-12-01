@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import { useRef, useState } from 'react';
+import { Platform, Pressable, ScrollView, Text, View } from 'react-native';
 import { locationChoices } from './hosts.ts';
 import type { SavedHosts } from './storage.ts';
 import { Action, barTextScale, Sheet, useStyles } from './ui.tsx';
@@ -16,6 +16,13 @@ export function HostSwitch({ saved, title, busy = false, onSelect, onManage }: {
 }) {
   const styles = useStyles();
   const [open, setOpen] = useState(false);
+  // On iOS a modal whose screen is hidden while it is still closing never finishes, and no modal opens after it.
+  const afterDismiss = useRef<(() => void) | null>(null);
+  const leave = (next: () => void) => {
+    setOpen(false);
+    if (Platform.OS === 'ios') afterDismiss.current = next; else next();
+  };
+  const dismissed = () => { const next = afterDismiss.current; afterDismiss.current = null; next?.(); };
   const choices = locationChoices(saved.index, saved.credentials);
   const current = choices.find(({ selected }) => selected)?.name ?? 'Choose';
   const hint = `Inference runs on ${current}. Change`;
@@ -30,12 +37,12 @@ export function HostSwitch({ saved, title, busy = false, onSelect, onManage }: {
         <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={[styles.topTitle, { flex: 0 }]}>{title}</Text>
         <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.listMeta}>{current} ▾</Text>
       </Pressable>}
-    <Sheet title="Inference runs on" visible={open} onClose={() => setOpen(false)}>
+    <Sheet title="Inference runs on" visible={open} onClose={() => setOpen(false)} onDismiss={dismissed}>
       <ScrollView>
         {choices.map(({ id, name, detail, selected }) => <Pressable key={id} accessibilityRole="radio"
           accessibilityState={{ checked: selected, disabled: busy && !selected }} disabled={busy && !selected}
           style={[styles.listItem, selected && styles.listItemOn, busy && !selected && styles.disabled]}
-          onPress={() => { setOpen(false); if (!selected) onSelect(id); }}>
+          onPress={() => selected ? setOpen(false) : leave(() => onSelect(id))}>
           <Text style={styles.check}>{selected ? '✓' : ''}</Text>
           <View style={styles.flex}>
             <Text numberOfLines={1} style={styles.listText}>{name}</Text>
@@ -45,7 +52,7 @@ export function HostSwitch({ saved, title, busy = false, onSelect, onManage }: {
         {busy ? <Text style={[styles.listMeta, { paddingHorizontal: 18, paddingTop: 8 }]}>
           Stop the reply before moving it to another machine.</Text> : null}
         <View style={{ padding: 18 }}>
-          <Action label="Add or manage hosts…" quiet onPress={() => { setOpen(false); onManage(); }} />
+          <Action label="Add or manage hosts…" quiet onPress={() => leave(onManage)} />
         </View>
       </ScrollView>
     </Sheet>
