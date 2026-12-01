@@ -339,7 +339,7 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/blobs",
             post(upload_blob).layer(DefaultBodyLimit::max(70 * 1024 * 1024)),
         )
-        .route("/api/v1/blobs/{sha256}", get(get_blob))
+        .route("/api/v1/blobs/{sha256}", get(get_blob).delete(delete_blob))
         .route(
             "/api/v1/huggingface/token",
             get(huggingface_token_status)
@@ -1417,6 +1417,11 @@ async fn list_messages(
     Ok(Json(json!({ "data": messages })))
 }
 
+/// Held for reading while an upload or a message makes a file its own, and for
+/// writing while a file nothing kept is deleted, so a delete never removes a
+/// file that a message saved meanwhile refers to.
+static BLOB_REFERENCES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 async fn create_message(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1427,6 +1432,7 @@ async fn create_message(
             "incognito conversations are ephemeral and cannot store messages",
         ));
     }
+    let _referencing = BLOB_REFERENCES.read().await;
     register_message_blobs(&state, &request.content)
         .await
         .map_err(ApiError::bad_request)?;
@@ -1496,6 +1502,7 @@ async fn update_message(
     Path((id, message_id)): Path<(String, String)>,
     Json(request): Json<crate::types::UpdateMessage>,
 ) -> ApiResult<Json<Value>> {
+    let _referencing = BLOB_REFERENCES.read().await;
     if let Some(content) = request.content.as_ref() {
         register_message_blobs(&state, content)
             .await
@@ -1647,6 +1654,11 @@ async fn upload_blob(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(request.data_base64.trim())
         .map_err(|error| ApiError::bad_request(format!("invalid base64 payload: {error}")))?;
+    let _referencing = BLOB_REFERENCES.read().await;
+    // Whether this upload put the file on the host. A client that made it for
+    // something it then discards, such as an incognito chat, may delete it again.
+    let created = blob_store::blob_path(&state.data_dir, &blob_store::sha256_hex(&bytes))
+        .is_ok_and(|path| !path.is_file());
     let stored = blob_store::store_bytes(
         &state.data_dir,
         &bytes,
@@ -1665,7 +1677,44 @@ async fn upload_blob(
         )
         .await
         .map_err(ApiError::internal)?;
-    Ok((StatusCode::CREATED, Json(json!(stored))))
+    let mut body = json!(stored);
+    body["created"] = json!(created);
+    Ok((StatusCode::CREATED, Json(body)))
+}
+
+/// Delete an uploaded file nothing kept: no saved message names it and it is
+/// not in the Generate history. Anything else stays, answered `deleted: false`.
+async fn delete_blob(
+    State(state): State<AppState>,
+    Path(sha256): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let path = blob_store::blob_path(&state.data_dir, &sha256).map_err(ApiError::bad_request)?;
+    let data_dir = state.data_dir.clone();
+    let generated = {
+        let sha256 = sha256.clone();
+        tokio::task::spawn_blocking(move || {
+            generation_log::list(&data_dir)
+                .iter()
+                .any(|entry| entry.blob.sha256 == sha256)
+        })
+        .await
+        .map_err(ApiError::internal)?
+    };
+    let _deleting = BLOB_REFERENCES.write().await;
+    let deleted = !generated
+        && state
+            .db
+            .delete_unreferenced_attachment(&sha256)
+            .await
+            .map_err(ApiError::internal)?;
+    if deleted {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ApiError::internal(error)),
+        }
+    }
+    Ok(Json(json!({ "deleted": deleted })))
 }
 
 async fn get_blob(
@@ -8605,6 +8654,7 @@ async fn save_turn(
     }
     for mut draft in drafts {
         draft.parent_id = parent.clone();
+        let _referencing = BLOB_REFERENCES.read().await;
         if let Err(error) = register_message_blobs(&turn.state, &draft.content).await {
             tracing::warn!(error = %error, "could not index the media of a saved turn");
         }
@@ -10506,6 +10556,61 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn an_upload_nothing_kept_can_be_deleted_and_one_a_message_names_cannot() {
+        use base64::Engine as _;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let upload = |text: &'static str| {
+            json!({
+                "mime_type": "text/plain",
+                "filename": "notes.txt",
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(text),
+            })
+        };
+        let (status, first) = json_request(&app, "POST", "/api/v1/blobs", upload("private")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(first["created"], true);
+        let (_, again) = json_request(&app, "POST", "/api/v1/blobs", upload("private")).await;
+        assert_eq!(again["created"], false, "the file was already on the host");
+        let sha256 = first["sha256"].as_str().unwrap();
+        let path = blob_store::blob_path(dir.path(), sha256).unwrap();
+        let (status, body) = json_request(
+            &app,
+            "DELETE",
+            &format!("/api/v1/blobs/{sha256}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!((status, &body["deleted"]), (StatusCode::OK, &json!(true)));
+        assert!(!path.exists());
+
+        let (_, kept) = json_request(&app, "POST", "/api/v1/blobs", upload("kept")).await;
+        let sha256 = kept["sha256"].as_str().unwrap();
+        let conversation = state.db.create_conversation("Chat").await.unwrap();
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v1/conversations/{}/messages", conversation.id),
+            json!({"parent_id": null, "role": "user", "content": [{
+                "type": "brazier_blob",
+                "brazier_blob": {"sha256": sha256, "mime_type": "text/plain", "name": "notes.txt"}
+            }]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (_, body) = json_request(
+            &app,
+            "DELETE",
+            &format!("/api/v1/blobs/{sha256}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(body["deleted"], false);
+        assert!(blob_store::blob_path(dir.path(), sha256).unwrap().exists());
     }
 
     #[tokio::test]
