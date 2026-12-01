@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, Keyboard, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+import { AppState, Image, Keyboard, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { DaemonError, type Model } from './api.ts';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
 import { Gallery } from './Gallery.tsx';
 import { whenLabel } from './history.ts';
 import { imageSizes, videoSizes } from './local/images.ts';
 import {
-  entryDetails, generateBody, generationModels, generationProgress, historyEntry, isCancellation,
-  modelLabel, sizePresets, type ActiveGeneration, type GenerateForm, type Generator, type HistoryEntry, type Modality,
+  entryDetails, frameSlots, generateBody, generationModels, generationProgress, historyEntry, isCancellation,
+  modelLabel, photoProblem, sizePresets, type ActiveGeneration, type FrameSlot, type GenerateForm, type Generator, type HistoryEntry, type Modality,
 } from './media.ts';
 import { MediaView } from './Media.tsx';
+import { pickPhoto } from './photos.ts';
 import { useTheme } from './theme.ts';
 import { Action, dragDismiss, errorText, IconButton, KeyboardScreen, Sheet, useStyles } from './ui.tsx';
 
@@ -38,6 +39,9 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState('');
   const [showModels, setShowModels] = useState(false);
+  // Photos for a video model that starts from one: shown from the phone's copy, sent as the host's id for it.
+  const [photos, setPhotos] = useState<Partial<Record<FrameSlot, { uri: string; sha256: string }>>>({});
+  const [uploading, setUploading] = useState<FrameSlot | null>(null);
   const alive = useRef(true);
   // When a host job this screen is still owed the result of was started.
   const awaited = useRef<{ started: number; known: Set<string> } | null>(null);
@@ -151,6 +155,26 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   // This device makes videos only once a video model is on it.
   const modalities = !api.local || generationModels(models ?? [], 'video').length > 0 || form.modality === 'video';
   const busy = running || !!active;
+  const slots = api.upload && form.modality === 'video' ? frameSlots(models?.find(({ id }) => id === form.modelId)) : [];
+  const frames = Object.fromEntries(slots.flatMap(({ slot }) => photos[slot] ? [[slot, photos[slot].sha256]] : []));
+
+  async function attach(slot: FrameSlot) {
+    if (!api.upload || uploading) return;
+    setError('');
+    try {
+      const photo = await pickPhoto();
+      if (!photo || !alive.current) return;
+      const problem = photoProblem(photo);
+      if (problem) { setError(problem); return; }
+      setUploading(slot);
+      const sha256 = await api.upload(photo);
+      if (alive.current) setPhotos((previous) => ({ ...previous, [slot]: { uri: photo.uri, sha256 } }));
+    } catch (cause) {
+      if (alive.current) report(cause);
+    } finally {
+      if (alive.current) setUploading(null);
+    }
+  }
   busyNow.current = busy;
   const progress = generationProgress(active);
 
@@ -162,7 +186,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
 
   async function generate() {
     if (busy) return;
-    const body = generateBody(form);
+    const body = generateBody(form, frames);
     if (typeof body === 'string') { setError(body); return; }
     setError('');
     Keyboard.dismiss();
@@ -297,6 +321,19 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
         {field('Seed', form.seed, (seed) => set({ seed }), 'Random')}
         {form.modality === 'video' ? field('Frames', form.frames, (frames) => set({ frames }), 'Default') : null}
       </View>
+      {slots.map(({ slot, label }) => {
+        const photo = photos[slot];
+        return <View key={slot} style={styles.row}>
+          {photo ? <Image accessibilityLabel={label} source={{ uri: photo.uri }}
+            style={{ width: 56, height: 56, borderRadius: 8, backgroundColor: palette.raised }} /> : null}
+          <View style={styles.flex}>
+            <Action label={uploading === slot ? `Sending to ${hostName}…` : photo ? `Change ${label.toLowerCase()}` : label}
+              quiet disabled={running || !!uploading} onPress={() => void attach(slot)} />
+          </View>
+          {photo ? <IconButton glyph="✕" label={`Remove ${label.toLowerCase()}`} disabled={running}
+            onPress={() => setPhotos(({ [slot]: _, ...rest }) => rest)} /> : null}
+        </View>;
+      })}
       {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
       {busy ? <View style={styles.card}>
         <Text accessibilityRole="progressbar" style={styles.listText}>
@@ -310,7 +347,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
         </View>
         <Action label="Cancel" quiet disabled={cancelling} onPress={() => void cancel()} />
       </View> : <Action label={form.modality === 'image' ? 'Generate image' : 'Generate video'}
-        disabled={!form.modelId || !form.prompt.trim()} onPress={() => void generate()} />}
+        disabled={!form.modelId || !form.prompt.trim() || !!uploading} onPress={() => void generate()} />}
       {shown ? <View style={{ gap: 8 }}>
         <MediaView credential={api} blob={shown.blob} />
         <Text selectable style={styles.body}>{shown.prompt}</Text>
