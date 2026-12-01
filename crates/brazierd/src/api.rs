@@ -8387,6 +8387,7 @@ fn relay_turn(
         };
         let mut transcript = Vec::new();
         let mut answer = String::new();
+        let mut reasoning = String::new();
         let mut media = Vec::new();
         let mut client_tools = false;
         loop {
@@ -8400,10 +8401,15 @@ fn relay_turn(
                     answer.push_str(text);
                     false
                 }
+                Ok(StreamEvent::Reasoning(text)) => {
+                    reasoning.push_str(text);
+                    false
+                }
                 Ok(StreamEvent::TranscriptMessage(message)) => {
-                    // Text written before a tool round is kept with that round.
+                    // Text and thinking before a tool round are kept with that round.
                     if message.role == "assistant" {
                         answer.clear();
+                        reasoning.clear();
                     }
                     transcript.push(message.clone());
                     false
@@ -8428,7 +8434,7 @@ fn relay_turn(
             if ended {
                 // A turn that hands tool calls back to the client is not complete.
                 if !client_tools {
-                    match save_turn(&turn, transcript, answer, media).await {
+                    match save_turn(&turn, transcript, answer, reasoning, media).await {
                         Ok(saved) => {
                             *saved_turn
                                 .lock()
@@ -8458,6 +8464,7 @@ async fn save_turn(
     turn: &PersistedTurn,
     transcript: Vec<OpenAiMessage>,
     answer: String,
+    reasoning: String,
     media: Vec<(String, brazier_runtime::tools::ToolMedia)>,
 ) -> anyhow::Result<Vec<Value>> {
     let mut saved = Vec::new();
@@ -8472,6 +8479,12 @@ async fn save_turn(
             _ => continue,
         };
         let assistant = matches!(role, brazier_protocol::types::Role::Assistant);
+        let thinking = message
+            .reasoning_content
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| assistant && !text.is_empty())
+            .map(|text| json!({ "reasoning_content": text }));
         drafts.push(CreateMessage {
             parent_id: None,
             role,
@@ -8486,7 +8499,7 @@ async fn save_turn(
             source: None,
             correlation_id: None,
             status: None,
-            metadata: None,
+            metadata: thinking,
         });
     }
     if !answer.trim().is_empty() {
@@ -8500,7 +8513,8 @@ async fn save_turn(
             source: None,
             correlation_id: None,
             status: None,
-            metadata: None,
+            metadata: (!reasoning.trim().is_empty())
+                .then(|| json!({ "reasoning_content": reasoning })),
         });
     }
     let mut seen = std::collections::HashSet::new();
@@ -10977,6 +10991,7 @@ mod tests {
                 None,
             )),
             StreamEvent::TranscriptMessage(message("tool", json!("Paris"), None, Some("call-1"))),
+            StreamEvent::Reasoning("It is Paris.".to_owned()),
             StreamEvent::Content("Paris.".to_owned()),
             StreamEvent::End,
         ] {
@@ -10998,6 +11013,11 @@ mod tests {
             ]
         );
         assert_eq!(stored[1].parent_id.as_deref(), Some(user.id.as_str()));
+        assert_eq!(
+            stored[3].metadata,
+            Some(json!({ "reasoning_content": "It is Paris." })),
+            "the thinking behind the answer is kept with it"
+        );
         assert_eq!(stored[3].parent_id.as_deref(), Some(stored[2].id.as_str()));
 
         // A connected client is told what was stored, so it stores nothing itself.
