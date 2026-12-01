@@ -51,8 +51,11 @@ export function imageDefaults(name: string): { steps: number; cfg: number } {
 
 /** Sizes offered on a phone: memory and time grow with the area. */
 export const imageSizes: readonly (readonly [number, number])[] = [[512, 512], [384, 384], [512, 768], [768, 512]];
-/** For video they grow with the frames as well, so these are smaller. Every side is a multiple of 16, which Wan needs. */
-export const videoSizes: readonly (readonly [number, number])[] = [[384, 384], [256, 256], [512, 288], [288, 512], [512, 512]];
+/**
+ * For video they grow with the frames as well. Every side is a multiple of 64, which suits both models.
+ * Nothing smaller: AnimateDiff's motion module makes stripes and noise at 256×256.
+ */
+export const videoSizes: readonly (readonly [number, number])[] = [[384, 384], [512, 512]];
 
 // What Wan's authors recommend leaving out of every clip; used when the form's negative prompt is blank.
 const wanNegative = '色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，' +

@@ -22,9 +22,10 @@ export const IMAGE_WORKING = 0.75e9;
 
 /**
  * What stable-diffusion.cpp needs beyond a video model's largest stage: the denoiser's buffers for every
- * frame at once, then the decoder run in tiles. An estimate from desktop runs at the sizes the app offers.
+ * frame at once, then the decoder run in tiles. An estimate from desktop runs of 384×384 clips (16 frames of
+ * AnimateDiff peaked at 3.6 GB, 17 of Wan at 3.75 GB, both with every file's pages counted).
  */
-export const VIDEO_WORKING = 1.0e9;
+export const VIDEO_WORKING = 1.25e9;
 
 const positive = (value: unknown): value is number => typeof value === 'number' && value > 0 && Number.isFinite(value);
 

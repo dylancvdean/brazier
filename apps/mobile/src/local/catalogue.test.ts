@@ -152,7 +152,8 @@ test('both video models are offered on an iPhone 17, judged by their largest sta
     const videos = recommend(catalogue, iphone17(limit)).filter(({ entry }) => entry.kind === 'video');
     assert.deepEqual(videos.map(({ entry }) => entry.id), ['animatediff-sd15', 'wan2.1-t2v-1.3b']);
     for (const item of videos) {
-      assert.equal(item.fit, 'fits', `${item.entry.id} at ${limit} GB`);
+      // Wan's text encoder leaves little to spare under the lowest limit the phone has reported.
+      assert.equal(item.fit, item.entry.id === 'wan2.1-t2v-1.3b' && limit === 6.0 ? 'tight' : 'fits', `${item.entry.id} at ${limit} GB`);
       assert.ok(memoryNeeded(item.entry.peak!, VIDEO_WORKING) <= memoryBudget({ limit: limit * GB })!, item.entry.id);
     }
     assert.equal(videos[0]!.best, true);

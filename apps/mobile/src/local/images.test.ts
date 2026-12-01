@@ -266,7 +266,7 @@ test('frame counts are ones the model can make', () => {
   assert.equal(videoFrames('wan', undefined), 17);
   for (const [asked, made] of [[1, 5], [18, 17], [19, 21], [33, 33], [500, 33]] as const) assert.equal(videoFrames('wan', asked), made);
   assert.equal((videoDefaults('wan').frames - 1) % 4, 0);
-  for (const [width, height] of videoSizes) assert.ok(width % 16 === 0 && height % 16 === 0, `${width}x${height}`);
+  for (const [width, height] of videoSizes) assert.ok(width % 64 === 0 && height % 64 === 0 && width >= 384 && height >= 384, `${width}x${height}`);
 });
 
 test('a video model\'s files are told apart by their order', () => {
