@@ -238,7 +238,7 @@ test('streams POST chat with split SSE frames and UTF-8 bytes', async () => {
     assert.equal(url, origin + '/v1/chat/completions');
     assert.equal(init.method, 'POST');
     assert.equal(init.signal, controller.signal);
-    assert.deepEqual(JSON.parse(init.body!), { model: 'small', messages, stream: true });
+    assert.deepEqual(JSON.parse(init.body!), { model: 'small', messages, stream: true, brazier_memory: {} });
     return new Response(body);
   }, credential);
   assert.equal(await client.chat('small', messages, controller.signal, (token) => tokens.push(token)), 'héllo');
@@ -314,6 +314,7 @@ test('chat with tools asks the host to run them and reports each call and transc
     const sent = JSON.parse(init.body!);
     assert.equal(sent.builtin_tools, true);
     assert.deepEqual(sent.builtin_tool_names, ['web_search']);
+    assert.deepEqual(sent.brazier_memory, {});
     return new Response(body);
   }, credential);
   const answer = await client.chat('small', [{ role: 'user', content: 'search' }], new AbortController().signal, {

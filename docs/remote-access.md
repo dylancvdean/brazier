@@ -131,6 +131,12 @@ A user is `{ "id", "name", "role": "admin" | "member", "agent_allowed" }`.
 `GET`/`PUT /api/v1/preferences/memory` remains for management clients and reads
 and writes the caller's own setting too.
 
+A chat turn that asks for memory (`brazier_memory`) gets `save_memory` and
+`recall_memory` on the calling user's memories only, and only while that user's
+own setting has memory on. The host takes the user from the device that sent
+the request, never from the request body, and another user's conversation id
+is dropped from a saved memory's source.
+
 ### Taking turns on the GPU
 
 Chat, Responses and image/video generation requests from different users run

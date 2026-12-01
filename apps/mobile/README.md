@@ -279,8 +279,10 @@ desktop app can switch to.
 Chats with a paired host use what the host remembers: each turn recalls the
 host's saved memories with the host's memory settings (the defaults when the
 phone was paired without **management** access, which reading them needs).
-**Settings → Memory** lists, searches and forgets memories. New memories are
-saved from the desktop app; chats on this device do not use memory.
+While the host's memory is on, the model can also save a new memory or search
+the saved ones during a reply; the host runs both, as it does for the desktop
+app. **Settings → Memory** lists, searches and forgets memories. Chats on this
+device do not use memory.
 
 For a local Android emulator smoke test, a **debug** build also accepts
 `http://10.0.2.2:7614` (the emulator's host-loopback alias). Start a local
