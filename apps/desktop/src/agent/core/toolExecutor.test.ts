@@ -526,6 +526,26 @@ describe('AgentToolExecutor approve for me', () => {
     expect(events.map((event) => event.type)).toContain('approval-required')
   })
 
+  it('asks the user when the review itself throws', async () => {
+    const broker = reviewBroker(pendingApproval())
+    const { executor, events } = makeExecutor(broker.client)
+    executor.setReviewer({
+      enabled: async () => true,
+      review: async () => {
+        throw new Error('model unloaded')
+      }
+    })
+
+    const outcome = await executor.execute(request)
+
+    expect(outcome.isError).toBe(false)
+    expect(broker.waitForApproval).toHaveBeenCalledOnce()
+    expect(events.filter((event) => event.type === 'approval-reviewed').at(-1)).toMatchObject({
+      phase: 'escalated',
+      reason: 'The review could not run (model unloaded).'
+    })
+  })
+
   it('stays out of the way when the setting is off', async () => {
     const approval = pendingApproval()
     const broker = reviewBroker(approval)

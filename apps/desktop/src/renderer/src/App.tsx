@@ -70,6 +70,9 @@ import {
   listTools,
   type BundledTool,
   GenerationFailure,
+  TurnInProgressError,
+  cancelConversationTurn,
+  conversationTurnActive,
   prepareModel,
   prefillProgressLabel,
   setModelBinding,
@@ -177,6 +180,7 @@ import {
 } from './inventoryCache'
 import type { Attachment, ContentPart, Conversation, Message, Role } from './types'
 import { ConnectionProfileContext, LOCAL_CONNECTION_PROFILE } from './connectionProfile'
+import { LocationPills } from './components/LocationPills'
 import {
   DaemonOfflineError,
   daemonAvailability,
@@ -192,6 +196,7 @@ import {
 import { cacheVerifiedConnection, connection } from './daemonClient'
 import { selectedConversationWasRemoved, startConversationSync } from './conversationSync'
 import { errorText, UNREACHABLE_TEXT } from './errorText'
+import { messagesAddedUnder, savedAnswer, waitForHostTurn } from './hostTurn'
 
 const ENABLED_TOOLS_KEY = 'brazier.enabledTools'
 const GENERATE_HISTORY_KEY = 'brazier.generateHistory.v1'
@@ -741,10 +746,12 @@ export function App(): React.JSX.Element {
       chat: preferred.chat && inference,
       generate: preferred.generate && inference,
       voice: preferred.voice && inference,
-      agent: preferred.agent && agent,
+      // A remote without the agent scope can still serve the model for an
+      // agent that runs on this computer.
+      agent: preferred.agent && (agent || (inference && connectionProfile?.kind === 'remote')),
       computer: preferred.computer && agent
     }
-  }, [daemonClient, preferredWorkspaceModes])
+  }, [daemonClient, preferredWorkspaceModes, connectionProfile?.kind])
   const [realtimeVoiceAvailable, setRealtimeVoiceAvailable] = useState(false)
   // Generate, Voice, and Computer pick from their own model families; the top
   // bar shows whichever belongs to the mode on screen.
@@ -864,9 +871,11 @@ export function App(): React.JSX.Element {
       updateDaemonConnection({ type: 'unreachable' })
     })
     const removeListener = window.brazier.onConnectionProfileChanged(apply)
+    const removeRenameListener = window.brazier.onConnectionProfileRenamed(apply)
     return () => {
       active = false
       removeListener()
+      removeRenameListener()
     }
     // The main process reloads after a switch; this effect owns only this
     // mount's initial profile resolution and pre-reload cache isolation.
@@ -898,7 +907,16 @@ export function App(): React.JSX.Element {
   }, [workspaceModes, appMode])
 
   const abortRef = useRef<AbortController | undefined>(undefined)
-  const abortChatGeneration = useCallback((): void => {
+  /** The conversation whose reply the daemon host is writing and will save. */
+  const hostTurnRef = useRef<string | null>(null)
+  const abortChatGeneration = useCallback((options?: { keepHostTurn?: boolean }): void => {
+    // Leaving a conversation lets the host finish and save its reply; a stop
+    // (or anything that takes the model away) ends the host's turn too.
+    const hostTurn = hostTurnRef.current
+    hostTurnRef.current = null
+    if (hostTurn && !options?.keepHostTurn) {
+      void cancelConversationTurn(hostTurn).catch(() => undefined)
+    }
     chatTurnRef.current += 1
     abortRef.current?.abort()
     abortRef.current = undefined
@@ -1637,6 +1655,39 @@ export function App(): React.JSX.Element {
     setDaemonDataDir(dataDirFromManagedBinaryPath(status.managed_binary_path))
   }
 
+  /**
+   * Shows a reply the host is still writing to this conversation (started
+   * before a reload, a reconnect, a visit to another chat, or on another
+   * device) as work in progress, then loads it once the host has saved it.
+   */
+  async function attachToHostTurn(id: string): Promise<void> {
+    if (id === INCOGNITO_ID || busyRef.current || incognitoRef.current) return
+    if (!(await conversationTurnActive(id).catch(() => false))) return
+    if (busyRef.current || incognitoRef.current || id !== conversationIdRef.current) return
+    const turn = ++chatTurnRef.current
+    hostTurnRef.current = id
+    busyRef.current = true
+    setBusy(true)
+    setModelLoadStatus('Finishing the reply…')
+    try {
+      const outcome = await waitForHostTurn({
+        active: (seconds) => conversationTurnActive(id, seconds),
+        current: () => turn === chatTurnRef.current
+      })
+      if (outcome !== 'finished') return
+      await refreshMessages(id)
+      if (turn === chatTurnRef.current) await refreshConversations()
+    } catch (cause) {
+      if (turn === chatTurnRef.current) reportBackgroundFailure(cause)
+    } finally {
+      if (turn === chatTurnRef.current) {
+        hostTurnRef.current = null
+        setBusy(false)
+        setModelLoadStatus(null)
+      }
+    }
+  }
+
   async function rehydrateDaemonState(): Promise<void> {
     await Promise.allSettled([
       refreshConversations(''),
@@ -1753,7 +1804,8 @@ export function App(): React.JSX.Element {
       const id = conversationIdRef.current
       return Promise.allSettled([
         refreshConversations(conversationSearchRef.current, true),
-        id ? refreshMessages(id, undefined, true) : Promise.resolve()
+        id ? refreshMessages(id, undefined, true) : Promise.resolve(),
+        id ? attachToHostTurn(id) : Promise.resolve()
       ])
     })
   }, [connectionProfile?.id, daemonStatus])
@@ -1789,6 +1841,7 @@ export function App(): React.JSX.Element {
         setError(cause instanceof Error ? cause.message : String(cause))
       }
     })
+    void attachToHostTurn(conversationId)
     void listRunSnapshots(conversationId)
       .then((snapshots) => {
         if (messageRefreshRef.current === loadId && conversationIdRef.current === conversationId) {
@@ -1868,7 +1921,7 @@ export function App(): React.JSX.Element {
     if (creatingConversationRef.current) return
     creatingConversationRef.current = true
     try {
-      abortChatGeneration()
+      abortChatGeneration({ keepHostTurn: true })
       if (incognitoRef.current) {
         incognitoRef.current = false
         setIncognito(false)
@@ -2661,12 +2714,32 @@ export function App(): React.JSX.Element {
     let responseReasoning = ''
     const toolRecords: ToolCallRecord[] = []
     const toolOffsets: number[] = []
+    const knownIds = new Set(messages.map((message) => message.id))
+    const hostTurnOver = (): Promise<string> =>
+      waitForHostTurn({
+        active: (seconds) => conversationTurnActive(activeConversationId, seconds),
+        current: () => turn === chatTurnRef.current
+      })
+    // The answer the host saved for this turn, when it stored the turn itself.
+    let hostSaved = false
+    // Tool calls from earlier rounds, which the host's save does not cover.
+    let unsavedToolRecords = toolRecords
+    let hostAnswer: Message | undefined
+    let hostSavedTip: string | undefined
     const maxClientRounds = 4
     for (let round = 0; round < maxClientRounds; round += 1) {
       if (turn !== chatTurnRef.current) return
       setStreamingReasoning('')
       let roundReasoning = ''
-      const result = await streamCompletion(
+      // The host owns a stored conversation's turn: it keeps generating if
+      // this window reloads, closes or drops its connection, and saves the
+      // reply itself.
+      const roundToolStart = toolRecords.length
+      const hostTurn = wasIncognito
+        ? undefined
+        : { conversation: activeConversationId, parent: parentId }
+      hostTurnRef.current = hostTurn ? activeConversationId : null
+      const streamRound = (): ReturnType<typeof streamCompletion> => streamCompletion(
         requestMessages,
         selectedModel,
         controller.signal,
@@ -2699,10 +2772,59 @@ export function App(): React.JSX.Element {
             toolOffsets.push(responseText.length)
             setStreamingTools([...toolRecords])
             setStreamingToolOffsets([...toolOffsets])
-          }
+          },
+          hostTurn
         }
       )
+      let result: Awaited<ReturnType<typeof streamCompletion>>
+      try {
+        result = await streamRound()
+      } catch (cause) {
+        if (!hostTurn || turn !== chatTurnRef.current || (cause as Error).name === 'AbortError') {
+          throw cause
+        }
+        const fail = (): never => {
+          if (turn === chatTurnRef.current) hostTurnRef.current = null
+          throw cause
+        }
+        if (cause instanceof TurnInProgressError) {
+          // Another reply (from before a reload, or another device) is still
+          // being written here; answer once it is out of the way.
+          setModelLoadStatus('Waiting for the reply already in progress…')
+          if ((await hostTurnOver()) !== 'finished') fail()
+          result = await streamRound()
+        } else {
+          // The stream broke, but the host may still be writing the reply.
+          if ((await hostTurnOver()) !== 'finished') fail()
+          const added = messagesAddedUnder(
+            await listMessages(activeConversationId),
+            parentId,
+            knownIds
+          )
+          if (turn !== chatTurnRef.current) return
+          if (added.length === 0) fail()
+          hostTurnRef.current = null
+          const recovered = savedAnswer(added)
+          if (runtime && recovered) {
+            // Tool calls seen before the stream broke; later ones are in the chat.
+            await recordRun(activeConversationId, {
+              parent_message_id: userMessage.id,
+              assistant_message_id: recovered.id,
+              model: selectedModel,
+              settings: runtime,
+              tool_calls: toolRecords,
+              response_text: contentText(recovered)
+            }).catch(reportBackgroundFailure)
+            if (turn !== chatTurnRef.current) return
+          }
+          await refreshMessages(activeConversationId, added.at(-1)?.id)
+          if (turn !== chatTurnRef.current) return
+          await refreshConversations()
+          return
+        }
+      }
       if (turn !== chatTurnRef.current) return
+      hostTurnRef.current = null
       setModelPrepareState((current) => (current === 'idle' ? 'ready' : current))
       responseText = result.responseText
       responseReasoning = result.reasoningText
@@ -2715,6 +2837,14 @@ export function App(): React.JSX.Element {
           prompt: result.generationStats.prompt_tokens ?? null,
           completion: result.generationStats.completion_tokens
         })
+      }
+      if (result.savedMessages) {
+        hostSaved = true
+        unsavedToolRecords = toolRecords.slice(0, roundToolStart)
+        hostAnswer = savedAnswer(result.savedMessages)
+        hostSavedTip = result.savedMessages.at(-1)?.id
+        parentId = hostSavedTip ?? parentId
+        break
       }
       for (const entry of result.transcript) {
         const role = entry.role as Role
@@ -2744,18 +2874,24 @@ export function App(): React.JSX.Element {
       }
       // Memory tools have no server-side handler; the renderer executes them
       // against the memory API and feeds the result back to the model.
-      let allClientHandled = true
+      // A name the model made up is answered with an error it can read, so
+      // the reply continues instead of failing.
       for (const call of result.clientToolCalls) {
-        if (isMemoryClientTool(call.name)) {
-          const outcome = wasIncognito
+        {
+          const outcome = !isMemoryClientTool(call.name)
             ? {
-                output: 'Memory is disabled in incognito chats; nothing was saved or read.',
+                output: `Error: there is no tool named \`${call.name}\`. Use one of the tools you were given, or answer directly.`,
                 is_error: true
               }
-            : await executeMemoryClientTool(call, {
-                conversation_id: activeConversationId,
-                message_id: userMessage.id
-              })
+            : wasIncognito
+              ? {
+                  output: 'Memory is disabled in incognito chats; nothing was saved or read.',
+                  is_error: true
+                }
+              : await executeMemoryClientTool(call, {
+                  conversation_id: activeConversationId,
+                  message_id: userMessage.id
+                })
           if (turn !== chatTurnRef.current) return
           const toolMessage = await persistChatMessage(
             activeConversationId,
@@ -2771,16 +2907,10 @@ export function App(): React.JSX.Element {
           if (turn !== chatTurnRef.current) return
           requestMessages = [...requestMessages, toolMessage]
           parentId = toolMessage.id
-        } else {
-          allClientHandled = false
         }
       }
-      if (allClientHandled) continue
-      throw new GenerationFailure(
-        `The model requested client-side tools that Brazier cannot execute: ${result.clientToolCalls.map((call) => call.name).join(', ')}`
-      )
     }
-    const assistant = await persistChatMessage(
+    const assistant = hostAnswer ?? await persistChatMessage(
       activeConversationId,
       {
         parent_id: parentId,
@@ -2803,10 +2933,10 @@ export function App(): React.JSX.Element {
         readChatTitleMode()
       )
     }
-    let finalTipId = assistant.id
+    let finalTipId = hostAnswer && hostSavedTip ? hostSavedTip : assistant.id
     const generatedMedia = [
       ...new Map(
-        toolRecords
+        unsavedToolRecords
           .flatMap((record) =>
             (record.media ?? []).map((media) => ({ ...media, call_id: record.call_id }))
           )
@@ -2817,7 +2947,7 @@ export function App(): React.JSX.Element {
       const generated = await persistChatMessage(
         activeConversationId,
         {
-          parent_id: assistant.id,
+          parent_id: finalTipId,
           role: 'assistant',
           content: generatedMedia.map((media, index) => ({
             type: 'brazier_blob' as const,
@@ -3275,7 +3405,7 @@ export function App(): React.JSX.Element {
                       onClick={() => {
                         if (conversation.id === conversationId && !incognito) return
                         confirmOrLeaveIncognito(() => {
-                          abortChatGeneration()
+                          abortChatGeneration({ keepHostTurn: true })
                           if (incognitoRef.current) {
                             incognitoRef.current = false
                             setIncognito(false)
@@ -3494,6 +3624,18 @@ export function App(): React.JSX.Element {
           >
             <SlidersHorizontal size={17} />
           </button>
+          <LocationPills
+            profile={connectionProfile ?? LOCAL_CONNECTION_PROFILE}
+            daemonStatus={daemonStatus}
+            problem={connectionProblem}
+            agentMode={appMode === 'agent'}
+            busy={busy || coordinatorWorking || Boolean(shellComposer?.running)}
+        discards={incognito && messages.length > 0 ? 'the incognito chat' : null}
+            scopes={daemonClient?.scopes}
+            onReconnect={() => void reconnectDaemon()}
+            onManage={() => openManage('connections')}
+            onError={setError}
+          />
           {appMode === 'chat' && (
             <button
               className={`icon-button incognito-toggle${incognito ? ' active' : ''}`}
@@ -3978,6 +4120,17 @@ export function App(): React.JSX.Element {
                         >
                           <Pencil size={13} /> Edit
                         </button>
+                        {message.id === chain.at(-1)?.id && !busy && !spoken ? (
+                          <button
+                            type="button"
+                            className="message-action-button"
+                            disabled={coordinatorWorking}
+                            title="This message has no reply yet. Ask again."
+                            onClick={() => void retryAssistantTurn(message)}
+                          >
+                            <RotateCcw size={12} /> Retry
+                          </button>
+                        ) : null}
                         <BranchNavigator
                           messages={messages}
                           messageId={message.id}
@@ -4508,7 +4661,7 @@ export function App(): React.JSX.Element {
           if (appMode !== 'chat') switchAppMode('chat')
           if (id === conversationId && !incognito) return
           confirmOrLeaveIncognito(() => {
-            abortChatGeneration()
+            abortChatGeneration({ keepHostTurn: true })
             if (incognitoRef.current) {
               incognitoRef.current = false
               setIncognito(false)

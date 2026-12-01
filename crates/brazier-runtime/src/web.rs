@@ -1,10 +1,11 @@
 //! Shared web search and retrieval for the chat built-in tools and the agent
 //! power tools.
 //!
-//! One guarded downloader, one search-backend selection, and one rate budget
-//! serve the whole daemon: a private-network fetch is impossible from any path,
-//! and a single search engine's rate limit is not burned from several callers
-//! at once.
+//! One guarded downloader, one search-backend selection, and one search rate
+//! budget serve the whole daemon: a private-network fetch is impossible from
+//! any path, and a single search engine's rate limit is not burned from several
+//! callers at once. Page fetches are never rate limited; only search is, and a
+//! refused search says how many seconds to wait ([`SearchRateLimited`]).
 //!
 //! Search runs keyless against DuckDuckGo by default. DuckDuckGo sometimes
 //! serves a bot-check challenge to honest clients; the error message points the
@@ -48,10 +49,97 @@ const SEARCH_RATE_WINDOW: Duration = Duration::from_secs(60);
 /// DuckDuckGo answers with its bot-check page.
 const SEARCH_COOLDOWN: Duration = Duration::from_millis(1500);
 
-/// Page fetches share a gentler budget so doc-heavy workflows are not
-/// throttled.
-const FETCH_RATE_LIMIT: usize = 40;
-const FETCH_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// How long to stay away from DuckDuckGo after it answers with its bot check
+/// and names no wait of its own. Searches inside that time are refused here,
+/// with the seconds left, instead of being sent to deepen the block.
+const DDG_BLOCK_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Wait reported for a Brave 429 that carries no usable header.
+const BRAVE_DEFAULT_RETRY: Duration = Duration::from_secs(5);
+
+/// Longest wait a model is ever told; a monthly quota reset is not a wait.
+const MAX_REPORTED_RETRY: Duration = Duration::from_secs(3600);
+
+/// A search refused because of a rate limit: our own budget, DuckDuckGo's bot
+/// check, or a Brave 429. The message is the tool result the model reads, so
+/// it states the wait in seconds and that fetching still works.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchRateLimited {
+    pub retry_after: Duration,
+    pub reason: String,
+}
+
+impl SearchRateLimited {
+    fn new(retry_after: Duration, reason: impl Into<String>) -> Self {
+        Self {
+            retry_after: retry_after.min(MAX_REPORTED_RETRY),
+            reason: reason.into(),
+        }
+    }
+
+    /// Whole seconds to wait, rounded up and never zero.
+    pub fn retry_after_secs(&self) -> u64 {
+        let secs = self.retry_after.as_secs() + u64::from(self.retry_after.subsec_nanos() > 0);
+        secs.max(1)
+    }
+}
+
+impl std::fmt::Display for SearchRateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "web search is rate limited: {}. Wait {} seconds before searching again. Fetching a \
+             URL you already know is not rate limited and still works.",
+            self.reason,
+            self.retry_after_secs()
+        )
+    }
+}
+
+impl std::error::Error for SearchRateLimited {}
+
+/// The wait a `Retry-After` header asks for, when it is given in seconds.
+fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+}
+
+/// The wait a Brave 429 asks for: `Retry-After`, else the reset of whichever
+/// `X-RateLimit` window is spent (Brave lists its per-second and monthly
+/// windows side by side), else a short default.
+fn brave_retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
+    if let Some(wait) = retry_after_header(headers) {
+        return wait;
+    }
+    let list = |name: &str| -> Vec<u64> {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| {
+                value
+                    .split(',')
+                    .filter_map(|part| part.trim().parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let resets = list("x-ratelimit-reset");
+    let remaining = list("x-ratelimit-remaining");
+    resets
+        .iter()
+        .zip(remaining.iter().chain(std::iter::repeat(&0)))
+        .filter(|(_, remaining)| **remaining == 0)
+        .map(|(reset, _)| *reset)
+        .max()
+        .map(Duration::from_secs)
+        .unwrap_or(BRAVE_DEFAULT_RETRY)
+}
 
 /// Which backend answers `web_search`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,9 +193,9 @@ impl RateGate {
         }
     }
 
-    /// Record one hit, or refuse when the window is already spent. The caller
-    /// surfaces the wait so the model can retry instead of hanging the loop.
-    async fn acquire(&mut self) -> anyhow::Result<()> {
+    /// Record one hit, or refuse with the time until a slot frees up. The
+    /// caller surfaces the wait so the model can retry instead of hanging.
+    fn acquire(&mut self) -> Result<(), Duration> {
         let now = Instant::now();
         while self
             .hits
@@ -118,17 +206,7 @@ impl RateGate {
         }
         if self.hits.len() >= self.max {
             let oldest = self.hits.front().copied().unwrap_or(now);
-            let retry = self
-                .window
-                .saturating_sub(now.duration_since(oldest))
-                .as_secs()
-                .max(1);
-            anyhow::bail!(
-                "web tool rate limit reached ({} per {}s); wait ~{}s and try again",
-                self.max,
-                self.window.as_secs(),
-                retry
-            );
+            return Err(self.window.saturating_sub(now.duration_since(oldest)));
         }
         self.hits.push_back(now);
         Ok(())
@@ -136,7 +214,9 @@ impl RateGate {
 }
 
 static SEARCH_GATE: Mutex<Option<RateGate>> = Mutex::const_new(None);
-static FETCH_GATE: Mutex<Option<RateGate>> = Mutex::const_new(None);
+
+/// When DuckDuckGo last blocked this machine, the instant it may be asked again.
+static SEARCH_BLOCKED_UNTIL: Mutex<Option<Instant>> = Mutex::const_new(None);
 
 static SEARCH_LAST_SENT: Mutex<Option<tokio::time::Instant>> = Mutex::const_new(None);
 
@@ -155,10 +235,34 @@ async fn search_cooldown() {
     *last = Some(tokio::time::Instant::now());
 }
 
-async fn gate(cell: &Mutex<Option<RateGate>>, max: usize, window: Duration) -> anyhow::Result<()> {
-    let mut guard = cell.lock().await;
-    let inner = guard.get_or_insert_with(|| RateGate::new(max, window));
-    inner.acquire().await
+/// Spend one slot of the keyless search budget, or refuse with the wait.
+async fn search_gate() -> Result<(), SearchRateLimited> {
+    if let Some(left) = blocked_for(*SEARCH_BLOCKED_UNTIL.lock().await, Instant::now()) {
+        return Err(SearchRateLimited::new(
+            left,
+            "DuckDuckGo answered an earlier search with its bot check",
+        ));
+    }
+    let mut guard = SEARCH_GATE.lock().await;
+    guard
+        .get_or_insert_with(|| RateGate::new(SEARCH_RATE_LIMIT, SEARCH_RATE_WINDOW))
+        .acquire()
+        .map_err(|wait| {
+            SearchRateLimited::new(
+                wait,
+                format!(
+                    "the keyless limit of {SEARCH_RATE_LIMIT} searches per {}s is used up",
+                    SEARCH_RATE_WINDOW.as_secs()
+                ),
+            )
+        })
+}
+
+/// Time left on a DuckDuckGo block, if one is still running.
+fn blocked_for(until: Option<Instant>, now: Instant) -> Option<Duration> {
+    until
+        .map(|until| until.saturating_duration_since(now))
+        .filter(|left| !left.is_zero())
 }
 
 // --- Web search --------------------------------------------------------------
@@ -218,18 +322,30 @@ async fn ddg_search(
     {
         return Ok(results.clone());
     }
-    match ddg_lite(client, query, max_results, region, safesearch).await {
-        Ok(results) if !results.is_empty() => Ok(results),
-        Ok(_) => match html {
-            Ok(_) => Ok(Vec::new()),
-            Err(html_error) => Err(html_error),
-        },
-        Err(lite_error) => match html {
-            Err(html_error) => Err(anyhow::anyhow!(
-                "DuckDuckGo search failed for `{query}` (html: {html_error:#}; lite: {lite_error:#})"
-            )),
-            Ok(_) => Err(lite_error),
-        },
+    let lite = ddg_lite(client, query, max_results, region, safesearch).await;
+    if let Ok(results) = &lite
+        && !results.is_empty()
+    {
+        return Ok(results.clone());
+    }
+    // A block on either page is the answer the model needs: how long to wait.
+    // Remember it so the next searches are not sent at all.
+    let limited = [html.as_ref().err(), lite.as_ref().err()]
+        .into_iter()
+        .flatten()
+        .filter_map(|error| error.downcast_ref::<SearchRateLimited>())
+        .max_by_key(|limited| limited.retry_after)
+        .cloned();
+    if let Some(limited) = limited {
+        *SEARCH_BLOCKED_UNTIL.lock().await = Some(Instant::now() + limited.retry_after);
+        return Err(limited.into());
+    }
+    match (html, lite) {
+        (Err(html_error), Err(lite_error)) => Err(anyhow::anyhow!(
+            "DuckDuckGo search failed for `{query}` (html: {html_error:#}; lite: {lite_error:#})"
+        )),
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
+        (Ok(_), Ok(_)) => Ok(Vec::new()),
     }
 }
 
@@ -240,7 +356,7 @@ async fn ddg_lite(
     region: Option<&str>,
     safesearch: &str,
 ) -> anyhow::Result<Vec<WebResult>> {
-    let (status, html) = ddg_get(
+    let (status, retry_after, html) = ddg_get(
         client,
         "https://lite.duckduckgo.com/lite/",
         query,
@@ -249,7 +365,7 @@ async fn ddg_lite(
     )
     .await?;
     if is_ddg_block(status, &html) {
-        return Err(blocked_error(query));
+        return Err(blocked_error(retry_after));
     }
     Ok(parse_lite_results(&html, max_results))
 }
@@ -261,7 +377,7 @@ async fn ddg_html(
     region: Option<&str>,
     safesearch: &str,
 ) -> anyhow::Result<Vec<WebResult>> {
-    let (status, html) = ddg_get(
+    let (status, retry_after, html) = ddg_get(
         client,
         "https://html.duckduckgo.com/html",
         query,
@@ -270,17 +386,18 @@ async fn ddg_html(
     )
     .await?;
     if is_ddg_block(status, &html) {
-        return Err(blocked_error(query));
+        return Err(blocked_error(retry_after));
     }
     Ok(parse_html_results(&html, max_results))
 }
 
-fn blocked_error(query: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "DuckDuckGo is serving a bot-check challenge for `{query}` (rate limit or anti-bot \
-         detection). Try again later, rephrase the query, or set a Brave Search API key in \
-         Manage → Web search to lift the keyless ceiling."
+fn blocked_error(retry_after: Option<Duration>) -> anyhow::Error {
+    SearchRateLimited::new(
+        retry_after.unwrap_or(DDG_BLOCK_BACKOFF),
+        "DuckDuckGo answered with its bot check instead of results (a Brave Search API key in \
+         Manage → Web search lifts the keyless ceiling)",
     )
+    .into()
 }
 
 /// A response that DuckDuckGo's anti-bot layer returns instead of results: the
@@ -288,7 +405,10 @@ fn blocked_error(query: &str) -> anyhow::Error {
 /// is the other classic block signal, and a Cloudflare-style interstitial can
 /// ride along on a 200.
 fn is_ddg_block(status: reqwest::StatusCode, html: &str) -> bool {
-    if status == reqwest::StatusCode::ACCEPTED || status == reqwest::StatusCode::FORBIDDEN {
+    if status == reqwest::StatusCode::ACCEPTED
+        || status == reqwest::StatusCode::FORBIDDEN
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
         return true;
     }
     if status.is_success() && html.trim().is_empty() {
@@ -315,8 +435,8 @@ async fn ddg_get(
     query: &str,
     region: Option<&str>,
     safesearch: &str,
-) -> anyhow::Result<(reqwest::StatusCode, String)> {
-    gate(&SEARCH_GATE, SEARCH_RATE_LIMIT, SEARCH_RATE_WINDOW).await?;
+) -> anyhow::Result<(reqwest::StatusCode, Option<Duration>, String)> {
+    search_gate().await?;
     search_cooldown().await;
     // The HTML endpoint accepts a form POST (q, b, kl, kp); the lite endpoint
     // takes the same shape. Only honest headers are sent: our identifying user
@@ -337,8 +457,9 @@ async fn ddg_get(
         .await
         .with_context(|| format!("DuckDuckGo search request failed for `{query}`"))?;
     let status = response.status();
+    let retry_after = retry_after_header(response.headers());
     let body = response.text().await.context("read DuckDuckGo response")?;
-    Ok((status, body))
+    Ok((status, retry_after, body))
 }
 
 /// DuckDuckGo `kp` parameter: 1 strict, -1 moderate, -2 off.
@@ -385,8 +506,27 @@ async fn brave_search(
         "off" => "off",
         _ => "moderate",
     };
-    let url = reqwest::Url::parse_with_params(
+    brave_search_at(
         "https://api.search.brave.com/res/v1/web/search",
+        client,
+        api_key,
+        query,
+        max_results,
+        safesearch,
+    )
+    .await
+}
+
+async fn brave_search_at(
+    endpoint: &str,
+    client: &reqwest::Client,
+    api_key: &str,
+    query: &str,
+    max_results: usize,
+    safesearch: &str,
+) -> anyhow::Result<Vec<WebResult>> {
+    let url = reqwest::Url::parse_with_params(
+        endpoint,
         &[
             ("q", query.to_owned()),
             ("count", max_results.min(20).to_string()),
@@ -403,6 +543,13 @@ async fn brave_search(
         .await
         .with_context(|| format!("Brave search request failed for `{query}`"))?;
     let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(SearchRateLimited::new(
+            brave_retry_after(response.headers()),
+            "the Brave Search API returned HTTP 429",
+        )
+        .into());
+    }
     let body = response
         .text()
         .await
@@ -823,9 +970,8 @@ pub fn downloaded_is_pdf(download: &DownloadedUrl) -> bool {
 ///
 /// Redirects are followed by hand and every hop is DNS-pinned to addresses that
 /// were already vetted as public, so a public URL cannot be steered at a
-/// private target mid-flight. Uses the shared fetch rate budget.
+/// private target mid-flight. Never rate limited: only search is.
 pub async fn download_url(url: &str) -> anyhow::Result<DownloadedUrl> {
-    gate(&FETCH_GATE, FETCH_RATE_LIMIT, FETCH_RATE_WINDOW).await?;
     let mut parsed = reqwest::Url::parse(url).context("invalid URL")?;
     anyhow::ensure!(
         matches!(parsed.scheme(), "http" | "https"),
@@ -1151,20 +1297,129 @@ mod tests {
     }
 
     #[test]
-    fn rate_gate_limits_bursts_and_expires() {
+    fn rate_gate_limits_bursts_and_reports_the_wait() {
         let window = Duration::from_millis(200);
         let mut gate = RateGate::new(3, window);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            for _ in 0..3 {
-                gate.acquire().await.unwrap();
-            }
-            assert!(gate.acquire().await.is_err());
-            tokio::time::sleep(window).await;
-            gate.acquire().await.unwrap();
+        for _ in 0..3 {
+            gate.acquire().unwrap();
+        }
+        let wait = gate.acquire().unwrap_err();
+        assert!(wait > Duration::ZERO && wait <= window);
+        std::thread::sleep(window);
+        gate.acquire().unwrap();
+    }
+
+    #[test]
+    fn a_rate_limited_search_tells_the_model_how_many_seconds_to_wait() {
+        let limited = SearchRateLimited::new(Duration::from_millis(41_200), "test");
+        assert_eq!(limited.retry_after_secs(), 42);
+        let text = limited.to_string();
+        assert!(text.contains("Wait 42 seconds"), "{text}");
+        assert!(text.contains("not rate limited"), "{text}");
+        // Never "wait 0 seconds", and never a wait no turn could sit out.
+        assert_eq!(
+            SearchRateLimited::new(Duration::ZERO, "x").retry_after_secs(),
+            1
+        );
+        assert_eq!(
+            SearchRateLimited::new(Duration::from_secs(2_000_000), "x").retry_after_secs(),
+            MAX_REPORTED_RETRY.as_secs()
+        );
+    }
+
+    #[test]
+    fn a_duckduckgo_block_reports_its_wait_and_holds_later_searches() {
+        let error = blocked_error(None);
+        let limited = error.downcast_ref::<SearchRateLimited>().unwrap();
+        assert_eq!(limited.retry_after, DDG_BLOCK_BACKOFF);
+        let error = blocked_error(Some(Duration::from_secs(7)));
+        assert!(format!("{error:#}").contains("Wait 7 seconds"));
+        assert!(is_ddg_block(reqwest::StatusCode::TOO_MANY_REQUESTS, "x"));
+
+        let now = Instant::now();
+        assert_eq!(blocked_for(None, now), None);
+        assert_eq!(blocked_for(Some(now), now), None);
+        assert_eq!(
+            blocked_for(Some(now + Duration::from_secs(30)), now),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> reqwest::header::HeaderMap {
+        pairs
+            .iter()
+            .map(|(name, value)| {
+                (
+                    reqwest::header::HeaderName::from_static(name),
+                    reqwest::header::HeaderValue::from_static(value),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn brave_wait_comes_from_retry_after_then_the_spent_window() {
+        assert_eq!(
+            brave_retry_after(&headers(&[("retry-after", "12")])),
+            Duration::from_secs(12)
+        );
+        // Per-second window spent, monthly window not: wait for the first.
+        assert_eq!(
+            brave_retry_after(&headers(&[
+                ("x-ratelimit-remaining", "0, 1500"),
+                ("x-ratelimit-reset", "1, 1419704"),
+            ])),
+            Duration::from_secs(1)
+        );
+        assert_eq!(brave_retry_after(&headers(&[])), BRAVE_DEFAULT_RETRY);
+    }
+
+    /// Answer one HTTP request on a local port with `response`.
+    async fn serve_once(response: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(response.as_bytes()).await;
         });
+        format!("http://{address}/search")
+    }
+
+    #[tokio::test]
+    async fn a_brave_429_becomes_a_wait_in_seconds() {
+        let endpoint = serve_once(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+        )
+        .await;
+        let error = brave_search_at(
+            &endpoint,
+            &reqwest::Client::new(),
+            "key",
+            "rust",
+            5,
+            "moderate",
+        )
+        .await
+        .unwrap_err();
+        let limited = error.downcast_ref::<SearchRateLimited>().unwrap();
+        assert_eq!(limited.retry_after, Duration::from_secs(3));
+        assert!(format!("{error:#}").contains("Wait 3 seconds"));
+    }
+
+    #[tokio::test]
+    async fn page_fetches_are_never_rate_limited() {
+        // Far more fetches than any budget allowed; each fails only on the
+        // address guard, never on a rate limit.
+        for _ in 0..200 {
+            let error = download_url("http://127.0.0.1:9/")
+                .await
+                .err()
+                .expect("loopback is refused");
+            assert!(!format!("{error:#}").contains("rate limit"), "{error:#}");
+        }
     }
 }

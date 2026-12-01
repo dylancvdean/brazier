@@ -40,7 +40,11 @@ export type DownloadJob = {
   id: string; kind: string; repo_id: string; filename: string; status: string; bytes_downloaded: number;
   total_bytes: number | null; error: string | null; label: string | null;
 };
-export type Model = { id: string; name?: string; engine?: string; owned_by?: string; capabilities?: { output_modalities: string[] } };
+export type Model = {
+  id: string; name?: string; engine?: string; owned_by?: string; capabilities?: { output_modalities: string[] };
+  /** What an installed video model can be given besides the prompt. Hosts before this field leave it out. */
+  conditioning?: 'text' | 'init_image' | 'first_last_frame' | 'references' | null;
+};
 /** `updated_at` is the time of the last message: ISO 8601 on this device, SQLite's UTC `YYYY-MM-DD HH:MM:SS` on a host. */
 export type Conversation = { id: string; title: string; updated_at?: string };
 
@@ -315,7 +319,7 @@ export function daemonClient(fetch: Request, credential: Credential) {
         },
       }, credential.apiKey);
       if (!response.body) throw new DaemonError('The host did not return a chat stream.');
-      return consumeChatStream(response.body, signal, events);
+      return consumeChatStream(response.body, signal, events, CHAT_STALL_MS);
     },
     /** Whether the host is still writing a reply it will save to the conversation. Hosts without this say no. */
     async turnActive(id: string, waitSeconds = 0): Promise<boolean> {
@@ -403,8 +407,30 @@ export function toolCallsOf(messages: readonly Message[]): Map<string, ToolCall[
   return byMessage;
 }
 
+/**
+ * The host sends a keep-alive every ten seconds while a reply streams, so a stream silent for this long is a
+ * connection that died without saying so: the phone changed networks, or the host went away.
+ */
+export const CHAT_STALL_MS = 45_000;
+
+/** `stallMs`: how long the stream may stay silent before it is given up as unreachable. Unset, it may stay silent forever. */
+async function readWithin(reader: ReadableStreamDefaultReader<Uint8Array>, stallMs?: number) {
+  if (!stallMs) return reader.read();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new UnreachableError('The connection to the host went quiet.')), stallMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function consumeChatStream(
-  body: ReadableStream<Uint8Array>, signal: AbortSignal, events: ChatEvents | ChatEvents['onToken'],
+  body: ReadableStream<Uint8Array>, signal: AbortSignal, events: ChatEvents | ChatEvents['onToken'], stallMs?: number,
 ): Promise<string> {
   const { onToken, onToolCall, onTranscript, onStatus, onSaved } = typeof events === 'function' ? { onToken: events } as ChatEvents : events;
   const reader = body.getReader();
@@ -420,7 +446,7 @@ export async function consumeChatStream(
   try {
     for (;;) {
       checkAbort();
-      const chunk = await reader.read();
+      const chunk = await readWithin(reader, stallMs);
       checkAbort();
       if (chunk.done) throw new DaemonError('The chat stream closed before finishing.');
       buffer += decoder.decode(chunk.value, { stream: true });

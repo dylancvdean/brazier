@@ -2,7 +2,7 @@ import { fetch } from 'expo/fetch';
 import { Agent, AgentUnavailable } from './Agent.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { withReconnect } from './reconnect.ts';
-import { Alert, AppState, BackHandler, ScrollView, Share, Text, useColorScheme, View } from 'react-native';
+import { Alert, AppState, BackHandler, Pressable, ScrollView, Share, Text, useColorScheme, View } from 'react-native';
 import { daemonClient, DaemonError, UnreachableError, type Credential, type Host } from './api.ts';
 import { Chat } from './Chat.tsx';
 import { hostGenerator } from './blobFiles.ts';
@@ -24,6 +24,9 @@ import { pinCertificate } from './tlsPinning';
 import { Action, Busy, ErrorText, errorText, KeyboardScreen, Screen, useStyles } from './ui.tsx';
 
 type Access = { message: string; pairAgain: boolean };
+
+/** How long after a failed round of attempts an unreachable host is tried again while the app is open. */
+const RETRY_UNREACHABLE_MS = 5_000;
 
 export function App() {
   const system = useColorScheme();
@@ -98,18 +101,18 @@ function Shell({ preferences, onPreferences }: {
   latestCredential.current = credential;
   function reportAccess(error: unknown) {
     if (credential !== latestCredential.current) return;
-    setAccess({
-      message: errorText(error),
-      pairAgain: error instanceof DaemonError && [401, 409].includes(error.status ?? 0),
-    });
-    setVerified(null);
+    const pairAgain = error instanceof DaemonError && [401, 409].includes(error.status ?? 0);
+    setAccess({ message: errorText(error), pairAgain });
+    // A host that cannot be reached for now keeps its screens: a draft, an open conversation or a running
+    // task must not be lost to a change of network.
+    if (pairAgain) setVerified(null);
   }
 
   useEffect(() => {
-    setVerified(null);
     setAccess(null);
     if (!credential) return;
     let active = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
     let checking = false;
     let again = false;
     const verify = async () => {
@@ -152,7 +155,14 @@ function Shell({ preferences, onPreferences }: {
           ? await checkLocalNetwork(credential.origin, 5_000).then(() => error, (cause: unknown) => cause)
           : error;
         // A check cut off by the app leaving the foreground is repeated on return.
-        if (active && AppState.currentState === 'active') reportAccess(reason);
+        if (active && AppState.currentState === 'active') {
+          reportAccess(reason);
+          // Keep trying while the app is open: the network usually comes back without the user doing anything.
+          if (error instanceof UnreachableError) {
+            clearTimeout(retry);
+            retry = setTimeout(() => { if (active && AppState.currentState === 'active') void verify(); }, RETRY_UNREACHABLE_MS);
+          }
+        }
       } finally {
         checking = false;
         if (active && again) { again = false; void verify(); }
@@ -160,7 +170,7 @@ function Shell({ preferences, onPreferences }: {
     };
     void verify();
     const listener = AppState.addEventListener('change', (state) => { if (state === 'active') void verify(); });
-    return () => { active = false; listener.remove(); };
+    return () => { active = false; clearTimeout(retry); listener.remove(); };
   }, [credential, revision]);
 
   // Android's back button and gesture follow the on-screen back buttons instead of closing the app.
@@ -250,12 +260,16 @@ function Shell({ preferences, onPreferences }: {
     </>;
   }
 
-  if (view === 'settings' && (access || !host)) return settings;
-  if (view === 'models' && (access || !host)) return models;
-  if (view === 'knowledge' && (access || !host)) return knowledge;
-  if (view === 'licenses' && (access || !host)) return licenses;
+  // A host that was reached before and cannot be for now stays on screen, with a line saying so.
+  const offline = access && !access.pairAgain && host ? access : null;
+  const blocked = offline ? null : access;
+  if (view === 'settings' && (blocked || !host)) return settings;
+  if (view === 'models' && (blocked || !host)) return models;
+  if (view === 'knowledge' && (blocked || !host)) return knowledge;
+  if (view === 'licenses' && (blocked || !host)) return licenses;
 
-  if (access) {
+  if (blocked) {
+    const access = blocked;
     return <ScrollView contentContainerStyle={[styles.panel, styles.accessPanel]}>
       <Text style={styles.brand}>Brazier</Text>
       <Text accessibilityRole="header" style={styles.heading}>
@@ -282,6 +296,10 @@ function Shell({ preferences, onPreferences }: {
   // Chat stays mounted behind Settings and Agent so a draft or a running reply survives the visit.
   const main = view !== 'chat' ? null : agent === 'shown' ? 'agent' : 'chat';
   return <>
+    {offline ? <Pressable accessibilityRole="button" accessibilityLabel={`Can’t reach ${name}. Retry now`}
+      style={{ paddingHorizontal: 12, paddingVertical: 6 }} onPress={() => setRevision((value) => value + 1)}>
+      <Text accessibilityLiveRegion="polite" style={styles.listMeta}>Can’t reach {name}. Reconnecting… Tap to retry now.</Text>
+    </Pressable> : null}
     {view === 'settings' ? settings : view === 'models' ? models : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : null}
     {/* Stays mounted once opened so a running generation is not lost on returning to the chat. */}
     {generateOpened ? <View style={view === 'generate' ? styles.flex : { display: 'none' }}>

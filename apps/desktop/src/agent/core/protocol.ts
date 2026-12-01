@@ -17,6 +17,8 @@ import type {
 export type WorkerConnection = {
   address: string
   apiKey: string | null
+  /** The daemon serving the model when sessions and tools run elsewhere. */
+  inference?: { address: string; apiKey: string | null }
 }
 
 export type WorkerCommand =
@@ -73,6 +75,8 @@ export type AgentWorkerStatus = {
   lastExitCode: number | null
   /** Epoch milliseconds before which a respawn will not be attempted. */
   retryAt: number | null
+  /** Sessions whose run this app is carrying out right now. */
+  activeSessions: string[]
 }
 
 /** IPC channel names the renderer sees through the preload bridge. */

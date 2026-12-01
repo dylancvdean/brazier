@@ -56,6 +56,27 @@ export function claimConnectionProfile(input: {
   return window.brazier.claimConnectionProfile(input)
 }
 
+export type ConnectionProfileStatus = Awaited<
+  ReturnType<typeof window.brazier.connectionProfileStatus>
+>
+
+export function connectionProfileStatus(id: string): Promise<ConnectionProfileStatus> {
+  return window.brazier.connectionProfileStatus(id)
+}
+
+export function renameConnectionProfile(
+  id: string,
+  name: string
+): Promise<Extract<ConnectionProfile, { kind: 'remote' }>> {
+  return window.brazier.renameConnectionProfile(id, name)
+}
+
+export function setAgentExecution(
+  mode: 'local' | 'host'
+): ReturnType<typeof window.brazier.setAgentExecution> {
+  return window.brazier.setAgentExecution(mode)
+}
+
 export async function selectConnectionProfile(id: string): Promise<ConnectionProfileSummary> {
   const profile = await window.brazier.selectConnectionProfile(id)
   rememberConnectionProfile(profile)
@@ -1526,6 +1547,8 @@ export type StreamCompletionResult = {
   toolRecords: ToolCallRecord[]
   clientToolCalls: ClientToolCall[]
   transcript: TranscriptMessagePayload[]
+  /** Set when the host stored this turn itself; the client must not store it again. */
+  savedMessages?: Message[]
   /** Present for local engines, measured from their token stream. */
   generationStats?: {
     prompt_tokens?: number | null
@@ -1566,6 +1589,34 @@ export class GenerationFailure extends Error {
     this.name = 'GenerationFailure'
     this.forkHints = forkHints
   }
+}
+
+/** The host is already writing a reply to this conversation. */
+export class TurnInProgressError extends GenerationFailure {
+  constructor(message: string) {
+    super(message)
+    this.name = 'TurnInProgressError'
+  }
+}
+
+/**
+ * Whether the host is still writing a reply it will save to the conversation.
+ * With `waitSeconds` the host answers when the turn ends or the time is up.
+ */
+export async function conversationTurnActive(
+  conversationId: string,
+  waitSeconds?: number
+): Promise<boolean> {
+  const query = waitSeconds ? `?wait=${Math.round(waitSeconds)}` : ''
+  const state = await request<{ active?: boolean }>(
+    `/api/v1/conversations/${conversationId}/turn${query}`
+  )
+  return state.active === true
+}
+
+/** Asks the host to stop the reply it is writing to the conversation. */
+export async function cancelConversationTurn(conversationId: string): Promise<void> {
+  await request(`/api/v1/conversations/${conversationId}/turn/cancel`, { method: 'POST' })
 }
 
 export type PrefillProgress = {
@@ -1640,6 +1691,11 @@ export async function streamCompletion(
     enableReasoning?: boolean
     /** When set, overrides a live settings fetch for drop_reasoning_between_turns. */
     dropReasoningBetweenTurns?: boolean
+    /**
+     * Have the host own this turn: it keeps generating if this client goes
+     * away and saves the reply under `parent` itself (see `savedMessages`).
+     */
+    hostTurn?: { conversation: string; parent: string }
   }
 ): Promise<StreamCompletionResult> {
   const daemon = await connection()
@@ -1660,6 +1716,12 @@ export async function streamCompletion(
     headers: {
       'content-type': 'application/json',
       'x-brazier-mode': 'chat',
+      ...(options?.hostTurn
+        ? {
+            'x-brazier-conversation': options.hostTurn.conversation,
+            'x-brazier-parent-message': options.hostTurn.parent
+          }
+        : {})
     },
     body: JSON.stringify({
       model,
@@ -1684,6 +1746,11 @@ export async function streamCompletion(
       error?: { message?: string }
       brazier?: { fork_hints?: RuntimeForkHint[] }
     } | null
+    if (response.status === 409 && options?.hostTurn) {
+      throw new TurnInProgressError(
+        payload?.error?.message ?? 'This conversation already has a reply in progress.'
+      )
+    }
     throw new GenerationFailure(
       payload?.error?.message ?? `Generation failed (${response.status}).`,
       forkHintsFromPayload(payload)
@@ -1696,6 +1763,7 @@ export async function streamCompletion(
   let responseText = ''
   let reasoningText = ''
   let generationStats: StreamCompletionResult['generationStats']
+  let savedMessages: Message[] | undefined
   let sawDone = false
   for await (const data of readSseData(response.body, {
     stallTimeoutMs: MODEL_STREAM_STALL_MS,
@@ -1726,6 +1794,7 @@ export async function streamCompletion(
         fork_hints?: RuntimeForkHint[]
         load?: { phase: string; message: string }
         prefill?: PrefillProgress
+        saved_messages?: Message[]
         generation?: {
           prompt_tokens?: number | null
           completion_tokens?: number
@@ -1737,6 +1806,7 @@ export async function streamCompletion(
     if (chunk.error?.message) {
       throw new GenerationFailure(chunk.error.message, chunk.brazier?.fork_hints ?? [])
     }
+    if (Array.isArray(chunk.brazier?.saved_messages)) savedMessages = chunk.brazier.saved_messages
     if (chunk.brazier?.load) options?.onLoad?.(chunk.brazier.load)
     if (chunk.brazier?.prefill) options?.onPrefill?.(chunk.brazier.prefill)
     const generation = chunk.brazier?.generation
@@ -1798,7 +1868,15 @@ export async function streamCompletion(
   if (!sawDone) {
     throw new GenerationFailure('The model stream ended before the response finished.', [])
   }
-  return { responseText, reasoningText, toolRecords, clientToolCalls, transcript, generationStats }
+  return {
+    responseText,
+    reasoningText,
+    toolRecords,
+    clientToolCalls,
+    transcript,
+    generationStats,
+    ...(savedMessages ? { savedMessages } : {})
+  }
 }
 
 export async function searchHub(query: string, engine: string): Promise<HubModel[]> {

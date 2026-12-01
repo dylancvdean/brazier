@@ -29,6 +29,12 @@ export type BrokerConnection = {
    * certificate.
    */
   fetch?: typeof fetch
+  /**
+   * The daemon that serves the model, when it is not the one that runs the
+   * tools: a desktop connected to a remote host can keep sessions and tool
+   * calls on its own daemon and send only inference to the remote.
+   */
+  inference?: { address: string; apiKey: string | null }
 }
 
 export type ToolExecStatus = 'completed' | 'failed' | 'denied' | 'approval_required'
@@ -380,29 +386,33 @@ const FALLBACK_CONTEXT_SIZE = 8_192
 
 export class BrokerClient {
   private readonly connection: BrokerConnection
+  /** Where model requests go; the tool daemon unless `inference` is set. */
+  private readonly inference: { address: string; apiKey: string | null }
   private readonly modelStallTimeoutMs: number
   /** The connection's HTTP client; see `BrokerConnection.fetch`. */
   readonly http: typeof fetch
 
   constructor(connection: BrokerConnection, options: BrokerClientOptions = {}) {
     this.connection = connection
+    this.inference = connection.inference ?? connection
     this.http = connection.fetch ?? ((input, init) => fetch(input, init))
     this.modelStallTimeoutMs = options.modelStallTimeoutMs ?? MODEL_STALL_TIMEOUT_MS
   }
 
   private async request<T>(
     path: string,
-    init?: RequestInit & { signal?: AbortSignal; timeoutMs?: number }
+    init?: RequestInit & { signal?: AbortSignal; timeoutMs?: number },
+    target: { address: string; apiKey: string | null } = this.connection
   ): Promise<T> {
     const headers = new Headers(init?.headers)
     headers.set('content-type', 'application/json')
-    if (this.connection.apiKey) {
-      headers.set('authorization', `Bearer ${this.connection.apiKey}`)
+    if (target.apiKey) {
+      headers.set('authorization', `Bearer ${target.apiKey}`)
     }
     const timeoutMs = init?.timeoutMs ?? REQUEST_TIMEOUT_MS
     const signal = anyPresentSignal([init?.signal ?? undefined, timeoutSignal(timeoutMs)])
     const { timeoutMs: _timeout, ...fetchInit } = init ?? {}
-    const response = await this.http(`${this.connection.address}${path}`, {
+    const response = await this.http(`${target.address}${path}`, {
       ...fetchInit,
       headers,
       signal
@@ -426,7 +436,11 @@ export class BrokerClient {
 
   /** Chat models the daemon serves. */
   async models(): Promise<BrokerModelInfo[]> {
-    const payload = await this.request<{ data: BrokerModelInfo[] }>('/v1/models')
+    const payload = await this.request<{ data: BrokerModelInfo[] }>(
+      '/v1/models',
+      undefined,
+      this.inference
+    )
     return payload.data
   }
 
@@ -522,7 +536,7 @@ export class BrokerClient {
           parallel_subagents?: boolean | null
         }
       >
-    }>('/api/v1/models/settings')
+    }>('/api/v1/models/settings', undefined, this.inference)
     const profile = payload.models[modelId]
     if (!profile || profile.kind !== 'text') return null
     return {
@@ -541,7 +555,7 @@ export class BrokerClient {
     drop_reasoning_between_turns?: boolean
   }> {
     try {
-      return await this.request('/api/v1/runtime/settings')
+      return await this.request('/api/v1/runtime/settings', undefined, this.inference)
     } catch (cause) {
       // Runtime settings need the `management` scope, which a paired client
       // with only `inference` and `agent` does not hold. It gets a cautious
@@ -734,8 +748,8 @@ export class BrokerClient {
       'x-brazier-mode': 'agent',
       'x-brazier-slot': String(slot)
     }
-    if (this.connection.apiKey) {
-      headers.Authorization = `Bearer ${this.connection.apiKey}`
+    if (this.inference.apiKey) {
+      headers.Authorization = `Bearer ${this.inference.apiKey}`
     }
 
     const body: Record<string, unknown> = {
@@ -1128,12 +1142,12 @@ export class BrokerClient {
 
   /** OpenAI-compatible base URL the runtime points its model client at. */
   openAiBaseUrl(): string {
-    return `${this.connection.address}/v1`
+    return `${this.inference.address}/v1`
   }
 
   apiKey(): string {
     // The daemon requires a bearer token; providers that insist on a non-empty
     // key get a placeholder when auth is disabled.
-    return this.connection.apiKey ?? 'brazier-local'
+    return this.inference.apiKey ?? 'brazier-local'
   }
 }
