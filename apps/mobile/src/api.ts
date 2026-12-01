@@ -86,7 +86,13 @@ export class DaemonError extends Error {
 }
 
 /** The request never got an answer from the host. */
-export class UnreachableError extends DaemonError {}
+export class UnreachableError extends DaemonError {
+  /** Keeps the system's reason, which tells a refused certificate from a dead route. */
+  static from(cause: unknown): UnreachableError {
+    const detail = cause instanceof Error ? cause.message.trim() : '';
+    return new UnreachableError('Could not reach the host. Check the address, network, and HTTPS certificate.' + (detail ? ` (${detail})` : ''));
+  }
+}
 
 export function pairingOrigin(input: string, allowAndroidEmulator = false): string {
   if (allowAndroidEmulator) {
@@ -129,7 +135,7 @@ export async function request(fetch: Request, origin: string, path: string, init
     response = await fetch(origin + path, { ...init, headers, credentials: 'omit', redirect: 'error' });
   } catch (error) {
     if (init.signal?.aborted) throw error;
-    throw new UnreachableError('Could not reach the host. Check the address, network, and HTTPS certificate.');
+    throw UnreachableError.from(error);
   }
   if (response.ok) return response;
   const body = await response.json().catch(() => null) as { error?: { message?: string } } | null;
