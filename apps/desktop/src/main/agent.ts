@@ -184,6 +184,16 @@ export class AgentSupervisor {
   setConnection(connection: WorkerConnection): void {
     this.connection = connection
     this.connectionProblem = undefined
+    // A live worker keeps the daemon it was started with. When that daemon was
+    // replaced (a restarted local daemon gets a new port), start over so the
+    // next command reaches the new one instead of a dead address.
+    const live = this.workerConnection
+    if (live && JSON.stringify(live) !== JSON.stringify(connection)) {
+      this.workerConnection = undefined
+      void this.shutdown().catch((error: unknown) => {
+        console.error('[agent-worker] restart for a new daemon failed', error)
+      })
+    }
   }
 
   /** Refuse to start a worker, rather than run tools on the wrong machine. */
