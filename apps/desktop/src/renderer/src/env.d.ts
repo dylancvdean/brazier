@@ -1,4 +1,11 @@
-import type { ConnectionVerification, PairingPreview, VerifiedPairingOrigin } from '../../main/connections'
+import type {
+  AgentExecutionMode,
+  AgentExecutionState,
+  ConnectionProfileStatus,
+  ConnectionVerification,
+  PairingPreview,
+  VerifiedPairingOrigin
+} from '../../main/connections'
 
 /** Vite emits the asset and resolves the import to its URL. */
 declare module '*?url' {
@@ -30,6 +37,7 @@ type BrazierConnectionProfileSummary = {
   kind: 'local' | 'remote'
   baseUrl: string | null
   hostLabel: string
+  agentOnThisComputer?: true
 }
 
 type BrazierDaemonInfo = {
@@ -64,7 +72,19 @@ declare global {
         address: string
         profile: BrazierConnectionProfileSummary
         daemon: BrazierDaemonInfo
+        agent_execution?: AgentExecutionState
+        agent_address?: string
+        agent_problem?: string
       }>
+      setAgentExecution(mode: AgentExecutionMode): Promise<AgentExecutionState>
+      renameConnectionProfile(
+        id: string,
+        name: string
+      ): Promise<Extract<BrazierConnectionProfile, { kind: 'remote' }>>
+      connectionProfileStatus(id: string): Promise<ConnectionProfileStatus>
+      onConnectionProfileRenamed(
+        listener: (profile: BrazierConnectionProfileSummary) => void
+      ): () => void
       listConnectionProfiles(): Promise<BrazierConnectionProfile[]>
       getCurrentConnectionProfile(): Promise<BrazierConnectionProfileSummary>
       upsertConnectionProfile(profile: {

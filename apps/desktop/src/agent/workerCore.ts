@@ -170,6 +170,7 @@ export class AgentWorkerCore {
         this.broker = new BrokerClient({
           address: command.connection.address,
           apiKey: command.connection.apiKey,
+          inference: command.connection.inference,
           fetch: this.fetchImpl
         })
         // Eagerly warm the default runtime so ready reports something useful;

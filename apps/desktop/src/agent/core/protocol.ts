@@ -17,6 +17,8 @@ import type {
 export type WorkerConnection = {
   address: string
   apiKey: string | null
+  /** The daemon serving the model when sessions and tools run elsewhere. */
+  inference?: { address: string; apiKey: string | null }
 }
 
 export type WorkerCommand =

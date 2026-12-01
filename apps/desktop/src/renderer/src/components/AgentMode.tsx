@@ -61,7 +61,7 @@ import { InlineCode } from './InlineCode'
 import { Markdown } from './Markdown'
 import { ReasoningDisclosure } from './ReasoningDisclosure'
 import { ToolsMenu } from './ToolsMenu'
-import { daemonPathLabel, useConnectionProfile } from '../connectionProfile'
+import { agentHostProfile, daemonPathLabel, useConnectionProfile } from '../connectionProfile'
 import { assertDaemonMutationAllowed } from '../daemonAvailability'
 
 /**
@@ -753,7 +753,8 @@ function shortModelLabel(modelId: string): string {
 }
 
 export function AgentMode(props: Props): React.JSX.Element {
-  const connectionProfile = useConnectionProfile()
+  // Paths, pickers and the file manager follow the machine that runs the agent.
+  const connectionProfile = agentHostProfile(useConnectionProfile())
   const lastAgentSessionKey = `${LAST_AGENT_SESSION_KEY}.${encodeURIComponent(connectionProfile.id)}`
   const { onError, onSessionBound } = props
   const [capabilities, setCapabilities] = useState<AgentCapabilities | null>(null)

@@ -8,6 +8,9 @@ import {
 } from '../agent/core/protocol'
 import type { AgentModelReference, AgentPermissionMode, AgentUserInput } from '../agent/core/types'
 import type {
+  AgentExecutionMode,
+  AgentExecutionState,
+  ConnectionProfileStatus,
   ConnectionProfileSummary,
   ConnectionProfileView,
   ConnectionTestResult,
@@ -20,10 +23,18 @@ import type {
   VerifiedPairingOrigin
 } from '../main/connections'
 
+export type BrazierAgentExecution = AgentExecutionState
+
 export type BrazierConnection = {
   address: string
   profile: ConnectionProfileSummary
   daemon: DaemonInfo
+  /** Which machine runs agent sessions and tools for this profile. */
+  agent_execution?: AgentExecutionState
+  /** This computer's daemon, when agent sessions run here and the model is remote. */
+  agent_address?: string
+  /** Why this computer's daemon cannot run agent sessions right now. */
+  agent_problem?: string
 }
 
 export type BrazierConnectionProfile = ConnectionProfileView
@@ -156,6 +167,8 @@ const agent = {
 
 contextBridge.exposeInMainWorld('brazier', {
   getConnection: (): Promise<BrazierConnection> => invoke('brazier:connection'),
+  setAgentExecution: (mode: AgentExecutionMode): Promise<AgentExecutionState> =>
+    invoke('brazier:agent-execution:set', mode),
   verifyConnection: (): Promise<ConnectionVerification> =>
     invoke('brazier:connection-profiles:verify'),
   previewPairing: (origin: string, id: string, code: string): Promise<PairingPreview> =>
@@ -186,6 +199,10 @@ contextBridge.exposeInMainWorld('brazier', {
     invoke('brazier:connection-profiles:select', id),
   deleteConnectionProfile: (id: string): Promise<boolean> =>
     invoke('brazier:connection-profiles:delete', id),
+  renameConnectionProfile: (id: string, name: string): Promise<BrazierRemoteConnectionProfile> =>
+    invoke('brazier:connection-profiles:rename', id, name),
+  connectionProfileStatus: (id: string): Promise<ConnectionProfileStatus> =>
+    invoke('brazier:connection-profiles:status', id),
   onConnectionProfileChanged: (
     listener: (profile: BrazierConnectionProfileSummary) => void
   ): (() => void) => {
@@ -193,6 +210,14 @@ contextBridge.exposeInMainWorld('brazier', {
       listener(profile)
     ipcRenderer.on('brazier:connection-changed', handler)
     return () => ipcRenderer.removeListener('brazier:connection-changed', handler)
+  },
+  onConnectionProfileRenamed: (
+    listener: (profile: BrazierConnectionProfileSummary) => void
+  ): (() => void) => {
+    const handler = (_event: unknown, profile: BrazierConnectionProfileSummary): void =>
+      listener(profile)
+    ipcRenderer.on('brazier:connection-renamed', handler)
+    return () => ipcRenderer.removeListener('brazier:connection-renamed', handler)
   },
   getServerSettings: (): Promise<BrazierServerSettings> => invoke('brazier:server-settings'),
   saveServerSettings: (

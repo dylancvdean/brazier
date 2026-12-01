@@ -1,0 +1,83 @@
+/**
+ * Wording for where work happens: which machine serves the model, which one
+ * runs agent sessions, and what a saved connection's health means.
+ */
+import type { ConnectionProfileStatus } from './api'
+import type { ActiveConnectionProfile } from './connectionProfile'
+
+export type ProbeState = ConnectionProfileStatus | { status: 'checking' } | undefined
+
+export function connectionStatusLabel(state: ProbeState): string {
+  switch (state?.status) {
+    case 'healthy':
+      return `Connected · v${state.version}`
+    case 'checking':
+      return 'Checking…'
+    case 'offline':
+      return 'Unreachable'
+    case 'unauthorized':
+      return 'Access revoked · pair again'
+    case 'forbidden':
+      return 'Access denied by the host'
+    case 'identity-changed':
+      return 'Different daemon at this address'
+    default:
+      return ''
+  }
+}
+
+/** What the user can do about a connection that is not healthy. */
+export function connectionStatusAdvice(state: ProbeState, name: string): string | null {
+  switch (state?.status) {
+    case 'offline':
+      return `${name} did not answer. Check that it is on and reachable from this network, then reconnect.`
+    case 'unauthorized':
+      return `${name} no longer accepts this device's credential. Ask its owner for a new invite and pair again from Connections.`
+    case 'forbidden':
+      return `${name} denied access to this device. Its owner can grant more access with a new invite.`
+    case 'identity-changed':
+      return `The address saved for ${name} now answers as a different daemon. Remove this connection and pair again if that is expected.`
+    default:
+      return null
+  }
+}
+
+export function statusDotClass(state: ProbeState): string {
+  if (!state || state.status === 'checking') return 'checking'
+  return state.status === 'healthy' ? 'healthy' : 'offline'
+}
+
+export type AgentExecutionChoice = {
+  mode: 'host' | 'local'
+  label: string
+  detail: string
+  disabledReason: string | null
+}
+
+/**
+ * The two places an agent can run while a remote serves the model. Running on
+ * the remote needs its `agent` scope; running here needs only inference.
+ */
+export function agentExecutionChoices(
+  profile: ActiveConnectionProfile,
+  scopes: readonly string[] | undefined
+): AgentExecutionChoice[] {
+  if (profile.kind !== 'remote') return []
+  const remoteAllowed = !scopes || scopes.includes('agent')
+  return [
+    {
+      mode: 'host',
+      label: profile.name,
+      detail: `Tools, files and commands run on ${profile.hostLabel}.`,
+      disabledReason: remoteAllowed
+        ? null
+        : `This device is not allowed to run agent tasks on ${profile.name}.`
+    },
+    {
+      mode: 'local',
+      label: 'This computer',
+      detail: `Tools, files and commands run here. ${profile.name} only serves the model.`,
+      disabledReason: null
+    }
+  ]
+}
