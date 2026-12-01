@@ -17,7 +17,15 @@ export async function pickPhoto(): Promise<(Photo & { uri: string }) | null> {
 }
 
 /** A file chosen for a chat message, read only when it is sent to the host. */
-export type PickedFile = { name: string; mimeType: string; read(): Promise<string>; bytes?(): Promise<Uint8Array> };
+export type PickedFile = {
+  name: string; mimeType: string; read(): Promise<string>; bytes?(): Promise<Uint8Array>;
+  /** Removes the copy the picker made in the app's cache, once the file has been read or refused. */
+  discard?(): void;
+};
+
+function removeCopy(uri: string) {
+  try { new File(uri).delete(); } catch { /* already gone, or not the app's to remove */ }
+}
 
 function fromDisk(uri: string, name: string, mimeType: string, size?: number | null): PickedFile {
   return {
@@ -34,6 +42,7 @@ function fromDisk(uri: string, name: string, mimeType: string, size?: number | n
       if (problem) throw new Error(problem);
       return file.bytes();
     },
+    discard: () => removeCopy(uri),
   };
 }
 
@@ -45,6 +54,7 @@ async function heicAsJpeg(uri: string, name: string): Promise<PickedFile | null>
   try {
     const image = await ImageManipulator.manipulate(uri).renderAsync();
     const { uri: jpeg } = await image.saveAsync({ format: SaveFormat.JPEG, compress: 0.9 });
+    removeCopy(uri);
     return fromDisk(jpeg, name.replace(/\.hei[cf]$/i, '') + '.jpg', 'image/jpeg');
   } catch {
     return null;
@@ -71,6 +81,7 @@ export async function pickLibraryMedia(): Promise<PickedFile[]> {
         if (problem) throw new Error(problem);
         return base64;
       },
+      discard: () => removeCopy(asset.uri),
     };
   });
 }

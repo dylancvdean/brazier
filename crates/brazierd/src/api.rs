@@ -1417,6 +1417,11 @@ async fn list_messages(
     Ok(Json(json!({ "data": messages })))
 }
 
+/// Held for reading while an upload or a message makes a file its own, and for
+/// writing while a file nothing kept is deleted, so a delete never removes a
+/// file that a message saved meanwhile refers to.
+static BLOB_REFERENCES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 async fn create_message(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1427,6 +1432,7 @@ async fn create_message(
             "incognito conversations are ephemeral and cannot store messages",
         ));
     }
+    let _referencing = BLOB_REFERENCES.read().await;
     register_message_blobs(&state, &request.content)
         .await
         .map_err(ApiError::bad_request)?;
@@ -1496,6 +1502,7 @@ async fn update_message(
     Path((id, message_id)): Path<(String, String)>,
     Json(request): Json<crate::types::UpdateMessage>,
 ) -> ApiResult<Json<Value>> {
+    let _referencing = BLOB_REFERENCES.read().await;
     if let Some(content) = request.content.as_ref() {
         register_message_blobs(&state, content)
             .await
@@ -1647,6 +1654,7 @@ async fn upload_blob(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(request.data_base64.trim())
         .map_err(|error| ApiError::bad_request(format!("invalid base64 payload: {error}")))?;
+    let _referencing = BLOB_REFERENCES.read().await;
     // Whether this upload put the file on the host. A client that made it for
     // something it then discards, such as an incognito chat, may delete it again.
     let created = blob_store::blob_path(&state.data_dir, &blob_store::sha256_hex(&bytes))
@@ -1692,6 +1700,7 @@ async fn delete_blob(
         .await
         .map_err(ApiError::internal)?
     };
+    let _deleting = BLOB_REFERENCES.write().await;
     let deleted = !generated
         && state
             .db
@@ -8613,6 +8622,7 @@ async fn save_turn(
     }
     for mut draft in drafts {
         draft.parent_id = parent.clone();
+        let _referencing = BLOB_REFERENCES.read().await;
         if let Err(error) = register_message_blobs(&turn.state, &draft.content).await {
             tracing::warn!(error = %error, "could not index the media of a saved turn");
         }

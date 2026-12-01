@@ -3,6 +3,9 @@ import { unzipSync } from 'fflate';
 /** A model on this device has a small context: this much of a file's text is kept, about 1,500 tokens. */
 export const MAX_ATTACHED_CHARS = 6000;
 
+/** The most a Word document's text part may unpack to. */
+const MAX_DOCUMENT_XML_BYTES = 32 * 1024 * 1024;
+
 /** A file whose text was read on this phone, as it is saved in the message. */
 export type TextAttachment = { name: string; mime_type: string; text: string; lines: number; characters: number; truncated: boolean };
 
@@ -35,7 +38,8 @@ export function htmlText(html: string): string {
 export function docxText(bytes: Uint8Array): string {
   let xml: Uint8Array | undefined;
   try {
-    xml = unzipSync(bytes, { filter: (file) => file.name === 'word/document.xml' })['word/document.xml'];
+    // The size is checked before anything is inflated: a small file can unpack to more than the phone has.
+    xml = unzipSync(bytes, { filter: (file) => file.name === 'word/document.xml' && file.originalSize <= MAX_DOCUMENT_XML_BYTES })['word/document.xml'];
   } catch { /* not a zip */ }
   if (!xml) throw new Error('This Word document could not be read.');
   return tidy(decodeEntities(new TextDecoder().decode(xml)
@@ -48,12 +52,17 @@ export function docxText(bytes: Uint8Array): string {
 // Groups that hold fonts, colours, styles, pictures and other things that are not the document's text.
 const rtfSkipped = /^\\(?:\*|(?:fonttbl|colortbl|stylesheet|info|pict|header|footer|footnote|generator|themedata|datastore|listtable|listoverridetable|rsidtbl|xmlnstbl|object)\b)/;
 
+// What Windows-1252 has at 0x80 to 0x9F, where Latin-1 has control characters.
+const cp1252 = '\u20AC\u0081\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\u008D\u017D\u008F\u0090\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\u009D\u017E\u0178';
+
 export function rtfText(rtf: string): string {
   let out = '';
   let depth = 0;
   // The depth at which a skipped group began; everything is dropped until it closes.
   let skipFrom = 0;
   let skipAfterUnicode = 0;
+  // How many fallback characters follow each Unicode one (`\\ucN`), for readers without Unicode.
+  let fallbacks = 1;
   for (let at = 0; at < rtf.length; at += 1) {
     const char = rtf[at];
     if (char === '{') {
@@ -69,22 +78,21 @@ export function rtfText(rtf: string): string {
         const code = parseInt(rtf.slice(at + 2, at + 4), 16);
         at += 3;
         if (skipAfterUnicode) skipAfterUnicode -= 1;
-        // Windows-1252, which is Latin-1 for everything a document commonly has.
-        else if (!skipFrom && !Number.isNaN(code)) out += String.fromCharCode(code);
+        else if (!skipFrom && !Number.isNaN(code)) out += code >= 0x80 && code <= 0x9f ? cp1252[code - 0x80] : String.fromCharCode(code);
         continue;
       }
       const word = /^([a-z]+)(-?\d+)? ?/i.exec(rtf.slice(at + 1, at + 40));
       if (!word) { at += 1; continue; }
       at += word[0].length;
-      if (skipFrom) continue;
       const [, name, number] = word;
+      if (name === 'uc' && number) fallbacks = Math.max(0, Number(number));
+      if (skipFrom) continue;
       if (name === 'par' || name === 'line' || name === 'sect' || name === 'page') out += '\n';
       else if (name === 'tab') out += '\t';
       else if (name === 'u' && number) {
         const code = Number(number);
         out += String.fromCharCode(code < 0 ? code + 65536 : code);
-        // One fallback character follows for readers without Unicode.
-        skipAfterUnicode = 1;
+        skipAfterUnicode = fallbacks;
       }
     } else if (char !== '\r' && char !== '\n' && !skipFrom) {
       if (skipAfterUnicode) skipAfterUnicode -= 1; else out += char;

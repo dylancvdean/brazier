@@ -129,9 +129,12 @@ export function Chat({
   const [support, setSupport] = useState(noAttachments);
   // Files this app put on the host for the incognito chat. They are deleted there when the chat is discarded.
   const privateFiles = useRef(new Set<string>());
+  // Counts incognito chats thrown away, so a file still on its way to the host knows its chat is gone.
+  const privateChat = useRef(0);
   const forgetPrivateFiles = () => {
     for (const sha256 of privateFiles.current) void api.deleteAttachment?.(sha256).catch(() => undefined);
     privateFiles.current.clear();
+    privateChat.current += 1;
   };
   const [showAttach, setShowAttach] = useState(false);
   const [attaching, setAttaching] = useState('');
@@ -417,8 +420,10 @@ export function Chat({
     const run = async () => {
       setError('');
       const refused: string[] = [];
+      let picked: PickedFile[] = [];
       try {
-        const picked = await pick();
+        picked = await pick();
+        const privately = shownChat.current?.id === INCOGNITO.id ? privateChat.current : null;
         const { accepted, error: unreadable } = local ? { accepted: picked, error: '' } : acceptAttachments(picked, support);
         if (unreadable) refused.push(unreadable);
         for (const [index, file] of accepted.entries()) {
@@ -435,13 +440,19 @@ export function Chat({
           }
           setAttaching(accepted.length > 1 ? `Sending file ${index + 1} of ${accepted.length} to ${hostName}…` : `Sending ${file.name} to ${hostName}…`);
           const stored = await api.uploadAttachment!({ base64: await file.read(), mimeType: file.mimeType, name: file.name });
-          if (stored.created && shownChat.current?.id === INCOGNITO.id) privateFiles.current.add(stored.sha256);
+          if (privately !== null && privately !== privateChat.current) {
+            // The incognito chat this was for was left while it was on its way.
+            if (stored.created) void api.deleteAttachment?.(stored.sha256).catch(() => undefined);
+            return;
+          }
+          if (stored.created && privately !== null) privateFiles.current.add(stored.sha256);
           setAttachments((current) => [...current, stored]);
         }
         if (refused.length) setError(refused.join(' '));
       } catch (cause) {
         report(cause);
       } finally {
+        for (const file of picked) file.discard?.();
         setAttaching('');
       }
     };

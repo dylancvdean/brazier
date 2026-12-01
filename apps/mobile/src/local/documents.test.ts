@@ -30,10 +30,16 @@ test('the text of Word, RTF and HTML documents is extracted', () => {
   assert.equal(docxText(docx), 'Tom & Jerry\nSecond \tline\nafter break');
   assert.equal(extractText('letter.docx', 'application/octet-stream', docx).text, 'Tom & Jerry\nSecond \tline\nafter break');
   assert.throws(() => docxText(bytes('not a zip')), /could not be read/);
+  // A small file that would unpack to more than the phone has is refused before it is inflated.
+  const bomb = zipSync({ 'word/document.xml': new Uint8Array(33 * 1024 * 1024) });
+  assert.ok(bomb.length < 100_000);
+  assert.throws(() => docxText(bomb), /could not be read/);
 
   const rtf = String.raw`{\rtf1\ansi{\fonttbl{\f0 Helvetica;}}{\colortbl;\red0\green0\blue0;}{\*\generator Riched20;}` +
     String.raw`\f0\fs24 Hello \b bold\b0  caf\'e9 \u8364?5 \{braces\}\par Second line\tab end}`;
   assert.equal(rtfText(rtf), 'Hello bold café €5 {braces}\nSecond line\tend');
+  // Windows-1252 punctuation, and Unicode characters with no fallback (`\uc0`) or a two-byte one (`\uc2`).
+  assert.equal(rtfText(String.raw`{\rtf1\ansi \'93quoted\'94 \'805 it\'92s \uc0\u8212 dash \uc2\u26085\'93\'fa sun}`), '\u201Cquoted\u201D \u20AC5 it\u2019s \u2014dash \u65E5 sun');
 
   assert.equal(htmlText('<html><head><title>T</title><style>p{}</style></head><body><h1>Head</h1><p>One &lt; two&nbsp;&#233;</p>' +
     '<script>x()</script><ul><li>a</li><li>b</li></ul></body></html>'), 'Head\nOne < two é\na\nb');

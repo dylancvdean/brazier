@@ -1754,8 +1754,6 @@ PODS:
     - React-utils (= 0.81.5)
     - ReactNativeDependencies
   - ReactNativeDependencies (0.81.5)
-  - SDWebImage (5.21.3):
-    - SDWebImage/Core (= 5.21.3)
   - SDWebImage/Core (5.21.3)
   - SDWebImageWebPCoder (0.15.0):
     - libwebp (~> 1.0)
@@ -2049,7 +2047,7 @@ SPEC CHECKSUMS:
   ExpoDocumentPicker: 7cd9e71a0f66fb19eb0a586d6f26eee1284692e0
   ExpoFileSystem: 8e87545aef1d8d31f244edbfdd0780df4e5bac2e
   ExpoFont: dfb7c572372b610da45b41e3b436321fd6a97215
-  ExpoImageManipulator: 0000000000000000000000000000000000000000
+  ExpoImageManipulator: 607a5c8c88085381639458a46cc55fb9d3869148
   ExpoImagePicker: ade85e148f735fc7e6f27dfe3eef28eb3887e90a
   ExpoKeepAwake: 55f75eca6499bb9e4231ebad6f3e9cb8f99c0296
   ExpoMediaLibrary: a3093b04365b245bb23b25b6eba84eb6ab55fecb
