@@ -8841,3 +8841,15 @@ label.span-2 {
   color: inherit;
   cursor: pointer;
 }
+
+/* A delete button armed by its first click; the second click confirms. */
+.confirm-armed,
+.confirm-armed:hover {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-color: #67393c !important;
+  color: #e8adb1 !important;
+  font-size: 12px;
+  white-space: nowrap;
+}

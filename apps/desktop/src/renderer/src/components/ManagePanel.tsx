@@ -196,6 +196,7 @@ import {
 import { readChatTitleMode, writeChatTitleMode, type ChatTitleMode } from '../chatTitleMode'
 import { useDialogOverlay } from '../hooks/useDialogOverlay'
 import { errorText } from '../errorText'
+import { ConfirmDelete } from './ConfirmDelete'
 
 export {
   appendBuildDiagnostics,
@@ -1194,19 +1195,17 @@ function ChatSection(props: SectionProps): React.JSX.Element {
                     >
                       Edit
                     </button>
-                    <button
+                    <ConfirmDelete
                       className="secondary-action danger-action"
+                      label="Delete this memory"
                       disabled={busyId === memory.id}
-                      title="Delete"
-                      onClick={() => {
+                      onConfirm={() => {
                         setBusyId(memory.id)
                         void applyMemoryMutation(() => deleteMemory(memory.id).then(() => undefined)).finally(
                           () => setBusyId(null)
                         )
                       }}
-                    >
-                      <Trash2 size={13} />
-                    </button>
+                    />
                   </div>
                 </li>
               )
@@ -6316,9 +6315,13 @@ function ServerSection(props: SectionProps): React.JSX.Element {
               <div className="server-key-row" key={key.id}>
                 <span className="server-key-name">{key.name || 'Unnamed key'}</span>
                 <span className="server-key-meta">Created {new Date(key.createdAt).toLocaleDateString()}</span>
-                <button className="chip-button subtle danger-hover" onClick={() => void removeKey(key.id)} title="Revoke this key" disabled={!settings.apiKeyEnabled}>
-                  <Trash2 size={13} />
-                </button>
+                <ConfirmDelete
+                  className="chip-button subtle danger-hover"
+                  label={settings.apiKeyEnabled ? 'Revoke this key' : 'Turn on Require API key to manage keys'}
+                  confirmLabel="Revoke?"
+                  disabled={!settings.apiKeyEnabled}
+                  onConfirm={() => void removeKey(key.id)}
+                />
               </div>
             ))}
           </div>
