@@ -340,7 +340,6 @@ async fn execute_inner(
         .catch_unwind()
         .await
         .unwrap_or_else(|_| {
-            tracing::error!(tool = %request.tool, "agent tool panicked");
             Err(anyhow::anyhow!(
                 "the tool `{}` failed unexpectedly. Continue without it or try again.",
                 request.tool
