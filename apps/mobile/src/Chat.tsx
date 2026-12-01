@@ -321,6 +321,9 @@ export function Chat({
         setConversations((previous) => [chat, ...previous]);
       }
       if (turn.signal.aborted) return;
+      // The reply may have been saved, or still be on its way, without this app having heard: a second answer
+      // would put the first on a branch nobody sees.
+      if (prompt === null && !local && await follow(chat, messages.length)) { answered = true; return; }
       const { user, history } = prompt === null ? { user: messages.at(-1)!, history: messages }
         : await api.appendUserMessage(chat.id, selected ? messages : [], prompt);
       stored = true;
