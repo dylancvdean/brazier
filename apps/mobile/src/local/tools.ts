@@ -10,6 +10,9 @@ export const FETCH_MAX_BYTES = 512 * 1024;
 export const FETCH_MAX_CHARS = 3_000;
 const SEARCH_RESULTS = 5;
 const SNIPPET_CHARS = 240;
+/** How long searches are held after DuckDuckGo answers with its bot check and names no wait of its own. */
+export const SEARCH_BACKOFF_MS = 60_000;
+const MAX_REPORTED_WAIT_MS = 3_600_000;
 // Like the host's web tools, requests say who they are from instead of posing as a browser.
 const USER_AGENT = 'Brazier-Mobile (+https://github.com/dylancvdean/brazier; FOSS mobile client; web tools)';
 
@@ -181,7 +184,11 @@ export type ToolFetch = (url: string, init: {
   method?: string; body?: string; headers?: Record<string, string>; signal?: AbortSignal; credentials?: 'omit';
   redirect?: 'manual';
 }) => Promise<FetchResponse>;
-export type ToolEnvironment = { fetch: ToolFetch; now?: () => Date; timeoutMs?: number };
+export type ToolEnvironment = {
+  fetch: ToolFetch; now?: () => Date; timeoutMs?: number;
+  /** When DuckDuckGo last limited this phone: the time searching may resume. Kept between calls. */
+  search?: { blockedUntil: number };
+};
 export type ToolResult = { output: string; is_error: boolean };
 
 /** The response text, read no further than `limit` bytes. */
@@ -292,17 +299,30 @@ async function fetchUrl(args: Record<string, unknown>, environment: ToolEnvironm
 async function webSearch(args: Record<string, unknown>, environment: ToolEnvironment, signal: AbortSignal): Promise<string> {
   const query = typeof args.query === 'string' ? args.query.trim().slice(0, 400) : '';
   if (!query) throw new ToolError('web_search needs a "query".');
-  // DuckDuckGo answers a client it is rate limiting with 202 or 403 and a bot check instead of results.
-  const limited = new ToolError('DuckDuckGo is limiting searches from this network. Try again in a minute.');
+  const now = () => (environment.now?.() ?? new Date()).getTime();
+  // Only search is rate limited, and a limited search says how many seconds to wait; fetch_url never is.
+  const limited = (waitMs: number) => new ToolError(
+    `web search is rate limited: DuckDuckGo is limiting searches from this network. Wait ${
+      Math.max(1, Math.ceil(Math.min(waitMs, MAX_REPORTED_WAIT_MS) / 1000))} seconds before searching again. ` +
+    'Fetching a URL you already know with fetch_url is not rate limited and still works.');
+  // While a block lasts, another search would only deepen it, so none is sent.
+  const held = (environment.search?.blockedUntil ?? 0) - now();
+  if (held > 0) throw limited(held);
+  const block = (response: FetchResponse) => {
+    const seconds = Number((response.headers.get('retry-after') ?? '').trim());
+    const waitMs = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : SEARCH_BACKOFF_MS;
+    return Object.assign(limited(waitMs), { waitMs });
+  };
   const ask = (endpoint: string) => request(environment, signal, endpoint, {
     method: 'POST', body: `q=${encodeURIComponent(query)}&b=&kp=-1`,
     headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'text/html,application/xhtml+xml' },
   }, async (response) => {
-    if (response.status === 202 || response.status === 403) throw limited;
+    // DuckDuckGo answers a client it is rate limiting with 202, 403 or 429 and a bot check instead of results.
+    if (response.status === 202 || response.status === 403 || response.status === 429) throw block(response);
     if (!response.ok) throw new ToolError(`HTTP ${response.status} from DuckDuckGo.`);
     const { text } = await limitedText(response, FETCH_MAX_BYTES);
     const parsed = parseSearchResults(text);
-    if (!parsed.length && /anomaly|challenge|captcha|Just a moment/i.test(text)) throw limited;
+    if (!parsed.length && /anomaly|challenge|captcha|Just a moment/i.test(text)) throw block(response);
     return parsed;
   });
   // The lite endpoint is limited separately, so it is tried when the first one gives nothing.
@@ -310,7 +330,13 @@ async function webSearch(args: Record<string, unknown>, environment: ToolEnviron
     if (signal.aborted) throw cause;
     return null;
   });
-  if (!results?.length) results = await ask('https://lite.duckduckgo.com/lite/');
+  if (!results?.length) {
+    results = await ask('https://lite.duckduckgo.com/lite/').catch((cause: unknown) => {
+      const waitMs = (cause as { waitMs?: unknown })?.waitMs;
+      if (typeof waitMs === 'number' && environment.search) environment.search.blockedUntil = now() + waitMs;
+      throw cause;
+    });
+  }
   if (!results.length) return `No results for "${query}".`;
   return results.map((result, index) =>
     `${index + 1}. ${result.title}\n${result.url}${result.snippet ? `\n${result.snippet}` : ''}`).join('\n\n');
