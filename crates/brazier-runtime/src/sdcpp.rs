@@ -711,6 +711,13 @@ pub fn video_conditioning(manifest: &SdcppManifest) -> VideoConditioning {
     }
 }
 
+/// The conditioning an installed video model offers, by model id. `None` for
+/// anything that is not an installed video model.
+pub fn model_video_conditioning(data_dir: &Path, model_id: &str) -> Option<VideoConditioning> {
+    let (_, manifest) = resolve_manifest(data_dir, model_id).ok()?;
+    (manifest.modality == Modality::Video).then(|| video_conditioning(&manifest))
+}
+
 /// Whether a model accepts an init image, from its installed manifest.
 pub fn supports_init_image(data_dir: &Path, model_id: &str) -> bool {
     resolve_manifest(data_dir, model_id)
@@ -3014,6 +3021,30 @@ mod tests {
             ref_audios: paths.into_iter().map(PathBuf::from).collect(),
             ref_audio_blobs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_installed_video_model_reports_its_conditioning_by_id() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = Modality::Video.root(data.path()).join("acme/frames");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            manifest_file_path(&dir),
+            serde_json::to_vec(&fl2va_manifest()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            model_video_conditioning(data.path(), "sdcpp-video:acme/frames"),
+            Some(VideoConditioning::FirstLastFrame)
+        );
+        assert_eq!(
+            model_video_conditioning(data.path(), "sdcpp-video:acme/missing"),
+            None
+        );
+        assert_eq!(
+            model_video_conditioning(data.path(), "gguf:acme/chat"),
+            None
+        );
     }
 
     #[test]

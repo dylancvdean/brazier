@@ -7012,6 +7012,9 @@ async fn list_models(State(state): State<AppState>) -> ApiResult<Json<Value>> {
         .map(|model| {
             let projectors =
                 models_store::projectors_for_model(&state.data_dir, &model.id, &extra_paths);
+            // Lets a client without management access (a paired phone) offer the right image inputs.
+            let conditioning = sdcpp::model_video_conditioning(&state.data_dir, &model.id)
+                .map(video_conditioning_name);
             json!({
                 "id": model.id,
                 "object": "model",
@@ -7023,6 +7026,7 @@ async fn list_models(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                 "library_label": model.library_label,
                 "repo_id": models_store::managed_repo_id(&model.id),
                 "projectors": projectors,
+                "conditioning": conditioning,
             })
         })
         .collect::<Vec<_>>();
@@ -7727,6 +7731,15 @@ async fn sdcpp_catalog(State(state): State<AppState>) -> ApiResult<Json<Value>> 
     Ok(Json(json!({ "data": data })))
 }
 
+fn video_conditioning_name(conditioning: sdcpp::VideoConditioning) -> &'static str {
+    match conditioning {
+        sdcpp::VideoConditioning::None => "text",
+        sdcpp::VideoConditioning::InitImage => "init_image",
+        sdcpp::VideoConditioning::FirstLastFrame => "first_last_frame",
+        sdcpp::VideoConditioning::References => "references",
+    }
+}
+
 fn bundle_json(
     bundle: &sdcpp_catalog::Bundle,
     origin: sdcpp_catalog::Origin,
@@ -7740,15 +7753,9 @@ fn bundle_json(
             "summary": requirement.summary,
         })
     });
-    let conditioning =
-        bundle
-            .installed_conditioning(data_dir)
-            .map(|conditioning| match conditioning {
-                sdcpp::VideoConditioning::None => "text",
-                sdcpp::VideoConditioning::InitImage => "init_image",
-                sdcpp::VideoConditioning::FirstLastFrame => "first_last_frame",
-                sdcpp::VideoConditioning::References => "references",
-            });
+    let conditioning = bundle
+        .installed_conditioning(data_dir)
+        .map(video_conditioning_name);
     json!({
         "id": bundle.id,
         "label": bundle.label,
