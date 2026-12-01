@@ -32,6 +32,8 @@ export function ConfirmDelete({
       aria-label={armed ? `Confirm: ${label}` : label}
       onBlur={() => setArmed(false)}
       onKeyDown={(event) => {
+        // A held key must not arm and then confirm by auto-repeat.
+        if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
         if (event.key === 'Escape' && armed) {
           event.stopPropagation()
           setArmed(false)
