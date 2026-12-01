@@ -1,17 +1,21 @@
-import { modelChoices, type ModelChoice, type RepoFile, type RuntimeId } from './huggingface.ts';
-import { IMAGE_WORKING, memoryBudget, memoryNeeded, type DeviceMemory } from './memory.ts';
+import { modelChoices, type ModelChoice, type RepoFile, type RuntimeId, type VideoFamily } from './huggingface.ts';
+import { IMAGE_WORKING, memoryBudget, memoryNeeded, VIDEO_WORKING, type DeviceMemory } from './memory.ts';
 import { modelId } from './models.ts';
 
 /**
  * A model the app suggests. `entry` is the file to download, or '' for a whole MLX repository. `size` is the
  * download in bytes. `rank` orders models of one kind by how good their answers or images are; it is a
  * judgement, higher is better. `scripts/verify-catalogue.ts` checks every entry against Hugging Face.
+ *
+ * A video model is several files, some from other repositories (`parts`, each with its size): `size` is then
+ * the whole download, and `peak` the bytes of the weights in memory together, since its stages load in turn.
  */
 export type CatalogueEntry = {
-  id: string; kind: 'chat' | 'image'; runtime: Exclude<RuntimeId, 'apple'>; slug: string; entry: string;
+  id: string; kind: 'chat' | 'image' | 'video'; runtime: Exclude<RuntimeId, 'apple'>; slug: string; entry: string;
   name: string; detail: string; description: string; size: number; rank: number;
   /** The licence's name when it is not an open one; `scripts/verify-catalogue.ts` checks it against the model card. */
   terms?: string;
+  video?: VideoFamily; parts?: readonly Required<RepoFile>[]; peak?: number;
 };
 
 // Families published under terms that limit use. Everything else in the catalogue is Apache 2.0 or MIT.
@@ -36,6 +40,13 @@ const mlx = (id: string, slug: string, name: string, parameters: string, size: n
 });
 const image = (id: string, slug: string, entry: string, name: string, detail: string, size: number, rank: number,
   description: string): CatalogueEntry => ({ id, kind: 'image', runtime: 'sd.cpp', slug, entry, name, detail, size, rank, description, terms: terms(slug) });
+const part = (slug: string, path: string, size: number): Required<RepoFile> => ({ slug, path, size });
+// `terms` is the most limiting licence among the files.
+const video = (id: string, family: VideoFamily, slug: string, entry: string, own: number, parts: Required<RepoFile>[], peak: number,
+  name: string, detail: string, rank: number, licence: string | undefined, description: string): CatalogueEntry => ({
+  id, kind: 'video', runtime: 'sd.cpp', video: family, slug, entry, parts, peak, name, detail, rank, description, terms: licence,
+  size: parts.reduce((total, file) => total + file.size, own),
+});
 
 /** To add a model: add a line here, then run `pnpm --filter @brazier/mobile catalogue:verify`. */
 export const catalogue: readonly CatalogueEntry[] = [
@@ -93,6 +104,18 @@ export const catalogue: readonly CatalogueEntry[] = [
     'Fastest: a usable image in a few steps. Best first choice on a phone.'),
   image('sd-1.5', 'second-state/stable-diffusion-v1-5-GGUF', 'stable-diffusion-v1-5-pruned-emaonly-Q8_0.gguf', 'Stable Diffusion 1.5',
     '512×512  ·  20 steps', 1_763_578_176, 40, 'The classic general-purpose model and the smaller download; follows negative prompts, but takes several times longer.'),
+
+  // `peak`: the denoiser with the motion module (1398.81 + 800.63 MiB as stable-diffusion.cpp loads them).
+  video('animatediff-sd15', 'animatediff', 'conrevo/AnimateDiff-A1111', 'motion_module/mm_sd15_v3.safetensors', 836_618_008,
+    [part('second-state/stable-diffusion-v1-5-GGUF', 'stable-diffusion-v1-5-pruned-emaonly-Q8_0.gguf', 1_763_578_176)], 2_306_281_000,
+    'AnimateDiff (SD 1.5)', '384×384  ·  16 frames  ·  20 steps', 60, 'CreativeML OpenRAIL-M',
+    'Stable Diffusion 1.5 with a motion module: a two-second looping clip. The quicker of the two video models.'),
+  // `peak`: the text encoder, the largest of the three stages (2720 MiB loaded).
+  video('wan2.1-t2v-1.3b', 'wan', 'samuelchristlie/Wan2.1-T2V-1.3B-GGUF', 'Wan2.1-T2V-1.3B-Q4_0.gguf', 865_581_280,
+    [part('city96/umt5-xxl-encoder-gguf', 'umt5-xxl-encoder-Q3_K_S.gguf', 2_858_489_696),
+      part('Comfy-Org/Wan-2.1', 'split_files/vae/wan_2.1_vae.safetensors', 253_815_318)], 2_852_127_000,
+    'Wan 2.1 T2V 1.3B', '384×384  ·  17 frames  ·  20 steps', 40, undefined,
+    'A model made for video: better motion and prompt following, but a larger download and much slower.'),
 ];
 
 /** `tight` loads but leaves little room; `unknown` when the device does not say how much memory it has. */
@@ -112,9 +135,17 @@ export function memoryFit(size: number, memory: DeviceMemory, context?: number |
 }
 
 /** The working memory to assume for a download that is not on the device yet. */
-export const choiceContext = (runtime: RuntimeId): number | undefined => runtime === 'sd.cpp' ? IMAGE_WORKING : undefined;
+export const choiceContext = (runtime: RuntimeId, video = false): number | undefined =>
+  runtime !== 'sd.cpp' ? undefined : video ? VIDEO_WORKING : IMAGE_WORKING;
 
-export type DeviceFacts = { runtimes: readonly RuntimeId[]; memory: DeviceMemory; free: number; installed?: readonly string[] };
+/** How a download sits in this device's memory: by its largest stage when its stages load in turn. */
+export const choiceFit = (choice: Pick<ModelChoice, 'runtime' | 'size' | 'video' | 'peak'>, memory: DeviceMemory): Fit =>
+  memoryFit(choice.peak ?? choice.size, memory, choiceContext(choice.runtime, !!choice.video));
+
+/** `video`: whether this build can make videos; without it video models are not offered. */
+export type DeviceFacts = {
+  runtimes: readonly RuntimeId[]; memory: DeviceMemory; free: number; installed?: readonly string[]; video?: boolean;
+};
 export type Recommendation = { entry: CatalogueEntry; modelId: string; fit: Fit; space: boolean; installed: boolean; best: boolean };
 
 /**
@@ -123,18 +154,18 @@ export type Recommendation = { entry: CatalogueEntry; modelId: string; fit: Fit;
  * kind is the best pick: the highest ranked that fits with room to spare and that there is storage for.
  */
 export function recommend(entries: readonly CatalogueEntry[], device: DeviceFacts): Recommendation[] {
-  const all = entries.filter(({ runtime }) => device.runtimes.includes(runtime)).map((entry): Recommendation => {
+  const all = entries.filter(({ runtime, kind }) => device.runtimes.includes(runtime) && (kind !== 'video' || device.video)).map((entry): Recommendation => {
     const id = modelId(entry.slug, entry);
     const installed = device.installed?.includes(id) ?? false;
     return {
       entry, modelId: id, installed, best: false,
-      fit: memoryFit(entry.size, device.memory, choiceContext(entry.runtime)), space: installed || entry.size <= device.free,
+      fit: choiceFit(entry, device.memory), space: installed || entry.size <= device.free,
     };
   });
   const usable = (item: Recommendation) => item.fit !== 'too-large';
   const order = (a: Recommendation, b: Recommendation) => Number(usable(b)) - Number(usable(a)) ||
     (usable(a) ? b.entry.rank - a.entry.rank : a.entry.size - b.entry.size);
-  for (const kind of ['chat', 'image'] as const) {
+  for (const kind of ['chat', 'image', 'video'] as const) {
     const candidates = all.filter((item) => item.entry.kind === kind && usable(item) && item.space).sort(order);
     const best = candidates.find((item) => item.fit === 'fits') ??
       candidates.find((item) => item.fit === 'unknown' && item.entry.size <= UNKNOWN_BEST) ??
@@ -146,6 +177,15 @@ export function recommend(entries: readonly CatalogueEntry[], device: DeviceFact
 
 /** The catalogue entry among a repository's files, with the sizes Hugging Face reports now. */
 export function catalogueChoice(entry: CatalogueEntry, files: readonly RepoFile[]): ModelChoice | null {
+  if (entry.video) {
+    const own = files.find(({ path }) => path === entry.entry);
+    if (!own) return null;
+    const all = [own, ...entry.parts ?? []];
+    return {
+      runtime: entry.runtime, entry: entry.entry, name: entry.name, files: all, video: entry.video, peak: entry.peak,
+      size: all.reduce((total, file) => total + file.size, 0),
+    };
+  }
   return modelChoices(files, [entry.runtime], entry.kind === 'image')
     .find((choice) => choice.runtime === entry.runtime && choice.entry === entry.entry) ?? null;
 }
@@ -163,8 +203,7 @@ export function quantisation(name: string): string | null {
  * the largest smaller file that does. Null when nothing fits or the repository has no Q4_K_M to measure against.
  */
 export function suggestedChoice(choices: readonly ModelChoice[], memory: DeviceMemory, free: number): ModelChoice | null {
-  const fits = (choice: ModelChoice) => choice.size <= free &&
-    memoryFit(choice.size, memory, choiceContext(choice.runtime)) !== 'too-large';
+  const fits = (choice: ModelChoice) => choice.size <= free && choiceFit(choice, memory) !== 'too-large';
   const sized = choices.filter((choice) => choice.size > 0);
   if (sized.length === 1) return fits(sized[0]) ? sized[0] : null;
   const usual = sized.filter((choice) => quantisation(choice.name) === 'Q4_K_M').sort((a, b) => a.size - b.size)[0];

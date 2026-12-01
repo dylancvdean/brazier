@@ -3,7 +3,7 @@ import { NativeEventEmitter, NativeModules, Platform, type NativeModule } from '
 import { answerDelta, type ChatTurn, type Runtime } from './engine.ts';
 import { CONTEXT_TOKENS, contextBytes } from './memory.ts';
 import { ImageCancelled, type ImageFile, type ImageProgress, type ImageRequest, type ImageRuntime } from './images.ts';
-import type { InstalledModel } from './models.ts';
+import { videoFiles, type InstalledModel } from './models.ts';
 
 /** llama.cpp through llama.rn: GGUF files, Metal on iOS. */
 export function llamaRuntime(modelPath: (model: InstalledModel) => string): Runtime {
@@ -149,27 +149,47 @@ export function mlxRuntime(modelDirectory: (model: InstalledModel) => string): R
 type Sdcpp = NativeModule & {
   load(path: string): Promise<void>;
   generate(request: ImageRequest): Promise<ImageFile>;
+  /** Absent on Android and in builds made before videos were added. */
+  generateVideo?(request: Omit<ImageRequest, 'video'> & {
+    family: string; model: string; motion?: string; text?: string; vae?: string; frames: number; fps: number;
+  }): Promise<ImageFile>;
   cancel(): void;
   unload(): Promise<void>;
 };
 
 /**
- * stable-diffusion.cpp, linked into the app (modules/brazier-sdcpp): single-file image checkpoints, Metal on
- * iPhones with an A14 or newer and the CPU elsewhere. Absent in builds made before the module was added.
+ * stable-diffusion.cpp, linked into the app (modules/brazier-sdcpp): single-file image checkpoints and, on
+ * iOS, video models of several files. Metal on iPhones with an A14 or newer and the CPU elsewhere. Absent in
+ * builds made before the module was added. `modelPath` is where a file of a model is on this device.
  */
-export function sdcppRuntime(modelPath: (model: InstalledModel) => string): ImageRuntime {
+export function sdcppRuntime(modelPath: (model: InstalledModel, file: string) => string): ImageRuntime {
   const native = NativeModules.BrazierSdcpp as Sdcpp | undefined;
+  // A video model's files are opened by each run, stage by stage, so loading one only notes where they are.
+  let video: { family: string; model: string; motion?: string; text?: string; vae?: string } | null = null;
   return {
     id: 'sd.cpp',
     available: async () => !!native,
-    load: async (model) => { await native!.load(modelPath(model)); },
+    video: async () => typeof native?.generateVideo === 'function',
+    async load(model) {
+      video = null;
+      if (!model.video) return native!.load(modelPath(model, model.entry));
+      const files = videoFiles(model);
+      if (!files) throw new Error('This video model is missing files. Delete it and download it again.');
+      video = {
+        family: model.video,
+        ...Object.fromEntries(Object.entries(files).map(([role, file]) => [role, modelPath(model, file)])) as typeof files,
+      };
+    },
     async generate(request, signal, onProgress) {
       const events = new NativeEventEmitter(native!).addListener('BrazierSdcppProgress',
         (event: ImageProgress) => { if (!signal.aborted) onProgress(event); });
       const stop = () => native!.cancel();
       signal.addEventListener('abort', stop, { once: true });
       try {
-        return await native!.generate(request);
+        if (!request.video) return await native!.generate(request);
+        if (!video || !native!.generateVideo) throw new Error('No video model is loaded.');
+        const { video: clip, ...rest } = request;
+        return await native!.generateVideo({ ...rest, ...clip, ...video });
       } catch (cause) {
         if ((cause as { code?: string })?.code === 'cancelled') throw new ImageCancelled();
         if (signal.aborted) throw new ImageCancelled(true);
@@ -179,6 +199,6 @@ export function sdcppRuntime(modelPath: (model: InstalledModel) => string): Imag
         events.remove();
       }
     },
-    unload: async () => { await native?.unload(); },
+    unload: async () => { video = null; await native?.unload(); },
   };
 }

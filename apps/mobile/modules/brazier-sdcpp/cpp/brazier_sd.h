@@ -7,6 +7,7 @@
 #include <vector>
 
 struct sd_ctx_t;
+struct sd_dgl_ctx_t;
 struct sd_opt;
 
 namespace brazier {
@@ -47,6 +48,53 @@ private:
     bool open(sd_opt* options, const std::string& model_path, bool gpu, int threads, std::string& error);
     std::mutex cancel_mutex_;
     sd_ctx_t* ctx_ = nullptr;
+    Progress progress_;
+};
+
+// A video model is several files: `model` is the Stable Diffusion checkpoint (AnimateDiff)
+// or the Wan denoiser, `motion` the AnimateDiff motion module, `text` and `vae` Wan's
+// text encoder and decoder.
+struct VideoRequest {
+    std::string family;  // "animatediff" or "wan"
+    std::string model;
+    std::string motion;
+    std::string text;
+    std::string vae;
+    std::string prompt;
+    std::string negative;
+    int width = 384;
+    int height = 384;
+    int frames = 16;
+    int fps = 8;
+    int steps = 20;
+    double cfg = 7;
+    int64_t seed = -1;  // negative picks a random seed
+};
+
+// Frames one after another, each row-major interleaved RGB.
+struct Video {
+    int width = 0;
+    int height = 0;
+    int frames = 0;
+    int fps = 0;
+    std::vector<uint8_t> pixels;
+};
+
+// The program stable-diffusion.cpp runs for `request`; exposed for tests.
+std::string video_program(const VideoRequest& request, bool gpu);
+
+// Videos load their models for one run and release each as soon as its stage is done,
+// so nothing stays loaded between runs. generate must not overlap itself; cancel may be
+// called from any thread.
+class VideoEngine {
+public:
+    Outcome generate(const VideoRequest& request, bool gpu, int threads, const Progress& progress, Video& video,
+                     std::string& error);
+    void cancel();
+
+private:
+    std::mutex cancel_mutex_;
+    sd_dgl_ctx_t* ctx_ = nullptr;
     Progress progress_;
 };
 

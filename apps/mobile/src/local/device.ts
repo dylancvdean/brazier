@@ -10,7 +10,7 @@ import { imageEngine } from './images.ts';
 import {
   fileUrl, listRepoFiles, modelChoices, parseSlug, readRepoInfo, repoInfo, type ModelChoice, type RepoLicense, type RuntimeId,
 } from './huggingface.ts';
-import { IMAGE_WORKING, memoryWarning, type DeviceMemory } from './memory.ts';
+import { IMAGE_WORKING, memoryWarning, VIDEO_WORKING, type DeviceMemory } from './memory.ts';
 import { addInstalled, installedFrom, modelId, parseInstalled, removeInstalled, type InstalledModel } from './models.ts';
 import { LOCAL_TOOLS, runLocalTool, toolDefinitions, type ToolFetch } from './tools.ts';
 import { loadReport, takeInterruptedLoad, traceLoad, type TraceStore } from './loadTrace.ts';
@@ -142,23 +142,23 @@ const chatEngine = localEngine(runtimes, installedModels, {
   definitions: toolDefinitions,
   run: (name, args, signal) => runLocalTool(name, args, { fetch: fetch as unknown as ToolFetch }, signal),
 });
-const imageRuntime = traced(sdcppRuntime((model) => filePath(new File(modelDirectory(model.id), model.entry))));
+const imageRuntime = traced(sdcppRuntime((model, file) => filePath(new File(modelDirectory(model.id), file))));
 
-// Generated images are kept under their hash, like a host's blobs, so history entries have the same shape.
+// Generated images and videos are kept under their hash, like a host's blobs, so history entries have the same shape.
 const imagesRoot = () => {
   const directory = new Directory(root(), 'images');
   if (!directory.exists) directory.create({ intermediates: true, idempotent: true });
   return directory;
 };
-const imageFile = (sha256: string) => new File(imagesRoot(), blobFileName({ sha256, mime_type: 'image/png' }));
+const imageFile = (sha256: string, mimeType: string) => new File(imagesRoot(), blobFileName({ sha256, mime_type: mimeType }));
 
 let replying = 0;
 const images = imageEngine(imageRuntime, {
   installed: installedModels,
   output: () => filePath(new File(imagesRoot(), `${newId()}.part`)),
-  keep(output, { sha256 }) {
+  keep(output, { sha256 }, mimeType) {
     const written = new File(imagesRoot(), output.slice(output.lastIndexOf('/') + 1));
-    const target = imageFile(sha256);
+    const target = imageFile(sha256, mimeType);
     if (target.exists) written.delete();
     else written.move(target);
   },
@@ -211,7 +211,7 @@ const history = historyStore({
   },
 });
 
-/** The Generate screen for this device: images only, made and kept on the phone. */
+/** The Generate screen for this device: images and videos made and kept on the phone. */
 export const deviceGenerator: Generator = {
   local: true,
   models: images.models,
@@ -219,8 +219,8 @@ export const deviceGenerator: Generator = {
   active: async () => images.active(),
   cancel: async () => images.cancel(),
   async file(blob) {
-    const file = imageFile(blob.sha256);
-    if (!file.exists) throw new Error('This image is no longer on this device.');
+    const file = imageFile(blob.sha256, blob.mime_type);
+    if (!file.exists) throw new Error('This file is no longer on this device.');
     return file.uri;
   },
   history: history.list, addHistory: history.add, removeHistory: history.remove,
@@ -233,8 +233,8 @@ export const deviceMemory = async (): Promise<DeviceMemory> => ({ limit: await a
 const contexts = new Map<string, Promise<number | null>>();
 
 /** The context cache an installed model needs, read from its file once; null when unknown (MLX, unreadable). */
-export function contextMemory(model: Pick<InstalledModel, 'id' | 'runtime' | 'entry'>): Promise<number | null> {
-  if (model.runtime === 'sd.cpp') return Promise.resolve(IMAGE_WORKING);
+export function contextMemory(model: Pick<InstalledModel, 'id' | 'runtime' | 'entry' | 'video'>): Promise<number | null> {
+  if (model.runtime === 'sd.cpp') return Promise.resolve(model.video ? VIDEO_WORKING : IMAGE_WORKING);
   if (model.runtime !== 'llama.cpp') return Promise.resolve(null);
   let known = contexts.get(model.id);
   if (!known) {
@@ -249,7 +249,7 @@ export const deviceBackend: ChatBackend = {
   supportsTools: chatEngine.supportsTools,
   async loadWarning(modelId) {
     const model = (await installedModels()).find(({ id }) => id === modelId);
-    return model ? memoryWarning(model.size, await deviceMemory(), await contextMemory(model)) : null;
+    return model ? memoryWarning(model.peak ?? model.size, await deviceMemory(), await contextMemory(model)) : null;
   },
 };
 
@@ -258,6 +258,9 @@ export const freeSpace = (): number => Paths.availableDiskSpace;
 export async function usableRuntimes(): Promise<RuntimeId[]> {
   return [...(await availableRuntimes(runtimes)).map(({ id }) => id), ...(await imageRuntime.available() ? [imageRuntime.id] : [])];
 }
+
+/** Whether this build can make videos on this device. */
+export const videoAvailable = (): Promise<boolean> => imageRuntime.video();
 
 export async function builtInModels() {
   return (await Promise.all((await availableRuntimes(runtimes)).map((runtime) => runtime.builtIn?.() ?? []))).flat();
@@ -332,12 +335,19 @@ export async function downloadModel(slug: string, choice: ModelChoice): Promise<
       if (cancelled) break;
       const target = new File(partial, file.path);
       if (!target.parentDirectory.exists) target.parentDirectory.create({ intermediates: true, idempotent: true });
-      current = createDownloadResumable(fileUrl(slug, file.path), target.uri, {},
-        ({ totalBytesWritten }) => progress(finished + totalBytesWritten));
-      const result = await current.downloadAsync();
-      if (cancelled) break;
-      if (!result || result.status !== 200) {
-        throw new Error(`Hugging Face returned HTTP ${result?.status ?? 'no response'} for ${file.path}.`);
+      // A file from another repository may be on this device already as a model of its own (Stable Diffusion
+      // 1.5 under AnimateDiff): a copy saves the download.
+      const twin = file.slug ? new File(modelDirectory(modelId(file.slug, { runtime: choice.runtime, entry: file.path })), file.path) : null;
+      if (twin?.exists && twin.size === file.size) {
+        twin.copy(target);
+      } else {
+        current = createDownloadResumable(fileUrl(file.slug ?? slug, file.path), target.uri, {},
+          ({ totalBytesWritten }) => progress(finished + totalBytesWritten));
+        const result = await current.downloadAsync();
+        if (cancelled) break;
+        if (!result || result.status !== 200) {
+          throw new Error(`Hugging Face returned HTTP ${result?.status ?? 'no response'} for ${file.path}.`);
+        }
       }
       finished += file.size;
       progress(finished);

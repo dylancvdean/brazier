@@ -1,9 +1,19 @@
-import type { ModelChoice, RuntimeId } from './huggingface.ts';
+import type { ModelChoice, RuntimeId, VideoFamily } from './huggingface.ts';
 
 /** A model whose files are complete on this device. `entry` is the file to load, or '' for the whole directory. */
 export type InstalledModel = {
   id: string; slug: string; runtime: RuntimeId; name: string; entry: string; files: string[]; size: number;
+  /** A video model: `files` are in the family's order. `peak` as in `ModelChoice`. */
+  video?: VideoFamily; peak?: number;
 };
+
+/** The files of a video model by role. AnimateDiff: motion module, then the Stable Diffusion checkpoint. Wan: denoiser, text encoder, decoder. */
+export function videoFiles(model: Pick<InstalledModel, 'video' | 'files'>): { model: string; motion?: string; text?: string; vae?: string } | null {
+  const [first, second, third] = model.files;
+  if (model.video === 'animatediff' && first && second) return { motion: first, model: second };
+  if (model.video === 'wan' && first && second && third) return { model: first, text: second, vae: third };
+  return null;
+}
 
 const safe = (text: string) => text.replace(/[^A-Za-z0-9._-]/g, '_');
 
@@ -19,6 +29,7 @@ export function installedFrom(slug: string, choice: ModelChoice): InstalledModel
     // Short enough for the model chip; the Models screen shows the repository beside it.
     name: choice.runtime === 'mlx' ? slug.slice(slug.indexOf('/') + 1) : choice.name.replace(/\.(gguf|safetensors)$/i, ''),
     files: choice.files.map(({ path }) => path),
+    ...(choice.video ? { video: choice.video } : {}), ...(choice.peak ? { peak: choice.peak } : {}),
   };
 }
 
@@ -38,6 +49,8 @@ export function parseInstalled(raw: string | null): InstalledModel[] {
     return [{
       id: model.id, slug: model.slug, runtime: model.runtime!, name: model.name, entry: model.entry,
       files: model.files, size: typeof model.size === 'number' ? model.size : 0,
+      ...(model.video === 'animatediff' || model.video === 'wan' ? { video: model.video } : {}),
+      ...(typeof model.peak === 'number' && model.peak > 0 ? { peak: model.peak } : {}),
     }];
   });
 }

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { generateBody, historyEntry, isCancellation, type GenerateBody } from '../media.ts';
-import { ImageCancelled, imageDefaults, imageEngine, imageModelId, type ImageRequest, type ImageRuntime } from './images.ts';
-import type { InstalledModel } from './models.ts';
+import {
+  ImageCancelled, imageDefaults, imageEngine, imageModelId, videoDefaults, videoFrames, videoSizes, type ImageRequest, type ImageRuntime,
+} from './images.ts';
+import { videoFiles, type InstalledModel } from './models.ts';
 
 const model = (id: string, name = id): InstalledModel =>
   ({ id, slug: 'owner/repo', runtime: 'sd.cpp', name, entry: `${name}.gguf`, files: [`${name}.gguf`], size: 2e9 });
@@ -20,6 +22,7 @@ function setup(installed: InstalledModel[] = [model('sd--turbo', 'sd_turbo-q8_0'
   const runtime: ImageRuntime = {
     id: 'sd.cpp',
     available: async () => true,
+    video: async () => true,
     load: async ({ id }) => { log.push(`load ${id}`); },
     async generate(request, signal, onProgress) {
       requests.push(request);
@@ -28,14 +31,14 @@ function setup(installed: InstalledModel[] = [model('sd--turbo', 'sd_turbo-q8_0'
       onProgress({ stage: 'sampling', completed: 2, total: request.steps });
       if (hold) await new Promise<void>((resolve) => { finish = resolve; signal.addEventListener('abort', () => resolve()); });
       if (signal.aborted) throw new ImageCancelled();
-      return { sha256, size: 4096, width: request.width, height: request.height };
+      return { sha256, size: 4096, width: request.width, height: request.height, ...request.video };
     },
     unload: async () => { log.push('unload'); },
   };
   const engine = imageEngine(runtime, {
     installed: async () => installed,
     output: () => '/images/new.part',
-    keep: (output, file) => { log.push(`keep ${output} ${file.sha256.slice(0, 4)}`); },
+    keep: (output, file, mimeType) => { log.push(`keep ${output} ${file.sha256.slice(0, 4)}${mimeType === 'image/png' ? '' : ` ${mimeType}`}`); },
     beforeLoad: async () => { log.push('free chat model'); },
     now: () => clock,
     random: () => 0.5,
@@ -202,4 +205,73 @@ test('the form for this device makes the same request as for a host', () => {
     modality: 'image', modelId: 'sdcpp-image:sd--v15', prompt: ' a lighthouse ', negative: '', width: 512, height: 512,
     steps: '', seed: '', frames: '',
   }), { prompt: 'a lighthouse', model_id: 'sdcpp-image:sd--v15', width: 512, height: 512 });
+});
+
+const animate: InstalledModel = {
+  ...model('sd--animatediff', 'AnimateDiff'), video: 'animatediff', entry: 'motion_module/mm.safetensors',
+  files: ['motion_module/mm.safetensors', 'sd15.gguf'], size: 2.6e9, peak: 2.3e9,
+};
+const wan: InstalledModel = {
+  ...model('sd--wan', 'Wan 2.1'), video: 'wan', entry: 'wan.gguf', files: ['wan.gguf', 'umt5.gguf', 'vae/wan_vae.safetensors'],
+};
+
+test('video models are listed as video models, and only where the build can make videos', async () => {
+  const { engine, runtime } = setup([model('sd--turbo', 'sd_turbo'), animate, wan]);
+  assert.deepEqual((await engine.models()).map(({ id }) => id),
+    ['sdcpp-image:sd--turbo', 'sdcpp-video:sd--animatediff', 'sdcpp-video:sd--wan']);
+  runtime.video = async () => false;
+  assert.deepEqual((await engine.models()).map(({ id }) => id), ['sdcpp-image:sd--turbo']);
+  await assert.rejects(engine.generate(body('sd--wan', { model_id: imageModelId(wan) })), /cannot generate videos/);
+});
+
+test('a video job asks for frames at the model\'s rate and is kept as an MP4', async () => {
+  const { engine, log, requests } = setup([animate, wan]);
+  const result = await engine.generate({ prompt: 'waves', model_id: imageModelId(animate), width: 384, height: 384, seed: 3 });
+  assert.deepEqual(requests[0], {
+    prompt: 'waves', negative: '', width: 384, height: 384, steps: 20, cfg: 7.5, seed: 3, output: '/images/new.part',
+    video: { frames: 16, fps: 8 },
+  });
+  assert.deepEqual(log, ['free chat model', 'unload', 'load sd--animatediff', 'generate', 'keep /images/new.part aaaa video/mp4']);
+  assert.deepEqual(result, {
+    blob: { sha256, mime_type: 'video/mp4', size_bytes: 4096 },
+    metadata: { width: 384, height: 384, steps: 20, seed: 3, frames: 16, fps: 8 }, engine: 'sd.cpp',
+  });
+  // The history lists the frames made, also when the form left them blank or asked for a count the model cannot make.
+  assert.equal(historyEntry('1', 'video', { prompt: 'waves', model_id: imageModelId(animate), width: 384, height: 384 }, result, '').frames, 16);
+  assert.equal(engine.active(), null);
+
+  await engine.generate({ prompt: 'waves', model_id: imageModelId(wan), width: 384, height: 384, video_frames: 24, steps: 8 });
+  assert.deepEqual(requests[1]?.video, { frames: 25, fps: 16 });
+  assert.equal(requests[1]?.steps, 8);
+  assert.equal(requests[1]?.cfg, 6);
+  assert.match(requests[1]?.negative ?? '', /静止/);
+  // A video model is not an image model, and the other way round.
+  await assert.rejects(engine.generate(body('sd--wan')), /not on this device/);
+});
+
+test('a running video job reports itself as one', async () => {
+  const { engine, holdJobs, finish } = setup([wan]);
+  holdJobs();
+  const job = engine.generate({ prompt: 'waves', model_id: imageModelId(wan), width: 384, height: 384 });
+  await tick();
+  assert.equal(engine.active()?.modality, 'video');
+  finish();
+  await job;
+});
+
+test('frame counts are ones the model can make', () => {
+  assert.equal(videoFrames('animatediff', undefined), 16);
+  assert.equal(videoFrames('animatediff', 1), 2);
+  assert.equal(videoFrames('animatediff', 500), 32);
+  assert.equal(videoFrames('wan', undefined), 17);
+  for (const [asked, made] of [[1, 5], [18, 17], [19, 21], [33, 33], [500, 33]] as const) assert.equal(videoFrames('wan', asked), made);
+  assert.equal((videoDefaults('wan').frames - 1) % 4, 0);
+  for (const [width, height] of videoSizes) assert.ok(width % 64 === 0 && height % 64 === 0 && width >= 384 && height >= 384, `${width}x${height}`);
+});
+
+test('a video model\'s files are told apart by their order', () => {
+  assert.deepEqual(videoFiles(animate), { motion: 'motion_module/mm.safetensors', model: 'sd15.gguf' });
+  assert.deepEqual(videoFiles(wan), { model: 'wan.gguf', text: 'umt5.gguf', vae: 'vae/wan_vae.safetensors' });
+  assert.equal(videoFiles({ video: 'wan', files: ['wan.gguf'] }), null);
+  assert.equal(videoFiles(model('sd--turbo')), null);
 });

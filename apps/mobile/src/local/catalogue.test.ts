@@ -4,8 +4,8 @@ import {
   catalogue, catalogueChoice, fitNote, memoryFit, quantisation, recommend, suggestedChoice, type CatalogueEntry,
 } from './catalogue.ts';
 import type { ModelChoice } from './huggingface.ts';
-import { IMAGE_WORKING, memoryBudget, memoryNeeded } from './memory.ts';
-import { modelId } from './models.ts';
+import { IMAGE_WORKING, memoryBudget, memoryNeeded, VIDEO_WORKING } from './memory.ts';
+import { installedFrom, modelId, parseInstalled, videoFiles } from './models.ts';
 
 const GB = 1e9;
 const all = ['llama.cpp', 'mlx', 'sd.cpp'] as const;
@@ -27,8 +27,14 @@ test('catalogue entries are well formed and unique', () => {
     assert.ok(entry.size > 100e6 && entry.size < 8 * GB, entry.id);
     assert.ok(entry.description.length > 20 && entry.description.length <= 120 && !entry.description.includes('\n'), entry.id);
     assert.equal(entry.runtime === 'mlx', entry.entry === '', entry.id);
-    if (entry.runtime !== 'mlx') assert.match(entry.entry, /\.gguf$/, entry.id);
-    assert.equal(entry.kind === 'image', entry.runtime === 'sd.cpp', entry.id);
+    if (entry.runtime !== 'mlx') assert.match(entry.entry, /\.(gguf|safetensors)$/, entry.id);
+    assert.equal(entry.kind !== 'chat', entry.runtime === 'sd.cpp', entry.id);
+    assert.equal(entry.kind === 'video', !!entry.video, entry.id);
+    if (entry.video) {
+      assert.ok(entry.parts?.length && entry.peak && entry.peak < entry.size, entry.id);
+      assert.ok(entry.size > entry.parts.reduce((total, file) => total + file.size, 0), entry.id);
+      for (const file of entry.parts) assert.match(file.slug, /^[\w.-]+\/[\w.-]+$/, entry.id);
+    }
   }
   for (const runtime of all) assert.ok(catalogue.some((entry) => entry.runtime === runtime), runtime);
 });
@@ -136,4 +142,46 @@ test('a fit note puts storage before memory', () => {
   assert.equal(fitNote('tight', true)?.problem, false);
   assert.equal(fitNote('fits', true)?.text, 'Fits this device');
   assert.equal(fitNote('unknown', true), null);
+});
+
+// What his phone reports: the limit iOS gives the app has been seen from 6.00 to 6.44 GB.
+const iphone17 = (limit: number) => ({ runtimes: ['llama.cpp', 'sd.cpp'] as const, memory: { limit: limit * GB, total: 7.49 * GB }, free: 64 * GB, video: true });
+
+test('both video models are offered on an iPhone 17, judged by their largest stage', () => {
+  for (const limit of [6.0, 6.44]) {
+    const videos = recommend(catalogue, iphone17(limit)).filter(({ entry }) => entry.kind === 'video');
+    assert.deepEqual(videos.map(({ entry }) => entry.id), ['animatediff-sd15', 'wan2.1-t2v-1.3b']);
+    for (const item of videos) {
+      // Wan's text encoder leaves little to spare under the lowest limit the phone has reported.
+      assert.equal(item.fit, item.entry.id === 'wan2.1-t2v-1.3b' && limit === 6.0 ? 'tight' : 'fits', `${item.entry.id} at ${limit} GB`);
+      assert.ok(memoryNeeded(item.entry.peak!, VIDEO_WORKING) <= memoryBudget({ limit: limit * GB })!, item.entry.id);
+    }
+    assert.equal(videos[0]!.best, true);
+  }
+  // By the whole download, Wan would not fit: its three stages are never in memory together.
+  const wan = catalogue.find(({ id }) => id === 'wan2.1-t2v-1.3b')!;
+  assert.equal(memoryFit(wan.size, { limit: 6.0 * GB }, VIDEO_WORKING), 'too-large');
+});
+
+test('video models are left out where the build cannot make videos', () => {
+  const offered = recommend(catalogue, { ...iphone17(6.0), video: false });
+  assert.ok(!offered.some(({ entry }) => entry.kind === 'video'));
+  assert.ok(offered.some(({ entry }) => entry.kind === 'image'));
+});
+
+test('a video entry resolves to its own file and the parts from other repositories', () => {
+  const entry = catalogue.find(({ id }) => id === 'animatediff-sd15')!;
+  assert.equal(catalogueChoice(entry, [{ path: 'README.md', size: 10 }]), null);
+  const choice = catalogueChoice(entry, [{ path: entry.entry, size: 900 }])!;
+  assert.deepEqual(choice.files, [{ path: entry.entry, size: 900 }, ...entry.parts!]);
+  assert.equal(choice.size, 900 + entry.parts![0]!.size);
+  assert.equal(choice.files[1]!.slug, 'second-state/stable-diffusion-v1-5-GGUF');
+  const installed = installedFrom(entry.slug, choice);
+  assert.equal(installed.id, modelId(entry.slug, entry));
+  assert.equal(installed.name, 'AnimateDiff (SD 1.5)');
+  assert.deepEqual(videoFiles(installed), { motion: entry.entry, model: entry.parts![0]!.path });
+  // The family and the peak survive the saved list.
+  assert.deepEqual(parseInstalled(JSON.stringify([installed])), [installed]);
+  // It is a different model from the image model whose file it shares.
+  assert.notEqual(installed.id, modelId('second-state/stable-diffusion-v1-5-GGUF', { runtime: 'sd.cpp', entry: entry.parts![0]!.path }));
 });

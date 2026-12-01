@@ -4,7 +4,7 @@ import { DaemonError, type Model } from './api.ts';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
 import { Gallery } from './Gallery.tsx';
 import { whenLabel } from './history.ts';
-import { imageSizes } from './local/images.ts';
+import { imageSizes, videoSizes } from './local/images.ts';
 import {
   entryDetails, generateBody, generationModels, generationProgress, historyEntry, isCancellation,
   modelLabel, sizePresets, type ActiveGeneration, type GenerateForm, type Generator, type HistoryEntry, type Modality,
@@ -29,7 +29,6 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
 }) {
   const styles = useStyles();
   const palette = useTheme();
-  const sizes = api.local ? imageSizes : null;
   const [models, setModels] = useState<Model[] | null>(null);
   const [form, setForm] = useState(() => blank('image'));
   const [history, setHistory] = useState<HistoryEntry[]>([]);
@@ -148,13 +147,16 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   }, [api, running, !!active]);
 
   const choices = generationModels(models ?? [], form.modality);
+  const sizes = !api.local ? sizePresets[form.modality] : form.modality === 'video' ? videoSizes : imageSizes;
+  // This device makes videos only once a video model is on it.
+  const modalities = !api.local || generationModels(models ?? [], 'video').length > 0 || form.modality === 'video';
   const busy = running || !!active;
   busyNow.current = busy;
   const progress = generationProgress(active);
 
   function switchModality(modality: Modality) {
     if (modality === form.modality) return;
-    const [width, height] = sizePresets[modality][0]!;
+    const [width, height] = (!api.local ? sizePresets[modality] : modality === 'video' ? videoSizes : imageSizes)[0]!;
     set({ modality, width, height, modelId: generationModels(models ?? [], modality)[0]?.id ?? '' });
   }
 
@@ -259,7 +261,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       </Pressable>
     </View>
     <ScrollView ref={scroll} style={styles.flex} contentContainerStyle={[styles.panel, keyboard ? { paddingBottom: keyboard } : null]} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
-      {api.local ? null : <View style={styles.segment}>
+      {!modalities ? null : <View style={styles.segment}>
         {(['image', 'video'] as const).map((modality) => <Pressable key={modality} accessibilityRole="button"
           accessibilityState={{ selected: form.modality === modality }} disabled={running}
           style={[styles.segmentItem, form.modality === modality && styles.segmentOn]} onPress={() => switchModality(modality)}>
@@ -269,7 +271,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
         </Pressable>)}
       </View>}
       {models && !choices.length ? <Text style={styles.emptyText}>
-        {api.local ? 'No image model is on this device. Add one in Models from a Hugging Face repository.'
+        {api.local ? `No ${form.modality} model is on this device. Add one in Models${form.modality === 'image' ? ' from a Hugging Face repository' : ''}.`
           : `No ${form.modality} model is installed on ${hostName}. Add one in the desktop app’s Models view.`}
       </Text> : null}
       {models && !choices.length && onOpenModels ? <Action label="Add a model" onPress={onOpenModels} /> : null}
@@ -281,7 +283,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
         placeholder="Negative prompt (optional)" />
       <Text style={styles.label}>Size</Text>
       <View style={styles.row}>
-        {(sizes ?? sizePresets[form.modality]).map(([width, height]) => {
+        {sizes.map(([width, height]) => {
           const on = form.width === width && form.height === height;
           return <Pressable key={`${width}x${height}`} accessibilityRole="button" accessibilityState={{ selected: on }}
             disabled={running} style={[styles.chip, on && { backgroundColor: palette.accentSoft, borderColor: palette.accent }]}
@@ -319,7 +321,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       <Text style={styles.section} onLayout={(event) => { galleryTop.current = event.nativeEvent.layout.y; }}>History</Text>
       <Gallery source={api} history={history} label={label} reuseDisabled={running} onReuse={reuse} onRemove={remove}
         onSearchFocus={(focused) => { searching.current = focused; showSearch(); }}
-        emptyText={api.local ? 'Images you generate here are kept on this phone.'
+        emptyText={api.local ? 'Images and videos you generate here are kept on this phone.'
           : `Images and videos generated on ${hostName} are listed here, whichever device started them.`} />
     </ScrollView>
     <Sheet title={form.modality === 'image' ? 'Image model' : 'Video model'} visible={showModels}

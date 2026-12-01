@@ -27,8 +27,24 @@ for (const entry of catalogue) {
     if (choice.size !== entry.size) { fail(entry.id, `size is ${choice.size}, catalogue says ${entry.size}`); continue; }
     // A repository that states no licence is left to the catalogue's own note.
     const license = parseLicense(entry.slug, info.cardData);
-    if (license && license.restricted !== !!entry.terms) {
-      fail(entry.id, `licence is ${license.name}, catalogue says ${entry.terms ?? 'an open licence'}`); continue;
+    // Files from other repositories: each is there at the stated size, and `terms` covers the most limiting licence.
+    let restricted = !!license?.restricted;
+    let partsOk = true;
+    for (const part of entry.parts ?? []) {
+      const other = await fetch(`https://huggingface.co/api/models/${part.slug}?expand[]=gated&expand[]=private&expand[]=cardData`);
+      const about = other.ok ? await other.json() as { gated?: unknown; private?: unknown; cardData?: unknown } : null;
+      const file = about && !about.gated && !about.private
+        ? (await listRepoFiles(fetch, part.slug)).find(({ path }) => path === part.path) : null;
+      if (!file || file.size !== part.size) {
+        fail(entry.id, `${part.slug} ${part.path}: ${file ? `size is ${file.size}, catalogue says ${part.size}` : 'not there, gated or private'}`);
+        partsOk = false;
+        break;
+      }
+      restricted ||= !!parseLicense(part.slug, about!.cardData)?.restricted;
+    }
+    if (!partsOk) continue;
+    if ((license || entry.parts?.length) && restricted !== !!entry.terms) {
+      fail(entry.id, `licence is ${restricted ? 'not an open one' : 'open'}, catalogue says ${entry.terms ?? 'an open licence'}`); continue;
     }
     const architecture = info.gguf?.architecture;
     if (entry.runtime === 'llama.cpp' && architectures && (!architecture || !architectures.has(architecture))) {
