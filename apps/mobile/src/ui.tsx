@@ -6,7 +6,7 @@ import {
 import { keyboardInset } from './navigation.ts';
 import { useTheme, type Palette } from './theme.ts';
 
-export const errorText = (error: unknown) => error instanceof Error ? error.message : 'Something went wrong.';
+export { errorText } from './errors.ts';
 
 /** Dragging a list puts the keyboard away; on iOS it follows the finger. */
 export const dragDismiss = Platform.OS === 'ios' ? 'interactive' : 'on-drag';

@@ -63,6 +63,7 @@ import { ReasoningDisclosure } from './ReasoningDisclosure'
 import { ToolsMenu } from './ToolsMenu'
 import { agentHostProfile, daemonPathLabel, useConnectionProfile } from '../connectionProfile'
 import { assertDaemonMutationAllowed } from '../daemonAvailability'
+import { errorText } from '../errorText'
 
 /**
  * What the shared composer needs to drive a run. Agent mode has no input of its
@@ -215,10 +216,6 @@ function reviewNoteFor(event: Extract<AgentEvent, { type: 'approval-reviewed' }>
     return event.reason ? `Approved for you: ${event.reason}` : 'Approved for you'
   }
   return event.reason ?? 'Needs your approval'
-}
-
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause)
 }
 
 function shortPath(path: string | null | undefined): string {
@@ -1930,7 +1927,7 @@ export function AgentMode(props: Props): React.JSX.Element {
   // Keep the shared composer in step with what the agent can currently do.
   const { onComposerChange, onSidebarChange } = props
   const blockedReason = !props.modelId
-    ? 'Pick a model in the top bar'
+    ? 'Choose a model in the top bar'
     : !workspace
       ? 'Choose a workspace folder…'
       : ''

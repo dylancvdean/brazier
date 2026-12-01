@@ -91,7 +91,7 @@ describe('connection profile URLs', () => {
       ? Response.json({ boot_id: address === active + probePath ? 'active-daemon' : remoteBootId })
       : new Response(null, { status: 404 }))
 
-    await expect(verifyPairingOrigin(active, advertised, probe)).rejects.toThrow('different daemon')
+    await expect(verifyPairingOrigin(active, advertised, probe)).rejects.toThrow('different host')
     remoteBootId = 'active-daemon'
     await expect(verifyPairingOrigin(active, advertised, probe)).resolves.toEqual({ previewReachable: true })
     expect(probe.mock.calls.map(([address]) => address)).toEqual([
@@ -120,7 +120,7 @@ describe('connection profile URLs', () => {
       expect(new Headers(init?.headers).has('authorization')).toBe(false)
     }
     remoteBootId = 'another-daemon'
-    await expect(verifyPairingOrigin(active, advertised, probe)).rejects.toThrow('different daemon')
+    await expect(verifyPairingOrigin(active, advertised, probe)).rejects.toThrow('different host')
   })
 
   it('verifies stable instance identities without requiring a public boot ID', async () => {
@@ -133,9 +133,9 @@ describe('connection profile URLs', () => {
 
     await expect(verifyPairingOrigin(active, advertised, probe)).resolves.toEqual({ previewReachable: true })
     remoteIdentity = { instance_id: 'daemon-b' }
-    await expect(verifyPairingOrigin(active, advertised, probe)).rejects.toThrow('different daemon')
+    await expect(verifyPairingOrigin(active, advertised, probe)).rejects.toThrow('different host')
     remoteIdentity = { boot_id: 'daemon-a' }
-    await expect(verifyPairingOrigin(active, advertised, probe)).rejects.toThrow('different daemon')
+    await expect(verifyPairingOrigin(active, advertised, probe)).rejects.toThrow('different host')
   })
 
   it.each([403, 500])('does not downgrade origin verification after probe status %i', async (status) => {
@@ -172,7 +172,7 @@ describe('connection profile URLs', () => {
     })
 
     await expect(verifyPairingOrigin(active, advertised, probe)).rejects.toThrow(
-      'The pairing preview route is not reachable. Check the daemon version and proxy configuration.'
+      'The pairing preview route is not reachable. Check the host version and proxy configuration.'
     )
   })
 
@@ -198,7 +198,7 @@ describe('connection profile URLs', () => {
     expect(probe.mock.calls.map(([url]) => String(url)).filter((url) => url.endsWith('/health')))
       .toEqual([advertised + '/health', active + '/health'])
     advertisedBootId = 'other-boot'
-    await expect(verifyPairingOrigin(active, advertised, probe)).rejects.toThrow('different daemon')
+    await expect(verifyPairingOrigin(active, advertised, probe)).rejects.toThrow('different host')
   })
 
   it('normalizes an HTTP(S) origin and rejects ambiguous or credential-bearing URLs', () => {
@@ -321,7 +321,7 @@ describe('one-time remote pairing', () => {
         pairingId: 'pairing-1',
         code: 'SECRET-CODE'
       })
-    ).rejects.toThrow('Incompatible daemon management API')
+    ).rejects.toThrow('Incompatible host management API')
     expect(store.list().find((profile) => profile.kind === 'remote')).toMatchObject({
       apiKey: 'do-not-lose-me'
     })
@@ -552,10 +552,10 @@ describe('daemon compatibility handshake', () => {
       'rejected this API key'
     )
     await expect(fetchDaemonInfo('https://gpu.example', null, { fetch: wrongProduct })).rejects.toThrow(
-      'not a Brazier daemon'
+      'not a Brazier host'
     )
     await expect(fetchDaemonInfo('https://gpu.example', null, { fetch: wrongApi })).rejects.toThrow(
-      'Incompatible daemon management API'
+      'Incompatible host management API'
     )
   })
 
@@ -612,8 +612,8 @@ describe('connection profile lifecycle and switching', () => {
     expect(view).not.toHaveProperty('apiKey')
 
     const moved = { id: remote.id, name: 'Lab', baseUrl: 'https://new.example' }
-    await expect(manager.test(moved)).rejects.toThrow('new daemon address')
-    await expect(manager.upsert(moved)).rejects.toThrow('new daemon address')
+    await expect(manager.test(moved)).rejects.toThrow('new host address')
+    await expect(manager.upsert(moved)).rejects.toThrow('new host address')
     expect(calls).toHaveLength(0)
 
     await manager.test({ id: remote.id, name: 'Lab', baseUrl: 'https://lab.example' })

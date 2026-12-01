@@ -288,10 +288,10 @@ function Shell({ preferences, onPreferences }: {
         ? <Action label="Pair again" onPress={() => setView('pairing')} />
         : <Action label="Retry connection" onPress={() => setRevision((value) => value + 1)} />}
       <Action label="Hosts and settings" quiet onPress={() => setView('settings')} />
-      <Action label="Forget this host" danger onPress={() => Alert.alert(
-        `Forget ${name}?`, 'This device forgets the host. Revoke the device on the host to end its access.',
+      <Action label="Remove this host" danger onPress={() => Alert.alert(
+        `Remove ${name}?`, 'This device forgets the host. Revoke the device on the host to end its access.',
         [{ text: 'Cancel', style: 'cancel' },
-          { text: 'Forget', style: 'destructive', onPress: () => void remove(hostId(credential)) }],
+          { text: 'Remove', style: 'destructive', onPress: () => void remove(hostId(credential)) }],
       )} />
     </ScrollView>;
   }

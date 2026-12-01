@@ -17,6 +17,7 @@ import {
   usesIntegratedGpuVulkanDefaults
 } from '../runtime-defaults'
 import { ModelSettingsFields, emptyProfile } from './ModelSettingsFields'
+import { errorText } from '../errorText'
 
 type InferenceMenuProps = {
   settings: RuntimeSettings | null
@@ -339,7 +340,7 @@ export function InferenceMenu({
         // them into the resident model even though saving per-model overrides failed.
         void Promise.resolve(onApply(draft, { skipReload: false })).catch(() => undefined)
       }
-      setProfileError(cause instanceof Error ? cause.message : String(cause))
+      setProfileError(errorText(cause))
     }
   }
 
@@ -366,7 +367,7 @@ export function InferenceMenu({
         {!draft ? (
           <div className="popover-empty">
             <LoaderCircle className="spin" size={16} />
-            Waiting for the daemon…
+            Waiting for Brazier to start…
           </div>
         ) : (
           <>

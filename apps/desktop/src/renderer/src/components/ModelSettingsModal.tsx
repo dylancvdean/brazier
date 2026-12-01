@@ -33,6 +33,7 @@ import {
   type InheritedDefaults
 } from './ModelSettingsFields'
 import { useDialogOverlay } from '../hooks/useDialogOverlay'
+import { errorText } from '../errorText'
 
 type Props = {
   model: LocalModel
@@ -52,10 +53,6 @@ const KIND_BLURB: Record<ModelKind, string> = {
   video: 'Defaults for every clip this model renders, here and from tool calls.',
   transcription: 'Applied whenever this model transcribes speech.',
   voice: 'Applied when a realtime voice session starts with this model.'
-}
-
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause)
 }
 
 export function ModelSettingsModal(props: Props): React.JSX.Element {

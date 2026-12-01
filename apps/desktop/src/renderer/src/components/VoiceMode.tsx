@@ -29,6 +29,7 @@ import {
 import { VoiceSessionConfig } from './VoiceSessionConfig'
 import type { ManageSection } from './ManagePanel'
 import { Markdown } from './Markdown'
+import { errorText } from '../errorText'
 
 type Props = {
   models: LocalModel[]
@@ -66,10 +67,6 @@ type Props = {
 const ASR_LABELS: Record<string, string> = {
   'whisper.cpp': 'Whisper',
   'streaming-asr': 'Nemotron streaming'
-}
-
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause)
 }
 
 /**
@@ -740,6 +737,7 @@ export function VoiceMode(props: Props): React.JSX.Element {
               type="button"
               className="primary voice-start"
               disabled={starting || blocked}
+              title={starting ? 'Starting…' : blocked ? blockedReason : undefined}
               onClick={() => {
                 primeVoiceAudio()
                 void guard(() => session.startVoice())

@@ -1,7 +1,8 @@
-import { Monitor, Search, Trash2 } from 'lucide-react'
+import { Monitor, Search } from 'lucide-react'
 import { useMemo, useState } from 'react'
 
 import type { ComputerSidebarControls } from './ComputerMode'
+import { ConfirmDelete } from './ConfirmDelete'
 
 type Props = {
   controls: ComputerSidebarControls | null
@@ -71,14 +72,11 @@ export function ComputerSessionSidebar({ controls }: Props): React.JSX.Element {
                 {entry.running ? ' · Running' : ''} · {entry.updated_at.slice(0, 10)}
               </span>
             </button>
-            <button
-              type="button"
+            <ConfirmDelete
               className="computer-session-delete"
-              title="Delete this session"
-              onClick={() => controls.remove(entry.id)}
-            >
-              <Trash2 size={13} />
-            </button>
+              label="Delete this session"
+              onConfirm={() => controls.remove(entry.id)}
+            />
           </div>
         ))}
       </div>
