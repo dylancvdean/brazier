@@ -8783,6 +8783,23 @@ async fn settle_memory_turn(
     Ok(())
 }
 
+/// A turn that waited for the GPU starts under the user's memory setting as
+/// it is now, not as it was when the turn was queued.
+async fn recheck_memory_turn(state: &AppState, user_id: &str, request: &mut ChatCompletionRequest) {
+    if request.brazier_memory.is_none() {
+        return;
+    }
+    let enabled = state
+        .db
+        .user(user_id)
+        .preference(MEMORY_PREFERENCE_KEY)
+        .await
+        .is_ok_and(|preference| memory_enabled(preference.as_ref()));
+    if !enabled {
+        request.brazier_memory = None;
+    }
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -8809,6 +8826,7 @@ async fn chat_completions(
 
     if !request.stream {
         let _turn = state.gpu_queue.enter(&auth.user_id).await;
+        recheck_memory_turn(&state, &auth.user_id, &mut request).await;
         let generation = state
             .runtime
             .generate(&request)
@@ -9159,7 +9177,7 @@ const QUEUED_MESSAGE: &str = "Waiting for another user's request to finish on th
 async fn queued_stream(
     state: &AppState,
     user_id: &str,
-    request: ChatCompletionRequest,
+    mut request: ChatCompletionRequest,
 ) -> ApiResult<mpsc::Receiver<anyhow::Result<StreamEvent>>> {
     let (tx, rx) = mpsc::channel(64);
     let (state, user_id) = (state.clone(), user_id.to_owned());
@@ -9207,6 +9225,7 @@ async fn queued_stream(
                         () = tokio::time::sleep(QUEUE_NOTICE_INTERVAL) => {}
                     }
                 };
+                recheck_memory_turn(&state, &user_id, &mut request).await;
                 match state.runtime.generate_stream(&request).await {
                     Ok(source) => forward(source, permit, tx, state, user_id).await,
                     Err(error) => {
@@ -11298,6 +11317,24 @@ mod tests {
             .await
             .unwrap();
         assert!(request.brazier_memory.is_some());
+
+        // A turn that was agreed and then waited starts under the setting as
+        // it is when it starts: the owner turning memory off takes it away.
+        recheck_memory_turn(&state, &owner.user_id, &mut request).await;
+        assert!(request.brazier_memory.is_some());
+        let switch = |enabled: bool| {
+            let store = owner.store(&state);
+            async move {
+                store
+                    .set_preference(MEMORY_PREFERENCE_KEY, &json!({ "enabled": enabled }))
+                    .await
+                    .unwrap();
+            }
+        };
+        switch(false).await;
+        recheck_memory_turn(&state, &owner.user_id, &mut request).await;
+        assert!(request.brazier_memory.is_none());
+        switch(true).await;
 
         // An incognito conversation never has memory.
         let incognito = owner
