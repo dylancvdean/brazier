@@ -25,6 +25,17 @@ describe('errorText', () => {
     expect(errorText(new Error('Request failed with status 404.'))).toMatch(/Update it/)
   })
 
+  it('shows a daemon fragment as a sentence and leaves field names alone', () => {
+    expect(errorText(new Error('stop the agent before applying its worktree changes'))).toBe(
+      'Stop the agent before applying its worktree changes.'
+    )
+    expect(errorText(new Error('sample_rate must be between 8000 and 96000'))).toBe(
+      'sample_rate must be between 8000 and 96000.'
+    )
+    expect(errorText(new Error('Already a sentence.'))).toBe('Already a sentence.')
+    expect(errorText(errorText(new Error('pairing request does not exist')))).toBe('Pairing request does not exist.')
+  })
+
   it('never shows an object dump or an empty banner', () => {
     expect(errorText({ code: 7 })).toBe('Something went wrong. Try again.')
     expect(errorText(undefined)).toBe('Something went wrong. Try again.')

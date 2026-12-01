@@ -25,5 +25,13 @@ export function errorText(cause: unknown): string {
   if (ABORTED.test(message)) return 'The request was cancelled.'
   const status = HTTP_STATUS.exec(message)
   if (status) return statusText(Number(status[1]))
-  return message
+  return sentence(message)
+}
+
+/** The daemon words its errors as lowercase fragments; show them as a sentence. */
+function sentence(message: string): string {
+  const first = message.split(/\s/, 1)[0]
+  // A leading field or tool name (`sample_rate`, `web_search`) keeps its spelling.
+  const start = /^[a-z][a-z’']*$/.test(first) ? message[0].toUpperCase() + message.slice(1) : message
+  return /[.!?…:)\]"”'’]$/.test(start) ? start : `${start}.`
 }
