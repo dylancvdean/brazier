@@ -11,7 +11,10 @@ export type MemoryClient = {
 };
 
 /** What a paired host remembers about the user. The desktop app saves and tidies memories; here they are read and forgotten. */
-export function Memories({ client, hostName, onClose }: { client: MemoryClient | null; hostName: string; onClose: () => void }) {
+export function Memories({ client, onDevice, hostName, onClose }: {
+  /** Null on this device, and until the host has proved its identity: the paired key is not sent before that. */
+  client: MemoryClient | null; onDevice: boolean; hostName: string; onClose: () => void;
+}) {
   const styles = useStyles();
   const palette = useTheme();
   const [memories, setMemories] = useState<Memory[] | null>(null);
@@ -47,7 +50,8 @@ export function Memories({ client, hostName, onClose }: { client: MemoryClient |
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Memory</Text>
     </View>
     {!client ? <View style={styles.panel}>
-      <Text style={styles.body}>Memory is kept by a host. Chats on this device do not use it.</Text>
+      <Text style={styles.body}>{onDevice ? 'Memory is kept by a host. Chats on this device do not use it.'
+        : `Memories are shown once ${hostName} is connected.`}</Text>
     </View> : <FlatList data={memories ?? []} keyExtractor={({ id }) => id} contentContainerStyle={styles.panel}
       keyboardShouldPersistTaps="handled"
       ListHeaderComponent={<View style={{ gap: 10 }}>

@@ -231,7 +231,7 @@ function Shell({ preferences, onPreferences }: {
   const knowledge = <Knowledge client={onDevice ? null : hostBackend} scopes={host?.scopes ?? null} hostName={name}
     blocked={access?.message ?? null} onClose={() => setView(onDevice ? 'chat' : 'settings')} />;
   const licenses = <Licenses onClose={() => setView('settings')} />;
-  const memory = <Memories client={onDevice ? null : hostBackend} hostName={name} onClose={() => setView('settings')} />;
+  const memory = <Memories client={onDevice || access || !host ? null : hostBackend} onDevice={onDevice} hostName={name} onClose={() => setView('settings')} />;
 
 
   // Chat stays mounted behind Settings and Models so a draft or a running reply survives the visit.
