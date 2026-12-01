@@ -39,6 +39,8 @@ PODS:
     - ZXingObjC/PDF417
   - ExpoDevice (8.0.10):
     - ExpoModulesCore
+  - ExpoDocumentPicker (14.0.8):
+    - ExpoModulesCore
   - ExpoFileSystem (19.0.24):
     - ExpoModulesCore
   - ExpoFont (14.0.12):
@@ -1751,6 +1753,7 @@ DEPENDENCIES:
   - "ExpoAsset (from `../../../node_modules/.pnpm/expo-asset@12.0.14_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-native@0_adf93616e0913aaee8b67be618ec6991/node_modules/expo-asset/ios`)"
   - "ExpoCamera (from `../../../node_modules/.pnpm/expo-camera@17.0.10_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-native@_2ed5a2135c02c75847fee99e5c7a60b6/node_modules/expo-camera/ios`)"
   - "ExpoDevice (from `../../../node_modules/.pnpm/expo-device@8.0.10_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-native@0_0aa2c92677101388314a4cd5868fd7ff/node_modules/expo-device/ios`)"
+  - "ExpoDocumentPicker (from `../../../node_modules/.pnpm/expo-document-picker@14.0.8_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react_a90ac78c57578fa5cead5c5fe4a69eec/node_modules/expo-document-picker/ios`)"
   - "ExpoFileSystem (from `../../../node_modules/.pnpm/expo-file-system@19.0.24_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-na_59ab24987bd8a350a64622d1e790cc73/node_modules/expo-file-system/ios`)"
   - "ExpoFont (from `../../../node_modules/.pnpm/expo-font@14.0.12_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-native@0._af8050fec9dc3ba4eca9370f884cffb6/node_modules/expo-font/ios`)"
   - "ExpoImagePicker (from `../../../node_modules/.pnpm/expo-image-picker@17.0.11_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-n_2126489a2b675bdf8b69045e051d01a7/node_modules/expo-image-picker/ios`)"
@@ -1849,6 +1852,8 @@ EXTERNAL SOURCES:
     :path: "../../../node_modules/.pnpm/expo-camera@17.0.10_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-native@_2ed5a2135c02c75847fee99e5c7a60b6/node_modules/expo-camera/ios"
   ExpoDevice:
     :path: "../../../node_modules/.pnpm/expo-device@8.0.10_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-native@0_0aa2c92677101388314a4cd5868fd7ff/node_modules/expo-device/ios"
+  ExpoDocumentPicker:
+    :path: "../../../node_modules/.pnpm/expo-document-picker@14.0.8_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react_a90ac78c57578fa5cead5c5fe4a69eec/node_modules/expo-document-picker/ios"
   ExpoFileSystem:
     :path: "../../../node_modules/.pnpm/expo-file-system@19.0.24_expo@54.0.38_@babel+core@7.29.7_supports-color@8.1.1__react-na_59ab24987bd8a350a64622d1e790cc73/node_modules/expo-file-system/ios"
   ExpoFont:
@@ -2013,6 +2018,7 @@ SPEC CHECKSUMS:
   ExpoAsset: 23ffde82c60d84b9e610c7569fba7f2f11e94950
   ExpoCamera: 6a326deb45ba840749652e4c15198317aa78497e
   ExpoDevice: 6327c3c200816795708885adf540d26ecab83d1a
+  ExpoDocumentPicker: 0000000000000000000000000000000000000000
   ExpoFileSystem: 8e87545aef1d8d31f244edbfdd0780df4e5bac2e
   ExpoFont: dfb7c572372b610da45b41e3b436321fd6a97215
   ExpoImagePicker: ade85e148f735fc7e6f27dfe3eef28eb3887e90a

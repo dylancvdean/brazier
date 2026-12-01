@@ -273,8 +273,21 @@ device both implement it, and each on-device runtime is a `Runtime` behind it.
 
 A model's reasoning is shown folded above its reply, with a paired host or on
 this device, and is saved with the reply. **Regenerate** under the last reply
-writes it again; the earlier reply stays saved as another branch, which the
-desktop app can switch to.
+writes it again, and **Edit** under a message you sent puts it back in the
+composer to send again. Either way the earlier version stays saved as another
+branch; where a message has more than one, **‹ 2/3 ›** under it switches
+between them, as in the desktop app.
+
+With a paired host, **📎** attaches photos and videos from the library (a photo
+stored as HEIC is sent as a JPEG) and files: documents always, images with a
+vision model, audio when the host transcribes or the model hears, video when
+the host has ffmpeg and the model sees. A file is sent to the host when it is
+chosen, 50 MB at most. Models on this device take text only.
+
+**Incognito chat**, in the conversation drawer, is kept only on the screen:
+no conversation is made on the host or the phone, the host is not asked to
+save the reply, and memories are not recalled. Leaving it, or closing the app,
+discards it. Files attached to an incognito chat are still stored on the host.
 
 Chats with a paired host use what the host remembers: each turn recalls the
 host's saved memories with the host's memory settings (the defaults when the

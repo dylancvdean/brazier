@@ -1,4 +1,4 @@
-import { DaemonError, type ChatEvents, type Conversation, type HostTurn, type Message, type Model, type OpenAiMessage, type Tool } from '../api.ts';
+import { DaemonError, type Attachment, type AttachmentSupport, type ChatEvents, type Conversation, type HostTurn, type Message, type Model, type OpenAiMessage, type Tool } from '../api.ts';
 import type { ToolResult } from './tools.ts';
 import type { NewMessage } from './conversations.ts';
 import type { RuntimeId } from './huggingface.ts';
@@ -25,8 +25,12 @@ export type ChatBackend = ChatEngine & {
   createConversation(title: string): Promise<Conversation>;
   messages(id: string): Promise<Message[]>;
   createMessage(id: string, message: NewMessage): Promise<Message>;
-  appendUserMessage(id: string, viewedBranch: readonly Message[], content: string):
+  appendUserMessage(id: string, viewedBranch: readonly Message[], content: unknown):
     Promise<{ user: Message; history: Message[] }>;
+  /** On a host: stores a file there for a message to name. */
+  uploadAttachment?(file: { base64: string; mimeType: string; name: string }, signal?: AbortSignal): Promise<Attachment>;
+  /** On a host: what `model` can be sent besides text and documents. */
+  attachmentSupport?(model: Model | undefined): Promise<AttachmentSupport>;
   tools(): Promise<Tool[]>;
   /** What the host remembers about the user that this turn should see, as a system message; hosts only. */
   recall?(prompt: string): Promise<string | null>;
