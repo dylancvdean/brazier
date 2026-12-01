@@ -7,7 +7,7 @@ export type Probe = {
   /** IPv4 subnets of the phone's Wi-Fi and Ethernet interfaces. */
   networks: { address: string; netmask: string }[];
 };
-export type ProbeTarget = { host: string; port: number };
+export type ProbeTarget = { host: string; port: number; tailscale?: true };
 
 function ipv4(value: string): number | null {
   const parts = value.split('.');
@@ -20,7 +20,13 @@ function privateIpv4(address: number): boolean {
   return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
 }
 
-/** The host and port to probe, for origins that iOS treats as local network hosts. */
+/** Tailscale's address range, 100.64.0.0/10. */
+function tailscaleIpv4(address: number): boolean {
+  const [a, b] = [Math.floor(address / 2 ** 24), Math.floor(address / 2 ** 16) % 256];
+  return a === 100 && b >= 64 && b <= 127;
+}
+
+/** The host and port to probe, for local network hosts and hosts reached over Tailscale. */
 export function probeTarget(origin: string): ProbeTarget | null {
   let url: URL;
   try {
@@ -33,8 +39,10 @@ export function probeTarget(origin: string): ProbeTarget | null {
   const local = address === null
     ? host.endsWith('.local') || (host.includes(':') && /^(fe80|fc|fd)/i.test(host))
     : privateIpv4(address);
-  if (!local) return null;
-  return { host, port: Number(url.port || (url.protocol === 'http:' ? 80 : 443)) };
+  const tailscale = address === null ? host.toLowerCase().endsWith('.ts.net') : tailscaleIpv4(address);
+  if (!local && !tailscale) return null;
+  const port = Number(url.port || (url.protocol === 'http:' ? 80 : 443));
+  return tailscale ? { host, port, tailscale } : { host, port };
 }
 
 function prefix(netmask: string): number {
@@ -65,6 +73,12 @@ export function explainProbe(target: ProbeTarget, probe: Probe): string | null {
   }
   if (probe.status === 'refused') {
     return `${host} refused the connection on port ${port}. Make sure Brazier is running on the host, then create a fresh invite there.`;
+  }
+  if (target.tailscale) {
+    // A ts.net name can also be a public Funnel address, which needs no Tailscale on the phone.
+    const phone = ipv4(host) === null ? 'on the host, and on this phone unless the address is a public Funnel one, ' : 'on this phone and on the host, ';
+    return `${host} did not answer on port ${port} over Tailscale. Check that Tailscale is connected ${phone}` +
+      'and that the host\u2019s firewall allows that port on its Tailscale interface, not only on the local network.';
   }
   const address = ipv4(host);
   const viaVpn = probe.interface === 'other';

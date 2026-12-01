@@ -22,8 +22,8 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
         headers: { authorization: `Bearer ${credential.apiKey}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
-    } catch {
-      throw new UnreachableError('Could not reach the host. Check the address, network, and HTTPS certificate.');
+    } catch (error) {
+      throw UnreachableError.from(error);
     }
     if (response.ok) return (response.status === 204 ? undefined : await response.json()) as T;
     const payload = await response.json().catch(() => null) as { error?: { message?: string } } | null;
