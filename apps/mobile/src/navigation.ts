@@ -1,4 +1,4 @@
-export type AppView = 'chat' | 'settings' | 'pairing' | 'generate' | 'models' | 'knowledge' | 'memory' | 'licenses';
+export type AppView = 'chat' | 'settings' | 'pairing' | 'generate' | 'models' | 'hostModels' | 'knowledge' | 'memory' | 'licenses';
 
 export type BackStep = { view: AppView } | { agent: 'hidden' };
 
@@ -11,7 +11,7 @@ export function backStep({ view, agentShown, onDevice, hasHost }: {
 }): BackStep | null {
   // With nothing to return to, pairing is the first screen.
   if (view === 'pairing' || (!hasHost && !onDevice)) return hasHost || onDevice ? { view: 'settings' } : null;
-  if (view === 'licenses' || view === 'memory') return { view: 'settings' };
+  if (view === 'licenses' || view === 'memory' || view === 'hostModels') return { view: 'settings' };
   if (view === 'models' || view === 'knowledge') return { view: onDevice ? 'chat' : 'settings' };
   if (view !== 'chat') return { view: 'chat' };
   return agentShown && !onDevice ? { agent: 'hidden' } : null;

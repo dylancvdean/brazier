@@ -13,11 +13,11 @@ export function hostLabel(index: HostIndex, id: string, origin: string): string 
   return index.hosts.find((host) => host.id === id)?.name || new URL(origin).host;
 }
 
-export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onRemove, onAdd, onModels, onKnowledge, onMemory, onLicenses, onClose }: {
+export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onRemove, onAdd, onModels, onHostModels, onKnowledge, onMemory, onLicenses, onClose }: {
   saved: SavedHosts; theme: ThemePreference; error: string;
   onTheme: (theme: ThemePreference) => void; onSelect: (id: string) => void;
   onRename: (id: string, name: string) => void; onRemove: (id: string) => void;
-  onAdd: () => void; onModels: () => void; onKnowledge: () => void; onMemory: () => void; onLicenses: () => void; onClose?: () => void;
+  onAdd: () => void; onModels: () => void; onHostModels: () => void; onKnowledge: () => void; onMemory: () => void; onLicenses: () => void; onClose?: () => void;
 }) {
   const styles = useStyles();
   const palette = useTheme();
@@ -92,7 +92,8 @@ export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onR
             <Text style={styles.body}>{label}{active ? '  ·  In use' : ''}</Text>
             <Text selectable style={styles.listMeta}>{credential.origin}</Text>
             <View style={styles.row}>
-              {!active ? <Action label="Use this host" onPress={() => onSelect(id)} /> : null}
+              {active ? <Action label="Models" quiet onPress={onHostModels} />
+                : <Action label="Use this host" onPress={() => onSelect(id)} />}
               <Action label="Rename" quiet onPress={() => setRenaming({ id, name: label })} />
               <Action label="Remove" danger onPress={() => Alert.alert(
                 `Remove ${label}?`, 'This device forgets the host. Revoke the device on the host to end its access.',

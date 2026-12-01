@@ -9,6 +9,13 @@ the host. Stopping generation keeps the user message but discards the
 unfinished reply. Settings holds the theme (system, dark, light) and the paired
 hosts; each host keeps its own credential and pinned certificate.
 
+Models on the host in use are managed from Settings → the host's card → Models:
+the installed library (filter, sort, delete), each model's saved settings (the
+ones the desktop app's Configure dialog edits, stored on the host for every
+device), the host's recommendations, Hugging Face search and the download
+queue. This needs an invite with host management; a phone paired without it
+sees the library and is told how to pair again.
+
 ## Set up the workspace
 
 From the repository root, use Node 24 and the pnpm version pinned in

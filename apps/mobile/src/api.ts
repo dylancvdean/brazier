@@ -1,5 +1,10 @@
 import { isCertificateSha256, normalizeShareableOrigin, PAIRING_SCOPES, type PairingScope } from '../../../packages/pairing/src/invite.ts';
+import type {
+  Bundle, ChatTemplate, DraftOptions, HostHardware, HostModel, HubFiles, HubModel, ModelSettings, ModelTrust, Recommendations,
+  Setup, SetupRequest, TokenStatus,
+} from './hostModels.ts';
 import { recallMemories, type Memory, type MemoryPreference } from './memories.ts';
+import type { Adapter, HostDefaults, ModelProfile } from './modelSettings.ts';
 
 export type InviteInput = { origin: string; pairingId: string; code: string; certificateSha256?: string };
 export type Credential = { origin: string; instanceId: string; apiKey: string; certificateSha256?: string };
@@ -232,6 +237,13 @@ function isChatModel(model: Model): boolean {
     (!model.capabilities || model.capabilities.output_modalities.includes('text'));
 }
 
+/** `owner/name`, as the two path segments the host routes a repository by. */
+function repoPath(repoId: string): string {
+  const [owner, name, ...rest] = repoId.split('/');
+  if (!owner || !name || rest.length) throw new DaemonError('A repository is named owner/name.');
+  return `${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+}
+
 export function daemonClient(fetch: Request, credential: Credential) {
   const json = async <T>(path: string, init: MobileRequestInit = {}): Promise<T> => {
     return (await request(fetch, credential.origin, path, init, credential.apiKey)).json() as Promise<T>;
@@ -327,6 +339,61 @@ export function daemonClient(fetch: Request, credential: Credential) {
     pauseDownload: (jobId: string) => json('/api/v1/models/download/pause', post({ job_id: jobId })),
     resumeDownload: (jobId: string) => json('/api/v1/models/download/resume', post({ job_id: jobId })),
     cancelDownload: (jobId: string) => json('/api/v1/models/download/cancel', post({ job_id: jobId })),
+    /** Every model on the host, whatever it is for. Chat lists only the ones it can talk to. */
+    async library(): Promise<HostModel[]> {
+      return (await json<{ data: HostModel[] }>('/v1/models')).data;
+    },
+    removeModel: (modelId: string) =>
+      json<{ deleted: string }>('/api/v1/models', { method: 'DELETE', body: JSON.stringify({ model_id: modelId }) }),
+    modelSettings: () => json<ModelSettings>('/api/v1/models/settings'),
+    async saveModelProfile(modelId: string, profile: ModelProfile): Promise<Record<string, ModelProfile>> {
+      return (await json<{ models: Record<string, ModelProfile> }>('/api/v1/models/settings',
+        { method: 'PUT', body: JSON.stringify({ model_id: modelId, profile }) })).models;
+    },
+    async resetModelProfile(modelId: string): Promise<Record<string, ModelProfile>> {
+      return (await json<{ models: Record<string, ModelProfile> }>(
+        '/api/v1/models/settings/reset', post({ model_id: modelId }))).models;
+    },
+    draftOptions: (modelId: string) =>
+      json<DraftOptions>(`/api/v1/models/draft-options?model_id=${encodeURIComponent(modelId)}`),
+    chatTemplate: (modelId: string) =>
+      json<ChatTemplate>(`/api/v1/models/chat-template?model_id=${encodeURIComponent(modelId)}`),
+    async adapters(): Promise<Adapter[]> {
+      return (await json<{ data: Adapter[] }>('/api/v1/adapters')).data;
+    },
+    async hostDefaults(): Promise<HostDefaults & { hardware: HostHardware }> {
+      const [settings, hardware] = await Promise.all([
+        json<HostDefaults['settings']>('/api/v1/runtime/settings'), json<HostHardware>('/api/v1/hardware'),
+      ]);
+      return { settings, hardware };
+    },
+    async searchHub(query: string, engine: string, signal?: AbortSignal): Promise<HubModel[]> {
+      return (await json<{ data: HubModel[] }>(
+        `/api/v1/huggingface/models?q=${encodeURIComponent(query)}&engine=${encodeURIComponent(engine)}&limit=40`, { signal })).data;
+    },
+    hubFiles: (repoId: string) => json<HubFiles>(`/api/v1/huggingface/models/${repoPath(repoId)}/files`),
+    modelTrust: (repoId: string) => json<ModelTrust>(`/api/v1/huggingface/models/${repoPath(repoId)}/trust`),
+    hubToken: () => json<TokenStatus>('/api/v1/huggingface/token'),
+    saveHubToken: (token: string) => json('/api/v1/huggingface/token', { method: 'PUT', body: JSON.stringify({ token }) }),
+    clearHubToken: () => json('/api/v1/huggingface/token', { method: 'DELETE' }),
+    queueModelDownload: (repoId: string, filename: string, engine: 'llama.cpp' | 'whisper.cpp') => json<{ job_id: string }>(
+      '/api/v1/models/download/queue', post({ repo_id: repoId, filename, revision: 'main', engine })),
+    queueSnapshot: (repoId: string, engine: 'mlx-lm' | 'mlx-vlm') => json<{ job_id: string }>(
+      '/api/v1/models/download/queue/snapshot/mlx', post({ repo_id: repoId, engine })),
+    dismissDownload: (jobId: string) => json('/api/v1/models/download/dismiss', post({ job_id: jobId })),
+    clearFinishedDownloads: () => json('/api/v1/models/downloads/finished', { method: 'DELETE' }),
+    recommendations: () => json<Recommendations>('/api/v1/recommendations'),
+    startSetup: (setup: SetupRequest) => json('/api/v1/recommendations/setups', post(setup)),
+    /** Listing the installs is also what makes the host move each one on: finish it, or start its runtime build. */
+    async setups(): Promise<Setup[]> {
+      return (await json<{ data: Setup[] }>('/api/v1/recommendations/setups')).data;
+    },
+    async bundles(): Promise<Bundle[]> {
+      return (await json<{ data: Bundle[] }>('/api/v1/models/sdcpp/catalog')).data;
+    },
+    acceptBundleLicense: (bundleId: string) => json('/api/v1/models/sdcpp/consent', post({ bundle_id: bundleId })),
+    queueBundle: (target: { id: string } | { bundle: Bundle }) =>
+      json<{ job_id: string }>('/api/v1/models/sdcpp/install/queue', post(target)),
     /** `tools` are the names the host may run for the model; omit or pass none for a plain chat. */
     async chat(
       model: string, messages: OpenAiMessage[], signal: AbortSignal, events: ChatEvents | ChatEvents['onToken'],
