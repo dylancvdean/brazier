@@ -1186,11 +1186,12 @@ export function App(): React.JSX.Element {
       // Chat stays mounted while other modes are active; re-read the open
       // conversation when returning so the next completion uses the same
       // history shown on screen (mirrors agent session rehydrate).
-      if (next === 'chat' && conversationIdRef.current) {
+      // An edit in progress keeps the branch point it was started from.
+      if (next === 'chat' && conversationIdRef.current && !editing) {
         void refreshMessages(conversationIdRef.current).catch(() => undefined)
       }
     },
-    [appMode, selectModel, draft, busy, abortChatGeneration]
+    [appMode, selectModel, draft, busy, abortChatGeneration, editing]
   )
 
   const unloadSelectedModel = useCallback(async (): Promise<void> => {
@@ -3059,7 +3060,7 @@ export function App(): React.JSX.Element {
   }
 
   async function retryAssistantTurn(userMessage: Message): Promise<void> {
-    if (busy || coordinatorWorking) return
+    if (busy || editing || coordinatorWorking) return
     if (!selectedModel) {
       setError('Select or download a local model first.')
       setModelMenuOpen(true)
@@ -4088,7 +4089,7 @@ export function App(): React.JSX.Element {
                             <button
                               type="button"
                               className="message-action-button"
-                              disabled={busy || coordinatorWorking}
+                              disabled={busy || coordinatorWorking || editing !== null}
                               title="Regenerate as a new branch"
                               onClick={() => void retryAssistantTurn(parentUser)}
                             >
@@ -4173,7 +4174,7 @@ export function App(): React.JSX.Element {
                           <button
                             type="button"
                             className="message-action-button"
-                            disabled={coordinatorWorking}
+                            disabled={coordinatorWorking || editing !== null}
                             title="This message has no reply yet. Ask again."
                             onClick={() => void retryAssistantTurn(message)}
                           >
