@@ -1,0 +1,31 @@
+diff --git a/src/core/backend_fit.cpp b/src/core/backend_fit.cpp
+index 9df9c61..89b73b9 100644
+--- a/src/core/backend_fit.cpp
++++ b/src/core/backend_fit.cpp
+@@ -15,7 +15,11 @@
+ #endif
+ #include <windows.h>
+ #elif defined(__APPLE__)
++#include <TargetConditionals.h>
+ #include <mach/mach.h>
++#if TARGET_OS_IPHONE
++#include <os/proc.h>
++#endif
+ #endif
+ 
+ #include "core/ggml_extend_backend.h"
+@@ -189,6 +193,14 @@ namespace sd::backend_fit {
+             }
+         }
+ #elif defined(__APPLE__)
++#if TARGET_OS_IPHONE
++        // iOS keeps few pages free and reclaims memory from other apps on demand,
++        // so what this app may still use is the figure that matters.
++        const size_t allowed = os_proc_available_memory();
++        if (allowed > 0) {
++            return (int64_t)allowed;
++        }
++#endif
+         const mach_port_t host = mach_host_self();
+         vm_size_t page_size    = 0;
+         vm_statistics64_data_t stats{};
