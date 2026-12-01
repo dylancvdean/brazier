@@ -1,6 +1,7 @@
 import * as Device from 'expo-device';
 import { fetch } from 'expo/fetch';
 import { Directory, File, Paths } from 'expo-file-system';
+import { withReconnect } from '../reconnect.ts';
 import { createDownloadResumable } from 'expo-file-system/legacy';
 import { conversationStore } from './conversations.ts';
 import { historyStore } from '../history.ts';
@@ -324,12 +325,15 @@ export async function downloadModel(slug: string, choice: ModelChoice): Promise<
   try {
     // Only one download runs at a time, so what is staged here was left by an earlier one that ended with the
     // app (closed or killed mid-download). Earlier versions staged in `<id>.part`.
-    if (partial.exists) partial.delete();
+    // The files of this same model that an attempt cut short had finished are kept and not fetched again.
+    const owner = new File(partial, STAGED_FOR);
+    if (partial.exists && !(owner.exists && owner.textSync() === id)) partial.delete();
     const kept = new Set((await installedModels()).map((model) => model.id));
     for (const entry of modelsRoot().exists ? modelsRoot().list() : []) {
       if (entry instanceof Directory && entry.name.endsWith('.part') && !kept.has(entry.name)) entry.delete();
     }
     partial.create({ intermediates: true, idempotent: true });
+    if (!owner.exists) { owner.create(); owner.write(id); }
     let finished = 0;
     for (const file of choice.files) {
       if (cancelled) break;
@@ -338,16 +342,31 @@ export async function downloadModel(slug: string, choice: ModelChoice): Promise<
       // A file from another repository may be on this device already as a model of its own (Stable Diffusion
       // 1.5 under AnimateDiff): a copy saves the download.
       const twin = file.slug ? new File(modelDirectory(modelId(file.slug, { runtime: choice.runtime, entry: file.path })), file.path) : null;
-      if (twin?.exists && twin.size === file.size) {
+      if (target.exists && target.size === file.size) {
+        // Left complete by an earlier attempt.
+      } else if (twin?.exists && twin.size === file.size) {
+        if (target.exists) target.delete();
         twin.copy(target);
       } else {
-        current = createDownloadResumable(fileUrl(file.slug ?? slug, file.path), target.uri, {},
-          ({ totalBytesWritten }) => progress(finished + totalBytesWritten));
-        const result = await current.downloadAsync();
+        // A connection that drops (a change of network, a moment without signal) is tried again by itself.
+        await withReconnect({
+          delays: DOWNLOAD_RETRY_DELAYS_MS,
+          wanted: () => !cancelled,
+          transient: (cause) => !(cause instanceof DownloadRefused),
+          attempt: async () => {
+            if (target.exists) target.delete();
+            current = createDownloadResumable(fileUrl(file.slug ?? slug, file.path), target.uri, {},
+              ({ totalBytesWritten }) => progress(finished + totalBytesWritten));
+            const result = await current.downloadAsync();
+            if (cancelled) return;
+            if (!result) throw new Error(`The download of ${file.path} stopped.`);
+            if (result.status !== 200) {
+              const message = `Hugging Face returned HTTP ${result.status} for ${file.path}.`;
+              throw result.status >= 500 || result.status === 429 ? new Error(message) : new DownloadRefused(message);
+            }
+          },
+        }).catch((cause) => { if (!cancelled) throw cause; });
         if (cancelled) break;
-        if (!result || result.status !== 200) {
-          throw new Error(`Hugging Face returned HTTP ${result?.status ?? 'no response'} for ${file.path}.`);
-        }
       }
       finished += file.size;
       progress(finished);
@@ -356,18 +375,26 @@ export async function downloadModel(slug: string, choice: ModelChoice): Promise<
     await deviceEngine.unload(id);
     const directory = modelDirectory(id);
     if (directory.exists) directory.delete();
+    owner.delete();
     partial.move(directory);
     const model = installedFrom(slug, choice);
     await changeInstalled((models) => addInstalled(models, model));
     return model;
   } catch (cause) {
-    try { if (partial.exists) partial.delete(); } catch { /* removed on the next attempt */ }
+    // A cancelled download is thrown away. One that failed keeps the files it finished for the next attempt.
+    if (cancelled) try { if (partial.exists) partial.delete(); } catch { /* removed on the next attempt */ }
     throw cause;
   } finally {
     active = null;
     notify();
   }
 }
+
+/** Marks which model the staging directory holds files of. No repository file is named this. */
+const STAGED_FOR = '.brazier-download';
+const DOWNLOAD_RETRY_DELAYS_MS = [1_000, 3_000, 8_000, 15_000, 30_000];
+/** An answer that asking again will not change: the file is gone or needs a licence accepted. */
+class DownloadRefused extends Error {}
 
 export class DownloadCancelled extends Error {
   constructor() { super('Download cancelled.'); }
