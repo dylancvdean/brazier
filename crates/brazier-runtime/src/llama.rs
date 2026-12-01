@@ -3187,6 +3187,7 @@ mod tests {
             builtin_tool_names: None,
             llama_slot: None,
             brazier_mode: None,
+            brazier_memory: None,
         };
         let settings = RuntimeSettings::default();
         let body = translate_chat_request(&request, ChatContext::local(&settings, "local", false));
@@ -3234,6 +3235,7 @@ mod tests {
             builtin_tool_names: None,
             llama_slot: None,
             brazier_mode: None,
+            brazier_memory: None,
         }
     }
 
@@ -3481,6 +3483,7 @@ mod tests {
             builtin_tool_names: None,
             llama_slot: None,
             brazier_mode: None,
+            brazier_memory: None,
         };
         let body = translate_chat_request(
             &request,
@@ -4098,6 +4101,7 @@ llama_kv_cache_init:   ROCm_Host KV buffer size = 2048.00 MiB
             builtin_tool_names: None,
             llama_slot: None,
             brazier_mode: None,
+            brazier_memory: None,
         };
         let settings = RuntimeSettings {
             drop_reasoning_between_turns: true,
@@ -4160,6 +4164,7 @@ llama_kv_cache_init:   ROCm_Host KV buffer size = 2048.00 MiB
             builtin_tool_names: None,
             llama_slot: None,
             brazier_mode: None,
+            brazier_memory: None,
         };
         let settings = RuntimeSettings {
             drop_reasoning_between_turns: true,

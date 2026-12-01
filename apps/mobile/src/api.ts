@@ -404,6 +404,8 @@ export function daemonClient(fetch: Request, credential: Credential) {
         ...post({
           model, messages, stream: true,
           ...(tools.length ? { builtin_tools: true, builtin_tool_names: tools } : {}),
+          // The host offers the model save_memory and recall_memory, and runs them, when its memory is on.
+          brazier_memory: turn ? { source_conversation_id: turn.conversation, source_message_id: turn.parent } : {},
         }, signal),
         headers: {
           accept: 'text/event-stream', 'x-brazier-mode': 'chat',

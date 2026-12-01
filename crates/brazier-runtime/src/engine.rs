@@ -275,6 +275,8 @@ pub struct Runtime {
     llama_op: Mutex<()>,
     mlx_op: Mutex<()>,
     vllm_op: Mutex<()>,
+    /// The daemon's database, for the tools that read and write it.
+    database: std::sync::OnceLock<brazier_storage::db::Database>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -283,6 +285,21 @@ pub struct EngineStatusOptions {
 }
 
 impl Runtime {
+    /// Give the tool loop the daemon's database. Until then a turn has no memory tools.
+    pub fn attach_database(&self, database: brazier_storage::db::Database) {
+        let _ = self.database.set(database);
+    }
+
+    fn memory_tools(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Option<crate::memory_tools::MemoryTools> {
+        Some(crate::memory_tools::MemoryTools {
+            db: self.database.get()?.clone(),
+            turn: request.brazier_memory.clone()?,
+        })
+    }
+
     pub fn new(data_dir: PathBuf, http: reqwest::Client) -> Arc<Self> {
         let remote_http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -361,6 +378,7 @@ impl Runtime {
             llama_op: Mutex::new(()),
             mlx_op: Mutex::new(()),
             vllm_op: Mutex::new(()),
+            database: std::sync::OnceLock::new(),
         })
     }
 
@@ -2436,6 +2454,9 @@ impl Runtime {
         media::prepare_messages(&media_ctx, &mut request.messages, progress).await?;
         emit(&load_tx, "ready", "Model ready — generating…").await;
         let harmony = crate::harmony::is_harmony_model(&model_id);
+        if self.database.get().is_none() {
+            request.brazier_memory = None;
+        }
         if let Some(merged) = tool_registry::merge_definitions(&self.data_dir, &request, harmony) {
             request.tools = Some(merged);
         }
@@ -2837,6 +2858,7 @@ impl Runtime {
             builtin_tool_names: None,
             llama_slot: None,
             brazier_mode: agent_mode.then(|| "agent".to_owned()),
+            brazier_memory: None,
         };
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
@@ -2930,6 +2952,7 @@ impl Engine for Runtime {
             http: &self.http,
             images,
             documents,
+            memory: self.memory_tools(&request),
         };
         let client_tools = tool_registry::client_tool_names(&request);
         let mut audio_fallback_attempted = false;
@@ -3099,18 +3122,21 @@ async fn append_tool_round(round: ToolRound<'_, '_>) -> AppendRoundOutcome {
     }
     let mut client_calls = Vec::new();
     for call in calls {
-        let invocation = if tool_registry::can_execute(&call.name) {
-            tool_registry::execute(ctx, &call.id, &call.name, &call.arguments).await
-        } else if client_tools.is_empty() {
-            // The client declared no tools of its own, so this is a name the
-            // model made up. Handing it to the client would end the turn with
-            // a call nothing can answer.
-            tool_registry::unknown_tool(&call.id, &call.name, &call.arguments)
-        } else {
+        let invocation = match tool_registry::route_call(ctx, client_tools, &call.name) {
+            tool_registry::CallRoute::Host => {
+                tool_registry::execute(ctx, &call.id, &call.name, &call.arguments).await
+            }
+            // The client runs no tools of its own, so handing it this call
+            // would end the turn with a call nothing can answer.
+            tool_registry::CallRoute::Unknown => {
+                tool_registry::unknown_tool(&call.id, &call.name, &call.arguments)
+            }
             // A client that runs its own tools also resolves their aliases
             // and answers unknown names itself.
-            client_calls.push(call.clone());
-            continue;
+            tool_registry::CallRoute::Client => {
+                client_calls.push(call.clone());
+                continue;
+            }
         };
         // A fetch_url that ingested a PDF produces document media. Register it
         // in the conversation's document list right away so a later round's
@@ -3359,6 +3385,7 @@ async fn stream_tool_rounds(
         http: &runtime.http,
         images,
         documents,
+        memory: runtime.memory_tools(&request),
     };
     let mut audio_fallback_attempted = false;
     let mut completion_tokens = 0u64;
@@ -3642,6 +3669,7 @@ mod tests {
             http: &http,
             images: Vec::new(),
             documents: Vec::new(),
+            memory: None,
         };
         let sha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_owned();
         let invocation = tools::ToolInvocation {
@@ -4229,6 +4257,7 @@ mod tests {
                 builtin_tool_names: None,
                 llama_slot: None,
                 brazier_mode: None,
+                brazier_memory: None,
             })
             .await
             .unwrap_err();
@@ -4262,6 +4291,7 @@ mod tests {
                 builtin_tool_names: None,
                 llama_slot: None,
                 brazier_mode: None,
+                brazier_memory: None,
             })
             .await
             .unwrap_err();

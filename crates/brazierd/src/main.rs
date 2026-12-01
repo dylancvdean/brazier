@@ -185,6 +185,7 @@ async fn main() -> anyhow::Result<()> {
         .user_agent(format!("brazier/{}", env!("CARGO_PKG_VERSION")))
         .build()?;
     let runtime = Runtime::new(data_dir.clone(), http.clone());
+    runtime.attach_database(db.clone());
     let active_downloads = Arc::new(ActiveDownloads::new());
     let download_queue = DownloadQueue::spawn(
         http.clone(),
