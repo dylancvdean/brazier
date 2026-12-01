@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { DaemonUser } from '../../api'
-import { deviceCountLabel, hostAccess, inviteAgentBlock, removeUserWarning, userNameFor } from './hostUsers'
+import { deviceCountLabel, hostAccess, inviteAgentBlock, removeUserWarning, userNameFor } from './hostUserRules'
 
 const owner: DaemonUser = { id: 'admin', name: 'Owner', role: 'admin', agent_allowed: true }
 const maya: DaemonUser = { id: 'u1', name: 'Maya', role: 'member', agent_allowed: false, device_count: 2 }
