@@ -124,7 +124,7 @@ accepted.
 | `PATCH /api/v1/auth/users/<id>` | admin + `management` | `{ "name"?, "agent_allowed"? }`; `warnings` is set when Agent is on for a member |
 | `DELETE /api/v1/auth/users/<id>` | admin + `management` | Revokes the user's devices and deletes their data. The admin cannot be removed |
 | `GET /api/v1/daemon/info` | any device | Adds `user: { id, name, role, agent_allowed }`: who this device is on this host |
-| `GET`/`PUT /api/v1/memories/settings` | `inference` | The caller's own memory setting, `{ "enabled": bool }` |
+| `GET`/`PUT /api/v1/memories/settings` | `inference` | The caller's own memory settings. `PUT { "enabled": bool }` changes the switch alone; a field left out keeps its value |
 | `GET /api/v1/queue` | `inference` | The caller's place in the GPU queue (below) |
 
 A user is `{ "id", "name", "role": "admin" | "member", "agent_allowed" }`.
@@ -146,6 +146,11 @@ silent:
   `queued` count the caller's own requests;
 - `GET /api/v1/generate/active` describes only the caller's own job and adds
   `busy_with_other_user` and `waiting_for_other_user`.
+
+Loading a model (`POST /api/v1/models/prepare`) takes a turn too, so one user
+choosing a model cannot cut off another user's reply; its stream sends the same
+`queued` phase while it waits. `POST /api/v1/generate/cancel` stops the caller's
+running generation and takes their waiting ones out of the line.
 
 None of these say who the other user is or what they asked for. Voice sessions
 are not queued.

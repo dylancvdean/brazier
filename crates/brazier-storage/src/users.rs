@@ -96,6 +96,8 @@ pub struct DeletedUser {
     pub orphaned_blobs: Vec<String>,
     /// Agent sessions that were removed, for workspace and artifact cleanup.
     pub agent_session_ids: Vec<String>,
+    /// Files the removed sessions' artifact records pointed at.
+    pub artifact_paths: Vec<String>,
 }
 
 fn valid_user_name(name: &str) -> anyhow::Result<String> {
@@ -214,6 +216,13 @@ impl Database {
                 .bind(id)
                 .fetch_all(&mut *tx)
                 .await?;
+        let artifact_paths: Vec<String> = sqlx::query_scalar(
+            "SELECT path FROM agent_artifacts WHERE session_id IN \
+                (SELECT id FROM agent_sessions WHERE user_id = ?)",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
         let owned_blobs: Vec<String> =
             sqlx::query_scalar("SELECT sha256 FROM attachment_owners WHERE user_id = ?")
                 .bind(id)
@@ -255,11 +264,13 @@ impl Database {
         Ok(DeletedUser {
             orphaned_blobs,
             agent_session_ids,
+            artifact_paths,
         })
     }
 
     /// Whether any user holds a blob or any message names it.
     pub async fn blob_is_referenced(&self, sha256: &str) -> anyhow::Result<bool> {
+        let sha256 = &sha256.to_ascii_lowercase();
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM attachment_owners WHERE sha256 = ?1) \
                 OR EXISTS(SELECT 1 FROM message_attachments WHERE sha256 = ?1)",
@@ -272,6 +283,10 @@ impl Database {
     /// Record that a user may use a blob.
     pub(crate) async fn grant_blob(&self, user_id: &str, sha256: &str) -> anyhow::Result<()> {
         blob_store::validate_sha256(sha256)?;
+        // One key per file, whatever case the digest was written in.
+        let sha256 = &sha256.to_ascii_lowercase();
+        // A job that outlives its user must not leave anything in their name.
+        anyhow::ensure!(self.get_user(user_id).await?.is_some(), UserNotFound);
         sqlx::query("INSERT OR IGNORE INTO attachment_owners(user_id, sha256) VALUES(?, ?)")
             .bind(user_id)
             .bind(sha256)
@@ -288,6 +303,7 @@ impl Database {
     /// first user's to name it. A blob another user holds is refused.
     pub(crate) async fn claim_blob(&self, user_id: &str, sha256: &str) -> anyhow::Result<bool> {
         blob_store::validate_sha256(sha256)?;
+        let sha256 = &sha256.to_ascii_lowercase();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let owners: Vec<String> =
             sqlx::query_scalar("SELECT user_id FROM attachment_owners WHERE sha256 = ?")
@@ -388,8 +404,12 @@ impl UserStore<'_> {
                     .bind(session_id)
                     .fetch_optional(&self.db.pool)
                     .await?;
+            // The session may live on another daemon: a desktop that runs
+            // Agent on its own computer binds its local session to a
+            // conversation kept here. Only one of this host's sessions that
+            // belongs to someone else is refused.
             anyhow::ensure!(
-                owner.as_deref() == Some(self.user_id),
+                owner.is_none() || owner.as_deref() == Some(self.user_id),
                 "agent session does not exist"
             );
         }
@@ -440,6 +460,23 @@ impl UserStore<'_> {
         snapshot: CreateRunSnapshot,
     ) -> anyhow::Result<RunSnapshot> {
         self.own_conversation(conversation_id).await?;
+        // A run names messages of its own conversation. Another user's
+        // message id answers as one that does not exist.
+        for message_id in snapshot
+            .parent_message_id
+            .iter()
+            .chain(&snapshot.assistant_message_id)
+        {
+            let found: Option<String> =
+                sqlx::query_scalar("SELECT conversation_id FROM messages WHERE id = ?")
+                    .bind(message_id)
+                    .fetch_optional(&self.db.pool)
+                    .await?;
+            anyhow::ensure!(
+                found.as_deref() == Some(conversation_id),
+                "message not found"
+            );
+        }
         self.db.create_run_snapshot(conversation_id, snapshot).await
     }
 

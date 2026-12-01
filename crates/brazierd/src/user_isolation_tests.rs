@@ -360,6 +360,48 @@ async fn another_user_and_the_owner_cannot_reach_a_users_chats_files_or_memories
         }
     }
 
+    // Her digest written in capitals is the same file, and as closed.
+    let (status, body) = call(
+        &host,
+        &ben.key,
+        "GET",
+        &format!("/api/v1/blobs/{}", hers.blob.to_ascii_uppercase()),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // A run in his conversation that names her message answers exactly as
+    // one that names a message nobody has.
+    let mut answers = Vec::new();
+    for message in [hers.message.as_str(), "no-such-message"] {
+        answers.push(
+            call(
+                &host,
+                &ben.key,
+                "POST",
+                &format!("/api/v1/conversations/{own}/runs"),
+                json!({
+                    "parent_message_id": message, "assistant_message_id": null,
+                    "model": "test", "settings": {}, "response_text": null
+                }),
+            )
+            .await,
+        );
+    }
+    assert_ne!(answers[0].0, StatusCode::CREATED, "{}", answers[0].1);
+    assert_eq!(answers[0], answers[1]);
+    // An Agent session kept on another computer can be bound: a desktop that
+    // runs Agent locally keeps its session id on a conversation stored here.
+    let (status, body) = call(
+        &host,
+        &ben.key,
+        "PATCH",
+        &format!("/api/v1/conversations/{own}"),
+        json!({ "agent_session_id": "session-on-bens-own-computer" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
     // Referring to her things from Ben's own conversation and chat turns.
     let (status, body) = call(
         &host,
@@ -563,6 +605,26 @@ async fn one_users_devices_share_their_data_and_their_memory_setting_is_their_ow
         let (_, other) = call(&host, key, "GET", "/api/v1/memories/settings", Value::Null).await;
         assert_eq!(other["enabled"], true);
     }
+    // The switch alone leaves the rest of her memory settings as they were.
+    let (_, tuned) = call(
+        &host,
+        &ana.key,
+        "PUT",
+        "/api/v1/memories/settings",
+        json!({ "enabled": true, "recall_count": 3, "dreaming": "off" }),
+    )
+    .await;
+    assert_eq!((&tuned["recall_count"], &tuned["dreaming"]), (&json!(3), &json!("off")));
+    let (_, switched) = call(
+        &host,
+        &laptop,
+        "PUT",
+        "/api/v1/memories/settings",
+        json!({ "enabled": false }),
+    )
+    .await;
+    assert_eq!(switched["enabled"], false);
+    assert_eq!((&switched["recall_count"], &switched["dreaming"]), (&json!(3), &json!("off")));
     let (status, _) = call(&host, &ana.key, "GET", "/api/v1/preferences/memory", Value::Null).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "management is still a scope");
 }
@@ -1053,6 +1115,35 @@ async fn a_request_behind_another_users_says_it_is_waiting() {
         call(&host, &ben.key, "GET", "/api/v1/generate/active?wait=30", Value::Null).await;
     assert_eq!(generation["active"], Value::Null);
     assert_eq!(generation["waiting_for_other_user"], true);
+
+    // Stop reaches a generation of Ben's that is still waiting: it never
+    // runs. It does not reach Ana's running turn.
+    let queued = tokio::spawn({
+        let (app, key) = (host.app.clone(), ben.key.clone());
+        async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/generate/image")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {key}"))
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 42_003))))
+                .body(Body::from(json!({ "prompt": "x", "model_id": "m" }).to_string()))
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while host.state.gpu_queue.status(&ben.id).queued < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the generation waits its turn");
+    let (_, stopped) =
+        call(&host, &ben.key, "POST", "/api/v1/generate/cancel", Value::Null).await;
+    assert_eq!(stopped["cancelled"], true);
+    assert_eq!(queued.await.unwrap(), StatusCode::BAD_REQUEST);
+    assert_eq!(host.state.gpu_queue.status(&ana.id).running, 1);
 
     // Leaving the line frees the place; the host goes idle once Ana is done.
     drop(stream);

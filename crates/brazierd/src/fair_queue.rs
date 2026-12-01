@@ -26,6 +26,8 @@ struct Inner {
 struct Waiter {
     id: u64,
     user: String,
+    /// The user can take this request out of the line (a queued generation).
+    stoppable: bool,
     ready: oneshot::Sender<()>,
 }
 
@@ -58,6 +60,10 @@ impl FairQueue {
 
     /// Start now when it is this user's turn, or get a place in line.
     pub fn try_enter(self: &Arc<Self>, user: &str) -> Result<Permit, Ticket> {
+        self.try_enter_as(user, false)
+    }
+
+    fn try_enter_as(self: &Arc<Self>, user: &str, stoppable: bool) -> Result<Permit, Ticket> {
         let mut inner = self.lock();
         let free = match inner.active_user.as_deref() {
             None => true,
@@ -76,6 +82,7 @@ impl FairQueue {
         inner.waiting.push_back(Waiter {
             id,
             user: user.to_owned(),
+            stoppable,
             ready,
         });
         Err(Ticket {
@@ -92,6 +99,33 @@ impl FairQueue {
             Ok(permit) => permit,
             Err(ticket) => ticket.wait().await,
         }
+    }
+
+    /// Wait for this user's turn, unless they stop the request while it
+    /// waits: then `None`, and the request must not run.
+    pub async fn enter_stoppable(self: &Arc<Self>, user: &str) -> Option<Permit> {
+        match self.try_enter_as(user, true) {
+            Ok(permit) => Some(permit),
+            Err(mut ticket) => {
+                let granted = (&mut ticket.granted).await.is_ok();
+                // Either way there is no place in line left to give up.
+                ticket.taken = true;
+                granted.then(|| Permit {
+                    queue: Arc::clone(self),
+                })
+            }
+        }
+    }
+
+    /// Take this user's stoppable requests out of the line. True when there
+    /// was one.
+    pub fn stop_waiting(&self, user: &str) -> bool {
+        let mut inner = self.lock();
+        let before = inner.waiting.len();
+        inner
+            .waiting
+            .retain(|waiter| !(waiter.stoppable && waiter.user == user));
+        inner.waiting.len() != before
     }
 
     /// The user whose requests are running, if any.
@@ -204,6 +238,25 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(50), future)
             .await
             .ok()
+    }
+
+    #[tokio::test]
+    async fn a_stopped_waiter_never_runs_and_does_not_disturb_the_line() {
+        let queue = Arc::new(FairQueue::default());
+        let running = queue.try_enter("ana").ok().expect("free host");
+        let waiting = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            async move { queue.enter_stoppable("ben").await.is_some() }
+        });
+        while queue.status("ben").queued == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!queue.stop_waiting("ana"), "only one's own requests");
+        assert!(queue.stop_waiting("ben"));
+        assert!(!waiting.await.unwrap(), "the stopped request must not run");
+        assert_eq!(queue.status("ana").running, 1, "ana's turn is untouched");
+        drop(running);
+        assert_eq!(queue.active_user(), None);
     }
 
     #[tokio::test]

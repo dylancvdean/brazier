@@ -1491,9 +1491,15 @@ async fn delete_user(
         }
     }
     let removed = state.db.delete_user(&id).await.map_err(user_change_error)?;
+    // Their queued generations never start; one that is running stops, and
+    // what it would have saved is dropped when it ends.
+    state.gpu_queue.stop_waiting(&id);
+    if state.gpu_queue.active_user().as_deref() == Some(id.as_str()) {
+        sdcpp::cancel_active_generation();
+    }
     let data_dir = state.data_dir.clone();
     let user_id = id.clone();
-    let mut blobs = removed.orphaned_blobs;
+    let mut blobs = removed.orphaned_blobs.clone();
     let generated =
         tokio::task::spawn_blocking(move || generation_log::delete_user(&data_dir, &user_id))
             .await
@@ -1503,18 +1509,18 @@ async fn delete_user(
                 Vec::new()
             });
     for sha256 in generated {
-        if !blobs.contains(&sha256)
-            && !state
-                .db
-                .blob_is_referenced(&sha256)
-                .await
-                .map_err(ApiError::internal)?
-        {
+        if !blobs.contains(&sha256) {
             blobs.push(sha256);
         }
     }
     for sha256 in &blobs {
-        if let Ok(path) = blob_store::blob_path(&state.data_dir, sha256) {
+        remove_unheld_blob(&state, sha256).await;
+    }
+    // Long tool output the sessions kept as files; their records are gone.
+    let artifacts = state.data_dir.join("agent").join("artifacts");
+    for path in removed.artifact_paths {
+        let path = PathBuf::from(path);
+        if path.parent() == Some(artifacts.as_path()) {
             let _ = tokio::fs::remove_file(path).await;
         }
     }
@@ -3190,16 +3196,18 @@ async fn memory_preference(
 
 #[derive(Debug, Deserialize)]
 struct UpdateMemoryPreference {
-    #[serde(default = "default_memory_enabled")]
-    enabled: bool,
-    #[serde(default = "default_memory_recall_count")]
-    recall_count: i64,
-    #[serde(default = "default_memory_recall_chars")]
-    recall_chars: i64,
-    #[serde(default = "default_memory_dreaming")]
-    dreaming: String,
-    #[serde(default = "default_memory_dream_interval_days")]
-    dream_interval_days: i64,
+    // A field left out keeps its stored value, so a client that only has an
+    // on/off switch can send `enabled` alone.
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    recall_count: Option<i64>,
+    #[serde(default)]
+    recall_chars: Option<i64>,
+    #[serde(default)]
+    dreaming: Option<String>,
+    #[serde(default)]
+    dream_interval_days: Option<i64>,
     #[serde(default)]
     last_dream_at: Option<i64>,
     /// Custom dreaming prompt. `None` keeps the stored value; an empty string
@@ -3208,46 +3216,44 @@ struct UpdateMemoryPreference {
     dream_prompt: Option<String>,
 }
 
-fn default_memory_enabled() -> bool {
-    true
-}
-
-fn default_memory_recall_count() -> i64 {
-    DEFAULT_MEMORY_RECALL_COUNT
-}
-
-fn default_memory_recall_chars() -> i64 {
-    DEFAULT_MEMORY_RECALL_CHARS
-}
-
-fn default_memory_dreaming() -> String {
-    "auto".to_owned()
-}
-
-fn default_memory_dream_interval_days() -> i64 {
-    DEFAULT_MEMORY_DREAM_INTERVAL_DAYS
-}
-
 async fn update_memory_preference(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Json(preference): Json<UpdateMemoryPreference>,
 ) -> ApiResult<Json<Value>> {
-    let dreaming = preference.dreaming.trim().to_ascii_lowercase();
-    if !matches!(dreaming.as_str(), "off" | "auto" | "ask") {
-        return Err(ApiError::bad_request(format!(
-            "Dreaming must be one of off, auto, or ask (got {dreaming})."
-        )));
-    }
-    let recall_count = preference.recall_count.clamp(0, 100);
-    let recall_chars = preference.recall_chars.clamp(0, 40_000);
-    let dream_interval_days = preference.dream_interval_days.clamp(1, 365);
-    // Preserve the last-pass timestamp when a client saves without it.
     let stored = auth
         .store(&state)
         .preference(MEMORY_PREFERENCE_KEY)
         .await
         .map_err(ApiError::internal)?;
+    let kept = |field: &str| stored.as_ref().and_then(|value| value[field].as_i64());
+    let dreaming = preference
+        .dreaming
+        .unwrap_or_else(|| memory_dreaming(stored.as_ref()).to_owned())
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(dreaming.as_str(), "off" | "auto" | "ask") {
+        return Err(ApiError::bad_request(format!(
+            "Dreaming must be one of off, auto, or ask (got {dreaming})."
+        )));
+    }
+    let recall_count = preference
+        .recall_count
+        .or_else(|| kept("recall_count"))
+        .unwrap_or(DEFAULT_MEMORY_RECALL_COUNT)
+        .clamp(0, 100);
+    let recall_chars = preference
+        .recall_chars
+        .or_else(|| kept("recall_chars"))
+        .unwrap_or(DEFAULT_MEMORY_RECALL_CHARS)
+        .clamp(0, 40_000);
+    let dream_interval_days = preference
+        .dream_interval_days
+        .unwrap_or_else(|| memory_dream_interval_days(stored.as_ref()))
+        .clamp(1, 365);
+    let enabled = preference
+        .enabled
+        .unwrap_or_else(|| memory_enabled(stored.as_ref()));
     let last_dream_at = preference
         .last_dream_at
         .or_else(|| memory_last_dream_at(stored.as_ref()));
@@ -3271,7 +3277,7 @@ async fn update_memory_preference(
         None => memory_dream_prompt(stored.as_ref()),
     };
     let value = json!({
-        "enabled": preference.enabled,
+        "enabled": enabled,
         "recall_count": recall_count,
         "recall_chars": recall_chars,
         "dreaming": dreaming,
@@ -5366,7 +5372,10 @@ async fn prepare_model(
             required.as_str()
         )));
     }
+    // Loading a model replaces the one in use, so it takes a turn like the
+    // requests it would otherwise cut off.
     if !query.stream {
+        let _turn = state.gpu_queue.enter(&auth.user_id).await;
         match state
             .runtime
             .prepare_model_stream(&request.model_id, agent_mode)
@@ -5396,14 +5405,50 @@ async fn prepare_model(
         }
     }
 
-    let mut event_rx = state
-        .runtime
-        .prepare_model_stream(&request.model_id, agent_mode)
-        .await
-        .map_err(ApiError::from_anyhow)?;
+    // Free host: start now, so a model that cannot load answers with an error
+    // status as before. Otherwise the stream opens and says it is waiting.
+    let mut turn = Some(state.gpu_queue.try_enter(&auth.user_id));
+    let mut started = None;
+    if matches!(turn, Some(Ok(_))) {
+        started = Some(
+            state
+                .runtime
+                .prepare_model_stream(&request.model_id, agent_mode)
+                .await
+                .map_err(ApiError::from_anyhow)?,
+        );
+    }
     let model_id = request.model_id.clone();
     let cache_state = state.clone();
     let events = stream! {
+        let _turn = match turn.take() {
+            Some(Ok(permit)) => permit,
+            Some(Err(ticket)) => {
+                let chunk = json!({
+                    "model_id": model_id,
+                    "phase": "queued",
+                    "message": QUEUED_MESSAGE,
+                });
+                yield Ok::<Event, Infallible>(Event::default().data(chunk.to_string()));
+                ticket.wait().await
+            }
+            None => return,
+        };
+        let mut event_rx = match started.take() {
+            Some(rx) => rx,
+            None => match cache_state
+                .runtime
+                .prepare_model_stream(&model_id, agent_mode)
+                .await
+            {
+                Ok(rx) => rx,
+                Err(error) => {
+                    let body = json!({ "error": { "message": error.to_string() } });
+                    yield Ok::<Event, Infallible>(Event::default().data(body.to_string()));
+                    return;
+                }
+            },
+        };
         while let Some(item) = event_rx.recv().await {
             match item {
                 Ok(StreamEvent::Load { phase, message }) => {
@@ -5924,7 +5969,7 @@ async fn generate_image_job(
         require_blob(&state, &auth, blob).await?;
     }
     // Behind another user's work this waits its turn; `GET /api/v1/queue` says so.
-    let _turn = state.gpu_queue.enter(&auth.user_id).await;
+    let _turn = generation_turn(&state, &auth).await?;
     let settings = state.runtime.settings().await;
     let model_id = request
         .model_id
@@ -5981,7 +6026,7 @@ async fn generate_image_job(
         .await
         .map_err(ApiError::internal)?;
     let _ = tokio::fs::remove_file(&result.output_path).await;
-    grant_blob(&state, &auth.user_id, &blob.sha256).await;
+    keep_generated(&state, &auth, &blob.sha256).await?;
     let history_id = record_generation(
         &state,
         &auth.user_id,
@@ -6021,6 +6066,9 @@ async fn record_generation(
             "negative_prompt".to_owned(),
             json!(negative_prompt.unwrap_or_default()),
         );
+    }
+    if !matches!(state.db.get_user(&user_id).await, Ok(Some(_))) {
+        return None;
     }
     let recorded = tokio::task::spawn_blocking(move || {
         generation_log::record(&data_dir, &user_id, modality, &blob, &metadata)
@@ -6100,22 +6148,77 @@ async fn active_generation(
 
 /// The running generation when it is the caller's. Generations run inside a
 /// GPU turn, so the turn's user is the job's.
+///
+/// The turn is read on both sides of the job: at a handoff between users the
+/// job seen may be the previous user's, and it is only the caller's when the
+/// turn was the caller's before and after.
 fn own_active_generation(state: &AppState, auth: &AuthContext) -> Option<sdcpp::ActiveGeneration> {
-    let job = sdcpp::active_generation()?;
-    match state.gpu_queue.active_user() {
-        Some(user) if user != auth.user_id => None,
-        _ => Some(job),
+    let mine = || state.gpu_queue.active_user().as_deref() == Some(auth.user_id.as_str());
+    if !mine() {
+        return None;
     }
+    let job = sdcpp::active_generation()?;
+    mine().then_some(job)
 }
 
-/// Stop the caller's running generation.
+/// Stop the caller's generation: the one running, and any still waiting
+/// behind another user, which then never starts.
 async fn cancel_generation(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
 ) -> Json<Value> {
-    let cancelled =
-        own_active_generation(&state, &auth).is_some() && sdcpp::cancel_active_generation();
-    Json(json!({ "cancelled": cancelled }))
+    let waiting = state.gpu_queue.stop_waiting(&auth.user_id);
+    // By id, so a job that took over since the look is not the one stopped.
+    let running = own_active_generation(&state, &auth)
+        .is_some_and(|job| sdcpp::cancel_generation(Some(&job.id)));
+    Json(json!({ "cancelled": waiting || running }))
+}
+
+/// Make a finished generation the caller's. A job that outlived its user
+/// (removed while it ran) leaves nothing behind instead.
+async fn keep_generated(state: &AppState, auth: &AuthContext, sha256: &str) -> ApiResult<()> {
+    if state
+        .db
+        .get_user(&auth.user_id)
+        .await
+        .map_err(ApiError::internal)?
+        .is_some()
+    {
+        grant_blob(state, &auth.user_id, sha256).await;
+        return Ok(());
+    }
+    remove_unheld_blob(state, sha256).await;
+    Err(ApiError::not_found("user does not exist"))
+}
+
+/// Delete a blob's file unless a user or a message holds it now. Checked at
+/// the moment of deletion: someone may have uploaded the same bytes since
+/// the blob was found to be unheld.
+async fn remove_unheld_blob(state: &AppState, sha256: &str) {
+    match state.db.blob_is_referenced(sha256).await {
+        Ok(false) => {
+            if let Ok(path) = blob_store::blob_path(&state.data_dir, sha256) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
+        Ok(true) => {}
+        Err(error) => tracing::warn!(%error, "could not check whether a blob is still held"),
+    }
+}
+
+/// A generation's turn on the GPU. Refused when the user stopped the job
+/// while it waited, or was removed from the host meanwhile.
+async fn generation_turn(
+    state: &AppState,
+    auth: &AuthContext,
+) -> ApiResult<crate::fair_queue::Permit> {
+    let turn = state
+        .gpu_queue
+        .enter_stoppable(&auth.user_id)
+        .await
+        .ok_or_else(|| ApiError::bad_request("The generation was stopped before it started."))?;
+    user_or_not_found(state, &auth.user_id).await?;
+    Ok(turn)
 }
 
 async fn generate_video(
@@ -6142,7 +6245,7 @@ async fn generate_video_job(
     {
         require_blob(&state, &auth, blob).await?;
     }
-    let _turn = state.gpu_queue.enter(&auth.user_id).await;
+    let _turn = generation_turn(&state, &auth).await?;
     let settings = state.runtime.settings().await;
     let model_id = request
         .model_id
@@ -6331,7 +6434,7 @@ async fn generate_video_job(
     .await
     .map_err(ApiError::internal)?;
     let _ = tokio::fs::remove_file(&result.output_path).await;
-    grant_blob(&state, &auth.user_id, &blob.sha256).await;
+    keep_generated(&state, &auth, &blob.sha256).await?;
     let history_id = record_generation(
         &state,
         &auth.user_id,
