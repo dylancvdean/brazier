@@ -116,6 +116,8 @@ function ApprovalCard({ approval, busy, onDecide }: {
   </View>;
 }
 
+const refused = (cause: unknown) => cause instanceof DaemonError && (cause.status === 401 || cause.status === 403);
+
 export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpenSettings }: {
   credential: Credential; hostName: string; onUnauthorized: (error: unknown) => void;
   onOpenChat: () => void; onOpenSettings: () => void;
@@ -168,8 +170,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
 
   function report(cause: unknown) {
     // A refusal can mean the owner turned Agent off for this user; the app asks the host what it may do now.
-    if (cause instanceof DaemonError && cause.status === 403) onUnauthorized(cause);
-    if (cause instanceof DaemonError && cause.status === 401) onUnauthorized(cause);
+    if (refused(cause)) onUnauthorized(cause);
     else setError(agentErrorText(errorText(cause)));
   }
 
@@ -416,7 +417,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
       <IconButton glyph="☰" label="Tasks" onPress={() => {
         Keyboard.dismiss();
         setShowDrawer(true);
-        void api.sessions().then(setSessions).catch(() => undefined);
+        void api.sessions().then(setSessions).catch((cause) => { if (refused(cause)) onUnauthorized(cause); });
       }} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{active?.title ?? 'New task'}</Text>
       {chip(modelName(model) || 'Choose model', 'Choose model', 'models')}
