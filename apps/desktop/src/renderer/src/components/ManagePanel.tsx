@@ -195,6 +195,7 @@ import {
 } from './manage/library'
 import { readChatTitleMode, writeChatTitleMode, type ChatTitleMode } from '../chatTitleMode'
 import { useDialogOverlay } from '../hooks/useDialogOverlay'
+import { errorText } from '../errorText'
 
 export {
   appendBuildDiagnostics,
@@ -553,10 +554,6 @@ function JobProgressPanel({
       )}
     </div>
   )
-}
-
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause)
 }
 
 /**

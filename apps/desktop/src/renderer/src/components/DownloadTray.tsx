@@ -28,6 +28,7 @@ import {
   useDownloadJobs,
   useRecommendationSetupSettled
 } from '../downloadJobsStore'
+import { errorText } from '../errorText'
 
 /** Statuses that mean the job still wants to finish. */
 const OPEN_STATUSES = new Set(['pending', 'downloading', 'paused'])
@@ -259,7 +260,7 @@ export function DownloadTray({
     } catch (cause) {
       setActionError({
         id: job.id,
-        message: cause instanceof Error ? cause.message : String(cause)
+        message: errorText(cause)
       })
     } finally {
       setBusy(null)

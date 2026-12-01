@@ -61,6 +61,7 @@ import { ReasoningDisclosure } from './ReasoningDisclosure'
 import { ToolsMenu } from './ToolsMenu'
 import { daemonPathLabel, useConnectionProfile } from '../connectionProfile'
 import { assertDaemonMutationAllowed } from '../daemonAvailability'
+import { errorText } from '../errorText'
 
 /**
  * What the shared composer needs to drive a run. Agent mode has no input of its
@@ -213,10 +214,6 @@ function reviewNoteFor(event: Extract<AgentEvent, { type: 'approval-reviewed' }>
     return event.reason ? `Approved for you: ${event.reason}` : 'Approved for you'
   }
   return event.reason ?? 'Needs your approval'
-}
-
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause)
 }
 
 function shortPath(path: string | null | undefined): string {

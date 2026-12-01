@@ -69,6 +69,7 @@ import {
   type ComputerTurnState,
   type PendingComputerApproval
 } from './computerHistory'
+import { errorText } from '../errorText'
 
 /**
  * Session list for the app sidebar while Computer Use is active. Replaces the
@@ -124,10 +125,6 @@ type LoopOutcome =
   | { kind: 'awaiting_approval'; approval: PendingComputerApproval }
   | { kind: 'awaiting_user'; question: string }
   | { kind: 'failed'; error: string }
-
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause)
-}
 
 function hasMissingOsPermissions(status: OsPermissionStatus | null): boolean {
   if (!status) return false
