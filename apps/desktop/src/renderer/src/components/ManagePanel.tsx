@@ -589,7 +589,10 @@ export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
           // Tab stays inside the dialog while it is open.
-          if (event.key !== 'Tab' || !panelRef.current) return
+          const panel = panelRef.current
+          if (event.key !== 'Tab' || !panel) return
+          // A dialog opened on top of Manage keeps Tab to itself.
+          if ([...document.querySelectorAll('[aria-modal="true"]')].some((dialog) => dialog !== panel)) return
           const stops = [
             ...panelRef.current.querySelectorAll<HTMLElement>(
               'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])'
