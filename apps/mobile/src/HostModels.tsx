@@ -389,7 +389,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
           const id = `rec:${category}:${part.bundle_id}`;
           const bundle = bundles?.find((candidate) => candidate.id === part.bundle_id);
           const picked = bundle ? variantChoices(bundle, part.variant ?? entry.variant) : {};
-          const installed = !!bundle && variantInstalled(bundles ?? [], bundle, picked);
+          const installed = !!bundle && variantInstalled(bundles ?? [], models ?? [], bundle, picked);
           return <Action key={id} label={installed ? `${part.role || 'Model'} installed` : parts.length > 1 ? `Install ${part.role}` : 'Install'}
             disabled={busy !== null || !!entry.unresolved || !bundle || installed || (entry.gated && tokenMissing)}
             onPress={() => startBundle(bundle!, picked, id)} />;

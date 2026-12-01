@@ -181,10 +181,11 @@ test('a chosen size changes the files, and the model it installs as', () => {
 
 test('a recommended size counts as installed only when that size is', () => {
   const q4 = { ...resolveBundle(bundle, { 0: 'Q4' }), installed: true };
-  assert.ok(!variantInstalled([{ ...bundle, installed: true }], { ...bundle, installed: true }, { 0: 'Q4' }));
-  assert.ok(variantInstalled([bundle, q4], bundle, { 0: 'Q4' }));
-  assert.ok(variantInstalled([], { ...bundle, installed: true }, {}));
-  assert.ok(!variantInstalled([q4], bundle, {}));
+  assert.ok(!variantInstalled([{ ...bundle, installed: true }], [], { ...bundle, installed: true }, { 0: 'Q4' }));
+  assert.ok(variantInstalled([bundle, q4], [], bundle, { 0: 'Q4' }));
+  assert.ok(variantInstalled([], [], { ...bundle, installed: true }, {}));
+  assert.ok(!variantInstalled([q4], [], bundle, {}));
+  assert.ok(variantInstalled([bundle], [model(`sdcpp-${bundle.modality}:${q4.key}`)], bundle, { 0: 'Q4' }));
 });
 
 test('downloads of an unfinished install are held in the queue', () => {

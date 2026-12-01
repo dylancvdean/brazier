@@ -336,9 +336,14 @@ export function variantChoices(bundle: Bundle, variant: string | null | undefine
 }
 
 /** Whether the size a recommendation names is already on the host. Another size installed is a different model. */
-export function variantInstalled(bundles: readonly Bundle[], bundle: Bundle, choices: Readonly<Record<number, string>>): boolean {
-  const wanted = resolveBundle(bundle, choices).id;
-  return wanted === bundle.id ? bundle.installed : bundles.some((entry) => entry.id === wanted && entry.installed);
+export function variantInstalled(
+  bundles: readonly Bundle[], models: readonly HostModel[], bundle: Bundle, choices: Readonly<Record<number, string>>,
+): boolean {
+  const wanted = resolveBundle(bundle, choices);
+  if (wanted.id === bundle.id) return bundle.installed;
+  // A size of a built-in bundle is not a catalog entry of its own, so the library is asked for the model it installs as.
+  const modelId = `sdcpp-${bundle.modality}:${wanted.key}`;
+  return bundles.some((entry) => entry.id === wanted.id && entry.installed) || models.some(({ id }) => id === modelId);
 }
 
 export const bundleBytes = (bundle: Bundle) =>
