@@ -8748,6 +8748,41 @@ async fn install_sdcpp_bundle(
     progress_sse(rx)
 }
 
+/// Decide whether a turn that asked for memory gets it.
+///
+/// Memory is the calling user's: their own setting decides, whichever of
+/// their devices asks, the tools work on their memories only, and an
+/// incognito conversation never has it. A source conversation that is not
+/// this user's on this host is dropped from the provenance rather than
+/// failing the save.
+async fn settle_memory_turn(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &mut ChatCompletionRequest,
+) -> ApiResult<()> {
+    let Some(turn) = request.brazier_memory.as_mut() else {
+        return Ok(());
+    };
+    turn.user_id = auth.user_id.clone();
+    let store = auth.store(state);
+    let preference = store
+        .preference(MEMORY_PREFERENCE_KEY)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut allowed = memory_enabled(preference.as_ref());
+    if allowed && let Some(id) = turn.source_conversation_id.take() {
+        match store.get_conversation(&id).await {
+            Ok(conversation) if conversation.incognito => allowed = false,
+            Ok(_) => turn.source_conversation_id = Some(id),
+            Err(_) => turn.source_message_id = None,
+        }
+    }
+    if !allowed {
+        request.brazier_memory = None;
+    }
+    Ok(())
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -8769,6 +8804,7 @@ async fn chat_completions(
     {
         request.llama_slot = Some(slot);
     }
+    settle_memory_turn(&state, &auth, &mut request).await?;
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
 
     if !request.stream {
@@ -9532,6 +9568,7 @@ async fn responses(
         builtin_tool_names: None,
         llama_slot: None,
         brazier_mode: None,
+        brazier_memory: None,
     };
     require_request_blobs(&state, &auth, &chat_request.messages).await?;
     let response_id = format!("resp_{}", Uuid::new_v4().simple());
@@ -11181,6 +11218,171 @@ mod tests {
         assert_eq!(event["response"]["error"]["message"], "engine exited");
     }
 
+    #[tokio::test]
+    async fn a_users_own_memory_setting_decides_whether_a_turn_has_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let owner = AuthContext::owner("owner");
+        let ben_user = state.db.create_user("Ben", false).await.unwrap();
+        let ben = AuthContext {
+            user_id: ben_user.id.clone(),
+            admin: false,
+            owner: false,
+            ..AuthContext::owner("ben")
+        };
+        let conversation = owner
+            .store(&state)
+            .create_conversation("Trip")
+            .await
+            .unwrap();
+        let asking = |conversation_id: &str| -> ChatCompletionRequest {
+            serde_json::from_value(json!({
+                "model": "test",
+                "messages": [],
+                "brazier_memory": {
+                    // Never read from a request: the host names the user.
+                    "user_id": "admin",
+                    "source_conversation_id": conversation_id,
+                    "source_message_id": "message-1"
+                }
+            }))
+            .unwrap()
+        };
+
+        // On by default, and the provenance of a stored conversation is kept.
+        let mut request = asking(&conversation.id);
+        settle_memory_turn(&state, &owner, &mut request)
+            .await
+            .unwrap();
+        let turn = request.brazier_memory.expect("memory is on by default");
+        assert_eq!(turn.user_id, "admin");
+        assert_eq!(turn.source_conversation_id, Some(conversation.id.clone()));
+        assert_eq!(turn.source_message_id.as_deref(), Some("message-1"));
+
+        // A conversation this host does not hold cannot be a memory's source,
+        // and neither can another user's: Ben's turn is his, without it.
+        for (auth, id) in [
+            (&owner, "not-stored-here"),
+            (&ben, conversation.id.as_str()),
+        ] {
+            let mut request = asking(id);
+            settle_memory_turn(&state, auth, &mut request)
+                .await
+                .unwrap();
+            let turn = request.brazier_memory.expect("memory still applies");
+            assert_eq!(turn.user_id, auth.user_id);
+            assert_eq!(turn.source_conversation_id, None);
+            assert_eq!(turn.source_message_id, None);
+        }
+
+        // A turn that did not ask is left without memory.
+        let mut request: ChatCompletionRequest =
+            serde_json::from_value(json!({ "model": "test", "messages": [] })).unwrap();
+        settle_memory_turn(&state, &owner, &mut request)
+            .await
+            .unwrap();
+        assert!(request.brazier_memory.is_none());
+
+        // Ben turning memory off is Ben's alone.
+        ben.store(&state)
+            .set_preference(MEMORY_PREFERENCE_KEY, &json!({ "enabled": false }))
+            .await
+            .unwrap();
+        let mut request = asking(&conversation.id);
+        settle_memory_turn(&state, &ben, &mut request)
+            .await
+            .unwrap();
+        assert!(request.brazier_memory.is_none());
+        let mut request = asking(&conversation.id);
+        settle_memory_turn(&state, &owner, &mut request)
+            .await
+            .unwrap();
+        assert!(request.brazier_memory.is_some());
+
+        // An incognito conversation never has memory.
+        let incognito = owner
+            .store(&state)
+            .create_conversation("Quiet")
+            .await
+            .unwrap();
+        state
+            .db
+            .execute_for_tests(&format!(
+                "UPDATE conversations SET incognito = 1 WHERE id = '{}'",
+                incognito.id
+            ))
+            .await
+            .unwrap();
+        let mut request = asking(&incognito.id);
+        settle_memory_turn(&state, &owner, &mut request)
+            .await
+            .unwrap();
+        assert!(request.brazier_memory.is_none());
+    }
+
+    /// The memory tools of a turn work on the store of the user the host
+    /// settled the turn for, and no other.
+    #[tokio::test]
+    async fn memory_tools_of_a_turn_reach_only_the_calling_users_memories() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let owner = AuthContext::owner("owner");
+        let ben_user = state.db.create_user("Ben", false).await.unwrap();
+        let ben = AuthContext {
+            user_id: ben_user.id.clone(),
+            admin: false,
+            owner: false,
+            ..AuthContext::owner("ben")
+        };
+        let tools_for = |auth: AuthContext| {
+            let state = state.clone();
+            async move {
+                let mut request: ChatCompletionRequest = serde_json::from_value(json!({
+                    "model": "test", "messages": [], "brazier_memory": {}
+                }))
+                .unwrap();
+                settle_memory_turn(&state, &auth, &mut request)
+                    .await
+                    .unwrap();
+                brazier_runtime::memory_tools::MemoryTools {
+                    db: state.db.clone(),
+                    turn: request.brazier_memory.expect("memory is on"),
+                }
+            }
+        };
+        let run = brazier_runtime::memory_tools::execute;
+
+        let owners = tools_for(owner.clone()).await;
+        let saved = run(
+            &owners,
+            "c1",
+            "save_memory",
+            r#"{"memory":"Owner keeps bees."}"#,
+        )
+        .await;
+        assert!(!saved.is_error, "{}", saved.output);
+
+        let bens = tools_for(ben.clone()).await;
+        let recalled = run(&bens, "c2", "recall_memory", r#"{"query":"bees"}"#).await;
+        assert_eq!(recalled.output, "No memories matched that search.");
+        let saved = run(&bens, "c3", "save_memory", r#"{"memory":"Ben sails."}"#).await;
+        assert!(!saved.is_error, "{}", saved.output);
+
+        let recalled = run(&owners, "c4", "recall_memory", r#"{"query":"sails"}"#).await;
+        assert_eq!(recalled.output, "No memories matched that search.");
+        let texts = |memories: Vec<crate::types::Memory>| -> Vec<String> {
+            memories.into_iter().map(|memory| memory.text).collect()
+        };
+        assert_eq!(
+            texts(owner.store(&state).list_memories().await.unwrap()),
+            ["Owner keeps bees."]
+        );
+        assert_eq!(
+            texts(ben.store(&state).list_memories().await.unwrap()),
+            ["Ben sails."]
+        );
+    }
+
     async fn test_state(data_dir: &std::path::Path) -> AppState {
         let http = reqwest::Client::new();
         let runtime = Runtime::new(data_dir.to_path_buf(), http.clone());
@@ -11188,6 +11390,7 @@ mod tests {
         let db = Database::open(&data_dir.join("brazier.sqlite"))
             .await
             .unwrap();
+        runtime.attach_database(db.clone());
         let execution_location = db.execution_location().await.unwrap();
         let download_queue = DownloadQueue::spawn(
             http.clone(),

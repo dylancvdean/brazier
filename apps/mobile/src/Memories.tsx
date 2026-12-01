@@ -55,8 +55,8 @@ export function Memories({ client, onDevice, hostName, onClose }: {
     </View> : <FlatList data={memories ?? []} keyExtractor={({ id }) => id} contentContainerStyle={styles.panel}
       keyboardShouldPersistTaps="handled"
       ListHeaderComponent={<View style={{ gap: 10 }}>
-        <Text style={styles.listMeta}>What {hostName} remembers about you. Chats from this phone use these memories;
-          new ones are saved from the desktop app.</Text>
+        <Text style={styles.listMeta}>What {hostName} remembers about you. Chats with {hostName} use these memories
+          and can save new ones.</Text>
         <TextInput accessibilityLabel="Search memories" placeholder="Search memories" placeholderTextColor={palette.muted}
           autoCapitalize="none" autoCorrect={false} style={styles.input} value={query} onChangeText={setQuery} />
         {error ? <ErrorText message={error} /> : null}
