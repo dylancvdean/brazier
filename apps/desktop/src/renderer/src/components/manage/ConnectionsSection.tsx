@@ -698,7 +698,14 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
               </button>
             ) : null}
             {tailscaleOrigin && originInput.trim() === tailscaleOrigin ? (
-              <small>The other device must be signed in to the same tailnet. This address also works at home.</small>
+              <>
+                <small>The other device must be signed in to the same tailnet. This address also works at home.</small>
+                {localOrigin ? (
+                  <button type="button" className="secondary-action" onClick={() => setInviteOrigin(localOrigin)}>
+                    Use local network address ({localOrigin})
+                  </button>
+                ) : null}
+              </>
             ) : null}
           </label>
           <label>
