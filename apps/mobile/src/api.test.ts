@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { encodePairingInvite, parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
   chatBranch, chatContext, toolCallsOf, claimInvite, consumeChatStream, daemonClient, DaemonError,
-  pairingOrigin, parseCredential, previewInvite, reasoningOf,
+  pairingOrigin, parseCredential, previewInvite, reasoningOf, regenerationPoint,
 } from './api.ts';
 
 const origin = 'https://brazier.example';
@@ -429,4 +429,16 @@ test('reasoning is reported apart from the reply and read back from a saved mess
   assert.equal(reasoningOf(saved), 'Two plus two.');
   assert.equal(reasoningOf({ metadata: null }), '');
   assert.equal(reasoningOf({ metadata: { reasoning_content: 4 } }), '');
+});
+
+test('a reply is regenerated from the user message it answered', () => {
+  const message = (id: string, role: string, parent_id: string | null, content: unknown = id) => ({ id, role, parent_id, content });
+  const branch = [message('u1', 'user', null), message('a1', 'assistant', 'u1'), message('u2', 'user', 'a1'),
+    message('call', 'assistant', 'u2'), message('result', 'tool', 'call'), message('a2', 'assistant', 'result')];
+  const point = regenerationPoint(branch)!;
+  assert.equal(point.user.id, 'u2');
+  assert.deepEqual(point.history.map(({ id }) => id), ['u1', 'a1', 'u2']);
+  assert.equal(regenerationPoint(branch.slice(0, 3)), null, 'nothing answered the last message yet');
+  assert.equal(regenerationPoint([]), null);
+  assert.equal(regenerationPoint([message('u', 'user', null, [{ type: 'image_url' }]), message('a', 'assistant', 'u')]), null);
 });

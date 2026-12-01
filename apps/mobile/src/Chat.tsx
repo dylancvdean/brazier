@@ -3,7 +3,7 @@ import {
   ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
 } from 'react-native';
 import {
-  chatBranch, chatContext, DaemonError, messageText, reasoningOf, toolCallsOf, turnPath,
+  chatBranch, chatContext, DaemonError, messageText, reasoningOf, regenerationPoint, toolCallsOf, turnPath,
   type Conversation, type Credential, type Message, type Model, type Tool, type ToolCall, type TranscriptMessage,
 } from './api.ts';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
@@ -308,18 +308,20 @@ export function Chat({
     void send(queued[0]);
   }, [busy, model, queued]);
 
-  async function send(prompt: string) {
+  /** Sends `prompt`, or with `again` writes the shown reply anew from the message it answered. */
+  async function send(prompt: string, again?: { user: Message; history: Message[] }) {
     if (!model || busy || currentTurn.current) return;
     const turn = new AbortController();
     currentTurn.current = turn;
     setBusy('Generating…');
     setError('');
-    let stored = false;
+    let stored = !!again;
     let failed = false;
     // Once the reply is complete, Stop no longer discards it: it is being saved.
     let answered = false;
     let opened = selected;
     let known = messages.length;
+    const shown = messages;
     try {
       const chat = opened = selected ?? await api.createConversation(prompt);
       if (!selected) {
@@ -328,7 +330,7 @@ export function Chat({
         setConversations((previous) => [chat, ...previous]);
       }
       if (turn.signal.aborted) return;
-      const { user, history } = await api.appendUserMessage(chat.id, selected ? messages : [], prompt);
+      const { user, history } = again ?? await api.appendUserMessage(chat.id, selected ? messages : [], prompt);
       stored = true;
       setMessages(history);
       known = history.length;
@@ -404,6 +406,8 @@ export function Chat({
       // A turn that failed or was stopped does not carry on with the queue: what was not sent goes back to the composer.
       if (!stored || failed || stopped) unsend(stored ? [] : [prompt]);
       if (stopped) setError('Generation stopped. Unfinished replies are not saved.');
+      // The reply being replaced is still saved: show it again when no new one took its place.
+      if (again && (failed || stopped) && shownChat.current?.id === opened?.id) setMessages(shown);
       currentTurn.current = null;
       setStreamed('');
       setThinking('');
@@ -415,6 +419,7 @@ export function Chat({
 
   const modelName = (id: string) => models.find((entry) => entry.id === id)?.name ?? id;
   const visible = messages.filter(({ role }) => role === 'user' || role === 'assistant');
+  const redo = useMemo(() => model && selected ? regenerationPoint(messages) : null, [model, selected, messages]);
   const savedCalls = useMemo(() => toolCallsOf(messages), [messages]);
   const savedMedia = useMemo(() => mediaByMessage(messages), [messages]);
   const toggleTool = (name: string) => onDisabledTools(disabledTools.includes(name)
@@ -468,6 +473,10 @@ export function Chat({
         <Reasoning live={!streamed} text={thinking} />
         {streamed ? <Markdown text={streamed} /> : null}
       </View> : null}
+      {redo && !busy && !queued.length ? <Pressable accessibilityRole="button" accessibilityLabel="Regenerate reply"
+        hitSlop={6} style={{ alignSelf: 'flex-start' }} onPress={() => void send(messageText(redo.user.content), redo)}>
+        <Text style={styles.listMeta}>↻ Regenerate</Text>
+      </Pressable> : null}
       <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
     </ScrollView>}
     {busy ? <Busy inline label={generating && status ? status : busy} /> : null}

@@ -381,6 +381,16 @@ export function chatBranch(messages: Message[]): Message[] {
   return branch.reverse();
 }
 
+/**
+ * The conversation up to the user message the shown reply answers, for writing that reply again; null when
+ * there is no reply to redo. The old reply stays saved as another branch, as on the desktop app.
+ */
+export function regenerationPoint(branch: readonly Message[]): { user: Message; history: Message[] } | null {
+  const at = branch.map(({ role }) => role).lastIndexOf('user');
+  if (at < 0 || at === branch.length - 1 || typeof branch[at].content !== 'string') return null;
+  return { user: branch[at], history: branch.slice(0, at + 1) };
+}
+
 const wireContent = (content: unknown) => typeof content === 'string' ? content : JSON.stringify(content ?? '');
 
 export function chatContext(messages: Message[]): OpenAiMessage[] {
