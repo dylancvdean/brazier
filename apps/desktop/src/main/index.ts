@@ -2,7 +2,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { accessSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, type WriteStream } from 'node:fs'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
-import { homedir, totalmem } from 'node:os'
+import { homedir, hostname, totalmem } from 'node:os'
+import { hostDisplayName } from './hostName'
 import { join, resolve } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, safeStorage, screen, session, shell, type IpcMainInvokeEvent } from 'electron'
 
@@ -936,11 +937,13 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Conne
     if (launch.insecureRemote) args.push('--allow-insecure-remote')
     if (launch.jitLoading !== undefined) args.push('--jit-loading', String(launch.jitLoading))
   }
+  const localHostName = hostDisplayName(hostname())
   const child = spawn(command, args, {
     cwd: installedApp || useInstalledDaemon ? undefined : repositoryRoot(),
     env: {
       ...process.env,
       ...(COMPUTER_WAYLAND_DISPLAY ? { WAYLAND_DISPLAY: COMPUTER_WAYLAND_DISPLAY } : {}),
+      ...(process.env.BRAZIER_DAEMON_NAME || !localHostName ? {} : { BRAZIER_DAEMON_NAME: localHostName }),
       RUST_LOG: process.env.RUST_LOG ?? 'brazierd=info',
       RUSTUP_TOOLCHAIN: process.env.RUSTUP_TOOLCHAIN ?? 'stable'
     },
