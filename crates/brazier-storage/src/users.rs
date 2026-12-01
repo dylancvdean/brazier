@@ -114,7 +114,7 @@ const USER_COLUMNS: &str = "id, name, role, agent_allowed, created_at";
 impl Database {
     pub async fn list_users(&self) -> anyhow::Result<Vec<User>> {
         Ok(sqlx::query_as::<_, UserRow>(&format!(
-            "SELECT {USER_COLUMNS} FROM users ORDER BY role = 'admin' DESC, created_at, id"
+            "SELECT {USER_COLUMNS} FROM users ORDER BY role = 'admin' DESC, created_at, rowid"
         ))
         .fetch_all(&self.pool)
         .await?

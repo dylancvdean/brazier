@@ -7963,6 +7963,11 @@ async fn audio_transcriptions(
     // reasoning about them. `duration_ms` covers everything the daemon does with
     // the audio: decode, convert, and run the engine.
     let started = std::time::Instant::now();
+    // Before anything about runtimes, so the answer for a file that is not
+    // this user's never depends on what the host has installed.
+    if let Some(sha256) = request.file_sha256.as_deref() {
+        require_blob(&state, &auth, sha256).await?;
+    }
     let settings = state.runtime.settings().await;
     let prefer_streaming = request.stream
         || request
@@ -14080,5 +14085,9 @@ done
 
         let (_, body) = json_request(&app, "GET", "/api/v1/huggingface/access", json!({})).await;
         assert_eq!(body["data"].as_array().unwrap().len(), 0);
+    }
+
+    mod user_isolation {
+        include!("user_isolation_tests.rs");
     }
 }

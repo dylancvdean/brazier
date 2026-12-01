@@ -2110,6 +2110,21 @@ impl Database {
         Ok(row.into())
     }
 
+    /// Raw SQL for tests in other crates that need rows shaped the way an
+    /// older schema wrote them.
+    #[doc(hidden)]
+    pub async fn execute_for_tests(&self, sql: &str) -> anyhow::Result<()> {
+        sqlx::query(sql).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub async fn count_rows_for_tests(&self, table: &str) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
     pub async fn ping(&self) -> anyhow::Result<()> {
         let _: i64 = sqlx::query_scalar("SELECT 1").fetch_one(&self.pool).await?;
         Ok(())
