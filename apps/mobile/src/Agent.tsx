@@ -349,6 +349,8 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
       const asked = unsentPrompt(view.messages, detail.messages.map((record) => record.payload));
       if (asked === null) return;
       prompt = asked;
+      // The loaded session may hold the task though the host does not: load it afresh so it is not sent twice over.
+      await controller.close(id).catch(() => undefined);
       if (activeId.current === id) setView(viewFromDetail(detail));
     });
     if (read && activeId.current === id) void send(prompt);
