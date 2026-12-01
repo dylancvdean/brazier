@@ -1995,7 +1995,7 @@ EXTERNAL SOURCES:
     :path: "../../../node_modules/.pnpm/react-native@0.81.5_@babel+core@7.29.7_supports-color@8.1.1__@types+react@19.1.17_react@19.1.0_supports-color@8.1.1/node_modules/react-native/ReactCommon/yoga"
 
 SPEC CHECKSUMS:
-  BrazierSdcpp: 5f9027db2b0d302233c36be8d7b39be1f213f6e9
+  BrazierSdcpp: 36930628bc588ad0370aa1adc42920c6dd56b57d
   EXConstants: 18ac927605517285307ea8f7ffe6fe7ca538eb5d
   Expo: 661f5120ab5f917b1a4e4c4141a3977eb5946046
   ExpoAsset: 23ffde82c60d84b9e610c7569fba7f2f11e94950
