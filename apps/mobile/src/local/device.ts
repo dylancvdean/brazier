@@ -254,7 +254,18 @@ export const deviceBackend: ChatBackend = {
   },
 };
 
-export const freeSpace = (): number => Paths.availableDiskSpace;
+/**
+ * Space a download can use. What a failed download left staged counts: the next download either carries on
+ * from those files or deletes them.
+ */
+export function freeSpace(): number {
+  let staged = 0;
+  try {
+    const partial = new Directory(modelsRoot(), 'downloading');
+    if (partial.exists) staged = partial.size ?? 0;
+  } catch { /* counted as nothing */ }
+  return Paths.availableDiskSpace + staged;
+}
 
 export async function usableRuntimes(): Promise<RuntimeId[]> {
   return [...(await availableRuntimes(runtimes)).map(({ id }) => id), ...(await imageRuntime.available() ? [imageRuntime.id] : [])];
