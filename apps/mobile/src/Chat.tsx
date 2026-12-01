@@ -17,6 +17,7 @@ import type { NewMessage } from './local/conversations.ts';
 import { extractText } from './local/documents.ts';
 import { Markdown } from './Markdown.tsx';
 import { generatedMediaMessage, mediaByMessage, toolCallMedia } from './media.ts';
+import { forgetBlobFile } from './blobFiles.ts';
 import { MediaList } from './Media.tsx';
 import { pickFiles, pickLibraryMedia, type PickedFile } from './photos.ts';
 import { useTheme } from './theme.ts';
@@ -127,12 +128,16 @@ export function Chat({
   // Files sent with the next message. They are on the host as soon as they are chosen.
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [support, setSupport] = useState(noAttachments);
-  // Files this app put on the host for the incognito chat. They are deleted there when the chat is discarded.
-  const privateFiles = useRef(new Set<string>());
+  // Files sent to the host for the incognito chat, and whether that put them there. They go when the chat is discarded.
+  const privateFiles = useRef(new Map<string, boolean>());
   // Counts incognito chats thrown away, so a file still on its way to the host knows its chat is gone.
   const privateChat = useRef(0);
   const forgetPrivateFiles = () => {
-    for (const sha256 of privateFiles.current) void api.deleteAttachment?.(sha256).catch(() => undefined);
+    for (const [sha256, created] of privateFiles.current) {
+      if (created) void api.deleteAttachment?.(sha256).catch(() => undefined);
+      // The copy this phone kept to show the file goes too.
+      if (credential) forgetBlobFile(credential, sha256);
+    }
     privateFiles.current.clear();
     privateChat.current += 1;
   };
@@ -445,7 +450,7 @@ export function Chat({
             if (stored.created) void api.deleteAttachment?.(stored.sha256).catch(() => undefined);
             return;
           }
-          if (stored.created && privately !== null) privateFiles.current.add(stored.sha256);
+          if (privately !== null) privateFiles.current.set(stored.sha256, !!stored.created || !!privateFiles.current.get(stored.sha256));
           setAttachments((current) => [...current, stored]);
         }
         if (refused.length) setError(refused.join(' '));
