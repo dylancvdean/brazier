@@ -594,7 +594,7 @@ export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
           // A dialog opened on top of Manage keeps Tab to itself.
           if ([...document.querySelectorAll('[aria-modal="true"]')].some((dialog) => dialog !== panel)) return
           const stops = [
-            ...panelRef.current.querySelectorAll<HTMLElement>(
+            ...panel.querySelectorAll<HTMLElement>(
               'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])'
             )
           ].filter((element) => element.getClientRects().length > 0)
@@ -605,7 +605,7 @@ export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
             return
           }
           const current = document.activeElement
-          if (event.shiftKey && (current === first || current === panelRef.current)) {
+          if (event.shiftKey && (current === first || current === panel)) {
             event.preventDefault()
             last.focus()
           } else if (!event.shiftKey && current === last) {
