@@ -14,6 +14,7 @@ import {
   ConnectionProfileStore,
   summarizeConnectionProfile,
   type AgentExecutionMode,
+  type AgentExecutionState,
   previewPairing,
   verifyPairingOrigin,
   localPairingOrigin,
@@ -1617,6 +1618,19 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
     await pointAgentAtSelection()
     return ready
   }
+  /** Where the renderer's agent API calls go; see `agentDaemonAddress`. */
+  const agentRouting = async (
+    agentProblem: string | null
+  ): Promise<{ agent_execution: AgentExecutionState; agent_address?: string; agent_problem?: string }> => {
+    const execution = profiles.agentExecution()
+    if (execution.mode !== 'local') return { agent_execution: execution }
+    const target = agentProblem ? null : await profiles.agentConnection().catch(() => null)
+    return {
+      agent_execution: execution,
+      ...(target ? { agent_address: target.address } : {}),
+      ...(agentProblem ? { agent_problem: agentProblem } : {})
+    }
+  }
   const requireLocalFilesystem = (action: string, agentPaths = false): void => {
     const current = profiles.current()
     // Agent workspaces are on this computer when a remote serves only the model.
@@ -1630,19 +1644,9 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
   let ipcSwitchGeneration = 0
 
   handleTrusted('brazier:connection', async () => {
-    const { api_key: _secret, ...connection } = await profiles.connection()
     const agentProblem = await pointAgentAtSelection()
-    const execution = profiles.agentExecution()
-    if (execution.mode !== 'local') return { ...connection, agent_execution: execution }
-    // Agent sessions live on this computer's daemon; the renderer's agent API
-    // follows it there while everything else stays on the selected remote.
-    const target = agentProblem ? null : await profiles.agentConnection().catch(() => null)
-    return {
-      ...connection,
-      agent_execution: execution,
-      ...(target ? { agent_address: target.address } : {}),
-      ...(agentProblem ? { agent_problem: agentProblem } : {})
-    }
+    const { api_key: _secret, ...connection } = await profiles.connection()
+    return { ...connection, ...(await agentRouting(agentProblem)) }
   })
   handleTrusted('brazier:agent-execution:set', async (_event, mode: AgentExecutionMode) => {
     if (mode !== 'local' && mode !== 'host') throw new Error('Unknown agent execution location.')
@@ -1660,8 +1664,10 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
   })
   handleTrusted('brazier:connection-profiles:verify', async () => {
     const verification = await profiles.verify()
-    if (verification.status === 'healthy') await pointAgentAtSelection()
-    return verification
+    if (verification.status !== 'healthy') return verification
+    // The renderer caches this result as its connection, so it must carry the
+    // agent daemon too or a reconnect would send local agent calls to the remote.
+    return { ...verification, ...(await agentRouting(await pointAgentAtSelection())) }
   })
   handleTrusted(
     'brazier:connection-profiles:preview-pairing',
