@@ -91,6 +91,7 @@ export const DISCOVER_ENGINES = [
   { id: 'llama.cpp', label: 'GGUF', blurb: 'GGUF chat models for llama.cpp' },
   { id: 'mlx-lm', label: 'MLX · text', blurb: 'MLX chat models for Apple silicon' },
   { id: 'mlx-vlm', label: 'MLX · vision', blurb: 'MLX vision models for Apple silicon' },
+  { id: 'whisper.cpp', label: 'Speech to text', blurb: 'Whisper speech-to-text weights for whisper.cpp' },
   { id: 'stable-diffusion.cpp', label: 'Images and video', blurb: 'Image and video models for stable-diffusion.cpp' },
 ] as const;
 export type DiscoverEngine = typeof DISCOVER_ENGINES[number]['id'];

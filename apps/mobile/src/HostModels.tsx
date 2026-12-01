@@ -114,8 +114,8 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
           const next = (await client.downloadJobs()).filter(isModelJob);
           if (!active) return;
           setJobs(next);
-          // The host moves a recommended install on only when its installs are listed, so they are listed
-          // for as long as one is unfinished.
+          // The host finishes a recommended install by itself; its installs are listed for as long as one
+          // is unfinished, to know which downloads it still needs.
           if (setupsOpen.current) {
             const setups = await client.setups();
             if (!active) return;
@@ -301,7 +301,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         {job.status === 'downloading' ? <Action label="Pause" quiet disabled={busy === id}
           onPress={() => void run(id, async () => { await client!.pauseDownload(job.id); await refreshJobs(); })} /> : null}
         {job.status === 'paused' || job.status === 'failed' ? <Action label={job.status === 'failed' ? 'Retry' : 'Resume'} quiet disabled={busy === id}
-          onPress={() => void run(id, async () => { await client!.resumeDownload(job.id); await refreshJobs(); })} /> : null}
+          onPress={() => void run(id, async () => { await client!.resumeDownload(job.id); setupsOpen.current = true; await refreshJobs(); })} /> : null}
         {active ? <Action label="Cancel" quiet danger disabled={busy === id}
           onPress={() => void run(id, async () => { await client!.cancelDownload(job.id); await refreshJobs(); })} />
           : held.has(job.id) ? null : <Action label="Dismiss" quiet disabled={busy === id}
@@ -444,7 +444,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
     setExpanded(repo.id);
     if (opened[repo.id] && !('loading' in opened[repo.id])) return;
     setOpened((current) => ({ ...current, [repo.id]: { loading: true } }));
-    const files = engine === 'llama.cpp' ? client!.hubFiles(repo.id) : Promise.resolve(null);
+    const files = engine === 'llama.cpp' || engine === 'whisper.cpp' ? client!.hubFiles(repo.id, engine) : Promise.resolve(null);
     Promise.all([files, client!.modelTrust(repo.id)]).then(([list, trust]) => {
       setOpened((current) => ({ ...current, [repo.id]: { files: list, trust } }));
     }, (cause: unknown) => {
@@ -488,7 +488,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         quiet={installed} disabled={busy !== null}
         onPress={() => download(repo.id, trust, id, quant.name, async () => {
           for (const file of quant.files) {
-            await client!.queueModelDownload(repo.id, file.path, 'llama.cpp');
+            await client!.queueModelDownload(repo.id, file.path, engine === 'whisper.cpp' ? 'whisper.cpp' : 'llama.cpp');
           }
         })} />
     </View>;
@@ -509,7 +509,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         {state.trust.license ? <Text style={styles.listMeta}>License: {state.trust.license}</Text> : null}
         {state.files ? (state.files.data.length
           ? groupQuants(state.files.data).map((quant) => quantRow(repo, state.trust, quant, state.files!.preferred_filename))
-          : <Text style={styles.listMeta}>No GGUF files found in this repo.</Text>)
+          : <Text style={styles.listMeta}>No {engine === 'whisper.cpp' ? 'Whisper' : 'GGUF'} files found in this repo.</Text>)
           : <>
             <Text style={styles.body}>Full MLX snapshot</Text>
             <Action label={busy === `get:${repo.id}` ? 'Queuing…' : 'Download'} disabled={busy !== null}
