@@ -3526,8 +3526,8 @@ async fn web_fetch(
         .clamp(500, 50_000) as usize;
     let start = arguments.get("start").and_then(Value::as_u64).unwrap_or(0) as usize;
     // Same guarded downloader as the chat `fetch_url` tool: private and local
-    // addresses are refused, every redirect hop is re-vetted, and the shared
-    // fetch rate budget is consumed here too.
+    // addresses are refused and every redirect hop is re-vetted. Only search
+    // is rate limited, never a fetch.
     let download = brazier_runtime::web::download_url(raw_url).await?;
     if brazier_runtime::web::downloaded_is_pdf(&download) {
         return web_fetch_pdf(context, download).await;
