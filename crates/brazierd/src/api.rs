@@ -8505,7 +8505,8 @@ async fn save_turn(
                 .flatten(),
         });
     }
-    if !answer.trim().is_empty() {
+    // A reply cut off while the model was still reasoning is kept for that reasoning.
+    if !answer.trim().is_empty() || !reasoning.trim().is_empty() {
         drafts.push(CreateMessage {
             parent_id: None,
             role: brazier_protocol::types::Role::Assistant,
@@ -11069,6 +11070,21 @@ mod tests {
                 .unwrap()
                 .len(),
             5
+        );
+
+        // A reply that ran out while the model was still reasoning keeps that reasoning.
+        let (tx, source) = mpsc::channel(8);
+        drop(relay_turn(source, Some(turn(&stored[3].id)), slot()));
+        tx.send(Ok(StreamEvent::Reasoning("Still thinking".to_owned())))
+            .await
+            .unwrap();
+        tx.send(Ok(StreamEvent::End)).await.unwrap();
+        assert!(!turns::wait(&conversation.id, Duration::from_secs(5)).await);
+        let stored = state.db.list_messages(&conversation.id).await.unwrap();
+        assert_eq!(stored.len(), 6);
+        assert_eq!(
+            stored[5].metadata.as_ref().unwrap()["reasoning_content"],
+            "Still thinking"
         );
     }
 
