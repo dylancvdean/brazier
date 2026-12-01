@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, safeStorage, screen, session, shell, type IpcMainInvokeEvent } from 'electron'
 
 import { AgentSupervisor, registerAgentIpc } from './agent'
+import { createRendererRecovery } from './rendererRecovery'
 import { terminateChildAndWait } from './childLifecycle'
 import { DesktopLifecycle } from './desktopLifecycle'
 import {
@@ -1458,8 +1459,25 @@ async function createWindow(): Promise<void> {
     report(`[brazier] renderer finished load — session log: ${logPath()}`)
     if (!window.isDestroyed() && !window.isVisible()) window.show()
   })
+  const recoverRenderer = createRendererRecovery()
   window.webContents.on('render-process-gone', (_event, details) => {
     console.error('[brazier] renderer process gone', details)
+    if (window.isDestroyed()) return
+    const action = recoverRenderer(details.reason)
+    if (action === 'reload') {
+      window.webContents.reload()
+    } else if (action === 'give-up') {
+      void dialog.showMessageBox(window, {
+        type: 'error',
+        message: 'Brazier keeps crashing',
+        detail:
+          'The window stopped working several times in a row. Your chats are safe. Quit and reopen Brazier; if it keeps happening, the session log has the details.',
+        buttons: ['Reload', 'Quit']
+      }).then(({ response }) => {
+        if (response === 1) app.quit()
+        else if (!window.isDestroyed()) window.webContents.reload()
+      })
+    }
   })
   // Renderer logs go to the developer tools console, which is a different place
   // from the terminal `pnpm dev` prints to. Development builds forward all
