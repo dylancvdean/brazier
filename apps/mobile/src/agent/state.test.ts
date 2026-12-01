@@ -207,10 +207,14 @@ test('a session the host calls running that this app is not running was cut shor
 });
 
 test('a task the host never stored is sent again instead of continued', () => {
-  const user = (text: string) => ({ role: 'user' as const, text, timestamp: '2026-01-01T00:00:00Z' });
-  const reply = { role: 'assistant' as const, text: 'done', timestamp: '2026-01-01T00:00:01Z' };
-  assert.equal(unsentPrompt([user('fix the bug')], []), 'fix the bug');
-  assert.equal(unsentPrompt([user('one'), reply, user('two')], [user('one'), reply]), 'two');
-  assert.equal(unsentPrompt([user('one'), reply, user('two')], [user('one'), reply, user('two')]), null);
+  const user = (text: string, second: number) => ({ role: 'user' as const, text, timestamp: `2026-01-01T00:00:0${second}Z` });
+  const reply = { role: 'assistant' as const, text: 'done', timestamp: '2026-01-01T00:00:02Z' };
+  assert.equal(unsentPrompt([user('fix the bug', 1)], []), 'fix the bug');
+  assert.equal(unsentPrompt([user('one', 1), reply, user('two', 3)], [user('one', 1), reply]), 'two');
+  assert.equal(unsentPrompt([user('one', 1), reply, user('two', 3)], [user('one', 1), reply, user('two', 4)]), null);
+  // The same words as an earlier task that the host does hold.
+  assert.equal(unsentPrompt([user('again', 1), reply, user('again', 3)], [user('again', 1), reply]), 'again');
+  // A screen loaded from the host shows what the host holds.
+  assert.equal(unsentPrompt([user('one', 1), reply], [user('one', 1), reply]), null);
   assert.equal(unsentPrompt([], []), null);
 });

@@ -136,13 +136,16 @@ export function runCutShort(status: string, runningHere: boolean): boolean {
 /** What the "Continue" button sends after a run that did not finish. */
 export const CONTINUE_PROMPT = 'Continue from where you stopped.';
 
-/** The last task on screen when the host holds no copy of it (the run failed before reaching the host), else null. */
+/**
+ * The last task on screen when the host holds no copy of it (the run failed before reaching the host), else null.
+ * The run stamps the stored copy on this device after the screen's, so a stored task with the same words from
+ * before then is an earlier one.
+ */
 export function unsentPrompt(shown: readonly AgentMessage[], stored: readonly AgentMessage[]): string | null {
-  const tasks = (messages: readonly AgentMessage[]) => messages.flatMap((message) => message.role === 'user' ? [message.text] : []);
-  const asked = tasks(shown);
-  const held = tasks(stored);
-  if (!asked.length || held.length >= asked.length || held.at(-1) === asked.at(-1)) return null;
-  return asked.at(-1)!;
+  const asked = shown.filter((message) => message.role === 'user').at(-1);
+  if (!asked) return null;
+  return stored.some((message) => message.role === 'user' && message.text === asked.text &&
+    Date.parse(message.timestamp) >= Date.parse(asked.timestamp)) ? null : asked.text;
 }
 
 /** The view of a session as the host stored it. */
