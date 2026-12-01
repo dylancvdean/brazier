@@ -2743,18 +2743,24 @@ export function App(): React.JSX.Element {
       }
       // Memory tools have no server-side handler; the renderer executes them
       // against the memory API and feeds the result back to the model.
-      let allClientHandled = true
+      // A name the model made up is answered with an error it can read, so
+      // the reply continues instead of failing.
       for (const call of result.clientToolCalls) {
-        if (isMemoryClientTool(call.name)) {
-          const outcome = wasIncognito
+        {
+          const outcome = !isMemoryClientTool(call.name)
             ? {
-                output: 'Memory is disabled in incognito chats; nothing was saved or read.',
+                output: `Error: there is no tool named \`${call.name}\`. Use one of the tools you were given, or answer directly.`,
                 is_error: true
               }
-            : await executeMemoryClientTool(call, {
-                conversation_id: activeConversationId,
-                message_id: userMessage.id
-              })
+            : wasIncognito
+              ? {
+                  output: 'Memory is disabled in incognito chats; nothing was saved or read.',
+                  is_error: true
+                }
+              : await executeMemoryClientTool(call, {
+                  conversation_id: activeConversationId,
+                  message_id: userMessage.id
+                })
           if (turn !== chatTurnRef.current) return
           const toolMessage = await persistChatMessage(
             activeConversationId,
@@ -2770,14 +2776,8 @@ export function App(): React.JSX.Element {
           if (turn !== chatTurnRef.current) return
           requestMessages = [...requestMessages, toolMessage]
           parentId = toolMessage.id
-        } else {
-          allClientHandled = false
         }
       }
-      if (allClientHandled) continue
-      throw new GenerationFailure(
-        `The model requested client-side tools that Brazier cannot execute: ${result.clientToolCalls.map((call) => call.name).join(', ')}`
-      )
     }
     const assistant = await persistChatMessage(
       activeConversationId,

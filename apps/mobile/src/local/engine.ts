@@ -85,6 +85,38 @@ const MAX_RESULT_CHARS = 4_000;
  */
 const OLD_RESULT_CHARS = 500;
 
+/** Longest one tool call may take before the model is told it timed out. Tools bound themselves well below this. */
+export const TOOL_CALL_TIMEOUT_MS = 60_000;
+
+/**
+ * A tool call that cannot end the reply: one that throws or never settles comes back as an error result the
+ * model can read. Stopping the reply ends the wait at once.
+ */
+export async function survivable(
+  name: string, run: () => Promise<ToolResult>, signal: AbortSignal, timeoutMs = TOOL_CALL_TIMEOUT_MS,
+): Promise<ToolResult> {
+  const failed = (reason: string): ToolResult => ({ output: `Error: the tool ${name} ${reason}`, is_error: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stop = () => undefined as void;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(run).then((result) => typeof result?.output === 'string' ? result
+        : failed('returned nothing. Continue without it or try again.')),
+      new Promise<ToolResult>((resolve) => {
+        timer = setTimeout(() => resolve(failed(
+          `did not finish within ${Math.round(timeoutMs / 1000)} seconds. Continue without it or try again.`)), timeoutMs);
+        stop = () => resolve(failed('was stopped.'));
+        signal.addEventListener('abort', stop, { once: true });
+      }),
+    ]);
+  } catch (cause) {
+    return failed(`failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', stop);
+  }
+}
+
 let callCount = 0;
 /**
  * Nine letters and digits, which is all some chat templates (Mistral's) accept as a call id; new for every
@@ -257,7 +289,7 @@ export function localEngine(
           onTranscript?.({ role: 'assistant', content, tool_calls: wire });
           for (const call of wire) {
             const { name, arguments: args } = call.function;
-            const result = tools.includes(name) ? await localTools!.run(name, args, signal)
+            const result = tools.includes(name) ? await survivable(name, () => localTools!.run(name, args, signal), signal)
               : { output: `Error: the tool ${name} is not available.`, is_error: true };
             stopped();
             const output = result.output.length > MAX_RESULT_CHARS

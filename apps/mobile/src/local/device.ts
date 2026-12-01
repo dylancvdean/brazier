@@ -138,9 +138,10 @@ export const runtimes: readonly Runtime[] = [
   traced(mlxRuntime((model) => filePath(modelDirectory(model.id)))),
 ];
 
+const searchState = { blockedUntil: 0 };
 const chatEngine = localEngine(runtimes, installedModels, {
   definitions: toolDefinitions,
-  run: (name, args, signal) => runLocalTool(name, args, { fetch: fetch as unknown as ToolFetch }, signal),
+  run: (name, args, signal) => runLocalTool(name, args, { fetch: fetch as unknown as ToolFetch, search: searchState }, signal),
 });
 const imageRuntime = traced(sdcppRuntime((model, file) => filePath(new File(modelDirectory(model.id), file))));
 

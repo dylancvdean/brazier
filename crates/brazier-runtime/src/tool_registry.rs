@@ -260,7 +260,117 @@ fn outermost_json_object(text: &str) -> Option<&str> {
     (end > start).then_some(&text[start..=end])
 }
 
+/// Longest a single tool call may run before the model is told it timed out.
+/// Image and video generation legitimately take much longer and bound
+/// themselves.
+const TOOL_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+fn tool_timeout(logical_name: &str) -> Option<std::time::Duration> {
+    (!matches!(logical_name, "generate_image" | "generate_video")).then_some(TOOL_CALL_TIMEOUT)
+}
+
+fn failed_invocation(
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    message: String,
+) -> ToolInvocation {
+    ToolInvocation {
+        call_id: call_id.to_owned(),
+        name: name.to_owned(),
+        arguments: arguments.to_owned(),
+        output: format!("Error: {message}"),
+        is_error: true,
+        media: Vec::new(),
+    }
+}
+
+/// Run one tool call. Whatever happens inside it (an error, a panic, a hang)
+/// comes back as an invocation the model can read, so the turn continues.
 pub async fn execute(
+    ctx: &ToolContext<'_>,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+) -> ToolInvocation {
+    let limit = tool_timeout(&harmony::logical_tool_name(name));
+    guarded(
+        call_id,
+        name,
+        arguments,
+        limit,
+        execute_unguarded(ctx, call_id, name, arguments),
+    )
+    .await
+}
+
+async fn guarded(
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    limit: Option<std::time::Duration>,
+    call: impl Future<Output = ToolInvocation>,
+) -> ToolInvocation {
+    use futures::FutureExt;
+    let call = std::panic::AssertUnwindSafe(call).catch_unwind();
+    let outcome = match limit {
+        Some(limit) => match tokio::time::timeout(limit, call).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                return failed_invocation(
+                    call_id,
+                    name,
+                    arguments,
+                    format!(
+                        "the tool `{name}` did not finish within {} seconds and was stopped. \
+                         Try a narrower request or continue without it.",
+                        limit.as_secs()
+                    ),
+                );
+            }
+        },
+        None => call.await,
+    };
+    outcome.unwrap_or_else(|_| {
+        tracing::error!(tool = name, "tool call panicked");
+        failed_invocation(
+            call_id,
+            name,
+            arguments,
+            format!("the tool `{name}` failed unexpectedly. Continue without it or try again."),
+        )
+    })
+}
+
+/// The tool result for a call to a name nobody offered: neither a tool this
+/// daemon runs nor one the client declared in the request.
+pub fn unknown_tool(call_id: &str, name: &str, arguments: &str) -> ToolInvocation {
+    failed_invocation(
+        call_id,
+        name,
+        arguments,
+        format!(
+            "there is no tool named `{name}`. Use one of the tools you were given, or answer directly."
+        ),
+    )
+}
+
+/// Names of the tools the client declared in the request and runs itself.
+pub fn client_tool_names(request: &crate::types::ChatCompletionRequest) -> Vec<String> {
+    let name = |def: &Value| {
+        def.pointer("/function/name")
+            .or_else(|| def.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    match &request.tools {
+        Some(Value::Array(items)) => items.iter().filter_map(name).collect(),
+        Some(other) => name(other).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+async fn execute_unguarded(
     ctx: &ToolContext<'_>,
     call_id: &str,
     name: &str,
@@ -419,6 +529,67 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    fn ok_invocation() -> ToolInvocation {
+        ToolInvocation {
+            call_id: "c1".into(),
+            name: "t".into(),
+            arguments: "{}".into(),
+            output: "fine".into(),
+            is_error: false,
+            media: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_tool_comes_back_as_an_error_result() {
+        let call = async {
+            if true {
+                panic!("boom");
+            }
+            ok_invocation()
+        };
+        let invocation = guarded("c1", "t", "{}", Some(TOOL_CALL_TIMEOUT), call).await;
+        assert!(invocation.is_error);
+        assert_eq!(invocation.call_id, "c1");
+        assert!(invocation.output.contains("failed unexpectedly"));
+    }
+
+    #[tokio::test]
+    async fn a_hung_tool_comes_back_as_a_timeout_result() {
+        let call = async {
+            std::future::pending::<()>().await;
+            ok_invocation()
+        };
+        let limit = std::time::Duration::from_millis(50);
+        let invocation = guarded("c1", "t", "{}", Some(limit), call).await;
+        assert!(invocation.is_error);
+        assert!(invocation.output.contains("did not finish within"));
+        let passed = guarded("c1", "t", "{}", Some(limit), async { ok_invocation() }).await;
+        assert!(!passed.is_error);
+    }
+
+    #[test]
+    fn generation_tools_have_no_call_timeout() {
+        assert_eq!(tool_timeout("generate_video"), None);
+        assert_eq!(tool_timeout("web_search"), Some(TOOL_CALL_TIMEOUT));
+    }
+
+    #[test]
+    fn client_tool_names_reads_both_definition_shapes() {
+        let request: crate::types::ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [],
+            "tools": [
+                { "type": "function", "function": { "name": "open_file" } },
+                { "name": "flat" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(client_tool_names(&request), ["open_file", "flat"]);
+        let unknown = unknown_tool("c9", "made_up", "{}");
+        assert!(unknown.is_error && unknown.output.contains("no tool named `made_up`"));
+    }
 
     #[test]
     fn merge_requires_tools_active() {

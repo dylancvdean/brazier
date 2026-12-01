@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  FETCH_MAX_BYTES, FETCH_MAX_CHARS, parseArguments, parseSearchResults, readableText, runLocalTool, safeUrl, toolDefinitions,
+  FETCH_MAX_BYTES, FETCH_MAX_CHARS, SEARCH_BACKOFF_MS, parseArguments, parseSearchResults, readableText, runLocalTool, safeUrl, toolDefinitions,
   type ToolFetch,
 } from './tools.ts';
 
@@ -62,7 +62,7 @@ test('web_search posts the query to DuckDuckGo and lists the results', async () 
   assert.deepEqual(asked, { url: 'https://html.duckduckgo.com/html/', body: 'q=tea%20%26%20coffee&b=&kp=-1' });
   assert.deepEqual(result, { output: '1. Example\nhttps://example.com/\nA site.', is_error: false });
   assert.match((await runLocalTool('web_search', '{"query":"x"}', { fetch: serving('<p>anomaly detected</p>') }, never)).output,
-    /^Error: DuckDuckGo is limiting/);
+    /^Error: web search is rate limited: .* Wait 60 seconds before searching again\..*fetch_url is not rate limited/);
   // A limited first endpoint falls back to the lite one, whose page is laid out differently.
   const asked2: string[] = [];
   const fallback: ToolFetch = async (url) => {
@@ -164,4 +164,40 @@ test('only the chosen tools are defined for the model', () => {
     .map((definition) => definition.function.name);
   assert.deepEqual(names, ['web_search', 'fetch_url']);
   assert.deepEqual(toolDefinitions([]), []);
+});
+
+test('a rate-limited search says how many seconds to wait, holds later searches, and never limits fetch_url', async () => {
+  let clock = 1_000_000;
+  let requests = 0;
+  const search = { blockedUntil: 0 };
+  const limitedFetch: ToolFetch = async (url) => {
+    requests += 1;
+    if (!url.includes('duckduckgo')) return page('<p>A page that is long enough to read.</p>');
+    return { ...page('', { status: 429 }), headers: { get: (name: string) => name === 'retry-after' ? '7' : null } };
+  };
+  const environment = { fetch: limitedFetch, now: () => new Date(clock), search };
+  const first = await runLocalTool('web_search', '{"query":"x"}', environment, never);
+  assert.equal(first.is_error, true);
+  assert.match(first.output, /Wait 7 seconds before searching again/);
+  assert.equal(requests, 2);
+  assert.equal(search.blockedUntil, clock + 7_000);
+  // Inside the wait nothing is sent, and the seconds left are reported.
+  clock += 3_000;
+  assert.match((await runLocalTool('web_search', '{"query":"y"}', environment, never)).output, /Wait 4 seconds/);
+  assert.equal(requests, 2);
+  // Fetching is never limited, however often it is called.
+  for (let index = 0; index < 100; index += 1) {
+    assert.equal((await runLocalTool('fetch_url', '{"url":"https://example.com/"}', environment, never)).is_error, false);
+  }
+  // A limited first endpoint with an empty second one is still a limit, not "no results".
+  clock += 5_000;
+  const half = { ...environment, fetch: (async (url: string) => url.includes('lite.') ? page('<p>nothing</p>')
+    : page('', { status: 202 })) as ToolFetch };
+  assert.match((await runLocalTool('web_search', '{"query":"w"}', half, never)).output, /Wait 60 seconds/);
+  clock += 55_000;
+  // After the wait the search is sent again; a block without a header is held for the default time.
+  clock += 5_000;
+  const blocked = { ...environment, fetch: (async () => page('', { status: 202 })) as ToolFetch };
+  assert.match((await runLocalTool('web_search', '{"query":"z"}', blocked, never)).output,
+    new RegExp(`Wait ${SEARCH_BACKOFF_MS / 1000} seconds`));
 });

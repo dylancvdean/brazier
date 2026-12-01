@@ -427,7 +427,15 @@ export class AgentToolExecutor {
       approvalId: approval.id,
       phase: 'started'
     })
-    const verdict = await reviewer.review(request, approval)
+    let verdict: ApprovalReviewVerdict
+    try {
+      verdict = await reviewer.review(request, approval)
+    } catch (cause) {
+      if (request.signal?.aborted) return undefined
+      // A review that cannot run is not a refusal: the user is asked instead.
+      const detail = cause instanceof Error ? cause.message : String(cause)
+      return escalate(`The review could not run (${detail}).`)
+    }
     if (request.signal?.aborted) return undefined
     if (verdict.decision !== 'approve') return escalate(verdict.reason)
 

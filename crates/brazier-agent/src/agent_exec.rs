@@ -326,14 +326,26 @@ async fn execute_inner(
         return Ok(response);
     }
 
-    let outcome = run_tool(
-        context,
-        request,
-        &plan,
-        workspace.as_deref(),
-        output.as_ref(),
-    )
-    .await;
+    // A panic inside a tool is reported to the model like any other failure;
+    // it must not take the request, and with it the agent's turn, down.
+    let outcome = {
+        use futures::FutureExt;
+        std::panic::AssertUnwindSafe(run_tool(
+            context,
+            request,
+            &plan,
+            workspace.as_deref(),
+            output.as_ref(),
+        ))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "the tool `{}` failed unexpectedly. Continue without it or try again.",
+                request.tool
+            ))
+        })
+    };
     let mut response = match outcome {
         Ok(outcome) => {
             // The pi tools bound their own output, by pi's limits and with
@@ -3526,8 +3538,8 @@ async fn web_fetch(
         .clamp(500, 50_000) as usize;
     let start = arguments.get("start").and_then(Value::as_u64).unwrap_or(0) as usize;
     // Same guarded downloader as the chat `fetch_url` tool: private and local
-    // addresses are refused, every redirect hop is re-vetted, and the shared
-    // fetch rate budget is consumed here too.
+    // addresses are refused and every redirect hop is re-vetted. Only search
+    // is rate limited, never a fetch.
     let download = brazier_runtime::web::download_url(raw_url).await?;
     if brazier_runtime::web::downloaded_is_pdf(&download) {
         return web_fetch_pdf(context, download).await;
