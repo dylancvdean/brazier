@@ -23,7 +23,7 @@ function source(stored: Memory[], preference: Partial<typeof defaultMemoryPrefer
 
 test('recalled memories are listed with their dates and kept within the budget', () => {
   assert.equal(memoryContext([], 100, today), null);
-  const context = memoryContext([memory('Lives in Lisbon'), memory('Has a dog', undefined)], 2400, today)!;
+  const context = memoryContext([memory('Lives in Lisbon'), { id: 'dog', text: 'Has a dog' }], 2400, today)!;
   assert.match(context, /today is 2026-03-04/);
   assert.match(context, /- Lives in Lisbon \(updated 2026-01-02\)\n- Has a dog \(updated unknown\)$/);
   assert.doesNotMatch(memoryContext([memory('Lives in Lisbon'), memory('Has a dog')], 45, today)!, /dog/);
