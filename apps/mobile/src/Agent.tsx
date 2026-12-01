@@ -171,7 +171,8 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   function report(cause: unknown) {
     // A refusal can mean the owner turned Agent off for this user; the app asks the host what it may do now.
     if (refused(cause)) onUnauthorized(cause);
-    else setError(agentErrorText(errorText(cause)));
+    // A 403 can also be about this one request, such as a folder the host does not allow, so it is still shown.
+    if (!(cause instanceof DaemonError && cause.status === 401)) setError(agentErrorText(errorText(cause)));
   }
 
   /** Run one host request with a status line; returns whether it succeeded. */
