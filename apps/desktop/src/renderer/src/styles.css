@@ -8907,6 +8907,19 @@ label.span-2 {
   -webkit-app-region: no-drag;
 }
 
+/* The agent pill sits near the window edge; hang its menu from the right. */
+.location-menu.align-end {
+  left: auto;
+  right: 0;
+}
+
+/* The topbar's backdrop filter makes it a stacking context; lift it while a
+   location menu is open so the menu is not painted under the content below. */
+.topbar:has(.location-menu) {
+  position: relative;
+  z-index: 30;
+}
+
 .location-menu-item {
   display: flex;
   align-items: center;
@@ -8977,17 +8990,19 @@ label.span-2 {
   line-height: 1.45;
 }
 
-.connection-status {
+.runtime-card-info > .connection-status {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 4px;
+  margin-top: 6px;
+  overflow: visible;
   font-size: 12px;
 }
 
-.connection-status-advice {
+.runtime-card-info > .connection-status-advice {
   max-width: 520px;
-  color: var(--muted);
+  overflow: visible;
+  white-space: normal;
   font-size: 12px;
   line-height: 1.45;
 }

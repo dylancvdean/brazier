@@ -104,7 +104,14 @@ export function LocationPills(props: Props): React.JSX.Element {
       // Main validates the target first, then reloads the window on success.
       await selectConnectionProfile(id)
     } catch (cause) {
-      onError(errorText(cause))
+      // Nothing changed: say which machine failed and what to do about it.
+      const name = profiles.find((entry) => entry.id === id)?.name ?? 'That connection'
+      const state = await connectionProfileStatus(id).catch(() => null)
+      if (state) setProbes((current) => ({ ...current, [id]: state }))
+      onError(
+        (state && connectionStatusAdvice(state, name)) ??
+          `Could not switch to ${name}: ${errorText(cause)}`
+      )
       setSwitching(null)
     }
   }
@@ -251,7 +258,7 @@ export function LocationPills(props: Props): React.JSX.Element {
             <ChevronDown size={12} />
           </button>
           {open === 'agent' && (
-            <div className="location-menu" role="menu" aria-label="Where the agent runs">
+            <div className="location-menu align-end" role="menu" aria-label="Where the agent runs">
               <div className="popover-title">Agent runs on</div>
               {choices.map((choice) => {
                 const selected = choice.mode === agentMode
