@@ -136,6 +136,15 @@ export function runCutShort(status: string, runningHere: boolean): boolean {
 /** What the "Continue" button sends after a run that did not finish. */
 export const CONTINUE_PROMPT = 'Continue from where you stopped.';
 
+/** The last task on screen when the host holds no copy of it (the run failed before reaching the host), else null. */
+export function unsentPrompt(shown: readonly AgentMessage[], stored: readonly AgentMessage[]): string | null {
+  const tasks = (messages: readonly AgentMessage[]) => messages.flatMap((message) => message.role === 'user' ? [message.text] : []);
+  const asked = tasks(shown);
+  const held = tasks(stored);
+  if (!asked.length || held.length >= asked.length || held.at(-1) === asked.at(-1)) return null;
+  return asked.at(-1)!;
+}
+
 /** The view of a session as the host stored it. */
 export function viewFromDetail(detail: AgentSessionDetail): AgentView {
   return {

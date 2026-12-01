@@ -7,7 +7,7 @@ import { AgentController } from './agent/controller.ts';
 import { agentApi } from './agent/rest.ts';
 import {
   agentErrorText, applyEvent, argsPreview, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
-  CONTINUE_PROMPT, runCutShort, selectableTools, summaryLine, transcriptRows, viewFromDetail,
+  CONTINUE_PROMPT, runCutShort, selectableTools, summaryLine, unsentPrompt, transcriptRows, viewFromDetail,
   type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionSummary, type AgentTool,
   type AgentView, type TimelineEntry,
 } from './agent/state.ts';
@@ -339,6 +339,21 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
     }
   }
 
+  /** Carries on a run that did not finish. A task the host never received is sent again rather than "continued". */
+  async function resume() {
+    if (!active) return;
+    const id = active.id;
+    let prompt = CONTINUE_PROMPT;
+    const read = await attempt('Loading task…', async () => {
+      const detail = await api.session(id);
+      const asked = unsentPrompt(view.messages, detail.messages.map((record) => record.payload));
+      if (asked === null) return;
+      prompt = asked;
+      if (activeId.current === id) setView(viewFromDetail(detail));
+    });
+    if (read && activeId.current === id) void send(prompt);
+  }
+
   async function stop() {
     unsend();
     if (!active) return;
@@ -423,7 +438,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
       {unfinished ? <View style={{ gap: 6, alignItems: 'flex-start' }}>
         <Text style={styles.listMeta}>{view.error ? 'This task stopped before it finished.'
           : 'This task was interrupted before it finished.'}</Text>
-        <Action label="Continue" quiet onPress={() => { setError(''); void send(CONTINUE_PROMPT); }} />
+        <Action label="Continue" quiet onPress={() => void resume()} />
       </View> : null}
       <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
     </ScrollView>}

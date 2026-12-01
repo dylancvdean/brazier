@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  agentErrorText, applyEvent, argsPreview, emptyView, permissionModesFor, runCutShort, selectableTools, summaryLine,
+  agentErrorText, applyEvent, argsPreview, emptyView, permissionModesFor, runCutShort, selectableTools, unsentPrompt, summaryLine,
   transcriptRows, viewFromDetail, type AgentApproval, type AgentEvent, type AgentView,
 } from './state.ts';
 
@@ -204,4 +204,13 @@ test('a session the host calls running that this app is not running was cut shor
   assert.equal(runCutShort('awaiting-approval', false), true);
   assert.equal(runCutShort('running', true), false);
   for (const status of ['idle', 'completed', 'failed', 'cancelled']) assert.equal(runCutShort(status, false), false);
+});
+
+test('a task the host never stored is sent again instead of continued', () => {
+  const user = (text: string) => ({ role: 'user' as const, text, timestamp: '2026-01-01T00:00:00Z' });
+  const reply = { role: 'assistant' as const, text: 'done', timestamp: '2026-01-01T00:00:01Z' };
+  assert.equal(unsentPrompt([user('fix the bug')], []), 'fix the bug');
+  assert.equal(unsentPrompt([user('one'), reply, user('two')], [user('one'), reply]), 'two');
+  assert.equal(unsentPrompt([user('one'), reply, user('two')], [user('one'), reply, user('two')]), null);
+  assert.equal(unsentPrompt([], []), null);
 });
