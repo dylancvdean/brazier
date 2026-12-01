@@ -594,11 +594,16 @@ pub fn download_destination(
     filename: &str,
 ) -> anyhow::Result<PathBuf> {
     models_store::validate_repo_id(repo_id)?;
-    models_store::validate_filename(filename)?;
+    // Whisper weights are mostly ggml `.bin` files, which the GGUF store's check refuses.
+    models_store::validate_relative_path(filename)?;
+    anyhow::ensure!(
+        is_whisper_weight(filename),
+        "only Whisper weight files (.bin or .gguf) are supported"
+    );
     Ok(whisper_root(data_dir).join(repo_id).join(filename))
 }
 
-fn is_whisper_weight(name: &str) -> bool {
+pub(crate) fn is_whisper_weight(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     (lower.ends_with(".bin") || lower.ends_with(".gguf"))
         && (lower.contains("whisper")
@@ -872,6 +877,18 @@ pub async fn transcribe_with_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ggml_weight_has_a_download_destination_and_other_files_do_not() {
+        let dir = std::path::Path::new("/data");
+        let path = download_destination(dir, "ggerganov/whisper.cpp", "ggml-tiny.en.bin").unwrap();
+        assert_eq!(
+            path,
+            whisper_root(dir).join("ggerganov/whisper.cpp/ggml-tiny.en.bin")
+        );
+        assert!(download_destination(dir, "ggerganov/whisper.cpp", "../ggml-tiny.bin").is_err());
+        assert!(download_destination(dir, "ggerganov/whisper.cpp", "README.md").is_err());
+    }
 
     #[test]
     fn model_ids_are_stable() {

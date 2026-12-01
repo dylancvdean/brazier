@@ -1899,6 +1899,8 @@ async fn search_hugging_face(
 #[derive(Debug, Deserialize)]
 struct HubFilesQuery {
     revision: Option<String>,
+    /// `whisper.cpp` lists Whisper weights; anything else lists GGUF files.
+    engine: Option<String>,
 }
 
 async fn list_hub_files(
@@ -1907,14 +1909,24 @@ async fn list_hub_files(
     Query(query): Query<HubFilesQuery>,
 ) -> ApiResult<Json<Value>> {
     let repo_id = format!("{repo_owner}/{repo_name}");
-    let (files, preferred) = hf::list_gguf_files(
-        &state.http,
-        &state.data_dir,
-        &repo_id,
-        query.revision.as_deref(),
-    )
-    .await
-    .map_err(ApiError::internal)?;
+    let listing = if query.engine.as_deref() == Some("whisper.cpp") {
+        hf::list_whisper_files(
+            &state.http,
+            &state.data_dir,
+            &repo_id,
+            query.revision.as_deref(),
+        )
+        .await
+    } else {
+        hf::list_gguf_files(
+            &state.http,
+            &state.data_dir,
+            &repo_id,
+            query.revision.as_deref(),
+        )
+        .await
+    };
+    let (files, preferred) = listing.map_err(ApiError::internal)?;
     Ok(Json(json!({
         "repo_id": repo_id,
         "data": files,
@@ -4155,10 +4167,15 @@ struct StartRecommendationSetupRequest {
 }
 
 fn available_disk_bytes(path: &std::path::Path) -> anyhow::Result<u64> {
+    // The folder may not exist yet; its nearest existing ancestor is on the same volume.
+    let existing = path
+        .ancestors()
+        .find(|candidate| candidate.exists())
+        .context("disk-space check found no existing folder")?;
     #[cfg(unix)]
     {
         let output = std::process::Command::new("df")
-            .args(["-Pk", path.to_string_lossy().as_ref()])
+            .args(["-Pk", existing.to_string_lossy().as_ref()])
             .output()
             .context("check free disk space")?;
         anyhow::ensure!(output.status.success(), "disk-space check failed");
@@ -4175,9 +4192,41 @@ fn available_disk_bytes(path: &std::path::Path) -> anyhow::Result<u64> {
             .context("parse available disk space")?;
         Ok(available_kib.saturating_mul(1024))
     }
-    #[cfg(not(unix))]
-    anyhow::bail!("Brazier cannot verify free disk space on this platform")
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = existing
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut available = 0_u64;
+        // SAFETY: `wide` is a NUL-terminated path that outlives the call, and `available` is a valid out pointer.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        anyhow::ensure!(
+            ok != 0,
+            "disk-space check failed: {}",
+            std::io::Error::last_os_error()
+        );
+        Ok(available)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = existing;
+        anyhow::bail!("Brazier cannot verify free disk space on this platform")
+    }
 }
+
+/// Serializes every read-modify-write of the recommendation state file, so a
+/// setup started while another request is saving progress is not overwritten.
+static RECOMMENDATION_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Persist an onboarding setup before any transfer is enqueued. Repeating the
 /// same request returns its live plan instead of creating duplicate downloads.
@@ -4215,6 +4264,7 @@ async fn start_recommendation_setup(
             required_bytes, available
         )));
     }
+    let _state_guard = RECOMMENDATION_STATE_LOCK.lock().await;
     let mut recorded = recommendations::load_state(&state.data_dir);
     if let Some(existing) = recorded.setups.iter().find(|setup| {
         setup.recommendation_id == request.recommendation_id
@@ -4311,15 +4361,69 @@ fn installed_model_id_for_setup(setup: &recommendations::RecommendationSetup) ->
     None
 }
 
-/// Reconcile persisted plans from the durable activity rows. Polling this is
-/// sufficient after a restart because downloads themselves already resume from
-/// those rows and no browser-local state is involved.
+/// Persisted plans, reconciled on the way out so the answer is current.
 async fn list_recommendation_setups(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let setups = advance_recommendation_setups(&state).await?;
+    state.invalidate_runtimes_cache().await;
+    Ok(Json(json!({ "data": setups })))
+}
+
+/// How often the daemon moves recommendation setups on by itself.
+const SETUP_ADVANCE_INTERVAL_SECS: u64 = 3;
+
+/// Finish recommendation setups on a daemon timer, so a runtime build starts
+/// and the installed model becomes the default with no client watching.
+pub fn spawn_recommendation_setup_advancer(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker =
+            tokio::time::interval(std::time::Duration::from_secs(SETUP_ADVANCE_INTERVAL_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(error) = advance_recommendation_setups(&state).await {
+                tracing::warn!(error = %error.message, "could not advance recommendation setups");
+            }
+        }
+    })
+}
+
+/// Whether every download that failed this setup has since been retried, which
+/// reopens the setup so it can still build its runtime and apply its defaults.
+async fn setup_was_retried(state: &AppState, setup: &recommendations::RecommendationSetup) -> bool {
+    let mut retried = false;
+    for step in &setup.steps {
+        if !matches!(step.status.as_str(), "failed" | "cancelled") {
+            continue;
+        }
+        let Some(job_id) = step.job_id.as_deref() else {
+            return false;
+        };
+        match state.db.get_download_job_public(job_id).await {
+            Ok(job) if !matches!(job.status.as_str(), "failed" | "cancelled") => retried = true,
+            _ => return false,
+        }
+    }
+    retried
+}
+
+/// Reconcile persisted plans from the durable activity rows. The daemon runs
+/// this on a timer and on every listing; downloads themselves already resume
+/// from those rows, so no client-local state is involved.
+async fn advance_recommendation_setups(
+    state: &AppState,
+) -> ApiResult<Vec<recommendations::RecommendationSetup>> {
+    let _state_guard = RECOMMENDATION_STATE_LOCK.lock().await;
     let mut recorded = recommendations::load_state(&state.data_dir);
     let mut changed = false;
     let mut completed = Vec::new();
     let mut builds_to_start = Vec::new();
     for setup in &mut recorded.setups {
+        if setup.status == "failed" && setup_was_retried(state, setup).await {
+            setup.status = "running".to_owned();
+            setup.error = None;
+            setup.updated_at = epoch_seconds();
+            changed = true;
+        }
         if !matches!(setup.status.as_str(), "pending" | "running" | "paused") {
             continue;
         }
@@ -4391,7 +4495,7 @@ async fn list_recommendation_setups(State(state): State<AppState>) -> ApiResult<
         }
     }
     for (setup_id, step_index, request) in builds_to_start {
-        match start_setup_build(&state, request).await {
+        match start_setup_build(state, request).await {
             Ok(job_id) => {
                 if let Some(setup) = recorded
                     .setups
@@ -4434,13 +4538,13 @@ async fn list_recommendation_setups(State(state): State<AppState>) -> ApiResult<
                 .map_err(ApiError::internal)?;
         }
     }
-    state.invalidate_runtimes_cache().await;
     if changed {
+        state.invalidate_runtimes_cache().await;
         recommendations::save_state(&state.data_dir, &recorded)
             .await
             .map_err(ApiError::internal)?;
     }
-    Ok(Json(json!({ "data": recorded.setups })))
+    Ok(recorded.setups)
 }
 
 /// Cancel every unfinished child of a recommendation plan. Completed files are
@@ -4449,6 +4553,7 @@ async fn cancel_recommendation_setup(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    let _state_guard = RECOMMENDATION_STATE_LOCK.lock().await;
     let mut recorded = recommendations::load_state(&state.data_dir);
     let setup = recorded
         .setups
@@ -4603,6 +4708,7 @@ async fn update_recommendation_state(
     State(state): State<AppState>,
     Json(request): Json<UpdateRecommendationStateRequest>,
 ) -> ApiResult<Json<Value>> {
+    let _state_guard = RECOMMENDATION_STATE_LOCK.lock().await;
     let mut recorded = recommendations::load_state(&state.data_dir);
     if let Some(suppressed) = request.suppressed {
         recorded.suppressed = suppressed;
@@ -4636,6 +4742,7 @@ async fn record_recommendation_install(
     State(state): State<AppState>,
     Json(request): Json<RecordRecommendationInstallRequest>,
 ) -> ApiResult<Json<Value>> {
+    let _state_guard = RECOMMENDATION_STATE_LOCK.lock().await;
     let mut recorded = recommendations::load_state(&state.data_dir);
     recommendations::record_install(
         &mut recorded,
@@ -10341,6 +10448,107 @@ mod tests {
         assert_eq!(event["response"]["status"], "failed");
         assert_eq!(event["response"]["error"]["code"], "server_error");
         assert_eq!(event["response"]["error"]["message"], "engine exited");
+    }
+
+    #[test]
+    fn free_disk_space_is_measured_for_a_folder_not_yet_created() {
+        let dir = tempdir().unwrap();
+        assert!(available_disk_bytes(&dir.path().join("not-yet/created")).unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn a_retried_download_reopens_its_failed_setup_and_finishes_it() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let job = state
+            .db
+            .create_queued_download_job(crate::db::QueuedDownloadJobInput {
+                repo_id: "ggerganov/whisper.cpp",
+                filename: "ggml-tiny.bin",
+                revision: "main",
+                kind: "gguf",
+                payload: Some("{}"),
+                label: None,
+                status: "pending",
+            })
+            .await
+            .unwrap();
+        let mut recorded = recommendations::RecommendationState::default();
+        recorded.setups.push(recommendations::RecommendationSetup {
+            id: "setup".into(),
+            recommendation_id: "voice-tiny".into(),
+            categories: vec!["voice".into()],
+            status: "running".into(),
+            steps: vec![recommendations::RecommendationSetupStep {
+                label: "ggml-tiny.bin".into(),
+                kind: "gguf".into(),
+                payload: Value::Null,
+                job_id: Some(job.id.clone()),
+                status: "running".into(),
+            }],
+            error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        recommendations::save_state(dir.path(), &recorded)
+            .await
+            .unwrap();
+
+        state
+            .db
+            .fail_download_job(&job.id, "connection lost")
+            .await
+            .unwrap();
+        let setups = advance_recommendation_setups(&state).await.unwrap();
+        assert_eq!(setups[0].status, "failed");
+        assert_eq!(setups[0].error.as_deref(), Some("connection lost"));
+        // Left alone, a failed setup stays failed.
+        assert_eq!(
+            advance_recommendation_setups(&state).await.unwrap()[0].status,
+            "failed"
+        );
+
+        state.db.requeue_download_job(&job.id).await.unwrap();
+        let setups = advance_recommendation_setups(&state).await.unwrap();
+        assert_eq!(setups[0].status, "running");
+        assert_eq!(setups[0].error, None);
+
+        state
+            .db
+            .complete_download_job(&job.id, "sha", 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            advance_recommendation_setups(&state).await.unwrap()[0].status,
+            "completed"
+        );
+        let installed = recommendations::load_state(dir.path()).installed;
+        assert_eq!(installed["voice"].recommendation_id, "voice-tiny");
+    }
+
+    #[tokio::test]
+    async fn a_setup_recorded_during_a_progress_save_is_kept() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let mut tasks = Vec::new();
+        for index in 0..8 {
+            let state = state.clone();
+            tasks.push(tokio::spawn(async move {
+                let _ = update_recommendation_state(
+                    State(state.clone()),
+                    Json(UpdateRecommendationStateRequest {
+                        suppressed: None,
+                        dismiss: Some(format!("offer-{index}")),
+                    }),
+                )
+                .await;
+                let _ = advance_recommendation_setups(&state).await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(recommendations::load_state(dir.path()).dismissed.len(), 8);
     }
 
     #[tokio::test]

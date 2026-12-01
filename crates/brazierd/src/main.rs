@@ -233,6 +233,8 @@ async fn main() -> anyhow::Result<()> {
     let hf_access_shutdown = Arc::new(tokio::sync::Notify::new());
     let hf_access_checker =
         brazierd::api::spawn_hf_access_checker(state.clone(), Arc::clone(&hf_access_shutdown));
+    // Detached: it holds nothing of its own, so it simply ends with the process.
+    brazierd::api::spawn_recommendation_setup_advancer(state.clone());
 
     let port = args.port.unwrap_or(if args.service {
         brazierd::service::DEFAULT_SERVICE_PORT
