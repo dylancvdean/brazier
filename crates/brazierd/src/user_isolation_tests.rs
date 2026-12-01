@@ -1142,7 +1142,8 @@ async fn a_request_behind_another_users_says_it_is_waiting() {
     let (_, stopped) =
         call(&host, &ben.key, "POST", "/api/v1/generate/cancel", Value::Null).await;
     assert_eq!(stopped["cancelled"], true);
-    assert_eq!(queued.await.unwrap(), StatusCode::BAD_REQUEST);
+    // The status a stopped generation has when it was already running.
+    assert_eq!(queued.await.unwrap(), StatusCode::CONFLICT);
     assert_eq!(host.state.gpu_queue.status(&ana.id).running, 1);
 
     // Leaving the line frees the place; the host goes idle once Ana is done.

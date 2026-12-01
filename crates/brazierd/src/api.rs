@@ -5352,6 +5352,72 @@ async fn unload_model(State(state): State<AppState>) -> ApiResult<Json<serde_jso
     Ok(Json(json!({ "status": "unloaded" })))
 }
 
+/// Load a model in the caller's GPU turn. Loading replaces the model in use,
+/// so it waits like the requests it would otherwise cut off, sending the
+/// `queued` phase meanwhile. The turn is held until the load itself ends,
+/// whether or not the client is still listening.
+async fn prepare_in_turn(
+    state: &AppState,
+    auth: &AuthContext,
+    model_id: &str,
+    agent_mode: bool,
+) -> ApiResult<mpsc::Receiver<anyhow::Result<StreamEvent>>> {
+    let (tx, rx) = mpsc::channel(64);
+    let drain = |mut source: mpsc::Receiver<anyhow::Result<StreamEvent>>,
+                 permit: crate::fair_queue::Permit,
+                 tx: mpsc::Sender<anyhow::Result<StreamEvent>>| async move {
+        let _permit = permit;
+        while let Some(item) = source.recv().await {
+            let _ = tx.send(item).await;
+        }
+    };
+    match state.gpu_queue.try_enter(&auth.user_id) {
+        // Free host: start now, so a model that cannot load answers with an
+        // error status.
+        Ok(permit) => {
+            let source = state
+                .runtime
+                .prepare_model_stream(model_id, agent_mode)
+                .await
+                .map_err(ApiError::from_anyhow)?;
+            tokio::spawn(drain(source, permit, tx));
+        }
+        Err(ticket) => {
+            let (state, user_id, model_id) =
+                (state.clone(), auth.user_id.clone(), model_id.to_owned());
+            tokio::spawn(async move {
+                let notice = StreamEvent::Load {
+                    phase: "queued".to_owned(),
+                    message: QUEUED_MESSAGE.to_owned(),
+                };
+                if tx.send(Ok(notice)).await.is_err() {
+                    return;
+                }
+                let permit = tokio::select! {
+                    permit = ticket.wait() => permit,
+                    () = tx.closed() => return,
+                };
+                // Removed from the host while waiting: nothing is loaded.
+                if !matches!(state.db.get_user(&user_id).await, Ok(Some(_))) {
+                    let _ = tx.send(Err(anyhow::anyhow!("user does not exist"))).await;
+                    return;
+                }
+                match state
+                    .runtime
+                    .prepare_model_stream(&model_id, agent_mode)
+                    .await
+                {
+                    Ok(source) => drain(source, permit, tx).await,
+                    Err(error) => {
+                        let _ = tx.send(Err(error)).await;
+                    }
+                }
+            });
+        }
+    }
+    Ok(rx)
+}
+
 async fn prepare_model(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -5372,83 +5438,30 @@ async fn prepare_model(
             required.as_str()
         )));
     }
-    // Loading a model replaces the one in use, so it takes a turn like the
-    // requests it would otherwise cut off.
     if !query.stream {
-        let _turn = state.gpu_queue.enter(&auth.user_id).await;
-        match state
-            .runtime
-            .prepare_model_stream(&request.model_id, agent_mode)
-            .await
-        {
-            Ok(mut rx) => {
-                while let Some(item) = rx.recv().await {
-                    match item {
-                        Ok(StreamEvent::Load { .. }) => {}
-                        Ok(_) => {}
-                        Err(error) => return Err(ApiError::from_anyhow(error)),
-                    }
-                }
-                state.invalidate_runtimes_cache().await;
-                let residency = state
-                    .runtime
-                    .loaded_model_residency(&request.model_id)
-                    .await;
-                return Ok(Json(json!({
-                    "status": "ready",
-                    "model_id": request.model_id,
-                    "residency": residency,
-                }))
-                .into_response());
+        let mut rx = prepare_in_turn(&state, &auth, &request.model_id, agent_mode).await?;
+        while let Some(item) = rx.recv().await {
+            if let Err(error) = item {
+                return Err(ApiError::from_anyhow(error));
             }
-            Err(error) => return Err(ApiError::from_anyhow(error)),
         }
+        state.invalidate_runtimes_cache().await;
+        let residency = state
+            .runtime
+            .loaded_model_residency(&request.model_id)
+            .await;
+        return Ok(Json(json!({
+            "status": "ready",
+            "model_id": request.model_id,
+            "residency": residency,
+        }))
+        .into_response());
     }
 
-    // Free host: start now, so a model that cannot load answers with an error
-    // status as before. Otherwise the stream opens and says it is waiting.
-    let mut turn = Some(state.gpu_queue.try_enter(&auth.user_id));
-    let mut started = None;
-    if matches!(turn, Some(Ok(_))) {
-        started = Some(
-            state
-                .runtime
-                .prepare_model_stream(&request.model_id, agent_mode)
-                .await
-                .map_err(ApiError::from_anyhow)?,
-        );
-    }
+    let mut event_rx = prepare_in_turn(&state, &auth, &request.model_id, agent_mode).await?;
     let model_id = request.model_id.clone();
     let cache_state = state.clone();
     let events = stream! {
-        let _turn = match turn.take() {
-            Some(Ok(permit)) => permit,
-            Some(Err(ticket)) => {
-                let chunk = json!({
-                    "model_id": model_id,
-                    "phase": "queued",
-                    "message": QUEUED_MESSAGE,
-                });
-                yield Ok::<Event, Infallible>(Event::default().data(chunk.to_string()));
-                ticket.wait().await
-            }
-            None => return,
-        };
-        let mut event_rx = match started.take() {
-            Some(rx) => rx,
-            None => match cache_state
-                .runtime
-                .prepare_model_stream(&model_id, agent_mode)
-                .await
-            {
-                Ok(rx) => rx,
-                Err(error) => {
-                    let body = json!({ "error": { "message": error.to_string() } });
-                    yield Ok::<Event, Infallible>(Event::default().data(body.to_string()));
-                    return;
-                }
-            },
-        };
         while let Some(item) = event_rx.recv().await {
             match item {
                 Ok(StreamEvent::Load { phase, message }) => {
@@ -6216,7 +6229,7 @@ async fn generation_turn(
         .gpu_queue
         .enter_stoppable(&auth.user_id)
         .await
-        .ok_or_else(|| ApiError::bad_request("The generation was stopped before it started."))?;
+        .ok_or_else(|| ApiError::cancelled("generation stopped by the user before it started"))?;
     user_or_not_found(state, &auth.user_id).await?;
     Ok(turn)
 }
