@@ -700,7 +700,8 @@ export class AgentSupervisor {
       running: Boolean(this.worker),
       crashes: this.crashes,
       lastExitCode: this.lastExitCode,
-      retryAt: this.retryAt
+      retryAt: this.retryAt,
+      activeSessions: [...this.activeSessions.keys()]
     }
   }
 }

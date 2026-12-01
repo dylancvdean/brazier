@@ -209,6 +209,30 @@ export async function updateAgentSession(
   })
 }
 
+/**
+ * A session the daemon still records as running although this app is not
+ * running it: the app quit, crashed or updated mid-run. Its run cannot resume.
+ */
+export function agentRunWasInterrupted(
+  lastRunStatus: string | null | undefined,
+  sessionId: string,
+  worker: { activeSessions?: string[] } | null
+): boolean {
+  if (lastRunStatus !== 'running' || !worker?.activeSessions) return false
+  return !worker.activeSessions.includes(sessionId)
+}
+
+/** Records that a session's run ended without finishing, so it stops showing as running. */
+export async function markAgentRunInterrupted(id: string): Promise<void> {
+  await request(`/api/v1/agent/sessions/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({
+      last_run_status: 'failed',
+      agent_note: 'The run was interrupted when Brazier closed. Send a message to continue.'
+    })
+  })
+}
+
 export async function deleteAgentSession(
   id: string,
   options?: { discard_unapplied?: boolean }

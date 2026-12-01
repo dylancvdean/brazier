@@ -73,6 +73,8 @@ export type AgentWorkerStatus = {
   lastExitCode: number | null
   /** Epoch milliseconds before which a respawn will not be attempted. */
   retryAt: number | null
+  /** Sessions whose run this app is carrying out right now. */
+  activeSessions: string[]
 }
 
 /** IPC channel names the renderer sees through the preload bridge. */
