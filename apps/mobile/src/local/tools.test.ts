@@ -189,6 +189,12 @@ test('a rate-limited search says how many seconds to wait, holds later searches,
   for (let index = 0; index < 100; index += 1) {
     assert.equal((await runLocalTool('fetch_url', '{"url":"https://example.com/"}', environment, never)).is_error, false);
   }
+  // A limited first endpoint with an empty second one is still a limit, not "no results".
+  clock += 5_000;
+  const half = { ...environment, fetch: (async (url: string) => url.includes('lite.') ? page('<p>nothing</p>')
+    : page('', { status: 202 })) as ToolFetch };
+  assert.match((await runLocalTool('web_search', '{"query":"w"}', half, never)).output, /Wait 60 seconds/);
+  clock += 55_000;
   // After the wait the search is sent again; a block without a header is held for the default time.
   clock += 5_000;
   const blocked = { ...environment, fetch: (async () => page('', { status: 202 })) as ToolFetch };

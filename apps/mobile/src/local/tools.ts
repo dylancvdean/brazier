@@ -326,16 +326,23 @@ async function webSearch(args: Record<string, unknown>, environment: ToolEnviron
     return parsed;
   });
   // The lite endpoint is limited separately, so it is tried when the first one gives nothing.
+  // A block on either endpoint is remembered, so the searches after it wait instead of deepening it.
+  let blocked: unknown;
+  const tried = (cause: unknown) => {
+    if (signal.aborted) throw cause;
+    if (typeof (cause as { waitMs?: unknown })?.waitMs === 'number') blocked ??= cause;
+    else if (!blocked) throw cause;
+    return [] as SearchResult[];
+  };
   let results = await ask('https://html.duckduckgo.com/html/').catch((cause: unknown) => {
     if (signal.aborted) throw cause;
-    return null;
+    if (typeof (cause as { waitMs?: unknown })?.waitMs === 'number') blocked = cause;
+    return [] as SearchResult[];
   });
-  if (!results?.length) {
-    results = await ask('https://lite.duckduckgo.com/lite/').catch((cause: unknown) => {
-      const waitMs = (cause as { waitMs?: unknown })?.waitMs;
-      if (typeof waitMs === 'number' && environment.search) environment.search.blockedUntil = now() + waitMs;
-      throw cause;
-    });
+  if (!results.length) results = await ask('https://lite.duckduckgo.com/lite/').catch(tried);
+  if (!results.length && blocked) {
+    if (environment.search) environment.search.blockedUntil = now() + (blocked as { waitMs: number }).waitMs;
+    throw blocked;
   }
   if (!results.length) return `No results for "${query}".`;
   return results.map((result, index) =>

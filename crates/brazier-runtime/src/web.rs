@@ -322,32 +322,30 @@ async fn ddg_search(
     {
         return Ok(results.clone());
     }
-    match ddg_lite(client, query, max_results, region, safesearch).await {
-        Ok(results) if !results.is_empty() => Ok(results),
-        Ok(_) => match html {
-            Ok(_) => Ok(Vec::new()),
-            Err(html_error) => Err(html_error),
-        },
-        Err(lite_error) => {
-            // A block on either page is the answer the model needs: how long
-            // to wait. Remember it so the next searches are not sent at all.
-            let limited = [Some(&lite_error), html.as_ref().err()]
-                .into_iter()
-                .flatten()
-                .filter_map(|error| error.downcast_ref::<SearchRateLimited>())
-                .max_by_key(|limited| limited.retry_after)
-                .cloned();
-            if let Some(limited) = limited {
-                *SEARCH_BLOCKED_UNTIL.lock().await = Some(Instant::now() + limited.retry_after);
-                return Err(limited.into());
-            }
-            match html {
-                Err(html_error) => Err(anyhow::anyhow!(
-                    "DuckDuckGo search failed for `{query}` (html: {html_error:#}; lite: {lite_error:#})"
-                )),
-                Ok(_) => Err(lite_error),
-            }
-        }
+    let lite = ddg_lite(client, query, max_results, region, safesearch).await;
+    if let Ok(results) = &lite
+        && !results.is_empty()
+    {
+        return Ok(results.clone());
+    }
+    // A block on either page is the answer the model needs: how long to wait.
+    // Remember it so the next searches are not sent at all.
+    let limited = [html.as_ref().err(), lite.as_ref().err()]
+        .into_iter()
+        .flatten()
+        .filter_map(|error| error.downcast_ref::<SearchRateLimited>())
+        .max_by_key(|limited| limited.retry_after)
+        .cloned();
+    if let Some(limited) = limited {
+        *SEARCH_BLOCKED_UNTIL.lock().await = Some(Instant::now() + limited.retry_after);
+        return Err(limited.into());
+    }
+    match (html, lite) {
+        (Err(html_error), Err(lite_error)) => Err(anyhow::anyhow!(
+            "DuckDuckGo search failed for `{query}` (html: {html_error:#}; lite: {lite_error:#})"
+        )),
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
+        (Ok(_), Ok(_)) => Ok(Vec::new()),
     }
 }
 
