@@ -16,12 +16,15 @@ import { blobFileName, mediaClient, type Generator, type MediaBlob } from './med
 // Each user of a host has their own copy too: a phone paired again as someone else must not show, or lose,
 // what it kept for the person before. The host's owner keeps the unsuffixed names used before hosts had users.
 const owners = new Map<string, string>();
-/** Says whose media and Generate history this phone keeps for a host from now on; `key` is `userKey(...)`. */
+/**
+ * Says whose media and Generate history a pairing keeps; `key` is `userKey(...)`. Held by the pairing's own key, so
+ * work still running for an earlier pairing of the same host keeps writing to that pairing's user.
+ */
 export function keepMediaFor(credential: Credential, key: string): void {
-  owners.set(hostId(credential), key);
+  owners.set(credential.apiKey, key);
 }
 const hostKey = (credential: Credential) =>
-  (hostId(credential) + (owners.get(hostId(credential)) ?? '')).replace(/[^A-Za-z0-9_-]/g, '_');
+  (hostId(credential) + (owners.get(credential.apiKey) ?? '')).replace(/[^A-Za-z0-9_-]/g, '_');
 
 const directory = (credential: Credential) => {
   const cache = new Directory(Paths.cache, 'blobs', hostKey(credential));
