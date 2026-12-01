@@ -28,8 +28,13 @@ import {
   type ConnectionProfile,
   type ConnectionProfileSummary,
   type DaemonApiClient,
-  type DaemonPairingRequest
+  type DaemonPairingRequest,
+  type DaemonUser,
+  type HostWarning,
+  listDaemonUsers
 } from '../../api'
+import { HostUsers } from './HostUsers'
+import { hostAccess, inviteAgentBlock, userNameFor, type HostAccess } from './hostUsers'
 import {
   connectionStatusAdvice,
   connectionStatusLabel,
@@ -92,6 +97,11 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
   const [trustLoading, setTrustLoading] = useState(true)
   const [confirmRevoke, setConfirmRevoke] = useState<string | null>(null)
   const [grantableScopes, setGrantableScopes] = useState<ClientScope[] | null>(null)
+  const [access, setAccess] = useState<HostAccess | null>(null)
+  const [users, setUsers] = useState<DaemonUser[]>([])
+  const [agentAccessWarning, setAgentAccessWarning] = useState<string | null>(null)
+  const [inviteUserId, setInviteUserId] = useState<string | null>(null)
+  const [createdFor, setCreatedFor] = useState<{ name: string | null; warnings: HostWarning[] } | null>(null)
 
   const probe = useCallback(async (id: string): Promise<void> => {
     setStatuses((known) => ({ ...known, [id]: { status: 'checking' } }))
@@ -145,12 +155,26 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
   const reloadTrust = useCallback(async (): Promise<void> => {
     setTrustLoading(true)
     try {
-      const [nextPairings, nextClients] = await Promise.all([
+      const { daemon } = await window.brazier.getConnection()
+      const nextAccess = hostAccess(daemon)
+      setAccess(nextAccess)
+      if (!nextAccess.canManage) {
+        // Asking would only be refused; the section explains instead.
+        setPairings([])
+        setClients([])
+        setUsers([])
+        setTrustError(null)
+        return
+      }
+      const [nextPairings, nextClients, nextUsers] = await Promise.all([
         listDaemonPairings(),
-        listDaemonApiClients()
+        listDaemonApiClients(),
+        nextAccess.admin ? listDaemonUsers() : Promise.resolve(null)
       ])
       setPairings(nextPairings)
       setClients(nextClients)
+      setUsers(nextUsers?.users ?? [])
+      setAgentAccessWarning(nextUsers?.agentAccessWarning ?? null)
       setCreatedPairing((invite) => invite &&
         nextPairings.some((pairing) => pairing.id === invite.pairingId)
         && !nextPairings.some((pairing) => pairing.id === invite.pairingId &&
@@ -326,7 +350,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
       setDraft(EMPTY_REMOTE_PROFILE)
       setConnectNow(claimed.profile.id === current?.id ? null : claimed.profile.id)
       setNotice(
-        `Paired ${claimed.profile.name} with ${claimed.client.scopes.join(', ')} access · Brazier ${claimed.daemon.version}.`
+        `Paired ${claimed.profile.name}${claimed.daemon.user?.role === 'member' ? ` as ${claimed.daemon.user.name}` : ''} with ${claimed.client.scopes.join(', ')} access · Brazier ${claimed.daemon.version}.`
       )
       await reload()
     } catch (cause) {
@@ -351,7 +375,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
 
   async function createPairing(event: FormEvent): Promise<void> {
     event.preventDefault()
-    if (pairingScopes.length === 0) {
+    if (inviteScopes.length === 0) {
       setTrustError('Select at least one client scope.')
       return
     }
@@ -365,8 +389,13 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
       await ensureHealthyDaemon()
       const created = await createDaemonPairing({
         clientName: pairingClientName,
-        scopes: pairingScopes,
-        ttlSeconds: 300
+        scopes: inviteScopes,
+        ttlSeconds: 300,
+        ...(inviteUser && inviteUser.id !== access?.user?.id ? { userId: inviteUser.id } : {})
+      })
+      setCreatedFor({
+        name: users.length > 1 ? (created.user?.name ?? inviteUser?.name ?? null) : null,
+        warnings: created.warnings ?? []
       })
       setNow(Math.floor(Date.now() / 1_000))
       setPairingPreviewReachable(previewReachable)
@@ -488,6 +517,13 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
   const pendingPairings = pairings.filter((pairing) => isPendingDaemonPairing(pairing))
   const activeClients = clients.filter((client) => !client.revoked_at)
   const reviewed = review?.draft === draft ? review.result : null
+  const hostName = current?.kind === 'remote' ? current.name : 'this computer'
+  const inviteUser = users.find((user) => user.id === inviteUserId)
+    ?? users.find((user) => user.id === access?.user?.id)
+  const agentBlock = inviteAgentBlock(inviteUser)
+  const inviteScopes = agentBlock ? pairingScopes.filter((scope) => scope !== 'agent') : pairingScopes
+  const showUsers = users.length > 1
+  const member = access?.user?.role === 'member' ? access.user : null
   const remaining = createdPairing ? Math.max(0, createdPairing.expiresAt - now) : 0
 
   return (
@@ -674,11 +710,25 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
         {reviewed ? (
           <div className="runtime-card" role="status">
             <div className="runtime-card-info">
-              <strong>Review pairing with {reviewed.daemon.display_name}</strong>
+              <strong>
+                {reviewed.user
+                  ? `Joining ${reviewed.daemon.display_name} as ${reviewed.user.name}`
+                  : `Review pairing with ${reviewed.daemon.display_name}`}
+              </strong>
+              {reviewed.user ? (
+                <span>
+                  {reviewed.user.role === 'admin'
+                    ? 'This device will act as the host’s owner and see the owner’s chats, memories and files.'
+                    : `This device will see ${reviewed.user.name}’s chats, memories and files on this host, and no one else’s. Models and settings are shared.`}
+                </span>
+              ) : null}
               <span>Daemon: {new URL(draft.baseUrl.trim()).origin}</span>
               <span>Device name: {reviewed.pairing.client_name}</span>
               <span>Access: {reviewed.pairing.scopes.join(', ')}</span>
               <span>Expires in {Math.max(0, reviewed.pairing.expires_at - now)}s</span>
+              {reviewed.warnings.map((warning) => (
+                <p className="runtime-update-note" role="alert" key={warning.code}>{warning.message}</p>
+              ))}
             </div>
           </div>
         ) : null}
@@ -710,10 +760,30 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
         ) : null}
       </form>
 
+      {access?.admin && access.canManage ? (
+        <HostUsers
+          hostName={hostName}
+          users={users}
+          clients={clients}
+          agentAccessWarning={agentAccessWarning}
+          loading={trustLoading && users.length === 0}
+          onChanged={reloadTrust}
+          onError={setTrustError}
+        />
+      ) : null}
+
       <div className="settings-group">
         <div className="settings-group-head">
           <div>
-            <div className="section-label">Pair clients with {current?.name ?? 'this host'}</div>
+            <div className="section-label">
+              {member ? `Your devices on ${hostName}` : `Pair clients with ${current?.name ?? 'this host'}`}
+            </div>
+            {member ? (
+              <p className="model-help">
+                You are {member.name} on {hostName}. You can pair and revoke your own devices here.
+                Only the host’s owner can add people or manage anyone else’s devices.
+              </p>
+            ) : null}
             <p className="model-help">
               Create a five-minute, one-time invite. Scan its QR code with another device, or copy
               the invite and share it through a trusted channel.
@@ -732,8 +802,13 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
 
         {trustError ? <div className="error-banner" role="alert"><span>{trustError}</span></div> : null}
 
-        {grantableScopes?.length === 0 ? (
-          <p className="model-help">This device does not have permission to manage pairing invitations.</p>
+        {access && !access.canManage ? (
+          <p className="model-help">
+            This device was paired without management access, so it cannot create invites or list
+            devices{member ? ` for ${member.name}` : ''}. {member
+              ? 'Use one of your devices that has it, or ask the host’s owner for an invite that includes management.'
+              : 'Ask the host’s owner for an invite that includes management.'}
+          </p>
         ) : (
         <form className="settings-grid" onSubmit={(event) => void createPairing(event)}>
           <label>
@@ -775,6 +850,22 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
               onChange={(event) => setPairingClientName(event.target.value)}
             />
           </label>
+          {showUsers ? (
+            <label>
+              <span>Who is this device for</span>
+              <select
+                value={inviteUser?.id ?? ''}
+                onChange={(event) => setInviteUserId(event.target.value)}
+              >
+                {users.map((user) => (
+                  <option key={user.id} value={user.id}>
+                    {user.id === access?.user?.id ? `${user.name} (you)` : user.name}
+                  </option>
+                ))}
+              </select>
+              <small>The device will see only this person’s chats, memories and files.</small>
+            </label>
+          ) : null}
           <fieldset>
             <legend>Allowed scopes</legend>
             <small>Start with inference; management can create/revoke clients, and agent can approve machine actions.</small>
@@ -782,18 +873,23 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
               <label key={scope}>
                 <input
                   type="checkbox"
-                  checked={pairingScopes.includes(scope)}
+                  checked={inviteScopes.includes(scope)}
+                  disabled={scope === 'agent' && Boolean(agentBlock)}
                   onChange={() => togglePairingScope(scope)}
                 />
                 <span>{scope}</span>
               </label>
             ))}
+            {agentBlock ? <small>{agentBlock}</small> : null}
+            {!agentBlock && inviteUser?.role === 'member' && inviteScopes.includes('agent') && agentAccessWarning ? (
+              <p className="runtime-update-note" role="alert">{agentAccessWarning}</p>
+            ) : null}
           </fieldset>
           <div className="runtime-actions">
             <button
               className="primary-action"
               type="submit"
-              disabled={!(originInput.trim() || localOrigin) || !pairingClientName.trim() || pairingScopes.length === 0 || working != null}
+              disabled={!(originInput.trim() || localOrigin) || !pairingClientName.trim() || inviteScopes.length === 0 || working != null}
             >
               {working === 'pair:create' ? <LoaderCircle className="spin" size={14} /> : <KeyRound size={14} />}
               Create pairing
@@ -805,7 +901,14 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
         {createdPairing && remaining > 0 ? (
           <article className="runtime-card active">
             <div className="runtime-card-info">
-              <strong>Pair with {createdPairing.hostName}</strong>
+              <strong>
+                {createdFor?.name
+                  ? `Invite for ${createdFor.name} to join ${createdPairing.hostName}`
+                  : `Pair with ${createdPairing.hostName}`}
+              </strong>
+              {createdFor?.warnings.map((warning) => (
+                <p className="runtime-update-note" role="alert" key={warning.code}>{warning.message}</p>
+              ))}
               <span>{createdPairing.origin} · {createdPairing.scopes.join(', ')}</span>
               <span>Expires in {Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, '0')}</span>
               {!pairingPreviewReachable && (
@@ -831,6 +934,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
           </article>
         ) : null}
 
+        {access && !access.canManage ? null : (<>
         <div className="section-label">Pending pairings</div>
         {trustLoading ? (
           <div className="manage-placeholder"><LoaderCircle className="spin" size={16} /> Loading pairings…</div>
@@ -842,7 +946,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
               <article className="runtime-card" key={pairing.id}>
                 <div className="runtime-card-info">
                   <strong>{pairing.client_name}</strong>
-                  <span>{pairing.scopes.join(', ')} · expires {new Date(pairing.expires_at * 1_000).toLocaleString()}</span>
+                  <span>{showUsers ? `For ${userNameFor(users, pairing.user_id)} · ` : ''}{pairing.scopes.join(', ')} · expires {new Date(pairing.expires_at * 1_000).toLocaleString()}</span>
                 </div>
                 <div className="library-card-actions">
                   <button
@@ -870,7 +974,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
                 <div className="runtime-card-info">
                   <strong>{client.name}</strong>
                   <span>
-                    {client.scopes.join(', ')} · {client.last_used_at
+                    {showUsers ? `${userNameFor(users, client.user_id)} · ` : ''}{client.scopes.join(', ')} · {client.last_used_at
                       ? `last used ${new Date(client.last_used_at).toLocaleString()}`
                       : `created ${new Date(client.created_at).toLocaleString()}`}
                   </span>
@@ -897,6 +1001,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
             ))}
           </div>
         )}
+        </>)}
       </div>
     </section>
   )

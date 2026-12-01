@@ -732,6 +732,8 @@ export function App(): React.JSX.Element {
     useState<WorkspaceModesPreference>(DEFAULT_WORKSPACE_MODES)
   const [daemonClient, setDaemonClient] =
     useState<Extract<Awaited<ReturnType<typeof verifyDaemonConnection>>, { status: 'healthy' }>['daemon']['client']>()
+  const [daemonUser, setDaemonUser] =
+    useState<Extract<Awaited<ReturnType<typeof verifyDaemonConnection>>, { status: 'healthy' }>['daemon']['user']>()
   const workspaceModes = useMemo(() => {
     // Computer Use is unavailable on Windows in this beta, whatever the
     // daemon-wide preference says (it may have been enabled from another host).
@@ -1781,6 +1783,7 @@ export function App(): React.JSX.Element {
     }
     cacheVerifiedConnection(result)
     setDaemonClient(result.daemon.client)
+    setDaemonUser(result.daemon.user)
     setConnectionProblem(null)
     // The reducer decides whether this reconnect needs a rehydrate.
     updateDaemonConnection({ type: 'reachable', version: result.daemon.version })
@@ -3632,6 +3635,7 @@ export function App(): React.JSX.Element {
             busy={busy || coordinatorWorking || Boolean(shellComposer?.running)}
         discards={incognito && messages.length > 0 ? 'the incognito chat' : null}
             scopes={daemonClient?.scopes}
+            user={daemonUser}
             onReconnect={() => void reconnectDaemon()}
             onManage={() => openManage('connections')}
             onError={setError}
