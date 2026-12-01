@@ -20,6 +20,7 @@ pub mod knowledge;
 pub mod llama;
 pub mod mcp;
 pub mod media;
+pub mod memory_tools;
 pub mod mlx;
 pub mod model_bindings;
 pub mod model_library;
