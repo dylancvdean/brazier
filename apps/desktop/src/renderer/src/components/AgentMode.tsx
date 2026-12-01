@@ -1323,7 +1323,7 @@ export function AgentMode(props: Props): React.JSX.Element {
         // A run this app is not carrying out was cut off by a quit, crash or
         // update; showing it as running would leave a spinner that never ends.
         const worker = await window.brazier.agent.status().catch(() => null)
-        const interrupted = agentRunWasInterrupted(detail.session.last_run_status, id, worker)
+        const interrupted = agentRunWasInterrupted(detail.session, worker)
         setRunning(detail.session.last_run_status === 'running' && !interrupted)
         if (interrupted) {
           void markAgentRunInterrupted(id).catch(() => undefined)

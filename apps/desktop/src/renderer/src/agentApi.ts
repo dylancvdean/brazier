@@ -209,17 +209,28 @@ export async function updateAgentSession(
   })
 }
 
+/** A run writes to its session far more often than this while it is alive. */
+const AGENT_RUN_QUIET_MS = 10 * 60_000
+
 /**
- * A session the daemon still records as running although this app is not
- * running it: the app quit, crashed or updated mid-run. Its run cannot resume.
+ * A session the daemon still records as running although nothing is running
+ * it: the app that ran it quit, crashed or updated mid-run. This app is not
+ * running it, and it has been quiet too long to be a phone's or another
+ * desktop's live run. Its run cannot resume.
  */
 export function agentRunWasInterrupted(
-  lastRunStatus: string | null | undefined,
-  sessionId: string,
-  worker: { activeSessions?: string[] } | null
+  session: { id: string; last_run_status?: string | null; updated_at?: string | null },
+  worker: { activeSessions?: string[] } | null,
+  now = Date.now()
 ): boolean {
-  if (lastRunStatus !== 'running' || !worker?.activeSessions) return false
-  return !worker.activeSessions.includes(sessionId)
+  if (session.last_run_status !== 'running' || !worker?.activeSessions) return false
+  if (worker.activeSessions.includes(session.id)) return false
+  // The daemon stores UTC as `YYYY-MM-DD HH:MM:SS`.
+  const stamp = session.updated_at?.trim() ?? ''
+  const updated = Date.parse(
+    /[zZ]|[+-]\d\d:?\d\d$/.test(stamp) ? stamp : `${stamp.replace(' ', 'T')}Z`
+  )
+  return Number.isFinite(updated) && now - updated > AGENT_RUN_QUIET_MS
 }
 
 /** Records that a session's run ended without finishing, so it stops showing as running. */
