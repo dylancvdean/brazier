@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Message, ToolCall } from './api.ts';
 import {
-  addHistory, blobFileName, entryDetails, generateBody, generatedMediaMessage, generationModels, generationProgress,
-  historyEntry, isCancellation, maxHistory, mediaByMessage, mediaClient, messageBlobs, parseHistory, toolCallMedia,
+  addHistory, blobFileName, entryDetails, frameSlots, generateBody, generatedMediaMessage, generationModels, generationProgress,
+  historyEntry, isCancellation, maxHistory, mediaByMessage, mediaClient, messageBlobs, parseHistory, photoProblem, toolCallMedia,
   type GenerateForm, type HistoryEntry,
 } from './media.ts';
 
@@ -17,6 +17,17 @@ const part = (sha256: string, call_id?: string, mime_type = 'image/png') =>
 const message = (id: string, role: string, content: unknown, extra: Partial<Message> = {}): Message =>
   ({ id, parent_id: null, role, content, ...extra });
 
+test('a video model is offered the photos it can use, and a photo the host would refuse is caught first', () => {
+  assert.deepEqual(frameSlots({ conditioning: 'init_image' }).map(({ slot, label }) => [slot, label]), [['start', 'Starting image']]);
+  assert.deepEqual(frameSlots({ conditioning: 'first_last_frame' }).map(({ label }) => label), ['First frame', 'Last frame']);
+  for (const model of [undefined, {}, { conditioning: 'text' as const }, { conditioning: 'references' as const }]) {
+    assert.deepEqual(frameSlots(model), []);
+  }
+  assert.equal(photoProblem({ base64: 'QQ==', mimeType: 'image/jpeg' }), null);
+  assert.match(photoProblem({ base64: 'QQ==', mimeType: 'image/heic' })!, /JPEG/);
+  assert.match(photoProblem({ base64: 'A'.repeat(14 * 1024 * 1024), mimeType: 'image/png' })!, /10 MB/);
+});
+
 test('a form becomes a request that leaves blank settings to the host', () => {
   assert.deepEqual(generateBody(form), { prompt: 'a fox', model_id: 'sdcpp-image:flux', width: 512, height: 768 });
   assert.deepEqual(generateBody({ ...form, negative: 'blur', steps: '20', seed: '0', frames: '33' }),
@@ -25,6 +36,9 @@ test('a form becomes a request that leaves blank settings to the host', () => {
 });
 
 test('a form that cannot be sent says why', () => {
+  assert.deepEqual(generateBody({ ...form, modality: 'video' }, { start: 'aa', end: 'bb' }),
+    { prompt: 'a fox', model_id: 'sdcpp-image:flux', width: 512, height: 768, init_image_blob: 'aa', end_image_blob: 'bb' });
+  assert.equal('init_image_blob' in (generateBody(form, { start: 'aa' }) as object), false, 'an image request takes no frames');
   assert.equal(generateBody({ ...form, modelId: '' }), 'Choose an image model.');
   assert.equal(generateBody({ ...form, prompt: '  ' }), 'Enter a prompt.');
   assert.match(generateBody({ ...form, steps: '0' }) as string, /^Steps must be/);
@@ -190,6 +204,14 @@ test('the media client sends the key, validates results and refuses odd blob ids
     url: 'https://host:1/api/v1/generate/video', method: 'POST', auth: 'Bearer key',
     body: '{"prompt":"p","model_id":"m","width":1,"height":1}',
   });
+  reply = { sha256: sha('b'), mime_type: 'image/jpeg' };
+  assert.equal(await client.upload({ base64: 'QQ==', mimeType: 'image/jpeg', name: 'cat.jpg' }), sha('b'));
+  assert.deepEqual(seen.at(-1), {
+    url: 'https://host:1/api/v1/blobs', method: 'POST', auth: 'Bearer key',
+    body: '{"mime_type":"image/jpeg","data_base64":"QQ==","filename":"cat.jpg"}',
+  });
+  reply = {};
+  await assert.rejects(client.upload({ base64: 'QQ==', mimeType: 'image/jpeg' }), /did not keep/);
   reply = { blob: { sha256: 'x' } };
   await assert.rejects(client.generate('image', { prompt: 'p', model_id: 'm', width: 1, height: 1 }), /did not return/);
   reply = { active: null };

@@ -40,7 +40,11 @@ export type DownloadJob = {
   id: string; kind: string; repo_id: string; filename: string; status: string; bytes_downloaded: number;
   total_bytes: number | null; error: string | null; label: string | null;
 };
-export type Model = { id: string; name?: string; engine?: string; owned_by?: string; capabilities?: { output_modalities: string[] } };
+export type Model = {
+  id: string; name?: string; engine?: string; owned_by?: string; capabilities?: { output_modalities: string[] };
+  /** What an installed video model can be given besides the prompt. Hosts before this field leave it out. */
+  conditioning?: 'text' | 'init_image' | 'first_last_frame' | 'references' | null;
+};
 /** `updated_at` is the time of the last message: ISO 8601 on this device, SQLite's UTC `YYYY-MM-DD HH:MM:SS` on a host. */
 export type Conversation = { id: string; title: string; updated_at?: string };
 
