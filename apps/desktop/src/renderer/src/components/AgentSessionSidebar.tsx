@@ -39,7 +39,8 @@ export function AgentSessionSidebar({ controls }: Props): React.JSX.Element {
             session.runtime_id ?? '',
             session.runtime_metadata?.worktree?.source_path ?? '',
             session.runtime_metadata?.worktree?.branch ?? '',
-            session.last_run_status ?? ''
+            session.last_run_status ?? '',
+            runStatusLabel(session.last_run_status)
           ]
             .join(' ')
             .toLowerCase()
