@@ -1,4 +1,5 @@
 import { isCertificateSha256, normalizeShareableOrigin, PAIRING_SCOPES, type PairingScope } from '../../../packages/pairing/src/invite.ts';
+import { recallMemories, type Memory, type MemoryPreference } from './memories.ts';
 
 export type InviteInput = { origin: string; pairingId: string; code: string; certificateSha256?: string };
 export type Credential = { origin: string; instanceId: string; apiKey: string; certificateSha256?: string };
@@ -288,6 +289,17 @@ export function daemonClient(fetch: Request, credential: Credential) {
     },
     async tools(): Promise<Tool[]> {
       return (await json<{ data: Tool[] }>('/api/v1/tools')).data;
+    },
+    async memories(query?: string, limit = 100): Promise<Memory[]> {
+      const search = query ? `&q=${encodeURIComponent(query)}` : '';
+      return (await json<{ data: Memory[] }>(`/api/v1/memories?limit=${limit}${search}`)).data;
+    },
+    async removeMemory(id: string): Promise<void> {
+      await json(`/api/v1/memories/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+    memoryPreference: () => json<MemoryPreference>('/api/v1/preferences/memory'),
+    recall(prompt: string): Promise<string | null> {
+      return recallMemories(this, prompt);
     },
     wikipediaLibrary: (refresh = false) =>
       json<WikipediaLibrary>(`/api/v1/knowledge/wikipedia${refresh ? '?refresh=true' : ''}`),

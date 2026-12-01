@@ -1,0 +1,70 @@
+import { useEffect, useState } from 'react';
+import { Alert, FlatList, Text, TextInput, View } from 'react-native';
+import { DaemonError } from './api.ts';
+import type { Memory } from './memories.ts';
+import { useTheme } from './theme.ts';
+import { Action, barTextScale, Busy, ErrorText, errorText, IconButton, useStyles } from './ui.tsx';
+
+export type MemoryClient = {
+  memories(query?: string, limit?: number): Promise<Memory[]>;
+  removeMemory(id: string): Promise<void>;
+};
+
+/** What a paired host remembers about the user. The desktop app saves and tidies memories; here they are read and forgotten. */
+export function Memories({ client, hostName, onClose }: { client: MemoryClient | null; hostName: string; onClose: () => void }) {
+  const styles = useStyles();
+  const palette = useTheme();
+  const [memories, setMemories] = useState<Memory[] | null>(null);
+  const [query, setQuery] = useState('');
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!client) return;
+    let current = true;
+    // Typing searches the host; wait for a pause so each letter is not a request.
+    const timer = setTimeout(() => {
+      client.memories(query.trim() || undefined).then((found) => { if (current) { setMemories(found); setError(''); } })
+        .catch((cause: unknown) => {
+          if (current) setError(cause instanceof DaemonError && cause.status === 404
+            ? `${hostName} runs an older Brazier without memory. Update it to use memories here.` : errorText(cause));
+        });
+    }, query ? 250 : 0);
+    return () => { current = false; clearTimeout(timer); };
+  }, [client, hostName, query]);
+
+  const forget = (memory: Memory) => Alert.alert('Forget this memory?', memory.text, [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Forget', style: 'destructive', onPress: () => {
+      client?.removeMemory(memory.id)
+        .then(() => setMemories((shown) => shown?.filter(({ id }) => id !== memory.id) ?? null))
+        .catch((cause: unknown) => setError(errorText(cause)));
+    } },
+  ]);
+
+  return <View style={styles.container}>
+    <View style={styles.topBar}>
+      <IconButton glyph="‹" label="Back" onPress={onClose} />
+      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Memory</Text>
+    </View>
+    {!client ? <View style={styles.panel}>
+      <Text style={styles.body}>Memory is kept by a host. Chats on this device do not use it.</Text>
+    </View> : <FlatList data={memories ?? []} keyExtractor={({ id }) => id} contentContainerStyle={styles.panel}
+      keyboardShouldPersistTaps="handled"
+      ListHeaderComponent={<View style={{ gap: 10 }}>
+        <Text style={styles.listMeta}>What {hostName} remembers about you. Chats from this phone use these memories;
+          new ones are saved from the desktop app.</Text>
+        <TextInput accessibilityLabel="Search memories" placeholder="Search memories" placeholderTextColor={palette.muted}
+          autoCapitalize="none" autoCorrect={false} style={styles.input} value={query} onChangeText={setQuery} />
+        {error ? <ErrorText message={error} /> : null}
+        {memories === null && !error ? <Busy inline label="Loading memories…" /> : null}
+      </View>}
+      ListEmptyComponent={memories ? <Text style={styles.body}>
+        {query.trim() ? 'No memories match.' : 'Nothing remembered yet.'}</Text> : null}
+      renderItem={({ item }) => <View style={styles.card}>
+        <Text selectable style={styles.body}>{item.text}</Text>
+        <Text style={styles.listMeta}>{[item.pinned ? 'Pinned' : '', item.kind ?? '', item.updated_at?.slice(0, 10) ?? '']
+          .filter(Boolean).join('  ·  ')}</Text>
+        <Action label="Forget" quiet danger onPress={() => forget(item)} />
+      </View>} />}
+  </View>;
+}

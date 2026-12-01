@@ -341,7 +341,11 @@ export function Chat({
       const calls: ToolCall[] = [];
       // What the model reasoned since its last tool round; saved with the message it led to.
       let thought = '';
-      const answer = await api.chat(model, chatContext(history), turn.signal, {
+      const remembered = await api.recall?.(prompt).catch(() => null);
+      if (turn.signal.aborted) return;
+      // Sent with this turn only: memories are the host's to keep, not part of the conversation.
+      const context = [...(remembered ? [{ role: 'system', content: remembered }] : []), ...chatContext(history)];
+      const answer = await api.chat(model, context, turn.signal, {
         onToken: (token) => { setStatus(''); setStreamed((text) => text + token); },
         onReasoning: (text) => { thought += text; setStatus(''); setThinking(thought); },
         onToolCall: (call) => { calls.push(call); setRunning([...calls]); setStatus(''); },

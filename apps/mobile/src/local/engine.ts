@@ -28,6 +28,8 @@ export type ChatBackend = ChatEngine & {
   appendUserMessage(id: string, viewedBranch: readonly Message[], content: string):
     Promise<{ user: Message; history: Message[] }>;
   tools(): Promise<Tool[]>;
+  /** What the host remembers about the user that this turn should see, as a system message; hosts only. */
+  recall?(prompt: string): Promise<string | null>;
   /** On this device: whether the model's runtime can call tools. A host decides this itself. */
   supportsTools?(modelId: string): Promise<boolean>;
   /** On this device: a reason to ask before loading the model, such as one too large for memory. */
