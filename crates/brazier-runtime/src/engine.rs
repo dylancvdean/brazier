@@ -3035,7 +3035,7 @@ impl Engine for Runtime {
                 }
             }
         }
-        unreachable!("the last tool round always returns")
+        anyhow::bail!("generation exceeded the tool round limit");
     }
 }
 
@@ -3055,8 +3055,8 @@ struct ToolRound<'a, 'ctx> {
     round_text: String,
     round_reasoning: Option<String>,
     calls: &'a [llama::AccumulatedToolCall],
-    /// Tools the client declared and runs itself; a call to any other name
-    /// that this daemon cannot run is answered with an error result.
+    /// Tools the client declared and runs itself. When there are none, a call
+    /// this daemon cannot run is answered with an error result.
     client_tools: &'a [String],
     context: &'a mut ToolContext<'ctx>,
     model_caps: &'a crate::types::ModelCapabilities,
@@ -3101,13 +3101,16 @@ async fn append_tool_round(round: ToolRound<'_, '_>) -> AppendRoundOutcome {
     for call in calls {
         let invocation = if tool_registry::can_execute(&call.name) {
             tool_registry::execute(ctx, &call.id, &call.name, &call.arguments).await
-        } else if is_client_tool(client_tools, &call.name) {
+        } else if client_tools.is_empty() {
+            // The client declared no tools of its own, so this is a name the
+            // model made up. Handing it to the client would end the turn with
+            // a call nothing can answer.
+            tool_registry::unknown_tool(&call.id, &call.name, &call.arguments)
+        } else {
+            // A client that runs its own tools also resolves their aliases
+            // and answers unknown names itself.
             client_calls.push(call.clone());
             continue;
-        } else {
-            // A name the model made up. Handing it to the client would end
-            // the turn with a call nothing can answer.
-            tool_registry::unknown_tool(&call.id, &call.name, &call.arguments)
         };
         // A fetch_url that ingested a PDF produces document media. Register it
         // in the conversation's document list right away so a later round's
@@ -3162,13 +3165,6 @@ async fn append_tool_round(round: ToolRound<'_, '_>) -> AppendRoundOutcome {
         };
     }
     AppendRoundOutcome::Continue
-}
-
-fn is_client_tool(client_tools: &[String], name: &str) -> bool {
-    let logical = crate::harmony::logical_tool_name(name);
-    client_tools
-        .iter()
-        .any(|tool| tool == name || *tool == logical)
 }
 
 /// Add documents a tool invocation produced (a PDF `fetch_url` just ingested)
