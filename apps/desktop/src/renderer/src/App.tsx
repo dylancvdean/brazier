@@ -96,6 +96,7 @@ import {
   unloadModel,
   updateConversation,
   updateRecommendationState,
+  deleteAttachmentBlob,
   uploadAttachmentBlob,
   type WorkspaceModesPreference,
   fetchMemoryPreference,
@@ -364,10 +365,12 @@ function latestBranchTipId(messages: Message[], startId: string): string {
 function BranchNavigator({
   messages,
   messageId,
+  disabled = false,
   onSelect
 }: {
   messages: Message[]
   messageId: string
+  disabled?: boolean
   onSelect: (id: string) => void
 }): React.JSX.Element | null {
   const siblings = branchSiblings(messages, messageId)
@@ -379,7 +382,7 @@ function BranchNavigator({
         type="button"
         title="Previous branch"
         aria-label="Previous branch"
-        disabled={index === 0}
+        disabled={disabled || index === 0}
         onClick={() => onSelect(siblings[index - 1].id)}
       >
         <ChevronLeft size={13} />
@@ -389,7 +392,7 @@ function BranchNavigator({
         type="button"
         title="Next branch"
         aria-label="Next branch"
-        disabled={index === siblings.length - 1}
+        disabled={disabled || index === siblings.length - 1}
         onClick={() => onSelect(siblings[index + 1].id)}
       >
         <ChevronRight size={13} />
@@ -462,7 +465,8 @@ async function fileToAttachment(file: File): Promise<Attachment> {
     id: crypto.randomUUID(),
     name: file.name,
     type: file.type || stored.mime_type,
-    sha256: stored.sha256
+    sha256: stored.sha256,
+    ...(stored.created ? { created: true } : {})
   }
 }
 
@@ -635,6 +639,16 @@ export function App(): React.JSX.Element {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
   const [tipId, setTipId] = useState<string | null>(null)
+  // While a sent message is being edited the chat is shown up to it. Cancel
+  // goes back to the branch that was shown and to what was in the composer.
+  const [editing, setEditing] = useState<{
+    tipId: string | null
+    draft: string
+    attachments: Attachment[]
+  } | null>(null)
+  // Files this window put on the host for the incognito chat; deleted there
+  // when the chat is discarded.
+  const incognitoUploadsRef = useRef(new Set<string>())
   const [draft, setDraft] = useState('')
   const draftsRef = useRef({ chat: '', agent: '', computer: '' })
   const chatTurnRef = useRef(0)
@@ -1901,6 +1915,42 @@ export function App(): React.JSX.Element {
     void session.endVoice()
   }, [appMode, session.endVoice, session.snapshot.voiceStatus])
 
+  useEffect(() => {
+    setEditing(null)
+    if (incognito) return
+    for (const sha256 of incognitoUploadsRef.current) {
+      void deleteAttachmentBlob(sha256).catch(() => undefined)
+    }
+    incognitoUploadsRef.current.clear()
+  }, [conversationId, incognito])
+
+  // The chat's ⋯ menu closes on a press anywhere outside it.
+  useEffect(() => {
+    if (!conversationMenuId) return
+    const close = (): void => {
+      setConversationMenuId(null)
+      setConfirmDeleteId(null)
+    }
+    const pressed = (event: PointerEvent): void => {
+      const target = event.target instanceof Element ? event.target : null
+      if (!target?.closest('.conversation-menu, .conversation-menu-button')) close()
+    }
+    document.addEventListener('pointerdown', pressed, true)
+    window.addEventListener('blur', close)
+    return () => {
+      document.removeEventListener('pointerdown', pressed, true)
+      window.removeEventListener('blur', close)
+    }
+  }, [conversationMenuId])
+
+  function cancelEdit(): void {
+    if (!editing || busy) return
+    setTipId(editing.tipId)
+    setDraft(editing.draft)
+    setAttachments(editing.attachments)
+    setEditing(null)
+  }
+
   function confirmOrLeaveIncognito(proceed: () => void): void {
     if (incognitoRef.current && messages.length > 0) {
       pendingIncognitoActionRef.current = proceed
@@ -2568,6 +2618,9 @@ export function App(): React.JSX.Element {
         return
       }
       const loaded = await Promise.all(accepted.map(fileToAttachment))
+      if (incognitoRef.current) {
+        for (const file of loaded) if (file.created) incognitoUploadsRef.current.add(file.sha256)
+      }
       setAttachments((current) => [...current, ...loaded])
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
@@ -3212,6 +3265,7 @@ export function App(): React.JSX.Element {
       if (turn !== chatTurnRef.current) return
       if (!incognitoRef.current) setMessages((current) => [...current, userMessage])
       setTipId(userMessage.id)
+      setEditing(null)
       setDraft('')
       setAttachments([])
 
@@ -3442,13 +3496,6 @@ export function App(): React.JSX.Element {
                   </button>
                   {conversationMenuId === conversation.id ? (
                     <>
-                      <div
-                        className="conversation-menu-backdrop"
-                        onMouseDown={() => {
-                          setConversationMenuId(null)
-                          setConfirmDeleteId(null)
-                        }}
-                      />
                       <div className="conversation-menu">
                         {confirmDeleteId === conversation.id ? (
                           <>
@@ -4051,6 +4098,7 @@ export function App(): React.JSX.Element {
                           <BranchNavigator
                             messages={messages}
                             messageId={turnRootId}
+                            disabled={editing !== null}
                             onSelect={(id) => setTipId(latestBranchTipId(messages, id))}
                           />
                         </div>
@@ -4113,6 +4161,7 @@ export function App(): React.JSX.Element {
                                 sha256: blob.sha256
                               })
                             )
+                            setEditing((current) => current ?? { tipId, draft, attachments })
                             setDraft(contentText(message))
                             setAttachments(restoredAttachments)
                             setTipId(message.parent_id ?? ROOT_TIP)
@@ -4134,7 +4183,8 @@ export function App(): React.JSX.Element {
                         <BranchNavigator
                           messages={messages}
                           messageId={message.id}
-                          onSelect={(id) => setTipId(latestBranchTipId(messages, id))}
+                          disabled={editing !== null}
+                            onSelect={(id) => setTipId(latestBranchTipId(messages, id))}
                         />
                       </div>
                     </div>
@@ -4205,6 +4255,14 @@ export function App(): React.JSX.Element {
                 }}
               >
                 <X size={14} />
+              </button>
+            </div>
+          )}
+          {editing && appMode === 'chat' && (
+            <div className="edit-notice">
+              <span>Editing a message. Sending it starts a new branch.</span>
+              <button type="button" disabled={busy} onClick={cancelEdit}>
+                Cancel
               </button>
             </div>
           )}
