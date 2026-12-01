@@ -13,7 +13,7 @@ import { Markdown } from './Markdown.tsx';
 import { generatedMediaMessage, mediaByMessage, toolCallMedia } from './media.ts';
 import { MediaList } from './Media.tsx';
 import { useTheme } from './theme.ts';
-import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Sheet, useStyles } from './ui.tsx';
+import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Queued, Sheet, useStyles } from './ui.tsx';
 
 function ToolCalls({ calls }: { calls: readonly ToolCall[] }) {
   const styles = useStyles();
@@ -65,6 +65,10 @@ export function Chat({
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const currentTurn = useRef<AbortController | null>(null);
+  // Messages sent while something else is running; they go out in order, one turn each.
+  const [queued, setQueued] = useState<string[]>([]);
+  const queue = useRef<string[]>([]);
+  const setQueue = (next: string[]) => { queue.current = next; setQueued(next); };
   // The conversation whose reply the host is writing and will save itself, with or without this app.
   const hostTurn = useRef<Conversation | null>(null);
   const mounted = useRef(true);
@@ -262,16 +266,29 @@ export function Chat({
     setSelected(null); setMessages([]); setDraft(''); setError(''); setShowDrawer(false);
   }
 
-  async function send() {
+  function submit() {
     const prompt = draft.trim();
-    if (!prompt || !model || busy || currentTurn.current) return;
+    if (!prompt) return;
+    setDraft('');
+    if (busy || currentTurn.current || !model) return setQueue([...queue.current, prompt]);
+    Keyboard.dismiss();
+    void send(prompt);
+  }
+
+  useEffect(() => {
+    if (busy || currentTurn.current || !model || !queued.length) return;
+    setQueue(queued.slice(1));
+    void send(queued[0]);
+  }, [busy, model, queued]);
+
+  async function send(prompt: string) {
+    if (!model || busy || currentTurn.current) return;
     const turn = new AbortController();
     currentTurn.current = turn;
     setBusy('Generating…');
     setError('');
-    setDraft('');
-    Keyboard.dismiss();
     let stored = false;
+    let failed = false;
     // Once the reply is complete, Stop no longer discards it: it is being saved.
     let answered = false;
     let opened = selected;
@@ -343,12 +360,18 @@ export function Chat({
         setStreamed(''); setRunning([]);
         if (await follow(opened!, known).catch(() => false)) { answered = true; return; }
       }
-      if (answered || !turn.signal.aborted) report(cause);
+      if (answered || !turn.signal.aborted) { failed = true; report(cause); }
     } finally {
       if (hostTurn.current?.id === opened?.id) hostTurn.current = null;
       detached.current = false;
-      if (!stored) setDraft(prompt);
-      if (turn.signal.aborted && !answered) setError('Generation stopped. Unfinished replies are not saved.');
+      const stopped = turn.signal.aborted && !answered;
+      // A turn that failed or was stopped does not carry on with the queue: what was not sent goes back to the composer.
+      if (!stored || failed || stopped) {
+        const unsent = [...(stored ? [] : [prompt]), ...queue.current];
+        setQueue([]);
+        if (unsent.length) setDraft((current) => [...unsent, current].filter(Boolean).join('\n\n'));
+      }
+      if (stopped) setError('Generation stopped. Unfinished replies are not saved.');
       currentTurn.current = null;
       setStreamed('');
       setRunning([]);
@@ -377,7 +400,7 @@ export function Chat({
       <IconButton glyph="＋" label="New chat" disabled={!!busy} onPress={newChat} />
     </View>
     {error ? <ErrorText message={error} style={{ margin: 10 }} /> : null}
-    {visible.length === 0 && !streamed && !running.length ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
+    {visible.length === 0 && !streamed && !running.length && !queued.length ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
       <Text style={styles.brand}>Brazier</Text>
       <Text style={styles.emptyText}>{model ? (local ? 'Replies are generated on this device.' : `Connected to ${hostName}.`)
         : local && !models.length && !busy ? 'Add a model to chat on this device.' : 'Choose a chat model to start.'}</Text>
@@ -408,19 +431,19 @@ export function Chat({
         {credential ? <MediaList credential={credential} blobs={toolCallMedia(running)} /> : null}
       </View> : null}
       {streamed ? <View style={styles.assistant}><Markdown text={streamed} /></View> : null}
+      <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
     </ScrollView>}
     {busy ? <Busy inline label={generating && status ? status : busy} /> : null}
     <View style={styles.composer}>
       {offeredTools.length ? <IconButton glyph={enabledTools.length ? '⚙' : '⊘'}
         label={`Tools, ${enabledTools.length} of ${offeredTools.length} on`} onPress={() => setShowTools(true)} /> : null}
       <TextInput accessibilityLabel="Message" placeholder={local ? 'Message a model on this device' : `Message ${hostName}`} placeholderTextColor={palette.muted}
-        style={styles.composeInput} keyboardAppearance={palette.dark ? 'dark' : 'light'} value={draft} onChangeText={setDraft} editable={!busy} multiline />
-      {generating
-        ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send}
-          onPress={stop}><Text style={styles.sendText}>■</Text></Pressable>
-        : <Pressable accessibilityRole="button" accessibilityLabel="Send" hitSlop={6} disabled={!draft.trim() || !model || !!busy}
-          style={[styles.send, (!draft.trim() || !model || !!busy) && styles.disabled]} onPress={() => void send()}>
-          <Text style={styles.sendText}>↑</Text></Pressable>}
+        style={styles.composeInput} keyboardAppearance={palette.dark ? 'dark' : 'light'} value={draft} onChangeText={setDraft} multiline />
+      {generating ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send}
+        onPress={stop}><Text style={styles.sendText}>■</Text></Pressable> : null}
+      {!generating || draft.trim() ? <Pressable accessibilityRole="button" accessibilityLabel={busy ? 'Queue message' : 'Send'} hitSlop={6}
+        disabled={!draft.trim() || (!model && !busy)} style={[styles.send, (!draft.trim() || (!model && !busy)) && styles.disabled]}
+        onPress={submit}><Text style={styles.sendText}>↑</Text></Pressable> : null}
     </View>
 
     <Sheet title="Chat models" visible={showModels} onClose={() => setShowModels(false)} onDismiss={dismissed}>

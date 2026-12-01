@@ -122,6 +122,16 @@ export function Action({ label, onPress, disabled, quiet = false, danger = false
   </Pressable>;
 }
 
+/** Messages waiting for the running reply to end; tapping one takes it out of the queue. */
+export function Queued({ messages, onRemove }: { messages: string[]; onRemove: (index: number) => void }) {
+  const styles = useStyles();
+  return <>{messages.map((text, index) => <Pressable key={index} accessibilityRole="button"
+    accessibilityLabel={`Queued message: ${text}. Remove`} style={{ gap: 4 }} onPress={() => onRemove(index)}>
+    <View style={[styles.userBubble, styles.disabled]}><Text style={styles.body}>{text}</Text></View>
+    <Text style={[styles.listMeta, { alignSelf: 'flex-end' }]}>Queued · tap to remove</Text>
+  </Pressable>)}</>;
+}
+
 export function IconButton({ glyph, label, onPress, disabled }: {
   glyph: string; label: string; onPress: () => void; disabled?: boolean;
 }) {
