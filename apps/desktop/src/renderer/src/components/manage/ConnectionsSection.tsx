@@ -700,7 +700,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
             {tailscaleOrigin && originInput.trim() === tailscaleOrigin ? (
               <>
                 <small>The other device must be signed in to the same tailnet. This address also works at home.</small>
-                {localOrigin ? (
+                {localOrigin && localOrigin !== tailscaleOrigin ? (
                   <button type="button" className="secondary-action" onClick={() => setInviteOrigin(localOrigin)}>
                     Use local network address ({localOrigin})
                   </button>
