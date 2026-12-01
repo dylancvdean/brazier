@@ -137,10 +137,9 @@ bool ImageEngine::open(sd_opt* options, const std::string& model_path, bool gpu,
         sd_opt_set_bool(options, "enable_mmap", true) != SD_STATUS_OK ||
         (threads > 0 && sd_opt_set_int(options, "n_threads", threads) != SD_STATUS_OK) ||
         (!gpu && sd_opt_set_string(options, "backend", "cpu") != SD_STATUS_OK) ||
-        // On the GPU the weights would otherwise stay there for good, converted to a
-        // format several times the file's size: the text encoder and the denoiser then
-        // leave the decoder no room. Read from the file as each stage needs them, they
-        // can be dropped when the next stage needs the memory.
+        // By default every stage's weights stay on the GPU, which on a phone left the
+        // decoder no room after the text encoder and the denoiser. Read from the file,
+        // a finished stage's weights can be dropped when the next one needs the memory.
         (gpu && sd_opt_set_string(options, "params_backend", "disk") != SD_STATUS_OK) ||
         sd_ctx_create(options, &ctx) != SD_STATUS_OK) {
         error = last_error("Could not open the model.");
