@@ -2798,6 +2798,19 @@ export function App(): React.JSX.Element {
           if (turn !== chatTurnRef.current) return
           if (added.length === 0) fail()
           hostTurnRef.current = null
+          const recovered = savedAnswer(added)
+          if (runtime && recovered) {
+            // Tool calls seen before the stream broke; later ones are in the chat.
+            await recordRun(activeConversationId, {
+              parent_message_id: userMessage.id,
+              assistant_message_id: recovered.id,
+              model: selectedModel,
+              settings: runtime,
+              tool_calls: toolRecords,
+              response_text: contentText(recovered)
+            }).catch(reportBackgroundFailure)
+            if (turn !== chatTurnRef.current) return
+          }
           await refreshMessages(activeConversationId, added.at(-1)?.id)
           if (turn !== chatTurnRef.current) return
           await refreshConversations()
