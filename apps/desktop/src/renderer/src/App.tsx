@@ -743,7 +743,7 @@ export function App(): React.JSX.Element {
       voice: preferred.voice && inference,
       // A remote without the agent scope can still serve the model for an
       // agent that runs on this computer.
-      agent: preferred.agent && (agent || connectionProfile?.kind === 'remote'),
+      agent: preferred.agent && (agent || (inference && connectionProfile?.kind === 'remote')),
       computer: preferred.computer && agent
     }
   }, [daemonClient, preferredWorkspaceModes, connectionProfile?.kind])
