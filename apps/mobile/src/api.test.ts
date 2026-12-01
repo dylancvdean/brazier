@@ -439,6 +439,8 @@ test('a reply is regenerated from the user message it answered', () => {
   assert.equal(point.user.id, 'u2');
   assert.deepEqual(point.history.map(({ id }) => id), ['u1', 'a1', 'u2']);
   assert.equal(regenerationPoint(branch.slice(0, 3)), null, 'nothing answered the last message yet');
+  const withNote = [...branch.slice(0, 5), message('note', 'user', 'result', [{ type: 'brazier_blob' }]), message('a2', 'assistant', 'note')];
+  assert.equal(regenerationPoint(withNote)?.user.id, 'u2', 'media the host hands the model is not a user message');
   assert.equal(regenerationPoint([]), null);
   assert.equal(regenerationPoint([message('u', 'user', null, [{ type: 'image_url' }]), message('a', 'assistant', 'u')]), null);
 });

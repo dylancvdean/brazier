@@ -386,7 +386,8 @@ export function chatBranch(messages: Message[]): Message[] {
  * there is no reply to redo. The old reply stays saved as another branch, as on the desktop app.
  */
 export function regenerationPoint(branch: readonly Message[]): { user: Message; history: Message[] } | null {
-  const at = branch.map(({ role }) => role).lastIndexOf('user');
+  // A user-role message right after a tool result is the host handing the model media, not something the user sent.
+  const at = branch.map(({ role }, index) => role === 'user' && branch[index - 1]?.role !== 'tool').lastIndexOf(true);
   if (at < 0 || at === branch.length - 1 || typeof branch[at].content !== 'string') return null;
   return { user: branch[at], history: branch.slice(0, at + 1) };
 }
