@@ -10,6 +10,7 @@ test('back from a secondary screen returns to the screen that opened it', () => 
   assert.deepEqual(backStep({ ...paired, view: 'models' }), { view: 'settings' });
   assert.deepEqual(backStep({ ...paired, view: 'licenses', onDevice: true }), { view: 'settings' });
   assert.deepEqual(backStep({ ...paired, view: 'memory' }), { view: 'settings' });
+  assert.deepEqual(backStep({ ...paired, view: 'hostModels' }), { view: 'settings' });
   assert.deepEqual(backStep({ ...paired, view: 'models', onDevice: true }), { view: 'chat' });
   assert.deepEqual(backStep({ ...paired, view: 'pairing' }), { view: 'settings' });
   assert.deepEqual(backStep({ ...paired, hasHost: false, onDevice: true, view: 'pairing' }), { view: 'settings' });
