@@ -108,6 +108,7 @@ import {
   rememberedConnectionProfileId,
   type ConnectionProfileSummary
 } from './api'
+import { profileUserChanged } from './profileUser'
 import { AgentMode, type AgentComposerControls, type AgentSidebarControls } from './components/AgentMode'
 import { AgentSessionSidebar } from './components/AgentSessionSidebar'
 import { ComputerMode, type ComputerSidebarControls } from './components/ComputerMode'
@@ -1784,6 +1785,15 @@ export function App(): React.JSX.Element {
     cacheVerifiedConnection(result)
     setDaemonClient(result.daemon.client)
     setDaemonUser(result.daemon.user)
+    if (profileUserChanged(profileIdRef.current, result.daemon.user)) {
+      // The profile was paired again as someone else: what this device cached
+      // for the previous user is not theirs to see.
+      writeCachedConversations(profileIdRef.current, [])
+      writeGenerateHistory(profileIdRef.current, [])
+      setConversations([])
+      setGenerateHistory([])
+      setActiveGenerateHistoryId(null)
+    }
     setConnectionProblem(null)
     // The reducer decides whether this reconnect needs a rehydrate.
     updateDaemonConnection({ type: 'reachable', version: result.daemon.version })
