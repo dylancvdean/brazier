@@ -63,7 +63,8 @@ export function Users({ client, hostName, onChanged, onClose }: {
   };
 
   const remove = (user: ManagedUser) => Alert.alert(`Remove ${user.name}?`,
-    `Their ${devices(user.device_count)} stop working at once, and their conversations, memories, generations and files on ${hostName} are deleted. This cannot be undone.`, [
+    `${user.device_count === 0 ? 'Their' : user.device_count === 1 ? 'Their device stops working at once, and their'
+      : `Their ${user.device_count} devices stop working at once, and their`} conversations, memories, generations and files on ${hostName} are deleted. This cannot be undone.`, [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Remove', style: 'destructive', onPress: () => { if (client) change(() => client.removeUser(user.id)); } },
     ]);

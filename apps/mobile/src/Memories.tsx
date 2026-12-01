@@ -78,8 +78,9 @@ export function Memories({ client, onDevice, hostName, onClose }: {
     </View> : <FlatList data={memories ?? []} keyExtractor={({ id }) => id} contentContainerStyle={styles.panel}
       keyboardShouldPersistTaps="handled"
       ListHeaderComponent={<View style={{ gap: 10 }}>
-        <Text style={styles.listMeta}>What {hostName} remembers about you. Chats from this phone use these memories;
-          new ones are saved from the desktop app.</Text>
+        <Text style={styles.listMeta}>What {hostName} remembers about you. {enabled === false
+          ? 'Memory is off, so chats do not use these.'
+          : 'Chats from this phone use these memories; new ones are saved from the desktop app.'}</Text>
         {enabled === null ? null : <View style={[styles.card, styles.row, { alignItems: 'center', justifyContent: 'space-between' }]}>
           <View style={{ flex: 1 }}>
             <Text style={styles.body}>Use memory in my chats</Text>
