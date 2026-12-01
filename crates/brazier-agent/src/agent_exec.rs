@@ -326,14 +326,27 @@ async fn execute_inner(
         return Ok(response);
     }
 
-    let outcome = run_tool(
-        context,
-        request,
-        &plan,
-        workspace.as_deref(),
-        output.as_ref(),
-    )
-    .await;
+    // A panic inside a tool is reported to the model like any other failure;
+    // it must not take the request, and with it the agent's turn, down.
+    let outcome = {
+        use futures::FutureExt;
+        std::panic::AssertUnwindSafe(run_tool(
+            context,
+            request,
+            &plan,
+            workspace.as_deref(),
+            output.as_ref(),
+        ))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            tracing::error!(tool = %request.tool, "agent tool panicked");
+            Err(anyhow::anyhow!(
+                "the tool `{}` failed unexpectedly. Continue without it or try again.",
+                request.tool
+            ))
+        })
+    };
     let mut response = match outcome {
         Ok(outcome) => {
             // The pi tools bound their own output, by pi's limits and with
