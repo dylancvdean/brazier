@@ -236,6 +236,8 @@ test('a video job asks for frames at the model\'s rate and is kept as an MP4', a
     blob: { sha256, mime_type: 'video/mp4', size_bytes: 4096 },
     metadata: { width: 384, height: 384, steps: 20, seed: 3, frames: 16, fps: 8 }, engine: 'sd.cpp',
   });
+  // The history lists the frames made, also when the form left them blank or asked for a count the model cannot make.
+  assert.equal(historyEntry('1', 'video', { prompt: 'waves', model_id: imageModelId(animate), width: 384, height: 384 }, result, '').frames, 16);
   assert.equal(engine.active(), null);
 
   await engine.generate({ prompt: 'waves', model_id: imageModelId(wan), width: 384, height: 384, video_frames: 24, steps: 8 });
@@ -260,7 +262,7 @@ test('a running video job reports itself as one', async () => {
 test('frame counts are ones the model can make', () => {
   assert.equal(videoFrames('animatediff', undefined), 16);
   assert.equal(videoFrames('animatediff', 1), 2);
-  assert.equal(videoFrames('animatediff', 500), 33);
+  assert.equal(videoFrames('animatediff', 500), 32);
   assert.equal(videoFrames('wan', undefined), 17);
   for (const [asked, made] of [[1, 5], [18, 17], [19, 21], [33, 33], [500, 33]] as const) assert.equal(videoFrames('wan', asked), made);
   assert.equal((videoDefaults('wan').frames - 1) % 4, 0);

@@ -109,7 +109,8 @@ export function historyEntry(
     id, modality, prompt: body.prompt, negativePrompt: body.negative_prompt ?? '', modelId: body.model_id,
     width: number('width', body.width)!, height: number('height', body.height)!,
     steps: number('steps', body.steps), seed: number('seed', body.seed), createdAt,
-    ...(body.video_frames !== undefined ? { frames: body.video_frames } : {}),
+    // A generator that reports the frames it made (this device rounds or caps the request) is believed over the form.
+    ...(number('frames', body.video_frames) !== undefined ? { frames: number('frames', body.video_frames) } : {}),
     blob: { sha256: result.blob.sha256, mime_type: result.blob.mime_type, size_bytes: result.blob.size_bytes },
     ...(hostId ? { hostId } : {}),
   };

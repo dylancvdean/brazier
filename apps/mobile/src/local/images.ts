@@ -67,12 +67,12 @@ export function videoDefaults(family: VideoFamily): { steps: number; cfg: number
     : { steps: 20, cfg: 7.5, frames: 16, fps: 8, negative: '' };
 }
 
-/** The most frames a phone is asked for: memory and time grow with each. */
-export const MAX_VIDEO_FRAMES = 33;
+/** The most frames a phone is asked for: memory and time grow with each. AnimateDiff's motion module knows 32 positions. */
+const maxFrames = (family: VideoFamily) => family === 'wan' ? 33 : 32;
 
 /** The nearest frame count the model can make. */
 export function videoFrames(family: VideoFamily, asked: number | undefined): number {
-  const frames = Math.min(Math.max(Math.round(asked ?? videoDefaults(family).frames), family === 'wan' ? 5 : 2), MAX_VIDEO_FRAMES);
+  const frames = Math.min(Math.max(Math.round(asked ?? videoDefaults(family).frames), family === 'wan' ? 5 : 2), maxFrames(family));
   return family === 'wan' ? Math.round((frames - 1) / 4) * 4 + 1 : frames;
 }
 
