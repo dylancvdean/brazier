@@ -2931,6 +2931,7 @@ impl Engine for Runtime {
             images,
             documents,
         };
+        let client_tools = tool_registry::client_tool_names(&request);
         let mut audio_fallback_attempted = false;
         for round in 0..MAX_TOOL_ROUNDS {
             if round > 0 {
@@ -2987,7 +2988,9 @@ impl Engine for Runtime {
             let calls = llama::extract_tool_calls(&response);
             let round_reasoning = llama::extract_reasoning(&response);
             let round_text = llama::extract_assistant_text(&response).unwrap_or_default();
-            if !tools_active || calls.is_empty() {
+            // The last round is asked without tools so it ends in an answer;
+            // a call it writes anyway is not run.
+            if !tools_active || calls.is_empty() || last_round {
                 return Ok(Generation {
                     text: round_text,
                     reasoning: round_reasoning,
@@ -3001,6 +3004,7 @@ impl Engine for Runtime {
                 round_text,
                 round_reasoning,
                 calls: &calls,
+                client_tools: &client_tools,
                 context: &mut ctx,
                 model_caps: &model_caps,
                 settings: &settings,
@@ -3031,7 +3035,7 @@ impl Engine for Runtime {
                 }
             }
         }
-        anyhow::bail!("generation exceeded the tool round limit");
+        unreachable!("the last tool round always returns")
     }
 }
 
@@ -3051,6 +3055,9 @@ struct ToolRound<'a, 'ctx> {
     round_text: String,
     round_reasoning: Option<String>,
     calls: &'a [llama::AccumulatedToolCall],
+    /// Tools the client declared and runs itself; a call to any other name
+    /// that this daemon cannot run is answered with an error result.
+    client_tools: &'a [String],
     context: &'a mut ToolContext<'ctx>,
     model_caps: &'a crate::types::ModelCapabilities,
     settings: &'a RuntimeSettings,
@@ -3065,6 +3072,7 @@ async fn append_tool_round(round: ToolRound<'_, '_>) -> AppendRoundOutcome {
         round_text,
         round_reasoning,
         calls,
+        client_tools,
         context: ctx,
         model_caps,
         settings,
@@ -3091,11 +3099,16 @@ async fn append_tool_round(round: ToolRound<'_, '_>) -> AppendRoundOutcome {
     }
     let mut client_calls = Vec::new();
     for call in calls {
-        if !tool_registry::can_execute(&call.name) {
+        let invocation = if tool_registry::can_execute(&call.name) {
+            tool_registry::execute(ctx, &call.id, &call.name, &call.arguments).await
+        } else if is_client_tool(client_tools, &call.name) {
             client_calls.push(call.clone());
             continue;
-        }
-        let invocation = tool_registry::execute(ctx, &call.id, &call.name, &call.arguments).await;
+        } else {
+            // A name the model made up. Handing it to the client would end
+            // the turn with a call nothing can answer.
+            tool_registry::unknown_tool(&call.id, &call.name, &call.arguments)
+        };
         // A fetch_url that ingested a PDF produces document media. Register it
         // in the conversation's document list right away so a later round's
         // doc_read can resolve it: the persisted message that carries the blob
@@ -3149,6 +3162,13 @@ async fn append_tool_round(round: ToolRound<'_, '_>) -> AppendRoundOutcome {
         };
     }
     AppendRoundOutcome::Continue
+}
+
+fn is_client_tool(client_tools: &[String], name: &str) -> bool {
+    let logical = crate::harmony::logical_tool_name(name);
+    client_tools
+        .iter()
+        .any(|tool| tool == name || *tool == logical)
 }
 
 /// Add documents a tool invocation produced (a PDF `fetch_url` just ingested)
@@ -3357,6 +3377,7 @@ async fn stream_tool_rounds(
             .unwrap_or(settings.context_size),
     );
     let load_tx = Some(tx.clone());
+    let client_tools = tool_registry::client_tool_names(&request);
     for round in 0..MAX_TOOL_ROUNDS {
         if round > 0 {
             endpoint = runtime
@@ -3514,7 +3535,7 @@ async fn stream_tool_rounds(
             accumulator.absorb(&chunk.tool_calls);
         }
         let calls = accumulator.into_calls();
-        if !tools_active || calls.is_empty() {
+        if !tools_active || calls.is_empty() || last_round {
             if stream_content != Some(true)
                 && !round_text.is_empty()
                 && tx.send(Ok(StreamEvent::Content(round_text))).await.is_err()
@@ -3536,6 +3557,7 @@ async fn stream_tool_rounds(
             round_text,
             round_reasoning: reasoning,
             calls: &calls,
+            client_tools: &client_tools,
             context: &mut ctx,
             model_caps: &model_caps,
             settings: &settings,
