@@ -34,7 +34,7 @@ import {
   listDaemonUsers
 } from '../../api'
 import { HostUsers } from './HostUsers'
-import { hostAccess, inviteAgentBlock, userNameFor, type HostAccess } from './hostUsers'
+import { hostAccess, inviteAgentBlock, userNameFor, type HostAccess } from './hostUserRules'
 import {
   connectionStatusAdvice,
   connectionStatusLabel,
@@ -764,7 +764,6 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
         <HostUsers
           hostName={hostName}
           users={users}
-          clients={clients}
           agentAccessWarning={agentAccessWarning}
           loading={trustLoading && users.length === 0}
           onChanged={reloadTrust}

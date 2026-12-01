@@ -3,12 +3,12 @@ import { type FormEvent, useState } from 'react'
 import {
   createDaemonUser,
   deleteDaemonUser,
+  listDaemonApiClients,
   revokeDaemonApiClient,
   updateDaemonUser,
-  type DaemonApiClient,
   type DaemonUser
 } from '../../api'
-import { deviceCountLabel, removeUserWarning } from './hostUsers'
+import { deviceCountLabel, removeUserWarning } from './hostUserRules'
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
@@ -27,7 +27,6 @@ type Pending =
 export function HostUsers(props: {
   hostName: string
   users: DaemonUser[]
-  clients: DaemonApiClient[]
   /** The host's wording for what allowing Agent gives a member. */
   agentAccessWarning: string | null
   loading: boolean
@@ -68,7 +67,10 @@ export function HostUsers(props: {
 
   function revokeDevices(user: DaemonUser): Promise<void> {
     return run(`revoke:${user.id}`, async () => {
-      const devices = props.clients.filter((client) => client.user_id === user.id && !client.revoked_at)
+      // Ask again: a device paired since the list was drawn must go too.
+      const devices = (await listDaemonApiClients()).filter(
+        (client) => client.user_id === user.id && !client.revoked_at
+      )
       for (const device of devices) await revokeDaemonApiClient(device.id)
     })
   }
