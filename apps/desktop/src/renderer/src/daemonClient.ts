@@ -43,6 +43,11 @@ if (typeof window !== 'undefined' && window.brazier?.onConnectionProfileChanged)
   })
 }
 
+if (typeof window !== 'undefined' && window.brazier?.onConnectionProfileRenamed) {
+  // Same daemon, new label: refetch the summary without pausing requests.
+  window.brazier.onConnectionProfileRenamed(() => invalidateConnectionCache())
+}
+
 export async function connection(): Promise<Connection> {
   connectionPromise ??= window.brazier.getConnection()
   const pending = connectionPromise
@@ -63,11 +68,33 @@ export async function connection(): Promise<Connection> {
   }
 }
 
+/**
+ * Base URL of the daemon that owns agent sessions. It is the selected daemon
+ * unless a remote profile keeps agent execution on this computer.
+ */
+export async function agentDaemonAddress(): Promise<string> {
+  const daemon = await connection()
+  if (daemon.agent_execution?.mode !== 'local') return daemon.address
+  if (!daemon.agent_address) {
+    throw new Error(daemon.agent_problem ?? 'This computer cannot run agent tasks right now.')
+  }
+  return daemon.agent_address
+}
+
+/** `request`, addressed to the daemon that runs agent sessions. */
+export async function agentRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  return requestAt(await agentDaemonAddress(), path, init)
+}
+
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const daemon = await connection()
+  return requestAt(daemon.address, path, init)
+}
+
+async function requestAt<T>(address: string, path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers)
   headers.set('content-type', 'application/json')
-  const response = await daemonFetch(`${daemon.address}${path}`, { ...init, headers })
+  const response = await daemonFetch(`${address}${path}`, { ...init, headers })
   if (!response.ok) {
     const payload = (await response.json().catch(() => null)) as {
       error?: { message?: string }

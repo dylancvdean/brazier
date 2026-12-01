@@ -16,7 +16,7 @@ import type {
   SandboxDescription,
   ToolExecutionRecord
 } from '../../agent/core/types'
-import { connection, request } from './daemonClient'
+import { agentDaemonAddress, agentRequest as request } from './daemonClient'
 import { daemonFetch } from './daemonAvailability'
 
 export type AgentSandboxCapabilities = {
@@ -306,9 +306,9 @@ export async function saveAgentWorkspacePrompt(
 
 /** Full text of a truncated tool output. */
 export async function fetchAgentArtifact(artifactId: string): Promise<string> {
-  const daemon = await connection()
+  const address = await agentDaemonAddress()
   const headers = new Headers()
-  const response = await daemonFetch(`${daemon.address}/api/v1/agent/artifacts/${artifactId}`, {
+  const response = await daemonFetch(`${address}/api/v1/agent/artifacts/${artifactId}`, {
     headers
   })
   if (!response.ok) throw new Error(`Could not load artifact ${artifactId}.`)

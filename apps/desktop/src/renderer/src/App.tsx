@@ -177,6 +177,7 @@ import {
 } from './inventoryCache'
 import type { Attachment, ContentPart, Conversation, Message, Role } from './types'
 import { ConnectionProfileContext, LOCAL_CONNECTION_PROFILE } from './connectionProfile'
+import { LocationPills } from './components/LocationPills'
 import {
   DaemonOfflineError,
   daemonAvailability,
@@ -863,9 +864,11 @@ export function App(): React.JSX.Element {
       updateDaemonConnection({ type: 'unreachable' })
     })
     const removeListener = window.brazier.onConnectionProfileChanged(apply)
+    const removeRenameListener = window.brazier.onConnectionProfileRenamed(apply)
     return () => {
       active = false
       removeListener()
+      removeRenameListener()
     }
     // The main process reloads after a switch; this effect owns only this
     // mount's initial profile resolution and pre-reload cache isolation.
@@ -3493,6 +3496,17 @@ export function App(): React.JSX.Element {
           >
             <SlidersHorizontal size={17} />
           </button>
+          <LocationPills
+            profile={connectionProfile ?? LOCAL_CONNECTION_PROFILE}
+            daemonStatus={daemonStatus}
+            problem={connectionProblem}
+            agentMode={appMode === 'agent'}
+            busy={busy || coordinatorWorking || Boolean(shellComposer?.running)}
+            scopes={daemonClient?.scopes}
+            onReconnect={() => void reconnectDaemon()}
+            onManage={() => openManage('connections')}
+            onError={setError}
+          />
           {appMode === 'chat' && (
             <button
               className={`icon-button incognito-toggle${incognito ? ' active' : ''}`}

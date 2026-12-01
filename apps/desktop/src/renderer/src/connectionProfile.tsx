@@ -30,3 +30,19 @@ export function daemonPathLabel(profile: ActiveConnectionProfile): string {
 export function hostPhrase(profile: ActiveConnectionProfile): string {
   return profile.kind === 'local' ? 'this computer' : profile.hostLabel
 }
+
+/**
+ * The machine that runs agent sessions and tools. A remote profile can keep
+ * them on this computer and use the remote only for the model, in which case
+ * workspaces, paths and the file manager are all local.
+ */
+export function agentHostProfile(profile: ActiveConnectionProfile): ActiveConnectionProfile {
+  return profile.kind === 'remote' && profile.agentOnThisComputer
+    ? LOCAL_CONNECTION_PROFILE
+    : profile
+}
+
+/** Short name of the machine a profile's inference runs on. */
+export function inferenceLocationLabel(profile: ActiveConnectionProfile): string {
+  return profile.kind === 'local' ? 'This computer' : profile.name
+}

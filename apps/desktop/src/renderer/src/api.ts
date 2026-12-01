@@ -56,6 +56,27 @@ export function claimConnectionProfile(input: {
   return window.brazier.claimConnectionProfile(input)
 }
 
+export type ConnectionProfileStatus = Awaited<
+  ReturnType<typeof window.brazier.connectionProfileStatus>
+>
+
+export function connectionProfileStatus(id: string): Promise<ConnectionProfileStatus> {
+  return window.brazier.connectionProfileStatus(id)
+}
+
+export function renameConnectionProfile(
+  id: string,
+  name: string
+): Promise<Extract<ConnectionProfile, { kind: 'remote' }>> {
+  return window.brazier.renameConnectionProfile(id, name)
+}
+
+export function setAgentExecution(
+  mode: 'local' | 'host'
+): ReturnType<typeof window.brazier.setAgentExecution> {
+  return window.brazier.setAgentExecution(mode)
+}
+
 export async function selectConnectionProfile(id: string): Promise<ConnectionProfileSummary> {
   const profile = await window.brazier.selectConnectionProfile(id)
   rememberConnectionProfile(profile)
