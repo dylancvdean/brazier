@@ -22,8 +22,23 @@ type Draft = { model: string; workspace: string; mode: AgentPermissionMode; tool
 const folderName = (path: string) => path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
 
 /** Shown in place of Agent when the paired key cannot use it. */
-export function AgentUnavailable({ hostName, onBack }: { hostName: string; onBack: () => void }) {
+export function AgentUnavailable({ hostName, userName, onRetry, onBack }: {
+  /** Set when the host's owner has Agent turned off for this phone's user, whatever the device was paired with. */
+  hostName: string; userName?: string; onRetry?: () => void; onBack: () => void;
+}) {
   const styles = useStyles();
+  if (userName) return <View style={styles.panel}>
+    <Text style={styles.brand}>Agent</Text>
+    <Text accessibilityRole="header" style={styles.heading}>Agent is off for {userName} on {hostName}</Text>
+    <Text style={styles.body}>
+      Agent tasks read and change files and run commands on the host, so its owner decides who may run them.
+      Chat and generation still work.</Text>
+    <Text style={styles.body}>
+      Ask the owner of {hostName} to allow Agent for {userName} in Manage → Connections on the host.
+      If this device was paired without Agent, it also needs a new invite with “Agent” turned on.</Text>
+    {onRetry ? <Action label="Check again" quiet onPress={onRetry} /> : null}
+    <Action label="Back to chat" onPress={onBack} />
+  </View>;
   return <View style={styles.panel}>
     <Text style={styles.brand}>Agent</Text>
     <Text style={styles.heading}>This device cannot run agent tasks on {hostName}</Text>
@@ -101,6 +116,8 @@ function ApprovalCard({ approval, busy, onDecide }: {
   </View>;
 }
 
+const refused = (cause: unknown) => cause instanceof DaemonError && (cause.status === 401 || cause.status === 403);
+
 export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpenSettings }: {
   credential: Credential; hostName: string; onUnauthorized: (error: unknown) => void;
   onOpenChat: () => void; onOpenSettings: () => void;
@@ -152,8 +169,10 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   };
 
   function report(cause: unknown) {
-    if (cause instanceof DaemonError && cause.status === 401) onUnauthorized(cause);
-    else setError(agentErrorText(errorText(cause)));
+    // A refusal can mean the owner turned Agent off for this user; the app asks the host what it may do now.
+    if (refused(cause)) onUnauthorized(cause);
+    // A 403 can also be about this one request, such as a folder the host does not allow, so it is still shown.
+    if (!(cause instanceof DaemonError && cause.status === 401)) setError(agentErrorText(errorText(cause)));
   }
 
   /** Run one host request with a status line; returns whether it succeeded. */
@@ -399,7 +418,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
       <IconButton glyph="☰" label="Tasks" onPress={() => {
         Keyboard.dismiss();
         setShowDrawer(true);
-        void api.sessions().then(setSessions).catch(() => undefined);
+        void api.sessions().then(setSessions).catch((cause) => { if (refused(cause)) onUnauthorized(cause); });
       }} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{active?.title ?? 'New task'}</Text>
       {chip(modelName(model) || 'Choose model', 'Choose model', 'models')}

@@ -49,7 +49,7 @@ test('memory switched off on the host recalls nothing', async () => {
   assert.equal(await recallMemories(source([memory('x')], { recall_count: 0 }), 'x', today), null);
 });
 
-test('a phone without management access recalls with the default settings', async () => {
+test('a phone refused the setting by a host before users recalls with the default settings', async () => {
   const refused = source([memory('Lives in Lisbon')], new DaemonError('Forbidden', 403));
   assert.match((await recallMemories(refused, 'Lisbon', today))!, /Lisbon/);
 });

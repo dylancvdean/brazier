@@ -4,7 +4,7 @@ import {
   ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
 } from 'react-native';
 import {
-  chatBranch, chatContext, DaemonError, messageText, reasoningOf, regenerationPoint, toolCallsOf, turnPath,
+  chatBranch, chatContext, DaemonError, messageText, reasoningOf, regenerationPoint, toolCallsOf, turnPath, waitingForTurn,
   type Conversation, type Credential, type Message, type Model, type Tool, type ToolCall, type TranscriptMessage,
 } from './api.ts';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
@@ -169,6 +169,13 @@ export function Chat({
       setBusy('Generating…');
       setStatus('Still writing on the host…');
     }
+    // The turn may be waiting behind another user's request rather than being written.
+    const queue = !active || !api.queue ? undefined : setInterval(() => {
+      void api.queue!().then((state) => {
+        if (hostTurn.current?.id !== chat.id) return;
+        setStatus(state?.waiting_for_other_user ? waitingForTurn(hostName) : 'Still writing on the host…');
+      }, () => undefined);
+    }, 3_000);
     try {
       // A wait that fails is asked again: the network is often not back the moment the app is.
       for (let failures = 0; active && mounted.current && shownChat.current?.id === chat.id;) {
@@ -185,6 +192,7 @@ export function Chat({
       setMessages(saved);
       return saved.length > known;
     } finally {
+      clearInterval(queue);
       if (hostTurn.current?.id === chat.id) {
         hostTurn.current = null;
         setStatus('');
@@ -270,7 +278,8 @@ export function Chat({
     setBusy('Preparing chat model…');
     setError('');
     try {
-      await api.prepare(id);
+      await api.prepare(id, undefined, (waiting) =>
+        setBusy((current) => current && (waiting ? waitingForTurn(hostName) : 'Preparing chat model…')));
       setModel(id);
     } catch (cause) {
       report(cause);
@@ -370,7 +379,7 @@ export function Chat({
         onToken: (token) => { setStatus(''); setStreamed((text) => text + token); },
         onReasoning: (text) => { thought += text; setStatus(''); setThinking(thought); },
         onToolCall: (call) => { calls.push(call); setRunning([...calls]); setStatus(''); },
-        onStatus: setStatus,
+        onStatus: (text, queued) => setStatus(queued ? waitingForTurn(hostName) : text),
         onSaved: (stored) => { hostSaved = stored; },
         onTranscript: (message) => {
           if (message.role === 'assistant') {

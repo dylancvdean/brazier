@@ -3,7 +3,7 @@ import { Platform } from 'react-native';
 import { parseCredential, type Credential } from './api.ts';
 import {
   emptyIndex, hostId, parseIndex, parsePreferences, removeHost, upsertHost,
-  type HostIndex, type Preferences,
+  type HostIdentity, type HostIndex, type Preferences,
 } from './hosts.ts';
 
 const legacyKey = 'brazier.host.v1';
@@ -42,10 +42,10 @@ export async function loadHosts(): Promise<SavedHosts> {
 }
 
 /** Save the credential first: an index entry without one is dropped on load. */
-export async function saveHost(index: HostIndex, credential: Credential, name: string): Promise<HostIndex> {
+export async function saveHost(index: HostIndex, credential: Credential, name: string, user?: HostIdentity): Promise<HostIndex> {
   const id = hostId(credential);
   await SecureStore.setItemAsync(credentialKey(id), JSON.stringify(credential), options);
-  const next = upsertHost(index, { id, name });
+  const next = upsertHost(index, { id, name, ...(user ? { user } : {}) });
   await writeIndex(next);
   return next;
 }

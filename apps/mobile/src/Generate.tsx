@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, Image, Keyboard, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
-import { DaemonError, type Model } from './api.ts';
+import { DaemonError, waitingForTurn, type Model } from './api.ts';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
 import { Gallery } from './Gallery.tsx';
 import { whenLabel } from './history.ts';
@@ -39,6 +39,8 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   const [shown, setShown] = useState<HistoryEntry | null>(null);
   const [active, setActive] = useState<ActiveGeneration | null>(null);
   const [running, setRunning] = useState(false);
+  // This user's job is waiting behind another user's on the host.
+  const [queued, setQueued] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState('');
   const [showModels, setShowModels] = useState(false);
@@ -59,7 +61,8 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
     const job = waiting.current;
     if (!job || !api.watch || !alive.current) return;
     if (idle.current.job !== job) idle.current = { job, polls: 0, seen: false };
-    if (found) { idle.current.seen = true; idle.current.polls = 0; return; }
+    // A job waiting behind another user's is not running yet, and is not lost either.
+    if (found || api.queued?.()) { idle.current.seen = true; idle.current.polls = 0; return; }
     // A connection lost while the app is open (a change of network) can stay silent too: a host that worked on
     // the job and has since been idle this long has answered, and the answer did not arrive.
     if (idle.current.seen && (idle.current.polls += 1) >= ORPHAN_POLLS) orphan.current = job;
@@ -124,6 +127,11 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       // Nothing new, and the host is no longer working: the job failed or was stopped there.
       void api.active().then((found) => {
         if (found || !alive.current || awaited.current !== since) return;
+        // Still waiting its turn behind another user's job: look again shortly.
+        if (api.queued?.()) {
+          setTimeout(() => { if (alive.current && awaited.current === since) setResumed((count) => count + 1); }, 5_000);
+          return;
+        }
         // The host lists a result a moment after it stops working: look once more before calling it lost.
         if (!since.checked) {
           since.checked = true;
@@ -168,7 +176,9 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   useEffect(() => {
     if (api.local && !running) return undefined;
     let current = true;
-    const poll = () => api.active().then((found) => { if (current) { setActive(found); settle(found); } }, () => undefined);
+    const poll = () => api.active().then((found) => {
+      if (current) { setActive(found); setQueued(api.queued?.() === true); settle(found); }
+    }, () => undefined);
     void poll();
     const timer = setInterval(poll, running || active ? 1000 : 5000);
     return () => { current = false; clearInterval(timer); };
@@ -361,7 +371,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
       {busy ? <View style={styles.card}>
         <Text accessibilityRole="progressbar" style={styles.listText}>
-          {cancelling ? 'Stopping…' : progress.label}
+          {cancelling ? 'Stopping…' : running && !active && queued ? waitingForTurn(hostName) : progress.label}
         </Text>
         {active && !running ? <Text numberOfLines={2} style={styles.listMeta}>
           {active.origin === 'model' ? 'Started by a chat' : 'Started elsewhere'}: {active.prompt}

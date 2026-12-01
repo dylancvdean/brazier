@@ -35,7 +35,8 @@ export function memoryContext(memories: readonly Memory[], budgetChars: number, 
  */
 export async function recallMemories(source: MemorySource, prompt: string, today?: Date): Promise<string | null> {
   try {
-    // Reading the setting needs management access; without it the host's defaults apply.
+    // Each user has their own setting. Only a host before users refuses it to a phone without management
+    // access, and there the host's defaults apply.
     const preference = await source.memoryPreference().catch((cause: unknown) => {
       if ((cause as { status?: number })?.status === 403) return defaultMemoryPreference;
       throw cause;

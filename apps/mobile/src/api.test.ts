@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { encodePairingInvite, parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
   chatBranch, chatContext, toolCallsOf, claimInvite, consumeChatStream, daemonClient, DaemonError,
-  pairingOrigin, parseCredential, previewInvite, reasoningOf, regenerationPoint, UnreachableError,
+  hostUser, pairingOrigin, parseCredential, previewInvite, reasoningOf, regenerationPoint, UnreachableError,
 } from './api.ts';
 
 const origin = 'https://brazier.example';
@@ -469,4 +469,82 @@ test('a chat stream that goes quiet is given up as unreachable, and one that kee
     },
   });
   assert.equal(await consumeChatStream(alive, new AbortController().signal, () => {}, 30), '');
+});
+
+const sam = { id: 'u1', name: 'Sam', role: 'member', agent_allowed: false };
+
+test('an invite says who the phone joins as and carries the host’s warnings', async () => {
+  const fetch: Parameters<typeof previewInvite>[0] = async () => Response.json({
+    pairing: { id: 'invite', client_name: 'Phone', scopes: ['inference', 'agent'], expires_at: until },
+    daemon: { instance_id: 'known-host', display_name: 'Host' },
+    user: { ...sam, agent_allowed: true },
+    warnings: [{ code: 'agent_host_access', message: ' Agent runs as the host account. ' }, { code: 'empty' }],
+  });
+  const preview = await previewInvite(fetch, { origin, pairingId: 'invite', code: 'code' });
+  assert.deepEqual(preview.user, { ...sam, agent_allowed: true });
+  assert.deepEqual(preview.warnings, [{ code: 'agent_host_access', message: 'Agent runs as the host account.' }]);
+});
+
+test('a host before users names nobody, and the owner may always use the agent', () => {
+  assert.equal(hostUser(undefined), undefined);
+  assert.equal(hostUser({ id: 'u1', name: ' ' }), undefined);
+  assert.deepEqual(hostUser({ id: 'admin', name: 'Owner', role: 'admin', agent_allowed: false }),
+    { id: 'admin', name: 'Owner', role: 'admin', agent_allowed: true });
+  assert.deepEqual(hostUser({ id: 'u1', name: 'Sam', role: 'other' }), sam);
+});
+
+test('a verified host says who this phone is on it', async () => {
+  const client = daemonClient(async (url) => url === probeUrl ? Response.json({ instance_id: credential.instanceId })
+    : Response.json({
+      product: 'brazier', management_api: { major: 1 }, daemon: { instance_id: credential.instanceId, display_name: 'Host' },
+      client: { scopes: ['inference'] }, user: sam,
+    }), credential);
+  assert.deepEqual(await client.verify(), { displayName: 'Host', scopes: ['inference'], user: sam });
+});
+
+test('memory settings are the caller’s own, with the shared setting for a host before users', async () => {
+  const calls: string[] = [];
+  let users = true;
+  const setting = { enabled: false, recall_count: 6, recall_chars: 2400 };
+  const client = daemonClient(async (url, init) => {
+    calls.push(`${init.method ?? 'GET'} ${url.slice(origin.length)}`);
+    if (url.endsWith('/memories/settings')) {
+      if (!users) return Response.json({ error: { message: 'Method not allowed' } }, { status: 405 });
+      return Response.json(init.body ? { ...setting, ...JSON.parse(init.body) } : setting);
+    }
+    return Response.json({ ...setting, enabled: true });
+  }, credential);
+  assert.equal((await client.memoryPreference()).enabled, false);
+  assert.equal((await client.setMemoryEnabled(true)).enabled, true);
+  assert.deepEqual(calls.splice(0), ['GET /api/v1/memories/settings', 'PUT /api/v1/memories/settings']);
+  users = false;
+  assert.equal((await client.memoryPreference()).enabled, true);
+  assert.deepEqual(calls.splice(0), ['GET /api/v1/memories/settings', 'GET /api/v1/preferences/memory']);
+  await assert.rejects(client.setMemoryEnabled(false), /older Brazier/);
+});
+
+test('a turn waiting behind another user is reported as queued, and a removed user as no longer authorized', async () => {
+  const stream = (frames: object[]) =>
+    new Blob([frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('') + 'data: [DONE]\n\n']).stream();
+  const queued = { choices: [{ delta: {} }], brazier: { load: { phase: 'queued', message: 'Waiting for another user…' } } };
+  let frames: object[] = [queued, queued, { choices: [{ delta: {} }], brazier: { load: { phase: 'loading', message: 'Loading…' } } },
+    { choices: [{ delta: { content: 'hi' } }] }];
+  const client = daemonClient(async () => new Response(stream(frames)), credential);
+  const statuses: [string, boolean | undefined][] = [];
+  const events = { onToken: () => undefined, onStatus: (status: string, waiting?: boolean) => { statuses.push([status, waiting]); } };
+  assert.equal(await client.chat('small', [{ role: 'user', content: 'hi' }], new AbortController().signal, events), 'hi');
+  assert.deepEqual(statuses.map(([, waiting]) => waiting), [true, true, false]);
+  frames = [queued, { error: { message: 'user does not exist' } }];
+  await assert.rejects(client.chat('small', [{ role: 'user', content: 'hi' }], new AbortController().signal, events),
+    { status: 401, message: /Pair again/ });
+});
+
+test('the queue says whether this user waits behind another, and a host before users has none', async () => {
+  let status = 200;
+  const client = daemonClient(async () => Response.json(status === 200
+    ? { running: 0, queued: 1, busy_with_other_user: true, waiting_for_other_user: true, users_ahead: 1 }
+    : { error: { message: 'Not found' } }, { status }), credential);
+  assert.equal((await client.queue())?.waiting_for_other_user, true);
+  status = 404;
+  assert.equal(await client.queue(), null);
 });
