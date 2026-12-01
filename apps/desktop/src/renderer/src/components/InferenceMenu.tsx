@@ -367,7 +367,7 @@ export function InferenceMenu({
         {!draft ? (
           <div className="popover-empty">
             <LoaderCircle className="spin" size={16} />
-            Waiting for the daemon…
+            Waiting for Brazier to start…
           </div>
         ) : (
           <>

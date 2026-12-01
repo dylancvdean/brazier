@@ -218,7 +218,7 @@ export function normalizeDaemonBaseUrl(value: string): string {
   }
   if (!url.hostname) throw new Error('Daemon URL must include a host.')
   if (url.username || url.password) {
-    throw new Error('Put the daemon API key in the API key field, not in the URL.')
+    throw new Error('Put the host API key in the API key field, not in the URL.')
   }
   if ((url.pathname && url.pathname !== '/') || url.search || url.hash) {
     throw new Error('Daemon URL must be an origin without a path, query, or fragment.')
@@ -261,7 +261,7 @@ export function normalizePairingDaemonBaseUrl(value: string): string {
   const address = normalizeDaemonBaseUrl(value)
   const url = new URL(address)
   if (url.protocol === 'http:' && !privateNetworkHostname(url.hostname)) {
-    throw new Error('Pairing requires HTTPS unless the daemon URL names a private-network host.')
+    throw new Error('Pairing requires HTTPS unless the host URL names a private-network host.')
   }
   return address
 }
@@ -500,9 +500,9 @@ class ConnectionVerificationError extends Error {
 }
 
 function errorForStatus(status: number): Error {
-  if (status === 401) return new ConnectionVerificationError('unauthorized', 'The daemon rejected this API key. Pair again or replace the key.')
-  if (status === 403) return new ConnectionVerificationError('forbidden', 'The daemon denied access to this client.')
-  return new Error(`The daemon handshake failed with status ${status}.`)
+  if (status === 401) return new ConnectionVerificationError('unauthorized', 'The host rejected this API key. Pair again or replace the key.')
+  if (status === 403) return new ConnectionVerificationError('forbidden', 'The host denied access to this client.')
+  return new Error(`The host handshake failed with status ${status}.`)
 }
 
 const MAX_HANDSHAKE_RESPONSE_BYTES = 1024 * 1024
@@ -510,7 +510,7 @@ const MAX_HANDSHAKE_RESPONSE_BYTES = 1024 * 1024
 async function boundedJson(response: Response): Promise<Record<string, unknown> | null> {
   const declared = Number(response.headers.get('content-length'))
   if (Number.isFinite(declared) && declared > MAX_HANDSHAKE_RESPONSE_BYTES) {
-    throw new Error('The daemon response is too large.')
+    throw new Error('The host response is too large.')
   }
   if (!response.body) return null
   const reader = response.body.getReader()
@@ -522,7 +522,7 @@ async function boundedJson(response: Response): Promise<Record<string, unknown> 
     length += value.byteLength
     if (length > MAX_HANDSHAKE_RESPONSE_BYTES) {
       await reader.cancel()
-      throw new Error('The daemon response is too large.')
+      throw new Error('The host response is too large.')
     }
     chunks.push(value)
   }
@@ -604,10 +604,10 @@ async function requestPairing(
       if (controller.signal.aborted) throw new Error('The pairing request timed out.')
       const transportCode = (cause as { cause?: { code?: string } })?.cause?.code
       if (transportCode && /CERT|TLS|SSL/.test(transportCode)) {
-        throw new Error('Could not verify the daemon’s HTTPS certificate. Use an HTTPS address with a certificate this device trusts.')
+        throw new Error('Could not verify the host’s HTTPS certificate. Use an HTTPS address with a certificate this device trusts.')
       }
       throw new Error(
-        `Could not reach the daemon for pairing: ${cause instanceof Error ? cause.message : String(cause)}`
+        `Could not reach the host for pairing: ${cause instanceof Error ? cause.message : String(cause)}`
       )
     }
     if (!response.ok) {
@@ -615,10 +615,10 @@ async function requestPairing(
         throw new Error('This invite may have expired, been used or canceled, or have an incorrect code. Ask the host for a fresh invite.')
       }
       if (response.status === 404 && action === 'preview') {
-        throw new Error('This daemon does not support reviewing pairing invitations. Update the host Brazier app and try again.')
+        throw new Error('This host does not support reviewing pairing invitations. Update the host Brazier app and try again.')
       }
-      if (response.status === 409) throw new Error('The daemon identity changed since review. Check the address and ask for a new invite.')
-      if (response.status >= 500) throw new Error('The daemon could not process the pairing request. Check the host and try again.')
+      if (response.status === 409) throw new Error('The host identity changed since review. Check the address and ask for a new invite.')
+      if (response.status >= 500) throw new Error('The host could not process the pairing request. Check the host and try again.')
       throw new Error(`The pairing request failed with status ${response.status}.`)
     }
     return await boundedJson(response)
@@ -637,7 +637,7 @@ export async function claimPairingCredential(
   const client = pairedClient(value?.client)
   const apiKey = typeof value?.api_key === 'string' ? value.api_key.trim() : ''
   if (!client || !apiKey || apiKey.length > 4_096) {
-    throw new Error('The daemon returned an invalid pairing response. The invite may have been used; ask the host to check its paired devices.')
+    throw new Error('The host returned an invalid pairing response. The invite may have been used; ask the host to check its paired devices.')
   }
   return { client, apiKey }
 }
@@ -656,7 +656,7 @@ export async function previewPairing(
       !Number.isSafeInteger(pairing.expires_at) ||
       typeof daemon?.instance_id !== 'string' || !daemon.instance_id ||
       typeof daemon.display_name !== 'string') {
-    throw new Error('The daemon returned an invalid pairing preview.')
+    throw new Error('The host returned an invalid pairing preview.')
   }
   return { pairing, daemon }
 }
@@ -733,7 +733,7 @@ export function pinnedFetch(certificateSha256: string): { fetch: typeof fetch; p
         response.on('data', (chunk: Buffer) => {
           length += chunk.byteLength
           if (length > MAX_HANDSHAKE_RESPONSE_BYTES) {
-            request.destroy(new Error('The daemon response is too large.'))
+            request.destroy(new Error('The host response is too large.'))
             return
           }
           chunks.push(chunk)
@@ -781,7 +781,7 @@ export async function verifyPairingOrigin(
     cache: 'no-store',
     signal: controller.signal
   } as const
-  const previewError = 'The pairing preview route is not reachable. Check the daemon version and proxy configuration.'
+  const previewError = 'The pairing preview route is not reachable. Check the host version and proxy configuration.'
   const fetchFor = (address: string): typeof fetch =>
     address === origin && advertised ? advertised.fetch : fetch_
   const healthBootId = async (address: string): Promise<string> => {
@@ -817,7 +817,7 @@ export async function verifyPairingOrigin(
       return { kind: 'instance', id: identity.instance_id, previewReachable: true }
     }
     if (typeof identity?.boot_id !== 'string' || !identity.boot_id) {
-      throw new Error('The pairing preview did not return a Brazier daemon identity.')
+      throw new Error('The pairing preview did not return a Brazier host identity.')
     }
     return { kind: 'boot', id: identity.boot_id, previewReachable: true }
   }
@@ -831,7 +831,7 @@ export async function verifyPairingOrigin(
       : active.kind === 'instance' && !advertisedIdentity.previewReachable &&
         await healthBootId(activeOrigin) === advertisedIdentity.id
     if (!matches) {
-      throw new Error('The reachable address points to a different daemon. Check the address and try again.')
+      throw new Error('The reachable address points to a different host. Check the address and try again.')
     }
     return {
       previewReachable: advertisedIdentity.previewReachable,
@@ -866,10 +866,10 @@ export async function fetchDaemonInfo(
       })
     } catch (cause) {
       if (controller.signal.aborted) {
-        throw new Error('The daemon handshake timed out.')
+        throw new Error('The host handshake timed out.')
       }
       throw new Error(
-        `Could not reach the daemon: ${cause instanceof Error ? cause.message : String(cause)}`
+        `Could not reach the host: ${cause instanceof Error ? cause.message : String(cause)}`
       )
     }
     if (!response.ok) throw errorForStatus(response.status)
@@ -879,11 +879,11 @@ export async function fetchDaemonInfo(
         ? (value.management_api as Record<string, unknown>)
         : null
     if (value?.product !== 'brazier') {
-      throw new Error('The selected server is not a Brazier daemon.')
+      throw new Error('The selected server is not a Brazier host.')
     }
     if (management?.major !== MANAGEMENT_API_MAJOR) {
       throw new Error(
-        `Incompatible daemon management API (expected major ${MANAGEMENT_API_MAJOR}, received ${String(management?.major ?? 'missing')}).`
+        `Incompatible host management API (expected major ${MANAGEMENT_API_MAJOR}, received ${String(management?.major ?? 'missing')}).`
       )
     }
     if (
@@ -892,7 +892,7 @@ export async function fetchDaemonInfo(
       typeof management.minor !== 'number' ||
       !Number.isInteger(management.minor)
     ) {
-      throw new Error('The daemon returned an invalid compatibility response.')
+      throw new Error('The host returned an invalid compatibility response.')
     }
     return value as DaemonInfo
   } finally {
@@ -1282,7 +1282,7 @@ export class ConnectionProfileManager {
       timeoutMs: this.dependencies.handshakeTimeoutMs
     })
     if (profile.daemonInstanceId && daemon.daemon?.instance_id !== profile.daemonInstanceId) {
-      throw new ConnectionVerificationError('identity-changed', 'The daemon identity changed. Check the host before pairing it again.')
+      throw new ConnectionVerificationError('identity-changed', 'The host identity changed. Check the host before pairing it again.')
     }
     return {
       address,
@@ -1297,7 +1297,7 @@ export class ConnectionProfileManager {
     const existing = input.id ? this.store.get(input.id) : undefined
     if (existing?.kind === 'remote' && existing.apiKey && input.apiKey === undefined &&
         normalizeDaemonBaseUrl(input.baseUrl) !== existing.baseUrl) {
-      throw new Error('Enter a key for the new daemon address, remove the saved key, or pair again.')
+      throw new Error('Enter a key for the new host address, remove the saved key, or pair again.')
     }
     return normalizeRemoteProfile(
       {

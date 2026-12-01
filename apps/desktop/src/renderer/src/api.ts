@@ -1394,7 +1394,7 @@ export function transcribeAudioIncrementally(
         )
       }
       const session = (await created.json()) as { id?: string }
-      if (!session.id) throw new Error('The daemon returned an invalid transcription session.')
+      if (!session.id) throw new Error('The host returned an invalid transcription session. Try again.')
 
       const root = `${daemon.address}/v1/audio/transcriptions/sessions/${encodeURIComponent(session.id)}`
       // Open the event side first so no model delta can be stranded behind the

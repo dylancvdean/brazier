@@ -992,11 +992,11 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Conne
       )
     }
     const timeout = setTimeout(() => {
-      fail(new Error('The Brazier daemon did not become ready in time.'))
+      fail(new Error('Brazier did not become ready in time.'))
     }, 30_000)
     child.once('error', fail)
     child.once('exit', (code) => {
-      if (!settled) fail(new Error(`The Brazier daemon exited before it was ready (status ${code ?? 'unknown'}).`))
+      if (!settled) fail(new Error(`Brazier exited before it was ready (status ${code ?? 'unknown'}).`))
     })
     child.stdout.on('data', (chunk) => {
       buffer += chunk.toString()
@@ -1020,7 +1020,7 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Conne
           clearTimeout(timeout)
           resolveConnection(connection)
         } catch (cause) {
-          fail(new Error(`The Brazier daemon returned invalid readiness data: ${cause instanceof Error ? cause.message : String(cause)}`))
+          fail(new Error(`Brazier returned invalid readiness data: ${cause instanceof Error ? cause.message : String(cause)}`))
         }
       }
     })
@@ -1597,7 +1597,7 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
     const current = profiles.current()
     if (current.kind === 'remote') {
       throw new Error(
-        `${action} is unavailable for ${current.name}; its filesystem is on ${current.hostLabel}. Enter a daemon-host path instead.`
+        `${action} is unavailable for ${current.name}; its filesystem is on ${current.hostLabel}. Enter a path on that host instead.`
       )
     }
   }
@@ -1775,7 +1775,7 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
           // Keep Brazier usable, e.g. when the new port is already taken.
           saveServerSettings({ ...previous, apiKeys: loadServerSettings().apiKeys })
           await restartLocalDaemon()
-          throw new Error(`The daemon could not start with these settings, so the previous settings were restored: ${cause instanceof Error ? cause.message : String(cause)}`)
+          throw new Error(`Brazier could not start with these settings, so the previous settings were restored: ${cause instanceof Error ? cause.message : String(cause)}`)
         }
       }
       return publicServerSettings(next)

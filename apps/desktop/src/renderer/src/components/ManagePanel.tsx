@@ -2092,7 +2092,7 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
             ) : null}
           </dl>
         ) : (
-          <p className="model-help">Could not read OS permission status from the daemon.</p>
+          <p className="model-help">Could not read OS permission status from the host. Reopen this section to try again.</p>
         )}
         {window.brazier.platform === 'linux' ? (
           <div style={{ marginTop: 14 }}>
@@ -2671,7 +2671,7 @@ function LibrarySection(props: SectionProps): React.JSX.Element {
               />
             </label>
             <button className="secondary-action" type="submit" disabled={!props.settings || addingPath != null || !daemonPathDraft.trim()}>
-              Add daemon path
+              Add host path
             </button>
           </form>
         ) : null}
@@ -5296,7 +5296,7 @@ function RuntimesSection(props: SectionProps): React.JSX.Element {
               type="button"
               className={showSystemBinaries ? 'chip-button selected' : 'chip-button subtle'}
               aria-pressed={showSystemBinaries}
-              title="Include compatible binaries discovered on the daemon system PATH"
+              title="Include compatible binaries discovered on the host system PATH"
               onClick={() => setShowSystemBinaries((current) => !current)}
             >
               Show system PATH binaries
@@ -5690,7 +5690,7 @@ function EngineSection(props: SectionProps): React.JSX.Element {
         </header>
         <div className="manage-placeholder">
           <LoaderCircle className="spin" size={16} />
-          Waiting for the daemon…
+          Waiting for Brazier to start…
         </div>
       </section>
     )
@@ -5987,7 +5987,7 @@ function WebSearchSection(props: SectionProps): React.JSX.Element {
         </header>
         <div className="manage-placeholder">
           <LoaderCircle className="spin" size={16} />
-          Waiting for the daemon…
+          Waiting for Brazier to start…
         </div>
       </section>
     )
@@ -6197,7 +6197,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
         jitLoading: settings.jitLoading
       })
       setSettings(saved)
-      setNotice('Saved and applied. The local daemon restarted with these settings.')
+      setNotice('Saved and applied. Brazier restarted on this computer with these settings.')
     } catch (cause) {
       props.onError(errorText(cause))
     } finally {
@@ -6210,7 +6210,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
       <section>
         <header className="manage-heading">
           <h2>OpenAI-compatible server</h2>
-          <p>These settings control the daemon launched by this desktop app.</p>
+          <p>These settings control the Brazier service this app runs on this computer.</p>
         </header>
         <div className="settings-group">
           <p className="model-help">
@@ -6241,7 +6241,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
         <div className="section-label">Network access</div>
         <label className="settings-toggle">
           <input type="checkbox" checked={settings.enabled} onChange={(event) => setSettings({ ...settings, enabled: event.target.checked })} />
-          <span>Enable network server<small>Off keeps the daemon private to this desktop app. On serves the OpenAI-compatible API on the configured port.</small></span>
+          <span>Enable network server<small>Off keeps Brazier private to this desktop app. On serves the OpenAI-compatible API on the configured port.</small></span>
         </label>
         <label className="settings-toggle">
           <input type="checkbox" checked={settings.localhostOnly} disabled={!settings.enabled} onChange={(event) => setSettings({ ...settings, localhostOnly: event.target.checked, allowInsecureRemote: false, apiKeyEnabled: event.target.checked ? settings.apiKeyEnabled : true })} />
@@ -6249,7 +6249,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
         </label>
         {settings.pairedRemoteAccess && (!settings.enabled || settings.localhostOnly) ? (
           <p className="model-help">
-            Paired devices keep the daemon reachable from your network over HTTPS on port {settings.port}.
+            Paired devices keep this computer reachable from your network over HTTPS on port {settings.port}.
             After you revoke the last one in Connections, Brazier returns to local-only at next launch.
           </p>
         ) : null}
@@ -6265,7 +6265,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
             <span>
               Also allow plaintext HTTP from other devices
               <small>
-                Other devices use this daemon&apos;s HTTPS certificate, which pairing invites pin.
+                Other devices use this computer&apos;s HTTPS certificate, which pairing invites pin.
                 Turn this on only for clients that cannot use HTTPS: API keys are not encrypted over
                 plaintext. Anonymous non-loopback access is never allowed.
               </small>
@@ -6838,7 +6838,7 @@ function AgentSection(props: SectionProps): React.JSX.Element {
             <div className="section-label">Trust boundary</div>
             <p className="model-help">
               The agent worker reaches the machine only through <code>POST /api/v1/agent/exec</code>.
-              The daemon applies Seatbelt or Bubblewrap when available, binds approvals to tool
+              The host applies Seatbelt or Bubblewrap when available, binds approvals to tool
               arguments, and can refuse host escape in sandbox-only mode.
             </p>
           </div>

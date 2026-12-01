@@ -1177,7 +1177,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
             >
               <option value="browser">Browser</option>
               <option value="desktop" disabled={connectionProfile.kind === 'remote'}>
-                Desktop{connectionProfile.kind === 'remote' ? ' (daemon-host activation required)' : ''}
+                Desktop{connectionProfile.kind === 'remote' ? ' (activation required on the host)' : ''}
               </option>
             </select>
           </label>
@@ -1291,7 +1291,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
                     <code>{pendingApproval.executionLocation.daemon_instance_id}</code>
                   </p>
                 ) : (
-                  <p>Daemon host details were not retained for this legacy approval.</p>
+                  <p>Host details were not retained for this legacy approval.</p>
                 )}
               </div>
               <div className="computer-approval-actions">
@@ -1309,7 +1309,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
                   disabled={resolvingApproval || !pendingApproval.executionLocation}
                   title={
                     pendingApproval.executionLocation
-                      ? 'Approve this action on the recorded daemon host.'
+                      ? 'Approve this action on the recorded host.'
                       : 'Legacy approval has no trustworthy execution host and can only be denied.'
                   }
                   onClick={() => void resolveApproval(true)}
