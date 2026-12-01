@@ -1280,8 +1280,18 @@ async function pointAgentAtSelection(): Promise<string | null> {
   const profiles = connectionProfiles
   if (!profiles) return null
   try {
-    const { execution: _execution, ...connection } = await profiles.agentConnection()
+    const before = profiles.agentExecution().mode
+    const { execution, ...connection } = await profiles.agentConnection()
     agent.setConnection(connection)
+    if (execution !== before) {
+      // The host granted no agent scope, so agents moved to this computer.
+      // Tell open windows, which otherwise keep treating paths as remote.
+      const summary = summarizeConnectionProfile(profiles.current())
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (window === computerSafetyOverlay || window.isDestroyed()) continue
+        window.webContents.send('brazier:connection-renamed', summary)
+      }
+    }
     return null
   } catch (error) {
     const reason = `Agent tasks are set to run on this computer, but its daemon is unavailable: ${
