@@ -8068,6 +8068,37 @@ async fn install_sdcpp_bundle(
     progress_sse(rx)
 }
 
+/// Decide whether a turn that asked for memory gets it.
+///
+/// Memory is the host's: its setting decides, whichever client asks, and an
+/// incognito conversation never has it. A source conversation this host does
+/// not hold is dropped from the provenance rather than failing the save.
+async fn settle_memory_turn(
+    state: &AppState,
+    request: &mut ChatCompletionRequest,
+) -> ApiResult<()> {
+    let Some(turn) = request.brazier_memory.as_mut() else {
+        return Ok(());
+    };
+    let preference = state
+        .db
+        .application_preference(MEMORY_PREFERENCE_KEY)
+        .await
+        .map_err(ApiError::internal)?;
+    let mut allowed = memory_enabled(preference.as_ref());
+    if allowed && let Some(id) = turn.source_conversation_id.take() {
+        match state.db.get_conversation(&id).await {
+            Ok(conversation) if conversation.incognito => allowed = false,
+            Ok(_) => turn.source_conversation_id = Some(id),
+            Err(_) => turn.source_message_id = None,
+        }
+    }
+    if !allowed {
+        request.brazier_memory = None;
+    }
+    Ok(())
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -8087,6 +8118,7 @@ async fn chat_completions(
     {
         request.llama_slot = Some(slot);
     }
+    settle_memory_turn(&state, &mut request).await?;
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
 
     if !request.stream {
@@ -8728,6 +8760,7 @@ async fn responses(
         builtin_tool_names: None,
         llama_slot: None,
         brazier_mode: None,
+        brazier_memory: None,
     };
     let response_id = format!("resp_{}", Uuid::new_v4().simple());
     if !request.stream {
@@ -10360,6 +10393,53 @@ mod tests {
         assert_eq!(event["response"]["error"]["message"], "engine exited");
     }
 
+    #[tokio::test]
+    async fn the_host_memory_setting_decides_whether_a_turn_has_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let conversation = state.db.create_conversation("Trip").await.unwrap();
+        let asking = |conversation_id: &str| -> ChatCompletionRequest {
+            serde_json::from_value(json!({
+                "model": "test",
+                "messages": [],
+                "brazier_memory": {
+                    "source_conversation_id": conversation_id,
+                    "source_message_id": "message-1"
+                }
+            }))
+            .unwrap()
+        };
+
+        // On by default, and the provenance of a stored conversation is kept.
+        let mut request = asking(&conversation.id);
+        settle_memory_turn(&state, &mut request).await.unwrap();
+        let turn = request.brazier_memory.expect("memory is on by default");
+        assert_eq!(turn.source_conversation_id, Some(conversation.id.clone()));
+        assert_eq!(turn.source_message_id.as_deref(), Some("message-1"));
+
+        // A conversation this host does not hold cannot be a memory's source.
+        let mut request = asking("not-stored-here");
+        settle_memory_turn(&state, &mut request).await.unwrap();
+        let turn = request.brazier_memory.expect("memory still applies");
+        assert_eq!(turn.source_conversation_id, None);
+        assert_eq!(turn.source_message_id, None);
+
+        // A turn that did not ask is left without memory.
+        let mut request: ChatCompletionRequest =
+            serde_json::from_value(json!({ "model": "test", "messages": [] })).unwrap();
+        settle_memory_turn(&state, &mut request).await.unwrap();
+        assert!(request.brazier_memory.is_none());
+
+        state
+            .db
+            .set_application_preference(MEMORY_PREFERENCE_KEY, &json!({ "enabled": false }))
+            .await
+            .unwrap();
+        let mut request = asking(&conversation.id);
+        settle_memory_turn(&state, &mut request).await.unwrap();
+        assert!(request.brazier_memory.is_none());
+    }
+
     async fn test_state(data_dir: &std::path::Path) -> AppState {
         let http = reqwest::Client::new();
         let runtime = Runtime::new(data_dir.to_path_buf(), http.clone());
@@ -10367,6 +10447,7 @@ mod tests {
         let db = Database::open(&data_dir.join("brazier.sqlite"))
             .await
             .unwrap();
+        runtime.attach_database(db.clone());
         let execution_location = db.execution_location().await.unwrap();
         let download_queue = DownloadQueue::spawn(
             http.clone(),

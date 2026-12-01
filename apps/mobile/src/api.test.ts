@@ -180,6 +180,39 @@ test('knowledge packs use their own library, install and remove routes', async (
   ]);
 });
 
+test('the host model library uses the routes the desktop app uses', async () => {
+  const calls: Array<[string, string, unknown]> = [];
+  const client = daemonClient(async (url, init) => {
+    calls.push([init.method ?? 'GET', url.slice(origin.length), init.body ? JSON.parse(init.body) : undefined]);
+    if (url.endsWith('/v1/models')) return Response.json({ data: [{ id: 'whisper:base' }, { id: 'gguf:a/b.gguf' }] });
+    if (url.includes('/models/settings')) return Response.json({ models: { 'gguf:a/b.gguf': { kind: 'text', top_k: 40 } }, kinds: {} });
+    return Response.json({ data: [], job_id: 'job' });
+  }, credential);
+  // Unlike the chat list, the library keeps models that are not for chat.
+  assert.deepEqual((await client.library()).map(({ id }) => id), ['whisper:base', 'gguf:a/b.gguf']);
+  assert.deepEqual(await client.saveModelProfile('gguf:a/b.gguf', { kind: 'text', top_k: 40 }), { 'gguf:a/b.gguf': { kind: 'text', top_k: 40 } });
+  await client.resetModelProfile('gguf:a/b.gguf');
+  await client.removeModel('gguf:a/b.gguf');
+  await client.searchHub('qwen 3', 'llama.cpp');
+  await client.hubFiles('unsloth/Qwen3 GGUF');
+  await client.queueModelDownload('unsloth/Qwen3', 'q4.gguf', 'llama.cpp');
+  await client.queueSnapshot('mlx-community/Qwen3', 'mlx-vlm');
+  await client.draftOptions('gguf:a/b.gguf');
+  assert.deepEqual(calls, [
+    ['GET', '/v1/models', undefined],
+    ['PUT', '/api/v1/models/settings', { model_id: 'gguf:a/b.gguf', profile: { kind: 'text', top_k: 40 } }],
+    ['POST', '/api/v1/models/settings/reset', { model_id: 'gguf:a/b.gguf' }],
+    ['DELETE', '/api/v1/models', { model_id: 'gguf:a/b.gguf' }],
+    ['GET', '/api/v1/huggingface/models?q=qwen%203&engine=llama.cpp&limit=40', undefined],
+    ['GET', '/api/v1/huggingface/models/unsloth/Qwen3%20GGUF/files', undefined],
+    ['POST', '/api/v1/models/download/queue', { repo_id: 'unsloth/Qwen3', filename: 'q4.gguf', revision: 'main', engine: 'llama.cpp' }],
+    ['POST', '/api/v1/models/download/queue/snapshot/mlx', { repo_id: 'mlx-community/Qwen3', engine: 'mlx-vlm' }],
+    ['GET', '/api/v1/models/draft-options?model_id=gguf%3Aa%2Fb.gguf', undefined],
+  ]);
+  assert.throws(() => client.hubFiles('not-a-repo'), /owner\/name/);
+  assert.throws(() => client.modelTrust('a/b/c'), /owner\/name/);
+});
+
 test('chat follows the current history branch and omits non-text content from completion context', () => {
   const history = chatBranch([
     { id: 'root', parent_id: null, role: 'user', content: 'question' },
@@ -238,7 +271,7 @@ test('streams POST chat with split SSE frames and UTF-8 bytes', async () => {
     assert.equal(url, origin + '/v1/chat/completions');
     assert.equal(init.method, 'POST');
     assert.equal(init.signal, controller.signal);
-    assert.deepEqual(JSON.parse(init.body!), { model: 'small', messages, stream: true });
+    assert.deepEqual(JSON.parse(init.body!), { model: 'small', messages, stream: true, brazier_memory: {} });
     return new Response(body);
   }, credential);
   assert.equal(await client.chat('small', messages, controller.signal, (token) => tokens.push(token)), 'héllo');
@@ -314,6 +347,7 @@ test('chat with tools asks the host to run them and reports each call and transc
     const sent = JSON.parse(init.body!);
     assert.equal(sent.builtin_tools, true);
     assert.deepEqual(sent.builtin_tool_names, ['web_search']);
+    assert.deepEqual(sent.brazier_memory, {});
     return new Response(body);
   }, credential);
   const answer = await client.chat('small', [{ role: 'user', content: 'search' }], new AbortController().signal, {

@@ -11,7 +11,7 @@
     "check": "tsc --noEmit",
     "catalogue:verify": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/verify-catalogue.ts",
     "llama:artifacts": "node node_modules/llama.rn/install/download-native-artifacts.js",
-    "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/api.test.ts src/attachments.test.ts src/errors.test.ts src/memories.test.ts src/knowledge.test.ts src/reachability.test.ts src/reconnect.test.ts src/hosts.test.ts src/navigation.test.ts src/markdown.test.ts src/media.test.ts src/history.test.ts src/agent/state.test.ts src/agent/rest.test.ts src/agent/unreachable.test.ts src/local/huggingface.test.ts src/local/catalogue.test.ts src/local/search.test.ts src/local/conversations.test.ts src/local/documents.test.ts src/local/engine.test.ts src/local/tools.test.ts src/local/memory.test.ts src/local/images.test.ts"
+    "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/api.test.ts src/attachments.test.ts src/errors.test.ts src/memories.test.ts src/knowledge.test.ts src/reachability.test.ts src/reconnect.test.ts src/hosts.test.ts src/navigation.test.ts src/hostModels.test.ts src/modelSettings.test.ts src/markdown.test.ts src/media.test.ts src/history.test.ts src/agent/state.test.ts src/agent/rest.test.ts src/agent/unreachable.test.ts src/local/huggingface.test.ts src/local/catalogue.test.ts src/local/search.test.ts src/local/conversations.test.ts src/local/documents.test.ts src/local/engine.test.ts src/local/tools.test.ts src/local/memory.test.ts src/local/images.test.ts"
   },
   "dependencies": {
     "brazier-sdcpp": "link:./modules/brazier-sdcpp",

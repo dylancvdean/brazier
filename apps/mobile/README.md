@@ -9,6 +9,13 @@ the host. Stopping generation keeps the user message but discards the
 unfinished reply. Settings holds the theme (system, dark, light) and the paired
 hosts; each host keeps its own credential and pinned certificate.
 
+Models on the host in use are managed from Settings → the host's card → Models:
+the installed library (filter, sort, delete), each model's saved settings (the
+ones the desktop app's Configure dialog edits, stored on the host for every
+device), the host's recommendations, Hugging Face search and the download
+queue. This needs an invite with host management; a phone paired without it
+sees the library and is told how to pair again.
+
 ## Set up the workspace
 
 From the repository root, use Node 24 and the pnpm version pinned in
@@ -302,8 +309,10 @@ If the app is closed instead, those files stay on the host.
 Chats with a paired host use what the host remembers: each turn recalls the
 host's saved memories with the host's memory settings (the defaults when the
 phone was paired without **management** access, which reading them needs).
-**Settings → Memory** lists, searches and forgets memories. New memories are
-saved from the desktop app; chats on this device do not use memory.
+While the host's memory is on, the model can also save a new memory or search
+the saved ones during a reply; the host runs both, as it does for the desktop
+app. **Settings → Memory** lists, searches and forgets memories. Chats on this
+device do not use memory.
 
 For a local Android emulator smoke test, a **debug** build also accepts
 `http://10.0.2.2:7614` (the emulator's host-loopback alias). Start a local
