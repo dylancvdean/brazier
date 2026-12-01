@@ -24,6 +24,8 @@ type Props = {
   agentMode: boolean
   /** A response is streaming; moving it mid-turn would discard it. */
   busy: boolean
+  /** Unsaved work a switch would throw away, e.g. "the incognito chat". */
+  discards?: string | null
   /** Scopes the selected remote granted this device. */
   scopes?: readonly string[]
   onReconnect: () => void
@@ -131,7 +133,11 @@ export function LocationPills(props: Props): React.JSX.Element {
   const remote = profile.kind === 'remote'
   const agentMode = remote && profile.agentOnThisComputer ? 'local' : 'host'
   const choices = agentExecutionChoices(profile, props.scopes)
-  const busyReason = props.busy ? 'Stop the response before moving it to another machine.' : null
+  const busyReason = props.busy
+    ? 'Stop the response before moving it to another machine.'
+    : props.discards
+      ? `Switching machines reloads the window and would discard ${props.discards}. Leave it first.`
+      : null
   const currentState: ProbeState =
     daemonStatus === 'healthy'
       ? undefined

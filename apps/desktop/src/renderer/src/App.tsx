@@ -741,10 +741,12 @@ export function App(): React.JSX.Element {
       chat: preferred.chat && inference,
       generate: preferred.generate && inference,
       voice: preferred.voice && inference,
-      agent: preferred.agent && agent,
+      // A remote without the agent scope can still serve the model for an
+      // agent that runs on this computer.
+      agent: preferred.agent && (agent || connectionProfile?.kind === 'remote'),
       computer: preferred.computer && agent
     }
-  }, [daemonClient, preferredWorkspaceModes])
+  }, [daemonClient, preferredWorkspaceModes, connectionProfile?.kind])
   const [realtimeVoiceAvailable, setRealtimeVoiceAvailable] = useState(false)
   // Generate, Voice, and Computer pick from their own model families; the top
   // bar shows whichever belongs to the mode on screen.
@@ -3502,6 +3504,7 @@ export function App(): React.JSX.Element {
             problem={connectionProblem}
             agentMode={appMode === 'agent'}
             busy={busy || coordinatorWorking || Boolean(shellComposer?.running)}
+        discards={incognito && messages.length > 0 ? 'the incognito chat' : null}
             scopes={daemonClient?.scopes}
             onReconnect={() => void reconnectDaemon()}
             onManage={() => openManage('connections')}
