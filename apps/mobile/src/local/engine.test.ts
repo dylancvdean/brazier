@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { answerDelta, chatTurns, reasoningDelta, localEngine, toolTurns, type Runtime } from './engine.ts';
+import { answerDelta, chatTurns, reasoningDelta, localEngine, survivable, toolTurns, type Runtime } from './engine.ts';
 import { addInstalled, installedFrom, modelId, parseInstalled, removeInstalled, type InstalledModel } from './models.ts';
 
 const model = (id: string, runtime: InstalledModel['runtime']): InstalledModel =>
@@ -240,4 +240,21 @@ test('saved tool rounds are sent back whole, and broken ones are left out', () =
   ]);
   assert.equal(old.content, `${'p'.repeat(500)}\n[Cut short.]`);
   assert.equal(current.content, page);
+});
+
+test('a tool call that throws, hangs or returns nothing comes back as an error result', async () => {
+  const never = new AbortController().signal;
+  assert.deepEqual(await survivable('t', async () => ({ output: 'ok', is_error: false }), never), { output: 'ok', is_error: false });
+  assert.deepEqual(await survivable('t', async () => { throw new Error('boom'); }, never),
+    { output: 'Error: the tool t failed: boom', is_error: true });
+  assert.deepEqual(await survivable('t', () => { throw new Error('sync'); }, never),
+    { output: 'Error: the tool t failed: sync', is_error: true });
+  const hung = await survivable('t', () => new Promise(() => undefined), never, 20);
+  assert.equal(hung.is_error, true);
+  assert.match(hung.output, /did not finish within/);
+  assert.equal((await survivable('t', async () => undefined as never, never)).is_error, true);
+  const stop = new AbortController();
+  const stopped = survivable('t', () => new Promise(() => undefined), stop.signal);
+  stop.abort();
+  assert.match((await stopped).output, /was stopped/);
 });

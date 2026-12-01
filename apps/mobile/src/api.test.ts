@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { encodePairingInvite, parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
   chatBranch, chatContext, toolCallsOf, claimInvite, consumeChatStream, daemonClient, DaemonError,
-  pairingOrigin, parseCredential, previewInvite, reasoningOf, regenerationPoint,
+  pairingOrigin, parseCredential, previewInvite, reasoningOf, regenerationPoint, UnreachableError,
 } from './api.ts';
 
 const origin = 'https://brazier.example';
@@ -445,4 +445,27 @@ test('a reply is regenerated from the user message it answered', () => {
   assert.equal(regenerationPoint(stopped)?.user.id, 'u3', 'a prompt sent after a turn that ended on a tool result is the user’s');
   assert.equal(regenerationPoint([]), null);
   assert.equal(regenerationPoint([message('u', 'user', null, [{ type: 'image_url' }]), message('a', 'assistant', 'u')]), null);
+});
+
+test('a chat stream that goes quiet is given up as unreachable, and one that keeps talking is not', async () => {
+  const encoder = new TextEncoder();
+  let cancelled = false;
+  const silent = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n')); },
+    cancel() { cancelled = true; },
+  });
+  const tokens: string[] = [];
+  await assert.rejects(consumeChatStream(silent, new AbortController().signal, (token) => tokens.push(token), 20),
+    (cause) => cause instanceof UnreachableError);
+  assert.deepEqual(tokens, ['Hi']);
+  assert.equal(cancelled, true);
+
+  let sent = 0;
+  const alive = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      controller.enqueue(encoder.encode((sent += 1) < 5 ? ': keep-alive\n\n' : 'data: [DONE]\n\n'));
+    },
+  });
+  assert.equal(await consumeChatStream(alive, new AbortController().signal, () => {}, 30), '');
 });

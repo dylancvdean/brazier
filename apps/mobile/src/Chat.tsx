@@ -1,3 +1,4 @@
+import { withReconnect } from './reconnect.ts';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
@@ -84,6 +85,8 @@ export function Chat({
   const enabledTools = offeredTools.filter(({ name }) => !disabledTools.includes(name));
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  // While the host is being asked whether it is still writing a reply, a conversation is not yet called unanswered.
+  const [checking, setChecking] = useState(false);
   const currentTurn = useRef<AbortController | null>(null);
   // Messages sent while something else is running; they go out in order, one turn each.
   const [queued, setQueued] = useState<string[]>([]);
@@ -154,7 +157,13 @@ export function Chat({
    */
   async function follow(chat: Conversation, known: number): Promise<boolean> {
     if (!api.turnActive) return false;
-    let active = await api.turnActive(chat.id);
+    // Asked again when the host cannot be reached: this is often called just as the connection broke.
+    setChecking(true);
+    let active = await withReconnect({
+      attempt: () => api.turnActive!(chat.id),
+      transient: (cause) => !(cause instanceof DaemonError) || cause.status === undefined,
+      wanted: () => mounted.current && shownChat.current?.id === chat.id,
+    }).finally(() => setChecking(false));
     if (active) {
       hostTurn.current = chat;
       setBusy('Generating…');
@@ -310,9 +319,13 @@ export function Chat({
     void send(queued[0]);
   }, [busy, model, queued]);
 
-  /** Sends `prompt`, or with `again` writes the shown reply anew from the message it answered. */
-  async function send(prompt: string, again?: { user: Message; history: Message[] }) {
+  /**
+   * Sends `prompt`. Null answers the message already at the end of the conversation, which was sent but never
+   * replied to; with `again` the shown reply is written anew from the message it answered.
+   */
+  async function send(prompt: string | null, again?: { user: Message; history: Message[] }) {
     if (!model || busy || currentTurn.current) return;
+    if (prompt === null && (!selected || messages.at(-1)?.role !== 'user')) return;
     const turn = new AbortController();
     currentTurn.current = turn;
     setBusy('Generating…');
@@ -325,14 +338,18 @@ export function Chat({
     let known = messages.length;
     const shown = messages;
     try {
-      const chat = opened = selected ?? await api.createConversation(prompt);
+      const chat = opened = selected ?? await api.createConversation(prompt!);
       if (!selected) {
         setSelected(chat);
         shownChat.current = chat;
         setConversations((previous) => [chat, ...previous]);
       }
       if (turn.signal.aborted) return;
-      const { user, history } = again ?? await api.appendUserMessage(chat.id, selected ? messages : [], prompt);
+      // The reply may have been saved, or still be on its way, without this app having heard: a second answer
+      // would put the first on a branch nobody sees.
+      if (prompt === null && !local && await follow(chat, messages.length)) { answered = true; return; }
+      const { user, history } = again ?? (prompt === null ? { user: messages.at(-1)!, history: messages }
+        : await api.appendUserMessage(chat.id, selected ? messages : [], prompt));
       stored = true;
       setMessages(history);
       known = history.length;
@@ -345,7 +362,7 @@ export function Chat({
       const calls: ToolCall[] = [];
       // What the model reasoned since its last tool round; saved with the message it led to.
       let thought = '';
-      const remembered = await api.recall?.(prompt).catch(() => null);
+      const remembered = await api.recall?.(prompt ?? messageText(user.content)).catch(() => null);
       if (turn.signal.aborted) return;
       // Sent with this turn only: memories are the host's to keep, not part of the conversation.
       const context = [...(remembered ? [{ role: 'system', content: remembered }] : []), ...chatContext(history)];
@@ -406,7 +423,7 @@ export function Chat({
       detached.current = false;
       const stopped = turn.signal.aborted && !answered;
       // A turn that failed or was stopped does not carry on with the queue: what was not sent goes back to the composer.
-      if (!stored || failed || stopped) unsend(stored ? [] : [prompt]);
+      if (!stored || failed || stopped) unsend(stored || prompt === null ? [] : [prompt]);
       if (stopped) setError('Generation stopped. Unfinished replies are not saved.');
       // The reply being replaced is still saved: show it again when no new one took its place.
       if (again && (failed || stopped) && shownChat.current?.id === opened?.id) setMessages(shown);
@@ -419,6 +436,9 @@ export function Chat({
     }
   }
 
+  // A reply that never arrived (the app was closed, the turn failed or was stopped) leaves the conversation ending
+  // in the user's message. Answering it again must not send that message twice.
+  const unanswered = !!selected && !busy && !checking && !queued.length && messages.at(-1)?.role === 'user';
   const modelName = (id: string) => models.find((entry) => entry.id === id)?.name ?? id;
   const visible = messages.filter(({ role }) => role === 'user' || role === 'assistant');
   const redo = useMemo(() => model && selected ? regenerationPoint(messages) : null, [model, selected, messages]);
@@ -480,6 +500,10 @@ export function Chat({
         hitSlop={6} style={{ alignSelf: 'flex-start' }} onPress={() => void send(messageText(redo.user.content), redo)}>
         <Text style={styles.listMeta}>↻ Regenerate</Text>
       </Pressable> : null}
+      {unanswered ? <View style={{ gap: 6, alignItems: 'flex-start' }}>
+        <Text style={styles.listMeta}>This message has no reply.</Text>
+        <Action label="Retry" quiet disabled={!model} onPress={() => void send(null)} />
+      </View> : null}
       <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
     </ScrollView>}
     {busy ? <Busy inline label={generating && status ? status : busy} /> : null}

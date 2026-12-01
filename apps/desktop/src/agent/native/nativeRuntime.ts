@@ -1099,14 +1099,33 @@ export class NativeAgentSession implements AgentSession {
               }
             }
 
-            const outcome = await this.executor.execute({
-              runId: run.id,
-              toolCallId: call.id,
-              tool: call.resolvedName,
-              args: call.args,
-              reason: typeof call.args.reason === 'string' ? call.args.reason : undefined,
-              signal: abortController.signal
-            })
+            // Anything the executor throws is the model's to read, not the
+            // run's to die of: one bad call must not fail its whole wave.
+            let outcome: Awaited<ReturnType<typeof this.executor.execute>>
+            try {
+              outcome = await this.executor.execute({
+                runId: run.id,
+                toolCallId: call.id,
+                tool: call.resolvedName,
+                args: call.args,
+                reason: typeof call.args.reason === 'string' ? call.args.reason : undefined,
+                signal: abortController.signal
+              })
+            } catch (cause) {
+              if (abortController.signal.aborted) throw cause
+              const err = `Tool \`${call.resolvedName}\` failed: ${
+                cause instanceof Error ? cause.message : String(cause)
+              }`
+              this.emitSyntheticToolFailure(run, call, err)
+              return {
+                role: 'tool',
+                toolCallId: call.id,
+                tool: call.resolvedName,
+                output: err,
+                isError: true,
+                timestamp: new Date().toISOString()
+              }
+            }
             if (outcome.images.length > 0) {
               toolImagesByCallId.set(call.id, outcome.images)
             }

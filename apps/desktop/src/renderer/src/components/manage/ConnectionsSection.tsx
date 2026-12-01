@@ -11,6 +11,7 @@ import {
 import {
   cancelDaemonPairing,
   claimConnectionProfile,
+  connectionProfileStatus,
   createDaemonPairing,
   deleteConnectionProfile,
   fetchCurrentConnectionProfile,
@@ -18,6 +19,7 @@ import {
   listConnectionProfiles as listDesktopConnectionProfiles,
   listDaemonApiClients,
   listDaemonPairings,
+  renameConnectionProfile,
   revokeDaemonApiClient,
   selectConnectionProfile,
   testConnectionProfile as testDesktopConnectionProfile,
@@ -28,6 +30,12 @@ import {
   type DaemonApiClient,
   type DaemonPairingRequest
 } from '../../api'
+import {
+  connectionStatusAdvice,
+  connectionStatusLabel,
+  statusDotClass,
+  type ProbeState
+} from '../../connectionLocation'
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
@@ -60,6 +68,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
   const [current, setCurrent] = useState<ConnectionProfileSummary | null>(null)
   const [draft, setDraft] = useState<RemoteProfileDraft>(EMPTY_REMOTE_PROFILE)
   const [loading, setLoading] = useState(true)
+  const [statuses, setStatuses] = useState<Record<string, ProbeState>>({})
   const [working, setWorking] = useState<string | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -84,6 +93,14 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
   const [confirmRevoke, setConfirmRevoke] = useState<string | null>(null)
   const [grantableScopes, setGrantableScopes] = useState<ClientScope[] | null>(null)
 
+  const probe = useCallback(async (id: string): Promise<void> => {
+    setStatuses((known) => ({ ...known, [id]: { status: 'checking' } }))
+    const state = await connectionProfileStatus(id).catch(
+      (cause): ProbeState => ({ status: 'offline', message: errorText(cause) })
+    )
+    setStatuses((known) => ({ ...known, [id]: state }))
+  }, [])
+
   const reload = useCallback(async (): Promise<void> => {
     setLoading(true)
     try {
@@ -93,12 +110,17 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
       ])
       setProfiles(entries)
       setCurrent(active)
+      // Checking Local would start its daemon, so only the profile in use and
+      // saved remotes are probed.
+      for (const entry of entries) {
+        if (entry.kind === 'remote' || entry.id === active.id) void probe(entry.id)
+      }
     } catch (cause) {
       props.onError(errorText(cause))
     } finally {
       setLoading(false)
     }
-  }, [props.onError])
+  }, [props.onError, probe])
 
   useEffect(() => {
     void reload()
@@ -212,6 +234,14 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
     props.onError(null)
     setNotice(null)
     try {
+      if (typeof idOrDraft === 'string' && idOrDraft === current?.id) {
+        // The profile in use is re-verified in place so the app resumes; the
+        // window's own health check picks the result up.
+        const result = await window.brazier.verifyConnection()
+        if (result.status !== 'healthy') throw new Error(result.message)
+        setNotice(`Connected to ${result.profile.name} · Brazier ${result.daemon.version}.`)
+        return
+      }
       const ready = await testDesktopConnectionProfile(
         typeof idOrDraft === 'string'
           ? idOrDraft
@@ -232,6 +262,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
     } catch (cause) {
       props.onError(errorText(cause))
     } finally {
+      if (typeof idOrDraft === 'string') void probe(idOrDraft)
       setWorking(null)
     }
   }
@@ -242,7 +273,16 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
     props.onError(null)
     setNotice(null)
     try {
-      await upsertConnectionProfile({
+      const saved = profiles.find((profile) => profile.id === draft.id)
+      const onlyRenamed =
+        saved?.kind === 'remote' &&
+        saved.baseUrl === draft.baseUrl.trim() &&
+        !draft.apiKey &&
+        !draft.clearApiKey
+      // A new name needs no handshake, so it works even while the host is
+      // unreachable and does not reset an active session.
+      if (onlyRenamed) await renameConnectionProfile(saved.id, draft.name)
+      else await upsertConnectionProfile({
         ...(draft.id ? { id: draft.id } : {}),
         name: draft.name,
         baseUrl: draft.baseUrl,
@@ -479,11 +519,22 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
                   <span>
                     {profile.kind === 'local' ? 'This computer · managed desktop daemon' : profile.baseUrl}
                   </span>
+                  {statuses[profile.id] ? (
+                    <span className="connection-status" role="status">
+                      <i className={`status-dot ${statusDotClass(statuses[profile.id])}`} />
+                      {connectionStatusLabel(statuses[profile.id])}
+                    </span>
+                  ) : null}
+                  {connectionStatusAdvice(statuses[profile.id], profile.name) ? (
+                    <span className="connection-status-advice">
+                      {connectionStatusAdvice(statuses[profile.id], profile.name)}
+                    </span>
+                  ) : null}
                 </div>
                 <div className="library-card-actions">
                   {profile.kind === 'remote' ? (
                     <button className="chip-button subtle" onClick={() => edit(profile)}>
-                      Edit
+                      {statuses[profile.id]?.status === 'unauthorized' ? 'Pair again' : 'Edit'}
                     </button>
                   ) : null}
                   <button
@@ -491,7 +542,13 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
                     disabled={working != null}
                     onClick={() => void test(profile.id)}
                   >
-                    {working === testKey ? <LoaderCircle className="spin" size={13} /> : 'Test'}
+                    {working === testKey ? (
+                      <LoaderCircle className="spin" size={13} />
+                    ) : selected && statuses[profile.id] && statuses[profile.id]?.status !== 'healthy' ? (
+                      'Reconnect'
+                    ) : (
+                      'Test'
+                    )}
                   </button>
                   <button
                     className="chip-button"

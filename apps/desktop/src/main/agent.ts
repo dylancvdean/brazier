@@ -69,6 +69,7 @@ export class AgentSupervisor {
   private worker?: UtilityProcess
   private connection?: WorkerConnection
   private workerConnection?: WorkerConnection
+  private connectionProblem?: string
   private readonly pending = new Map<string, Pending>()
   private nextId = 0
   private ready?: Promise<void>
@@ -182,6 +183,23 @@ export class AgentSupervisor {
 
   setConnection(connection: WorkerConnection): void {
     this.connection = connection
+    this.connectionProblem = undefined
+    // A live worker keeps the daemon it was started with. When that daemon was
+    // replaced (a restarted local daemon gets a new port), start over so the
+    // next command reaches the new one instead of a dead address.
+    const live = this.workerConnection
+    if (live && JSON.stringify(live) !== JSON.stringify(connection)) {
+      this.workerConnection = undefined
+      void this.shutdown().catch((error: unknown) => {
+        console.error('[agent-worker] restart for a new daemon failed', error)
+      })
+    }
+  }
+
+  /** Refuse to start a worker, rather than run tools on the wrong machine. */
+  clearConnection(reason: string): void {
+    this.connection = undefined
+    this.connectionProblem = reason
   }
 
   /** Eager package-smoke hook; normal UI sessions still start lazily. */
@@ -330,7 +348,9 @@ export class AgentSupervisor {
       }
       const connection = this.connection
       if (!connection) {
-        throw new Error('The Brazier daemon connection is not available yet.')
+        throw new Error(
+          this.connectionProblem ?? 'The Brazier daemon connection is not available yet.'
+        )
       }
       this.setState(reattach ? 'restarting' : 'starting')
       // The worker inherits no daemon credentials: the bearer token travels in
@@ -700,7 +720,8 @@ export class AgentSupervisor {
       running: Boolean(this.worker),
       crashes: this.crashes,
       lastExitCode: this.lastExitCode,
-      retryAt: this.retryAt
+      retryAt: this.retryAt,
+      activeSessions: [...this.activeSessions.keys()]
     }
   }
 }

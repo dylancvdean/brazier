@@ -7,7 +7,7 @@ import { AgentController } from './agent/controller.ts';
 import { agentApi } from './agent/rest.ts';
 import {
   agentErrorText, applyEvent, argsPreview, emptyView, locationLine, PERMISSION_LABELS, permissionModesFor,
-  selectableTools, summaryLine, transcriptRows, viewFromDetail,
+  CONTINUE_PROMPT, runCutShort, selectableTools, summaryLine, unsentPrompt, transcriptRows, viewFromDetail,
   type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionSummary, type AgentTool,
   type AgentView, type TimelineEntry,
 } from './agent/state.ts';
@@ -127,6 +127,8 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
     if (sessionId === activeId.current) setView((current) => applyEvent(current, event));
   }), [credential]);
   useEffect(() => () => controller.dispose(), [controller]);
+  /** Sessions found still marked running on the host though nothing was running them. */
+  const cutShort = useRef(new Set<string>());
 
   const model = active?.model ?? draft.model;
   const workspace = active?.workspace_path ?? draft.workspace;
@@ -209,7 +211,14 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
     unsend();
     setShowDrawer(false);
     await attempt('Loading task…', async () => {
-      const detail = await api.session(session.id);
+      let detail = await api.session(session.id);
+      if (runCutShort(detail.session.last_run_status, controller.isRunning(session.id))) {
+        // Nothing is running it any more: end it on the host too, which is still holding its approvals and commands.
+        await controller.cancel(session.id);
+        detail = await api.session(session.id);
+        cutShort.current.add(session.id);
+      }
+      setSessions((current) => current.map((entry) => entry.id === session.id ? detail.session : entry));
       select(detail.session);
       setView(viewFromDetail(detail));
     });
@@ -313,9 +322,11 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
       ...current, running: true, summary: null, error: '',
       messages: [...current.messages, { role: 'user', text: prompt, timestamp: new Date().toISOString() }],
     }));
+    cutShort.current.delete(id);
     try {
       await controller.run(id, prompt);
     } catch (cause) {
+      cutShort.current.add(id);
       if (activeId.current === id) {
         setView((current) => ({ ...current, running: false }));
         report(cause);
@@ -326,6 +337,23 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
         if (activeId.current === id) setActive(stored);
       }).catch(() => undefined);
     }
+  }
+
+  /** Carries on a run that did not finish. A task the host never received is sent again rather than "continued". */
+  async function resume() {
+    if (!active) return;
+    const id = active.id;
+    let prompt = CONTINUE_PROMPT;
+    const read = await attempt('Loading task…', async () => {
+      const detail = await api.session(id);
+      const asked = unsentPrompt(view.messages, detail.messages.map((record) => record.payload));
+      if (asked === null) return;
+      prompt = asked;
+      // The loaded session may hold the task though the host does not: load it afresh so it is not sent twice over.
+      await controller.close(id).catch(() => undefined);
+      if (activeId.current === id) setView(viewFromDetail(detail));
+    });
+    if (read && activeId.current === id) void send(prompt);
   }
 
   async function stop() {
@@ -350,6 +378,8 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
     }
   }
 
+  // A run that failed, or was cut short by the app closing, is carried on from where it stopped.
+  const unfinished = !!active && !view.running && !busy && !queued.length &&     (!!view.error || active.last_run_status === 'failed' || cutShort.current.has(active.id));
   const rows = useMemo(() => transcriptRows(view), [view.messages, view.timeline]);
   const modes = permissionModesFor(capabilities);
   const folders = [...new Set(sessions.flatMap((session) => session.workspace_path ? [session.workspace_path] : []))];
@@ -407,6 +437,11 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
       {view.approvals.map((approval) =>
         <ApprovalCard key={approval.id} approval={approval} busy={deciding} onDecide={(...args) => void decide(...args)} />)}
       {view.summary && !view.running ? <Text style={styles.listMeta}>Done · {summaryLine(view.summary)}</Text> : null}
+      {unfinished ? <View style={{ gap: 6, alignItems: 'flex-start' }}>
+        <Text style={styles.listMeta}>{view.error ? 'This task stopped before it finished.'
+          : 'This task was interrupted before it finished.'}</Text>
+        <Action label="Continue" quiet onPress={() => void resume()} />
+      </View> : null}
       <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
     </ScrollView>}
     {status ? <Busy inline label={status} /> : null}
@@ -503,7 +538,8 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
               <View style={styles.flex}>
                 <Text numberOfLines={1} style={styles.listText}>{session.title}</Text>
                 <Text numberOfLines={1} style={styles.listMeta}>
-                  {session.workspace_path ? folderName(session.workspace_path) : 'No folder'} · {session.id === active?.id && !view.running && view.summary ? 'completed' : session.last_run_status}</Text>
+                  {session.workspace_path ? folderName(session.workspace_path) : 'No folder'} · {session.id === active?.id && !view.running && view.summary ? 'completed'
+                    : runCutShort(session.last_run_status, controller.isRunning(session.id)) ? 'interrupted' : session.last_run_status}</Text>
               </View>
               <IconButton glyph="✕" label={`Delete ${session.title}`} disabled={locked} onPress={() => removeSession(session)} />
             </Pressable>)}

@@ -92,7 +92,7 @@ export function hostGenerator(credential: Credential): Generator {
     },
   }, historyClient(fetch, credential));
   return {
-    local: false, models: api.models, generate: api.generate, active: api.active, cancel: api.cancel,
+    local: false, models: api.models, generate: api.generate, upload: api.upload, active: api.active, cancel: api.cancel,
       watch: { url: `${credential.origin}/api/v1/generate/active?wait=3600`, apiKey: credential.apiKey },
     file: (blob) => blobFile(credential, blob),
     history: history.list, addHistory: history.add,

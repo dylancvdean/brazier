@@ -8841,3 +8841,168 @@ label.span-2 {
   color: inherit;
   cursor: pointer;
 }
+
+/* --- Location pills: where inference and agent tools run ----------------- */
+
+.location-pill-anchor {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.location-pill {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 190px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid #303030;
+  border-radius: 999px;
+  color: var(--soft);
+  font-size: 12px;
+  background: #0a0a0a;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.location-pill:hover,
+.location-pill[aria-expanded='true'] {
+  border-color: #4a4a4a;
+  color: #f1f1f1;
+}
+
+.location-pill.remote,
+.location-pill.agent {
+  border-color: rgba(247, 133, 57, 0.45);
+  color: #f8a36a;
+}
+
+.location-pill svg {
+  flex: none;
+}
+
+.location-pill-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.location-menu {
+  position: absolute;
+  z-index: 40;
+  top: 38px;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: min(320px, calc(100vw - 32px));
+  padding: 10px;
+  border: 1px solid #343434;
+  border-radius: 13px;
+  background: #080808;
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.45);
+  animation: drop-in 140ms ease;
+  -webkit-app-region: no-drag;
+}
+
+/* The agent pill sits near the window edge; hang its menu from the right. */
+.location-menu.align-end {
+  left: auto;
+  right: 0;
+}
+
+/* The topbar's backdrop filter makes it a stacking context; lift it while a
+   location menu is open so the menu is not painted under the content below. */
+.topbar:has(.location-menu) {
+  position: relative;
+  z-index: 30;
+}
+
+.location-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 9px;
+  border: 0;
+  border-radius: 9px;
+  color: var(--soft);
+  text-align: left;
+  background: transparent;
+  cursor: pointer;
+}
+
+.location-menu-item:hover:not(:disabled),
+.location-menu-item.selected {
+  background: #121212;
+}
+
+.location-menu-item:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.location-menu-item.selected:disabled {
+  opacity: 1;
+}
+
+.location-menu-item > svg:first-child,
+.location-menu-item > .status-dot {
+  flex: none;
+  margin: 0 4px;
+}
+
+.location-menu-item > svg:last-child {
+  flex: none;
+  color: #f78539;
+}
+
+.location-menu-item-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.location-menu-item-text strong,
+.location-menu-item-text span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.location-menu-item-text strong {
+  color: #f1f1f1;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.location-menu-item-text span {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.location-menu-note {
+  margin: 2px 6px 4px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.runtime-card-info > .connection-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  overflow: visible;
+  font-size: 12px;
+}
+
+.runtime-card-info > .connection-status-advice {
+  max-width: 520px;
+  overflow: visible;
+  white-space: normal;
+  font-size: 12px;
+  line-height: 1.45;
+}

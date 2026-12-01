@@ -10,6 +10,7 @@ import {
   prepareModel,
   reasoningAfterTranscriptBoundary,
   streamCompletion,
+  TurnInProgressError,
   transcribeAudioIncrementally
 } from './api'
 import { setDaemonAvailability } from './daemonAvailability'
@@ -191,6 +192,51 @@ describe('stream completion boundaries', () => {
     expect(result.responseText).toBe('hello')
     expect(token).toHaveBeenCalledExactlyOnceWith('hello')
     expect(cancel).toHaveBeenCalledOnce()
+  })
+
+  it('names the conversation so the host owns the turn, and reports what the host saved', async () => {
+    respond(
+      'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n' +
+        'data: {"choices":[{"delta":{}}],"brazier":{"saved_messages":[{"id":"saved-1","role":"assistant","content":"hi"}]}}\n\n' +
+        'data: [DONE]\n\n'
+    )
+    const result = await streamCompletion([], 'model', new AbortController().signal, () => {}, {
+      dropReasoningBetweenTurns: false,
+      hostTurn: { conversation: 'conversation-1', parent: 'user-1' }
+    })
+    expect(result.savedMessages?.map((saved) => saved.id)).toEqual(['saved-1'])
+    const init = vi.mocked(fetch).mock.calls[0][1] as RequestInit
+    expect(init.headers).toMatchObject({
+      'x-brazier-conversation': 'conversation-1',
+      'x-brazier-parent-message': 'user-1'
+    })
+  })
+
+  it('leaves saving to the client when the host did not store the turn', async () => {
+    respond('data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n')
+    const result = await streamCompletion([], 'model', new AbortController().signal, () => {}, {
+      dropReasoningBetweenTurns: false
+    })
+    expect(result.savedMessages).toBeUndefined()
+    const init = vi.mocked(fetch).mock.calls[0][1] as RequestInit
+    expect(init.headers).not.toHaveProperty('x-brazier-conversation')
+  })
+
+  it('tells a second turn apart from a failed generation', async () => {
+    vi.stubGlobal('window', { brazier: { getConnection: vi.fn().mockResolvedValue({
+      address: 'http://localhost:9999', profile: { id: 'local' }
+    }) } })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify({ error: { message: 'This conversation already has a reply in progress.' } }),
+      { status: 409 }
+    )))
+    setDaemonAvailability('healthy')
+    await expect(
+      streamCompletion([], 'model', new AbortController().signal, () => {}, {
+        dropReasoningBetweenTurns: false,
+        hostTurn: { conversation: 'conversation-1', parent: 'user-1' }
+      })
+    ).rejects.toBeInstanceOf(TurnInProgressError)
   })
 
   it('reports truncated model preparation instead of claiming success', async () => {

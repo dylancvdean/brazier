@@ -90,6 +90,21 @@ on the next request and does not require a daemon restart.
 2. On the receiving desktop, open **Manage → Connections** and paste the invite into the pairing ID field. Legacy copied text is also accepted; supply the reachable origin if the old text omits it. Choose **Review invite** to check the host, origin, and granted scopes before you send the claim.
 3. Choose **Confirm and save**, then **Connect now**. The model library groups files on the active host separately from models served by each configured inference server. Changing the active connection in the library switches the entire desktop.
 
+### Where work runs
+
+The pill beside the model picker shows which machine serves the model: **This computer** or the named remote. Open it to switch between saved connections, see whether each remote is reachable, reconnect, or open **Manage → Connections**. Switching is checked first, so an unreachable remote leaves the current connection in place.
+
+In Agent mode on a remote, a second pill chooses where the agent's tools, files and commands run:
+
+- **The remote** (default): sessions and tools run on the host, which needs the `agent` scope.
+- **This computer**: sessions and tools run on this desktop's own daemon and only model requests go to the remote, which needs only the `inference` scope. The local daemon starts on demand. The choice is saved per connection.
+
+Agent sessions stay on the machine that ran them, so each choice has its own session list.
+
+### Manage saved remotes
+
+**Manage → Connections** shows each remote's state: connected, unreachable, access revoked, access denied, or a different daemon at the saved address. Renaming a remote never contacts it, so it works while the host is offline. A revoked credential (`401`) is repaired by pasting a new invite into the same connection (**Pair again**); deleting the active remote returns the desktop to this computer.
+
 ## Pairing API
 
 An authenticated management client starts a short-lived pairing request:

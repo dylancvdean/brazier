@@ -20,7 +20,11 @@ export type GenerateForm = {
 export type GenerateBody = {
   prompt: string; model_id: string; negative_prompt?: string; width: number; height: number;
   steps?: number; seed?: number; video_frames?: number;
+  /** Uploaded images a video starts from and ends on. */
+  init_image_blob?: string; end_image_blob?: string;
 };
+export type FrameSlot = 'start' | 'end';
+export type Photo = { base64: string; mimeType: string; name?: string };
 export type HistoryEntry = {
   id: string; prompt: string; negativePrompt: string; modality: Modality; modelId: string;
   width: number; height: number; steps?: number; seed?: number; frames?: number; createdAt: string;
@@ -40,6 +44,8 @@ export type Generator = {
   generate(modality: Modality, body: GenerateBody): Promise<GenerateResult>;
   active(): Promise<ActiveGeneration | null>;
   cancel(): Promise<boolean>;
+  /** On a host: stores a photo there and resolves to the id a request names it by. */
+  upload?(photo: Photo): Promise<string>;
   /** On a host: a request that answers when the running job ends. The host finishes a job without this app. */
   watch?: { url: string; apiKey: string };
   /** URI of a local file holding the blob. */
@@ -72,8 +78,30 @@ const wholeNumber = (text: string, min: number, max: number): number | undefined
   return value >= min && value <= max ? value : undefined;
 };
 
-/** The request for a form, or the reason it cannot be sent. Blank steps, seed and frames use the host's defaults. */
-export function generateBody(form: GenerateForm): GenerateBody | string {
+/** The photos a video model can be given, in the desktop's words. Nothing for text-only models and older hosts. */
+export function frameSlots(model: Pick<Model, 'conditioning'> | undefined): { slot: FrameSlot; label: string }[] {
+  if (model?.conditioning === 'init_image') return [{ slot: 'start', label: 'Starting image' }];
+  if (model?.conditioning === 'first_last_frame') {
+    return [{ slot: 'start', label: 'First frame' }, { slot: 'end', label: 'Last frame' }];
+  }
+  return [];
+}
+
+// The host's limit for one image.
+const maxPhotoBytes = 10 * 1024 * 1024;
+
+/** Why a picked photo cannot be sent to a host, if it cannot. */
+export function photoProblem(photo: Photo): string | null {
+  if (!/^image\/(png|jpeg|webp|gif)$/.test(photo.mimeType)) return 'Choose a JPEG, PNG, WebP or GIF image.';
+  if (photo.base64.length * 3 / 4 > maxPhotoBytes) return 'That image is over the 10 MB limit.';
+  return null;
+}
+
+/**
+ * The request for a form, or the reason it cannot be sent. Blank steps, seed and frames use the host's
+ * defaults. `photos` are uploaded images for a video model that takes them.
+ */
+export function generateBody(form: GenerateForm, photos: Partial<Record<FrameSlot, string>> = {}): GenerateBody | string {
   const prompt = form.prompt.trim();
   if (!form.modelId) return `Choose ${form.modality === 'image' ? 'an image' : 'a video'} model.`;
   if (!prompt) return 'Enter a prompt.';
@@ -92,6 +120,8 @@ export function generateBody(form: GenerateForm): GenerateBody | string {
     ...(steps !== undefined ? { steps: steps as number } : {}),
     ...(seed !== undefined ? { seed: seed as number } : {}),
     ...(frames !== undefined ? { video_frames: frames as number } : {}),
+    ...(form.modality === 'video' && photos.start ? { init_image_blob: photos.start } : {}),
+    ...(form.modality === 'video' && photos.end ? { end_image_blob: photos.end } : {}),
   };
 }
 
@@ -296,6 +326,14 @@ export function mediaClient(fetch: Parameters<typeof request>[0], credential: Cr
         throw new Error('The host did not return the generated file.');
       }
       return result;
+    },
+    async upload(photo: Photo): Promise<string> {
+      const stored = await (await call('/api/v1/blobs', {
+        method: 'POST',
+        body: JSON.stringify({ mime_type: photo.mimeType, data_base64: photo.base64, ...(photo.name ? { filename: photo.name } : {}) }),
+      })).json() as { sha256?: unknown };
+      if (!isSha256(stored?.sha256)) throw new Error('The host did not keep the image.');
+      return stored.sha256;
     },
     async active(): Promise<ActiveGeneration | null> {
       return (await (await call('/api/v1/generate/active')).json() as { active: ActiveGeneration | null }).active ?? null;

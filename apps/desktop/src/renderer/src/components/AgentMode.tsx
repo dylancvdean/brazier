@@ -29,6 +29,7 @@ import type {
 } from '../../../agent/core/types'
 import type { WorkerMessage } from '../../../agent/core/protocol'
 import {
+  agentRunWasInterrupted,
   applyAgentWorktree,
   createAgentSession,
   decideAgentApproval,
@@ -41,6 +42,7 @@ import {
   fetchAgentWorktreeStatus,
   fetchAgentWorkspacePrompt,
   listAgentSessions,
+  markAgentRunInterrupted,
   sandboxBadge,
   saveAgentWorkspacePrompt,
   updateAgentSession,
@@ -59,7 +61,7 @@ import { InlineCode } from './InlineCode'
 import { Markdown } from './Markdown'
 import { ReasoningDisclosure } from './ReasoningDisclosure'
 import { ToolsMenu } from './ToolsMenu'
-import { daemonPathLabel, useConnectionProfile } from '../connectionProfile'
+import { agentHostProfile, daemonPathLabel, useConnectionProfile } from '../connectionProfile'
 import { assertDaemonMutationAllowed } from '../daemonAvailability'
 
 /**
@@ -751,7 +753,8 @@ function shortModelLabel(modelId: string): string {
 }
 
 export function AgentMode(props: Props): React.JSX.Element {
-  const connectionProfile = useConnectionProfile()
+  // Paths, pickers and the file manager follow the machine that runs the agent.
+  const connectionProfile = agentHostProfile(useConnectionProfile())
   const lastAgentSessionKey = `${LAST_AGENT_SESSION_KEY}.${encodeURIComponent(connectionProfile.id)}`
   const { onError, onSessionBound } = props
   const [capabilities, setCapabilities] = useState<AgentCapabilities | null>(null)
@@ -1318,7 +1321,14 @@ export function AgentMode(props: Props): React.JSX.Element {
         }
         // Leaving this view must not cancel the worker. Restore running so Stop
         // is available after a remount; openSession skips rehydrate mid-run.
-        setRunning(detail.session.last_run_status === 'running')
+        // A run this app is not carrying out was cut off by a quit, crash or
+        // update; showing it as running would leave a spinner that never ends.
+        const worker = await window.brazier.agent.status().catch(() => null)
+        const interrupted = agentRunWasInterrupted(detail.session, worker)
+        setRunning(detail.session.last_run_status === 'running' && !interrupted)
+        if (interrupted) {
+          void markAgentRunInterrupted(id).catch(() => undefined)
+        }
         await window.brazier.agent.openSession(id)
       } catch (cause) {
         onError(errorText(cause))
