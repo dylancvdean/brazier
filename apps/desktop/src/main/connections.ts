@@ -36,6 +36,24 @@ export type RemoteConnectionProfile = {
   baseUrl: string
   apiKey: string | null
   daemonInstanceId?: string
+  /** Agent sessions and tools run on this computer; only inference is remote. */
+  agentOnThisComputer?: boolean
+}
+
+/** Which machine runs agent sessions and their tools. */
+export type AgentExecutionMode = 'host' | 'local'
+
+export type AgentExecutionState = {
+  mode: AgentExecutionMode
+  /** Only a remote profile has a second machine to choose. */
+  selectable: boolean
+}
+
+/** Connection handed to the agent worker; `inference` is set when it differs. */
+export type AgentWorkerConnection = {
+  address: string
+  apiKey: string | null
+  inference?: { address: string; apiKey: string | null }
 }
 
 export type ConnectionProfile = LocalConnectionProfile | RemoteConnectionProfile
@@ -113,7 +131,16 @@ export type ConnectionProfileSummary = {
   kind: 'local' | 'remote'
   baseUrl: string | null
   hostLabel: string
+  /** A remote profile whose agent sessions and tools run on this computer. */
+  agentOnThisComputer?: true
 }
+
+export type ConnectionProfileStatus =
+  | { status: 'healthy'; version: string }
+  | {
+      status: 'offline' | 'unauthorized' | 'forbidden' | 'identity-changed'
+      message: string
+    }
 
 export type DaemonInfo = {
   product: 'brazier'
@@ -272,7 +299,7 @@ function normalizeApiKey(value: unknown): string | null {
 }
 
 function normalizeRemoteProfile(
-  input: RemoteConnectionProfileInput & { daemonInstanceId?: string },
+  input: RemoteConnectionProfileInput & { daemonInstanceId?: string; agentOnThisComputer?: boolean },
   makeId: () => string
 ): RemoteConnectionProfile {
   const id = input.id === undefined ? makeId() : input.id
@@ -291,7 +318,8 @@ function normalizeRemoteProfile(
     kind: 'remote',
     baseUrl,
     apiKey,
-    ...(input.daemonInstanceId ? { daemonInstanceId: input.daemonInstanceId } : {})
+    ...(input.daemonInstanceId ? { daemonInstanceId: input.daemonInstanceId } : {}),
+    ...(input.agentOnThisComputer ? { agentOnThisComputer: true } : {})
   }
 }
 
@@ -332,7 +360,8 @@ function parseStoredRemote(
           apiKey,
           daemonInstanceId: typeof candidate.daemonInstanceId === 'string'
             ? candidate.daemonInstanceId
-            : undefined
+            : undefined,
+          agentOnThisComputer: candidate.agentOnThisComputer === true
         },
         randomUUID
       ),
@@ -394,6 +423,7 @@ function writeStoredProfiles(
       kind: profile.kind,
       baseUrl: profile.baseUrl,
       daemonInstanceId: profile.daemonInstanceId,
+      ...(profile.agentOnThisComputer ? { agentOnThisComputer: true } : {}),
       ...(profile.apiKey
         ? credentialCodec
           ? { encryptedApiKey: credentialCodec.encrypt(profile.apiKey) }
@@ -454,7 +484,9 @@ export class ConnectionProfileStore {
     return profile ? { ...profile } : undefined
   }
 
-  upsert(input: RemoteConnectionProfileInput & { daemonInstanceId?: string }): RemoteConnectionProfile {
+  upsert(
+    input: RemoteConnectionProfileInput & { daemonInstanceId?: string; agentOnThisComputer?: boolean }
+  ): RemoteConnectionProfile {
     if (!this.remoteWritesAllowed) {
       throw new Error('Remote credentials cannot be saved while secure storage is unavailable.')
     }
@@ -906,7 +938,10 @@ export function summarizeConnectionProfile(profile: ConnectionProfile): Connecti
     name: profile.name,
     kind: profile.kind,
     baseUrl: profile.baseUrl,
-    hostLabel: profile.kind === 'local' ? 'This computer' : new URL(profile.baseUrl).host
+    hostLabel: profile.kind === 'local' ? 'This computer' : new URL(profile.baseUrl).host,
+    ...(profile.kind === 'remote' && profile.agentOnThisComputer
+      ? { agentOnThisComputer: true as const }
+      : {})
   }
 }
 
@@ -943,6 +978,7 @@ export class ConnectionProfileManager {
   }>
   private resolvedLocalAddress?: string
   private resolvedLocalControlKey?: string
+  private resolvedLocalApiKey?: string | null
   private localStarted = false
   private stopped = false
   private shutdownPromise?: Promise<void>
@@ -1087,7 +1123,8 @@ export class ConnectionProfileManager {
       profile = this.store.upsert({
         ...candidate,
         apiKey: issued.apiKey,
-        daemonInstanceId: input.expectedDaemonInstanceId
+        daemonInstanceId: input.expectedDaemonInstanceId,
+        agentOnThisComputer: this.existingAgentPreference(candidate.id)
       })
     } catch {
       throw new Error('Invite claimed, but the credential was not saved. Check secure storage and available disk space. Ask the host to revoke the newly paired client and create a fresh invite.')
@@ -1156,6 +1193,95 @@ export class ConnectionProfileManager {
     this.activeConnection = undefined
   }
 
+  /** Where agent sessions and tools run for the selected profile. */
+  agentExecution(): AgentExecutionState {
+    const profile = this.store.current()
+    if (profile.kind === 'local') return { mode: 'host', selectable: false }
+    return { mode: profile.agentOnThisComputer ? 'local' : 'host', selectable: true }
+  }
+
+  setAgentExecution(mode: AgentExecutionMode): AgentExecutionState {
+    this.assertRunning()
+    const profile = this.store.current()
+    if (profile.kind !== 'remote') return this.agentExecution()
+    if (Boolean(profile.agentOnThisComputer) !== (mode === 'local')) {
+      this.store.upsert({ ...profile, agentOnThisComputer: mode === 'local' })
+      this.refreshActiveSummary()
+    }
+    return this.agentExecution()
+  }
+
+  /**
+   * Rename a saved remote without contacting it. A name is local bookkeeping,
+   * so an unreachable or revoked host can still be relabelled.
+   */
+  rename(id: string, name: string): RemoteConnectionProfile {
+    this.assertRunning()
+    const existing = this.store.get(id)
+    if (existing?.kind !== 'remote') throw new Error('Only remote connections can be renamed.')
+    const profile = this.store.upsert({ ...existing, name })
+    if (this.store.current().id === id) this.refreshActiveSummary()
+    return profile
+  }
+
+  /** Probe a saved profile without selecting it or changing what is stored. */
+  async status(id: string): Promise<ConnectionProfileStatus> {
+    this.assertRunning()
+    const profile = this.store.get(id)
+    if (!profile) throw new Error('Connection profile does not exist.')
+    try {
+      const ready =
+        id === this.store.current().id ? await this.connection() : await this.resolve(profile)
+      return { status: 'healthy', version: ready.daemon.version }
+    } catch (error) {
+      return {
+        status: error instanceof ConnectionVerificationError ? error.status : 'offline',
+        message: error instanceof Error ? error.message : String(error)
+      }
+    }
+  }
+
+  /** Keep the cached connection's summary in step with a metadata-only edit. */
+  private refreshActiveSummary(): void {
+    const cached = this.activeConnection
+    if (!cached) return
+    const next: Promise<DaemonConnection> = cached.then((ready) => {
+      const current = this.store.current()
+      return current.id === ready.profile.id
+        ? { ...ready, profile: summarizeConnectionProfile(current) }
+        : ready
+    })
+    next.catch(() => {
+      if (this.activeConnection === next) this.activeConnection = undefined
+    })
+    this.activeConnection = next
+  }
+
+  /**
+   * The daemon the agent worker and the renderer's agent API talk to. With a
+   * remote profile set to run agents here, that is this computer's daemon
+   * (started on demand) and the remote serves only the model.
+   */
+  async agentConnection(): Promise<AgentWorkerConnection & { execution: AgentExecutionMode }> {
+    const ready = await this.connection()
+    const profile = this.store.current()
+    if (profile.kind !== 'remote' || !profile.agentOnThisComputer || ready.profile.id !== profile.id) {
+      return { address: ready.address, apiKey: ready.api_key, execution: 'host' }
+    }
+    const local = await this.resolve(this.store.get(LOCAL_CONNECTION_PROFILE_ID)!)
+    return {
+      address: local.address,
+      apiKey: local.api_key,
+      inference: { address: ready.address, apiKey: ready.api_key },
+      execution: 'local'
+    }
+  }
+
+  private agentRunsLocally(): boolean {
+    const profile = this.store.current()
+    return profile.kind === 'remote' && profile.agentOnThisComputer === true
+  }
+
   /**
    * Drop the cached Local daemon handle after the owned `brazierd` process
    * exits so the next connection attempt spawns a fresh child.
@@ -1165,6 +1291,7 @@ export class ConnectionProfileManager {
     this.localConnection = undefined
     this.resolvedLocalAddress = undefined
     this.resolvedLocalControlKey = undefined
+    this.resolvedLocalApiKey = undefined
     if (this.store.current().kind === 'local') {
       this.activeConnection = undefined
     }
@@ -1178,6 +1305,7 @@ export class ConnectionProfileManager {
     this.localConnection = undefined
     this.resolvedLocalAddress = undefined
     this.resolvedLocalControlKey = undefined
+    this.resolvedLocalApiKey = undefined
     this.activeConnection = undefined
     // Promise.resolve calls a synchronous dependency before returning, which
     // preserves immediate ownership release while allowing normal app quit to
@@ -1206,7 +1334,13 @@ export class ConnectionProfileManager {
         this.resolvedLocalAddress && sameEndpoint(url, new URL(this.resolvedLocalAddress))
       )
     }
-    return sameEndpoint(url, new URL(profile.baseUrl))
+    if (sameEndpoint(url, new URL(profile.baseUrl))) return true
+    // Agent mode's own daemon, while a remote serves the model.
+    return Boolean(
+      profile.agentOnThisComputer &&
+        this.resolvedLocalAddress &&
+        sameEndpoint(url, new URL(this.resolvedLocalAddress))
+    )
   }
 
   /**
@@ -1221,8 +1355,15 @@ export class ConnectionProfileManager {
       return null
     }
     const ready = await this.connection()
-    if (!sameEndpoint(url, new URL(ready.address))) return null
-    return ready.api_key
+    if (sameEndpoint(url, new URL(ready.address))) return ready.api_key
+    if (
+      this.agentRunsLocally() &&
+      this.resolvedLocalAddress &&
+      sameEndpoint(url, new URL(this.resolvedLocalAddress))
+    ) {
+      return this.resolvedLocalApiKey ?? null
+    }
+    return null
   }
 
   /** Return the independent local elevation credential only to the request interceptor. */
@@ -1237,6 +1378,7 @@ export class ConnectionProfileManager {
     if (!this.resolvedLocalAddress || !sameEndpoint(url, new URL(this.resolvedLocalAddress))) {
       return null
     }
+    if (this.store.current().kind === 'remote' && !this.agentRunsLocally()) return null
     return this.resolvedLocalControlKey ?? null
   }
 
@@ -1246,6 +1388,7 @@ export class ConnectionProfileManager {
         const ensured = await this.dependencies.ensureLocalDaemon()
         const normalized = normalizeDaemonBaseUrl(ensured.address)
         this.resolvedLocalAddress = normalized
+        this.resolvedLocalApiKey = ensured.api_key
         return { ...ensured, address: normalized }
       }
       const hadCachedLocal = Boolean(this.localConnection)
@@ -1305,10 +1448,16 @@ export class ConnectionProfileManager {
         apiKey: input.apiKey === undefined && existing?.kind === 'remote' ? existing.apiKey : input.apiKey,
         daemonInstanceId: existing?.kind === 'remote' && normalizeDaemonBaseUrl(input.baseUrl) === existing.baseUrl
           ? existing.daemonInstanceId
-          : undefined
+          : undefined,
+        agentOnThisComputer: existing?.kind === 'remote' && existing.agentOnThisComputer === true
       },
       randomUUID
     )
+  }
+
+  private existingAgentPreference(id: string): boolean {
+    const existing = this.store.get(id)
+    return existing?.kind === 'remote' && existing.agentOnThisComputer === true
   }
 
   private rememberDaemonIdentity(profile: ConnectionProfile, daemon: DaemonInfo): void {
@@ -1331,6 +1480,7 @@ export class ConnectionProfileManager {
           if (this.stopped) throw new Error('The connection manager is shutting down.')
           this.resolvedLocalAddress = normalizeDaemonBaseUrl(connection.address)
           this.resolvedLocalControlKey = connection.local_control_key ?? undefined
+          this.resolvedLocalApiKey = connection.api_key
           return connection
         })
         .catch((error: unknown) => {
@@ -1338,6 +1488,7 @@ export class ConnectionProfileManager {
           this.localConnection = undefined
           this.resolvedLocalAddress = undefined
           this.resolvedLocalControlKey = undefined
+          this.resolvedLocalApiKey = undefined
           throw error
         })
     }

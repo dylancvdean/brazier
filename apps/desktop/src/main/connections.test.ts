@@ -976,6 +976,172 @@ describe('connection profile lifecycle and switching', () => {
   })
 })
 
+describe('agent execution location', () => {
+  function remoteSetup(fetchImpl: typeof fetch = okFetch()) {
+    const path = temporarySettingsPath()
+    const store = new ConnectionProfileStore(path)
+    const remote = store.upsert({ name: 'Lab', baseUrl: 'https://lab.example:7614', apiKey: 'remote-key' })
+    store.select(remote.id)
+    const startLocal = vi.fn(async () => ({
+      address: 'http://127.0.0.1:7614',
+      api_key: 'local-key',
+      local_control_key: 'control'
+    }))
+    const manager = new ConnectionProfileManager(store, {
+      startLocal,
+      stopLocal: vi.fn(),
+      fetch: fetchImpl
+    })
+    return { path, store, remote, startLocal, manager }
+  }
+
+  it('runs agents on the selected remote by default without starting Local', async () => {
+    const { manager, startLocal } = remoteSetup()
+    expect(manager.agentExecution()).toEqual({ mode: 'host', selectable: true })
+    await expect(manager.agentConnection()).resolves.toEqual({
+      address: 'https://lab.example:7614',
+      apiKey: 'remote-key',
+      execution: 'host'
+    })
+    expect(startLocal).not.toHaveBeenCalled()
+  })
+
+  it('keeps agent sessions on this computer and sends only inference to the remote', async () => {
+    const { manager, startLocal, remote, path } = remoteSetup()
+    expect(manager.setAgentExecution('local')).toEqual({ mode: 'local', selectable: true })
+    await expect(manager.agentConnection()).resolves.toEqual({
+      address: 'http://127.0.0.1:7614',
+      apiKey: 'local-key',
+      inference: { address: 'https://lab.example:7614', apiKey: 'remote-key' },
+      execution: 'local'
+    })
+    expect(startLocal).toHaveBeenCalledTimes(1)
+    // The choice is per profile, survives a restart, and shows in the summary.
+    expect(new ConnectionProfileStore(path).get(remote.id)).toMatchObject({
+      agentOnThisComputer: true
+    })
+    expect((await manager.connection()).profile).toMatchObject({
+      id: remote.id,
+      agentOnThisComputer: true
+    })
+    expect(manager.setAgentExecution('host')).toEqual({ mode: 'host', selectable: true })
+    expect((await manager.connection()).profile).not.toHaveProperty('agentOnThisComputer')
+  })
+
+  it('opens the renderer to the local daemon only while agents run here', async () => {
+    const { manager } = remoteSetup()
+    await manager.connection()
+    const local = 'http://127.0.0.1:7614/api/v1/agent/sessions'
+    expect(manager.allowsRendererNetworkUrl(local)).toBe(false)
+    await expect(manager.rendererApiKeyForUrl(local)).resolves.toBeNull()
+    await expect(manager.rendererLocalControlKeyForUrl(local)).resolves.toBeNull()
+
+    manager.setAgentExecution('local')
+    await manager.agentConnection()
+    expect(manager.allowsRendererNetworkUrl(local)).toBe(true)
+    await expect(manager.rendererApiKeyForUrl(local)).resolves.toBe('local-key')
+    await expect(manager.rendererLocalControlKeyForUrl(local)).resolves.toBe('control')
+    // The remote keeps its own credential; neither key crosses machines.
+    await expect(
+      manager.rendererApiKeyForUrl('https://lab.example:7614/v1/models')
+    ).resolves.toBe('remote-key')
+    expect(manager.allowsRendererNetworkUrl('http://127.0.0.1:9999/')).toBe(false)
+
+    manager.setAgentExecution('host')
+    expect(manager.allowsRendererNetworkUrl(local)).toBe(false)
+    await expect(manager.rendererApiKeyForUrl(local)).resolves.toBeNull()
+  })
+
+  it('has nothing to choose while this computer is selected', async () => {
+    const store = new ConnectionProfileStore(temporarySettingsPath())
+    const manager = new ConnectionProfileManager(store, {
+      startLocal: vi.fn(async () => ({ address: 'http://127.0.0.1:7614', api_key: null })),
+      stopLocal: vi.fn(),
+      fetch: okFetch()
+    })
+    expect(manager.setAgentExecution('local')).toEqual({ mode: 'host', selectable: false })
+    await expect(manager.agentConnection()).resolves.toEqual({
+      address: 'http://127.0.0.1:7614',
+      apiKey: null,
+      execution: 'host'
+    })
+  })
+
+  it('keeps the agent choice when the profile is edited', async () => {
+    const { manager, remote, store } = remoteSetup()
+    manager.setAgentExecution('local')
+    await manager.upsert({ id: remote.id, name: 'Lab GPU', baseUrl: 'https://lab.example:7614' })
+    expect(store.get(remote.id)).toMatchObject({ name: 'Lab GPU', agentOnThisComputer: true })
+  })
+})
+
+describe('managing saved remotes', () => {
+  it('renames an unreachable active remote without a handshake', async () => {
+    const store = new ConnectionProfileStore(temporarySettingsPath())
+    const remote = store.upsert({ name: 'Lab', baseUrl: 'https://lab.example', apiKey: 'key' })
+    store.select(remote.id)
+    const failing = vi.fn(async () => {
+      throw new TypeError('fetch failed')
+    }) as unknown as typeof fetch
+    const manager = new ConnectionProfileManager(store, {
+      startLocal: vi.fn(),
+      stopLocal: vi.fn(),
+      fetch: failing
+    })
+
+    await expect(
+      manager.upsert({ id: remote.id, name: 'Lab GPU', baseUrl: 'https://lab.example' })
+    ).rejects.toThrow()
+    expect(manager.rename(remote.id, '  Lab GPU ')).toMatchObject({ name: 'Lab GPU', apiKey: 'key' })
+    expect(manager.current()).toMatchObject({ id: remote.id, name: 'Lab GPU' })
+    expect(() => manager.rename('local', 'Mine')).toThrow('Only remote connections')
+  })
+
+  it('updates the cached summary of a healthy active remote on rename', async () => {
+    const store = new ConnectionProfileStore(temporarySettingsPath())
+    const remote = store.upsert({ name: 'Lab', baseUrl: 'https://lab.example' })
+    store.select(remote.id)
+    const fetchImpl = okFetch()
+    const manager = new ConnectionProfileManager(store, {
+      startLocal: vi.fn(),
+      stopLocal: vi.fn(),
+      fetch: fetchImpl
+    })
+    await manager.connection()
+    const calls = vi.mocked(fetchImpl).mock.calls.length
+    manager.rename(remote.id, 'Lab GPU')
+    expect((await manager.connection()).profile.name).toBe('Lab GPU')
+    expect(vi.mocked(fetchImpl).mock.calls.length).toBe(calls)
+  })
+
+  it('reports healthy, unreachable and revoked remotes without selecting them', async () => {
+    const store = new ConnectionProfileStore(temporarySettingsPath())
+    const healthy = store.upsert({ name: 'Up', baseUrl: 'https://up.example', apiKey: 'a' })
+    const down = store.upsert({ name: 'Down', baseUrl: 'https://down.example', apiKey: 'b' })
+    const revoked = store.upsert({ name: 'Revoked', baseUrl: 'https://revoked.example', apiKey: 'c' })
+    const startLocal = vi.fn(async () => ({ address: 'http://127.0.0.1:7614', api_key: null }))
+    const manager = new ConnectionProfileManager(store, {
+      startLocal,
+      stopLocal: vi.fn(),
+      fetch: vi.fn(async (input: string | URL | Request) => {
+        const host = new URL(String(input)).host
+        if (host === 'down.example') throw new TypeError('fetch failed')
+        if (host === 'revoked.example') return new Response('{}', { status: 401 })
+        return new Response(JSON.stringify(daemonInfo()), { status: 200 })
+      }) as typeof fetch
+    })
+
+    await expect(manager.status(healthy.id)).resolves.toEqual({
+      status: 'healthy',
+      version: '0.2.13-beta.64'
+    })
+    await expect(manager.status(down.id)).resolves.toMatchObject({ status: 'offline' })
+    await expect(manager.status(revoked.id)).resolves.toMatchObject({ status: 'unauthorized' })
+    expect(manager.current().id).toBe('local')
+    expect(startLocal).not.toHaveBeenCalled()
+  })
+})
+
 describe('local pairing origin', () => {
   const entry = (address: string, internal = false, family: 'IPv4' | 'IPv6' = 'IPv4') => ({
     address, internal, family, netmask: '', mac: '', cidr: null

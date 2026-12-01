@@ -12,6 +12,8 @@ import { DesktopLifecycle } from './desktopLifecycle'
 import {
   ConnectionProfileManager,
   ConnectionProfileStore,
+  summarizeConnectionProfile,
+  type AgentExecutionMode,
   previewPairing,
   verifyPairingOrigin,
   localPairingOrigin,
@@ -955,7 +957,8 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Conne
       connectionProfiles?.invalidateLocalConnection()
       if (
         connectionProfiles &&
-        connectionProfiles.current().kind === 'local' &&
+        (connectionProfiles.current().kind === 'local' ||
+          connectionProfiles.agentExecution().mode === 'local') &&
         desktopLifecycle.canShowWindow
       ) {
         const status = signal ? `signal ${signal}` : `status ${code ?? 'unknown'}`
@@ -1267,6 +1270,27 @@ function installRendererConnectionGuard(profiles: ConnectionProfileManager): voi
   })
 }
 
+/**
+ * Point the agent worker at the daemon that runs agent sessions for the
+ * selected profile: the selected daemon, or this computer's daemon with the
+ * remote serving only the model.
+ */
+async function pointAgentAtSelection(): Promise<string | null> {
+  const profiles = connectionProfiles
+  if (!profiles) return null
+  try {
+    const { execution: _execution, ...connection } = await profiles.agentConnection()
+    agent.setConnection(connection)
+    return null
+  } catch (error) {
+    const reason = `Agent tasks are set to run on this computer, but its daemon is unavailable: ${
+      error instanceof Error ? error.message : String(error)
+    }`
+    agent.clearConnection(reason)
+    return reason
+  }
+}
+
 function broadcastConnectionChanged(summary: ConnectionProfileSummary): void {
   for (const window of BrowserWindow.getAllWindows()) {
     if (window === computerSafetyOverlay || window.isDestroyed()) continue
@@ -1282,7 +1306,7 @@ async function restartLocalDaemon(): Promise<void> {
   profiles.invalidateLocalConnection()
   await stopLocalDaemonAndWait()
   const ready = await profiles.connection()
-  agent.setConnection({ address: ready.address, apiKey: ready.api_key })
+  await pointAgentAtSelection()
   broadcastConnectionChanged(ready.profile)
 }
 
@@ -1291,7 +1315,7 @@ async function resetForConnectionSwitch(ready: DaemonConnection): Promise<void> 
   // it before publishing the new selection so no request can cross profiles,
   // and immediately point the supervisor at the new connection.
   await agent.shutdown()
-  agent.setConnection({ address: ready.address, apiKey: ready.api_key })
+  await pointAgentAtSelection()
   broadcastConnectionChanged(ready.profile)
   // The event invalidates small API caches immediately. Reloading is the reset
   // boundary for long-lived streams, voice graphs, and daemon-owned ids held by
@@ -1590,12 +1614,13 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
 
   const readyConnection = async (): Promise<DaemonConnection> => {
     const ready = await profiles.connection()
-    agent.setConnection({ address: ready.address, apiKey: ready.api_key })
+    await pointAgentAtSelection()
     return ready
   }
-  const requireLocalFilesystem = (action: string): void => {
+  const requireLocalFilesystem = (action: string, agentPaths = false): void => {
     const current = profiles.current()
-    if (current.kind === 'remote') {
+    // Agent workspaces are on this computer when a remote serves only the model.
+    if (current.kind === 'remote' && !(agentPaths && current.agentOnThisComputer)) {
       throw new Error(
         `${action} is unavailable for ${current.name}; its filesystem is on ${current.hostLabel}. Enter a daemon-host path instead.`
       )
@@ -1605,11 +1630,38 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
   let ipcSwitchGeneration = 0
 
   handleTrusted('brazier:connection', async () => {
-    const { api_key: _secret, ...connection } = await readyConnection()
-    return connection
+    const { api_key: _secret, ...connection } = await profiles.connection()
+    const agentProblem = await pointAgentAtSelection()
+    const execution = profiles.agentExecution()
+    if (execution.mode !== 'local') return { ...connection, agent_execution: execution }
+    // Agent sessions live on this computer's daemon; the renderer's agent API
+    // follows it there while everything else stays on the selected remote.
+    const target = agentProblem ? null : await profiles.agentConnection().catch(() => null)
+    return {
+      ...connection,
+      agent_execution: execution,
+      ...(target ? { agent_address: target.address } : {}),
+      ...(agentProblem ? { agent_problem: agentProblem } : {})
+    }
+  })
+  handleTrusted('brazier:agent-execution:set', async (_event, mode: AgentExecutionMode) => {
+    if (mode !== 'local' && mode !== 'host') throw new Error('Unknown agent execution location.')
+    const before = profiles.agentExecution()
+    if (!before.selectable || before.mode === mode) return before
+    const generation = ++ipcSwitchGeneration
+    // Sessions, approvals and computer control belong to one daemon; moving
+    // agent execution is the same reset boundary as switching profiles.
+    await revokeComputerUseBeforeSwitch()
+    const next = profiles.setAgentExecution(mode)
+    if (generation === ipcSwitchGeneration) {
+      await resetForConnectionSwitch(await profiles.connection())
+    }
+    return next
   })
   handleTrusted('brazier:connection-profiles:verify', async () => {
-    return profiles.verify((ready) => agent.setConnection({ address: ready.address, apiKey: ready.api_key }))
+    const verification = await profiles.verify()
+    if (verification.status === 'healthy') await pointAgentAtSelection()
+    return verification
   })
   handleTrusted(
     'brazier:connection-profiles:preview-pairing',
@@ -1691,6 +1743,19 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
       return viewConnectionProfile(profile)
     }
   )
+  handleTrusted('brazier:connection-profiles:rename', (_event, id: string, name: string) => {
+    const profile = profiles.rename(id, name)
+    // A new label needs no reset: nothing the daemon owns has changed.
+    if (profiles.current().id === profile.id) {
+      const summary = summarizeConnectionProfile(profile)
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (window === computerSafetyOverlay || window.isDestroyed()) continue
+        window.webContents.send('brazier:connection-renamed', summary)
+      }
+    }
+    return viewConnectionProfile(profile)
+  })
+  handleTrusted('brazier:connection-profiles:status', (_event, id: string) => profiles.status(id))
   handleTrusted(
     'brazier:connection-profiles:test',
     async (_event, idOrProfile: string | RemoteConnectionProfileInput): Promise<ConnectionTestResult> => {
@@ -1719,7 +1784,7 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
     const ready = await profiles.select(id)
     if (generation === ipcSwitchGeneration) {
       if (ready.profile.id !== previousId) await resetForConnectionSwitch(ready)
-      else agent.setConnection({ address: ready.address, apiKey: ready.api_key })
+      else await pointAgentAtSelection()
     }
     return ready.profile
   })
@@ -1876,14 +1941,14 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
     }
   )
   handleTrusted('brazier:reveal-file', (_event, path: string) => {
-    requireLocalFilesystem('Reveal in file manager')
+    requireLocalFilesystem('Reveal in file manager', true)
     shell.showItemInFolder(path)
   })
   // Agent mode reaches the machine only through the daemon, so the worker gets
   // the loopback address and bearer token once the daemon is ready.
   registerAgentIpc(agent, assertTrustedIpcSender)
   handleTrusted('brazier:select-workspace', async (event) => {
-    requireLocalFilesystem('The workspace picker')
+    requireLocalFilesystem('The workspace picker', true)
     const window = BrowserWindow.fromWebContents(event.sender)
     const options = {
       properties: ['openDirectory' as const],
