@@ -69,6 +69,7 @@ export class AgentSupervisor {
   private worker?: UtilityProcess
   private connection?: WorkerConnection
   private workerConnection?: WorkerConnection
+  private connectionProblem?: string
   private readonly pending = new Map<string, Pending>()
   private nextId = 0
   private ready?: Promise<void>
@@ -182,6 +183,13 @@ export class AgentSupervisor {
 
   setConnection(connection: WorkerConnection): void {
     this.connection = connection
+    this.connectionProblem = undefined
+  }
+
+  /** Refuse to start a worker, rather than run tools on the wrong machine. */
+  clearConnection(reason: string): void {
+    this.connection = undefined
+    this.connectionProblem = reason
   }
 
   /** Eager package-smoke hook; normal UI sessions still start lazily. */
@@ -330,7 +338,9 @@ export class AgentSupervisor {
       }
       const connection = this.connection
       if (!connection) {
-        throw new Error('The Brazier daemon connection is not available yet.')
+        throw new Error(
+          this.connectionProblem ?? 'The Brazier daemon connection is not available yet.'
+        )
       }
       this.setState(reattach ? 'restarting' : 'starting')
       // The worker inherits no daemon credentials: the bearer token travels in
