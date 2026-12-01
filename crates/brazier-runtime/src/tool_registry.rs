@@ -365,7 +365,38 @@ pub fn unknown_tool(call_id: &str, name: &str, arguments: &str) -> ToolInvocatio
     )
 }
 
-/// Names of the tools the client declared in the request and runs itself.
+/// Where a tool call the model made is answered.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CallRoute {
+    /// This daemon runs it.
+    Host,
+    /// The client declared tools of its own and answers the call.
+    Client,
+    /// Nobody offered that name, and no client tool could be meant.
+    Unknown,
+}
+
+/// Route one call, given the names of every tool the turn offered the model.
+///
+/// The host runs only what was offered: a tool it could run but that the
+/// turn left out (one switched off in the chat) is not run because the model
+/// named it anyway.
+pub fn route_call(ctx: &ToolContext<'_>, offered: &[String], name: &str) -> CallRoute {
+    let logical = harmony::logical_tool_name(name);
+    let was_offered = offered
+        .iter()
+        .any(|offered| harmony::logical_tool_name(offered) == logical);
+    if was_offered && can_execute(ctx, name) {
+        CallRoute::Host
+    } else if offered.iter().any(|offered| !can_execute(ctx, offered)) {
+        CallRoute::Client
+    } else {
+        CallRoute::Unknown
+    }
+}
+
+/// Names of the tools a request declares. For a prepared request these are
+/// all the tools the turn offers; for a client's own request, the ones it runs.
 pub fn client_tool_names(request: &crate::types::ChatCompletionRequest) -> Vec<String> {
     let name = |def: &Value| {
         def.pointer("/function/name")
@@ -479,6 +510,47 @@ mod context_tests {
         assert!(names.contains(&"calculator".to_owned()));
         assert!(names.contains(&"save_memory".to_owned()));
         assert!(names.contains(&"recall_memory".to_owned()));
+    }
+
+    #[test]
+    fn a_call_is_run_here_only_when_the_turn_offered_that_tool() {
+        let http = Client::new();
+        let ctx = ToolContext {
+            data_dir: std::path::Path::new("/nonexistent"),
+            http: &http,
+            images: Vec::new(),
+            documents: Vec::new(),
+            memory: None,
+        };
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let host_only = names(&["calculator"]);
+        assert_eq!(route_call(&ctx, &host_only, "calculator"), CallRoute::Host);
+        assert_eq!(
+            route_call(&ctx, &host_only, "functions.calculator"),
+            CallRoute::Host
+        );
+        // Switched off for this turn, or made up: answered, not run or handed on.
+        assert_eq!(
+            route_call(&ctx, &host_only, "web_search"),
+            CallRoute::Unknown
+        );
+        assert_eq!(
+            route_call(&ctx, &host_only, "open_file"),
+            CallRoute::Unknown
+        );
+        assert_eq!(route_call(&ctx, &[], "web_search"), CallRoute::Unknown);
+
+        let mixed = names(&["calculator", "open_file"]);
+        assert_eq!(route_call(&ctx, &mixed, "calculator"), CallRoute::Host);
+        assert_eq!(route_call(&ctx, &mixed, "open_file"), CallRoute::Client);
+        assert_eq!(route_call(&ctx, &mixed, "web_search"), CallRoute::Client);
+        assert_eq!(route_call(&ctx, &mixed, "made_up"), CallRoute::Client);
     }
 
     #[tokio::test]

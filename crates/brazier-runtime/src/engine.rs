@@ -3122,18 +3122,21 @@ async fn append_tool_round(round: ToolRound<'_, '_>) -> AppendRoundOutcome {
     }
     let mut client_calls = Vec::new();
     for call in calls {
-        let invocation = if tool_registry::can_execute(ctx, &call.name) {
-            tool_registry::execute(ctx, &call.id, &call.name, &call.arguments).await
-        } else if client_tools.is_empty() {
-            // The client declared no tools of its own, so this is a name the
-            // model made up. Handing it to the client would end the turn with
-            // a call nothing can answer.
-            tool_registry::unknown_tool(&call.id, &call.name, &call.arguments)
-        } else {
+        let invocation = match tool_registry::route_call(ctx, client_tools, &call.name) {
+            tool_registry::CallRoute::Host => {
+                tool_registry::execute(ctx, &call.id, &call.name, &call.arguments).await
+            }
+            // The client runs no tools of its own, so handing it this call
+            // would end the turn with a call nothing can answer.
+            tool_registry::CallRoute::Unknown => {
+                tool_registry::unknown_tool(&call.id, &call.name, &call.arguments)
+            }
             // A client that runs its own tools also resolves their aliases
             // and answers unknown names itself.
-            client_calls.push(call.clone());
-            continue;
+            tool_registry::CallRoute::Client => {
+                client_calls.push(call.clone());
+                continue;
+            }
         };
         // A fetch_url that ingested a PDF produces document media. Register it
         // in the conversation's document list right away so a later round's
