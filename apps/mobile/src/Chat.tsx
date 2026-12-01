@@ -128,8 +128,9 @@ export function Chat({
   const [support, setSupport] = useState(noAttachments);
   const [showAttach, setShowAttach] = useState(false);
   const [attaching, setAttaching] = useState('');
-  // While a sent message is being edited the conversation is shown up to it; `before` is what Cancel goes back to.
-  const [editing, setEditing] = useState<{ before: Message[] } | null>(null);
+  // While a sent message is being edited the conversation is shown up to it. Cancel goes back to the branch
+  // shown `before`, and to what was in the composer.
+  const [editing, setEditing] = useState<{ before: Message[]; draft: string; attachments: Attachment[] } | null>(null);
   const [showDrawer, setShowDrawer] = useState(false);
   const [draft, setDraft] = useState('');
   const [streamed, setStreamed] = useState('');
@@ -345,10 +346,13 @@ export function Chat({
 
   /** Runs `proceed` once the incognito chat on screen, if any, may be thrown away. */
   function discardThen(proceed: () => void) {
-    if (!incognito || !messages.length) return proceed();
+    if (!incognito) return proceed();
+    // What was typed for the incognito chat goes with it, not into the chat opened next.
+    const discard = () => { setQueue([]); setDraft(''); setAttachments([]); proceed(); };
+    if (!messages.length) return discard();
     Alert.alert('Discard this chat?', 'An incognito chat is not saved.', [
       { text: 'Keep', style: 'cancel' },
-      { text: 'Discard', style: 'destructive', onPress: proceed },
+      { text: 'Discard', style: 'destructive', onPress: discard },
     ], { cancelable: true });
   }
 
@@ -426,7 +430,7 @@ export function Chat({
   function edit(message: Message) {
     const at = messages.indexOf(message);
     if (at < 0 || busy) return;
-    setEditing({ before: editing?.before ?? messages });
+    setEditing(editing ?? { before: messages, draft, attachments });
     setDraft(messageText(message.content));
     setAttachments(attachmentsOf(message.content));
     setError('');
@@ -437,8 +441,8 @@ export function Chat({
     if (!editing) return;
     show(editing.before);
     setEditing(null);
-    setDraft('');
-    setAttachments([]);
+    setDraft(editing.draft);
+    setAttachments(editing.attachments);
   }
 
   /** Saves a message of the chat, or for an incognito chat only keeps it on screen. */
@@ -593,8 +597,9 @@ export function Chat({
   const redo = useMemo(() => model && selected && !editing ? regenerationPoint(messages) : null, [model, selected, editing, messages]);
   const points = useMemo(() => branchPoints(messages), [messages]);
   const idle = !busy && !queued.length;
-  const branchSwitch = (id: string) => <BranchSwitch messages={tree} id={id} disabled={!idle}
-    onSelect={(to) => { setEditing(null); show(chatBranch(tree, latestBranchTip(tree, to))); }} />;
+  // Not while a message is being edited: its replacement belongs where the edit began.
+  const branchSwitch = (id: string) => <BranchSwitch messages={tree} id={id} disabled={!idle || !!editing}
+    onSelect={(to) => show(chatBranch(tree, latestBranchTip(tree, to)))} />;
   const sendable = !!draft.trim() || attachments.length > 0;
   const savedCalls = useMemo(() => toolCallsOf(messages), [messages]);
   const savedMedia = useMemo(() => mediaByMessage(messages), [messages]);
