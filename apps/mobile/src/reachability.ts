@@ -75,7 +75,9 @@ export function explainProbe(target: ProbeTarget, probe: Probe): string | null {
     return `${host} refused the connection on port ${port}. Make sure Brazier is running on the host, then create a fresh invite there.`;
   }
   if (target.tailscale) {
-    return `${host} did not answer on port ${port} over Tailscale. Check that Tailscale is connected on this phone and on the host, ` +
+    // A ts.net name can also be a public Funnel address, which needs no Tailscale on the phone.
+    const phone = ipv4(host) === null ? 'on the host, and on this phone unless the address is a public Funnel one, ' : 'on this phone and on the host, ';
+    return `${host} did not answer on port ${port} over Tailscale. Check that Tailscale is connected ${phone}` +
       'and that the host\u2019s firewall allows that port on its Tailscale interface, not only on the local network.';
   }
   const address = ipv4(host);

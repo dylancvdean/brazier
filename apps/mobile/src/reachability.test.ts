@@ -55,4 +55,7 @@ test('explains an unreachable Tailscale host without Wi-Fi advice', () => {
     assert.match(reason, /did not answer on port 7614 over Tailscale.*firewall/);
     assert.doesNotMatch(reason, /Wi-Fi|VPN/);
   }
+  assert.match(explainProbe(tailscale, probe('timeout')) ?? '', /connected on this phone and on the host/);
+  const named = { host: 'studio.tail1234.ts.net', port: 443, tailscale: true } as const;
+  assert.match(explainProbe(named, probe('timeout')) ?? '', /on this phone unless the address is a public Funnel one/);
 });
