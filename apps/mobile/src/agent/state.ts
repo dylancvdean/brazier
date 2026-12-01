@@ -125,6 +125,17 @@ function timelineFromRecords(records: readonly ToolExecutionRecord[]): TimelineE
   }));
 }
 
+/**
+ * The run happens in this app, so a session the host still calls running when the app is not running it was
+ * cut short: the app was closed or the phone restarted mid-run. A run the host restarted under is `failed`.
+ */
+export function runCutShort(status: string, runningHere: boolean): boolean {
+  return !runningHere && (status === 'running' || status === 'awaiting-approval');
+}
+
+/** What the "Continue" button sends after a run that did not finish. */
+export const CONTINUE_PROMPT = 'Continue from where you stopped.';
+
 /** The view of a session as the host stored it. */
 export function viewFromDetail(detail: AgentSessionDetail): AgentView {
   return {

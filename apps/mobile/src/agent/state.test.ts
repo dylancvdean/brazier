@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  agentErrorText, applyEvent, argsPreview, emptyView, permissionModesFor, selectableTools, summaryLine,
+  agentErrorText, applyEvent, argsPreview, emptyView, permissionModesFor, runCutShort, selectableTools, summaryLine,
   transcriptRows, viewFromDetail, type AgentApproval, type AgentEvent, type AgentView,
 } from './state.ts';
 
@@ -197,4 +197,11 @@ test('a call approved by "Approve for me" keeps its note once it starts running'
   assert.equal(entry?.status, 'running');
   assert.equal(entry?.reviewNote, 'Approved for you: in scope');
   assert.equal(reduce([start, escalated, start]).timeline[0]?.reviewNote, undefined);
+});
+
+test('a session the host calls running that this app is not running was cut short', () => {
+  assert.equal(runCutShort('running', false), true);
+  assert.equal(runCutShort('awaiting-approval', false), true);
+  assert.equal(runCutShort('running', true), false);
+  for (const status of ['idle', 'completed', 'failed', 'cancelled']) assert.equal(runCutShort(status, false), false);
 });

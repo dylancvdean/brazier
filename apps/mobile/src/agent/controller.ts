@@ -7,6 +7,7 @@ import type { WorkerCommandInput, WorkerMessage } from '../../../desktop/src/age
 import type { AgentEvent, AgentPermissionMode } from '../../../desktop/src/agent/core/types';
 import { AgentWorkerCore } from '../../../desktop/src/agent/workerCore';
 import type { Credential } from '../api.ts';
+import { unreachable } from './unreachable.ts';
 
 type NativeFetch = (url: string, init?: {
   method?: string; body?: string; headers?: Record<string, string>; signal?: AbortSignal;
@@ -27,7 +28,7 @@ export class AgentController {
       body: typeof init?.body === 'string' ? init.body : undefined,
       headers: Object.fromEntries(new Headers(init?.headers).entries()),
       credentials: 'omit', redirect: 'error',
-    })) as typeof fetch;
+    }).catch((cause) => { throw init?.signal?.aborted ? cause : unreachable(cause); })) as typeof fetch;
     this.core = new AgentWorkerCore((message) => this.receive(message), undefined, http);
   }
 
@@ -61,6 +62,8 @@ export class AgentController {
     this.running.add(sessionId);
     return this.command({ type: 'run', sessionId, input: { text } }).finally(() => this.running.delete(sessionId));
   };
+  /** Whether this app is running the session now. A session the host calls running that is not was cut short. */
+  isRunning = (sessionId: string) => this.running.has(sessionId);
   /** Reload the session from the host, e.g. after its workspace changed. */
   open = (sessionId: string) => this.command({ type: 'open-session', sessionId });
   cancel = (sessionId: string) => this.command({ type: 'cancel', sessionId });
