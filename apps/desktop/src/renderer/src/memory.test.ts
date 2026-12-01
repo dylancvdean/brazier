@@ -49,14 +49,9 @@ import {
   buildMemoryContext,
   DEFAULT_DREAM_PROMPT,
   dream,
-  executeMemoryClientTool,
   extractDreamProposal,
   formatDay,
-  isMemoryClientTool,
   loadRelevantMemories,
-  memoryToolDefinitions,
-  MEMORY_RECALL_TOOL,
-  MEMORY_SAVE_TOOL,
   normalizeDreamProposal,
   renderDreamInput
 } from './memory'
@@ -73,19 +68,6 @@ function memory(id: string, text: string, pinned = false): Memory {
     updated_at: '2026-07-20 14:30:00',
   }
 }
-
-describe('memoryToolDefinitions', () => {
-  it('offers only the save and recall tools', () => {
-    const names = memoryToolDefinitions().map((definition) => definition.function.name)
-    expect(names).toEqual([MEMORY_SAVE_TOOL, MEMORY_RECALL_TOOL])
-  })
-
-  it('isMemoryClientTool accepts exactly those two', () => {
-    expect(isMemoryClientTool(MEMORY_SAVE_TOOL)).toBe(true)
-    expect(isMemoryClientTool(MEMORY_RECALL_TOOL)).toBe(true)
-    expect(isMemoryClientTool('fetch_url')).toBe(false)
-  })
-})
 
 describe('buildMemoryContext', () => {
   it('returns null for an empty store', () => {
@@ -131,44 +113,6 @@ describe('renderDreamInput', () => {
     expect(input).toContain('TODAY: 2026-08-05')
     expect(input).toContain('[id: m1] [created: 2026-01-05] [updated: 2026-07-20] User prefers tea.')
     expect(input).toContain('Tea talk (2026-07-19)')
-  })
-})
-
-describe('executeMemoryClientTool', () => {
-  beforeEach(() => {
-    daemon.created = []
-    daemon.updated = []
-    daemon.deleted = []
-    daemon.memories = [memory('1', 'User likes dark mode.')]
-  })
-
-  it('saves a memory and records its source', async () => {
-    const outcome = await executeMemoryClientTool(
-      { id: 'call-1', name: MEMORY_SAVE_TOOL, arguments: JSON.stringify({ memory: 'User is left-handed.' }) },
-      { conversation_id: 'conv-1', message_id: 'msg-1' }
-    )
-    expect(outcome.is_error).toBe(false)
-    expect(daemon.created[0]).toMatchObject({
-      text: 'User is left-handed.',
-      source_conversation_id: 'conv-1',
-      source_message_id: 'msg-1'
-    })
-  })
-
-  it('rejects an empty memory body', async () => {
-    const outcome = await executeMemoryClientTool(
-      { id: 'call-1', name: MEMORY_SAVE_TOOL, arguments: '{}' }
-    )
-    expect(outcome.is_error).toBe(true)
-    expect(daemon.created).toHaveLength(0)
-  })
-
-  it('recalls matching memories', async () => {
-    const outcome = await executeMemoryClientTool(
-      { id: 'call-1', name: MEMORY_RECALL_TOOL, arguments: JSON.stringify({ query: 'dark' }) }
-    )
-    expect(outcome.is_error).toBe(false)
-    expect(outcome.output).toContain('dark mode')
   })
 })
 

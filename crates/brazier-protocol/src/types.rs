@@ -289,16 +289,31 @@ pub struct ChatCompletionRequest {
     /// the configured continuous-batching slots.
     #[serde(default)]
     pub brazier_mode: Option<String>,
+    /// Brazier extension: the client asks for this turn to use the host's
+    /// memory. When the host's memory is on, the model is offered
+    /// `save_memory` and `recall_memory` and the host runs them. Clients omit
+    /// it for incognito chats and for turns that are not a chat with the user.
+    #[serde(default)]
+    pub brazier_memory: Option<MemoryTurn>,
     /// llama-server KV slot (`id_slot`). Parent agent sessions use 0; subagents
     /// use 1..N when parallel subagents are enabled on the model profile.
     #[serde(default)]
     pub llama_slot: Option<u32>,
 }
 
+/// A turn that uses the host's memory, and where a memory it saves came from.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MemoryTurn {
+    #[serde(default)]
+    pub source_conversation_id: Option<String>,
+    #[serde(default)]
+    pub source_message_id: Option<String>,
+}
+
 impl ChatCompletionRequest {
-    /// Whether any server-side tools (bundled, MCP, or request-supplied schemas) are active.
+    /// Whether any server-side tools (bundled, MCP, memory, or request-supplied schemas) are active.
     pub fn tools_active(&self) -> bool {
-        self.builtin_tools.unwrap_or(false) || self.tools.is_some()
+        self.builtin_tools.unwrap_or(false) || self.tools.is_some() || self.brazier_memory.is_some()
     }
 
     /// Whether a tool name passes the request's whitelist (all when unset).
