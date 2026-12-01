@@ -2716,6 +2716,8 @@ export function App(): React.JSX.Element {
       })
     // The answer the host saved for this turn, when it stored the turn itself.
     let hostSaved = false
+    // Tool calls from earlier rounds, which the host's save does not cover.
+    let unsavedToolRecords = toolRecords
     let hostAnswer: Message | undefined
     let hostSavedTip: string | undefined
     const maxClientRounds = 4
@@ -2726,6 +2728,7 @@ export function App(): React.JSX.Element {
       // The host owns a stored conversation's turn: it keeps generating if
       // this window reloads, closes or drops its connection, and saves the
       // reply itself.
+      const roundToolStart = toolRecords.length
       const hostTurn = wasIncognito
         ? undefined
         : { conversation: activeConversationId, parent: parentId }
@@ -2818,6 +2821,7 @@ export function App(): React.JSX.Element {
       }
       if (result.savedMessages) {
         hostSaved = true
+        unsavedToolRecords = toolRecords.slice(0, roundToolStart)
         hostAnswer = savedAnswer(result.savedMessages)
         hostSavedTip = result.savedMessages.at(-1)?.id
         parentId = hostSavedTip ?? parentId
@@ -2913,18 +2917,18 @@ export function App(): React.JSX.Element {
     let finalTipId = hostAnswer && hostSavedTip ? hostSavedTip : assistant.id
     const generatedMedia = [
       ...new Map(
-        toolRecords
+        unsavedToolRecords
           .flatMap((record) =>
             (record.media ?? []).map((media) => ({ ...media, call_id: record.call_id }))
           )
           .map((media) => [`${media.sha256}:${media.mime_type}`, media])
       ).values()
     ]
-    if (generatedMedia.length > 0 && !hostSaved) {
+    if (generatedMedia.length > 0) {
       const generated = await persistChatMessage(
         activeConversationId,
         {
-          parent_id: assistant.id,
+          parent_id: finalTipId,
           role: 'assistant',
           content: generatedMedia.map((media, index) => ({
             type: 'brazier_blob' as const,
