@@ -441,6 +441,8 @@ test('a reply is regenerated from the user message it answered', () => {
   assert.equal(regenerationPoint(branch.slice(0, 3)), null, 'nothing answered the last message yet');
   const withNote = [...branch.slice(0, 5), message('note', 'user', 'result', [{ type: 'brazier_blob' }]), message('a2', 'assistant', 'note')];
   assert.equal(regenerationPoint(withNote)?.user.id, 'u2', 'media the host hands the model is not a user message');
+  const stopped = [...branch.slice(0, 5), message('u3', 'user', 'again'), message('a3', 'assistant', 'sure')];
+  assert.equal(regenerationPoint(stopped)?.user.id, 'u3', 'a prompt sent after a turn that ended on a tool result is the user’s');
   assert.equal(regenerationPoint([]), null);
   assert.equal(regenerationPoint([message('u', 'user', null, [{ type: 'image_url' }]), message('a', 'assistant', 'u')]), null);
 });
