@@ -61,17 +61,7 @@ export function identityName(user: HostIdentity | undefined): string {
   return user && (user.role === 'member' || user.shared) ? user.name : '';
 }
 
-/**
- * Whether pairing as `next` puts a different person on a host this phone already knows. What the phone kept
- * from that host then belongs to someone else. A host paired before users was its owner's.
- */
-export function changesUser(index: HostIndex, id: string, next: { id: string } | undefined): boolean {
-  const entry = index.hosts.find((host) => host.id === id);
-  if (!entry || !next) return false;
-  return (entry.user?.id ?? (entry.user?.role === 'member' ? '' : ADMIN_USER_ID)) !== next.id;
-}
-
-/** The part of a screen's key that changes when the phone becomes another person on the same host. */
+/** What tells this phone's user on a host apart from another it was paired as there; empty for the owner. */
 export function userKey(user: HostIdentity | undefined): string {
   return user?.id && user.id !== ADMIN_USER_ID ? `:${user.id}` : '';
 }

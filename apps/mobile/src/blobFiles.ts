@@ -13,7 +13,15 @@ import { blobFileName, mediaClient, type Generator, type MediaBlob } from './med
 // is named by its hash, so a cached copy never goes stale. The bytes are not
 // checked against that hash, so each host has its own cache: a host can then
 // only supply the media shown for itself.
-const hostKey = (credential: Credential) => hostId(credential).replace(/[^A-Za-z0-9_-]/g, '_');
+// Each user of a host has their own copy too: a phone paired again as someone else must not show, or lose,
+// what it kept for the person before. The host's owner keeps the unsuffixed names used before hosts had users.
+const owners = new Map<string, string>();
+/** Says whose media and Generate history this phone keeps for a host from now on; `key` is `userKey(...)`. */
+export function keepMediaFor(credential: Credential, key: string): void {
+  owners.set(hostId(credential), key);
+}
+const hostKey = (credential: Credential) =>
+  (hostId(credential) + (owners.get(hostId(credential)) ?? '')).replace(/[^A-Za-z0-9_-]/g, '_');
 
 const directory = (credential: Credential) => {
   const cache = new Directory(Paths.cache, 'blobs', hostKey(credential));
@@ -76,14 +84,6 @@ export async function share(uri: string, mimeType: string): Promise<void> {
 
 const historyFile = (credential: Credential) =>
   new File(Paths.document, `generate-history-${hostKey(credential)}.json`);
-
-/** Forgets the media and Generate history kept from a host, as when the phone is paired there as someone else. */
-export function forgetHostMedia(credential: Credential): void {
-  const cache = new Directory(Paths.cache, 'blobs', hostKey(credential));
-  if (cache.exists) cache.delete();
-  const history = historyFile(credential);
-  if (history.exists) history.delete();
-}
 
 /** The Generate screen for a paired host. */
 export function hostGenerator(credential: Credential): Generator {

@@ -5,10 +5,10 @@ import { withReconnect } from './reconnect.ts';
 import { Alert, AppState, BackHandler, Pressable, ScrollView, Share, Text, useColorScheme, View } from 'react-native';
 import { daemonClient, DaemonError, UnreachableError, type Credential, type Host } from './api.ts';
 import { Chat } from './Chat.tsx';
-import { forgetHostMedia, hostGenerator } from './blobFiles.ts';
+import { hostGenerator, keepMediaFor } from './blobFiles.ts';
 import { Generate } from './Generate.tsx';
 import { HostSwitch } from './HostSwitch.tsx';
-import { changesUser, defaultPreferences, DEVICE_ID, hostId, identifyHost, renameHost, userKey, selectHost, type Preferences } from './hosts.ts';
+import { defaultPreferences, DEVICE_ID, hostId, identifyHost, renameHost, userKey, selectHost, type Preferences } from './hosts.ts';
 import { deviceBackend, deviceEngine, deviceGenerator, interruptedLoadReport } from './local/device.ts';
 import { Knowledge } from './Knowledge.tsx';
 import { Licenses } from './Licenses.tsx';
@@ -232,8 +232,6 @@ function Shell({ preferences, onPreferences }: {
       </>} footer={!credential && !onDevice ? <Action label="Use models on this device instead" quiet
         onPress={() => { void applyIndex(selectHost(saved.index, DEVICE_ID)); setView('chat'); }} /> : null}
         onCancel={credential || onDevice ? () => setView('settings') : undefined} onPaired={async (issued, name, user) => {
-        // Paired again as another person: what the phone kept from this host was the previous person's.
-        if (changesUser(saved.index, hostId(issued), user)) forgetHostMedia(issued);
         const index = await saveHost(saved.index, issued, name, user && { id: user.id, name: user.name, role: user.role });
         setSaved({ index, credentials: { ...saved.credentials, [hostId(issued)]: issued } });
         setStorageError('');
@@ -261,6 +259,7 @@ function Shell({ preferences, onPreferences }: {
     onSelect={choose} onManage={() => setView('settings')} />;
   const licenses = <Licenses onClose={() => setView('settings')} />;
   const identity = credential ? saved.index.hosts.find(({ id }) => id === hostId(credential))?.user : undefined;
+  if (credential) keepMediaFor(credential, userKey(identity));
   const users = <Users client={onDevice || access || !host?.scopes.includes('management') || host.user?.role !== 'admin' ? null : hostBackend}
     hostName={name} onChanged={() => setRevision((value) => value + 1)} onClose={() => setView('settings')} />;
   const memory = <Memories client={onDevice || access || !host ? null : hostBackend} onDevice={onDevice} hostName={name} onClose={() => setView('settings')} />;
