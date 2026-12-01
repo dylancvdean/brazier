@@ -22,6 +22,9 @@ const blank = (modality: Modality): GenerateForm => ({
  * Image and video generation on a paired host, the mobile form of the desktop's Generate mode, and image
  * generation on this device.
  */
+// Polls, a second apart, of a host that has gone idle before a request still open is given up for the host's history.
+const ORPHAN_POLLS = 15;
+
 export function Generate({ generator: api, hostName, visible, onClose, onUnauthorized, onOpenModels }: {
   generator: Generator; hostName: string; visible: boolean; onClose: () => void; onUnauthorized: (error: unknown) => void;
   /** On this device: where image models are added. */
@@ -40,15 +43,23 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   const [showModels, setShowModels] = useState(false);
   const alive = useRef(true);
   // When a host job this screen is still owed the result of was started.
-  const awaited = useRef<{ started: number; known: Set<string> } | null>(null);
+  const awaited = useRef<{ started: number; known: Set<string>; checked?: boolean } | null>(null);
   const [resumed, setResumed] = useState(0);
   // The request this screen is waiting on; replaced or cleared once its answer no longer matters.
-  const waiting = useRef<{ started: number; known: Set<string> } | null>(null);
+  const waiting = useRef<{ started: number; known: Set<string>; checked?: boolean } | null>(null);
   // Set once the app has been suspended under that request: it may never answer, so the host is asked instead.
   const orphan = useRef<object | null>(null);
+  // How many times in a row the host has said it is not working while that request is still open.
+  const idle = useRef({ job: null as object | null, polls: 0, seen: false });
   const settle = (found: ActiveGeneration | null) => {
     const job = waiting.current;
-    if (found || !job || orphan.current !== job || !alive.current) return;
+    if (!job || !api.watch || !alive.current) return;
+    if (idle.current.job !== job) idle.current = { job, polls: 0, seen: false };
+    if (found) { idle.current.seen = true; idle.current.polls = 0; return; }
+    // A connection lost while the app is open (a change of network) can stay silent too: a host that worked on
+    // the job and has since been idle this long has answered, and the answer did not arrive.
+    if (idle.current.seen && (idle.current.polls += 1) >= ORPHAN_POLLS) orphan.current = job;
+    if (orphan.current !== job) return;
     waiting.current = null;
     awaited.current = job;
     setRunning(false); setCancelling(false);
@@ -104,7 +115,20 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       const since = awaited.current;
       const made = since === null ? undefined : saved.find(({ id, createdAt }) =>
         !since.known.has(id) && Date.parse(createdAt) >= since.started);
-      if (made) { awaited.current = null; setError(''); setShown(made); }
+      if (made) { awaited.current = null; setError(''); setShown(made); return; }
+      if (since === null) return;
+      // Nothing new, and the host is no longer working: the job failed or was stopped there.
+      void api.active().then((found) => {
+        if (found || !alive.current || awaited.current !== since) return;
+        // The host lists a result a moment after it stops working: look once more before calling it lost.
+        if (!since.checked) {
+          since.checked = true;
+          setTimeout(() => { if (alive.current && awaited.current === since) setResumed((count) => count + 1); }, 5_000);
+          return;
+        }
+        awaited.current = null;
+        setError('The connection was lost and the host did not finish this generation. Try again.');
+      }, () => undefined);
     }, () => undefined);
   }, [api, visible, !!active, resumed]);
 
