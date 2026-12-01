@@ -72,13 +72,100 @@ The pairing compatibility probe exposes the stable instance UUID, not the
 per-start boot ID, so desktop and mobile can verify an origin without exposing
 restart times.
 
-Each paired client has a stable ID and name plus explicit scopes:
+## Users
 
-- `inference`: OpenAI-compatible inference, conversations, attachments,
-  memories, generation, voice, capabilities, and the tool catalogue;
+A host has users, and every paired device belongs to exactly one of them. One
+person's phone and laptop are two devices of the same user and share that
+user's data; another user's devices never see it.
+
+Private to each user: conversations and their messages, attachments and other
+uploaded or generated files, memories and the memory on/off setting, generation
+history, Agent, Computer Use and voice sessions, Agent workspaces and their
+custom prompts, and approvals. Another user's id answers exactly as an id that
+does not exist (`404`, or `400 blob not found` for a file digest), whether it is
+named in a URL, in a request body, in a chat turn's `x-brazier-conversation` or
+`x-brazier-parent-message` header, or as a `brazier_blob` attachment. Files stay
+content-addressed: two users who upload the same bytes each hold the file, and
+it is deleted from disk when the last holder lets go of it.
+
+Shared by the whole host: installed models and their settings, runtimes,
+downloads and MCP servers. Changing them needs the `management` scope, as
+before.
+
+There are two roles:
+
+- `admin`: the host's owner. There is exactly one, with the fixed id `admin`.
+  The bootstrap owner key and every device paired before users existed are this
+  user, and all data that existed before belongs to it, so a host used by one
+  person behaves as it always did.
+- `member`: anyone the admin adds.
+
+Only the admin creates, renames and removes users, issues invites for another
+user, and sees or revokes another user's devices. The admin has **no** route
+that lists or reads another user's conversations, memories, files, generations
+or sessions. This is an API boundary, not encryption: the data is stored
+unencrypted in the host's data directory, and anyone with that operating-system
+account can read it there.
+
+Agent and Computer Use run as the host's operating-system account, so a user
+who can use them can read and change that machine's files, including other
+users' data. They are therefore off for members until the admin sets
+`agent_allowed` on the user. Until then an invite asking for the `agent` scope
+for that user is refused, and turning it off again removes the scope from the
+user's devices on their next request. Wherever the scope is being granted to a
+member, the response carries `warnings: [{ "code": "agent_host_access",
+"message": "…" }]`; a client must show it before the invite is shared or
+accepted.
+
+| Route | Who | Purpose |
+| --- | --- | --- |
+| `GET /api/v1/auth/users` | admin + `management` | Users with `device_count`, plus `agent_access_warning` to show beside the Agent switch |
+| `POST /api/v1/auth/users` | admin + `management` | `{ "name", "agent_allowed"?: false }` → `201` with the user |
+| `PATCH /api/v1/auth/users/<id>` | admin + `management` | `{ "name"?, "agent_allowed"? }`; `warnings` is set when Agent is on for a member |
+| `DELETE /api/v1/auth/users/<id>` | admin + `management` | Revokes the user's devices and deletes their data. The admin cannot be removed |
+| `GET /api/v1/daemon/info` | any device | Adds `user: { id, name, role, agent_allowed }`: who this device is on this host |
+| `GET`/`PUT /api/v1/memories/settings` | `inference` | The caller's own memory setting, `{ "enabled": bool }` |
+| `GET /api/v1/queue` | `inference` | The caller's place in the GPU queue (below) |
+
+A user is `{ "id", "name", "role": "admin" | "member", "agent_allowed" }`.
+`GET`/`PUT /api/v1/preferences/memory` remains for management clients and reads
+and writes the caller's own setting too.
+
+### Taking turns on the GPU
+
+Chat, Responses and image/video generation requests from different users run
+one user at a time, in the order users arrived; one user's own requests are not
+held behind each other by this queue. A request that has to wait does not go
+silent:
+
+- a streaming chat or Responses request opens at once and first sends a load
+  event with phase `queued` and the message "Waiting for another user's request
+  to finish on this host…";
+- `GET /api/v1/queue` returns `{ "running", "queued", "busy_with_other_user",
+  "waiting_for_other_user", "users_ahead" }` for the caller. `running` and
+  `queued` count the caller's own requests;
+- `GET /api/v1/generate/active` describes only the caller's own job and adds
+  `busy_with_other_user` and `waiting_for_other_user`.
+
+None of these say who the other user is or what they asked for. Voice sessions
+are not queued.
+
+## Devices and scopes
+
+Each paired client has a stable ID and name, the `user_id` it belongs to, plus
+explicit scopes:
+
+- `inference`: OpenAI-compatible inference, and the user's own conversations,
+  attachments, memories, generation and voice; capabilities and the tool
+  catalogue;
 - `management`: model/runtime/download/preferences/MCP configuration, support,
-  and client/pairing administration;
-- `agent`: Agent and Computer Use session and approval APIs.
+  and administration of the user's own devices and invites (every user's, for
+  the admin);
+- `agent`: Agent and Computer Use session and approval APIs, for the user's own
+  sessions. For a member it also needs `agent_allowed` on the user.
+
+Scopes stay per device: a user's phone can hold `inference` alone while their
+laptop also holds `management`.
 
 The daemon stores only SHA-256 digests of high-entropy client credentials. A
 credential is returned once when pairing is claimed. Revocation is effective
@@ -117,17 +204,25 @@ Content-Type: application/json
 {
   "client_name": "Dylan's laptop",
   "scopes": ["inference", "agent"],
-  "ttl_seconds": 300
+  "ttl_seconds": 300,
+  "user_id": "<user-id>"
 }
 ```
+
+`user_id` names the user the new device will belong to. It defaults to the
+caller's own user, which for the owner is the admin; only the admin may name
+another user. The response adds `user` and `warnings` beside `pairing` and
+`code`.
 
 The response shows the pairing code once. Transfer it through the intended
 client's pairing UI or another authenticated channel. The client can check the
 daemon identity, scopes, and expiry without consuming the code by sending
 `POST /api/v1/auth/pairings/<pairing-id>/preview` with the same code body as the
 claim. Include the preview's `daemon.instance_id` as
-`expected_daemon_instance_id` in the claim to reject a changed host. The client
-claims it at:
+`expected_daemon_instance_id` in the claim to reject a changed host. The preview also
+returns `user` and `warnings`, so the receiving device can show "Joining
+<daemon.display_name> as <user.name>" and any Agent warning before it confirms.
+The client claims it at:
 
 ```http
 POST /api/v1/auth/pairings/<pairing-id>/claim
@@ -141,7 +236,7 @@ expire, are single-use, and stop accepting claims after eight incorrect
 attempts. The successful response contains `api_key` once; store it in the
 client's credential store. A paired management client can create another
 pairing only with a subset of its own scopes; only an owner credential can
-delegate arbitrary scopes.
+delegate arbitrary scopes. The claim response repeats `user` and `warnings`.
 
 Management clients can inspect or cancel pairing requests and inspect or revoke
 clients with:
@@ -151,12 +246,17 @@ clients with:
 - `GET /api/v1/auth/clients`
 - `DELETE /api/v1/auth/clients/<client-id>`
 
+A member with `management` sees and can cancel or revoke only their own
+invites and devices; another user's id answers `404`. The admin sees all of
+them, each with its `user_id`.
+
 Invalid or revoked credentials receive `401 Unauthorized`. A valid client that
 lacks the required scope receives `403 Forbidden`.
 
-Voice stream tickets are bound to the paired client that created the session;
-another inference client cannot list that ticket or terminate the session.
-Revoking the client also invalidates its voice ticket and stops its live stream.
+Voice stream tickets are bound to the user whose device created the session;
+another user's device cannot list that ticket or terminate the session, while
+the same user's other devices can. Revoking the device that started it also
+invalidates its voice ticket and stops its live stream.
 Agent and Computer approval decisions include the expected daemon execution
 location, and the daemon rejects a stale or mismatched location before changing
 the approval or grant ledger.

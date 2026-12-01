@@ -105,17 +105,6 @@ impl Database {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
-    /// Memories referencing a conversation, so dreaming can consolidate what a
-    /// conversation's turns saved and the UI can show provenance.
-    #[cfg(test)]
-    pub(crate) async fn list_memories_for_conversation(
-        &self,
-        conversation_id: &str,
-    ) -> anyhow::Result<Vec<Memory>> {
-        self.list_memories_for_conversation_of(crate::users::ADMIN_USER_ID, conversation_id)
-            .await
-    }
-
     pub(crate) async fn list_memories_for_conversation_of(
         &self,
         user_id: &str,
@@ -251,20 +240,6 @@ impl Database {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
-    }
-
-    /// Delete every memory a conversation produced, used when an incognito
-    /// conversation is discarded defensively.
-    #[cfg(test)]
-    pub(crate) async fn delete_memories_for_conversation(
-        &self,
-        conversation_id: &str,
-    ) -> anyhow::Result<u64> {
-        let result = sqlx::query("DELETE FROM memories WHERE source_conversation_id = ?")
-            .bind(conversation_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
     }
 
     /// The most recently updated `limit` memories, for recall when there is no
