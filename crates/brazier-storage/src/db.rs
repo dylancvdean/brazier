@@ -1077,6 +1077,94 @@ impl Database {
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
+            version = 16;
+        }
+
+        if version < 17 {
+            // A host has users, and a paired device belongs to one of them.
+            // Everything that existed before belongs to the admin user, so a
+            // host with one person on it behaves as it did.
+            let mut tx = self.pool.begin().await?;
+            sqlx::query(
+                r#"
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+                    agent_allowed INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+                "#,
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT OR IGNORE INTO users(id, name, role, agent_allowed)                  VALUES('admin', 'Owner', 'admin', 1)",
+            )
+            .execute(&mut *tx)
+            .await?;
+            for table in [
+                "api_clients",
+                "api_pairing_requests",
+                "conversations",
+                "memories",
+                "agent_sessions",
+            ] {
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ADD COLUMN user_id TEXT NOT NULL DEFAULT 'admin'"
+                ))
+                .execute(&mut *tx)
+                .await?;
+            }
+            // A database that skipped the version creating it has no table to carry over.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS agent_workspaces (\
+                     workspace_path TEXT PRIMARY KEY, system_prompt TEXT, \
+                     created_at TEXT NOT NULL DEFAULT (datetime('now')), \
+                     updated_at TEXT NOT NULL DEFAULT (datetime('now')))",
+            )
+            .execute(&mut *tx)
+            .await?;
+            for statement in [
+                "CREATE INDEX IF NOT EXISTS conversations_user_updated                  ON conversations(user_id, updated_at DESC)",
+                "CREATE INDEX IF NOT EXISTS memories_user_updated                  ON memories(user_id, updated_at)",
+                "CREATE INDEX IF NOT EXISTS agent_sessions_user_updated                  ON agent_sessions(user_id, updated_at DESC)",
+                "CREATE INDEX IF NOT EXISTS api_clients_user ON api_clients(user_id)",
+                // A workspace a user may open, and its prompt, are that user's.
+                r#"CREATE TABLE agent_workspaces_v17 (
+                       user_id TEXT NOT NULL DEFAULT 'admin',
+                       workspace_path TEXT NOT NULL,
+                       system_prompt TEXT,
+                       created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                       PRIMARY KEY (user_id, workspace_path)
+                   )"#,
+                "INSERT INTO agent_workspaces_v17(                     user_id, workspace_path, system_prompt, created_at, updated_at)                  SELECT 'admin', workspace_path, system_prompt, created_at, updated_at                  FROM agent_workspaces",
+                "DROP TABLE agent_workspaces",
+                "ALTER TABLE agent_workspaces_v17 RENAME TO agent_workspaces",
+                // Blobs are stored once by content; this records who may use one.
+                r#"CREATE TABLE IF NOT EXISTS attachment_owners (
+                       user_id TEXT NOT NULL,
+                       sha256 TEXT NOT NULL,
+                       created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                       PRIMARY KEY (user_id, sha256)
+                   )"#,
+                "CREATE INDEX IF NOT EXISTS attachment_owners_sha ON attachment_owners(sha256)",
+                "INSERT OR IGNORE INTO attachment_owners(user_id, sha256)                  SELECT 'admin', sha256 FROM attachments",
+                r#"CREATE TABLE IF NOT EXISTS user_preferences (
+                       user_id TEXT NOT NULL,
+                       key TEXT NOT NULL,
+                       value_json TEXT NOT NULL,
+                       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                       PRIMARY KEY (user_id, key)
+                   )"#,
+            ] {
+                sqlx::query(statement).execute(&mut *tx).await?;
+            }
+            sqlx::query("INSERT OR IGNORE INTO schema_migrations(version) VALUES (17)")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
         }
 
         Ok(())
@@ -1089,14 +1177,26 @@ impl Database {
             .replace('_', "\\_")
     }
 
-    pub async fn list_conversations(
+    #[cfg(test)]
+    pub(crate) async fn list_conversations(
         &self,
+        query: Option<&str>,
+    ) -> anyhow::Result<Vec<Conversation>> {
+        self.list_conversations_of(crate::users::ADMIN_USER_ID, query)
+            .await
+    }
+
+    pub(crate) async fn list_conversations_of(
+        &self,
+        user_id: &str,
         query: Option<&str>,
     ) -> anyhow::Result<Vec<Conversation>> {
         let Some(raw) = query.map(str::trim).filter(|value| !value.is_empty()) else {
             return Ok(sqlx::query_as::<_, Conversation>(&format!(
-                "SELECT {CONVERSATION_COLUMNS} FROM conversations ORDER BY updated_at DESC"
+                "SELECT {CONVERSATION_COLUMNS} FROM conversations
+                 WHERE user_id = ? ORDER BY updated_at DESC"
             ))
+            .bind(user_id)
             .fetch_all(&self.pool)
             .await?);
         };
@@ -1109,28 +1209,41 @@ impl Database {
             r#"SELECT DISTINCT {CONVERSATION_COLUMNS_QUALIFIED}
                FROM conversations c
                LEFT JOIN messages m ON m.conversation_id = c.id
-               WHERE c.title LIKE ?1 ESCAPE '\'
-                  OR m.content_json LIKE ?2 ESCAPE '\'
+               WHERE c.user_id = ?3
+                 AND (c.title LIKE ?1 ESCAPE '\'
+                  OR m.content_json LIKE ?2 ESCAPE '\')
                ORDER BY c.updated_at DESC
                LIMIT 80"#
         ))
         .bind(&pattern)
         .bind(&in_json)
+        .bind(user_id)
         .fetch_all(&self.pool)
         .await?)
     }
 
-    pub async fn create_conversation(&self, title: &str) -> anyhow::Result<Conversation> {
+    #[cfg(test)]
+    pub(crate) async fn create_conversation(&self, title: &str) -> anyhow::Result<Conversation> {
+        self.create_conversation_of(crate::users::ADMIN_USER_ID, title)
+            .await
+    }
+
+    pub(crate) async fn create_conversation_of(
+        &self,
+        user_id: &str,
+        title: &str,
+    ) -> anyhow::Result<Conversation> {
         let id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO conversations(id, title) VALUES(?, ?)")
+        sqlx::query("INSERT INTO conversations(id, title, user_id) VALUES(?, ?, ?)")
             .bind(&id)
             .bind(title)
+            .bind(user_id)
             .execute(&self.pool)
             .await?;
         self.get_conversation(&id).await
     }
 
-    pub async fn get_conversation(&self, id: &str) -> anyhow::Result<Conversation> {
+    pub(crate) async fn get_conversation(&self, id: &str) -> anyhow::Result<Conversation> {
         Ok(sqlx::query_as::<_, Conversation>(&format!(
             "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?"
         ))
@@ -1142,7 +1255,7 @@ impl Database {
     /// Remove a conversation and its message graph. Message rows cascade from
     /// the conversation foreign key; blobs remain available to any other turn
     /// that references them.
-    pub async fn delete_conversation(&self, id: &str) -> anyhow::Result<()> {
+    pub(crate) async fn delete_conversation(&self, id: &str) -> anyhow::Result<()> {
         let result = sqlx::query("DELETE FROM conversations WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
@@ -1155,7 +1268,7 @@ impl Database {
 
     /// Apply a partial conversation update. Absent fields are left alone; an
     /// explicit `agent_session_id: null` unbinds the agent session.
-    pub async fn update_conversation(
+    pub(crate) async fn update_conversation(
         &self,
         id: &str,
         update: UpdateConversation,
@@ -1197,7 +1310,10 @@ impl Database {
         self.get_conversation(id).await
     }
 
-    pub async fn list_messages(&self, conversation_id: &str) -> anyhow::Result<Vec<Message>> {
+    pub(crate) async fn list_messages(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<Vec<Message>> {
         let rows = sqlx::query_as::<_, MessageRow>(&format!(
             "SELECT {MESSAGE_COLUMNS}
              FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid"
@@ -1221,7 +1337,7 @@ impl Database {
         Ok(messages)
     }
 
-    pub async fn create_message(
+    pub(crate) async fn create_message(
         &self,
         conversation_id: &str,
         message: CreateMessage,
@@ -1293,7 +1409,7 @@ impl Database {
     /// Edit a stored message in place: finalize streamed content, or mark the
     /// turn cancelled, superseded, or failed. The message is never deleted, so
     /// cancelling spoken delivery cannot remove an answer from the chat.
-    pub async fn update_message(
+    pub(crate) async fn update_message(
         &self,
         conversation_id: &str,
         message_id: &str,
@@ -1356,7 +1472,7 @@ impl Database {
         self.get_message(message_id).await
     }
 
-    pub async fn upsert_attachment(
+    pub(crate) async fn upsert_attachment(
         &self,
         sha256: &str,
         mime_type: &str,
@@ -1381,7 +1497,7 @@ impl Database {
         Ok(())
     }
 
-    pub async fn create_run_snapshot(
+    pub(crate) async fn create_run_snapshot(
         &self,
         conversation_id: &str,
         snapshot: CreateRunSnapshot,
@@ -1413,7 +1529,7 @@ impl Database {
         self.get_run_snapshot(&id).await
     }
 
-    pub async fn list_run_snapshots(
+    pub(crate) async fn list_run_snapshots(
         &self,
         conversation_id: &str,
     ) -> anyhow::Result<Vec<RunSnapshot>> {
@@ -1450,7 +1566,7 @@ impl Database {
         row.try_into()
     }
 
-    pub async fn export_conversation(
+    pub(crate) async fn export_conversation(
         &self,
         data_dir: &Path,
         id: &str,
@@ -1520,8 +1636,21 @@ impl Database {
         })
     }
 
-    pub async fn import_conversation(
+    #[cfg(test)]
+    pub(crate) async fn import_conversation(
         &self,
+        data_dir: &Path,
+        export: ConversationExport,
+    ) -> anyhow::Result<Conversation> {
+        self.import_conversation_of(crate::users::ADMIN_USER_ID, data_dir, export)
+            .await
+    }
+
+    /// Import for one user. The export's own blobs become that user's; a blob
+    /// it only names must already be one the user may use.
+    pub(crate) async fn import_conversation_of(
+        &self,
+        user_id: &str,
         data_dir: &Path,
         export: ConversationExport,
     ) -> anyhow::Result<Conversation> {
@@ -1561,6 +1690,11 @@ impl Database {
                 stored.original_name.as_deref(),
             )
             .await?;
+            self.grant_blob(user_id, &stored.sha256).await?;
+        }
+        for message in &export.messages {
+            self.claim_blobs(user_id, &blob_store::blob_refs_in_content(&message.content))
+                .await?;
         }
         let title = export.conversation.title.trim();
         let title = if title.is_empty() {
@@ -1579,9 +1713,10 @@ impl Database {
             );
         }
         let mut tx = self.pool.begin().await?;
-        sqlx::query("INSERT INTO conversations(id, title) VALUES(?, ?)")
+        sqlx::query("INSERT INTO conversations(id, title, user_id) VALUES(?, ?, ?)")
             .bind(&conversation_id)
             .bind(title)
+            .bind(user_id)
             .execute(&mut *tx)
             .await?;
         for message in export.messages {
@@ -2129,6 +2264,10 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query("CREATE TABLE attachments (sha256 TEXT PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query(
             "CREATE TABLE agent_approvals (\
                  id TEXT PRIMARY KEY, \
@@ -2177,10 +2316,26 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("CREATE TABLE agent_sessions (id TEXT PRIMARY KEY, runtime_id TEXT NOT NULL)")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "CREATE TABLE agent_sessions (id TEXT PRIMARY KEY, runtime_id TEXT NOT NULL, \
+             updated_at TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The tables a real install at this version has and later migrations alter.
+        for table in [
+            "conversations (id TEXT PRIMARY KEY, updated_at TEXT)",
+            "memories (id TEXT PRIMARY KEY, updated_at TEXT)",
+            "attachments (sha256 TEXT PRIMARY KEY)",
+            "api_clients (id TEXT PRIMARY KEY)",
+            "api_pairing_requests (id TEXT PRIMARY KEY)",
+        ] {
+            sqlx::query(&format!("CREATE TABLE {table}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         sqlx::query(
             "CREATE TABLE application_preferences (
                 key TEXT PRIMARY KEY,

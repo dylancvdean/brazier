@@ -198,6 +198,8 @@ struct Prepared {
     /// Document attachments collected before media hydration replaces them
     /// with `doc_read` notices (so the tool can still resolve those ids).
     documents: Vec<tool_registry::ConversationDocument>,
+    /// Every blob the request names, for tools that take an explicit hash.
+    known_blobs: Vec<String>,
 }
 
 fn profile_for_model_load(
@@ -2433,6 +2435,7 @@ impl Runtime {
         // original ids even though the model only sees the rewritten parts.
         let images = tool_registry::conversation_images(&request);
         let documents = tool_registry::conversation_documents(&request);
+        let known_blobs = tool_registry::conversation_blob_ids(&request);
         media::prepare_messages(&media_ctx, &mut request.messages, progress).await?;
         emit(&load_tx, "ready", "Model ready — generating…").await;
         let harmony = crate::harmony::is_harmony_model(&model_id);
@@ -2446,6 +2449,7 @@ impl Runtime {
             request,
             images,
             documents,
+            known_blobs,
         })
     }
 
@@ -2767,6 +2771,7 @@ impl Runtime {
                 request,
                 images,
                 documents,
+                known_blobs,
             } = match prepared {
                 Ok(value) => value,
                 Err(error) => {
@@ -2798,6 +2803,7 @@ impl Runtime {
                 local_generation,
                 images,
                 documents,
+                known_blobs,
                 &tx,
             )
             .await
@@ -2915,6 +2921,7 @@ impl Engine for Runtime {
             mut request,
             images,
             documents,
+            known_blobs,
         } = self.prepare_generation(request, None).await?;
         let mut endpoint = self.backend_endpoint(&backend).await?;
         let tools_active = tool_registry::tools_enabled(
@@ -2930,6 +2937,7 @@ impl Engine for Runtime {
             http: &self.http,
             images,
             documents,
+            known_blobs,
         };
         let client_tools = tool_registry::client_tool_names(&request);
         let mut audio_fallback_attempted = false;
@@ -3172,6 +3180,9 @@ async fn append_tool_round(round: ToolRound<'_, '_>) -> AppendRoundOutcome {
 /// rounds of the same generation.
 fn register_invocation_documents(ctx: &mut ToolContext<'_>, invocation: &tools::ToolInvocation) {
     for media in &invocation.media {
+        if !ctx.known_blobs.contains(&media.sha256) {
+            ctx.known_blobs.push(media.sha256.clone());
+        }
         let name = media.name.as_deref().unwrap_or("document");
         if crate::documents::is_supported_document(&media.mime_type, name)
             && !ctx
@@ -3351,6 +3362,7 @@ async fn stream_tool_rounds(
     local_generation: bool,
     images: Vec<tool_registry::ConversationImage>,
     documents: Vec<tool_registry::ConversationDocument>,
+    known_blobs: Vec<String>,
     tx: &tokio::sync::mpsc::Sender<anyhow::Result<StreamEvent>>,
 ) -> anyhow::Result<()> {
     let model_caps = runtime.model_capabilities(&request.model).await;
@@ -3359,6 +3371,7 @@ async fn stream_tool_rounds(
         http: &runtime.http,
         images,
         documents,
+        known_blobs,
     };
     let mut audio_fallback_attempted = false;
     let mut completion_tokens = 0u64;
@@ -3642,6 +3655,7 @@ mod tests {
             http: &http,
             images: Vec::new(),
             documents: Vec::new(),
+            known_blobs: Vec::new(),
         };
         let sha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_owned();
         let invocation = tools::ToolInvocation {

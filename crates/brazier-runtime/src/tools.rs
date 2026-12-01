@@ -571,7 +571,7 @@ pub async fn execute(
     name: &str,
     arguments: &str,
 ) -> ToolInvocation {
-    execute_with_context(client, None, &[], &[], call_id, name, arguments).await
+    execute_with_context(client, None, &[], &[], &[], call_id, name, arguments).await
 }
 
 pub async fn execute_with_data_dir(
@@ -581,7 +581,7 @@ pub async fn execute_with_data_dir(
     name: &str,
     arguments: &str,
 ) -> ToolInvocation {
-    execute_with_context(client, data_dir, &[], &[], call_id, name, arguments).await
+    execute_with_context(client, data_dir, &[], &[], &[], call_id, name, arguments).await
 }
 
 /// Run a built-in tool with the conversation's images and documents available.
@@ -590,6 +590,7 @@ pub async fn execute_with_context(
     data_dir: Option<&std::path::Path>,
     images: &[crate::tool_registry::ConversationImage],
     documents: &[crate::tool_registry::ConversationDocument],
+    known_blobs: &[String],
     call_id: &str,
     name: &str,
     arguments: &str,
@@ -615,13 +616,13 @@ pub async fn execute_with_context(
             )),
         },
         "generate_image" => match data_dir {
-            Some(dir) => generate_image_tool(dir, &parsed, images).await,
+            Some(dir) => generate_image_tool(dir, &parsed, images, known_blobs).await,
             None => Err(anyhow::anyhow!(
                 "generate_image requires daemon data directory context"
             )),
         },
         "generate_video" => match data_dir {
-            Some(dir) => generate_video_tool(dir, &parsed, images).await,
+            Some(dir) => generate_video_tool(dir, &parsed, images, known_blobs).await,
             None => Err(anyhow::anyhow!(
                 "generate_video requires daemon data directory context"
             )),
@@ -970,6 +971,7 @@ fn resolve_init_image(
     data_dir: &std::path::Path,
     args: &Value,
     images: &[crate::tool_registry::ConversationImage],
+    known_blobs: &[String],
 ) -> anyhow::Result<Option<InitImage>> {
     let Some(requested) = args.get("init_image").and_then(Value::as_str) else {
         return Ok(None);
@@ -984,10 +986,18 @@ fn resolve_init_image(
             .map(|image| image.sha256.clone())
             .context("no image has been shared in this conversation yet")?
     } else {
-        requested
+        let sha256 = requested
             .strip_prefix("brazier_blob:")
             .unwrap_or(requested)
-            .to_owned()
+            .to_ascii_lowercase();
+        // A hash is only a reference to something this conversation already
+        // holds. Any other blob on the host may be someone else's.
+        anyhow::ensure!(
+            images.iter().any(|image| image.sha256 == sha256)
+                || known_blobs.iter().any(|known| *known == sha256),
+            "that image is not in this conversation"
+        );
+        sha256
     };
     let path = crate::blob_store::blob_path(data_dir, &sha256)
         .context("that image is not in this conversation")?;
@@ -999,6 +1009,7 @@ async fn generate_image_tool(
     data_dir: &std::path::Path,
     args: &Value,
     images: &[crate::tool_registry::ConversationImage],
+    known_blobs: &[String],
 ) -> anyhow::Result<ToolOutput> {
     let prompt = args
         .get("prompt")
@@ -1009,7 +1020,7 @@ async fn generate_image_tool(
         .default_image_gen_model
         .clone()
         .context("no default image generation model configured (set one in Generate settings)")?;
-    let init_image = resolve_init_image(data_dir, args, images)?;
+    let init_image = resolve_init_image(data_dir, args, images, known_blobs)?;
     let request = crate::sdcpp::GenerateImageRequest {
         prompt: prompt.to_owned(),
         model_id,
@@ -1070,6 +1081,7 @@ async fn generate_video_tool(
     data_dir: &std::path::Path,
     args: &Value,
     images: &[crate::tool_registry::ConversationImage],
+    known_blobs: &[String],
 ) -> anyhow::Result<ToolOutput> {
     let prompt = args
         .get("prompt")
@@ -1080,7 +1092,7 @@ async fn generate_video_tool(
         .default_video_gen_model
         .clone()
         .context("no default video generation model configured (set one in Generate settings)")?;
-    let init_image = resolve_init_image(data_dir, args, images)?;
+    let init_image = resolve_init_image(data_dir, args, images, known_blobs)?;
     if init_image.is_some() {
         anyhow::ensure!(
             crate::sdcpp::supports_init_image(data_dir, &model_id),
@@ -1677,6 +1689,7 @@ exit 0
             Some(dir.path()),
             &images,
             &[],
+            &[],
             "call-1",
             "generate_video",
             r#"{"prompt":"make it move","init_image":"latest"}"#,
@@ -1707,6 +1720,7 @@ exit 0
             Some(dir.path()),
             &images,
             &[],
+            &[],
             "call-2",
             "generate_video",
             r#"{"prompt":"make it move","init_image":"latest"}"#,
@@ -1728,6 +1742,7 @@ exit 0
             Some(dir.path()),
             &[],
             &[],
+            &[],
             "call-3",
             "generate_video",
             r#"{"prompt":"move","init_image":"latest"}"#,
@@ -1739,6 +1754,38 @@ exit 0
             "{}",
             invocation.output
         );
+    }
+
+    /// A model can be told a hash; only one the conversation holds resolves.
+    #[tokio::test]
+    async fn an_explicit_init_image_must_be_a_blob_of_this_conversation() {
+        let (dir, sha256, _) = setup(true).await;
+        let arguments = format!(r#"{{"prompt":"move","init_image":"brazier_blob:{sha256}"}}"#);
+        let call = |known: Vec<String>| {
+            let (dir, arguments) = (dir.path().to_owned(), arguments.clone());
+            async move {
+                execute_with_context(
+                    &reqwest::Client::new(),
+                    Some(&dir),
+                    &[],
+                    &[],
+                    &known,
+                    "call-4",
+                    "generate_video",
+                    &arguments,
+                )
+                .await
+            }
+        };
+        let refused = call(Vec::new()).await;
+        assert!(refused.is_error);
+        assert!(
+            refused.output.contains("not in this conversation"),
+            "{}",
+            refused.output
+        );
+        let allowed = call(vec![sha256.clone()]).await;
+        assert!(!allowed.is_error, "{}", allowed.output);
     }
 
     fn video_tool_description(defs: &Value) -> String {

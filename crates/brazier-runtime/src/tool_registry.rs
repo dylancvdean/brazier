@@ -16,6 +16,10 @@ pub struct ToolContext<'a> {
     pub images: Vec<ConversationImage>,
     /// Document blobs the model may pass to `doc_read`, oldest first.
     pub documents: Vec<ConversationDocument>,
+    /// Every blob the conversation names or a tool of this turn produced. A
+    /// tool resolves an explicit blob hash only against these, so a model
+    /// cannot be talked into reading a blob the conversation never held.
+    pub known_blobs: Vec<String>,
 }
 
 /// An image the model can refer to when calling a generation tool.
@@ -62,6 +66,41 @@ pub fn conversation_images(
         }
     }
     images
+}
+
+/// Collect every blob a request names: attachment parts, and the
+/// `brazier_blob:<sha256>` form tool results and notices are written in.
+pub fn conversation_blob_ids(request: &crate::types::ChatCompletionRequest) -> Vec<String> {
+    const MARKER: &str = "brazier_blob:";
+    let mut ids = Vec::new();
+    for message in &request.messages {
+        if let serde_json::Value::Array(parts) = &message.content {
+            ids.extend(parts.iter().filter_map(|part| {
+                part.pointer("/brazier_blob/sha256")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_ascii_lowercase)
+            }));
+        }
+        let mut text = message.content.to_string();
+        if let Some(calls) = &message.tool_calls {
+            text.push_str(&calls.to_string());
+        }
+        let mut rest = text.as_str();
+        while let Some(index) = rest.find(MARKER) {
+            rest = &rest[index + MARKER.len()..];
+            let digest: String = rest
+                .chars()
+                .take_while(char::is_ascii_hexdigit)
+                .take(64)
+                .collect();
+            if digest.len() == 64 {
+                ids.push(digest.to_ascii_lowercase());
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// Collect PDF / Office attachments the model can read with `doc_read`.
@@ -383,6 +422,7 @@ async fn execute_unguarded(
             Some(ctx.data_dir),
             &ctx.images,
             &ctx.documents,
+            &ctx.known_blobs,
             call_id,
             &logical,
             arguments,
