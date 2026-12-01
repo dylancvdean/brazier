@@ -63,13 +63,19 @@ export function blobFile(credential: Credential, blob: MediaBlob): Promise<strin
   return pending;
 }
 
-/** Removes the phone's copies of a host's file, in whichever type it was shown. */
+/** Removes the phone's copies of a host's file, in whichever type it was shown, including one still on its way. */
 export function forgetBlobFile(credential: Credential, sha256: string): void {
-  try {
-    for (const entry of directory(credential).list()) {
-      if (entry instanceof File && entry.name.startsWith(`${sha256}.`)) entry.delete();
-    }
-  } catch { /* a cache file; the system clears it eventually */ }
+  const remove = () => {
+    try {
+      for (const entry of directory(credential).list()) {
+        if (entry instanceof File && entry.name.startsWith(`${sha256}.`)) entry.delete();
+      }
+    } catch { /* a cache file; the system clears it eventually */ }
+  };
+  remove();
+  for (const [name, pending] of downloads) {
+    if (name.startsWith(`${hostKey(credential)}/${sha256}.`)) void pending.then(remove, remove);
+  }
 }
 
 export async function saveToPhotos(uri: string): Promise<void> {
