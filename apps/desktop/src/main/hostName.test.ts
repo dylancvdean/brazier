@@ -14,7 +14,7 @@ describe('hostDisplayName', () => {
   })
 
   it('stays within what the daemon accepts as a name', () => {
-    expect(hostDisplayName('a\u0007b')).toBe('ab')
+    expect(hostDisplayName('a\u0007b\u0085c\u007f')).toBe('abc')
     expect([...hostDisplayName('x'.repeat(200))!]).toHaveLength(80)
   })
 })

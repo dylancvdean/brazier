@@ -5,7 +5,7 @@
  */
 export function hostDisplayName(osHostname: string): string | undefined {
   const name = osHostname
-    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/\p{Cc}/gu, '')
     .trim()
     .replace(/\.(local|lan|home|localdomain)$/i, '')
   if (!name || /^localhost$/i.test(name)) return undefined
