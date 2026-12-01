@@ -1286,7 +1286,7 @@ async function pointAgentAtSelection(): Promise<string | null> {
     if (execution !== before) {
       // The host granted no agent scope, so agents moved to this computer.
       // Tell open windows, which otherwise keep treating paths as remote.
-      const summary = summarizeConnectionProfile(profiles.current())
+      const summary = profiles.current()
       for (const window of BrowserWindow.getAllWindows()) {
         if (window === computerSafetyOverlay || window.isDestroyed()) continue
         window.webContents.send('brazier:connection-renamed', summary)
