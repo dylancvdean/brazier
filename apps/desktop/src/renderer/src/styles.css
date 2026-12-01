@@ -9055,3 +9055,44 @@ input[type='range']:focus-visible {
   font-size: 12px;
   line-height: 1.45;
 }
+
+/* Host users (Manage → Connections) and who this device is on a remote. */
+.location-pill-user {
+  flex: none;
+  max-width: 120px;
+  overflow: hidden;
+  padding-left: 7px;
+  border-left: 1px solid #3a3a3a;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.generation-activity.queue-wait .generation-activity-head {
+  flex-wrap: wrap;
+}
+
+.host-user-add,
+.host-user-rename {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.host-user-add {
+  margin-top: 10px;
+}
+
+.host-user-add input,
+.host-user-rename input {
+  flex: 1;
+  min-width: 0;
+  max-width: 320px;
+}
+
+.host-user-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}

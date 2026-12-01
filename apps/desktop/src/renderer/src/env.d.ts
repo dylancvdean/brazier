@@ -3,6 +3,7 @@ import type {
   AgentExecutionState,
   ConnectionProfileStatus,
   ConnectionVerification,
+  HostUser,
   PairingPreview,
   VerifiedPairingOrigin
 } from '../../main/connections'
@@ -57,6 +58,7 @@ type BrazierDaemonInfo = {
     scopes: Array<'inference' | 'management' | 'agent'>
     owner: boolean
   }
+  user?: HostUser
 }
 
 type BrazierConnection = {
