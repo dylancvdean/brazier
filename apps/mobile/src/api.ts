@@ -49,7 +49,14 @@ export const conversationTitle = (title: string) => Array.from(title.replace(/\s
 export type Message = {
   id: string; parent_id: string | null; role: string; content: unknown; status?: string;
   tool_calls?: unknown[] | null; tool_call_id?: string | null;
+  /** The model's reasoning is kept under `reasoning_content`, as the desktop app keeps it. */
+  metadata?: Record<string, unknown> | null;
 };
+/** The reasoning a model wrote before a saved reply, or '' when it wrote none. */
+export function reasoningOf(message: Pick<Message, 'metadata'>): string {
+  const reasoning = message.metadata?.reasoning_content;
+  return typeof reasoning === 'string' ? reasoning.trim() : '';
+}
 export type OpenAiMessage = { role: string; content: string; tool_calls?: unknown[]; tool_call_id?: string };
 export type Tool = { name: string; title: string; description?: string; network: boolean; source?: string; server_name?: string };
 export type ToolCall = {
@@ -58,9 +65,14 @@ export type ToolCall = {
   media?: { sha256: string; mime_type: string; name?: string | null }[];
 };
 /** A message the host produced while running tools; saved so later turns keep the tool results. */
-export type TranscriptMessage = { role: string; content: unknown; tool_calls?: unknown[] | null; tool_call_id?: string | null };
+export type TranscriptMessage = {
+  role: string; content: unknown; tool_calls?: unknown[] | null; tool_call_id?: string | null;
+  reasoning_content?: string | null;
+};
 export type ChatEvents = {
   onToken: (token: string) => void;
+  /** Reasoning the model writes before its answer; never part of the returned reply. */
+  onReasoning?: (text: string) => void;
   onToolCall?: (call: ToolCall) => void;
   onTranscript?: (message: TranscriptMessage) => void;
   /** What is happening before any text arrives: the model loading, or the tool being called. */
@@ -406,7 +418,7 @@ export function toolCallsOf(messages: readonly Message[]): Map<string, ToolCall[
 export async function consumeChatStream(
   body: ReadableStream<Uint8Array>, signal: AbortSignal, events: ChatEvents | ChatEvents['onToken'],
 ): Promise<string> {
-  const { onToken, onToolCall, onTranscript, onStatus, onSaved } = typeof events === 'function' ? { onToken: events } as ChatEvents : events;
+  const { onToken, onReasoning, onToolCall, onTranscript, onStatus, onSaved } = typeof events === 'function' ? { onToken: events } as ChatEvents : events;
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let result = '';
@@ -437,7 +449,7 @@ export async function consumeChatStream(
         }
         const payload = JSON.parse(data) as {
           error?: { message?: string } | string;
-          choices?: { delta?: { content?: string; tool_calls?: { function?: { name?: string } }[] }; finish_reason?: string | null }[];
+          choices?: { delta?: { content?: string; reasoning_content?: string; tool_calls?: { function?: { name?: string } }[] }; finish_reason?: string | null }[];
           brazier?: {
             tool_call?: ToolCall; transcript_message?: TranscriptMessage;
             saved_messages?: Message[];
@@ -467,6 +479,7 @@ export async function consumeChatStream(
         // The host streams a call as the model writes it and runs it afterwards; name it while it runs.
         const calling = choice?.finish_reason ? undefined : choice?.delta?.tool_calls?.find((call) => call.function?.name);
         if (calling) onStatus?.(`Calling ${calling.function!.name}…`);
+        if (choice?.delta?.reasoning_content) onReasoning?.(choice.delta.reasoning_content);
         const token = choice?.delta?.content;
         if (token) {
           result += token;

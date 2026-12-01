@@ -3,7 +3,7 @@ import {
   ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
 } from 'react-native';
 import {
-  chatBranch, chatContext, DaemonError, messageText, toolCallsOf, turnPath,
+  chatBranch, chatContext, DaemonError, messageText, reasoningOf, toolCallsOf, turnPath,
   type Conversation, type Credential, type Message, type Model, type Tool, type ToolCall, type TranscriptMessage,
 } from './api.ts';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
@@ -27,6 +27,23 @@ function ToolCalls({ calls }: { calls: readonly ToolCall[] }) {
       {call.output ? <Text selectable style={styles.mono}>{call.output.slice(0, 4000)}</Text> : null}
     </> : null}
   </Pressable>)}</>;
+}
+
+const reasoningMetadata = (reasoning?: string | null) =>
+  reasoning?.trim() ? { metadata: { reasoning_content: reasoning.trim() } } : {};
+
+/** A model's reasoning, folded to one line until it is opened. */
+function Reasoning({ text, live = false }: { text: string; live?: boolean }) {
+  const styles = useStyles();
+  const [open, setOpen] = useState(false);
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  return <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }}
+    accessibilityLabel={live ? 'Reasoning, in progress' : 'Reasoning'} style={styles.card} onPress={() => setOpen(!open)}>
+    <Text style={styles.listMeta}>{open ? '▾' : '▸'} {live ? 'Reasoning…' : 'Reasoning'}</Text>
+    <Text selectable={open} numberOfLines={open ? undefined : 2} style={[styles.listMeta, { fontStyle: 'italic' }]}>
+      {open ? trimmed : trimmed.replace(/\s+/g, ' ').slice(live ? -160 : 0)}</Text>
+  </Pressable>;
 }
 
 /**
@@ -54,6 +71,7 @@ export function Chat({
   const [showDrawer, setShowDrawer] = useState(false);
   const [draft, setDraft] = useState('');
   const [streamed, setStreamed] = useState('');
+  const [thinking, setThinking] = useState('');
   const [tools, setTools] = useState<Tool[]>([]);
   const [showTools, setShowTools] = useState(false);
   const [running, setRunning] = useState<ToolCall[]>([]);
@@ -321,19 +339,24 @@ export function Chat({
       let hostSaved: Message[] | null = null;
       const transcript: TranscriptMessage[] = [];
       const calls: ToolCall[] = [];
+      // What the model reasoned since its last tool round; saved with the message it led to.
+      let thought = '';
       const answer = await api.chat(model, chatContext(history), turn.signal, {
         onToken: (token) => { setStatus(''); setStreamed((text) => text + token); },
+        onReasoning: (text) => { thought += text; setStatus(''); setThinking(thought); },
         onToolCall: (call) => { calls.push(call); setRunning([...calls]); setStatus(''); },
         onStatus: setStatus,
         onSaved: (stored) => { hostSaved = stored; },
         onTranscript: (message) => {
-          transcript.push(message);
           if (message.role === 'assistant') {
+            transcript.push({ ...message, reasoning_content: message.reasoning_content || thought });
+            thought = '';
+            setThinking('');
             setStreamed('');
             // A device runs the calls itself, one after another; a host names its calls as they stream.
             if (local) setStatus(`Calling ${toolCallsOf([{ ...message, id: '', parent_id: null }]).get('')
               ?.map(({ name }) => name).join(', ') ?? 'a tool'}…`);
-          }
+          } else transcript.push(message);
         },
       }, enabledTools.map(({ name }) => name), saving);
       if (hostSaved) {
@@ -349,13 +372,13 @@ export function Chat({
         const step = await api.createMessage(chat.id, {
           parent_id: parent, role: entry.role, content: entry.content ?? '',
           tool_calls: entry.tool_calls ?? null, tool_call_id: entry.tool_call_id ?? null,
-          ...(entry.role === 'assistant' ? { model } : {}),
+          ...(entry.role === 'assistant' ? { model, ...reasoningMetadata(entry.reasoning_content) } : {}),
         });
         saved.push(step);
         parent = step.id;
       }
       if (answer.trim()) {
-        saved.push(await api.createMessage(chat.id, { parent_id: parent, role: 'assistant', content: answer, model }));
+        saved.push(await api.createMessage(chat.id, { parent_id: parent, role: 'assistant', content: answer, model, ...reasoningMetadata(thought) }));
       }
       const generated = generatedMediaMessage(calls);
       if (generated) saved.push(await api.createMessage(chat.id, { parent_id: saved.at(-1)!.id, ...generated, model }));
@@ -379,6 +402,7 @@ export function Chat({
       if (stopped) setError('Generation stopped. Unfinished replies are not saved.');
       currentTurn.current = null;
       setStreamed('');
+      setThinking('');
       setRunning([]);
       setStatus('');
       setBusy('');
@@ -405,7 +429,7 @@ export function Chat({
       <IconButton glyph="＋" label="New chat" disabled={!!busy} onPress={newChat} />
     </View>
     {error ? <ErrorText message={error} style={{ margin: 10 }} /> : null}
-    {visible.length === 0 && !streamed && !running.length && !queued.length ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
+    {visible.length === 0 && !streamed && !thinking && !running.length && !queued.length ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
       <Text style={styles.brand}>Brazier</Text>
       <Text style={styles.emptyText}>{model ? (local ? 'Replies are generated on this device.' : `Connected to ${hostName}.`)
         : local && !models.length && !busy ? 'Add a model to chat on this device.' : 'Choose a chat model to start.'}</Text>
@@ -418,7 +442,7 @@ export function Chat({
         const calls = savedCalls.get(message.id);
         const media = savedMedia.media.get(message.id);
         if (!media && savedMedia.moved.has(message.id)) return null;
-        const text = messageText(message.content) || (calls || media ? '' : 'Non-text message');
+        const text = messageText(message.content) || (calls || media || reasoningOf(message) ? '' : 'Non-text message');
         if (message.role === 'user') {
           return <View key={message.id} style={{ gap: 6 }}>
             {text ? <View style={styles.userBubble}><Text selectable style={styles.body}>{text}</Text></View> : null}
@@ -426,6 +450,7 @@ export function Chat({
           </View>;
         }
         return <View key={message.id} style={styles.assistant}>
+          <Reasoning text={reasoningOf(message)} />
           {text ? <Markdown text={text} /> : null}
           {calls ? <ToolCalls calls={calls} /> : null}
           {media && credential ? <MediaList credential={credential} blobs={media} /> : null}
@@ -435,7 +460,10 @@ export function Chat({
         <ToolCalls calls={running} />
         {credential ? <MediaList credential={credential} blobs={toolCallMedia(running)} /> : null}
       </View> : null}
-      {streamed ? <View style={styles.assistant}><Markdown text={streamed} /></View> : null}
+      {thinking || streamed ? <View style={styles.assistant}>
+        <Reasoning live={!streamed} text={thinking} />
+        {streamed ? <Markdown text={streamed} /> : null}
+      </View> : null}
       <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
     </ScrollView>}
     {busy ? <Busy inline label={generating && status ? status : busy} /> : null}

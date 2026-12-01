@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { answerDelta, chatTurns, localEngine, toolTurns, type Runtime } from './engine.ts';
+import { answerDelta, chatTurns, reasoningDelta, localEngine, toolTurns, type Runtime } from './engine.ts';
 import { addInstalled, installedFrom, modelId, parseInstalled, removeInstalled, type InstalledModel } from './models.ts';
 
 const model = (id: string, runtime: InstalledModel['runtime']): InstalledModel =>
@@ -114,6 +114,13 @@ test('streamed text leaves out the reasoning of a thinking model', () => {
   assert.equal(answerDelta('', { token: 'Hel', content: 'Hel', reasoning_content: 'hmm' }), 'Hel');
   assert.equal(answerDelta('Hel', { token: 'lo', content: 'Hello' }), 'lo');
   assert.equal(answerDelta('Hello', { token: '', content: 'Hello' }), '');
+});
+
+test('streamed reasoning is only what was added to it', () => {
+  assert.equal(reasoningDelta('', { reasoning_content: 'hmm' }), 'hmm');
+  assert.equal(reasoningDelta('hmm', { reasoning_content: 'hmm, yes' }), ', yes');
+  assert.equal(reasoningDelta('hmm', { reasoning_content: 'hmm' }), '');
+  assert.equal(reasoningDelta('', {}), '');
 });
 
 test('the installed list keeps one entry per model and drops damaged ones', () => {

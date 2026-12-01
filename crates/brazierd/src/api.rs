@@ -8387,6 +8387,7 @@ fn relay_turn(
         };
         let mut transcript = Vec::new();
         let mut answer = String::new();
+        let mut reasoning = String::new();
         let mut media = Vec::new();
         let mut client_tools = false;
         loop {
@@ -8400,10 +8401,15 @@ fn relay_turn(
                     answer.push_str(text);
                     false
                 }
+                Ok(StreamEvent::Reasoning(text)) => {
+                    reasoning.push_str(text);
+                    false
+                }
                 Ok(StreamEvent::TranscriptMessage(message)) => {
-                    // Text written before a tool round is kept with that round.
+                    // Text and reasoning written before a tool round are kept with that round.
                     if message.role == "assistant" {
                         answer.clear();
+                        reasoning.clear();
                     }
                     transcript.push(message.clone());
                     false
@@ -8428,7 +8434,7 @@ fn relay_turn(
             if ended {
                 // A turn that hands tool calls back to the client is not complete.
                 if !client_tools {
-                    match save_turn(&turn, transcript, answer, media).await {
+                    match save_turn(&turn, transcript, answer, reasoning, media).await {
                         Ok(saved) => {
                             *saved_turn
                                 .lock()
@@ -8458,8 +8464,16 @@ async fn save_turn(
     turn: &PersistedTurn,
     transcript: Vec<OpenAiMessage>,
     answer: String,
+    reasoning: String,
     media: Vec<(String, brazier_runtime::tools::ToolMedia)>,
 ) -> anyhow::Result<Vec<Value>> {
+    // Kept where the desktop app keeps it, so every client shows the same reasoning.
+    let reasoning_metadata = |reasoning: Option<&str>| {
+        reasoning
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| json!({ "reasoning_content": text }))
+    };
     let mut saved = Vec::new();
     let mut parent = turn.parent_id.clone();
     let mut drafts = Vec::new();
@@ -8486,7 +8500,9 @@ async fn save_turn(
             source: None,
             correlation_id: None,
             status: None,
-            metadata: None,
+            metadata: assistant
+                .then(|| reasoning_metadata(message.reasoning_content.as_deref()))
+                .flatten(),
         });
     }
     if !answer.trim().is_empty() {
@@ -8500,7 +8516,7 @@ async fn save_turn(
             source: None,
             correlation_id: None,
             status: None,
-            metadata: None,
+            metadata: reasoning_metadata(Some(&reasoning)),
         });
     }
     let mut seen = std::collections::HashSet::new();
@@ -11004,6 +11020,9 @@ mod tests {
         let (tx, source) = mpsc::channel(8);
         let saved = slot();
         let mut relayed = relay_turn(source, Some(turn(&stored[3].id)), Arc::clone(&saved));
+        tx.send(Ok(StreamEvent::Reasoning("Asked twice.".to_owned())))
+            .await
+            .unwrap();
         tx.send(Ok(StreamEvent::Content("Again.".to_owned())))
             .await
             .unwrap();
@@ -11020,6 +11039,10 @@ mod tests {
             .expect("reported to the client");
         assert_eq!(reported.as_array().unwrap().len(), 1);
         assert_eq!(reported[0]["content"], "Again.");
+        assert_eq!(
+            reported[0]["metadata"]["reasoning_content"], "Asked twice.",
+            "the reasoning is saved where the desktop app saves it"
+        );
 
         // A turn that is stopped saves nothing.
         let (tx, source) = mpsc::channel(8);

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { encodePairingInvite, parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
   chatBranch, chatContext, toolCallsOf, claimInvite, consumeChatStream, daemonClient, DaemonError,
-  pairingOrigin, parseCredential, previewInvite,
+  pairingOrigin, parseCredential, previewInvite, reasoningOf,
 } from './api.ts';
 
 const origin = 'https://brazier.example';
@@ -408,4 +408,25 @@ test('a host too old to save turns is treated as not running one', async () => {
   const client = daemonClient(async () => new Response('', { status: 404 }), credential);
   assert.equal(await client.turnActive('c1'), false);
   assert.equal(await client.turnState('c1'), 'unsupported');
+});
+
+test('reasoning is reported apart from the reply and read back from a saved message', async () => {
+  const frames = [
+    { choices: [{ delta: { reasoning_content: 'Two plus ' } }] },
+    { choices: [{ delta: { reasoning_content: 'two.' } }] },
+    { choices: [{ delta: { content: 'Four.' } }] },
+  ].map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('') + 'data: [DONE]\n\n';
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode(frames)); controller.close(); },
+  });
+  let reasoning = '';
+  const answer = await consumeChatStream(stream, new AbortController().signal, {
+    onToken: () => undefined, onReasoning: (text) => { reasoning += text; },
+  });
+  assert.equal(answer, 'Four.');
+  assert.equal(reasoning, 'Two plus two.');
+  const saved = { metadata: { reasoning_content: ' Two plus two. ' } };
+  assert.equal(reasoningOf(saved), 'Two plus two.');
+  assert.equal(reasoningOf({ metadata: null }), '');
+  assert.equal(reasoningOf({ metadata: { reasoning_content: 4 } }), '');
 });
