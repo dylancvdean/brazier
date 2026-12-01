@@ -1,3 +1,4 @@
+import { withReconnect } from './reconnect.ts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
@@ -134,7 +135,12 @@ export function Chat({
    */
   async function follow(chat: Conversation, known: number): Promise<boolean> {
     if (!api.turnActive) return false;
-    let active = await api.turnActive(chat.id);
+    // Asked again when the host cannot be reached: this is often called just as the connection broke.
+    let active = await withReconnect({
+      attempt: () => api.turnActive!(chat.id),
+      transient: (cause) => !(cause instanceof DaemonError) || cause.status === undefined,
+      wanted: () => mounted.current && shownChat.current?.id === chat.id,
+    });
     if (active) {
       hostTurn.current = chat;
       setBusy('Generating…');
