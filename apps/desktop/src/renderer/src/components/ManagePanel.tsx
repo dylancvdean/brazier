@@ -587,6 +587,29 @@ export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
         aria-label="Manage"
         tabIndex={-1}
         onMouseDown={(event) => event.stopPropagation()}
+        onKeyDown={(event) => {
+          // Tab stays inside the dialog while it is open.
+          if (event.key !== 'Tab' || !panelRef.current) return
+          const stops = [
+            ...panelRef.current.querySelectorAll<HTMLElement>(
+              'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])'
+            )
+          ].filter((element) => element.getClientRects().length > 0)
+          const first = stops[0]
+          const last = stops[stops.length - 1]
+          if (!first || !last) {
+            event.preventDefault()
+            return
+          }
+          const current = document.activeElement
+          if (event.shiftKey && (current === first || current === panelRef.current)) {
+            event.preventDefault()
+            last.focus()
+          } else if (!event.shiftKey && current === last) {
+            event.preventDefault()
+            first.focus()
+          }
+        }}
       >
         <header className="manage-header">
           <span className="manage-header-title">Manage</span>
