@@ -65,6 +65,8 @@ export function Chat({
   const enabledTools = offeredTools.filter(({ name }) => !disabledTools.includes(name));
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  // While the host is being asked whether it is still writing a reply, a conversation is not yet called unanswered.
+  const [checking, setChecking] = useState(false);
   const currentTurn = useRef<AbortController | null>(null);
   // Messages sent while something else is running; they go out in order, one turn each.
   const [queued, setQueued] = useState<string[]>([]);
@@ -136,11 +138,12 @@ export function Chat({
   async function follow(chat: Conversation, known: number): Promise<boolean> {
     if (!api.turnActive) return false;
     // Asked again when the host cannot be reached: this is often called just as the connection broke.
+    setChecking(true);
     let active = await withReconnect({
       attempt: () => api.turnActive!(chat.id),
       transient: (cause) => !(cause instanceof DaemonError) || cause.status === undefined,
       wanted: () => mounted.current && shownChat.current?.id === chat.id,
-    });
+    }).finally(() => setChecking(false));
     if (active) {
       hostTurn.current = chat;
       setBusy('Generating…');
@@ -296,8 +299,10 @@ export function Chat({
     void send(queued[0]);
   }, [busy, model, queued]);
 
-  async function send(prompt: string) {
+  /** `prompt` null answers the message already at the end of the conversation, which was sent but never replied to. */
+  async function send(prompt: string | null) {
     if (!model || busy || currentTurn.current) return;
+    if (prompt === null && (!selected || messages.at(-1)?.role !== 'user')) return;
     const turn = new AbortController();
     currentTurn.current = turn;
     setBusy('Generating…');
@@ -309,14 +314,15 @@ export function Chat({
     let opened = selected;
     let known = messages.length;
     try {
-      const chat = opened = selected ?? await api.createConversation(prompt);
+      const chat = opened = selected ?? await api.createConversation(prompt!);
       if (!selected) {
         setSelected(chat);
         shownChat.current = chat;
         setConversations((previous) => [chat, ...previous]);
       }
       if (turn.signal.aborted) return;
-      const { user, history } = await api.appendUserMessage(chat.id, selected ? messages : [], prompt);
+      const { user, history } = prompt === null ? { user: messages.at(-1)!, history: messages }
+        : await api.appendUserMessage(chat.id, selected ? messages : [], prompt);
       stored = true;
       setMessages(history);
       known = history.length;
@@ -381,7 +387,7 @@ export function Chat({
       detached.current = false;
       const stopped = turn.signal.aborted && !answered;
       // A turn that failed or was stopped does not carry on with the queue: what was not sent goes back to the composer.
-      if (!stored || failed || stopped) unsend(stored ? [] : [prompt]);
+      if (!stored || failed || stopped) unsend(stored || prompt === null ? [] : [prompt]);
       if (stopped) setError('Generation stopped. Unfinished replies are not saved.');
       currentTurn.current = null;
       setStreamed('');
@@ -391,6 +397,9 @@ export function Chat({
     }
   }
 
+  // A reply that never arrived (the app was closed, the turn failed or was stopped) leaves the conversation ending
+  // in the user's message. Answering it again must not send that message twice.
+  const unanswered = !!selected && !busy && !checking && !queued.length && messages.at(-1)?.role === 'user';
   const modelName = (id: string) => models.find((entry) => entry.id === id)?.name ?? id;
   const visible = messages.filter(({ role }) => role === 'user' || role === 'assistant');
   const savedCalls = useMemo(() => toolCallsOf(messages), [messages]);
@@ -442,6 +451,10 @@ export function Chat({
         {credential ? <MediaList credential={credential} blobs={toolCallMedia(running)} /> : null}
       </View> : null}
       {streamed ? <View style={styles.assistant}><Markdown text={streamed} /></View> : null}
+      {unanswered ? <View style={{ gap: 6, alignItems: 'flex-start' }}>
+        <Text style={styles.listMeta}>This message has no reply.</Text>
+        <Action label="Retry" quiet disabled={!model} onPress={() => void send(null)} />
+      </View> : null}
       <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
     </ScrollView>}
     {busy ? <Busy inline label={generating && status ? status : busy} /> : null}
