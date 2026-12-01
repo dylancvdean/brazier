@@ -3,8 +3,8 @@ import test from 'node:test';
 import type { DownloadJob } from './api.ts';
 import {
   bundleBytes, capabilityTags, defaultDiscoverEngine, deleteWarning, discoverEngines, engineLabel, fit, groupQuants,
-  isExternalModel, isModelJob, jobIsOpen, jobPercent, jobStatus, jobTitle, libraryDiskBytes, managementNotice, modelEngine,
-  modelLibraryKey, modelName, repoCards, resolveBundle, selectLibrary, setupRequest, variantChoices,
+  heldJobs, isExternalModel, isModelJob, jobIsOpen, jobPercent, jobStatus, jobTitle, libraryDiskBytes, managementNotice, modelEngine,
+  modelLibraryKey, modelName, repoCards, resolveBundle, selectLibrary, setupRequest, variantChoices, variantInstalled,
   type Bundle, type HostModel, type RepoRecommendation,
 } from './hostModels.ts';
 
@@ -63,6 +63,7 @@ test('deleting says what leaves the disk', () => {
   assert.match(deleteWarning(model('gguf-ext:0:x.gguf'), 'Studio'), /Brazier did not download it/);
   assert.match(deleteWarning(model('gguf:a/b/c.gguf'), 'Studio'), /Studio’s disk, with all its shards/);
   assert.match(deleteWarning(model('sdcpp-video:wan'), 'Studio'), /folder/);
+  assert.match(deleteWarning(model('mlx-ext:0:org/model'), 'Studio'), /whole folder.*anything else kept in it.*did not download/);
 });
 
 test('a split GGUF is one choice, downloaded first shard first', () => {
@@ -96,7 +97,7 @@ test('MLX is offered on Apple silicon hosts only', () => {
   assert.equal(defaultDiscoverEngine({ os: 'linux', architecture: 'x86_64' }), 'llama.cpp');
   assert.equal(defaultDiscoverEngine(null), 'llama.cpp');
   assert.ok(discoverEngines(mac).some(({ id }) => id === 'mlx-vlm'));
-  assert.deepEqual(discoverEngines(null).map(({ id }) => id), ['llama.cpp', 'whisper.cpp', 'stable-diffusion.cpp']);
+  assert.deepEqual(discoverEngines(null).map(({ id }) => id), ['llama.cpp', 'stable-diffusion.cpp']);
 });
 
 const job = (rest: Partial<DownloadJob>): DownloadJob => ({
@@ -176,6 +177,23 @@ test('a chosen size changes the files, and the model it installs as', () => {
   assert.deepEqual(variantChoices(bundle, 'Q4'), { 0: 'Q4' });
   assert.deepEqual(variantChoices(bundle, null), {});
   assert.deepEqual(variantChoices(bundle, 'Q2'), {});
+});
+
+test('a recommended size counts as installed only when that size is', () => {
+  const q4 = { ...resolveBundle(bundle, { 0: 'Q4' }), installed: true };
+  assert.ok(!variantInstalled([{ ...bundle, installed: true }], { ...bundle, installed: true }, { 0: 'Q4' }));
+  assert.ok(variantInstalled([bundle, q4], bundle, { 0: 'Q4' }));
+  assert.ok(variantInstalled([], { ...bundle, installed: true }, {}));
+  assert.ok(!variantInstalled([q4], bundle, {}));
+});
+
+test('downloads of an unfinished install are held in the queue', () => {
+  assert.deepEqual([...heldJobs([
+    { id: 'a', status: 'running', steps: [{ job_id: 'one' }, { job_id: null }, {}] },
+    { id: 'b', status: 'paused', steps: [{ job_id: 'two' }] },
+    { id: 'c', status: 'completed', steps: [{ job_id: 'three' }] },
+    { id: 'd', status: 'failed', steps: [{ job_id: 'four' }] },
+  ])], ['one', 'two']);
 });
 
 test('a phone without host management is told how to get it', () => {

@@ -57,6 +57,18 @@ export type SetupRequest = {
   works: { kind: 'gguf'; repo_id: string; filename: string; revision: string; engine: 'llama.cpp' }[];
 };
 
+/** A recommended install the host is carrying out: its downloads, then a runtime build when it needs one. */
+export type Setup = { id: string; status: string; error?: string | null; steps: { job_id?: string | null }[] };
+export const setupIsOpen = (setup: Setup) => ['pending', 'running', 'paused'].includes(setup.status);
+
+/**
+ * The downloads an unfinished install still counts on. The host reads a step's progress from its queue row, so
+ * removing the row would leave the install waiting for ever.
+ */
+export function heldJobs(setups: readonly Setup[]): Set<string> {
+  return new Set(setups.filter(setupIsOpen).flatMap((setup) => setup.steps.flatMap(({ job_id }) => job_id ? [job_id] : [])));
+}
+
 export type BundleVariant = {
   label: string; path: string; repo_id?: string | null; flag?: string | null; in_place?: boolean;
   approx_bytes?: number | null; note?: string | null;
@@ -79,7 +91,6 @@ export const DISCOVER_ENGINES = [
   { id: 'llama.cpp', label: 'GGUF', blurb: 'GGUF chat models for llama.cpp' },
   { id: 'mlx-lm', label: 'MLX · text', blurb: 'MLX chat models for Apple silicon' },
   { id: 'mlx-vlm', label: 'MLX · vision', blurb: 'MLX vision models for Apple silicon' },
-  { id: 'whisper.cpp', label: 'Speech to text', blurb: 'Whisper speech-to-text weights for whisper.cpp' },
   { id: 'stable-diffusion.cpp', label: 'Images and video', blurb: 'Image and video models for stable-diffusion.cpp' },
 ] as const;
 export type DiscoverEngine = typeof DISCOVER_ENGINES[number]['id'];
@@ -187,6 +198,10 @@ export function capabilityTags(model: HostModel): string[] {
 
 /** What deleting a model takes from the host's disk. */
 export function deleteWarning(model: HostModel, hostName: string): string {
+  // An MLX model is a folder, and everything in it goes.
+  if (/^mlx(?:-vlm)?-ext:/.test(model.id)) {
+    return `This deletes the model\u2019s whole folder from ${hostName}\u2019s disk, with anything else kept in it. Brazier did not download it.`;
+  }
   if (isExternalModel(model)) return `This deletes the file from ${hostName}\u2019s disk. Brazier did not download it.`;
   if (model.id.startsWith('gguf:')) return `This deletes the model from ${hostName}\u2019s disk, with all its shards and an orphaned projector.`;
   if (/^(?:mlx|mlx-vlm|streaming-asr|sdcpp-image|sdcpp-video|personaplex):/.test(model.id)) {
@@ -318,6 +333,12 @@ export function variantChoices(bundle: Bundle, variant: string | null | undefine
   if (!variant) return {};
   return Object.fromEntries(bundle.components.flatMap((component, index) =>
     component.variants?.some(({ label }) => label === variant) ? [[index, variant]] : []));
+}
+
+/** Whether the size a recommendation names is already on the host. Another size installed is a different model. */
+export function variantInstalled(bundles: readonly Bundle[], bundle: Bundle, choices: Readonly<Record<number, string>>): boolean {
+  const wanted = resolveBundle(bundle, choices).id;
+  return wanted === bundle.id ? bundle.installed : bundles.some((entry) => entry.id === wanted && entry.installed);
 }
 
 export const bundleBytes = (bundle: Bundle) =>

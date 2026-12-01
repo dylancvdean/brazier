@@ -4,9 +4,9 @@ import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
 import { type daemonClient, DaemonError, UnreachableError, type DownloadJob } from './api.ts';
 import {
   bundleBytes, capabilityTags, CATEGORY_BLURBS, CATEGORY_LABELS, defaultDiscoverEngine, deleteWarning, discoverEngines,
-  engineLabel, fit, FIT_LABELS, groupQuants, isExternalModel, isModelJob, isRemoteModel, jobIsOpen, jobPercent, jobStatus,
+  engineLabel, fit, FIT_LABELS, groupQuants, heldJobs, isExternalModel, isModelJob, isRemoteModel, jobIsOpen, jobPercent, jobStatus,
   jobTitle, LIBRARY_SORTS, libraryDiskBytes, managementNotice, modelEngine, modelName, repoCards, resolveBundle,
-  selectLibrary, setupRequest, variantChoices, type Bundle, type BundleRecommendation, type DiscoverEngine,
+  selectLibrary, setupIsOpen, setupRequest, variantChoices, variantInstalled, type Bundle, type BundleRecommendation, type DiscoverEngine,
   type HostHardware, type HostModel, type HubFiles, type HubModel, type LibrarySort, type ModelSettings as SavedSettings,
   type ModelTrust, type Quant, type Recommendations, type RepoCard, type TokenStatus,
 } from './hostModels.ts';
@@ -44,6 +44,9 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
   const [settings, setSettings] = useState<SavedSettings | null>(null);
   const [defaults, setDefaults] = useState<(HostDefaults & { hardware: HostHardware }) | null>(null);
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
+  // Downloads that an unfinished recommended install still reads its progress from.
+  const [held, setHeld] = useState<Set<string>>(new Set());
+  const setupsOpen = useRef(true);
   const [configuring, setConfiguring] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<LibrarySort>('largest');
@@ -111,6 +114,14 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
           const next = (await client.downloadJobs()).filter(isModelJob);
           if (!active) return;
           setJobs(next);
+          // The host moves a recommended install on only when its installs are listed, so they are listed
+          // for as long as one is unfinished.
+          if (setupsOpen.current) {
+            const setups = await client.setups();
+            if (!active) return;
+            setupsOpen.current = setups.some(setupIsOpen);
+            setHeld(heldJobs(setups));
+          }
           const done = new Set(next.filter((job) => job.status === 'completed').map((job) => job.id));
           // A download that finished since the last look put a model in the library.
           if (completed && [...done].some((id) => !completed!.has(id))) {
@@ -241,7 +252,11 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
       ].filter(Boolean).join(' · ')}</Text>
       {canManage ? <View style={styles.row}>
         <Action label={configured ? `Configured · ${configured}` : 'Configure'} quiet disabled={busy !== null}
-          onPress={() => setConfiguring(model.id)} />
+          // The saved settings are read again first: the desktop app may have changed them since this list was loaded.
+          onPress={() => void run(`configure:${model.id}`, async () => {
+            setSettings(await client!.modelSettings());
+            setConfiguring(model.id);
+          })} />
         {isRemoteModel(model) ? null
           : <Action label={busy === model.id ? 'Deleting…' : 'Delete'} quiet danger disabled={busy !== null} onPress={() => removeModel(model)} />}
       </View> : null}
@@ -289,7 +304,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
           onPress={() => void run(id, async () => { await client!.resumeDownload(job.id); await refreshJobs(); })} /> : null}
         {active ? <Action label="Cancel" quiet danger disabled={busy === id}
           onPress={() => void run(id, async () => { await client!.cancelDownload(job.id); await refreshJobs(); })} />
-          : <Action label="Dismiss" quiet disabled={busy === id}
+          : held.has(job.id) ? null : <Action label="Dismiss" quiet disabled={busy === id}
             onPress={() => void run(id, async () => { await client!.dismissDownload(job.id); await refreshJobs(); })} />}
       </View>
     </View>;
@@ -299,7 +314,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
     <Text accessibilityRole="header" style={[styles.body, { fontWeight: '600' }]}>
       Download queue{openJobs.length ? ` · ${openJobs.length} in progress` : ''}</Text>
     {[...openJobs, ...settledJobs].map(jobCard)}
-    {settledJobs.length > 1 ? <Action label="Clear finished" quiet disabled={busy !== null}
+    {settledJobs.length > 1 && !held.size ? <Action label="Clear finished" quiet disabled={busy !== null}
       onPress={() => void run('clear', async () => { await client!.clearFinishedDownloads(); await refreshJobs(); })} /> : null}
   </View> : null;
 
@@ -324,7 +339,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
       {entry.runtime_build ? <Text style={styles.listMeta}>Builds {entry.runtime_build.label} automatically.</Text> : null}
       {tokenNote(entry.gated)}
       <Action label={busy === id ? 'Starting…' : installed ? 'Install again' : 'Install'} quiet={installed} disabled={busy !== null || !!entry.unresolved || !request.works.length || (entry.gated && tokenMissing)}
-        onPress={() => void run(id, async () => { await client!.startSetup(request); await refreshJobs(); }, queued(entry.label))} />
+        onPress={() => void run(id, async () => { await client!.startSetup(request); setupsOpen.current = true; await refreshJobs(); }, queued(entry.label))} />
     </View>;
   }
 
@@ -373,9 +388,11 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         {parts.map((part) => {
           const id = `rec:${category}:${part.bundle_id}`;
           const bundle = bundles?.find((candidate) => candidate.id === part.bundle_id);
-          return <Action key={id} label={bundle?.installed ? `${part.role || 'Model'} installed` : parts.length > 1 ? `Install ${part.role}` : 'Install'}
-            disabled={busy !== null || !!entry.unresolved || !bundle || bundle.installed || (entry.gated && tokenMissing)}
-            onPress={() => startBundle(bundle!, variantChoices(bundle!, part.variant ?? entry.variant), id)} />;
+          const picked = bundle ? variantChoices(bundle, part.variant ?? entry.variant) : {};
+          const installed = !!bundle && variantInstalled(bundles ?? [], bundle, picked);
+          return <Action key={id} label={installed ? `${part.role || 'Model'} installed` : parts.length > 1 ? `Install ${part.role}` : 'Install'}
+            disabled={busy !== null || !!entry.unresolved || !bundle || installed || (entry.gated && tokenMissing)}
+            onPress={() => startBundle(bundle!, picked, id)} />;
         })}
       </View>
     </View>;
@@ -418,7 +435,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
       const entry = recommendations.categories[category];
       return entry ? bundleRecommendation(category, entry) : null;
     })}
-    <Text style={styles.listMeta}>Voice models are set up from the desktop app.</Text>
+    <Text style={styles.listMeta}>Voice and speech-to-text models are set up from the desktop app.</Text>
     {tokenCard}
   </>;
 
@@ -427,7 +444,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
     setExpanded(repo.id);
     if (opened[repo.id] && !('loading' in opened[repo.id])) return;
     setOpened((current) => ({ ...current, [repo.id]: { loading: true } }));
-    const files = engine === 'llama.cpp' || engine === 'whisper.cpp' ? client!.hubFiles(repo.id) : Promise.resolve(null);
+    const files = engine === 'llama.cpp' ? client!.hubFiles(repo.id) : Promise.resolve(null);
     Promise.all([files, client!.modelTrust(repo.id)]).then(([list, trust]) => {
       setOpened((current) => ({ ...current, [repo.id]: { files: list, trust } }));
     }, (cause: unknown) => {
@@ -471,7 +488,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         quiet={installed} disabled={busy !== null}
         onPress={() => download(repo.id, trust, id, quant.name, async () => {
           for (const file of quant.files) {
-            await client!.queueModelDownload(repo.id, file.path, engine === 'whisper.cpp' ? 'whisper.cpp' : 'llama.cpp');
+            await client!.queueModelDownload(repo.id, file.path, 'llama.cpp');
           }
         })} />
     </View>;
@@ -492,7 +509,7 @@ export function HostModels({ client, scopes, hostName, blocked, onChanged, onUna
         {state.trust.license ? <Text style={styles.listMeta}>License: {state.trust.license}</Text> : null}
         {state.files ? (state.files.data.length
           ? groupQuants(state.files.data).map((quant) => quantRow(repo, state.trust, quant, state.files!.preferred_filename))
-          : <Text style={styles.listMeta}>No {engine === 'whisper.cpp' ? 'Whisper' : 'GGUF'} files found in this repo.</Text>)
+          : <Text style={styles.listMeta}>No GGUF files found in this repo.</Text>)
           : <>
             <Text style={styles.body}>Full MLX snapshot</Text>
             <Action label={busy === `get:${repo.id}` ? 'Queuing…' : 'Download'} disabled={busy !== null}

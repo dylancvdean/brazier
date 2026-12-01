@@ -1,7 +1,7 @@
 import { isCertificateSha256, normalizeShareableOrigin, PAIRING_SCOPES, type PairingScope } from '../../../packages/pairing/src/invite.ts';
 import type {
   Bundle, ChatTemplate, DraftOptions, HostHardware, HostModel, HubFiles, HubModel, ModelSettings, ModelTrust, Recommendations,
-  SetupRequest, TokenStatus,
+  Setup, SetupRequest, TokenStatus,
 } from './hostModels.ts';
 import { recallMemories, type Memory, type MemoryPreference } from './memories.ts';
 import type { Adapter, HostDefaults, ModelProfile } from './modelSettings.ts';
@@ -384,6 +384,10 @@ export function daemonClient(fetch: Request, credential: Credential) {
     clearFinishedDownloads: () => json('/api/v1/models/downloads/finished', { method: 'DELETE' }),
     recommendations: () => json<Recommendations>('/api/v1/recommendations'),
     startSetup: (setup: SetupRequest) => json('/api/v1/recommendations/setups', post(setup)),
+    /** Listing the installs is also what makes the host move each one on: finish it, or start its runtime build. */
+    async setups(): Promise<Setup[]> {
+      return (await json<{ data: Setup[] }>('/api/v1/recommendations/setups')).data;
+    },
     async bundles(): Promise<Bundle[]> {
       return (await json<{ data: Bundle[] }>('/api/v1/models/sdcpp/catalog')).data;
     },
