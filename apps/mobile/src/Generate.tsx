@@ -11,7 +11,7 @@ import {
 } from './media.ts';
 import { MediaView } from './Media.tsx';
 import { useTheme } from './theme.ts';
-import { Action, dragDismiss, errorText, IconButton, KeyboardScreen, Sheet, useStyles } from './ui.tsx';
+import { Action, barTextScale, dragDismiss, errorText, IconButton, KeyboardScreen, Sheet, useStyles } from './ui.tsx';
 
 const blank = (modality: Modality): GenerateForm => ({
   modality, modelId: '', prompt: '', negative: '', steps: '', seed: '', frames: '',
@@ -254,7 +254,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   return <KeyboardScreen>
     <View style={styles.topBar}>
       <IconButton glyph="‹" label="Back to chat" onPress={onClose} />
-      <Text numberOfLines={1} style={styles.topTitle}>Generate</Text>
+      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Generate</Text>
       <Pressable accessibilityRole="button" accessibilityLabel="Choose generation model" disabled={running}
         style={[styles.chip, running && styles.disabled]} onPress={() => setShowModels(true)}>
         <Text numberOfLines={1} style={styles.chipText}>{form.modelId ? label(form.modelId) : 'Choose model'} ▾</Text>

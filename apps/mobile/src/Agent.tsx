@@ -15,6 +15,7 @@ import { daemonClient, DaemonError, type Credential, type Model } from './api.ts
 import { Markdown } from './Markdown.tsx';
 import { useTheme } from './theme.ts';
 import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Queued, Sheet, useStyles } from './ui.tsx';
+import { runStatusLabel } from './errors.ts';
 
 type Draft = { model: string; workspace: string; mode: AgentPermissionMode; tools: string[] | null };
 
@@ -356,6 +357,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   const status = busy || view.progress || (view.running
     ? view.approvals.length ? 'Waiting for your approval…' : 'Working…' : '');
   const blank = rows.length === 0 && !view.running && !queued.length;
+  const modelName = (id: string) => models.find((entry) => entry.id === id)?.name ?? id;
   const chip = (label: string, hint: string, target: NonNullable<typeof sheet>) =>
     <Pressable accessibilityRole="button" accessibilityLabel={hint} disabled={locked}
       hitSlop={6} style={[styles.chip, locked && styles.disabled]} onPress={() => { setFolder(workspace); setSheet(target); }}>
@@ -370,7 +372,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
         void api.sessions().then(setSessions).catch(() => undefined);
       }} />
       <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{active?.title ?? 'New task'}</Text>
-      {chip(model || 'Choose model', 'Choose model', 'models')}
+      {chip(modelName(model) || 'Choose model', 'Choose model', 'models')}
       <IconButton glyph="＋" label="New task" disabled={locked} onPress={newTask} />
     </View>
     <View style={[styles.row, { paddingHorizontal: 10, paddingVertical: 8 }]}>
@@ -427,7 +429,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
         {models.map(({ id }) => <Pressable key={id} accessibilityRole="button"
           style={[styles.listItem, id === model && styles.listItemOn]} onPress={() => void chooseModel(id)}>
           <Text style={styles.check}>{id === model ? '✓' : ''}</Text>
-          <Text style={styles.listText}>{id}</Text>
+          <Text style={styles.listText}>{modelName(id)}</Text>
         </Pressable>)}
         <View style={{ padding: 18 }}><Action label="Refresh" quiet disabled={!!busy} onPress={() => void refresh()} /></View>
       </ScrollView>
@@ -503,7 +505,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
               <View style={styles.flex}>
                 <Text numberOfLines={1} style={styles.listText}>{session.title}</Text>
                 <Text numberOfLines={1} style={styles.listMeta}>
-                  {session.workspace_path ? folderName(session.workspace_path) : 'No folder'} · {session.id === active?.id && !view.running && view.summary ? 'completed' : session.last_run_status}</Text>
+                  {session.workspace_path ? folderName(session.workspace_path) : 'No folder'} · {session.id === active?.id && !view.running && view.summary ? 'Completed' : runStatusLabel(session.last_run_status)}</Text>
               </View>
               <IconButton glyph="✕" label={`Delete ${session.title}`} disabled={locked} onPress={() => removeSession(session)} />
             </Pressable>)}

@@ -17,7 +17,7 @@ import {
   type SearchFormat, type SearchPage, type SearchRequest, type SearchResult, type SearchSort,
 } from './local/search.ts';
 import { useTheme } from './theme.ts';
-import { Action, dragDismiss, errorText, IconButton, useStyles } from './ui.tsx';
+import { Action, barTextScale, dragDismiss, errorText, IconButton, useStyles } from './ui.tsx';
 
 const runtimeNames: Record<RuntimeId, string> = { 'llama.cpp': 'llama.cpp', mlx: 'MLX', apple: 'Apple Intelligence', 'sd.cpp': 'stable-diffusion.cpp · images',
 };
@@ -286,7 +286,7 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
   return <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.container}>
     <View style={styles.topBar}>
       <IconButton glyph="‹" label="Back" onPress={onClose} />
-      <Text style={styles.topTitle}>Models on this device</Text>
+      <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>Models on this device</Text>
     </View>
     <ScrollView ref={scroll} contentContainerStyle={[styles.panel, keyboard > 0 && { paddingBottom: keyboard }]} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}

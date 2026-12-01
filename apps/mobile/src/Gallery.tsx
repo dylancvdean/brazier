@@ -4,7 +4,7 @@ import { historyDays, searchHistory, whenLabel, type HistoryFilter } from './his
 import { entryDetails, type HistoryEntry } from './media.ts';
 import { MediaThumb, MediaView, type MediaSource } from './Media.tsx';
 import { useTheme } from './theme.ts';
-import { Action, errorText, IconButton, Screen, useStyles } from './ui.tsx';
+import { Action, barTextScale, errorText, IconButton, Screen, useStyles } from './ui.tsx';
 
 const page = 24;
 const columns = 3;
@@ -101,7 +101,7 @@ export function Gallery({ source, history, label, emptyText, reuseDisabled, onRe
       <Screen>
         <View style={styles.topBar}>
           <IconButton glyph="✕" label="Close" onPress={() => setOpenId(null)} />
-          <Text numberOfLines={1} style={styles.topTitle}>{index + 1} of {found.length}</Text>
+          <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{index + 1} of {found.length}</Text>
           <IconButton glyph="‹" label="Newer" disabled={index <= 0} onPress={() => show(found[index - 1])} />
           <IconButton glyph="›" label="Older" disabled={index >= found.length - 1} onPress={() => show(found[index + 1])} />
         </View>

@@ -5,6 +5,7 @@ import {
   groupAgentSessionsByDirectory,
   type AgentSidebarControls
 } from './AgentMode'
+import { runStatusLabel } from '../errorText'
 
 const RUNTIME_LABELS: Record<string, string> = {
   simple: 'Simple',
@@ -103,8 +104,8 @@ export function AgentSessionSidebar({ controls }: Props): React.JSX.Element {
                     <span>
                       {runtimeLabel(entry.runtime_id)} ·{' '}
                       {worktree
-                        ? `Worktree · ${worktree.branch} · ${entry.last_run_status ?? '—'}`
-                        : entry.last_run_status ?? '—'}
+                        ? `Worktree · ${worktree.branch} · ${runStatusLabel(entry.last_run_status)}`
+                        : runStatusLabel(entry.last_run_status)}
                     </span>
                   </button>
                   <button

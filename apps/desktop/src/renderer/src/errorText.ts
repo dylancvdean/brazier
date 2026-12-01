@@ -35,3 +35,19 @@ function sentence(message: string): string {
   const start = /^[a-z][a-z’']*$/.test(first) ? message[0].toUpperCase() + message.slice(1) : message
   return /[.!?…:)\]"”'’]$/.test(start) ? start : `${start}.`
 }
+
+const RUN_STATUS: Record<string, string> = {
+  idle: 'Not started',
+  running: 'Running',
+  completed: 'Completed',
+  cancelled: 'Stopped',
+  stopped: 'Stopped',
+  failed: 'Failed',
+  error: 'Failed'
+}
+
+/** The host's status word for an agent task's last run, as the user reads it. */
+export function runStatusLabel(status: string | null | undefined): string {
+  if (!status) return 'Not started'
+  return RUN_STATUS[status] ?? status.charAt(0).toUpperCase() + status.slice(1).replace(/_/g, ' ')
+}
