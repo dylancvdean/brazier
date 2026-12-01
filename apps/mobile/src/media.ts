@@ -43,6 +43,8 @@ export type Generator = {
   /** Resolves when the job finishes; it can run for minutes. */
   generate(modality: Modality, body: GenerateBody): Promise<GenerateResult>;
   active(): Promise<ActiveGeneration | null>;
+  /** On a host with users: whether, at the last `active()`, this user's job was waiting behind another user's. */
+  queued?(): boolean;
   cancel(): Promise<boolean>;
   /** On a host: stores a photo there and resolves to the id a request names it by. */
   upload?(photo: Photo): Promise<string>;
@@ -313,6 +315,7 @@ export function mediaByMessage(messages: readonly Message[]): { media: Map<strin
 export function mediaClient(fetch: Parameters<typeof request>[0], credential: Credential) {
   const call = (path: string, init: Parameters<typeof request>[3] = {}) =>
     request(fetch, credential.origin, path, init, credential.apiKey);
+  let waitingForOther = false;
   return {
     async models(): Promise<Model[]> {
       return (await (await call('/v1/models')).json() as { data: Model[] }).data
@@ -336,8 +339,12 @@ export function mediaClient(fetch: Parameters<typeof request>[0], credential: Cr
       return stored.sha256;
     },
     async active(): Promise<ActiveGeneration | null> {
-      return (await (await call('/api/v1/generate/active')).json() as { active: ActiveGeneration | null }).active ?? null;
+      const status = await (await call('/api/v1/generate/active')).json() as
+        { active: ActiveGeneration | null; waiting_for_other_user?: boolean };
+      waitingForOther = status.waiting_for_other_user === true && !status.active;
+      return status.active ?? null;
     },
+    queued: () => waitingForOther,
     async cancel(): Promise<boolean> {
       return (await (await call('/api/v1/generate/cancel', { method: 'POST' })).json() as { cancelled: boolean }).cancelled;
     },

@@ -3,11 +3,38 @@ import { recallMemories, type Memory, type MemoryPreference } from './memories.t
 
 export type InviteInput = { origin: string; pairingId: string; code: string; certificateSha256?: string };
 export type Credential = { origin: string; instanceId: string; apiKey: string; certificateSha256?: string };
+/** Who a device is on a host. Hosts before users leave it out; everyone there is the owner. */
+export type HostUser = { id: string; name: string; role: 'admin' | 'member'; agent_allowed: boolean };
+export type PairingWarning = { code: string; message: string };
 export type Preview = {
   daemon: { instance_id: string; display_name: string };
   pairing: { id: string; client_name: string; scopes: PairingScope[]; expires_at: number };
+  /** The user the new device will belong to, and what the host wants read before confirming. */
+  user?: HostUser; warnings?: PairingWarning[];
 };
-export type Host = { displayName: string; scopes: PairingScope[] };
+export type Host = { displayName: string; scopes: PairingScope[]; user?: HostUser };
+/** A user as the host's owner manages them. */
+export type ManagedUser = HostUser & { device_count: number };
+/** The caller's place in the host's GPU queue. Says nothing about who the other user is. */
+export type QueueStatus = {
+  running: number; queued: number; busy_with_other_user: boolean; waiting_for_other_user: boolean; users_ahead: number;
+};
+/** Shown while a request waits its turn behind another user's. */
+export const waitingForTurn = (hostName: string) => `Waiting for another user’s request to finish on ${hostName}…`;
+
+/** The user in a host's answer, or undefined when it is missing or malformed. */
+export function hostUser(value: unknown): HostUser | undefined {
+  const user = value as Partial<HostUser> | null | undefined;
+  if (typeof user?.id !== 'string' || !user.id || typeof user.name !== 'string' || !user.name.trim()) return undefined;
+  const role = user.role === 'admin' ? 'admin' : 'member';
+  return { id: user.id, name: user.name.trim(), role, agent_allowed: role === 'admin' || user.agent_allowed === true };
+}
+
+function pairingWarnings(value: unknown): PairingWarning[] {
+  return Array.isArray(value) ? value.flatMap((warning): PairingWarning[] =>
+    typeof warning?.message === 'string' && warning.message.trim()
+      ? [{ code: typeof warning.code === 'string' ? warning.code : '', message: warning.message.trim() }] : []) : [];
+}
 export type InstalledWikipediaArchive = {
   bytes: number; filename: string; snapshot: string; sha256: string; installed_at: string;
 };
@@ -81,7 +108,8 @@ export type ChatEvents = {
   onToolCall?: (call: ToolCall) => void;
   onTranscript?: (message: TranscriptMessage) => void;
   /** What is happening before any text arrives: the model loading, or the tool being called. */
-  onStatus?: (status: string) => void;
+  /** `queued`: the turn is waiting behind another user's request, not being worked on yet. */
+  onStatus?: (status: string, queued?: boolean) => void;
   /** The host stored the turn itself: these are its messages, and the caller must not store them again. */
   onSaved?: (messages: Message[]) => void;
 };
@@ -186,7 +214,8 @@ export async function previewInvite(fetch: Request, input: InviteInput): Promise
   }
   if (data.pairing.expires_at <= Date.now() / 1000) throw new DaemonError('This invite expired. Ask for a fresh invite.');
   if (!data.pairing.scopes.includes('inference')) throw new DaemonError('Chat needs an invitation with inference access.');
-  return data;
+  const user = hostUser(data.user);
+  return { daemon: data.daemon, pairing: data.pairing, ...(user ? { user } : {}), warnings: pairingWarnings(data.warnings) };
 }
 
 async function verifyPublicIdentity(fetch: Request, origin: string, instanceId: string): Promise<void> {
@@ -232,6 +261,11 @@ function isChatModel(model: Model): boolean {
     (!model.capabilities || model.capabilities.output_modalities.includes('text'));
 }
 
+const MEMORY_SETTINGS = '/api/v1/memories/settings';
+const QUEUE_POLL_MS = 2_000;
+/** A host before users answers the newer routes as unknown paths. */
+const olderHost = (cause: unknown) => cause instanceof DaemonError && (cause.status === 404 || cause.status === 405);
+
 export function daemonClient(fetch: Request, credential: Credential) {
   const json = async <T>(path: string, init: MobileRequestInit = {}): Promise<T> => {
     return (await request(fetch, credential.origin, path, init, credential.apiKey)).json() as Promise<T>;
@@ -242,6 +276,15 @@ export function daemonClient(fetch: Request, credential: Credential) {
     parent_id: string | null; role: string; content: unknown; model?: string;
     tool_calls?: unknown[] | null; tool_call_id?: string | null; source?: string; metadata?: object;
   }) => json<Message>(messagesPath(id), post(message));
+  /** Null from a host without users: nothing there waits behind another user. */
+  const queue = async (): Promise<QueueStatus | null> => {
+    try {
+      return await json<QueueStatus>('/api/v1/queue');
+    } catch (cause) {
+      if (olderHost(cause)) return null;
+      throw cause;
+    }
+  };
   return {
     async verify(): Promise<Host> {
       await verifyPublicIdentity(fetch, credential.origin, credential.instanceId);
@@ -249,18 +292,44 @@ export function daemonClient(fetch: Request, credential: Credential) {
         product: string; management_api: { major: number };
         daemon: { instance_id: string; display_name: string };
         client: { scopes: PairingScope[] };
+        user?: unknown;
       }>('/api/v1/daemon/info');
       if (info?.product !== 'brazier' || info.management_api?.major !== 1 || !info.daemon?.display_name ||
           !scopesAreValid(info.client?.scopes)) throw new DaemonError('The address does not serve a compatible Brazier host.');
       assertIdentity(info.daemon.instance_id, credential.instanceId);
       if (!info.client.scopes.includes('inference')) throw new DaemonError('This device does not have inference access.', 403);
-      return { displayName: info.daemon.display_name, scopes: info.client.scopes };
+      const user = hostUser(info.user);
+      return { displayName: info.daemon.display_name, scopes: info.client.scopes, ...(user ? { user } : {}) };
     },
     async models(): Promise<Model[]> {
       return (await json<{ data: Model[] }>('/v1/models')).data.filter(isChatModel);
     },
-    prepare: (modelId: string, signal?: AbortSignal) =>
-      json('/api/v1/models/prepare', post({ model_id: modelId, mode: 'chat' }, signal)),
+    /** `onWaiting` hears when the load is held behind another user's request, and when its turn comes. */
+    async prepare(modelId: string, signal?: AbortSignal, onWaiting?: (waiting: boolean) => void): Promise<unknown> {
+      const load = json('/api/v1/models/prepare', post({ model_id: modelId, mode: 'chat' }, signal));
+      if (!onWaiting) return load;
+      let waiting = false;
+      const poll = setInterval(() => {
+        void queue().then((status) => {
+          const next = status?.waiting_for_other_user === true;
+          if (next !== waiting) { waiting = next; onWaiting(next); }
+        }, () => undefined);
+      }, QUEUE_POLL_MS);
+      try {
+        return await load;
+      } finally {
+        clearInterval(poll);
+      }
+    },
+    queue,
+    /** The owner's view of the host's users. Needs the owner's device and management access. */
+    users: () => json<{ data: ManagedUser[]; agent_access_warning?: string }>('/api/v1/auth/users'),
+    createUser: (name: string) => json<ManagedUser>('/api/v1/auth/users', post({ name })),
+    updateUser: (id: string, change: { name?: string; agent_allowed?: boolean }) =>
+      json<ManagedUser>(`/api/v1/auth/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(change) }),
+    async removeUser(id: string): Promise<void> {
+      await json(`/api/v1/auth/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
     /** Newest first. With a query: those whose title or messages contain it. */
     async conversations(query = ''): Promise<Conversation[]> {
       const search = query.trim();
@@ -301,7 +370,24 @@ export function daemonClient(fetch: Request, credential: Credential) {
     async removeMemory(id: string): Promise<void> {
       await json(`/api/v1/memories/${encodeURIComponent(id)}`, { method: 'DELETE' });
     },
-    memoryPreference: () => json<MemoryPreference>('/api/v1/preferences/memory'),
+    /** The caller's own setting. A host before users keeps one setting, readable with management access only. */
+    async memoryPreference(): Promise<MemoryPreference> {
+      try {
+        return await json<MemoryPreference>(MEMORY_SETTINGS);
+      } catch (cause) {
+        if (!olderHost(cause)) throw cause;
+        return json<MemoryPreference>('/api/v1/preferences/memory');
+      }
+    },
+    /** Turns the caller's memory on or off; the other settings keep their values. */
+    async setMemoryEnabled(enabled: boolean): Promise<MemoryPreference> {
+      try {
+        return await json<MemoryPreference>(MEMORY_SETTINGS, { method: 'PUT', body: JSON.stringify({ enabled }) });
+      } catch (cause) {
+        if (!olderHost(cause)) throw cause;
+        throw new DaemonError('This host runs an older Brazier. Update it to change memory from here.', 404);
+      }
+    },
     recall(prompt: string): Promise<string | null> {
       return recallMemories(this, prompt);
     },
@@ -503,12 +589,17 @@ export async function consumeChatStream(
           brazier?: {
             tool_call?: ToolCall; transcript_message?: TranscriptMessage;
             saved_messages?: Message[];
-            load?: { message?: string }; prefill?: { total?: number; cached?: number; processed?: number };
+            load?: { message?: string; phase?: string }; prefill?: { total?: number; cached?: number; processed?: number };
           };
         };
-        if (payload.error) throw new DaemonError(typeof payload.error === 'string' ? payload.error :
-          payload.error.message ?? 'Chat generation failed.');
-        if (payload.brazier?.load?.message) onStatus?.(payload.brazier.load.message);
+        if (payload.error) {
+          const message = typeof payload.error === 'string' ? payload.error : payload.error.message ?? 'Chat generation failed.';
+          // The owner removed this phone's user while the turn waited; its devices went with it.
+          if (/^user does not exist\b/i.test(message)) throw new DaemonError('This device is no longer authorized. Pair again.', 401);
+          throw new DaemonError(message);
+        }
+        // Each notice is also a sign of life: a turn waiting behind another user's is not a silent stream.
+        if (payload.brazier?.load?.message) onStatus?.(payload.brazier.load.message, payload.brazier.load.phase === 'queued');
         const prefill = payload.brazier?.prefill;
         if (prefill?.total) {
           onStatus?.(`Reading the conversation… ${Math.min(100,

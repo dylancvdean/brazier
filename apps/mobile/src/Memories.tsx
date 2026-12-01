@@ -1,13 +1,15 @@
 import { useEffect, useState } from 'react';
-import { Alert, FlatList, Text, TextInput, View } from 'react-native';
+import { Alert, FlatList, Switch, Text, TextInput, View } from 'react-native';
 import { DaemonError } from './api.ts';
-import type { Memory } from './memories.ts';
+import type { Memory, MemoryPreference } from './memories.ts';
 import { useTheme } from './theme.ts';
 import { Action, barTextScale, Busy, ErrorText, errorText, IconButton, useStyles } from './ui.tsx';
 
 export type MemoryClient = {
   memories(query?: string, limit?: number): Promise<Memory[]>;
   removeMemory(id: string): Promise<void>;
+  memoryPreference(): Promise<MemoryPreference>;
+  setMemoryEnabled(enabled: boolean): Promise<MemoryPreference>;
 };
 
 /** What a paired host remembers about the user. The desktop app saves and tidies memories; here they are read and forgotten. */
@@ -20,6 +22,27 @@ export function Memories({ client, onDevice, hostName, onClose }: {
   const [memories, setMemories] = useState<Memory[] | null>(null);
   const [query, setQuery] = useState('');
   const [error, setError] = useState('');
+  // Null until the host has said whether this user's memory is on; the switch is not shown before then.
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setEnabled(null);
+    if (!client) return;
+    let current = true;
+    // A host too old to say leaves the switch out; the list below explains itself.
+    client.memoryPreference().then((preference) => { if (current) setEnabled(preference.enabled); }, () => undefined);
+    return () => { current = false; };
+  }, [client]);
+
+  const toggle = (next: boolean) => {
+    if (!client || saving) return;
+    setSaving(true);
+    setEnabled(next);
+    client.setMemoryEnabled(next).then((preference) => { setEnabled(preference.enabled); setError(''); })
+      .catch((cause: unknown) => { setEnabled(!next); setError(errorText(cause)); })
+      .finally(() => setSaving(false));
+  };
 
   useEffect(() => {
     if (!client) return;
@@ -57,6 +80,15 @@ export function Memories({ client, onDevice, hostName, onClose }: {
       ListHeaderComponent={<View style={{ gap: 10 }}>
         <Text style={styles.listMeta}>What {hostName} remembers about you. Chats from this phone use these memories;
           new ones are saved from the desktop app.</Text>
+        {enabled === null ? null : <View style={[styles.card, styles.row, { alignItems: 'center', justifyContent: 'space-between' }]}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.body}>Use memory in my chats</Text>
+            <Text style={styles.listMeta}>{enabled ? 'On for you on this host, on every device you use.'
+              : 'Off. Nothing below is used in your chats, and nothing new is saved.'}</Text>
+          </View>
+          <Switch accessibilityLabel="Use memory in my chats" value={enabled} disabled={saving} onValueChange={toggle}
+            trackColor={{ true: palette.accent }} />
+        </View>}
         <TextInput accessibilityLabel="Search memories" placeholder="Search memories" placeholderTextColor={palette.muted}
           autoCapitalize="none" autoCorrect={false} style={styles.input} value={query} onChangeText={setQuery} />
         {error ? <ErrorText message={error} /> : null}

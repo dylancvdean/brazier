@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  DEVICE_ID, emptyIndex, hostId, locationChoices, parseIndex, parsePreferences, removeHost, renameHost, selectHost, upsertHost,
+  DEVICE_ID, emptyIndex, hostId, identifyHost, identityName, locationChoices, parseIndex, parsePreferences, removeHost, renameHost, selectHost, upsertHost,
 } from './hosts.ts';
 
 test('pairing a host adds it and makes it active; pairing it again replaces it', () => {
@@ -59,4 +59,26 @@ test('the inference switch lists this device, then each host that still has a cr
     ['b', 'desk.local:8443', 'desk.local:8443', true],
   ]);
   assert.equal(locationChoices(emptyIndex, {})[0]!.selected, false);
+});
+
+test('a host remembers who this phone is on it, and names them only when the host is shared', () => {
+  const index = upsertHost(emptyIndex, { id: 'a', name: 'Desk' });
+  const owner = identifyHost(index, 'a', { name: 'Owner', role: 'admin' });
+  assert.deepEqual(owner.hosts[0], { id: 'a', name: 'Desk', user: { name: 'Owner', role: 'admin' } });
+  assert.equal(identifyHost(owner, 'a', { name: 'Owner', role: 'admin' }), owner);
+  assert.equal(identifyHost(owner, 'missing', { name: 'Sam', role: 'member' }), owner);
+  // One person alone on their host sees no name; the owner of a shared host and every member do.
+  assert.equal(identityName(owner.hosts[0].user), '');
+  assert.equal(identityName({ name: 'Owner', role: 'admin', shared: true }), 'Owner');
+  assert.equal(identityName({ name: 'Sam', role: 'member' }), 'Sam');
+  assert.equal(identityName(undefined), '');
+
+  const member = identifyHost(index, 'a', { name: 'Sam', role: 'member' });
+  assert.equal(renameHost(member, 'a', 'Studio').hosts[0].user?.name, 'Sam');
+  assert.deepEqual(parseIndex(JSON.stringify(member)), member);
+  assert.deepEqual(parseIndex(JSON.stringify({ active: 'a', hosts: [{ id: 'a', name: 'Desk', user: { name: 3 } }] })), index);
+  const credentials = { a: { origin: 'https://desk.example:7614' } };
+  assert.equal(locationChoices(member, credentials).find(({ id }) => id === 'a')?.detail, 'desk.example:7614  ·  as Sam');
+  assert.equal(locationChoices(owner, credentials).find(({ id }) => id === 'a')?.detail, 'desk.example:7614');
+  assert.equal(identifyHost(member, 'a', undefined).hosts[0].user, undefined);
 });

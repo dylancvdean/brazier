@@ -22,8 +22,23 @@ type Draft = { model: string; workspace: string; mode: AgentPermissionMode; tool
 const folderName = (path: string) => path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
 
 /** Shown in place of Agent when the paired key cannot use it. */
-export function AgentUnavailable({ hostName, onBack }: { hostName: string; onBack: () => void }) {
+export function AgentUnavailable({ hostName, userName, onRetry, onBack }: {
+  /** Set when the host's owner has Agent turned off for this phone's user, whatever the device was paired with. */
+  hostName: string; userName?: string; onRetry?: () => void; onBack: () => void;
+}) {
   const styles = useStyles();
+  if (userName) return <View style={styles.panel}>
+    <Text style={styles.brand}>Agent</Text>
+    <Text accessibilityRole="header" style={styles.heading}>Agent is off for {userName} on {hostName}</Text>
+    <Text style={styles.body}>
+      Agent tasks read and change files and run commands on the host, so its owner decides who may run them.
+      Chat and generation still work.</Text>
+    <Text style={styles.body}>
+      Ask the owner of {hostName} to allow Agent for {userName} in Manage → Connections on the host.
+      If this device was paired without Agent, it also needs a new invite with “Agent” turned on.</Text>
+    {onRetry ? <Action label="Check again" quiet onPress={onRetry} /> : null}
+    <Action label="Back to chat" onPress={onBack} />
+  </View>;
   return <View style={styles.panel}>
     <Text style={styles.brand}>Agent</Text>
     <Text style={styles.heading}>This device cannot run agent tasks on {hostName}</Text>
@@ -152,6 +167,8 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   };
 
   function report(cause: unknown) {
+    // A refusal can mean the owner turned Agent off for this user; the app asks the host what it may do now.
+    if (cause instanceof DaemonError && cause.status === 403) onUnauthorized(cause);
     if (cause instanceof DaemonError && cause.status === 401) onUnauthorized(cause);
     else setError(agentErrorText(errorText(cause)));
   }
