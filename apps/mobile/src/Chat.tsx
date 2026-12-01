@@ -69,6 +69,12 @@ export function Chat({
   const [queued, setQueued] = useState<string[]>([]);
   const queue = useRef<string[]>([]);
   const setQueue = (next: string[]) => { queue.current = next; setQueued(next); };
+  /** Puts `first` and everything queued back in the composer, ahead of what is typed there. */
+  const unsend = (first: string[] = []) => {
+    const unsent = [...first, ...queue.current];
+    setQueue([]);
+    if (unsent.length) setDraft((current) => [...unsent, current].filter(Boolean).join('\n\n'));
+  };
   // The conversation whose reply the host is writing and will save itself, with or without this app.
   const hostTurn = useRef<Conversation | null>(null);
   const mounted = useRef(true);
@@ -194,6 +200,7 @@ export function Chat({
   }, [credential]);
 
   function stop() {
+    unsend();
     const chat = hostTurn.current;
     if (chat) void api.cancelTurn?.(chat.id).catch(() => undefined);
     currentTurn.current?.abort();
@@ -244,6 +251,8 @@ export function Chat({
   }
 
   async function openConversation(conversation: Conversation) {
+    // Queued messages were written for the chat being left: they are not sent to another one.
+    unsend();
     setShowDrawer(false);
     setBusy('Loading conversation…');
     setError('');
@@ -263,7 +272,7 @@ export function Chat({
   }
 
   function newChat() {
-    setSelected(null); setMessages([]); setDraft(''); setError(''); setShowDrawer(false);
+    setQueue([]); setSelected(null); setMessages([]); setDraft(''); setError(''); setShowDrawer(false);
   }
 
   function submit() {
@@ -366,11 +375,7 @@ export function Chat({
       detached.current = false;
       const stopped = turn.signal.aborted && !answered;
       // A turn that failed or was stopped does not carry on with the queue: what was not sent goes back to the composer.
-      if (!stored || failed || stopped) {
-        const unsent = [...(stored ? [] : [prompt]), ...queue.current];
-        setQueue([]);
-        if (unsent.length) setDraft((current) => [...unsent, current].filter(Boolean).join('\n\n'));
-      }
+      if (!stored || failed || stopped) unsend(stored ? [] : [prompt]);
       if (stopped) setError('Generation stopped. Unfinished replies are not saved.');
       currentTurn.current = null;
       setStreamed('');

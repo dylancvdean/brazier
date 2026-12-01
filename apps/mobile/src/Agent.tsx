@@ -139,9 +139,13 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   const locked = view.running || !!busy;
   // Tasks sent while the agent is working; they run in order once it is done.
   const [queued, setQueued] = useState<string[]>([]);
-  const unsend = (prompts: string[]) => {
-    setQueued([]);
-    if (prompts.length) setText((current) => [...prompts, current].filter(Boolean).join('\n\n'));
+  const queue = useRef<string[]>([]);
+  const setQueue = (next: string[]) => { queue.current = next; setQueued(next); };
+  /** Puts `first` and everything queued back in the composer, ahead of what is typed there. */
+  const unsend = (first: string[] = []) => {
+    const unsent = [...first, ...queue.current];
+    setQueue([]);
+    if (unsent.length) setText((current) => [...unsent, current].filter(Boolean).join('\n\n'));
   };
 
   function report(cause: unknown) {
@@ -193,6 +197,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   useEffect(() => { void refresh(); }, []);
 
   function newTask() {
+    unsend();
     setShowDrawer(false);
     select(null);
     setView(emptyView);
@@ -200,6 +205,8 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   }
 
   async function openSession(session: AgentSessionSummary) {
+    // Queued tasks were written for the task being left: they are not sent to another one.
+    unsend();
     setShowDrawer(false);
     await attempt('Loading task…', async () => {
       const detail = await api.session(session.id);
@@ -274,7 +281,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
     if (!model) return setError('Choose a model before starting a task.');
     if (!workspace) return setError('Choose a folder on the host first. The agent works inside it.');
     setText('');
-    if (locked) return setQueued((current) => [...current, prompt]);
+    if (locked) return setQueue([...queue.current, prompt]);
     Keyboard.dismiss();
     void send(prompt);
   }
@@ -282,8 +289,8 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   // A run that failed or was stopped does not carry on with the queue: it goes back to the composer.
   useEffect(() => {
     if (locked || !queued.length) return;
-    if (view.error || error) return unsend(queued);
-    setQueued(queued.slice(1));
+    if (view.error || error) return unsend();
+    setQueue(queued.slice(1));
     void send(queued[0]);
   }, [locked, queued]);
 
@@ -322,7 +329,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   }
 
   async function stop() {
-    unsend(queued);
+    unsend();
     if (!active) return;
     try {
       await controller.cancel(active.id);
@@ -400,7 +407,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
       {view.approvals.map((approval) =>
         <ApprovalCard key={approval.id} approval={approval} busy={deciding} onDecide={(...args) => void decide(...args)} />)}
       {view.summary && !view.running ? <Text style={styles.listMeta}>Done · {summaryLine(view.summary)}</Text> : null}
-      <Queued messages={queued} onRemove={(index) => setQueued(queued.filter((_, at) => at !== index))} />
+      <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
     </ScrollView>}
     {status ? <Busy inline label={status} /> : null}
     <View style={styles.composer}>
