@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds stable-diffusion.cpp (pinned in SDCPP_COMMIT) with Metal as a static
 # xcframework for the BrazierSdcpp pod. The Podfile runs this before installing
-# pods; it does nothing when the xcframework already matches the pinned commit.
+# pods; it does nothing when the xcframework already matches the pinned commit and patches.
 #
 # SDCPP_IOS_SLICES chooses what to build: "device simulator" (default),
 # "device" or "simulator".
@@ -12,7 +12,7 @@ commit="$(tr -d '[:space:]' < "$root/SDCPP_COMMIT")"
 slices="${SDCPP_IOS_SLICES:-device simulator}"
 build="$root/build/ios"
 framework="$build/sdcpp.xcframework"
-stamp="$commit $slices"
+stamp="$commit $(cat "$root"/patches/*.patch | shasum | cut -d' ' -f1) $slices"
 
 if [ -d "$framework" ] && [ "$(cat "$build/stamp" 2>/dev/null)" = "$stamp" ]; then
   exit 0
