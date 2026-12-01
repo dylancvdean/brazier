@@ -737,6 +737,7 @@ export function VoiceMode(props: Props): React.JSX.Element {
               type="button"
               className="primary voice-start"
               disabled={starting || blocked}
+              title={starting ? 'Starting…' : blocked ? blockedReason : undefined}
               onClick={() => {
                 primeVoiceAudio()
                 void guard(() => session.startVoice())

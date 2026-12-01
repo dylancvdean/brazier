@@ -1917,7 +1917,7 @@ export function AgentMode(props: Props): React.JSX.Element {
   // Keep the shared composer in step with what the agent can currently do.
   const { onComposerChange, onSidebarChange } = props
   const blockedReason = !props.modelId
-    ? 'Pick a model in the top bar'
+    ? 'Choose a model in the top bar'
     : !workspace
       ? 'Choose a workspace folder…'
       : ''

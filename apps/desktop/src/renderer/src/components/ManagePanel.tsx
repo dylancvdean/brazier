@@ -565,10 +565,29 @@ function JobProgressPanel({
 export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
   const [error, setError] = useState<string | null>(null)
   const connectionProfile = useConnectionProfile()
+  const panelRef = useRef<HTMLElement>(null)
+
+  // Keyboard focus moves into the panel when it opens and returns to the
+  // control that opened it when it closes, instead of being dropped on <body>.
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    panelRef.current?.focus()
+    return () => {
+      if (opener?.isConnected) opener.focus()
+    }
+  }, [])
 
   return (
     <div className="drawer-backdrop" onMouseDown={props.onClose}>
-      <aside className="manage-panel" onMouseDown={(event) => event.stopPropagation()}>
+      <aside
+        ref={panelRef}
+        className="manage-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Manage"
+        tabIndex={-1}
+        onMouseDown={(event) => event.stopPropagation()}
+      >
         <header className="manage-header">
           <span className="manage-header-title">Manage</span>
           <button
@@ -1089,6 +1108,7 @@ function ChatSection(props: SectionProps): React.JSX.Element {
           <button
             className="primary-action"
             disabled={!props.selectedModel}
+            title={props.selectedModel ? undefined : 'Choose a chat model first; dreaming runs on it'}
             onClick={() => props.onDreamRequest?.()}
           >
             Run dreaming now
@@ -1648,6 +1668,7 @@ function CustomizationSection(props: SectionProps): React.JSX.Element {
           <button className="secondary-action"
             type="button"
             disabled={checkingUpdates || updateSettings?.supported === false}
+            title={updateSettings?.supported === false ? 'Updates are not available for this installation' : undefined}
             onClick={() => void checkUpdates()}
           >
             {checkingUpdates ? (
@@ -3537,6 +3558,7 @@ function DiscoverSection(props: SectionProps): React.JSX.Element {
             className="secondary-action"
             type="submit"
             disabled={savingHfToken || !hfTokenDraft.trim()}
+            title={hfTokenDraft.trim() ? undefined : 'Paste a Hugging Face token first'}
           >
             {savingHfToken ? <LoaderCircle className="spin" size={14} /> : 'Save token'}
           </button>
@@ -5933,7 +5955,7 @@ function EngineSection(props: SectionProps): React.JSX.Element {
         ))}
       </div>
       <div className="runtime-actions">
-        <button className="primary-action" disabled={saving || !dirty} onClick={() => void apply()}>
+        <button className="primary-action" disabled={saving || !dirty} title={saving ? 'Applying…' : dirty ? undefined : 'No changes to apply'} onClick={() => void apply()}>
           {saving ? <LoaderCircle className="spin" size={15} /> : 'Apply & restart'}
         </button>
       </div>
@@ -6073,7 +6095,7 @@ function WebSearchSection(props: SectionProps): React.JSX.Element {
         )}
       </div>
       <div className="runtime-actions">
-        <button className="primary-action" disabled={saving || !dirty} onClick={() => void apply()}>
+        <button className="primary-action" disabled={saving || !dirty} title={saving ? 'Applying…' : dirty ? undefined : 'No changes to apply'} onClick={() => void apply()}>
           {saving ? <LoaderCircle className="spin" size={15} /> : 'Apply & restart'}
         </button>
       </div>
@@ -6328,7 +6350,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
         )}
         <div className="server-key-add">
           <label className="setting-row"><span>New key name</span><input type="text" value={keyName} placeholder="e.g. VS Code extension" maxLength={60} disabled={!settings.enabled || !settings.apiKeyEnabled} onChange={(event) => setKeyName(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void addKey() }} /></label>
-          <div className="runtime-actions"><button className="chip-button" onClick={() => void addKey()} disabled={!settings.enabled || !settings.apiKeyEnabled || adding}>{adding ? <LoaderCircle className="spin" size={13} /> : <KeyRound size={13} />}Generate key</button></div>
+          <div className="runtime-actions"><button className="chip-button" onClick={() => void addKey()} disabled={!settings.enabled || !settings.apiKeyEnabled || adding} title={!settings.enabled ? 'Turn on Enable network server to create keys' : !settings.apiKeyEnabled ? 'Turn on Require API key to create keys' : undefined}>{adding ? <LoaderCircle className="spin" size={13} /> : <KeyRound size={13} />}Generate key</button></div>
         </div>
         {revealed && (
           <div className="server-key-reveal">

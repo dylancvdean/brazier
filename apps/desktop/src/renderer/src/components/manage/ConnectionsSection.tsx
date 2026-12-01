@@ -545,7 +545,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
             />
           </label>
           <label>
-            <span>Daemon URL</span>
+            <span>Host address</span>
             <input
               required
               onPaste={pastePairing}

@@ -1089,14 +1089,14 @@ export function ComputerMode(props: Props): React.JSX.Element {
   const blockedReason =
     targetUnavailable ||
     (!modelId && !session?.model_id
-      ? 'Pick a computer-use model in the top bar'
+      ? 'Choose a computer-use model in the top bar'
       : pendingApproval
         ? 'Approve or deny the pending action first'
         : '')
   const composerPlaceholder =
     targetUnavailable ||
     (!modelId && !session?.model_id
-      ? 'Pick a computer-use model in the top bar'
+      ? 'Choose a computer-use model in the top bar'
       : running
         ? 'Working… stop it to send something else'
         : pendingApproval

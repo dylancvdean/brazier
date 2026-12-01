@@ -4301,7 +4301,15 @@ export function App(): React.JSX.Element {
                 <button
                   className="send-button"
                   type="submit"
-                  title="Send"
+                  title={
+                    shellComposerMode
+                      ? shellComposer?.blockedReason || 'Send'
+                      : !selectedModel
+                        ? 'Choose a model to send a message'
+                        : !canChat
+                          ? 'Wait for the model to finish loading'
+                          : 'Send'
+                  }
                   aria-label="Send"
                   disabled={
                     shellComposerMode
