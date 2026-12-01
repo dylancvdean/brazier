@@ -1,7 +1,16 @@
 export type RuntimeId = 'llama.cpp' | 'mlx' | 'apple' | 'sd.cpp';
-export type RepoFile = { path: string; size: number };
+/** `slug` names the repository a file comes from when that is not the model's own. */
+export type RepoFile = { path: string; size: number; slug?: string };
+/** Video models stable-diffusion.cpp runs from several files, by how those files fit together. */
+export type VideoFamily = 'animatediff' | 'wan';
 /** Something in a repository that one runtime can load: a GGUF (with its parts), a whole MLX repository or an image checkpoint. */
-export type ModelChoice = { runtime: RuntimeId; name: string; entry: string; files: RepoFile[]; size: number };
+export type ModelChoice = {
+  runtime: RuntimeId; name: string; entry: string; files: RepoFile[]; size: number;
+  /** Set for a video model; `files` are then in the family's order (see `videoFiles`). */
+  video?: VideoFamily;
+  /** Bytes of the weights that are in memory together, when that is less than `size` because stages load in turn. */
+  peak?: number;
+};
 
 export type Fetch = (url: string, init?: { headers?: Record<string, string> }) => Promise<{
   ok: boolean; status: number; json(): Promise<unknown>; headers: { get(name: string): string | null };

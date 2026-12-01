@@ -20,6 +20,12 @@ const RESERVE = 1e9;
  */
 export const IMAGE_WORKING = 0.75e9;
 
+/**
+ * What stable-diffusion.cpp needs beyond a video model's largest stage: the denoiser's buffers for every
+ * frame at once, then the decoder run in tiles. An estimate from desktop runs at the sizes the app offers.
+ */
+export const VIDEO_WORKING = 1.0e9;
+
 const positive = (value: unknown): value is number => typeof value === 'number' && value > 0 && Number.isFinite(value);
 
 /**

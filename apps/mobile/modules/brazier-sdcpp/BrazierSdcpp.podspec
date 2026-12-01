@@ -11,7 +11,7 @@ Pod::Spec.new do |s|
   s.private_header_files = 'cpp/*.h'
   # Built by scripts/build-ios.sh, which the Podfile runs before installing.
   s.vendored_frameworks = 'build/ios/sdcpp.xcframework'
-  s.frameworks = 'Accelerate', 'Foundation', 'Metal', 'MetalKit', 'UIKit'
+  s.frameworks = 'Accelerate', 'AVFoundation', 'CoreMedia', 'CoreVideo', 'Foundation', 'Metal', 'MetalKit', 'UIKit'
   s.libraries = 'c++'
   # The library is built for arm64 only, so Intel simulators are left out.
   arm64_only = { 'EXCLUDED_ARCHS[sdk=iphonesimulator*]' => 'x86_64' }

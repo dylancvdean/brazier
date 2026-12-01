@@ -2,11 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { Alert, Keyboard, KeyboardAvoidingView, Linking, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import type { Model } from './api.ts';
 import {
-  catalogue, choiceContext, fitNote, memoryFit, quantisation, recommend, suggestedChoice, type CatalogueEntry, type Recommendation,
+  catalogue, choiceFit, fitNote, quantisation, recommend, suggestedChoice, type CatalogueEntry, type Recommendation,
 } from './local/catalogue.ts';
 import {
   activeDownload, builtInModels, cancelDownload, deleteModel, DownloadCancelled, downloadModel, freeSpace, installedModels,
-  contextMemory, deviceMemory, repositoryChoices, repositoryLicense, usableRuntimes, watchDownload,
+  contextMemory, deviceMemory, repositoryChoices, repositoryLicense, usableRuntimes, videoAvailable, watchDownload,
 } from './local/device.ts';
 import { downloadCatalogueModel, searchHub } from './local/discover.ts';
 import { formatBytes, type ModelChoice, type RepoLicense, type RuntimeId } from './local/huggingface.ts';
@@ -22,7 +22,7 @@ import { Action, dragDismiss, errorText, IconButton, useStyles } from './ui.tsx'
 const runtimeNames: Record<RuntimeId, string> = { 'llama.cpp': 'llama.cpp', mlx: 'MLX', apple: 'Apple Intelligence', 'sd.cpp': 'stable-diffusion.cpp · images',
 };
 const sorts = Object.keys(sortNames) as SearchSort[];
-const kinds = [['chat', 'Chat'], ['image', 'Images']] as const;
+const kinds = [['chat', 'Chat'], ['image', 'Images'], ['video', 'Videos']] as const;
 // Recommendations shown for each kind before "Show all".
 const SHORT_LIST = 3;
 const SEARCH_PAUSE = 400;
@@ -46,6 +46,7 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
   const [installed, setInstalled] = useState<InstalledModel[]>([]);
   const [builtIn, setBuiltIn] = useState<Model[]>([]);
   const [usable, setUsable] = useState<RuntimeId[]>([]);
+  const [video, setVideo] = useState(false);
   const [free, setFree] = useState(0);
   const [memory, setMemory] = useState<DeviceMemory>({});
   const [contexts, setContexts] = useState<Record<string, number | null>>({});
@@ -108,6 +109,7 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
   useEffect(() => {
     void refresh();
     void usableRuntimes().then(setUsable);
+    void videoAvailable().then(setVideo, () => undefined);
     void builtInModels().then(setBuiltIn);
     // Leaving the screen does not cancel a download; it is picked up again here when the screen reopens.
     const unwatch = watchDownload(() => {
@@ -168,12 +170,15 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
     setOpened((all) => all[slug] ? { ...all, [slug]: next } : all);
   }
 
-  async function start(id: string, slug: string, download: () => Promise<unknown>) {
+  /** `slugs`: every repository the download takes files from; each one's licence is checked. */
+  async function start(id: string, slugs: readonly string[], download: () => Promise<unknown>) {
     setError('');
     setStarting(id);
     try {
-      const license = await repositoryLicense(slug);
-      if (license?.restricted && !await acceptLicense(license)) return;
+      for (const slug of new Set(slugs)) {
+        const license = await repositoryLicense(slug);
+        if (license?.restricted && !await acceptLicense(license)) return;
+      }
       await download();
     } catch (cause) {
       if (!(cause instanceof DownloadCancelled)) setError(errorText(cause));
@@ -212,13 +217,13 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
     <Text style={[styles.chipText, on && { color: palette.accent }]}>{label}</Text>
   </Pressable>;
   /** The line under a download: its progress, that it is here already, or the button. */
-  const state = (id: string, slug: string, blocked: boolean, download: () => Promise<unknown>, label: string) =>
+  const state = (id: string, slugs: readonly string[], blocked: boolean, download: () => Promise<unknown>, label: string) =>
     active?.id === id || starting === id ? <Text style={styles.listMeta}>Downloading…</Text>
       : installed.some((model) => model.id === id) ? <Text style={styles.listMeta}>On this device</Text>
       : blocked ? null
-      : <View style={styles.row}><Action label={label} disabled={busy} onPress={() => void start(id, slug, download)} /></View>;
+      : <View style={styles.row}><Action label={label} disabled={busy} onPress={() => void start(id, slugs, download)} /></View>;
 
-  const recommended = recommend(catalogue, { runtimes: usable, memory, free, installed: installed.map(({ id }) => id) });
+  const recommended = recommend(catalogue, { runtimes: usable, memory, free, video, installed: installed.map(({ id }) => id) });
   const budget = memoryBudget(memory);
   const suggestion = (item: Recommendation) => {
     const { entry } = item;
@@ -226,13 +231,13 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
     return <View key={entry.id} style={[styles.card, item.best && { borderColor: palette.accent }]}>
       <View style={styles.row}>
         <Text style={styles.body}>{entry.name}</Text>
-        {item.best ? badge(entry.kind === 'chat' ? 'Best for this device' : 'Best for images') : null}
+        {item.best ? badge(entry.kind === 'chat' ? 'Best for this device' : entry.kind === 'image' ? 'Best for images' : 'Best for videos') : null}
       </View>
       <Text style={styles.listMeta}>{entry.description}</Text>
       <Text style={styles.listMeta}>{formatBytes(entry.size)}  ·  {entry.detail}  ·  {runtimeNames[entry.runtime]}</Text>
       {entry.terms ? <Text style={styles.listMeta}>{entry.terms}  ·  not an open licence</Text> : null}
       {note(fit)}
-      {state(item.modelId, entry.slug, !item.space, () => downloadCatalogueModel(entry as CatalogueEntry), `Download  ·  ${formatBytes(entry.size)}`)}
+      {state(item.modelId, [entry.slug, ...(entry.parts ?? []).map(({ slug }) => slug)], !item.space, () => downloadCatalogueModel(entry as CatalogueEntry), `Download  ·  ${formatBytes(entry.size)}`)}
     </View>;
   };
 
@@ -271,8 +276,8 @@ export function Models({ onClose, onChanged }: { onClose: () => void; onChanged:
             <Text style={styles.listMeta}>{quant ? `${choice.name}  ·  ` : ''}{runtimeNames[choice.runtime]}
               {choice.files.length > 1 ? `  ·  ${choice.files.length} files` : ''}</Text>
             {installed.some((model) => model.id === id) ? null
-              : note(fitNote(memoryFit(choice.size, memory, choiceContext(choice.runtime)), space))}
-            {state(id, result.slug, !space, () => downloadModel(result.slug, choice), 'Download')}
+              : note(fitNote(choiceFit(choice, memory), space))}
+            {state(id, [result.slug], !space, () => downloadModel(result.slug, choice), 'Download')}
           </View>;
         })}</>}
     </View>;

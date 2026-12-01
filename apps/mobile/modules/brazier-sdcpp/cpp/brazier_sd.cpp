@@ -3,7 +3,9 @@
 #include "stable-diffusion.h"
 
 #include <atomic>
+#include <cstdio>
 #include <deque>
+#include <random>
 #include <stdexcept>
 
 // From ggml.h, which the library's public headers do not include.
@@ -89,7 +91,7 @@ std::string last_error(const char* fallback) {
 
 // A failed generation reports where it stopped; the error logged on the way says why.
 std::string generation_error() {
-    std::string error = last_error("Image generation failed.");
+    std::string error = last_error("Generation failed.");
     std::lock_guard<std::mutex> lock(log_mutex);
     if (!last_log_error.empty() && error.find(last_log_error) == std::string::npos &&
         last_log_error.find(error) == std::string::npos) {
@@ -237,6 +239,167 @@ void ImageEngine::unload() {
         ctx_ = nullptr;
     }
     sd_ctx_free(ctx);
+}
+
+namespace {
+
+// A string literal of the graph language, which reads them as JSON.
+std::string quoted(const std::string& text) {
+    std::string out = "\"";
+    for (unsigned char c : text) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += static_cast<char>(c);
+        } else if (c < 0x20) {
+            char escaped[8];
+            std::snprintf(escaped, sizeof escaped, "\\u%04x", c);
+            out += escaped;
+        } else {
+            out += static_cast<char>(c);
+        }
+    }
+    return out + "\"";
+}
+
+std::string number(double value) {
+    char text[32];
+    std::snprintf(text, sizeof text, "%.3f", value);
+    for (char* c = text; *c; ++c) {
+        if (*c == ',') *c = '.';
+    }
+    return text;
+}
+
+}  // namespace
+
+std::string video_program(const VideoRequest& request, bool gpu) {
+    // On the GPU, weights are read from their file for each stage and dropped after it
+    // (see ImageEngine::open): the text encoder, the denoiser and the decoder never
+    // hold memory together.
+    const std::string place = gpu ? ", params_backend = \"disk\"" : ", backend = \"cpu\"";
+    const bool wan = request.family == "wan";
+    std::string source = "# version: 0.0.0\nvar {\n";
+    source += "    model_path = " + quoted(request.model) + "\n";
+    source += "    prompt = " + quoted(request.prompt) + "\n";
+    source += "    negative_prompt = " + quoted(request.negative) + "\n";
+    source += "    seed = " + std::to_string(request.seed) + "\n";
+    source += "    width = " + std::to_string(request.width) + "\n";
+    source += "    height = " + std::to_string(request.height) + "\n";
+    source += "    frames = " + std::to_string(request.frames) + "\n";
+    source += "    fps = " + std::to_string(request.fps) + "\n";
+    source += "    steps = " + std::to_string(request.steps) + "\n";
+    source += "    cfg_scale = " + number(request.cfg) + "\n";
+    if (wan) {
+        source += "    text_path = " + quoted(request.text) + "\n";
+        source += "    vae_path = " + quoted(request.vae) + "\n";
+        source += "}\nfn main() {\n";
+        source += "    model = load_dit(model_path, family = \"wan2\"" + place + ")\n";
+        source += "    text = load_text_encoder(text_path, family = \"wan2\", t5_path = text_path" + place + ")\n";
+        source += "    vae = load_vae(vae_path, family = \"wan2\"" + place + ")\n";
+        source += R"(    base = tensor::zeros(latent_shape(vae, width = width, height = height, frames = frames))
+    positive = encode_prompt(text, prompt, width = width, height = height)
+    negative = encode_prompt(text, negative_prompt, width = width, height = height)
+    guided = cfg(predictor(model, positive), predictor(model, negative), scale = cfg_scale)
+    sigmas = make_sigmas(guided, latent = base, steps = steps, scheduler = "discrete", flow_shift = 3.0)
+    rng = make_rng("cuda", seed = seed)
+    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = guided, method = "euler", rng = rng)
+    video = vae_decode(vae, dit_to_vae_latents(vae, latent), tiling = tiling())
+)";
+    } else {
+        source += "    motion_path = " + quoted(request.motion) + "\n";
+        source += "}\nfn main() {\n";
+        source += "    base_unet = load_unet(model_path" + place + ")\n";
+        source += "    motion = animatediff::load(motion_path" + place + ")\n";
+        source += "    text = load_text_encoder(model_path" + place + ")\n";
+        source += "    vae = load_vae(model_path" + place + ")\n";
+        source += R"(    unet = animatediff::apply(base_unet, motion)
+    base = tensor::zeros(latent_shape(vae, width = width, height = height, batch = frames))
+    rng = make_rng("cuda", seed = seed)
+    pos = predictor(unet, encode_prompt(text, prompt), prediction = "eps")
+    neg = predictor(unet, encode_prompt(text, negative_prompt), prediction = "eps")
+    guided = cfg(pos, neg, scale = cfg_scale)
+    sigmas = make_sigmas(guided, latent = base, scheduler = "discrete", steps = steps)
+    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = guided, method = "euler", rng = rng)
+    video = vae_decode(vae, unet_to_vae_latents(vae, latent), tiling = tiling())
+)";
+    }
+    return source + "    return { video = video }\n}\n";
+}
+
+Outcome VideoEngine::generate(const VideoRequest& request, bool gpu, int threads, const Progress& progress,
+                              Video& video, std::string& error) {
+    if (request.family != "wan" && request.family != "animatediff") {
+        error = "This is not a video model that stable-diffusion.cpp can run.";
+        return Outcome::Failed;
+    }
+    install_hooks();
+    clear_log_error();
+    VideoRequest seeded = request;
+    if (seeded.seed < 0) seeded.seed = std::random_device{}() & 0x7fffffff;
+    const std::string source = video_program(seeded, gpu);
+    sd_dgl_ctx_t* ctx = sd_dgl_ctx_create_once();
+    if (!ctx || !sd_dgl_ctx_set(ctx, "enable_mmap", "true") ||
+        (threads > 0 && !sd_dgl_ctx_set(ctx, "n_threads", std::to_string(threads).c_str()))) {
+        error = last_error("Could not start the video model.");
+        sd_dgl_ctx_free(ctx);
+        return Outcome::Failed;
+    }
+    progress_ = progress;
+    sd_dgl_ctx_set_progress_callback(
+        ctx,
+        [](const sd_generation_progress_t* event, void* data) {
+            auto* self = static_cast<VideoEngine*>(data);
+            if (self->progress_) {
+                self->progress_(event->stage ? event->stage : "", event->completed, event->total);
+            }
+        },
+        this);
+    {
+        std::lock_guard<std::mutex> lock(cancel_mutex_);
+        ctx_ = ctx;
+    }
+    sd_dgl_result_t* result = nullptr;
+    sd_status_t status = SD_STATUS_OK;
+    std::string assertion;
+    try {
+        status = sd_dgl_run(ctx, source.c_str(), nullptr, 0, &result);
+        if (assertion_hit) assertion = last_error("assertion failed");
+    } catch (const AssertionFailed& failure) {
+        assertion = failure.what();
+    }
+    {
+        std::lock_guard<std::mutex> lock(cancel_mutex_);
+        ctx_ = nullptr;
+    }
+    progress_ = nullptr;
+    Outcome outcome = Outcome::Failed;
+    const sd_tensor_t* tensor = status == SD_STATUS_OK && result ? sd_dgl_result_tensor(result, "video") : nullptr;
+    if (assertion_hit) {
+        error = assertion_error(assertion);
+    } else if (status == SD_STATUS_CANCELLED) {
+        outcome = Outcome::Cancelled;
+    } else if (!tensor || sd_tensor_type(tensor) != SD_TENSOR_U8 || sd_tensor_rank(tensor) < 3 ||
+               sd_tensor_rank(tensor) > 4 || sd_tensor_dim(tensor, 0) != 3) {
+        error = generation_error();
+    } else {
+        video.width = static_cast<int>(sd_tensor_dim(tensor, 1));
+        video.height = static_cast<int>(sd_tensor_dim(tensor, 2));
+        video.frames = sd_tensor_rank(tensor) == 4 ? static_cast<int>(sd_tensor_dim(tensor, 3)) : 1;
+        video.fps = seeded.fps;
+        const auto* data = static_cast<const uint8_t*>(sd_tensor_data(tensor));
+        video.pixels.assign(data, data + sd_tensor_byte_size(tensor));
+        outcome = Outcome::Done;
+    }
+    sd_dgl_result_free(result);
+    sd_dgl_ctx_free(ctx);
+    return outcome;
+}
+
+void VideoEngine::cancel() {
+    std::lock_guard<std::mutex> lock(cancel_mutex_);
+    if (ctx_) sd_dgl_ctx_cancel(ctx_);
 }
 
 }  // namespace brazier

@@ -31,7 +31,7 @@ export type HistoryEntry = {
 
 /**
  * Where the Generate screen's models, jobs, files and history come from: a paired host, or this device
- * (`local`: images only, with its own sizes and model names).
+ * (`local`: with its own sizes and model names).
  */
 export type Generator = {
   local: boolean;
