@@ -265,6 +265,8 @@ function Shell({ preferences, onPreferences }: {
   const identity = credential ? saved.index.hosts.find(({ id }) => id === hostId(credential))?.user : undefined;
   if (credential) keepMediaFor(credential, userKey(identity));
   const users = <Users client={onDevice || access || !host?.scopes.includes('management') || host.user?.role !== 'admin' ? null : hostBackend}
+    invite={credential && host ? { origin: credential.origin, hostName: name, scopes: host.scopes,
+      ...(credential.certificateSha256 ? { certificateSha256: credential.certificateSha256 } : {}) } : null}
     hostName={name} onChanged={() => setRevision((value) => value + 1)} onClose={() => setView('settings')} />;
   const memory = <Memories client={onDevice || access || !host ? null : hostBackend} onDevice={onDevice} hostName={name} onClose={() => setView('settings')} />;
 

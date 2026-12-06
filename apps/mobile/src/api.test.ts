@@ -581,3 +581,28 @@ test('the queue says whether this user waits behind another, and a host before u
   status = 404;
   assert.equal(await client.queue(), null);
 });
+
+test('an invitation is created for the chosen user and cancelled by id', async () => {
+  const calls: { path: string; method: string; body: unknown }[] = [];
+  let answer: unknown = {
+    pairing: { id: 'p-1', scopes: ['inference', 'agent'], expires_at: 2_000_000_000, user_id: 'u1' }, code: 'c-1',
+    user: { id: 'u1', name: 'Sam', role: 'member', agent_allowed: true },
+    warnings: [{ code: 'agent_host_access', message: 'Agent runs as the host account.' }, { code: 7 }],
+  };
+  const client = daemonClient(async (url, init) => {
+    calls.push({ path: url.slice(origin.length), method: init.method ?? 'GET', body: init.body ? JSON.parse(init.body) : undefined });
+    return init.method === 'DELETE' ? new Response(null, { status: 204 }) : Response.json(answer);
+  }, credential);
+  assert.deepEqual(await client.createPairing('u1', 'Sam’s phone', ['inference', 'agent']), {
+    pairing: { id: 'p-1', scopes: ['inference', 'agent'], expires_at: 2_000_000_000 }, code: 'c-1',
+    warnings: [{ code: 'agent_host_access', message: 'Agent runs as the host account.' }],
+  });
+  await client.cancelPairing('p-1');
+  assert.deepEqual(calls, [
+    { path: '/api/v1/auth/pairings', method: 'POST',
+      body: { client_name: 'Sam’s phone', scopes: ['inference', 'agent'], ttl_seconds: 300, user_id: 'u1' } },
+    { path: '/api/v1/auth/pairings/p-1', method: 'DELETE', body: undefined },
+  ]);
+  answer = { pairing: { id: 'p-2', scopes: ['root'], expires_at: 2_000_000_000 }, code: 'c-2' };
+  await assert.rejects(client.createPairing('u1', 'Phone', ['inference']), /invalid invitation/);
+});

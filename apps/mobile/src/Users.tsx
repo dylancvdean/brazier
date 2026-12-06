@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Alert, ScrollView, Switch, Text, TextInput, View } from 'react-native';
-import type { ManagedUser } from './api.ts';
+import { Alert, ScrollView, Share, Switch, Text, TextInput, View } from 'react-native';
+import type { PairingScope } from '../../../packages/pairing/src/invite.ts';
+import type { ManagedUser, PairingWarning } from './api.ts';
+import { agentBlock, inviteScopes, inviteText, type CreatedPairing, type InviteHost } from './invites.ts';
 import { useTheme } from './theme.ts';
 import { Action, barTextScale, Busy, ErrorText, errorText, IconButton, useStyles } from './ui.tsx';
 
@@ -9,12 +11,22 @@ export type UsersClient = {
   createUser(name: string): Promise<ManagedUser>;
   updateUser(id: string, change: { name?: string; agent_allowed?: boolean }): Promise<ManagedUser>;
   removeUser(id: string): Promise<void>;
+  createPairing(userId: string, clientName: string, scopes: PairingScope[]): Promise<CreatedPairing & { warnings: PairingWarning[] }>;
+  cancelPairing(id: string): Promise<void>;
+};
+
+/** An invitation being filled in for a user, or the one the host just issued. */
+type Inviting = {
+  userId: string; device: string; agent: boolean; management: boolean;
+  created?: CreatedPairing & { warnings: PairingWarning[] };
 };
 
 const devices = (count: number) => count === 1 ? '1 device' : `${count} devices`;
 
-/** The host's users, for its owner: add, rename, allow Agent, remove. Devices are invited from the host. */
-export function Users({ client, hostName, onChanged, onClose }: {
+/** The host's users, for its owner: add, rename, allow Agent, remove, and invite a device for one of them. */
+export function Users({ client, hostName, invite, onChanged, onClose }: {
+  /** How a device invited from this phone reaches the host, and what this phone may grant. */
+  invite: InviteHost | null;
   /** Null unless this phone is the owner's and may manage the host. */
   client: UsersClient | null; hostName: string; onChanged: () => void; onClose: () => void;
 }) {
@@ -26,6 +38,7 @@ export function Users({ client, hostName, onChanged, onClose }: {
   const [name, setName] = useState('');
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [inviting, setInviting] = useState<Inviting | null>(null);
 
   const load = useCallback(async () => {
     if (!client) return;
@@ -62,6 +75,71 @@ export function Users({ client, hostName, onChanged, onClose }: {
     ]);
   };
 
+  const createInvite = (user: ManagedUser) => {
+    if (!client || !invite || !inviting || busy) return;
+    const { device, agent, management } = inviting;
+    setBusy(true);
+    client.createPairing(user.id, device.trim(), inviteScopes(user, invite, { agent, management }))
+      .then((created) => { setError(''); setInviting((current) => current?.userId === user.id ? { ...current, created } : current); },
+        (cause: unknown) => setError(errorText(cause)))
+      .finally(() => setBusy(false));
+  };
+
+  /** Closes the invitation; one that was issued and not yet used is cancelled so it cannot be claimed later. */
+  const closeInvite = () => {
+    const id = inviting?.created?.pairing.id;
+    setInviting(null);
+    if (client && id) void client.cancelPairing(id).catch(() => undefined).then(load).catch(() => undefined);
+  };
+
+  const inviteCard = (user: ManagedUser) => {
+    if (!invite || inviting?.userId !== user.id) return null;
+    const { created } = inviting;
+    if (created) {
+      const text = inviteText(invite, created);
+      return <View style={{ gap: 10 }}>
+        <Text style={styles.body}>Invitation for {user.name}</Text>
+        <Text style={styles.listMeta}>Valid for five minutes, for one device. On the new device, open Brazier and paste
+          it where it asks for a pairing invite. Share it only with {user.role === 'admin' ? 'your own device' : user.name}:
+          {' '}whoever uses it joins {hostName} as {user.name}.</Text>
+        {created.warnings.map((item) => <Text key={item.code} accessibilityRole="alert" style={styles.listMeta}>{item.message}</Text>)}
+        <Text selectable accessibilityLabel="Pairing invite" style={[styles.input, styles.listMeta]}>{text}</Text>
+        <View style={styles.row}>
+          <Action label="Share invite" onPress={() => void Share.share({ message: text }).catch(() => undefined)} />
+          <Action label="Done" quiet onPress={() => { setInviting(null); void load().catch(() => undefined); }} />
+          <Action label="Cancel invite" danger onPress={closeInvite} />
+        </View>
+      </View>;
+    }
+    const blocked = agentBlock(user, invite);
+    const toggle = (label: string, detail: string, value: boolean, disabled: boolean, set: (next: boolean) => void) =>
+      <View style={[styles.row, { alignItems: 'center', justifyContent: 'space-between' }]}>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.body}>{label}</Text>
+          <Text style={styles.listMeta}>{detail}</Text>
+        </View>
+        <Switch accessibilityLabel={label} value={value} disabled={busy || disabled} onValueChange={set}
+          trackColor={{ true: palette.accent }} />
+      </View>;
+    return <View style={{ gap: 10 }}>
+      <Text style={styles.body}>Invite a device for {user.name}</Text>
+      <TextInput accessibilityLabel="Device name" style={styles.input} value={inviting.device} placeholder="Device name, such as Sam’s phone"
+        placeholderTextColor={palette.muted} keyboardAppearance={palette.dark ? 'dark' : 'light'} maxLength={60}
+        onChangeText={(device) => setInviting({ ...inviting, device })} />
+      <Text style={styles.listMeta}>The device can chat and generate with {hostName}’s models as {user.name}.</Text>
+      {toggle('Agent and Computer Use', blocked || 'Run tasks that read and change files and run commands on the host.',
+        inviting.agent && !blocked, !!blocked, (agent) => setInviting({ ...inviting, agent }))}
+      {inviting.agent && !blocked && user.role === 'member' && warning
+        ? <Text accessibilityRole="alert" style={styles.listMeta}>{warning}</Text> : null}
+      {toggle('Manage the host', 'Install and remove models and change the host’s shared settings.',
+        inviting.management, false, (management) => setInviting({ ...inviting, management }))}
+      <View style={styles.row}>
+        <Action label="Create invite" disabled={busy || !inviting.device.trim()} onPress={() => createInvite(user)} />
+        <Action label="Cancel" quiet onPress={() => setInviting(null)} />
+      </View>
+    </View>;
+  };
+
   const remove = (user: ManagedUser) => Alert.alert(`Remove ${user.name}?`,
     `${user.device_count === 0 ? 'Their' : user.device_count === 1 ? 'Their device stops working at once, and their'
       : `Their ${user.device_count} devices stop working at once, and their`} conversations, memories, generations and files on ${hostName} are deleted. This cannot be undone.`, [
@@ -78,8 +156,7 @@ export function Users({ client, hostName, onChanged, onClose }: {
       <Text style={styles.body}>Users are managed by the owner of {hostName}, from a device with host management access.</Text>
     </View> : <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled">
       <Text style={styles.listMeta}>People who use {hostName}. Each has their own conversations, files and memories;
-        models and settings are shared. To add a device for someone, create an invite for them on the host in
-        Manage → Connections.</Text>
+        models and settings are shared. Invite a device for someone here, or on the host in Manage → Connections.</Text>
       {error ? <ErrorText message={error} /> : null}
       {users === null && !error ? <Busy inline label="Loading users…" /> : null}
       {users?.map((user) => <View key={user.id} style={styles.card}>
@@ -95,7 +172,7 @@ export function Users({ client, hostName, onChanged, onClose }: {
             }} />
             <Action label="Cancel" quiet onPress={() => setRenaming(null)} />
           </View>
-        </> : <>
+        </> : inviting?.userId === user.id && invite ? inviteCard(user) : <>
           <Text style={styles.body}>{user.name}{user.role === 'admin' ? '  ·  Owner (you)' : ''}</Text>
           <Text style={styles.listMeta}>{devices(user.device_count)}</Text>
           {user.role === 'admin' ? null : <View style={[styles.row, { alignItems: 'center', justifyContent: 'space-between' }]}>
@@ -104,6 +181,8 @@ export function Users({ client, hostName, onChanged, onClose }: {
               onValueChange={(allowed) => allowAgent(user, allowed)} trackColor={{ true: palette.accent }} />
           </View>}
           <View style={styles.row}>
+            {invite ? <Action label="Invite a device" quiet disabled={busy || !!inviting?.created}
+              onPress={() => setInviting({ userId: user.id, device: '', agent: false, management: false })} /> : null}
             <Action label="Rename" quiet disabled={busy} onPress={() => setRenaming({ id: user.id, name: user.name })} />
             {user.role === 'admin' ? null : <Action label="Remove" danger disabled={busy} onPress={() => remove(user)} />}
           </View>

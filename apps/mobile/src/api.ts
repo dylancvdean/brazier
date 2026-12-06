@@ -339,6 +339,26 @@ export function daemonClient(fetch: Request, credential: Credential) {
     createUser: (name: string) => json<ManagedUser>('/api/v1/auth/users', post({ name })),
     updateUser: (id: string, change: { name?: string; agent_allowed?: boolean }) =>
       json<ManagedUser>(`/api/v1/auth/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(change) }),
+    /** Starts a five-minute, one-time invitation for a device that will belong to `userId`. */
+    async createPairing(userId: string, clientName: string, scopes: PairingScope[]): Promise<{
+      pairing: { id: string; scopes: PairingScope[]; expires_at: number }; code: string; warnings: PairingWarning[];
+    }> {
+      const data = await json<{ pairing?: { id?: unknown; scopes?: unknown; expires_at?: unknown }; code?: unknown; warnings?: unknown }>(
+        '/api/v1/auth/pairings', post({ client_name: clientName, scopes, ttl_seconds: 300, user_id: userId }));
+      const { pairing, code } = data;
+      if (typeof pairing?.id !== 'string' || typeof code !== 'string' || !Number.isSafeInteger(pairing.expires_at) ||
+          !Array.isArray(pairing.scopes) || !pairing.scopes.every((scope) => PAIRING_SCOPES.includes(scope))) {
+        throw new DaemonError('The host returned an invalid invitation.');
+      }
+      return {
+        pairing: { id: pairing.id, scopes: pairing.scopes as PairingScope[], expires_at: pairing.expires_at as number },
+        code, warnings: pairingWarnings(data.warnings),
+      };
+    },
+    async cancelPairing(id: string): Promise<void> {
+      // Answers 204 with no body.
+      await request(fetch, credential.origin, `/api/v1/auth/pairings/${encodeURIComponent(id)}`, { method: 'DELETE' }, credential.apiKey);
+    },
     async removeUser(id: string): Promise<void> {
       await json(`/api/v1/auth/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
     },

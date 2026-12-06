@@ -34,6 +34,8 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   const styles = useStyles();
   const palette = useTheme();
   const [models, setModels] = useState<Model[] | null>(null);
+  /** The model list could not be read, which is not the same as the host having none. */
+  const [unlisted, setUnlisted] = useState(false);
   const [form, setForm] = useState(() => blank('image'));
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [shown, setShown] = useState<HistoryEntry | null>(null);
@@ -98,11 +100,12 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       const found = await api.models();
       if (!alive.current) return;
       setModels(found);
+      setUnlisted(false);
       // A model on this device can have been deleted in Models since it was chosen.
       setForm((previous) => previous.modelId && !(api.local && !found.some(({ id }) => id === previous.modelId)) ? previous
         : { ...previous, modelId: generationModels(found, previous.modality)[0]?.id ?? '' });
     } catch (cause) {
-      if (alive.current) { setModels((previous) => previous ?? []); report(cause); }
+      if (alive.current) { setModels((previous) => previous ?? []); setUnlisted(true); report(cause); }
     }
   }
 
@@ -328,11 +331,11 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
           </Text>
         </Pressable>)}
       </View>}
-      {models && !choices.length ? <Text style={styles.emptyText}>
+      {models && !choices.length && !unlisted ? <Text style={styles.emptyText}>
         {api.local ? `No ${form.modality} model is on this device. Add one in Models${form.modality === 'image' ? ' from a Hugging Face repository' : ''}.`
           : `No ${form.modality} model is installed on ${hostName}. Add one in the desktop app’s Models view.`}
       </Text> : null}
-      {models && !choices.length && onOpenModels ? <Action label="Add a model" onPress={onOpenModels} /> : null}
+      {models && !choices.length && !unlisted && onOpenModels ? <Action label="Add a model" onPress={onOpenModels} /> : null}
       <TextInput accessibilityLabel="Prompt" style={[styles.input, styles.invite]} multiline value={form.prompt}
         onChangeText={(prompt) => set({ prompt })} editable={!running} placeholderTextColor={palette.muted}
         placeholder={form.modality === 'image' ? 'Describe the image' : 'Describe the video'} />
@@ -405,7 +408,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
           <Text style={styles.listText}>{label(id)}</Text>
         </Pressable>)}
         {!choices.length ? <Text style={[styles.emptyText, { padding: 18 }]}>
-          {models ? `No ${form.modality} model is installed on ${hostName}.` : 'Loading models…'}
+          {unlisted ? `Could not read the models on ${hostName}.` : models ? `No ${form.modality} model is installed on ${hostName}.` : 'Loading models…'}
         </Text> : null}
       </ScrollView>
     </Sheet>
