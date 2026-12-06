@@ -2189,11 +2189,22 @@ async fn upload_blob(
     let store = auth.store(&state);
     // Whether this upload made the file the caller's. A client that made it
     // for something it then discards, such as an incognito chat, may give it
-    // up again; one the caller already held is in use elsewhere.
-    let created = !store
-        .holds_blob(&blob_store::sha256_hex(&bytes))
-        .await
-        .map_err(ApiError::internal)?;
+    // up again; one the caller already held is in use elsewhere. So is a file
+    // the host has that no user holds yet: something older still names it,
+    // such as a tool result of an Agent session, and it must outlive the chat.
+    let sha256 = blob_store::sha256_hex(&bytes);
+    let unclaimed = blob_store::blob_path(&state.data_dir, &sha256)
+        .is_ok_and(|path| path.is_file())
+        && !state
+            .db
+            .blob_is_referenced(&sha256)
+            .await
+            .map_err(ApiError::internal)?;
+    let created = !unclaimed
+        && !store
+            .holds_blob(&sha256)
+            .await
+            .map_err(ApiError::internal)?;
     let stored = blob_store::store_bytes(
         &state.data_dir,
         &bytes,
@@ -11748,6 +11759,15 @@ mod tests {
         let Json(body) = delete(&admin, &sha256).await.unwrap();
         assert_eq!(body["deleted"], true);
         assert!(!path.exists());
+
+        // A file the host made that nobody holds yet is not the uploader's to
+        // discard: whatever made it may still name it.
+        let made = blob_store::store_bytes(dir.path(), b"made by a tool", "text/plain", None)
+            .await
+            .unwrap();
+        let found = upload(&ben_auth, "made by a tool").await;
+        assert_eq!(found["sha256"], made.sha256);
+        assert_eq!(found["created"], false);
 
         // A file in one user's saved chat survives the other discarding it,
         // and that user's own delete keeps it.
