@@ -1679,8 +1679,7 @@ export async function streamCompletion(
   options?: {
     builtinTools?: boolean
     builtinToolNames?: string[]
-    /** Client-side tools offered to the model; their calls come back in
-     * `clientToolCalls` because the daemon has no server-side handler. */
+    /** Tools this client runs itself; their calls come back in `clientToolCalls`. */
     extraTools?: OpenAiFunctionTool[]
     toolChoice?: 'auto' | 'none' | { type: 'function'; function: { name: string } }
     onToolCall?: (record: ToolCallRecord) => void
@@ -1696,6 +1695,10 @@ export async function streamCompletion(
      * away and saves the reply under `parent` itself (see `savedMessages`).
      */
     hostTurn?: { conversation: string; parent: string }
+    /** Use the host's memory in this turn: when the host's memory is on, it
+     * offers the model `save_memory` and `recall_memory` and runs them itself.
+     * `conversation` and `message` record where a saved memory came from. */
+    memory?: { conversation?: string; message?: string }
   }
 ): Promise<StreamCompletionResult> {
   const daemon = await connection()
@@ -1732,6 +1735,14 @@ export async function streamCompletion(
         : {}),
       ...(options?.extraTools?.length ? { tools: options.extraTools } : {}),
       ...(toolChoice ? { tool_choice: toolChoice } : {}),
+      ...(options?.memory
+        ? {
+            brazier_memory: {
+              source_conversation_id: options.memory.conversation,
+              source_message_id: options.memory.message
+            }
+          }
+        : {}),
       ...(typeof options?.enableReasoning === 'boolean'
         ? { enable_reasoning: options.enableReasoning }
         : {}),
