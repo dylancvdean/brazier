@@ -171,8 +171,13 @@ contextBridge.exposeInMainWorld('brazier', {
     invoke('brazier:agent-execution:set', mode),
   verifyConnection: (): Promise<ConnectionVerification> =>
     invoke('brazier:connection-profiles:verify'),
-  previewPairing: (origin: string, id: string, code: string): Promise<PairingPreview> =>
-    invoke('brazier:connection-profiles:preview-pairing', origin, id, code),
+  previewPairing: (
+    origin: string,
+    id: string,
+    code: string,
+    certificateSha256?: string
+  ): Promise<PairingPreview> =>
+    invoke('brazier:connection-profiles:preview-pairing', origin, id, code, certificateSha256),
   verifyPairingOrigin: (origin: string): Promise<VerifiedPairingOrigin> =>
     invoke('brazier:connection-profiles:verify-pairing-origin', origin),
   localPairingOrigin: (): Promise<string | null> =>

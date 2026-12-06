@@ -27,6 +27,7 @@ import {
   type WorkerConnection,
   type WorkerMessage
 } from '../agent/core/protocol'
+import { routedFetch } from '../agent/certificateFetch'
 
 type Pending = {
   resolve: (value: unknown) => void
@@ -509,7 +510,7 @@ export class AgentSupervisor {
   private async cancelDaemon(connection: WorkerConnection, sessionId: string): Promise<void> {
     const headers = new Headers({ 'content-type': 'application/json' })
     if (connection.apiKey) headers.set('authorization', `Bearer ${connection.apiKey}`)
-    const fetch_ = this.options.fetch ?? fetch
+    const fetch_ = this.options.fetch ?? routedFetch(fetch, () => [connection])
     const response = await fetch_(
       `${connection.address}/api/v1/agent/sessions/${encodeURIComponent(sessionId)}/cancel`,
       {
@@ -531,7 +532,7 @@ export class AgentSupervisor {
   ): Promise<void> {
     const headers = new Headers({ 'content-type': 'application/json' })
     if (connection.apiKey) headers.set('authorization', `Bearer ${connection.apiKey}`)
-    const fetch_ = this.options.fetch ?? fetch
+    const fetch_ = this.options.fetch ?? routedFetch(fetch, () => [connection])
     const response = await fetch_(
       `${connection.address}/api/v1/agent/sessions/${encodeURIComponent(sessionId)}`,
       {

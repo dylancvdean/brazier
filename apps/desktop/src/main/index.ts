@@ -17,6 +17,7 @@ import {
   summarizeConnectionProfile,
   type AgentExecutionMode,
   type AgentExecutionState,
+  fetchFor,
   previewPairing,
   verifyPairingOrigin,
   localPairingOrigin,
@@ -381,7 +382,7 @@ async function revokeAllDesktopAuthority(): Promise<void> {
     const ready = await profiles.connection()
     const headers = new Headers({ 'content-type': 'application/json' })
     if (ready.api_key) headers.set('authorization', `Bearer ${ready.api_key}`)
-    const response = await fetch(`${ready.address}/api/v1/computer/desktop-authority/revoke-all`, {
+    const response = await fetchFor(ready.address, ready.certificate_sha256)(`${ready.address}/api/v1/computer/desktop-authority/revoke-all`, {
       method: 'POST',
       headers,
       body: '{}',
@@ -1218,6 +1219,17 @@ async function qualificationHost(): Promise<QualificationHost> {
  * profile (plus Vite's own origin in development).
  */
 function installRendererConnectionGuard(profiles: ConnectionProfileManager): void {
+  // A host paired from an invite may serve its own certificate. Chromium's
+  // verdict stands for everything else.
+  session.defaultSession.setCertificateVerifyProc((request, callback) => {
+    const fingerprint = request.certificate.fingerprint
+    const sha256 = fingerprint.startsWith('sha256/')
+      ? Buffer.from(fingerprint.slice('sha256/'.length), 'base64').toString('hex')
+      : ''
+    callback(
+      request.errorCode !== 0 && profiles.trustsCertificate(request.hostname, sha256) ? 0 : -3
+    )
+  })
   const filter = { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }
   session.defaultSession.webRequest.onBeforeRequest(
     filter,
@@ -1702,7 +1714,8 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
   })
   handleTrusted(
     'brazier:connection-profiles:preview-pairing',
-    (_event, origin: string, id: string, code: string) => previewPairing(origin, id, code)
+    (_event, origin: string, id: string, code: string, certificateSha256?: string) =>
+      previewPairing(origin, id, code, { certificateSha256 })
   )
   // Inviting a device opens the local daemon to the network; paired devices
   // keep it open until none remain (checked at launch).

@@ -52,6 +52,7 @@ export function claimConnectionProfile(input: {
   pairingId: string
   code: string
   expectedDaemonInstanceId?: string
+  certificateSha256?: string
 }): ReturnType<typeof window.brazier.claimConnectionProfile> {
   return window.brazier.claimConnectionProfile(input)
 }

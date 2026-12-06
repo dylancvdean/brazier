@@ -24,7 +24,10 @@ created once per data directory (`<data-dir>/tls/`). Its SHA-256 is printed in
 the ready line as `tls_certificate_sha256`, and pairing invites created by the
 desktop for its local daemon carry it as `certificateSha256`. Desktop and mobile
 accept exactly that certificate for the invite's host and port, so LAN pairing
-on `https://<lan-ip>:<port>` works without a proxy or a CA:
+on `https://<lan-ip>:<port>` works without a proxy or a CA. A desktop that
+pairs from such an invite keeps the certificate with the saved connection and
+accepts it for that address only; changing the address drops it, and pairing
+again replaces it:
 
 ```sh
 brazierd --service --host 0.0.0.0

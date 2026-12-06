@@ -124,7 +124,12 @@ declare global {
         }
       }>
       verifyConnection(): Promise<ConnectionVerification>
-      previewPairing(origin: string, id: string, code: string): Promise<PairingPreview>
+      previewPairing(
+        origin: string,
+        id: string,
+        code: string,
+        certificateSha256?: string
+      ): Promise<PairingPreview>
       verifyPairingOrigin(origin: string): Promise<VerifiedPairingOrigin>
       localPairingOrigin(): Promise<string | null>
       tailscalePairingOrigin(): Promise<string | null>
