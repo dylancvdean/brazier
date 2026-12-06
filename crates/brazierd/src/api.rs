@@ -286,6 +286,11 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         .route("/api/v1/auth/pairings/{id}", delete(cancel_pairing_request))
         .route("/api/v1/auth/clients", get(list_api_clients))
         .route("/api/v1/auth/clients/{id}", delete(revoke_api_client))
+        .route("/api/v1/auth/users", get(list_users).post(create_user))
+        .route(
+            "/api/v1/auth/users/{id}",
+            axum::routing::patch(update_user).delete(delete_user),
+        )
         .route("/api/v1/capabilities", get(capabilities))
         .route("/api/v1/support/bundle", get(support_bundle))
         .route(
@@ -325,6 +330,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         )
         .route("/api/v1/memories", get(list_memories).post(create_memory))
         .route(
+            "/api/v1/memories/settings",
+            get(memory_preference).put(update_memory_preference),
+        )
+        .route(
             "/api/v1/memories/{id}",
             get(get_memory).patch(update_memory).delete(delete_memory),
         )
@@ -340,6 +349,7 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             post(upload_blob).layer(DefaultBodyLimit::max(70 * 1024 * 1024)),
         )
         .route("/api/v1/blobs/{sha256}", get(get_blob))
+        .route("/api/v1/queue", get(queue_status))
         .route(
             "/api/v1/huggingface/token",
             get(huggingface_token_status)
@@ -753,7 +763,12 @@ pub struct AuthContext {
     pub client_id: Option<String>,
     pub client_name: String,
     pub scopes: Vec<crate::client_auth::ClientScope>,
+    /// The bootstrap/owner key rather than a paired device.
     pub owner: bool,
+    /// The host user this caller is. Private data is looked up through it.
+    pub user_id: String,
+    /// The host's owner: may manage users and their devices.
+    pub admin: bool,
 }
 
 impl AuthContext {
@@ -767,16 +782,31 @@ impl AuthContext {
                 crate::client_auth::ClientScope::Agent,
             ],
             owner: true,
+            user_id: crate::users::ADMIN_USER_ID.to_owned(),
+            admin: true,
         }
     }
 
-    fn paired(client: crate::client_auth::ApiClient) -> Self {
+    /// A paired device acting as its user. A member's device keeps the
+    /// `agent` scope only while the admin allows Agent for that user.
+    fn paired(client: crate::client_auth::ApiClient, user: &crate::users::User) -> Self {
+        let mut scopes = client.scopes;
+        if !user.is_admin() && !user.agent_allowed {
+            scopes.retain(|scope| *scope != crate::client_auth::ClientScope::Agent);
+        }
         Self {
             client_id: Some(client.id),
             client_name: client.name,
-            scopes: client.scopes,
+            scopes,
             owner: false,
+            user_id: user.id.clone(),
+            admin: user.is_admin(),
         }
+    }
+
+    /// This caller's private data.
+    fn store<'a>(&'a self, state: &'a AppState) -> crate::users::UserStore<'a> {
+        state.db.user(&self.user_id)
     }
 
     pub fn has_scope(&self, scope: crate::client_auth::ClientScope) -> bool {
@@ -826,6 +856,7 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
             "/api/v1/generate",
             "/api/v1/voice",
             "/api/v1/tools",
+            "/api/v1/queue",
         ]
         .iter()
         .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
@@ -897,8 +928,8 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
     let context = if bool::from(owner_matched) {
         Some(AuthContext::owner("owner"))
     } else if let Some(api_key) = supplied {
-        match state.db.authenticate_api_client(api_key).await {
-            Ok(client) => client.map(AuthContext::paired),
+        match paired_auth_context(&state.db, api_key).await {
+            Ok(context) => context,
             Err(error) => {
                 tracing::error!(%error, "client credential lookup failed");
                 return (
@@ -933,6 +964,84 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
     }
     request.extensions_mut().insert(context);
     next.run(request).await
+}
+
+/// The device a paired credential belongs to, as its user. A device whose
+/// user is gone does not authenticate.
+async fn paired_auth_context(
+    db: &crate::db::Database,
+    api_key: &str,
+) -> anyhow::Result<Option<AuthContext>> {
+    let Some(client) = db.authenticate_api_client(api_key).await? else {
+        return Ok(None);
+    };
+    let Some(user) = db.get_user(&client.user_id).await? else {
+        return Ok(None);
+    };
+    Ok(Some(AuthContext::paired(client, &user)))
+}
+
+/// The user a session's stored owner stands for. Sessions record the device
+/// that started them (or `owner` for the bootstrap key); they belong to that
+/// device's user, so the same person's other devices share them.
+async fn principal_user_id(db: &crate::db::Database, principal: &str) -> Option<String> {
+    if principal == "owner" {
+        return Some(crate::users::ADMIN_USER_ID.to_owned());
+    }
+    db.api_client_user_id(principal).await.ok().flatten()
+}
+
+/// Whether a session started by `principal` belongs to the caller's user.
+async fn owns_principal(state: &AppState, auth: &AuthContext, principal: &str) -> bool {
+    auth.decision_actor_id() == principal
+        || principal_user_id(&state.db, principal).await.as_deref() == Some(&auth.user_id)
+}
+
+/// Shown wherever a client can give a member's device the `agent` scope.
+const AGENT_ACCESS_WARNING: &str = "Agent and Computer Use run as this host's own account. \
+     A user who can use them can read and change this computer's files and run commands on it, \
+     including other users' data stored here. Turn this on only for people you would hand this \
+     computer to.";
+
+fn user_json(user: &crate::users::User) -> Value {
+    json!({
+        "id": user.id,
+        "name": user.name,
+        "role": user.role,
+        "agent_allowed": user.is_admin() || user.agent_allowed,
+    })
+}
+
+/// Warnings a client must show before an invite with these scopes is shared
+/// or accepted.
+fn pairing_warnings(
+    user: &crate::users::User,
+    scopes: &[crate::client_auth::ClientScope],
+) -> Vec<Value> {
+    if !user.is_admin() && scopes.contains(&crate::client_auth::ClientScope::Agent) {
+        vec![json!({ "code": "agent_host_access", "message": AGENT_ACCESS_WARNING })]
+    } else {
+        Vec::new()
+    }
+}
+
+fn require_admin(auth: &AuthContext) -> ApiResult<()> {
+    if auth.admin {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "Only the host's owner can manage users and other people's devices.",
+        ))
+    }
+}
+
+async fn user_or_not_found(state: &AppState, id: &str) -> ApiResult<crate::users::User> {
+    state
+        .db
+        .get_user(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("user does not exist"))
 }
 
 static DAEMON_BOOT_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -972,6 +1081,10 @@ struct CreatePairingRequest {
     scopes: Vec<crate::client_auth::ClientScope>,
     #[serde(default)]
     ttl_seconds: Option<u64>,
+    /// The user the device will belong to. Defaults to the caller's own user;
+    /// only the host's owner may name another.
+    #[serde(default)]
+    user_id: Option<String>,
 }
 
 /// Begin an operator-authorized pairing. The code is returned only here; list
@@ -992,9 +1105,27 @@ async fn create_pairing_request(
             "A paired client can grant only scopes it already holds.",
         ));
     }
+    let user_id = request.user_id.as_deref().unwrap_or(&auth.user_id);
+    if user_id != auth.user_id {
+        require_admin(&auth)?;
+    }
+    let user = user_or_not_found(&state, user_id).await?;
+    if !user.is_admin()
+        && !user.agent_allowed
+        && request
+            .scopes
+            .contains(&crate::client_auth::ClientScope::Agent)
+    {
+        return Err(ApiError::bad_request(format!(
+            "Agent is turned off for {}. Allow it for that user before inviting a device with \
+             the agent scope.",
+            user.name
+        )));
+    }
     let created = state
         .db
-        .create_pairing_request(
+        .create_pairing_request_for(
+            &user.id,
             &request.client_name,
             &request.scopes,
             request
@@ -1006,27 +1137,47 @@ async fn create_pairing_request(
     Ok(pairing_response(json!({
         "pairing": created.request,
         "code": created.code,
+        "user": user_json(&user),
+        "warnings": pairing_warnings(&user, &created.request.scopes),
     })))
 }
 
-async fn list_pairing_requests(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let requests = state
+/// The owner sees every invite; anyone else sees their own user's.
+async fn list_pairing_requests(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let mut requests = state
         .db
         .list_pairing_requests()
         .await
         .map_err(ApiError::internal)?;
+    if !auth.admin {
+        requests.retain(|request| request.user_id == auth.user_id);
+    }
     Ok(Json(json!({ "data": requests })))
 }
 
 async fn cancel_pairing_request(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    if !state
+    let visible = match state
         .db
-        .cancel_pairing_request(&id)
+        .pairing_request(&id)
         .await
         .map_err(ApiError::internal)?
+    {
+        Some(request) => auth.admin || request.user_id == auth.user_id,
+        None => false,
+    };
+    if !visible
+        || !state
+            .db
+            .cancel_pairing_request(&id)
+            .await
+            .map_err(ApiError::internal)?
     {
         return Err(ApiError::not_found(
             "pairing request does not exist or is no longer pending",
@@ -1080,12 +1231,20 @@ async fn preview_pairing_request(
         .daemon_identity(None)
         .await
         .map_err(ApiError::internal)?;
+    // Enough for the receiving device to say "Joining <host> as <user>".
+    let user = user_or_not_found(&state, &pairing.user_id).await?;
     Ok(pairing_response(json!({
         "pairing": pairing,
         "daemon": {
             "instance_id": daemon.instance_id,
             "display_name": daemon.display_name,
         },
+        "user": {
+            "id": user.id,
+            "name": user.name,
+            "role": user.role,
+        },
+        "warnings": pairing_warnings(&user, &pairing.scopes),
     })))
 }
 
@@ -1113,30 +1272,53 @@ async fn claim_pairing_request(
         .claim_pairing_request(&id, &request.code)
         .await
         .map_err(pairing_error)?;
+    let user = user_or_not_found(&state, &issued.client.user_id).await?;
     Ok(pairing_response(json!({
         "client": issued.client,
         "api_key": issued.api_key,
+        "user": {
+            "id": user.id,
+            "name": user.name,
+            "role": user.role,
+        },
     })))
 }
 
-async fn list_api_clients(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let clients = state
+/// The owner sees every device; anyone else sees their own user's.
+async fn list_api_clients(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let mut clients = state
         .db
         .list_api_clients()
         .await
         .map_err(ApiError::internal)?;
+    if !auth.admin {
+        clients.retain(|client| client.user_id == auth.user_id);
+    }
     Ok(Json(json!({ "data": clients })))
 }
 
 async fn revoke_api_client(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    if !state
-        .db
-        .revoke_api_client(&id)
-        .await
-        .map_err(ApiError::internal)?
+    let visible = auth.admin
+        || state
+            .db
+            .api_client_user_id(&id)
+            .await
+            .map_err(ApiError::internal)?
+            .as_deref()
+            == Some(&auth.user_id);
+    if !visible
+        || !state
+            .db
+            .revoke_api_client(&id)
+            .await
+            .map_err(ApiError::internal)?
     {
         return Err(ApiError::not_found(
             "client does not exist or is already revoked",
@@ -1152,6 +1334,200 @@ async fn revoke_api_client(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The host's users, for the owner. Each carries how many devices it has.
+async fn list_users(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&auth)?;
+    let users = state.db.list_users().await.map_err(ApiError::internal)?;
+    let clients = state
+        .db
+        .list_api_clients()
+        .await
+        .map_err(ApiError::internal)?;
+    let data: Vec<Value> = users
+        .iter()
+        .map(|user| {
+            let mut entry = user_json(user);
+            entry["created_at"] = json!(user.created_at);
+            entry["device_count"] = json!(
+                clients
+                    .iter()
+                    .filter(|client| client.user_id == user.id && client.revoked_at.is_none())
+                    .count()
+            );
+            entry
+        })
+        .collect();
+    Ok(Json(json!({
+        "data": data,
+        "agent_access_warning": AGENT_ACCESS_WARNING,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateUserRequest {
+    name: String,
+    /// Off unless asked for: see [`AGENT_ACCESS_WARNING`].
+    #[serde(default)]
+    agent_allowed: bool,
+}
+
+fn user_change_error(error: anyhow::Error) -> ApiError {
+    if error.is::<crate::users::UserNotFound>() {
+        ApiError::not_found(error)
+    } else {
+        ApiError::bad_request(error)
+    }
+}
+
+fn user_response(user: &crate::users::User) -> Value {
+    let mut body = user_json(user);
+    body["created_at"] = json!(user.created_at);
+    body["warnings"] = if !user.is_admin() && user.agent_allowed {
+        json!([{ "code": "agent_host_access", "message": AGENT_ACCESS_WARNING }])
+    } else {
+        json!([])
+    };
+    body
+}
+
+async fn create_user(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<CreateUserRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    require_admin(&auth)?;
+    let user = state
+        .db
+        .create_user(&request.name, request.agent_allowed)
+        .await
+        .map_err(user_change_error)?;
+    Ok((StatusCode::CREATED, Json(user_response(&user))))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateUserRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    agent_allowed: Option<bool>,
+}
+
+/// Rename a user, or allow or stop Agent for a member. Stopping it takes the
+/// `agent` scope from that user's devices on their next request.
+async fn update_user(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+    Json(request): Json<UpdateUserRequest>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&auth)?;
+    let user = state
+        .db
+        .update_user(&id, request.name.as_deref(), request.agent_allowed)
+        .await
+        .map_err(user_change_error)?;
+    Ok(Json(user_response(&user)))
+}
+
+/// Remove a member: their devices stop working at once, and their
+/// conversations, memories, generations, agent sessions and files they alone
+/// held are deleted. Nothing of theirs is shown to the owner on the way.
+async fn delete_user(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&auth)?;
+    let user = user_or_not_found(&state, &id).await?;
+    if user.is_admin() {
+        return Err(ApiError::bad_request("The host's owner cannot be removed."));
+    }
+    let clients: Vec<String> = state
+        .db
+        .list_api_clients()
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .filter(|client| client.user_id == id)
+        .map(|client| client.id)
+        .collect();
+    // Live work first, while its owner can still be told apart.
+    let voice = state.runtime.voice_state().await;
+    if let Some(session) = voice.sessions.active_session().await
+        && clients
+            .iter()
+            .any(|client| client == session.owner_client_id())
+        && let Err(error) = voice.sessions.end_session(&session.id).await
+    {
+        tracing::warn!(%error, "could not stop a removed user's voice session");
+    }
+    for session in state.computer_broker.list_sessions().await {
+        if clients.contains(&session.owner_client_id)
+            && let Err(error) = state.computer_broker.delete_session(&session.id).await
+        {
+            tracing::warn!(%error, "could not remove a removed user's computer session");
+        }
+    }
+    let sessions = state
+        .db
+        .list_agent_sessions_of(&id)
+        .await
+        .map_err(ApiError::internal)?;
+    for session in &sessions {
+        state
+            .agent_broker
+            .terminate_session_processes(&session.id)
+            .await;
+        // A subagent shares its parent's worktree; the parent's removal covers it.
+        if !is_subagent_session(session.runtime_metadata.as_ref())
+            && let Some(worktree) =
+                crate::agent_worktree::worktree_from_metadata(session.runtime_metadata.as_ref())
+            && let Err(error) = crate::agent_worktree::remove_worktree(&worktree, true).await
+        {
+            tracing::warn!(%error, "could not remove a removed user's agent worktree");
+        }
+    }
+    let removed = state.db.delete_user(&id).await.map_err(user_change_error)?;
+    // Their queued generations never start; one that is running stops, and
+    // what it would have saved is dropped when it ends.
+    state.gpu_queue.stop_waiting(&id);
+    if state.gpu_queue.active_user().as_deref() == Some(id.as_str()) {
+        sdcpp::cancel_active_generation();
+    }
+    let data_dir = state.data_dir.clone();
+    let user_id = id.clone();
+    let mut blobs = removed.orphaned_blobs.clone();
+    let generated =
+        tokio::task::spawn_blocking(move || generation_log::delete_user(&data_dir, &user_id))
+            .await
+            .map_err(ApiError::internal)?
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not clear a removed user's generation history");
+                Vec::new()
+            });
+    for sha256 in generated {
+        if !blobs.contains(&sha256) {
+            blobs.push(sha256);
+        }
+    }
+    for sha256 in &blobs {
+        remove_unheld_blob(&state, sha256).await;
+    }
+    // Long tool output the sessions kept as files; their records are gone.
+    let artifacts = state.data_dir.join("agent").join("artifacts");
+    for path in removed.artifact_paths {
+        let path = PathBuf::from(path);
+        if path.parent() == Some(artifacts.as_path()) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+    state.agent_broker.notify_approvals();
+    Ok(Json(json!({ "deleted": true })))
+}
+
 /// The small, authenticated handshake a remote desktop client needs before it
 /// assumes a daemon speaks its management API. Keep this independent from the
 /// much larger capabilities response: compatibility must be checkable even
@@ -1165,11 +1541,13 @@ async fn daemon_info(
         .daemon_identity(None)
         .await
         .map_err(ApiError::internal)?;
+    let user = user_or_not_found(&state, &auth.user_id).await?;
     Ok(Json(json!({
         "product": "brazier",
         "version": env!("CARGO_PKG_VERSION"),
         "boot_id": daemon_boot_id(),
-        "management_api": { "major": 1, "minor": 0 },
+        // Minor 1: users (`user` below, `/api/v1/auth/users`, per-user data).
+        "management_api": { "major": 1, "minor": 1 },
         "openai_api": { "chat_completions": "/v1/chat/completions", "responses": "/v1/responses" },
         "daemon": {
             "instance_id": identity.instance_id,
@@ -1183,6 +1561,9 @@ async fn daemon_info(
             "scopes": auth.scopes,
             "owner": auth.owner,
         },
+        // Who this device is on this host. Conversations, memories and the
+        // rest of the private data it sees are this user's.
+        "user": user_json(&user),
     })))
 }
 
@@ -1309,10 +1690,11 @@ async fn support_bundle(State(state): State<AppState>) -> ApiResult<Response> {
 
 async fn list_conversations(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Query(query): Query<ConversationListQuery>,
 ) -> ApiResult<Json<Value>> {
-    let conversations = state
-        .db
+    let conversations = auth
+        .store(&state)
         .list_conversations(query.q.as_deref())
         .await
         .map_err(ApiError::internal)?;
@@ -1326,10 +1708,11 @@ struct ConversationListQuery {
 
 async fn export_conversation(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ConversationExport>> {
-    state
-        .db
+    owned_conversation(&state, &auth, &id).await?;
+    auth.store(&state)
         .export_conversation(&state.data_dir, &id)
         .await
         .map(Json)
@@ -1338,10 +1721,11 @@ async fn export_conversation(
 
 async fn import_conversation(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(export): Json<ConversationExport>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let conversation = state
-        .db
+    let conversation = auth
+        .store(&state)
         .import_conversation(&state.data_dir, export)
         .await
         .map_err(ApiError::bad_request)?;
@@ -1350,6 +1734,7 @@ async fn import_conversation(
 
 async fn create_conversation(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(request): Json<CreateConversation>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let title = request
@@ -1358,35 +1743,46 @@ async fn create_conversation(
         .map(str::trim)
         .filter(|title| !title.is_empty())
         .unwrap_or("New conversation");
-    let conversation = state
-        .db
+    let conversation = auth
+        .store(&state)
         .create_conversation(title)
         .await
         .map_err(ApiError::internal)?;
     Ok((StatusCode::CREATED, Json(json!(conversation))))
 }
 
+/// The caller's conversation. One that belongs to another user answers
+/// exactly as one that does not exist.
+async fn owned_conversation(
+    state: &AppState,
+    auth: &AuthContext,
+    id: &str,
+) -> ApiResult<crate::types::Conversation> {
+    auth.store(state)
+        .get_conversation(id)
+        .await
+        .map_err(|_| ApiError::not_found("conversation not found"))
+}
+
 async fn get_conversation(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let conversation = state
-        .db
-        .get_conversation(&id)
-        .await
-        .map_err(ApiError::not_found)?;
-    Ok(Json(json!(conversation)))
+    Ok(Json(json!(owned_conversation(&state, &auth, &id).await?)))
 }
 
 /// Bind the conversation to an agent session, retitle it, or store the compact
 /// summary a voice session is seeded with.
 async fn update_conversation(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     Json(request): Json<crate::types::UpdateConversation>,
 ) -> ApiResult<Json<Value>> {
-    let conversation = state
-        .db
+    owned_conversation(&state, &auth, &id).await?;
+    let conversation = auth
+        .store(&state)
         .update_conversation(&id, request)
         .await
         .map_err(ApiError::bad_request)?;
@@ -1395,22 +1791,24 @@ async fn update_conversation(
 
 async fn delete_conversation(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    state
-        .db
+    auth.store(&state)
         .delete_conversation(&id)
         .await
-        .map_err(ApiError::not_found)?;
+        .map_err(|_| ApiError::not_found("conversation not found"))?;
     Ok(Json(json!({ "deleted": true })))
 }
 
 async fn list_messages(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let messages = state
-        .db
+    owned_conversation(&state, &auth, &id).await?;
+    let messages = auth
+        .store(&state)
         .list_messages(&id)
         .await
         .map_err(ApiError::internal)?;
@@ -1419,19 +1817,20 @@ async fn list_messages(
 
 async fn create_message(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     Json(request): Json<CreateMessage>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    if conversation_is_incognito(&state, &id).await? {
+    if conversation_is_incognito(&state, &auth, &id).await? {
         return Err(ApiError::bad_request(
             "incognito conversations are ephemeral and cannot store messages",
         ));
     }
-    register_message_blobs(&state, &request.content)
+    register_message_blobs(&state, &auth.user_id, &request.content)
         .await
         .map_err(ApiError::bad_request)?;
-    let message = state
-        .db
+    let message = auth
+        .store(&state)
         .create_message(&id, request)
         .await
         .map_err(ApiError::bad_request)?;
@@ -1441,21 +1840,24 @@ async fn create_message(
 /// Incognito conversations are ephemeral and memory-free. The daemon enforces
 /// the flag so a misbehaving renderer cannot turn a private session into a
 /// stored one.
-async fn conversation_is_incognito(state: &AppState, id: &str) -> ApiResult<bool> {
-    let conversation = state
-        .db
-        .get_conversation(id)
-        .await
-        .map_err(ApiError::not_found)?;
-    Ok(conversation.incognito)
+async fn conversation_is_incognito(
+    state: &AppState,
+    auth: &AuthContext,
+    id: &str,
+) -> ApiResult<bool> {
+    Ok(owned_conversation(state, auth, id).await?.incognito)
 }
 
 /// Tool-generated media is already present in the content-addressed blob
 /// store, but unlike an upload it has not passed through `upload_blob`, which
 /// normally creates the corresponding attachment row. Register references
 /// before message indexing so `message_attachments` never points at a missing
-/// attachment.
-async fn register_message_blobs(state: &AppState, content: &Value) -> anyhow::Result<()> {
+/// attachment. A blob another user holds is reported as missing.
+async fn register_message_blobs(
+    state: &AppState,
+    user_id: &str,
+    content: &Value,
+) -> anyhow::Result<()> {
     let Value::Array(parts) = content else {
         return Ok(());
     };
@@ -1476,15 +1878,126 @@ async fn register_message_blobs(state: &AppState, content: &Value) -> anyhow::Re
         let metadata = tokio::fs::metadata(&path)
             .await
             .with_context(|| format!("blob not found: {sha256}"))?;
-        state
-            .db
-            .upsert_attachment(
-                sha256,
-                mime_type,
-                i64::try_from(metadata.len()).context("blob is too large to index")?,
-                original_name,
-            )
-            .await?;
+        anyhow::ensure!(
+            state
+                .db
+                .user(user_id)
+                .register_blob(
+                    sha256,
+                    mime_type,
+                    i64::try_from(metadata.len()).context("blob is too large to index")?,
+                    original_name,
+                )
+                .await?,
+            "blob not found: {sha256}"
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a blob the caller may not use, in the words used for a missing one.
+async fn require_blob(state: &AppState, auth: &AuthContext, sha256: &str) -> ApiResult<()> {
+    blob_store::validate_sha256(sha256).map_err(ApiError::bad_request)?;
+    let path = blob_store::blob_path(&state.data_dir, sha256).map_err(ApiError::bad_request)?;
+    let stored = tokio::fs::try_exists(&path).await.unwrap_or(false);
+    if stored
+        && auth
+            .store(state)
+            .may_use_blob(sha256)
+            .await
+            .map_err(ApiError::internal)?
+    {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request(format!("blob not found: {sha256}")))
+    }
+}
+
+/// Refuse a blob that is stored here and held by other users only. One the
+/// host does not hold at all is left for whatever reads it to report, as it
+/// was before: a mention in old text must not fail the whole request.
+async fn refuse_foreign_blob(state: &AppState, auth: &AuthContext, sha256: &str) -> ApiResult<()> {
+    let Ok(path) = blob_store::blob_path(&state.data_dir, sha256) else {
+        return Ok(());
+    };
+    if tokio::fs::try_exists(&path).await.unwrap_or(false)
+        && !auth
+            .store(state)
+            .may_use_blob(sha256)
+            .await
+            .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::bad_request(format!("blob not found: {sha256}")));
+    }
+    Ok(())
+}
+
+/// Make a blob the host just produced for the caller theirs.
+async fn grant_blob(state: &AppState, user_id: &str, sha256: &str) {
+    if let Err(error) = state.db.user(user_id).grant_blob(sha256).await {
+        tracing::warn!(%error, "could not record who a generated blob belongs to");
+    }
+}
+
+/// Every blob a chat request names, in message parts and in the
+/// `brazier_blob:<sha256>` form tools take, must be the caller's.
+async fn require_request_blobs(
+    state: &AppState,
+    auth: &AuthContext,
+    messages: &[OpenAiMessage],
+) -> ApiResult<()> {
+    let mut seen = std::collections::HashSet::new();
+    for message in messages {
+        let mut named = blob_store::blob_refs_in_content(&message.content);
+        let mut text = message.content.to_string();
+        if let Some(calls) = message.tool_calls.as_ref() {
+            text.push_str(&calls.to_string());
+        }
+        named.extend(blob_ids_in_text(&text));
+        for sha256 in named {
+            if seen.insert(sha256.clone()) {
+                refuse_foreign_blob(state, auth, &sha256).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The digests written as `brazier_blob:<sha256>` in a piece of text.
+fn blob_ids_in_text(text: &str) -> Vec<String> {
+    const MARKER: &str = "brazier_blob:";
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(index) = rest.find(MARKER) {
+        rest = &rest[index + MARKER.len()..];
+        let digest: String = rest
+            .chars()
+            .take_while(char::is_ascii_hexdigit)
+            .take(64)
+            .collect();
+        if digest.len() == 64 {
+            found.push(digest.to_ascii_lowercase());
+        }
+    }
+    found
+}
+
+/// A blob an agent tool is pointed at (`doc_read`'s `document`) must be one
+/// the session's user may use.
+async fn require_agent_blobs(
+    state: &AppState,
+    auth: &AuthContext,
+    arguments: &Value,
+) -> ApiResult<()> {
+    let mut named = blob_ids_in_text(&arguments.to_string());
+    if let Some(document) = arguments.get("document").and_then(Value::as_str) {
+        let document = document.trim();
+        if document.len() == 64 && document.chars().all(|c| c.is_ascii_hexdigit()) {
+            named.push(document.to_ascii_lowercase());
+        }
+    }
+    for sha256 in named {
+        refuse_foreign_blob(state, auth, &sha256).await?;
     }
     Ok(())
 }
@@ -1493,16 +2006,18 @@ async fn register_message_blobs(state: &AppState, content: &Value) -> anyhow::Re
 /// answer that was interrupted is still an answer in the chat.
 async fn update_message(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path((id, message_id)): Path<(String, String)>,
     Json(request): Json<crate::types::UpdateMessage>,
 ) -> ApiResult<Json<Value>> {
+    owned_conversation(&state, &auth, &id).await?;
     if let Some(content) = request.content.as_ref() {
-        register_message_blobs(&state, content)
+        register_message_blobs(&state, &auth.user_id, content)
             .await
             .map_err(ApiError::bad_request)?;
     }
-    let message = state
-        .db
+    let message = auth
+        .store(&state)
         .update_message(&id, &message_id, request)
         .await
         .map_err(ApiError::bad_request)?;
@@ -1511,10 +2026,12 @@ async fn update_message(
 
 async fn list_run_snapshots(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let runs = state
-        .db
+    owned_conversation(&state, &auth, &id).await?;
+    let runs = auth
+        .store(&state)
         .list_run_snapshots(&id)
         .await
         .map_err(ApiError::internal)?;
@@ -1537,10 +2054,11 @@ fn default_memory_limit() -> i64 {
 
 async fn list_memories(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Query(query): Query<MemoryListQuery>,
 ) -> ApiResult<Json<Value>> {
-    let memories = state
-        .db
+    let memories = auth
+        .store(&state)
         .search_memories(query.q.as_deref(), query.limit)
         .await
         .map_err(ApiError::internal)?;
@@ -1549,10 +2067,11 @@ async fn list_memories(
 
 async fn list_memories_for_conversation(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let memories = state
-        .db
+    let memories = auth
+        .store(&state)
         .list_memories_for_conversation(&id)
         .await
         .map_err(ApiError::internal)?;
@@ -1561,29 +2080,31 @@ async fn list_memories_for_conversation(
 
 async fn get_memory(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let memory = state
-        .db
+    let memory = auth
+        .store(&state)
         .get_memory(&id)
         .await
-        .map_err(ApiError::not_found)?;
+        .map_err(|_| ApiError::not_found("memory not found"))?;
     Ok(Json(json!(memory)))
 }
 
 async fn create_memory(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(request): Json<crate::types::CreateMemory>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     if let Some(conversation_id) = request.source_conversation_id.as_deref()
-        && conversation_is_incognito(&state, conversation_id).await?
+        && conversation_is_incognito(&state, &auth, conversation_id).await?
     {
         return Err(ApiError::bad_request(
             "memories cannot be saved from incognito conversations",
         ));
     }
-    let memory = state
-        .db
+    let memory = auth
+        .store(&state)
         .create_memory(request)
         .await
         .map_err(ApiError::bad_request)?;
@@ -1592,11 +2113,15 @@ async fn create_memory(
 
 async fn update_memory(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     Json(request): Json<crate::types::UpdateMemory>,
 ) -> ApiResult<Json<Value>> {
-    let memory = state
-        .db
+    if auth.store(&state).get_memory(&id).await.is_err() {
+        return Err(ApiError::not_found("memory not found"));
+    }
+    let memory = auth
+        .store(&state)
         .update_memory(&id, request)
         .await
         .map_err(ApiError::bad_request)?;
@@ -1605,10 +2130,11 @@ async fn update_memory(
 
 async fn delete_memory(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let deleted = state
-        .db
+    let deleted = auth
+        .store(&state)
         .delete_memory(&id)
         .await
         .map_err(ApiError::internal)?;
@@ -1620,11 +2146,13 @@ async fn delete_memory(
 
 async fn create_run_snapshot(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     Json(request): Json<CreateRunSnapshot>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let snapshot = state
-        .db
+    owned_conversation(&state, &auth, &id).await?;
+    let snapshot = auth
+        .store(&state)
         .create_run_snapshot(&id, request)
         .await
         .map_err(ApiError::bad_request)?;
@@ -1639,8 +2167,11 @@ struct UploadBlobRequest {
     filename: Option<String>,
 }
 
+/// Uploading bytes makes the blob the uploader's, whoever else holds the same
+/// content: they have just shown they have it.
 async fn upload_blob(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(request): Json<UploadBlobRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     use base64::Engine as _;
@@ -1655,9 +2186,13 @@ async fn upload_blob(
     )
     .await
     .map_err(ApiError::bad_request)?;
-    state
-        .db
-        .upsert_attachment(
+    let store = auth.store(&state);
+    store
+        .grant_blob(&stored.sha256)
+        .await
+        .map_err(ApiError::internal)?;
+    store
+        .register_blob(
             &stored.sha256,
             &stored.mime_type,
             stored.size_bytes as i64,
@@ -1670,9 +2205,10 @@ async fn upload_blob(
 
 async fn get_blob(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(sha256): Path<String>,
 ) -> ApiResult<Response> {
-    blob_store::validate_sha256(&sha256).map_err(ApiError::bad_request)?;
+    require_blob(&state, &auth, &sha256).await?;
     let (bytes, mime_type) = blob_store::read_blob(&state.data_dir, &sha256)
         .await
         .map_err(ApiError::bad_request)?;
@@ -2631,10 +3167,16 @@ fn memory_dream_prompt(value: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn memory_preference(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let stored = state
-        .db
-        .application_preference(MEMORY_PREFERENCE_KEY)
+/// The caller's memory settings. Memory is each user's own, so this is too:
+/// `/api/v1/memories/settings` serves it to any device that can chat, and
+/// `/api/v1/preferences/memory` stays for clients that manage the host.
+async fn memory_preference(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let stored = auth
+        .store(&state)
+        .preference(MEMORY_PREFERENCE_KEY)
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(json!({
@@ -2654,16 +3196,18 @@ async fn memory_preference(State(state): State<AppState>) -> ApiResult<Json<Valu
 
 #[derive(Debug, Deserialize)]
 struct UpdateMemoryPreference {
-    #[serde(default = "default_memory_enabled")]
-    enabled: bool,
-    #[serde(default = "default_memory_recall_count")]
-    recall_count: i64,
-    #[serde(default = "default_memory_recall_chars")]
-    recall_chars: i64,
-    #[serde(default = "default_memory_dreaming")]
-    dreaming: String,
-    #[serde(default = "default_memory_dream_interval_days")]
-    dream_interval_days: i64,
+    // A field left out keeps its stored value, so a client that only has an
+    // on/off switch can send `enabled` alone.
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    recall_count: Option<i64>,
+    #[serde(default)]
+    recall_chars: Option<i64>,
+    #[serde(default)]
+    dreaming: Option<String>,
+    #[serde(default)]
+    dream_interval_days: Option<i64>,
     #[serde(default)]
     last_dream_at: Option<i64>,
     /// Custom dreaming prompt. `None` keeps the stored value; an empty string
@@ -2672,45 +3216,44 @@ struct UpdateMemoryPreference {
     dream_prompt: Option<String>,
 }
 
-fn default_memory_enabled() -> bool {
-    true
-}
-
-fn default_memory_recall_count() -> i64 {
-    DEFAULT_MEMORY_RECALL_COUNT
-}
-
-fn default_memory_recall_chars() -> i64 {
-    DEFAULT_MEMORY_RECALL_CHARS
-}
-
-fn default_memory_dreaming() -> String {
-    "auto".to_owned()
-}
-
-fn default_memory_dream_interval_days() -> i64 {
-    DEFAULT_MEMORY_DREAM_INTERVAL_DAYS
-}
-
 async fn update_memory_preference(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(preference): Json<UpdateMemoryPreference>,
 ) -> ApiResult<Json<Value>> {
-    let dreaming = preference.dreaming.trim().to_ascii_lowercase();
+    let stored = auth
+        .store(&state)
+        .preference(MEMORY_PREFERENCE_KEY)
+        .await
+        .map_err(ApiError::internal)?;
+    let kept = |field: &str| stored.as_ref().and_then(|value| value[field].as_i64());
+    let dreaming = preference
+        .dreaming
+        .unwrap_or_else(|| memory_dreaming(stored.as_ref()).to_owned())
+        .trim()
+        .to_ascii_lowercase();
     if !matches!(dreaming.as_str(), "off" | "auto" | "ask") {
         return Err(ApiError::bad_request(format!(
             "Dreaming must be one of off, auto, or ask (got {dreaming})."
         )));
     }
-    let recall_count = preference.recall_count.clamp(0, 100);
-    let recall_chars = preference.recall_chars.clamp(0, 40_000);
-    let dream_interval_days = preference.dream_interval_days.clamp(1, 365);
-    // Preserve the last-pass timestamp when a client saves without it.
-    let stored = state
-        .db
-        .application_preference(MEMORY_PREFERENCE_KEY)
-        .await
-        .map_err(ApiError::internal)?;
+    let recall_count = preference
+        .recall_count
+        .or_else(|| kept("recall_count"))
+        .unwrap_or(DEFAULT_MEMORY_RECALL_COUNT)
+        .clamp(0, 100);
+    let recall_chars = preference
+        .recall_chars
+        .or_else(|| kept("recall_chars"))
+        .unwrap_or(DEFAULT_MEMORY_RECALL_CHARS)
+        .clamp(0, 40_000);
+    let dream_interval_days = preference
+        .dream_interval_days
+        .unwrap_or_else(|| memory_dream_interval_days(stored.as_ref()))
+        .clamp(1, 365);
+    let enabled = preference
+        .enabled
+        .unwrap_or_else(|| memory_enabled(stored.as_ref()));
     let last_dream_at = preference
         .last_dream_at
         .or_else(|| memory_last_dream_at(stored.as_ref()));
@@ -2734,7 +3277,7 @@ async fn update_memory_preference(
         None => memory_dream_prompt(stored.as_ref()),
     };
     let value = json!({
-        "enabled": preference.enabled,
+        "enabled": enabled,
         "recall_count": recall_count,
         "recall_chars": recall_chars,
         "dreaming": dreaming,
@@ -2742,9 +3285,8 @@ async fn update_memory_preference(
         "last_dream_at": last_dream_at,
         "dream_prompt": dream_prompt,
     });
-    state
-        .db
-        .set_application_preference(MEMORY_PREFERENCE_KEY, &value)
+    auth.store(&state)
+        .set_preference(MEMORY_PREFERENCE_KEY, &value)
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(value))
@@ -2769,11 +3311,13 @@ async fn request_computer_os_permissions(
     Ok(Json(json!(status)))
 }
 
-fn require_computer_session_owner(
+/// A computer session belongs to the user whose device started it.
+async fn require_computer_session_owner(
+    state: &AppState,
     auth: &AuthContext,
     session: &crate::computer_types::ComputerSession,
 ) -> ApiResult<()> {
-    if auth.owner || session.owner_client_id == auth.decision_actor_id() {
+    if owns_principal(state, auth, &session.owner_client_id).await {
         Ok(())
     } else {
         Err(ApiError::not_found("computer session does not exist"))
@@ -2790,7 +3334,7 @@ async fn authorized_computer_session(
         .get_session(id)
         .await
         .map_err(ApiError::not_found)?;
-    require_computer_session_owner(auth, &session)?;
+    require_computer_session_owner(state, auth, &session).await?;
     Ok(session)
 }
 
@@ -2798,9 +3342,11 @@ async fn list_computer_sessions(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
 ) -> Json<Value> {
-    let mut sessions = state.computer_broker.list_sessions().await;
-    if !auth.owner {
-        sessions.retain(|session| session.owner_client_id == auth.decision_actor_id());
+    let mut sessions = Vec::new();
+    for session in state.computer_broker.list_sessions().await {
+        if owns_principal(&state, &auth, &session.owner_client_id).await {
+            sessions.push(session);
+        }
     }
     Json(json!({ "sessions": sessions }))
 }
@@ -4806,6 +5352,72 @@ async fn unload_model(State(state): State<AppState>) -> ApiResult<Json<serde_jso
     Ok(Json(json!({ "status": "unloaded" })))
 }
 
+/// Load a model in the caller's GPU turn. Loading replaces the model in use,
+/// so it waits like the requests it would otherwise cut off, sending the
+/// `queued` phase meanwhile. The turn is held until the load itself ends,
+/// whether or not the client is still listening.
+async fn prepare_in_turn(
+    state: &AppState,
+    auth: &AuthContext,
+    model_id: &str,
+    agent_mode: bool,
+) -> ApiResult<mpsc::Receiver<anyhow::Result<StreamEvent>>> {
+    let (tx, rx) = mpsc::channel(64);
+    let drain = |mut source: mpsc::Receiver<anyhow::Result<StreamEvent>>,
+                 permit: crate::fair_queue::Permit,
+                 tx: mpsc::Sender<anyhow::Result<StreamEvent>>| async move {
+        let _permit = permit;
+        while let Some(item) = source.recv().await {
+            let _ = tx.send(item).await;
+        }
+    };
+    match state.gpu_queue.try_enter(&auth.user_id) {
+        // Free host: start now, so a model that cannot load answers with an
+        // error status.
+        Ok(permit) => {
+            let source = state
+                .runtime
+                .prepare_model_stream(model_id, agent_mode)
+                .await
+                .map_err(ApiError::from_anyhow)?;
+            tokio::spawn(drain(source, permit, tx));
+        }
+        Err(ticket) => {
+            let (state, user_id, model_id) =
+                (state.clone(), auth.user_id.clone(), model_id.to_owned());
+            tokio::spawn(async move {
+                let notice = StreamEvent::Load {
+                    phase: "queued".to_owned(),
+                    message: QUEUED_MESSAGE.to_owned(),
+                };
+                if tx.send(Ok(notice)).await.is_err() {
+                    return;
+                }
+                let permit = tokio::select! {
+                    permit = ticket.wait() => permit,
+                    () = tx.closed() => return,
+                };
+                // Removed from the host while waiting: nothing is loaded.
+                if !matches!(state.db.get_user(&user_id).await, Ok(Some(_))) {
+                    let _ = tx.send(Err(anyhow::anyhow!("user does not exist"))).await;
+                    return;
+                }
+                match state
+                    .runtime
+                    .prepare_model_stream(&model_id, agent_mode)
+                    .await
+                {
+                    Ok(source) => drain(source, permit, tx).await,
+                    Err(error) => {
+                        let _ = tx.send(Err(error)).await;
+                    }
+                }
+            });
+        }
+    }
+    Ok(rx)
+}
+
 async fn prepare_model(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -4827,40 +5439,26 @@ async fn prepare_model(
         )));
     }
     if !query.stream {
-        match state
-            .runtime
-            .prepare_model_stream(&request.model_id, agent_mode)
-            .await
-        {
-            Ok(mut rx) => {
-                while let Some(item) = rx.recv().await {
-                    match item {
-                        Ok(StreamEvent::Load { .. }) => {}
-                        Ok(_) => {}
-                        Err(error) => return Err(ApiError::from_anyhow(error)),
-                    }
-                }
-                state.invalidate_runtimes_cache().await;
-                let residency = state
-                    .runtime
-                    .loaded_model_residency(&request.model_id)
-                    .await;
-                return Ok(Json(json!({
-                    "status": "ready",
-                    "model_id": request.model_id,
-                    "residency": residency,
-                }))
-                .into_response());
+        let mut rx = prepare_in_turn(&state, &auth, &request.model_id, agent_mode).await?;
+        while let Some(item) = rx.recv().await {
+            if let Err(error) = item {
+                return Err(ApiError::from_anyhow(error));
             }
-            Err(error) => return Err(ApiError::from_anyhow(error)),
         }
+        state.invalidate_runtimes_cache().await;
+        let residency = state
+            .runtime
+            .loaded_model_residency(&request.model_id)
+            .await;
+        return Ok(Json(json!({
+            "status": "ready",
+            "model_id": request.model_id,
+            "residency": residency,
+        }))
+        .into_response());
     }
 
-    let mut event_rx = state
-        .runtime
-        .prepare_model_stream(&request.model_id, agent_mode)
-        .await
-        .map_err(ApiError::from_anyhow)?;
+    let mut event_rx = prepare_in_turn(&state, &auth, &request.model_id, agent_mode).await?;
     let model_id = request.model_id.clone();
     let cache_state = state.clone();
     let events = stream! {
@@ -5369,15 +5967,22 @@ async fn detached<T: Send + 'static>(
 
 async fn generate_image(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(request): Json<GenerateImageApiRequest>,
 ) -> ApiResult<Json<Value>> {
-    detached(generate_image_job(state, request)).await
+    detached(generate_image_job(state, auth, request)).await
 }
 
 async fn generate_image_job(
     state: AppState,
+    auth: AuthContext,
     request: GenerateImageApiRequest,
 ) -> ApiResult<Json<Value>> {
+    if let Some(blob) = &request.init_image_blob {
+        require_blob(&state, &auth, blob).await?;
+    }
+    // Behind another user's work this waits its turn; `GET /api/v1/queue` says so.
+    let _turn = generation_turn(&state, &auth).await?;
     let settings = state.runtime.settings().await;
     let model_id = request
         .model_id
@@ -5434,8 +6039,10 @@ async fn generate_image_job(
         .await
         .map_err(ApiError::internal)?;
     let _ = tokio::fs::remove_file(&result.output_path).await;
+    keep_generated(&state, &auth, &blob.sha256).await?;
     let history_id = record_generation(
         &state,
+        &auth.user_id,
         "image",
         &blob,
         &result.metadata,
@@ -5454,12 +6061,14 @@ async fn generate_image_job(
 /// either way, so a log that cannot be written only costs the entry.
 async fn record_generation(
     state: &AppState,
+    user_id: &str,
     modality: &'static str,
     blob: &blob_store::StoredBlob,
     metadata: &Value,
     (prompt, negative_prompt): (&str, Option<&str>),
 ) -> Option<String> {
     let data_dir = state.data_dir.clone();
+    let user_id = user_id.to_owned();
     let (blob, mut metadata) = (blob.clone(), metadata.clone());
     // The engine reports the prompts it ran, with the model's own prompt
     // defaults and LoRA tags merged in. The history keeps what was asked for,
@@ -5471,8 +6080,11 @@ async fn record_generation(
             json!(negative_prompt.unwrap_or_default()),
         );
     }
+    if !matches!(state.db.get_user(&user_id).await, Ok(Some(_))) {
+        return None;
+    }
     let recorded = tokio::task::spawn_blocking(move || {
-        generation_log::record(&data_dir, modality, &blob, &metadata)
+        generation_log::record(&data_dir, &user_id, modality, &blob, &metadata)
     })
     .await;
     match recorded {
@@ -5485,27 +6097,33 @@ async fn record_generation(
     }
 }
 
-/// What the Generate endpoints have produced on this host, newest first, for
-/// every client: a phone lists what the desktop made and the other way round.
-/// Media a chat model made with a tool is kept in its conversation instead.
-async fn list_generation_history(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+/// What the Generate endpoints have produced for the caller, newest first,
+/// on any of their devices: a phone lists what the desktop made and the other
+/// way round. Media a chat model made with a tool is kept in its conversation.
+async fn list_generation_history(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
     let data_dir = state.data_dir.clone();
-    let entries = tokio::task::spawn_blocking(move || generation_log::list(&data_dir))
-        .await
-        .map_err(ApiError::internal)?;
+    let entries =
+        tokio::task::spawn_blocking(move || generation_log::list(&data_dir, &auth.user_id))
+            .await
+            .map_err(ApiError::internal)?;
     Ok(Json(json!({ "data": entries })))
 }
 
 /// Remove one entry. The blob stays: a conversation may reference it too.
 async fn delete_generation_history(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let data_dir = state.data_dir.clone();
-    let deleted = tokio::task::spawn_blocking(move || generation_log::delete(&data_dir, &id))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(ApiError::internal)?;
+    let deleted =
+        tokio::task::spawn_blocking(move || generation_log::delete(&data_dir, &auth.user_id, &id))
+            .await
+            .map_err(ApiError::internal)?
+            .map_err(ApiError::internal)?;
     if deleted {
         Ok(Json(json!({ "deleted": true })))
     } else {
@@ -5513,7 +6131,7 @@ async fn delete_generation_history(
     }
 }
 
-/// The generation running right now, if any.
+/// The caller's generation running right now, if any.
 ///
 /// Polled by the interface so a job a model started is visible while it runs —
 /// prompt, conditioning image, and how long it has been going — rather than
@@ -5521,30 +6139,126 @@ async fn delete_generation_history(
 ///
 /// With `wait`, the answer is held until nothing is running or that many
 /// seconds pass, so a client can leave one request open for the whole job.
-async fn active_generation(Query(query): Query<TurnQuery>) -> Json<Value> {
+///
+/// Another user's job is never described: the answer is then no active job
+/// and `busy_with_other_user`, at once.
+async fn active_generation(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<TurnQuery>,
+) -> Json<Value> {
     let deadline = Instant::now() + Duration::from_secs(query.wait.unwrap_or(0).min(MAX_WAIT_SECS));
-    while sdcpp::active_generation().is_some() && Instant::now() < deadline {
+    while own_active_generation(&state, &auth).is_some() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    Json(json!({ "active": sdcpp::active_generation() }))
+    let status = state.gpu_queue.status(&auth.user_id);
+    Json(json!({
+        "active": own_active_generation(&state, &auth),
+        "busy_with_other_user": status.busy_with_other_user,
+        "waiting_for_other_user": status.waiting_for_other_user,
+    }))
 }
 
-/// Stop the running generation.
-async fn cancel_generation() -> Json<Value> {
-    Json(json!({ "cancelled": sdcpp::cancel_active_generation() }))
+/// The running generation when it is the caller's. Generations run inside a
+/// GPU turn, so the turn's user is the job's.
+///
+/// The turn is read on both sides of the job: at a handoff between users the
+/// job seen may be the previous user's, and it is only the caller's when the
+/// turn was the caller's before and after.
+fn own_active_generation(state: &AppState, auth: &AuthContext) -> Option<sdcpp::ActiveGeneration> {
+    let mine = || state.gpu_queue.active_user().as_deref() == Some(auth.user_id.as_str());
+    if !mine() {
+        return None;
+    }
+    let job = sdcpp::active_generation()?;
+    mine().then_some(job)
+}
+
+/// Stop the caller's generation: the one running, and any still waiting
+/// behind another user, which then never starts.
+async fn cancel_generation(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Json<Value> {
+    let waiting = state.gpu_queue.stop_waiting(&auth.user_id);
+    // By id, so a job that took over since the look is not the one stopped.
+    let running = own_active_generation(&state, &auth)
+        .is_some_and(|job| sdcpp::cancel_generation(Some(&job.id)));
+    Json(json!({ "cancelled": waiting || running }))
+}
+
+/// Make a finished generation the caller's. A job that outlived its user
+/// (removed while it ran) leaves nothing behind instead.
+async fn keep_generated(state: &AppState, auth: &AuthContext, sha256: &str) -> ApiResult<()> {
+    if state
+        .db
+        .get_user(&auth.user_id)
+        .await
+        .map_err(ApiError::internal)?
+        .is_some()
+    {
+        grant_blob(state, &auth.user_id, sha256).await;
+        return Ok(());
+    }
+    remove_unheld_blob(state, sha256).await;
+    Err(ApiError::not_found("user does not exist"))
+}
+
+/// Delete a blob's file unless a user or a message holds it now. Checked at
+/// the moment of deletion: someone may have uploaded the same bytes since
+/// the blob was found to be unheld.
+async fn remove_unheld_blob(state: &AppState, sha256: &str) {
+    match state.db.blob_is_referenced(sha256).await {
+        Ok(false) => {
+            if let Ok(path) = blob_store::blob_path(&state.data_dir, sha256) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
+        Ok(true) => {}
+        Err(error) => tracing::warn!(%error, "could not check whether a blob is still held"),
+    }
+}
+
+/// A generation's turn on the GPU. Refused when the user stopped the job
+/// while it waited, or was removed from the host meanwhile.
+async fn generation_turn(
+    state: &AppState,
+    auth: &AuthContext,
+) -> ApiResult<crate::fair_queue::Permit> {
+    let turn = state
+        .gpu_queue
+        .enter_stoppable(&auth.user_id)
+        .await
+        .ok_or_else(|| ApiError::cancelled("generation stopped by the user before it started"))?;
+    user_or_not_found(state, &auth.user_id).await?;
+    Ok(turn)
 }
 
 async fn generate_video(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(request): Json<GenerateVideoApiRequest>,
 ) -> ApiResult<Json<Value>> {
-    detached(generate_video_job(state, request)).await
+    detached(generate_video_job(state, auth, request)).await
 }
 
 async fn generate_video_job(
     state: AppState,
+    auth: AuthContext,
     request: GenerateVideoApiRequest,
 ) -> ApiResult<Json<Value>> {
+    for blob in request
+        .init_image_blob
+        .iter()
+        .chain(&request.end_image_blob)
+        .chain(&request.ref_image_blobs)
+        .chain(&request.ref_video_blobs)
+        .chain(&request.ref_video_audio_blobs)
+        .chain(&request.ref_audio_blobs)
+    {
+        require_blob(&state, &auth, blob).await?;
+    }
+    let _turn = generation_turn(&state, &auth).await?;
     let settings = state.runtime.settings().await;
     let model_id = request
         .model_id
@@ -5733,8 +6447,10 @@ async fn generate_video_job(
     .await
     .map_err(ApiError::internal)?;
     let _ = tokio::fs::remove_file(&result.output_path).await;
+    keep_generated(&state, &auth, &blob.sha256).await?;
     let history_id = record_generation(
         &state,
+        &auth.user_id,
         "video",
         &blob,
         &result.metadata,
@@ -5775,12 +6491,17 @@ fn voice_stream_protocol(ticket: &str) -> String {
     format!("brazier.voice.{ticket}")
 }
 
-fn require_voice_session_owner(auth: &AuthContext, owner_client_id: &str) -> ApiResult<()> {
-    if auth.owner || auth.decision_actor_id() == owner_client_id {
+/// A voice session belongs to the user whose device started it.
+async fn require_voice_session_owner(
+    state: &AppState,
+    auth: &AuthContext,
+    owner_client_id: &str,
+) -> ApiResult<()> {
+    if owns_principal(state, auth, owner_client_id).await {
         Ok(())
     } else {
         Err(ApiError::forbidden(
-            "This voice session belongs to another authenticated client.",
+            "This voice session belongs to another user of this host.",
         ))
     }
 }
@@ -5865,7 +6586,7 @@ async fn list_voice_session(
 ) -> ApiResult<Json<Value>> {
     let voice_state = state.runtime.voice_state().await;
     if let Some(session) = voice_state.sessions.active_session().await {
-        require_voice_session_owner(&auth, session.owner_client_id())?;
+        require_voice_session_owner(&state, &auth, session.owner_client_id()).await?;
         let ws_url = voice_stream_path(&session.id);
         let ws_protocol = voice_stream_protocol(session.ws_ticket());
         Ok(Json(json!({
@@ -6049,7 +6770,7 @@ async fn end_voice_session(
         .get_session(&id)
         .await
         .ok_or_else(|| ApiError::not_found("voice session not found"))?;
-    require_voice_session_owner(&auth, session.owner_client_id())?;
+    require_voice_session_owner(&state, &auth, session.owner_client_id()).await?;
     voice_state
         .sessions
         .end_session(&id)
@@ -7062,8 +7783,8 @@ struct CreateStreamingTranscription {
 const STREAMING_TRANSCRIPTION_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 struct StreamingTranscriptionSession {
-    owner_client_id: Option<String>,
-    owner: bool,
+    /// The user whose device opened it; their other devices may follow it.
+    user_id: String,
     started: std::time::Instant,
     audio: tokio::sync::Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
     events: tokio::sync::Mutex<Option<StreamingAsrEventReceiver>>,
@@ -7084,7 +7805,7 @@ fn owns_streaming_transcription(
     auth: &AuthContext,
     session: &StreamingTranscriptionSession,
 ) -> bool {
-    auth.owner || (!session.owner && auth.client_id == session.owner_client_id)
+    auth.user_id == session.user_id
 }
 
 /// Reserve a decoder session before the browser opens its independent upload
@@ -7127,8 +7848,7 @@ async fn create_streaming_transcription(
     let (audio_tx, audio_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let (event_tx, events) = tokio::sync::mpsc::channel(64);
     let session = Arc::new(StreamingTranscriptionSession {
-        owner_client_id: auth.client_id.clone(),
-        owner: auth.owner,
+        user_id: auth.user_id.clone(),
         started: std::time::Instant::now(),
         audio: tokio::sync::Mutex::new(Some(audio_tx)),
         events: tokio::sync::Mutex::new(Some(events)),
@@ -7314,9 +8034,11 @@ async fn streaming_transcription_events(
 
 async fn resolve_transcription_blob(
     state: &AppState,
+    auth: &AuthContext,
     request: &TranscriptionRequest,
 ) -> ApiResult<(String, String)> {
     let (bytes, mime) = if let Some(sha256) = request.file_sha256.as_deref() {
+        require_blob(state, auth, sha256).await?;
         let (bytes, stored_mime) = blob_store::read_blob(&state.data_dir, sha256)
             .await
             .map_err(ApiError::bad_request)?;
@@ -7342,11 +8064,13 @@ async fn resolve_transcription_blob(
         blob_store::store_bytes(&state.data_dir, &bytes, &mime, Some("transcription-input"))
             .await
             .map_err(ApiError::bad_request)?;
+    grant_blob(state, &auth.user_id, &stored.sha256).await;
     Ok((stored.sha256, mime))
 }
 
 async fn audio_transcriptions(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(request): Json<TranscriptionRequest>,
 ) -> ApiResult<Response> {
     // Timed and reported, because which interface should transcribe a spoken
@@ -7355,6 +8079,11 @@ async fn audio_transcriptions(
     // reasoning about them. `duration_ms` covers everything the daemon does with
     // the audio: decode, convert, and run the engine.
     let started = std::time::Instant::now();
+    // Before anything about runtimes, so the answer for a file that is not
+    // this user's never depends on what the host has installed.
+    if let Some(sha256) = request.file_sha256.as_deref() {
+        require_blob(&state, &auth, sha256).await?;
+    }
     let settings = state.runtime.settings().await;
     let prefer_streaming = request.stream
         || request
@@ -7384,7 +8113,7 @@ async fn audio_transcriptions(
                 "Streaming ASR requires a downloaded Nemotron ASR Streaming snapshot from Discover.".to_owned(),
             )
         })?;
-        let (sha256, mime) = resolve_transcription_blob(&state, &request).await?;
+        let (sha256, mime) = resolve_transcription_blob(&state, &auth, &request).await?;
         let wav = media::materialize_wav_from_blob(&state.data_dir, &sha256, &mime)
             .await
             .map_err(ApiError::bad_request)?;
@@ -7481,7 +8210,7 @@ async fn audio_transcriptions(
         ));
     }
 
-    let (sha256, mime) = resolve_transcription_blob(&state, &request).await?;
+    let (sha256, mime) = resolve_transcription_blob(&state, &auth, &request).await?;
 
     let mut messages = vec![crate::types::OpenAiMessage {
         role: "user".into(),
@@ -8021,24 +8750,28 @@ async fn install_sdcpp_bundle(
 
 /// Decide whether a turn that asked for memory gets it.
 ///
-/// Memory is the host's: its setting decides, whichever client asks, and an
-/// incognito conversation never has it. A source conversation this host does
-/// not hold is dropped from the provenance rather than failing the save.
+/// Memory is the calling user's: their own setting decides, whichever of
+/// their devices asks, the tools work on their memories only, and an
+/// incognito conversation never has it. A source conversation that is not
+/// this user's on this host is dropped from the provenance rather than
+/// failing the save.
 async fn settle_memory_turn(
     state: &AppState,
+    auth: &AuthContext,
     request: &mut ChatCompletionRequest,
 ) -> ApiResult<()> {
     let Some(turn) = request.brazier_memory.as_mut() else {
         return Ok(());
     };
-    let preference = state
-        .db
-        .application_preference(MEMORY_PREFERENCE_KEY)
+    turn.user_id = auth.user_id.clone();
+    let store = auth.store(state);
+    let preference = store
+        .preference(MEMORY_PREFERENCE_KEY)
         .await
         .map_err(ApiError::internal)?;
     let mut allowed = memory_enabled(preference.as_ref());
     if allowed && let Some(id) = turn.source_conversation_id.take() {
-        match state.db.get_conversation(&id).await {
+        match store.get_conversation(&id).await {
             Ok(conversation) if conversation.incognito => allowed = false,
             Ok(_) => turn.source_conversation_id = Some(id),
             Err(_) => turn.source_message_id = None,
@@ -8050,11 +8783,30 @@ async fn settle_memory_turn(
     Ok(())
 }
 
+/// A turn that waited for the GPU starts under the user's memory setting as
+/// it is now, not as it was when the turn was queued.
+async fn recheck_memory_turn(state: &AppState, user_id: &str, request: &mut ChatCompletionRequest) {
+    if request.brazier_memory.is_none() {
+        return;
+    }
+    let enabled = state
+        .db
+        .user(user_id)
+        .preference(MEMORY_PREFERENCE_KEY)
+        .await
+        .is_ok_and(|preference| memory_enabled(preference.as_ref()));
+    if !enabled {
+        request.brazier_memory = None;
+    }
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     headers: HeaderMap,
     Json(mut request): Json<ChatCompletionRequest>,
 ) -> ApiResult<Response> {
+    require_request_blobs(&state, &auth, &request.messages).await?;
     if headers
         .get("x-brazier-mode")
         .and_then(|value| value.to_str().ok())
@@ -8069,15 +8821,22 @@ async fn chat_completions(
     {
         request.llama_slot = Some(slot);
     }
-    settle_memory_turn(&state, &mut request).await?;
+    settle_memory_turn(&state, &auth, &mut request).await?;
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
 
     if !request.stream {
+        let _turn = state.gpu_queue.enter(&auth.user_id).await;
+        recheck_memory_turn(&state, &auth.user_id, &mut request).await;
         let generation = state
             .runtime
             .generate(&request)
             .await
             .map_err(ApiError::from_anyhow)?;
+        for invocation in &generation.tool_invocations {
+            for blob in &invocation.media {
+                grant_blob(&state, &auth.user_id, &blob.sha256).await;
+            }
+        }
         let mut message = json!({
             "role": "assistant",
             "content": if generation.text.is_empty() {
@@ -8118,9 +8877,23 @@ async fn chat_completions(
     let model = request.model.clone();
     let persisted = match persisted_turn(&headers) {
         Some((conversation_id, parent_id)) => {
-            if conversation_is_incognito(&state, &conversation_id).await? {
+            // Another user's conversation is "not found" here, before anything runs.
+            if conversation_is_incognito(&state, &auth, &conversation_id).await? {
                 return Err(ApiError::bad_request(
                     "incognito conversations are ephemeral and cannot store messages",
+                ));
+            }
+            if let Some(parent_id) = parent_id.as_deref()
+                && !auth
+                    .store(&state)
+                    .list_messages(&conversation_id)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .iter()
+                    .any(|message| message.id == parent_id)
+            {
+                return Err(ApiError::bad_request(
+                    "parent message must belong to this conversation",
                 ));
             }
             let running = turns::begin(&conversation_id).ok_or_else(|| {
@@ -8128,6 +8901,7 @@ async fn chat_completions(
             })?;
             Some(PersistedTurn {
                 state: state.clone(),
+                user_id: auth.user_id.clone(),
                 running,
                 conversation_id,
                 parent_id,
@@ -8136,11 +8910,7 @@ async fn chat_completions(
         }
         None => None,
     };
-    let source = state
-        .runtime
-        .generate_stream(&request)
-        .await
-        .map_err(ApiError::from_anyhow)?;
+    let source = queued_stream(&state, &auth.user_id, request).await?;
     let saved_turn = Arc::new(std::sync::Mutex::new(None::<Value>));
     let mut token_rx = relay_turn(source, persisted, Arc::clone(&saved_turn));
     let events = stream! {
@@ -8383,10 +9153,98 @@ async fn chat_completions(
 /// that asked for it goes away mid-stream.
 struct PersistedTurn {
     state: AppState,
+    /// Whose conversation it is, and so whose the reply and its media are.
+    user_id: String,
     running: turns::Running,
     conversation_id: String,
     parent_id: Option<String>,
     model: String,
+}
+
+/// How often a waiting stream is told it is still waiting.
+const QUEUE_NOTICE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Shown to a client whose request is behind another user's.
+const QUEUED_MESSAGE: &str = "Waiting for another user's request to finish on this host…";
+
+/// Start a streamed turn when it is this user's turn on the GPU.
+///
+/// With the host free, or busy only with the same user, this is exactly
+/// `generate_stream`. Behind another user the stream opens at once and carries
+/// `load` events with phase `queued` until the turn comes, so the client can
+/// tell waiting from a stall. Media a tool makes during the turn becomes the
+/// user's as it is produced.
+async fn queued_stream(
+    state: &AppState,
+    user_id: &str,
+    mut request: ChatCompletionRequest,
+) -> ApiResult<mpsc::Receiver<anyhow::Result<StreamEvent>>> {
+    let (tx, rx) = mpsc::channel(64);
+    let (state, user_id) = (state.clone(), user_id.to_owned());
+    let forward = |mut source: mpsc::Receiver<anyhow::Result<StreamEvent>>,
+                   permit: crate::fair_queue::Permit,
+                   tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+                   state: AppState,
+                   user_id: String| async move {
+        // The turn is this user's until its stream ends or nobody is reading.
+        let _permit = permit;
+        while let Some(item) = source.recv().await {
+            if let Ok(StreamEvent::Tool(invocation)) = &item {
+                for blob in &invocation.media {
+                    grant_blob(&state, &user_id, &blob.sha256).await;
+                }
+            }
+            if tx.send(item).await.is_err() {
+                break;
+            }
+        }
+    };
+    match state.gpu_queue.try_enter(&user_id) {
+        Ok(permit) => {
+            let source = state
+                .runtime
+                .generate_stream(&request)
+                .await
+                .map_err(ApiError::from_anyhow)?;
+            tokio::spawn(forward(source, permit, tx, state, user_id));
+        }
+        Err(ticket) => {
+            tokio::spawn(async move {
+                let mut turn = std::pin::pin!(ticket.wait());
+                let permit = loop {
+                    let notice = StreamEvent::Load {
+                        phase: "queued".to_owned(),
+                        message: QUEUED_MESSAGE.to_owned(),
+                    };
+                    if tx.send(Ok(notice)).await.is_err() {
+                        return;
+                    }
+                    tokio::select! {
+                        permit = &mut turn => break permit,
+                        () = tx.closed() => return,
+                        () = tokio::time::sleep(QUEUE_NOTICE_INTERVAL) => {}
+                    }
+                };
+                recheck_memory_turn(&state, &user_id, &mut request).await;
+                match state.runtime.generate_stream(&request).await {
+                    Ok(source) => forward(source, permit, tx, state, user_id).await,
+                    Err(error) => {
+                        let _ = tx.send(Err(error)).await;
+                    }
+                }
+            });
+        }
+    }
+    Ok(rx)
+}
+
+/// What the caller's requests are doing on the GPU: running, or waiting
+/// behind another user. Says nothing about who the other user is.
+async fn queue_status(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Json<Value> {
+    Json(json!(state.gpu_queue.status(&auth.user_id)))
 }
 
 /// The conversation (and the message the reply follows) a client asked the
@@ -8605,12 +9463,14 @@ async fn save_turn(
     }
     for mut draft in drafts {
         draft.parent_id = parent.clone();
-        if let Err(error) = register_message_blobs(&turn.state, &draft.content).await {
+        if let Err(error) = register_message_blobs(&turn.state, &turn.user_id, &draft.content).await
+        {
             tracing::warn!(error = %error, "could not index the media of a saved turn");
         }
         let message = turn
             .state
             .db
+            .user(&turn.user_id)
             .create_message(&turn.conversation_id, draft)
             .await?;
         parent = Some(message.id.clone());
@@ -8631,7 +9491,16 @@ struct TurnQuery {
 
 /// Whether the host is still working on a reply it will save to this
 /// conversation. With `wait`, answers when the turn ends or the time is up.
-async fn conversation_turn(Path(id): Path<String>, Query(query): Query<TurnQuery>) -> Json<Value> {
+async fn conversation_turn(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+    Query(query): Query<TurnQuery>,
+) -> Json<Value> {
+    // Someone else's conversation looks like one with nothing running.
+    if owned_conversation(&state, &auth, &id).await.is_err() {
+        return Json(json!({ "active": false }));
+    }
     let active = match query.wait {
         Some(seconds) => turns::wait(&id, Duration::from_secs(seconds.min(MAX_WAIT_SECS))).await,
         None => turns::active(&id),
@@ -8639,7 +9508,14 @@ async fn conversation_turn(Path(id): Path<String>, Query(query): Query<TurnQuery
     Json(json!({ "active": active }))
 }
 
-async fn cancel_conversation_turn(Path(id): Path<String>) -> Json<Value> {
+async fn cancel_conversation_turn(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Json<Value> {
+    if owned_conversation(&state, &auth, &id).await.is_err() {
+        return Json(json!({ "cancelled": false }));
+    }
     Json(json!({ "cancelled": turns::cancel(&id) }))
 }
 
@@ -8692,6 +9568,7 @@ fn responses_failed_event(response_id: &str, error: &str) -> Value {
 
 async fn responses(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(request): Json<ResponsesRequest>,
 ) -> ApiResult<Response> {
     let chat_request = ChatCompletionRequest {
@@ -8712,13 +9589,20 @@ async fn responses(
         brazier_mode: None,
         brazier_memory: None,
     };
+    require_request_blobs(&state, &auth, &chat_request.messages).await?;
     let response_id = format!("resp_{}", Uuid::new_v4().simple());
     if !request.stream {
+        let _turn = state.gpu_queue.enter(&auth.user_id).await;
         let generation = state
             .runtime
             .generate(&chat_request)
             .await
             .map_err(ApiError::internal)?;
+        for invocation in &generation.tool_invocations {
+            for blob in &invocation.media {
+                grant_blob(&state, &auth.user_id, &blob.sha256).await;
+            }
+        }
         return Ok(Json(json!({
             "id": response_id,
             "object": "response",
@@ -8739,11 +9623,7 @@ async fn responses(
         .into_response());
     }
 
-    let mut token_rx = state
-        .runtime
-        .generate_stream(&chat_request)
-        .await
-        .map_err(ApiError::internal)?;
+    let mut token_rx = queued_stream(&state, &auth.user_id, chat_request).await?;
     let events = stream! {
         let mut failure = Some("model stream closed before completion".to_owned());
         yield Ok::<Event, Infallible>(Event::default()
@@ -8977,11 +9857,12 @@ async fn agent_tool_catalog(State(state): State<AppState>) -> Json<Value> {
     Json(agent_tool_definitions(&state.data_dir))
 }
 
+/// An agent session belongs to a user; that user's devices share it.
 fn require_agent_session_owner(
     auth: &AuthContext,
     session: &crate::agent_types::AgentSessionRecord,
 ) -> ApiResult<()> {
-    if auth.owner || session.owner_client_id == auth.decision_actor_id() {
+    if session.user_id == auth.user_id {
         Ok(())
     } else {
         // Use the same response as an unknown id so session identifiers cannot
@@ -9013,9 +9894,7 @@ async fn list_agent_sessions(
         .list_agent_sessions()
         .await
         .map_err(ApiError::internal)?;
-    if !auth.owner {
-        sessions.retain(|session| session.owner_client_id == auth.decision_actor_id());
-    }
+    sessions.retain(|session| session.user_id == auth.user_id);
     let sessions: Vec<_> = sessions.into_iter().map(present_agent_session).collect();
     Ok(Json(json!({ "data": sessions })))
 }
@@ -9092,7 +9971,7 @@ async fn create_agent_session(
     request.runtime_id = Some(runtime_id);
     let mut session = state
         .db
-        .create_agent_session_owned(request, auth.decision_actor_id())
+        .create_agent_session_owned(request, auth.decision_actor_id(), &auth.user_id)
         .await
         .map_err(ApiError::internal)?;
     if confine {
@@ -9422,7 +10301,7 @@ async fn cancel_agent_run(
         .map_err(ApiError::internal)?;
     if let Ok(children) = state
         .db
-        .list_active_child_agent_sessions(&id, &session.owner_client_id)
+        .list_active_child_agent_sessions(&id, &session.user_id)
         .await
     {
         for child_id in children {
@@ -9487,7 +10366,7 @@ async fn agent_system_prompt(
     let custom = match workspace_key {
         Some(ref key) => state
             .db
-            .agent_workspace_system_prompt(key)
+            .agent_workspace_system_prompt(&session.user_id, key)
             .await
             .map_err(ApiError::internal)?,
         None => None,
@@ -9546,6 +10425,7 @@ fn workspace_prompt_preview_session(
     crate::agent_types::AgentSessionRecord {
         id: "workspace-prompt-preview".to_owned(),
         owner_client_id: "owner".to_owned(),
+        user_id: crate::users::ADMIN_USER_ID.to_owned(),
         title: "Prompt preview".to_owned(),
         workspace_path: Some(workspace_path),
         model: "preview".to_owned(),
@@ -9629,12 +10509,12 @@ async fn get_agent_workspace_prompt(
     let (workspace_path, session) = session;
     state
         .db
-        .remember_agent_workspace(&workspace_path)
+        .remember_agent_workspace(&auth.user_id, &workspace_path)
         .await
         .map_err(ApiError::internal)?;
     let custom = state
         .db
-        .agent_workspace_system_prompt(&workspace_path)
+        .agent_workspace_system_prompt(&auth.user_id, &workspace_path)
         .await
         .map_err(ApiError::internal)?;
     let customized = custom.is_some();
@@ -9683,7 +10563,11 @@ async fn put_agent_workspace_prompt(
     }
     state
         .db
-        .set_agent_workspace_system_prompt(&workspace_path, request.system_prompt.as_deref())
+        .set_agent_workspace_system_prompt(
+            &auth.user_id,
+            &workspace_path,
+            request.system_prompt.as_deref(),
+        )
         .await
         .map_err(ApiError::internal)?;
     let customized = request.system_prompt.is_some();
@@ -9730,6 +10614,7 @@ async fn agent_exec_tool(
             request.tool
         )));
     }
+    require_agent_blobs(&state, &auth, &request.arguments).await?;
     let context = crate::agent_exec::BrokerContext {
         broker: state.agent_broker.as_ref(),
         db: &state.db,
@@ -9769,6 +10654,7 @@ async fn agent_exec_tool_stream(
             request.tool
         )));
     }
+    require_agent_blobs(&state, &auth, &request.arguments).await?;
 
     let events = stream! {
         let context = crate::agent_exec::BrokerContext {
@@ -9992,6 +10878,9 @@ async fn get_agent_artifact(
 #[derive(Debug, Deserialize)]
 struct WorkspaceRequest {
     path: String,
+    /// The user the folder is opened to. Defaults to the host's owner.
+    #[serde(default)]
+    user_id: Option<String>,
 }
 
 /// Authorize a folder as an agent workspace before a session uses it.
@@ -10006,9 +10895,12 @@ async fn validate_agent_workspace(
         ));
     }
     let resolved = validate_workspace_path(&state, &request.path)?;
+    // A member starts agent sessions only in folders opened to them here.
+    let user =
+        user_or_not_found(&state, request.user_id.as_deref().unwrap_or(&auth.user_id)).await?;
     state
         .db
-        .remember_agent_workspace(&resolved.display().to_string())
+        .remember_agent_workspace(&user.id, &resolved.display().to_string())
         .await
         .map_err(ApiError::internal)?;
     let git = crate::agent_worktree::is_git_repository(&resolved).await;
@@ -10170,12 +11062,12 @@ async fn authorize_agent_workspace(
     if auth.owner {
         state
             .db
-            .remember_agent_workspace(&key)
+            .remember_agent_workspace(&auth.user_id, &key)
             .await
             .map_err(ApiError::internal)?;
     } else if !state
         .db
-        .agent_workspace_is_remembered(&key)
+        .agent_workspace_is_remembered(&auth.user_id, &key)
         .await
         .map_err(ApiError::internal)?
     {
@@ -10204,6 +11096,8 @@ mod tests {
     use tokio::sync::Mutex;
     use tower::ServiceExt;
     use zip::ZipArchive;
+
+    const ADMIN: &str = crate::users::ADMIN_USER_ID;
 
     #[test]
     fn allows_the_ui_and_whatever_else_was_named() {
@@ -10344,15 +11238,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_host_memory_setting_decides_whether_a_turn_has_memory() {
+    async fn a_users_own_memory_setting_decides_whether_a_turn_has_memory() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path()).await;
-        let conversation = state.db.create_conversation("Trip").await.unwrap();
+        let owner = AuthContext::owner("owner");
+        let ben_user = state.db.create_user("Ben", false).await.unwrap();
+        let ben = AuthContext {
+            user_id: ben_user.id.clone(),
+            admin: false,
+            owner: false,
+            ..AuthContext::owner("ben")
+        };
+        let conversation = owner
+            .store(&state)
+            .create_conversation("Trip")
+            .await
+            .unwrap();
         let asking = |conversation_id: &str| -> ChatCompletionRequest {
             serde_json::from_value(json!({
                 "model": "test",
                 "messages": [],
                 "brazier_memory": {
+                    // Never read from a request: the host names the user.
+                    "user_id": "admin",
                     "source_conversation_id": conversation_id,
                     "source_message_id": "message-1"
                 }
@@ -10362,32 +11270,154 @@ mod tests {
 
         // On by default, and the provenance of a stored conversation is kept.
         let mut request = asking(&conversation.id);
-        settle_memory_turn(&state, &mut request).await.unwrap();
+        settle_memory_turn(&state, &owner, &mut request)
+            .await
+            .unwrap();
         let turn = request.brazier_memory.expect("memory is on by default");
+        assert_eq!(turn.user_id, "admin");
         assert_eq!(turn.source_conversation_id, Some(conversation.id.clone()));
         assert_eq!(turn.source_message_id.as_deref(), Some("message-1"));
 
-        // A conversation this host does not hold cannot be a memory's source.
-        let mut request = asking("not-stored-here");
-        settle_memory_turn(&state, &mut request).await.unwrap();
-        let turn = request.brazier_memory.expect("memory still applies");
-        assert_eq!(turn.source_conversation_id, None);
-        assert_eq!(turn.source_message_id, None);
+        // A conversation this host does not hold cannot be a memory's source,
+        // and neither can another user's: Ben's turn is his, without it.
+        for (auth, id) in [
+            (&owner, "not-stored-here"),
+            (&ben, conversation.id.as_str()),
+        ] {
+            let mut request = asking(id);
+            settle_memory_turn(&state, auth, &mut request)
+                .await
+                .unwrap();
+            let turn = request.brazier_memory.expect("memory still applies");
+            assert_eq!(turn.user_id, auth.user_id);
+            assert_eq!(turn.source_conversation_id, None);
+            assert_eq!(turn.source_message_id, None);
+        }
 
         // A turn that did not ask is left without memory.
         let mut request: ChatCompletionRequest =
             serde_json::from_value(json!({ "model": "test", "messages": [] })).unwrap();
-        settle_memory_turn(&state, &mut request).await.unwrap();
+        settle_memory_turn(&state, &owner, &mut request)
+            .await
+            .unwrap();
         assert!(request.brazier_memory.is_none());
 
-        state
-            .db
-            .set_application_preference(MEMORY_PREFERENCE_KEY, &json!({ "enabled": false }))
+        // Ben turning memory off is Ben's alone.
+        ben.store(&state)
+            .set_preference(MEMORY_PREFERENCE_KEY, &json!({ "enabled": false }))
             .await
             .unwrap();
         let mut request = asking(&conversation.id);
-        settle_memory_turn(&state, &mut request).await.unwrap();
+        settle_memory_turn(&state, &ben, &mut request)
+            .await
+            .unwrap();
         assert!(request.brazier_memory.is_none());
+        let mut request = asking(&conversation.id);
+        settle_memory_turn(&state, &owner, &mut request)
+            .await
+            .unwrap();
+        assert!(request.brazier_memory.is_some());
+
+        // A turn that was agreed and then waited starts under the setting as
+        // it is when it starts: the owner turning memory off takes it away.
+        recheck_memory_turn(&state, &owner.user_id, &mut request).await;
+        assert!(request.brazier_memory.is_some());
+        let switch = |enabled: bool| {
+            let store = owner.store(&state);
+            async move {
+                store
+                    .set_preference(MEMORY_PREFERENCE_KEY, &json!({ "enabled": enabled }))
+                    .await
+                    .unwrap();
+            }
+        };
+        switch(false).await;
+        recheck_memory_turn(&state, &owner.user_id, &mut request).await;
+        assert!(request.brazier_memory.is_none());
+        switch(true).await;
+
+        // An incognito conversation never has memory.
+        let incognito = owner
+            .store(&state)
+            .create_conversation("Quiet")
+            .await
+            .unwrap();
+        state
+            .db
+            .execute_for_tests(&format!(
+                "UPDATE conversations SET incognito = 1 WHERE id = '{}'",
+                incognito.id
+            ))
+            .await
+            .unwrap();
+        let mut request = asking(&incognito.id);
+        settle_memory_turn(&state, &owner, &mut request)
+            .await
+            .unwrap();
+        assert!(request.brazier_memory.is_none());
+    }
+
+    /// The memory tools of a turn work on the store of the user the host
+    /// settled the turn for, and no other.
+    #[tokio::test]
+    async fn memory_tools_of_a_turn_reach_only_the_calling_users_memories() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let owner = AuthContext::owner("owner");
+        let ben_user = state.db.create_user("Ben", false).await.unwrap();
+        let ben = AuthContext {
+            user_id: ben_user.id.clone(),
+            admin: false,
+            owner: false,
+            ..AuthContext::owner("ben")
+        };
+        let tools_for = |auth: AuthContext| {
+            let state = state.clone();
+            async move {
+                let mut request: ChatCompletionRequest = serde_json::from_value(json!({
+                    "model": "test", "messages": [], "brazier_memory": {}
+                }))
+                .unwrap();
+                settle_memory_turn(&state, &auth, &mut request)
+                    .await
+                    .unwrap();
+                brazier_runtime::memory_tools::MemoryTools {
+                    db: state.db.clone(),
+                    turn: request.brazier_memory.expect("memory is on"),
+                }
+            }
+        };
+        let run = brazier_runtime::memory_tools::execute;
+
+        let owners = tools_for(owner.clone()).await;
+        let saved = run(
+            &owners,
+            "c1",
+            "save_memory",
+            r#"{"memory":"Owner keeps bees."}"#,
+        )
+        .await;
+        assert!(!saved.is_error, "{}", saved.output);
+
+        let bens = tools_for(ben.clone()).await;
+        let recalled = run(&bens, "c2", "recall_memory", r#"{"query":"bees"}"#).await;
+        assert_eq!(recalled.output, "No memories matched that search.");
+        let saved = run(&bens, "c3", "save_memory", r#"{"memory":"Ben sails."}"#).await;
+        assert!(!saved.is_error, "{}", saved.output);
+
+        let recalled = run(&owners, "c4", "recall_memory", r#"{"query":"sails"}"#).await;
+        assert_eq!(recalled.output, "No memories matched that search.");
+        let texts = |memories: Vec<crate::types::Memory>| -> Vec<String> {
+            memories.into_iter().map(|memory| memory.text).collect()
+        };
+        assert_eq!(
+            texts(owner.store(&state).list_memories().await.unwrap()),
+            ["Owner keeps bees."]
+        );
+        assert_eq!(
+            texts(ben.store(&state).list_memories().await.unwrap()),
+            ["Ben sails."]
+        );
     }
 
     async fn test_state(data_dir: &std::path::Path) -> AppState {
@@ -10427,6 +11457,7 @@ mod tests {
                 .await
                 .unwrap(),
             ),
+            gpu_queue: Arc::default(),
         }
     }
 
@@ -10451,14 +11482,18 @@ mod tests {
             }
         }]);
 
-        register_message_blobs(&state, &content).await.unwrap();
+        register_message_blobs(&state, ADMIN, &content)
+            .await
+            .unwrap();
         let conversation = state
             .db
+            .user(ADMIN)
             .create_conversation("Generated image")
             .await
             .unwrap();
         let message = state
             .db
+            .user(ADMIN)
             .create_message(
                 &conversation.id,
                 CreateMessage {
@@ -10477,7 +11512,12 @@ mod tests {
             .await
             .unwrap();
 
-        let messages = state.db.list_messages(&conversation.id).await.unwrap();
+        let messages = state
+            .db
+            .user(ADMIN)
+            .list_messages(&conversation.id)
+            .await
+            .unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id, message.id);
     }
@@ -10513,7 +11553,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let state = test_state(dir.path()).await;
         let app = router(state.clone());
-        let conversation = state.db.create_conversation("Streamed").await.unwrap();
+        let conversation = state
+            .db
+            .user(ADMIN)
+            .create_conversation("Streamed")
+            .await
+            .unwrap();
         let (status, message) = json_request(
             &app,
             "POST",
@@ -10563,7 +11608,12 @@ mod tests {
         let stored = blob_store::store_bytes(dir.path(), &image, "image/png", None)
             .await
             .unwrap();
-        let conversation = state.db.create_conversation("Photo").await.unwrap();
+        let conversation = state
+            .db
+            .user(ADMIN)
+            .create_conversation("Photo")
+            .await
+            .unwrap();
         let (status, _) = json_request(
             &app,
             "POST",
@@ -10577,6 +11627,7 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED);
         let export = state
             .db
+            .user(ADMIN)
             .export_conversation(dir.path(), &conversation.id)
             .await
             .unwrap();
@@ -11035,9 +12086,15 @@ mod tests {
     async fn a_turn_named_for_a_conversation_is_saved_after_its_client_leaves() {
         let dir = tempdir().unwrap();
         let state = test_state(dir.path()).await;
-        let conversation = state.db.create_conversation("Away").await.unwrap();
+        let conversation = state
+            .db
+            .user(ADMIN)
+            .create_conversation("Away")
+            .await
+            .unwrap();
         let user = state
             .db
+            .user(ADMIN)
             .create_message(
                 &conversation.id,
                 CreateMessage {
@@ -11065,6 +12122,7 @@ mod tests {
             };
         let turn = |parent: &str| PersistedTurn {
             state: state.clone(),
+            user_id: ADMIN.to_owned(),
             running: turns::begin(&conversation.id).expect("no other turn"),
             conversation_id: conversation.id.clone(),
             parent_id: Some(parent.to_owned()),
@@ -11093,7 +12151,12 @@ mod tests {
             tx.send(Ok(event)).await.unwrap();
         }
         assert!(!turns::wait(&conversation.id, Duration::from_secs(5)).await);
-        let stored = state.db.list_messages(&conversation.id).await.unwrap();
+        let stored = state
+            .db
+            .user(ADMIN)
+            .list_messages(&conversation.id)
+            .await
+            .unwrap();
         let summary: Vec<(String, Value)> = stored
             .iter()
             .map(|message| (message.role.as_str().to_owned(), message.content.clone()))
@@ -11163,6 +12226,7 @@ mod tests {
         assert_eq!(
             state
                 .db
+                .user(ADMIN)
                 .list_messages(&conversation.id)
                 .await
                 .unwrap()
@@ -11178,7 +12242,12 @@ mod tests {
             .unwrap();
         tx.send(Ok(StreamEvent::End)).await.unwrap();
         assert!(!turns::wait(&conversation.id, Duration::from_secs(5)).await);
-        let stored = state.db.list_messages(&conversation.id).await.unwrap();
+        let stored = state
+            .db
+            .user(ADMIN)
+            .list_messages(&conversation.id)
+            .await
+            .unwrap();
         assert_eq!(stored.len(), 6);
         assert_eq!(
             stored[5].metadata.as_ref().unwrap()["reasoning_content"],
@@ -11204,9 +12273,16 @@ mod tests {
             "model_id": "sdcpp-image:test",
             "seed": 7
         });
-        let id = record_generation(&state, "image", &blob, &metadata, ("a lighthouse", None))
-            .await
-            .expect("history id");
+        let id = record_generation(
+            &state,
+            ADMIN,
+            "image",
+            &blob,
+            &metadata,
+            ("a lighthouse", None),
+        )
+        .await
+        .expect("history id");
         let app = router(state);
 
         let (status, listed) = get_request(&app, "/api/v1/generate/history").await;
@@ -11434,9 +12510,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_session_access_is_isolated_between_paired_clients() {
+    async fn voice_session_access_is_isolated_between_users() {
         let dir = tempdir().unwrap();
         let state = test_state(dir.path()).await;
+        let other = state.db.create_user("Ben", false).await.unwrap();
         let first_pairing = state
             .db
             .create_pairing_request(
@@ -11453,7 +12530,8 @@ mod tests {
             .unwrap();
         let second_pairing = state
             .db
-            .create_pairing_request(
+            .create_pairing_request_for(
+                &other.id,
                 "Second voice client",
                 &[crate::client_auth::ClientScope::Inference],
                 60,
@@ -11465,20 +12543,41 @@ mod tests {
             .claim_pairing_request(&second_pairing.request.id, &second_pairing.code)
             .await
             .unwrap();
-        let first_auth = AuthContext::paired(first.client);
-        let second_auth = AuthContext::paired(second.client);
+        let admin = state.db.admin_user().await.unwrap();
+        let first_auth = AuthContext::paired(first.client, &admin);
+        let second_auth = AuthContext::paired(second.client, &other);
         let session_owner = first_auth.decision_actor_id().to_owned();
 
-        assert!(require_voice_session_owner(&first_auth, &session_owner).is_ok());
-        let rejected = require_voice_session_owner(&second_auth, &session_owner).unwrap_err();
+        assert!(
+            require_voice_session_owner(&state, &first_auth, &session_owner)
+                .await
+                .is_ok()
+        );
+        let rejected = require_voice_session_owner(&state, &second_auth, &session_owner)
+            .await
+            .unwrap_err();
         assert_eq!(rejected.status, StatusCode::FORBIDDEN);
-        assert!(require_voice_session_owner(&AuthContext::owner("owner"), &session_owner).is_ok());
+        // The owner key is the same user as the first device, so it shares
+        // the session; it would not share one started by the other user.
+        assert!(
+            require_voice_session_owner(&state, &AuthContext::owner("owner"), &session_owner)
+                .await
+                .is_ok()
+        );
+        assert!(
+            require_voice_session_owner(
+                &state,
+                &AuthContext::owner("owner"),
+                second_auth.decision_actor_id()
+            )
+            .await
+            .is_err()
+        );
 
         let (audio, _audio_rx) = tokio::sync::mpsc::channel(1);
         let (_event_tx, events) = tokio::sync::mpsc::channel(1);
         let streaming = StreamingTranscriptionSession {
-            owner_client_id: first_auth.client_id.clone(),
-            owner: false,
+            user_id: first_auth.user_id.clone(),
             started: std::time::Instant::now(),
             audio: tokio::sync::Mutex::new(Some(audio)),
             events: tokio::sync::Mutex::new(Some(events)),
@@ -11557,7 +12656,12 @@ mod tests {
             message
         );
 
-        let result = revoke_api_client(State(state.clone()), Path(client.id.clone())).await;
+        let result = revoke_api_client(
+            State(state.clone()),
+            Extension(AuthContext::owner("owner")),
+            Path(client.id.clone()),
+        )
+        .await;
         assert_eq!(result.unwrap(), StatusCode::NO_CONTENT);
         assert!(matches!(
             tokio::time::timeout(timeout, socket.next()).await.unwrap(),
@@ -11747,7 +12851,7 @@ mod tests {
             .await
             .unwrap();
         bootstrap_db
-            .remember_agent_workspace(&workspace.path().display().to_string())
+            .remember_agent_workspace(ADMIN, &workspace.path().display().to_string())
             .await
             .unwrap();
         let client_id = issued.client.id.clone();
@@ -11892,11 +12996,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paired_agent_clients_cannot_observe_or_operate_each_others_sessions() {
+    async fn users_cannot_observe_or_operate_each_others_agent_sessions() {
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
         let mut state = test_state(dir.path()).await;
         state.api_keys = vec!["owner-key".into()];
+        let other = state.db.create_user("Ben", true).await.unwrap();
         let first_pairing = state
             .db
             .create_pairing_request("First", &[crate::client_auth::ClientScope::Agent], 60)
@@ -11909,7 +13014,12 @@ mod tests {
             .unwrap();
         let second_pairing = state
             .db
-            .create_pairing_request("Second", &[crate::client_auth::ClientScope::Agent], 60)
+            .create_pairing_request_for(
+                &other.id,
+                "Second",
+                &[crate::client_auth::ClientScope::Agent],
+                60,
+            )
             .await
             .unwrap();
         let second = state
@@ -11969,14 +13079,34 @@ mod tests {
             refused["error"]["message"],
             "agent session does not belong to this workspace"
         );
+        // A folder opened to the owner is not opened to another user.
+        let second_session = json!({
+            "workspace_path": workspace.path().display().to_string(),
+            "model": "gguf:test"
+        });
+        let (status, refused) = request_with_api_key(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            second_session.clone(),
+            &second.api_key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        let (status, authorized) = request_with_api_key(
+            &app,
+            "POST",
+            "/api/v1/agent/workspace",
+            json!({ "path": workspace.path().display().to_string(), "user_id": other.id }),
+            "owner-key",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{authorized}");
         let (_, second_agent) = request_with_api_key(
             &app,
             "POST",
             "/api/v1/agent/sessions",
-            json!({
-                "workspace_path": workspace.path().display().to_string(),
-                "model": "gguf:test"
-            }),
+            second_session,
             &second.api_key,
         )
         .await;
@@ -12055,6 +13185,8 @@ mod tests {
             assert_eq!(listed["sessions"][0]["id"], first_computer_id);
         }
 
+        // The owner key is the first device's user: it shares that user's
+        // session and, like any other user, does not see the second user's.
         let (_, owner_agents) = request_with_api_key(
             &app,
             "GET",
@@ -12063,7 +13195,17 @@ mod tests {
             "owner-key",
         )
         .await;
-        assert_eq!(owner_agents["data"].as_array().unwrap().len(), 2);
+        assert_eq!(owner_agents["data"].as_array().unwrap().len(), 1);
+        assert_eq!(owner_agents["data"][0]["id"], first_agent_id);
+        let (status, _) = request_with_api_key(
+            &app,
+            "GET",
+            &format!("/api/v1/agent/sessions/{second_agent_id}"),
+            Value::Null,
+            "owner-key",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -13299,5 +14441,9 @@ done
 
         let (_, body) = json_request(&app, "GET", "/api/v1/huggingface/access", json!({})).await;
         assert_eq!(body["data"].as_array().unwrap().len(), 0);
+    }
+
+    mod user_isolation {
+        include!("user_isolation_tests.rs");
     }
 }
