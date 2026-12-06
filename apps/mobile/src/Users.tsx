@@ -88,13 +88,36 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
   /** Closes the invitation; one that was issued and not yet used is cancelled so it cannot be claimed later. */
   const closeInvite = () => {
     const id = inviting?.created?.pairing.id;
-    setInviting(null);
-    if (client && id) void client.cancelPairing(id).catch(() => undefined).then(load).catch(() => undefined);
+    if (!client || !id || busy) return;
+    setBusy(true);
+    // The invitation stays on screen until the host confirms it is gone, since it still works until then.
+    client.cancelPairing(id).then(() => { setError(''); setInviting(null); return load(); },
+      (cause: unknown) => setError(`The invitation was not cancelled and still works until it expires. ${errorText(cause)}`))
+      .catch(() => undefined).finally(() => setBusy(false));
   };
+
+  const expiresAt = inviting?.created?.pairing.expires_at;
+  const [expired, setExpired] = useState(false);
+  useEffect(() => {
+    setExpired(false);
+    if (expiresAt === undefined) return;
+    const timer = setTimeout(() => setExpired(true), Math.max(0, expiresAt * 1000 - Date.now()));
+    return () => clearTimeout(timer);
+  }, [expiresAt]);
 
   const inviteCard = (user: ManagedUser) => {
     if (!invite || inviting?.userId !== user.id) return null;
     const { created } = inviting;
+    if (created && expired) {
+      return <View style={{ gap: 10 }}>
+        <Text style={styles.body}>Invitation for {user.name}</Text>
+        <Text style={styles.listMeta}>This invitation expired without being used. Create a new one when the device is ready.</Text>
+        <View style={styles.row}>
+          <Action label="New invite" onPress={() => setInviting({ ...inviting, created: undefined })} />
+          <Action label="Done" quiet onPress={() => setInviting(null)} />
+        </View>
+      </View>;
+    }
     if (created) {
       const text = inviteText(invite, created);
       return <View style={{ gap: 10 }}>
@@ -107,7 +130,7 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
         <View style={styles.row}>
           <Action label="Share invite" onPress={() => void Share.share({ message: text }).catch(() => undefined)} />
           <Action label="Done" quiet onPress={() => { setInviting(null); void load().catch(() => undefined); }} />
-          <Action label="Cancel invite" danger onPress={closeInvite} />
+          <Action label="Cancel invite" danger disabled={busy} onPress={closeInvite} />
         </View>
       </View>;
     }
