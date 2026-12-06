@@ -7,7 +7,7 @@
  * request byte (pairing code, bearer) is written to the connection.
  */
 
-import { Agent, request as httpsRequest } from 'node:https'
+import { Agent, request as httpsRequest, type RequestOptions } from 'node:https'
 import { Readable } from 'node:stream'
 import type { Duplex } from 'node:stream'
 import { connect as tlsConnect } from 'node:tls'
@@ -17,6 +17,8 @@ export const UNTRUSTED_CERTIFICATE = 'Untrusted HTTPS certificate'
 export function isCertificateSha256(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 }
+
+const HANDSHAKE_TIMEOUT_MS = 10_000
 
 type Connected = (error: Error | null, socket: Duplex) => void
 
@@ -34,8 +36,16 @@ class PinnedAgent extends Agent {
       callback?.(error, socket)
     }
     socket.once('error', fail)
+    // A host that accepts the connection and then says nothing must not hold it open.
+    socket.setTimeout(HANDSHAKE_TIMEOUT_MS, () => fail(new Error('The host did not complete the HTTPS handshake.')))
+    // Nor may a request that was given up on: it has no socket yet to close.
+    const signal = (options as { handshakeSignal?: AbortSignal }).handshakeSignal
+    const abandoned = (): void => fail(signal?.reason instanceof Error ? signal.reason : new Error('The request was aborted.'))
+    signal?.addEventListener('abort', abandoned, { once: true })
     socket.once('secureConnect', () => {
       socket.off('error', fail)
+      socket.setTimeout(0)
+      signal?.removeEventListener('abort', abandoned)
       const fingerprint = socket.getPeerCertificate().fingerprint256?.replace(/:/g, '').toLowerCase()
       if (socket.authorized || fingerprint === this.certificateSha256) callback?.(null, socket)
       else fail(new Error(`${UNTRUSTED_CERTIFICATE}: ${String(socket.authorizationError)}`))
@@ -68,12 +78,18 @@ export function certificateFetch(certificateSha256: string): typeof fetch {
         reject(new TypeError('Unsupported request body.'))
         return
       }
+      if (signal?.aborted) {
+        reject(signal.reason)
+        return
+      }
       const request = httpsRequest(url, {
         method,
         headers: Object.fromEntries(new Headers(init?.headers ?? from?.headers).entries()),
         agent,
-        signal
-      }, (response) => {
+        signal,
+        // Node does not pass `signal` on to the agent.
+        handshakeSignal: signal
+      } as RequestOptions, (response) => {
         const headers = new Headers()
         for (const [name, value] of Object.entries(response.headers)) {
           for (const entry of Array.isArray(value) ? value : value === undefined ? [] : [value]) {

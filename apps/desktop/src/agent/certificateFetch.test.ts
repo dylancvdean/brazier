@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:https'
-import type { AddressInfo } from 'node:net'
+import { createServer as createTcpServer, type AddressInfo } from 'node:net'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { certificateFetch, routedFetch } from './certificateFetch'
 import { previewPairing } from '../main/connections'
@@ -80,6 +80,21 @@ describe('a host serving its own certificate', () => {
     expect(response.status).toBe(200)
     expect(await response.json()).toEqual({ a: 1 })
     expect(seen).toEqual(['POST /stream Bearer key'])
+  })
+
+  it('gives up, and closes the connection, when the host stalls in the handshake', async () => {
+    let closed: () => void = () => undefined
+    const closing = new Promise<void>((resolve) => { closed = resolve })
+    const stalled = createTcpServer((socket) => socket.resume().on('close', closed).on('error', () => undefined))
+    await new Promise<void>((resolve) => stalled.listen(0, '127.0.0.1', resolve))
+    const address = `https://127.0.0.1:${(stalled.address() as AddressInfo).port}`
+    try {
+      await expect(previewPairing(address, 'abc', 'code', { certificateSha256: TEST_CERTIFICATE_SHA256, timeoutMs: 100 }))
+        .rejects.toThrow('The pairing request timed out.')
+      await closing
+    } finally {
+      stalled.close()
+    }
   })
 
   it('routes only the pinned origin through the certificate', async () => {
