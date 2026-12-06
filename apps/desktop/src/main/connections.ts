@@ -12,7 +12,7 @@ import { networkInterfaces } from 'node:os'
 import type { TLSSocket } from 'node:tls'
 import { dirname } from 'node:path'
 
-import { normalizeShareableOrigin } from '../../../../packages/pairing/src/invite'
+import { isCertificateSha256, normalizeShareableOrigin } from '../../../../packages/pairing/src/invite'
 import { isRendererDevelopmentOrigin } from './rendererTrust'
 
 export const LOCAL_CONNECTION_PROFILE_ID = 'local'
@@ -38,6 +38,8 @@ export type RemoteConnectionProfile = {
   daemonInstanceId?: string
   /** Agent sessions and tools run on this computer; only inference is remote. */
   agentOnThisComputer?: boolean
+  /** SHA-256 of the host's own HTTPS certificate, from the invite that paired it. */
+  certificateSha256?: string
 }
 
 /** Which machine runs agent sessions and their tools. */
@@ -92,6 +94,8 @@ export type PairingClaimInput = {
   pairingId: string
   code: string
   expectedDaemonInstanceId?: string
+  /** The certificate the invite says the host serves. */
+  certificateSha256?: string
 }
 
 export type PairingPreview = {
@@ -299,7 +303,11 @@ function normalizeApiKey(value: unknown): string | null {
 }
 
 function normalizeRemoteProfile(
-  input: RemoteConnectionProfileInput & { daemonInstanceId?: string; agentOnThisComputer?: boolean },
+  input: RemoteConnectionProfileInput & {
+    daemonInstanceId?: string
+    agentOnThisComputer?: boolean
+    certificateSha256?: string
+  },
   makeId: () => string
 ): RemoteConnectionProfile {
   const id = input.id === undefined ? makeId() : input.id
@@ -319,7 +327,10 @@ function normalizeRemoteProfile(
     baseUrl,
     apiKey,
     ...(input.daemonInstanceId ? { daemonInstanceId: input.daemonInstanceId } : {}),
-    ...(input.agentOnThisComputer ? { agentOnThisComputer: true } : {})
+    ...(input.agentOnThisComputer ? { agentOnThisComputer: true } : {}),
+    ...(baseUrl.startsWith('https:') && isCertificateSha256(input.certificateSha256)
+      ? { certificateSha256: input.certificateSha256 }
+      : {})
   }
 }
 
@@ -361,7 +372,10 @@ function parseStoredRemote(
           daemonInstanceId: typeof candidate.daemonInstanceId === 'string'
             ? candidate.daemonInstanceId
             : undefined,
-          agentOnThisComputer: candidate.agentOnThisComputer === true
+          agentOnThisComputer: candidate.agentOnThisComputer === true,
+          certificateSha256: typeof candidate.certificateSha256 === 'string'
+            ? candidate.certificateSha256
+            : undefined
         },
         randomUUID
       ),
@@ -424,6 +438,7 @@ function writeStoredProfiles(
       baseUrl: profile.baseUrl,
       daemonInstanceId: profile.daemonInstanceId,
       ...(profile.agentOnThisComputer ? { agentOnThisComputer: true } : {}),
+      ...(profile.certificateSha256 ? { certificateSha256: profile.certificateSha256 } : {}),
       ...(profile.apiKey
         ? credentialCodec
           ? { encryptedApiKey: credentialCodec.encrypt(profile.apiKey) }
@@ -485,7 +500,11 @@ export class ConnectionProfileStore {
   }
 
   upsert(
-    input: RemoteConnectionProfileInput & { daemonInstanceId?: string; agentOnThisComputer?: boolean }
+    input: RemoteConnectionProfileInput & {
+      daemonInstanceId?: string
+      agentOnThisComputer?: boolean
+      certificateSha256?: string
+    }
   ): RemoteConnectionProfile {
     if (!this.remoteWritesAllowed) {
       throw new Error('Remote credentials cannot be saved while secure storage is unavailable.')
@@ -608,18 +627,38 @@ function pairedClient(value: unknown): PairedClient | null {
   }
 }
 
+type PairingRequestOptions = {
+  fetch?: typeof fetch
+  timeoutMs?: number
+  expectedDaemonInstanceId?: string
+  /** The certificate the invite says the host serves; accepted besides a trusted one. */
+  certificateSha256?: string
+}
+
+const UNTRUSTED_CERTIFICATE = 'Untrusted HTTPS certificate'
+
+/**
+ * The fetch for one host: the platform's, or one that also accepts exactly the
+ * host's own certificate when an invite named it.
+ */
+export function fetchFor(address: string, certificateSha256: string | undefined): typeof fetch {
+  return certificateSha256 && isCertificateSha256(certificateSha256) && address.startsWith('https:')
+    ? pinnedFetch(certificateSha256).fetch
+    : fetch
+}
+
 /** Claim a one-time pairing without sending an owner bearer to the prospective host. */
 async function requestPairing(
   baseUrl: string,
   pairingId: string,
   code: string,
   action: 'preview' | 'claim',
-  options: { fetch?: typeof fetch; timeoutMs?: number; expectedDaemonInstanceId?: string } = {}
+  options: PairingRequestOptions = {}
 ): Promise<Record<string, unknown> | null> {
   const address = normalizePairingDaemonBaseUrl(baseUrl)
   const id = cleanPairingSecret(pairingId, 'Pairing id')
   const pairingCode = cleanPairingSecret(code, 'Pairing code')
-  const fetch_ = options.fetch ?? fetch
+  const fetch_ = options.fetch ?? fetchFor(address, options.certificateSha256)
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS)
   try {
@@ -635,7 +674,10 @@ async function requestPairing(
     } catch (cause) {
       if (controller.signal.aborted) throw new Error('The pairing request timed out.')
       const transportCode = (cause as { cause?: { code?: string } })?.cause?.code
-      if (transportCode && /CERT|TLS|SSL/.test(transportCode)) {
+      if (
+        (transportCode && /CERT|TLS|SSL/.test(transportCode)) ||
+        (cause instanceof Error && cause.message.startsWith(UNTRUSTED_CERTIFICATE))
+      ) {
         throw new Error('Could not verify the host’s HTTPS certificate. Use an HTTPS address with a certificate this device trusts.')
       }
       throw new Error(
@@ -785,7 +827,7 @@ export function pinnedFetch(certificateSha256: string): { fetch: typeof fetch; p
           const tls = socket as TLSSocket
           const fingerprint = tls.getPeerCertificate().fingerprint256?.replace(/:/g, '').toLowerCase()
           if (fingerprint === certificateSha256) pinned = true
-          else if (!tls.authorized) request.destroy(new Error(`Untrusted HTTPS certificate: ${String(tls.authorizationError)}`))
+          else if (!tls.authorized) request.destroy(new Error(`${UNTRUSTED_CERTIFICATE}: ${String(tls.authorizationError)}`))
         })
       })
       request.on('error', reject)
