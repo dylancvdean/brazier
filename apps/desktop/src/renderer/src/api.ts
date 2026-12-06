@@ -1908,10 +1908,15 @@ export type HubFilesResponse = {
   preferred_filename: string | null
 }
 
-export async function listHubFiles(repoId: string): Promise<HubFilesResponse> {
+export async function listHubFiles(
+  repoId: string,
+  engine: 'llama.cpp' | 'whisper.cpp' = 'llama.cpp'
+): Promise<HubFilesResponse> {
   const [owner, name] = repoId.split('/')
   if (!owner || !name) throw new Error('Repository id must be owner/name.')
-  return request(`/api/v1/huggingface/models/${owner}/${name}/files`)
+  // Whisper weights are mostly ggml `.bin` files, which the default GGUF listing leaves out.
+  const query = engine === 'whisper.cpp' ? '?engine=whisper.cpp' : ''
+  return request(`/api/v1/huggingface/models/${owner}/${name}/files${query}`)
 }
 
 export type DownloadResult = {

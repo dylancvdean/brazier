@@ -457,7 +457,8 @@ export function daemonClient(fetch: Request, credential: Credential) {
       return (await json<{ data: HubModel[] }>(
         `/api/v1/huggingface/models?q=${encodeURIComponent(query)}&engine=${encodeURIComponent(engine)}&limit=40`, { signal })).data;
     },
-    hubFiles: (repoId: string) => json<HubFiles>(`/api/v1/huggingface/models/${repoPath(repoId)}/files`),
+    hubFiles: (repoId: string, engine: 'llama.cpp' | 'whisper.cpp' = 'llama.cpp') => json<HubFiles>(
+      `/api/v1/huggingface/models/${repoPath(repoId)}/files${engine === 'whisper.cpp' ? '?engine=whisper.cpp' : ''}`),
     modelTrust: (repoId: string) => json<ModelTrust>(`/api/v1/huggingface/models/${repoPath(repoId)}/trust`),
     hubToken: () => json<TokenStatus>('/api/v1/huggingface/token'),
     saveHubToken: (token: string) => json('/api/v1/huggingface/token', { method: 'PUT', body: JSON.stringify({ token }) }),
