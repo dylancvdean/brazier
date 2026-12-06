@@ -1,4 +1,5 @@
 pub mod api;
+pub mod fair_queue;
 pub mod service;
 pub mod support;
 pub mod tls;
@@ -20,7 +21,7 @@ pub use brazier_runtime::{
     tool_registry, toolchain_hints, tools, voice, whisper, whisperkit, wikipedia,
 };
 pub use brazier_storage::{
-    agent_store, blob_store, client_auth, db, generation_log, license_store,
+    agent_store, blob_store, client_auth, db, generation_log, license_store, users,
 };
 
 use std::{path::PathBuf, sync::Arc};
@@ -55,6 +56,8 @@ pub struct AppState {
     pub agent_broker: Arc<agent_exec::AgentBroker>,
     /// Computer Use observe–act broker (browser/desktop drivers + approvals).
     pub computer_broker: Arc<computer_exec::ComputerBroker>,
+    /// Whose requests the GPU is serving, and who is waiting for a turn.
+    pub gpu_queue: Arc<fair_queue::FairQueue>,
 }
 
 impl AppState {

@@ -1,8 +1,8 @@
 //! SQLite persistence for the chat memory system.
 //!
 //! Memories are durable facts the model saves across conversations, edited in
-//! the Settings Chat section, and consolidated by dreaming. The store is
-//! global: a memory does not belong to a conversation, though the row records
+//! the Settings Chat section, and consolidated by dreaming. Each user
+//! has their own: a memory does not belong to a conversation, though the row records
 //! which turn produced it so it can be traced and pruned.
 
 use anyhow::Context;
@@ -51,11 +51,17 @@ const MEMORY_COLUMNS: &str = "id, text, kind, pinned, tags_json, source_conversa
 impl Database {
     /// All memories, pinned first then most recently updated, bounded to a sane
     /// editor payload. Use [`Self::search_memories`] for recall.
-    pub async fn list_memories(&self) -> anyhow::Result<Vec<Memory>> {
+    #[cfg(test)]
+    pub(crate) async fn list_memories(&self) -> anyhow::Result<Vec<Memory>> {
+        self.list_memories_of(crate::users::ADMIN_USER_ID).await
+    }
+
+    pub(crate) async fn list_memories_of(&self, user_id: &str) -> anyhow::Result<Vec<Memory>> {
         let rows = sqlx::query_as::<_, MemoryRow>(&format!(
-            "SELECT {MEMORY_COLUMNS} FROM memories
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE user_id = ?
              ORDER BY pinned DESC, updated_at DESC LIMIT 2000"
         ))
+        .bind(user_id)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(TryInto::try_into).collect()
@@ -64,20 +70,33 @@ impl Database {
     /// Keyword search for recall injection. Matches are bounded to `limit` so
     /// the renderer can fit them into a context budget without loading the
     /// whole store. Pinned memories are returned first.
-    pub async fn search_memories(
+    #[cfg(test)]
+    pub(crate) async fn search_memories(
         &self,
         query: Option<&str>,
         limit: i64,
     ) -> anyhow::Result<Vec<Memory>> {
+        self.search_memories_of(crate::users::ADMIN_USER_ID, query, limit)
+            .await
+    }
+
+    pub(crate) async fn search_memories_of(
+        &self,
+        user_id: &str,
+        query: Option<&str>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<Memory>> {
         let Some(raw) = query.map(str::trim).filter(|value| !value.is_empty()) else {
-            return self.query_memories_limit(limit).await;
+            return self.query_memories_limit(user_id, limit).await;
         };
         let pattern = format!("%{}%", Database::escape_like(raw));
         let rows = sqlx::query_as::<_, MemoryRow>(&format!(
             r#"SELECT {MEMORY_COLUMNS} FROM memories
-               WHERE text LIKE ? ESCAPE '\' OR tags_json LIKE ? ESCAPE '\'
+               WHERE user_id = ?
+                 AND (text LIKE ? ESCAPE '\' OR tags_json LIKE ? ESCAPE '\')
                ORDER BY pinned DESC, updated_at DESC LIMIT ?"#
         ))
+        .bind(user_id)
         .bind(&pattern)
         .bind(&pattern)
         .bind(limit)
@@ -86,23 +105,34 @@ impl Database {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
-    /// Memories referencing a conversation, so dreaming can consolidate what a
-    /// conversation's turns saved and the UI can show provenance.
-    pub async fn list_memories_for_conversation(
+    pub(crate) async fn list_memories_for_conversation_of(
         &self,
+        user_id: &str,
         conversation_id: &str,
     ) -> anyhow::Result<Vec<Memory>> {
         let rows = sqlx::query_as::<_, MemoryRow>(&format!(
-            "SELECT {MEMORY_COLUMNS} FROM memories WHERE source_conversation_id = ?
+            "SELECT {MEMORY_COLUMNS} FROM memories
+             WHERE user_id = ? AND source_conversation_id = ?
              ORDER BY created_at ASC"
         ))
+        .bind(user_id)
         .bind(conversation_id)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
-    pub async fn get_memory(&self, id: &str) -> anyhow::Result<Memory> {
+    /// A memory by id, for its owner only.
+    pub(crate) async fn get_memory_of(&self, user_id: &str, id: &str) -> anyhow::Result<Memory> {
+        let owner: Option<String> = sqlx::query_scalar("SELECT user_id FROM memories WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        anyhow::ensure!(owner.as_deref() == Some(user_id), "memory {id} not found");
+        self.get_memory(id).await
+    }
+
+    pub(crate) async fn get_memory(&self, id: &str) -> anyhow::Result<Memory> {
         let row = sqlx::query_as::<_, MemoryRow>(&format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ?"
         ))
@@ -117,7 +147,17 @@ impl Database {
 
     /// Insert a memory. An empty or whitespace-only body is rejected so the
     /// model cannot litter the store with blanks.
-    pub async fn create_memory(&self, input: CreateMemory) -> anyhow::Result<Memory> {
+    #[cfg(test)]
+    pub(crate) async fn create_memory(&self, input: CreateMemory) -> anyhow::Result<Memory> {
+        self.create_memory_of(crate::users::ADMIN_USER_ID, input)
+            .await
+    }
+
+    pub(crate) async fn create_memory_of(
+        &self,
+        user_id: &str,
+        input: CreateMemory,
+    ) -> anyhow::Result<Memory> {
         let text = input.text.trim().to_owned();
         anyhow::ensure!(!text.is_empty(), "memory text must not be empty");
         let id = Uuid::new_v4().to_string();
@@ -129,10 +169,12 @@ impl Database {
             .unwrap_or("fact");
         let tags = input.tags.unwrap_or_default();
         let tags_json = serde_json::to_string(&tags)?;
-        sqlx::query(
+        // Only for a user the host still has: a turn that outlives its
+        // user's removal must not leave a memory behind.
+        let inserted = sqlx::query(
             r#"INSERT INTO memories(id, text, kind, pinned, tags_json, source_conversation_id,
-                                    source_message_id)
-               VALUES(?, ?, ?, ?, ?, ?, ?)"#,
+                                    source_message_id, user_id)
+               SELECT ?, ?, ?, ?, ?, ?, ?, id FROM users WHERE id = ?"#,
         )
         .bind(&id)
         .bind(&text)
@@ -141,13 +183,19 @@ impl Database {
         .bind(tags_json)
         .bind(&input.source_conversation_id)
         .bind(&input.source_message_id)
+        .bind(user_id)
         .execute(&self.pool)
         .await?;
+        anyhow::ensure!(inserted.rows_affected() == 1, "user {user_id} not found");
         self.get_memory(&id).await
     }
 
     /// Apply a partial update to a memory. Absent fields are left alone.
-    pub async fn update_memory(&self, id: &str, update: UpdateMemory) -> anyhow::Result<Memory> {
+    pub(crate) async fn update_memory(
+        &self,
+        id: &str,
+        update: UpdateMemory,
+    ) -> anyhow::Result<Memory> {
         let existing = self.get_memory(id).await?;
         let mut next = existing.clone();
         if let Some(text) = update
@@ -189,7 +237,7 @@ impl Database {
     }
 
     /// Delete a memory, returning whether a row was actually removed.
-    pub async fn delete_memory(&self, id: &str) -> anyhow::Result<bool> {
+    pub(crate) async fn delete_memory(&self, id: &str) -> anyhow::Result<bool> {
         let result = sqlx::query("DELETE FROM memories WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
@@ -197,26 +245,14 @@ impl Database {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Delete every memory a conversation produced, used when an incognito
-    /// conversation is discarded defensively.
-    pub async fn delete_memories_for_conversation(
-        &self,
-        conversation_id: &str,
-    ) -> anyhow::Result<u64> {
-        let result = sqlx::query("DELETE FROM memories WHERE source_conversation_id = ?")
-            .bind(conversation_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
-    }
-
     /// The most recently updated `limit` memories, for recall when there is no
     /// search query.
-    async fn query_memories_limit(&self, limit: i64) -> anyhow::Result<Vec<Memory>> {
+    async fn query_memories_limit(&self, user_id: &str, limit: i64) -> anyhow::Result<Vec<Memory>> {
         let rows = sqlx::query_as::<_, MemoryRow>(&format!(
-            "SELECT {MEMORY_COLUMNS} FROM memories
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE user_id = ?
              ORDER BY pinned DESC, updated_at DESC LIMIT ?"
         ))
+        .bind(user_id)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;

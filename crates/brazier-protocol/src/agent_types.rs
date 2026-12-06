@@ -347,6 +347,10 @@ pub struct AgentSessionRecord {
     /// check, not another client's durable identifier.
     #[serde(default = "default_agent_session_owner", skip_serializing)]
     pub owner_client_id: String,
+    /// The host user the session belongs to. Server-side only, like the
+    /// owning client.
+    #[serde(default = "default_agent_session_user", skip_serializing)]
+    pub user_id: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
@@ -367,6 +371,10 @@ pub struct AgentSessionRecord {
 
 fn default_agent_session_owner() -> String {
     "owner".to_owned()
+}
+
+fn default_agent_session_user() -> String {
+    "admin".to_owned()
 }
 
 #[derive(Debug, Clone, Deserialize)]

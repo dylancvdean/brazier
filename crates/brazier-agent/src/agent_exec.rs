@@ -3571,6 +3571,13 @@ async fn web_fetch_pdf(
     )
     .await
     .context("store fetched PDF")?;
+    // The same PDF fetched by two users is one file that both may read.
+    context
+        .db
+        .user(&context.session.user_id)
+        .grant_blob(&blob.sha256)
+        .await
+        .context("record who fetched the PDF")?;
     let path = brazier_runtime::blob_store::blob_path(context.data_dir, &blob.sha256)?;
     let pages = if brazier_runtime::documents::missing_poppler_tools().is_empty() {
         brazier_runtime::documents::page_count(&path)

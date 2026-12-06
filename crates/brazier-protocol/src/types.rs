@@ -304,6 +304,10 @@ pub struct ChatCompletionRequest {
 /// A turn that uses the host's memory, and where a memory it saves came from.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MemoryTurn {
+    /// The user whose memory this turn uses. The host sets it from the
+    /// device that sent the request; it is never read from the request.
+    #[serde(skip)]
+    pub user_id: String,
     #[serde(default)]
     pub source_conversation_id: Option<String>,
     #[serde(default)]

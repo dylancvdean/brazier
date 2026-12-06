@@ -199,6 +199,13 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!(%job_id, %error, "left interrupted download paused");
         }
     }
+    // Generated media is stored without an attachment row. Its history says
+    // whose it is, so record that before anyone can name the blob.
+    for entry in brazierd::generation_log::list_all(&data_dir) {
+        if let Err(error) = db.user(&entry.user_id).grant_blob(&entry.blob.sha256).await {
+            tracing::warn!(%error, "could not record the owner of a generated blob");
+        }
+    }
     let computer_broker = brazierd::computer_exec::ComputerBroker::open_at(
         data_dir.join("computer_sessions.json"),
         identity.execution_location(),
@@ -226,6 +233,7 @@ async fn main() -> anyhow::Result<()> {
         runtimes_cache: Arc::new(Mutex::new(None)),
         agent_broker: Arc::new(brazierd::agent_exec::AgentBroker::new()),
         computer_broker: Arc::new(computer_broker),
+        gpu_queue: Arc::default(),
     };
     // Gated-model access is watched on a daemon timer (every five minutes, up
     // to twenty-four checks) rather than on the settings page poll, so a grant

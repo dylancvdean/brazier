@@ -7,3 +7,4 @@ pub mod db;
 pub mod generation_log;
 pub mod license_store;
 pub mod memory_store;
+pub mod users;
