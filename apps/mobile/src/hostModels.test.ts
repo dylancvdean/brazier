@@ -97,7 +97,7 @@ test('MLX is offered on Apple silicon hosts only', () => {
   assert.equal(defaultDiscoverEngine({ os: 'linux', architecture: 'x86_64' }), 'llama.cpp');
   assert.equal(defaultDiscoverEngine(null), 'llama.cpp');
   assert.ok(discoverEngines(mac).some(({ id }) => id === 'mlx-vlm'));
-  assert.deepEqual(discoverEngines(null).map(({ id }) => id), ['llama.cpp', 'stable-diffusion.cpp']);
+  assert.deepEqual(discoverEngines(null).map(({ id }) => id), ['llama.cpp', 'whisper.cpp', 'stable-diffusion.cpp']);
 });
 
 const job = (rest: Partial<DownloadJob>): DownloadJob => ({

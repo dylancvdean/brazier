@@ -514,6 +514,32 @@ pub async fn list_gguf_files(
     Ok((ggufs, preferred))
 }
 
+/// Whether a repository file is a weight whisper.cpp can load and Brazier
+/// will list once installed, leaving out the OpenVINO encoders published
+/// beside them as `.bin` too.
+fn is_whisper_weight(path: &str) -> bool {
+    crate::whisper::is_whisper_weight(path) && !path.to_ascii_lowercase().contains("encoder")
+}
+
+/// List whisper.cpp weights for a repository. No file is preferred: the sizes
+/// trade speed for accuracy, which is the user's call.
+pub async fn list_whisper_files(
+    client: &reqwest::Client,
+    data_dir: &std::path::Path,
+    repo_id: &str,
+    revision: Option<&str>,
+) -> anyhow::Result<(Vec<RepoFile>, Option<String>)> {
+    let revision = revision.unwrap_or("main");
+    let files = list_repo_files(client, data_dir, repo_id, revision).await?;
+    Ok((
+        files
+            .into_iter()
+            .filter(|file| is_whisper_weight(&file.path))
+            .collect(),
+        None,
+    ))
+}
+
 fn is_mlx_snapshot_file(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".md")
@@ -672,6 +698,17 @@ pub async fn model_trust(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn whisper_weights_are_ggml_bins_and_ggufs_only() {
+        assert!(is_whisper_weight("ggml-large-v3-turbo.bin"));
+        assert!(is_whisper_weight("models/ggml-tiny.en-q5_1.bin"));
+        assert!(is_whisper_weight("whisper-small.gguf"));
+        assert!(!is_whisper_weight("ggml-base-encoder.mlmodelc.zip"));
+        assert!(!is_whisper_weight("ggml-base-encoder-openvino.bin"));
+        assert!(!is_whisper_weight("ggml-base-encoder-openvino.xml"));
+        assert!(!is_whisper_weight("pytorch_model.bin"));
+    }
 
     #[test]
     fn readme_summary_strips_frontmatter_and_headings() {

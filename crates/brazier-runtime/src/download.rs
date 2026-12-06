@@ -243,7 +243,10 @@ pub async fn download_gguf_with_progress(
     cancel: Option<Arc<StopFlag>>,
 ) -> anyhow::Result<DownloadResult> {
     validate_repo_id(&request.repo_id)?;
-    validate_filename(&request.filename)?;
+    // A Whisper weight is checked by its own store when the destination is resolved below.
+    if request.engine != "whisper.cpp" {
+        validate_filename(&request.filename)?;
+    }
     anyhow::ensure!(
         !request.revision.is_empty()
             && request.revision.len() <= 200
