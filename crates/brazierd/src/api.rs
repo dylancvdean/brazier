@@ -2174,6 +2174,35 @@ struct UploadBlobRequest {
     filename: Option<String>,
 }
 
+/// Uploads in progress, by content, from before their file is written until
+/// their hold on it is recorded.
+static UPLOADING_BLOBS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+struct UploadingBlob(String);
+
+impl UploadingBlob {
+    fn begin(sha256: &str) -> Self {
+        let mut uploading = UPLOADING_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
+        uploading.push(sha256.to_owned());
+        Self(sha256.to_owned())
+    }
+
+    /// Whether another upload of the same content is in progress.
+    fn shared(&self) -> bool {
+        let uploading = UPLOADING_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
+        uploading.iter().filter(|other| **other == self.0).count() > 1
+    }
+}
+
+impl Drop for UploadingBlob {
+    fn drop(&mut self) {
+        let mut uploading = UPLOADING_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = uploading.iter().position(|other| *other == self.0) {
+            uploading.swap_remove(index);
+        }
+    }
+}
+
 /// Uploading bytes makes the blob the uploader's, whoever else holds the same
 /// content: they have just shown they have it.
 async fn upload_blob(
@@ -2193,8 +2222,13 @@ async fn upload_blob(
     // the host has that no user holds yet: something older still names it,
     // such as a tool result of an Agent session, and it must outlive the chat.
     let sha256 = blob_store::sha256_hex(&bytes);
+    // Another upload of the same bytes may have written the file and not yet
+    // recorded its hold; that file is not one the host made. In this order,
+    // such an upload is seen either in progress or by its hold.
+    let uploading = UploadingBlob::begin(&sha256);
     let unclaimed = blob_store::blob_path(&state.data_dir, &sha256)
         .is_ok_and(|path| path.is_file())
+        && !uploading.shared()
         && !state
             .db
             .blob_is_referenced(&sha256)
