@@ -1084,14 +1084,20 @@ pub fn active_generation() -> Option<ActiveGeneration> {
 
 /// Ask the running generation to stop. False when nothing is running.
 pub fn cancel_active_generation() -> bool {
+    cancel_generation(None)
+}
+
+/// Ask the running generation to stop, but only when it is still the job
+/// with this id: a caller that looked first must not stop its successor.
+pub fn cancel_generation(id: Option<&str>) -> bool {
     let guard = running().lock().expect("generation lock");
     match guard.as_ref() {
-        Some(job) => {
+        Some(job) if id.is_none_or(|id| job.info.id == id) => {
             job.cancel.store(true, AtomicOrdering::SeqCst);
             job.notify.notify_waiters();
             true
         }
-        None => false,
+        _ => false,
     }
 }
 

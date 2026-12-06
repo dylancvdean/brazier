@@ -22,8 +22,8 @@ const RECALL_LIMIT: i64 = 10;
 
 /// The memory store and the turn using it.
 ///
-/// The store is the host's single shared one. Scoping memories to a user or
-/// a client belongs here, with the identity of the caller added to this value.
+/// Memories are private to a user of the host: both tools work on the store
+/// of the user the turn names (`turn.user_id`), and on nobody else's.
 pub struct MemoryTools {
     pub db: Database,
     pub turn: MemoryTurn,
@@ -123,6 +123,7 @@ async fn run(memory: &MemoryTools, name: &str, arguments: &str) -> anyhow::Resul
             });
             let saved = memory
                 .db
+                .user(&memory.turn.user_id)
                 .create_memory(CreateMemory {
                     text: text.to_owned(),
                     kind: Some("fact".to_owned()),
@@ -138,6 +139,7 @@ async fn run(memory: &MemoryTools, name: &str, arguments: &str) -> anyhow::Resul
         RECALL_TOOL => {
             let memories = memory
                 .db
+                .user(&memory.turn.user_id)
                 .search_memories(arguments["query"].as_str(), RECALL_LIMIT)
                 .await
                 .map_err(|error| anyhow::anyhow!("recalling memories: {error}"))?;
@@ -186,7 +188,10 @@ mod tests {
     async fn store(dir: &std::path::Path) -> MemoryTools {
         MemoryTools {
             db: Database::open(&dir.join("brazier.sqlite")).await.unwrap(),
-            turn: MemoryTurn::default(),
+            turn: MemoryTurn {
+                user_id: "admin".to_owned(),
+                ..MemoryTurn::default()
+            },
         }
     }
 
@@ -194,10 +199,16 @@ mod tests {
     async fn a_saved_memory_is_stored_with_its_tags_and_recalled() {
         let dir = tempfile::tempdir().unwrap();
         let mut memory = store(dir.path()).await;
-        let conversation = memory.db.create_conversation("Trip").await.unwrap();
+        let conversation = memory
+            .db
+            .user("admin")
+            .create_conversation("Trip")
+            .await
+            .unwrap();
         memory.turn = MemoryTurn {
             source_conversation_id: Some(conversation.id.clone()),
             source_message_id: Some("message-1".to_owned()),
+            ..memory.turn
         };
 
         let saved = execute(
@@ -211,7 +222,7 @@ mod tests {
         assert_eq!(saved.output, "Saved memory \"The user lives in Lisbon.\".");
         assert_eq!(saved.call_id, "call-1");
 
-        let stored = memory.db.list_memories().await.unwrap();
+        let stored = memory.db.user("admin").list_memories().await.unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].kind, "fact");
         assert_eq!(stored[0].tags, ["home"]);
@@ -248,7 +259,15 @@ mod tests {
                 "Error: save_memory requires a non-empty \"memory\" string."
             );
         }
-        assert!(memory.db.list_memories().await.unwrap().is_empty());
+        assert!(
+            memory
+                .db
+                .user("admin")
+                .list_memories()
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
