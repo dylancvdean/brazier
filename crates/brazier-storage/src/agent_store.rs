@@ -26,20 +26,11 @@ fn canonical_workspace_key(workspace_path: &str) -> String {
         .unwrap_or_else(|_| workspace_path.to_owned())
 }
 
-async fn workspace_row_exists(db: &Database, workspace_path: &str) -> anyhow::Result<bool> {
-    let present: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM agent_workspaces WHERE workspace_path = ?)",
-    )
-    .bind(workspace_path)
-    .fetch_one(&db.pool)
-    .await?;
-    Ok(present != 0)
-}
-
 #[derive(FromRow)]
 struct SessionRow {
     id: String,
     owner_client_id: String,
+    user_id: String,
     title: String,
     workspace_path: Option<String>,
     model: String,
@@ -85,6 +76,7 @@ impl TryFrom<SessionRow> for AgentSessionRecord {
         Ok(Self {
             id: row.id,
             owner_client_id: row.owner_client_id,
+            user_id: row.user_id,
             title: row.title,
             workspace_path: row.workspace_path,
             model: row.model,
@@ -176,41 +168,47 @@ pub struct NewApproval {
 }
 
 impl Database {
-    pub async fn remember_agent_workspace(&self, workspace_path: &str) -> anyhow::Result<()> {
+    pub async fn remember_agent_workspace(
+        &self,
+        user_id: &str,
+        workspace_path: &str,
+    ) -> anyhow::Result<()> {
         let workspace_path = canonical_workspace_key(workspace_path);
-        sqlx::query("INSERT OR IGNORE INTO agent_workspaces(workspace_path) VALUES (?)")
-            .bind(workspace_path)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO agent_workspaces(user_id, workspace_path) VALUES (?, ?)",
+        )
+        .bind(user_id)
+        .bind(workspace_path)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub async fn agent_workspace_is_remembered(
         &self,
+        user_id: &str,
         workspace_path: &str,
     ) -> anyhow::Result<bool> {
         let key = canonical_workspace_key(workspace_path);
-        if workspace_row_exists(self, &key).await? {
-            return Ok(true);
-        }
-        if workspace_path != key && workspace_row_exists(self, workspace_path).await? {
-            return Ok(true);
-        }
-        let stored: Vec<String> = sqlx::query_scalar("SELECT workspace_path FROM agent_workspaces")
-            .fetch_all(&self.pool)
-            .await?;
+        let stored: Vec<String> =
+            sqlx::query_scalar("SELECT workspace_path FROM agent_workspaces WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?;
         Ok(stored
             .iter()
-            .any(|path| canonical_workspace_key(path) == key))
+            .any(|path| path == workspace_path || canonical_workspace_key(path) == key))
     }
 
     pub async fn agent_workspace_system_prompt(
         &self,
+        user_id: &str,
         workspace_path: &str,
     ) -> anyhow::Result<Option<String>> {
         Ok(sqlx::query_scalar(
-            "SELECT system_prompt FROM agent_workspaces WHERE workspace_path = ?",
+            "SELECT system_prompt FROM agent_workspaces WHERE user_id = ? AND workspace_path = ?",
         )
+        .bind(user_id)
         .bind(canonical_workspace_key(workspace_path))
         .fetch_optional(&self.pool)
         .await?
@@ -219,16 +217,18 @@ impl Database {
 
     pub async fn set_agent_workspace_system_prompt(
         &self,
+        user_id: &str,
         workspace_path: &str,
         system_prompt: Option<&str>,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            r#"INSERT INTO agent_workspaces(workspace_path, system_prompt)
-               VALUES (?, ?)
-               ON CONFLICT(workspace_path) DO UPDATE SET
+            r#"INSERT INTO agent_workspaces(user_id, workspace_path, system_prompt)
+               VALUES (?, ?, ?)
+               ON CONFLICT(user_id, workspace_path) DO UPDATE SET
                    system_prompt = excluded.system_prompt,
                    updated_at = datetime('now')"#,
         )
+        .bind(user_id)
         .bind(canonical_workspace_key(workspace_path))
         .bind(system_prompt)
         .execute(&self.pool)
@@ -240,13 +240,17 @@ impl Database {
         &self,
         request: CreateAgentSession,
     ) -> anyhow::Result<AgentSessionRecord> {
-        self.create_agent_session_owned(request, "owner").await
+        self.create_agent_session_owned(request, "owner", crate::users::ADMIN_USER_ID)
+            .await
     }
 
+    /// `owner_client_id` records the device that started the session; the
+    /// session belongs to `user_id`, whose other devices share it.
     pub async fn create_agent_session_owned(
         &self,
         request: CreateAgentSession,
         owner_client_id: &str,
+        user_id: &str,
     ) -> anyhow::Result<AgentSessionRecord> {
         anyhow::ensure!(
             !owner_client_id.trim().is_empty(),
@@ -261,16 +265,17 @@ impl Database {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "simple".to_owned());
         if let Some(workspace) = request.workspace_path.as_deref() {
-            self.remember_agent_workspace(workspace).await?;
+            self.remember_agent_workspace(user_id, workspace).await?;
         }
         sqlx::query(
             r#"INSERT INTO agent_sessions(
-                   id, owner_client_id, title, workspace_path, model, runtime_id, permission_mode,
-                   permission_settings_json, enabled_tools_json, last_run_status)
-               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle')"#,
+                   id, owner_client_id, user_id, title, workspace_path, model, runtime_id,
+                   permission_mode, permission_settings_json, enabled_tools_json, last_run_status)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle')"#,
         )
         .bind(&id)
         .bind(owner_client_id)
+        .bind(user_id)
         .bind(request.title.unwrap_or_else(|| "Agent task".to_owned()))
         .bind(&request.workspace_path)
         .bind(&request.model)
@@ -291,7 +296,7 @@ impl Database {
 
     pub async fn agent_session(&self, id: &str) -> anyhow::Result<AgentSessionRecord> {
         let row = sqlx::query_as::<_, SessionRow>(
-            r#"SELECT id, owner_client_id, title, workspace_path, model, runtime_id, permission_mode,
+            r#"SELECT id, owner_client_id, user_id, title, workspace_path, model, runtime_id, permission_mode,
                       permission_settings_json, enabled_tools_json, last_run_status,
                       compaction_json, runtime_metadata_json, created_at, updated_at
                FROM agent_sessions WHERE id = ?"#,
@@ -305,11 +310,29 @@ impl Database {
 
     pub async fn list_agent_sessions(&self) -> anyhow::Result<Vec<AgentSessionRecord>> {
         let rows = sqlx::query_as::<_, SessionRow>(
-            r#"SELECT id, owner_client_id, title, workspace_path, model, runtime_id, permission_mode,
+            r#"SELECT id, owner_client_id, user_id, title, workspace_path, model, runtime_id, permission_mode,
                       permission_settings_json, enabled_tools_json, last_run_status,
                       compaction_json, runtime_metadata_json, created_at, updated_at
                FROM agent_sessions ORDER BY updated_at DESC LIMIT 100"#,
         )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// Every agent session of one user, newest first.
+    pub async fn list_agent_sessions_of(
+        &self,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<AgentSessionRecord>> {
+        let rows = sqlx::query_as::<_, SessionRow>(
+            r#"SELECT id, owner_client_id, user_id, title, workspace_path, model, runtime_id,
+                      permission_mode, permission_settings_json, enabled_tools_json,
+                      last_run_status, compaction_json, runtime_metadata_json, created_at,
+                      updated_at
+               FROM agent_sessions WHERE user_id = ? ORDER BY updated_at DESC"#,
+        )
+        .bind(user_id)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(TryInto::try_into).collect()
@@ -813,17 +836,17 @@ impl Database {
     pub async fn list_active_child_agent_sessions(
         &self,
         parent_id: &str,
-        owner_client_id: &str,
+        user_id: &str,
     ) -> anyhow::Result<Vec<String>> {
         let rows = sqlx::query_scalar::<_, String>(
             r#"SELECT id FROM agent_sessions
-               WHERE owner_client_id = ?
+               WHERE user_id = ?
                  AND id != ?
                  AND last_run_status IN ('running', 'awaiting-approval')
                  AND json_extract(runtime_metadata_json, '$.kind') = 'subagent'
                  AND json_extract(runtime_metadata_json, '$.parent_session_id') = ?"#,
         )
-        .bind(owner_client_id)
+        .bind(user_id)
         .bind(parent_id)
         .bind(parent_id)
         .fetch_all(&self.pool)
@@ -1206,20 +1229,36 @@ mod tests {
         db.create_agent_session(session_request(Some("/ws")))
             .await
             .expect("create second session");
-        assert_eq!(db.agent_workspace_system_prompt("/ws").await.unwrap(), None);
-
-        db.set_agent_workspace_system_prompt("/ws", Some("Use snapshot tests."))
-            .await
-            .unwrap();
         assert_eq!(
-            db.agent_workspace_system_prompt("/ws").await.unwrap(),
+            db.agent_workspace_system_prompt(crate::users::ADMIN_USER_ID, "/ws")
+                .await
+                .unwrap(),
+            None
+        );
+
+        db.set_agent_workspace_system_prompt(
+            crate::users::ADMIN_USER_ID,
+            "/ws",
+            Some("Use snapshot tests."),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.agent_workspace_system_prompt(crate::users::ADMIN_USER_ID, "/ws")
+                .await
+                .unwrap(),
             Some("Use snapshot tests.".to_owned())
         );
 
-        db.set_agent_workspace_system_prompt("/ws", None)
+        db.set_agent_workspace_system_prompt(crate::users::ADMIN_USER_ID, "/ws", None)
             .await
             .unwrap();
-        assert_eq!(db.agent_workspace_system_prompt("/ws").await.unwrap(), None);
+        assert_eq!(
+            db.agent_workspace_system_prompt(crate::users::ADMIN_USER_ID, "/ws")
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[cfg(unix)]
@@ -1231,16 +1270,16 @@ mod tests {
         let link = dir.path().join("alias");
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        db.remember_agent_workspace(link.to_str().unwrap())
+        db.remember_agent_workspace(crate::users::ADMIN_USER_ID, link.to_str().unwrap())
             .await
             .unwrap();
         assert!(
-            db.agent_workspace_is_remembered(real.to_str().unwrap())
+            db.agent_workspace_is_remembered(crate::users::ADMIN_USER_ID, real.to_str().unwrap())
                 .await
                 .unwrap()
         );
         assert!(
-            db.agent_workspace_is_remembered(link.to_str().unwrap())
+            db.agent_workspace_is_remembered(crate::users::ADMIN_USER_ID, link.to_str().unwrap())
                 .await
                 .unwrap()
         );
