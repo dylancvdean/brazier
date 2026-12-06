@@ -142,10 +142,7 @@ import { useSessionCoordinator } from './session/useSessionCoordinator'
 import {
   buildMemoryContext,
   dream,
-  executeMemoryClientTool,
-  isMemoryClientTool,
   loadRelevantMemories,
-  memoryToolDefinitions,
   type DreamInputConversation
 } from './memory'
 import {
@@ -1376,7 +1373,9 @@ export function App(): React.JSX.Element {
               {
                 builtinTools: toolsEnabled,
                 builtinToolNames: toolsEnabled ? enabledTools : undefined,
-                extraTools: memoryEnabled ? memoryToolDefinitions() : undefined,
+                memory: memoryEnabled
+                  ? { conversation: conversationId ?? undefined, message: asked.id }
+                  : undefined,
                 toolChoice: toolsEnabled || memoryEnabled ? 'auto' : undefined
               }
             )
@@ -1399,37 +1398,6 @@ export function App(): React.JSX.Element {
               ]
             }
             if (result.clientToolCalls.length === 0) break
-            let allClientHandled = true
-            for (const call of result.clientToolCalls) {
-              if (isMemoryClientTool(call.name)) {
-                const outcome = incognito
-                  ? {
-                      output: 'Memory is disabled in incognito chats; nothing was saved or read.',
-                      is_error: true
-                    }
-                  : await executeMemoryClientTool(call, {
-                      conversation_id: conversationId ?? undefined,
-                      message_id: asked.id
-                    })
-                requestMessages = [
-                  ...requestMessages,
-                  {
-                    id: `voice-tool-${crypto.randomUUID()}`,
-                    conversation_id: conversationId ?? INCOGNITO_ID,
-                    parent_id: requestMessages.at(-1)?.id ?? null,
-                    role: 'tool',
-                    content: outcome.output,
-                    tool_call_id: call.id,
-                    source: 'tool',
-                    model: null,
-                    created_at: new Date().toISOString()
-                  }
-                ]
-              } else {
-                allClientHandled = false
-              }
-            }
-            if (allClientHandled) continue
             throw new GenerationFailure(
               `The model requested client-side tools that Brazier cannot execute: ${result.clientToolCalls.map((call: ClientToolCall) => call.name).join(', ')}`
             )
@@ -2765,7 +2733,9 @@ export function App(): React.JSX.Element {
         {
           builtinTools: toolsEnabled,
           builtinToolNames: toolsEnabled ? enabledTools : undefined,
-          extraTools: memoryEnabled ? memoryToolDefinitions() : undefined,
+          memory: memoryEnabled
+            ? { conversation: activeConversationId, message: userMessage.id }
+            : undefined,
           toolChoice: toolsEnabled || memoryEnabled ? 'auto' : undefined,
           onLoad: (event) => {
             if (turn === chatTurnRef.current) setModelLoadStatus(event.message)
@@ -2885,26 +2855,15 @@ export function App(): React.JSX.Element {
       if (result.clientToolCalls.length === 0) {
         break
       }
-      // Memory tools have no server-side handler; the renderer executes them
-      // against the memory API and feeds the result back to the model.
-      // A name the model made up is answered with an error it can read, so
-      // the reply continues instead of failing.
+      // The host runs every tool this chat offers, so a call that comes back
+      // is a name the model made up. It is answered with an error the model
+      // can read, so the reply continues instead of failing.
       for (const call of result.clientToolCalls) {
         {
-          const outcome = !isMemoryClientTool(call.name)
-            ? {
-                output: `Error: there is no tool named \`${call.name}\`. Use one of the tools you were given, or answer directly.`,
-                is_error: true
-              }
-            : wasIncognito
-              ? {
-                  output: 'Memory is disabled in incognito chats; nothing was saved or read.',
-                  is_error: true
-                }
-              : await executeMemoryClientTool(call, {
-                  conversation_id: activeConversationId,
-                  message_id: userMessage.id
-                })
+          const outcome = {
+            output: `Error: there is no tool named \`${call.name}\`. Use one of the tools you were given, or answer directly.`,
+            is_error: true
+          }
           if (turn !== chatTurnRef.current) return
           const toolMessage = await persistChatMessage(
             activeConversationId,

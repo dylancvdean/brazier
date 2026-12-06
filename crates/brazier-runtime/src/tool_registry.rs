@@ -5,7 +5,7 @@ use std::path::Path;
 use reqwest::Client;
 use serde_json::{Value, json};
 
-use crate::{harmony, mcp, tools::ToolInvocation};
+use crate::{harmony, mcp, memory_tools, memory_tools::MemoryTools, tools::ToolInvocation};
 
 pub struct ToolContext<'a> {
     pub data_dir: &'a Path,
@@ -20,6 +20,8 @@ pub struct ToolContext<'a> {
     /// tool resolves an explicit blob hash only against these, so a model
     /// cannot be talked into reading a blob the conversation never held.
     pub known_blobs: Vec<String>,
+    /// The host's memory store, when this turn uses memory.
+    pub memory: Option<MemoryTools>,
 }
 
 /// An image the model can refer to when calling a generation tool.
@@ -176,6 +178,11 @@ pub fn merge_definitions(
         }
     }
 
+    if request.brazier_memory.is_some() {
+        // Governed by the memory setting, not by the tool choices.
+        defs.extend(memory_tools::definitions());
+    }
+
     if let Some(custom) = &request.tools {
         match custom {
             Value::Array(items) => defs.extend(items.iter().cloned()),
@@ -202,9 +209,12 @@ pub fn tools_enabled(
     merge_definitions(data_dir, request, harmony).is_some()
 }
 
-pub fn can_execute(name: &str) -> bool {
+pub fn can_execute(ctx: &ToolContext<'_>, name: &str) -> bool {
     let logical = harmony::logical_tool_name(name);
-    crate::tools::is_builtin(&logical) || mcp::parse_tool_name(&logical).is_some()
+    crate::tools::is_builtin(&logical)
+        || mcp::parse_tool_name(&logical).is_some()
+        // Without memory a client may still declare tools of these names and run them itself.
+        || (ctx.memory.is_some() && memory_tools::is_memory_tool(&logical))
 }
 
 /// Parse a tool-call arguments payload into JSON.
@@ -394,7 +404,38 @@ pub fn unknown_tool(call_id: &str, name: &str, arguments: &str) -> ToolInvocatio
     )
 }
 
-/// Names of the tools the client declared in the request and runs itself.
+/// Where a tool call the model made is answered.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CallRoute {
+    /// This daemon runs it.
+    Host,
+    /// The client declared tools of its own and answers the call.
+    Client,
+    /// Nobody offered that name, and no client tool could be meant.
+    Unknown,
+}
+
+/// Route one call, given the names of every tool the turn offered the model.
+///
+/// The host runs only what was offered: a tool it could run but that the
+/// turn left out (one switched off in the chat) is not run because the model
+/// named it anyway.
+pub fn route_call(ctx: &ToolContext<'_>, offered: &[String], name: &str) -> CallRoute {
+    let logical = harmony::logical_tool_name(name);
+    let was_offered = offered
+        .iter()
+        .any(|offered| harmony::logical_tool_name(offered) == logical);
+    if was_offered && can_execute(ctx, name) {
+        CallRoute::Host
+    } else if offered.iter().any(|offered| !can_execute(ctx, offered)) {
+        CallRoute::Client
+    } else {
+        CallRoute::Unknown
+    }
+}
+
+/// Names of the tools a request declares. For a prepared request these are
+/// all the tools the turn offers; for a client's own request, the ones it runs.
 pub fn client_tool_names(request: &crate::types::ChatCompletionRequest) -> Vec<String> {
     let name = |def: &Value| {
         def.pointer("/function/name")
@@ -416,6 +457,11 @@ async fn execute_unguarded(
     arguments: &str,
 ) -> ToolInvocation {
     let logical = harmony::logical_tool_name(name);
+    if let Some(memory) = &ctx.memory
+        && memory_tools::is_memory_tool(&logical)
+    {
+        return memory_tools::execute(memory, call_id, name, arguments).await;
+    }
     if crate::tools::is_builtin(&logical) {
         return crate::tools::execute_with_context(
             ctx.http,
@@ -479,6 +525,139 @@ mod context_tests {
             "messages": [{ "role": "user", "content": parts }]
         }))
         .expect("valid request")
+    }
+
+    fn offered(request: &ChatCompletionRequest) -> Vec<String> {
+        merge_definitions(std::path::Path::new("/nonexistent"), request, false)
+            .and_then(|tools| tools.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn a_memory_turn_is_offered_the_memory_tools_whatever_its_tool_choices() {
+        let mut request = request_with(serde_json::json!("hi"));
+        assert!(offered(&request).is_empty());
+
+        request.brazier_memory = Some(Default::default());
+        assert_eq!(offered(&request), ["save_memory", "recall_memory"]);
+
+        request.builtin_tools = Some(true);
+        request.builtin_tool_names = Some(vec!["calculator".to_owned()]);
+        let names = offered(&request);
+        assert!(names.contains(&"calculator".to_owned()));
+        assert!(names.contains(&"save_memory".to_owned()));
+        assert!(names.contains(&"recall_memory".to_owned()));
+    }
+
+    #[test]
+    fn a_call_is_run_here_only_when_the_turn_offered_that_tool() {
+        let http = Client::new();
+        let ctx = ToolContext {
+            data_dir: std::path::Path::new("/nonexistent"),
+            http: &http,
+            images: Vec::new(),
+            documents: Vec::new(),
+            known_blobs: Vec::new(),
+            memory: None,
+        };
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let host_only = names(&["calculator"]);
+        assert_eq!(route_call(&ctx, &host_only, "calculator"), CallRoute::Host);
+        assert_eq!(
+            route_call(&ctx, &host_only, "functions.calculator"),
+            CallRoute::Host
+        );
+        // Switched off for this turn, or made up: answered, not run or handed on.
+        assert_eq!(
+            route_call(&ctx, &host_only, "web_search"),
+            CallRoute::Unknown
+        );
+        assert_eq!(
+            route_call(&ctx, &host_only, "open_file"),
+            CallRoute::Unknown
+        );
+        assert_eq!(route_call(&ctx, &[], "web_search"), CallRoute::Unknown);
+
+        let mixed = names(&["calculator", "open_file"]);
+        assert_eq!(route_call(&ctx, &mixed, "calculator"), CallRoute::Host);
+        assert_eq!(route_call(&ctx, &mixed, "open_file"), CallRoute::Client);
+        assert_eq!(route_call(&ctx, &mixed, "web_search"), CallRoute::Client);
+        assert_eq!(route_call(&ctx, &mixed, "made_up"), CallRoute::Client);
+    }
+
+    #[tokio::test]
+    async fn memory_tools_run_on_the_host_only_in_a_memory_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = Client::new();
+        let mut ctx = ToolContext {
+            data_dir: dir.path(),
+            http: &http,
+            images: Vec::new(),
+            documents: Vec::new(),
+            known_blobs: Vec::new(),
+            memory: None,
+        };
+        assert!(!can_execute(&ctx, "save_memory"));
+        assert!(!can_execute(&ctx, "recall_memory"));
+
+        let db = brazier_storage::db::Database::open(&dir.path().join("brazier.sqlite"))
+            .await
+            .unwrap();
+        let turn_of = |user_id: &str| crate::types::MemoryTurn {
+            user_id: user_id.to_owned(),
+            ..Default::default()
+        };
+        let ben = db.create_user("Ben", false).await.unwrap();
+        ctx.memory = Some(MemoryTools {
+            db: db.clone(),
+            turn: turn_of("admin"),
+        });
+        assert!(can_execute(&ctx, "save_memory"));
+        assert!(can_execute(&ctx, "recall_memory"));
+
+        let saved = execute(&ctx, "c1", "save_memory", r#"{"memory":"Likes tea."}"#).await;
+        assert!(!saved.is_error, "{}", saved.output);
+        let owners = db.user("admin").list_memories().await.unwrap();
+        assert_eq!(owners[0].text, "Likes tea.");
+
+        // Another user's turn neither finds that memory nor adds to it.
+        ctx.memory = Some(MemoryTools {
+            db: db.clone(),
+            turn: turn_of(&ben.id),
+        });
+        let recalled = execute(&ctx, "c2", "recall_memory", r#"{"query":"tea"}"#).await;
+        assert_eq!(recalled.output, "No memories matched that search.");
+        let saved = execute(&ctx, "c3", "save_memory", r#"{"memory":"Likes coffee."}"#).await;
+        assert!(!saved.is_error, "{}", saved.output);
+        let bens = db.user(&ben.id).list_memories().await.unwrap();
+        assert_eq!(bens.len(), 1);
+        assert_eq!(bens[0].text, "Likes coffee.");
+        assert_eq!(db.user("admin").list_memories().await.unwrap().len(), 1);
+        ctx.memory = Some(MemoryTools {
+            db: db.clone(),
+            turn: turn_of("admin"),
+        });
+        let recalled = execute(&ctx, "c4", "recall_memory", r#"{"query":"coffee"}"#).await;
+        assert_eq!(recalled.output, "No memories matched that search.");
+
+        // A turn that outlives its user's removal saves nothing.
+        ctx.memory = Some(MemoryTools {
+            db: db.clone(),
+            turn: turn_of(&ben.id),
+        });
+        db.delete_user(&ben.id).await.unwrap();
+        let saved = execute(&ctx, "c5", "save_memory", r#"{"memory":"Likes cocoa."}"#).await;
+        assert!(saved.is_error, "{}", saved.output);
+        assert!(db.user(&ben.id).list_memories().await.unwrap().is_empty());
     }
 
     #[test]
@@ -650,6 +829,7 @@ mod tests {
             builtin_tool_names: None,
             llama_slot: None,
             brazier_mode: None,
+            brazier_memory: None,
         };
         assert!(merge_definitions(dir.path(), &request, false).is_none());
     }
@@ -728,6 +908,7 @@ mod tests {
             builtin_tool_names: None,
             llama_slot: None,
             brazier_mode: None,
+            brazier_memory: None,
         };
         let merged = merge_definitions(dir.path(), &request, false).unwrap();
         let names: Vec<_> = merged
@@ -759,6 +940,7 @@ mod tests {
             builtin_tool_names: Some(vec!["calculator".into()]),
             llama_slot: None,
             brazier_mode: None,
+            brazier_memory: None,
         };
         let merged = merge_definitions(dir.path(), &request, false).unwrap();
         let names: Vec<_> = merged
@@ -812,6 +994,7 @@ mod tests {
             builtin_tool_names: None,
             llama_slot: None,
             brazier_mode: None,
+            brazier_memory: None,
         };
         let merged = merge_definitions(dir.path(), &request, false).unwrap();
         let names: Vec<_> = merged

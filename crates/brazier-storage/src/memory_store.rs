@@ -169,10 +169,12 @@ impl Database {
             .unwrap_or("fact");
         let tags = input.tags.unwrap_or_default();
         let tags_json = serde_json::to_string(&tags)?;
-        sqlx::query(
+        // Only for a user the host still has: a turn that outlives its
+        // user's removal must not leave a memory behind.
+        let inserted = sqlx::query(
             r#"INSERT INTO memories(id, text, kind, pinned, tags_json, source_conversation_id,
                                     source_message_id, user_id)
-               VALUES(?, ?, ?, ?, ?, ?, ?, ?)"#,
+               SELECT ?, ?, ?, ?, ?, ?, ?, id FROM users WHERE id = ?"#,
         )
         .bind(&id)
         .bind(&text)
@@ -184,6 +186,7 @@ impl Database {
         .bind(user_id)
         .execute(&self.pool)
         .await?;
+        anyhow::ensure!(inserted.rows_affected() == 1, "user {user_id} not found");
         self.get_memory(&id).await
     }
 

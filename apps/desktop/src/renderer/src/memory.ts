@@ -1,10 +1,9 @@
 /**
- * Chat memory: recall injection, model-facing memory tools, and dreaming.
+ * Chat memory: recall injection and dreaming.
  *
- * Recall and the memory tools live client-side because memory is a renderer
- * concern: the daemon stores the rows, but deciding which memories a turn sees
- * and which turns may write them depends on the current chat's memory setting
- * and incognito state, which are renderer-owned.
+ * The host owns the memory store and runs the model's `save_memory` and
+ * `recall_memory` tools. This window decides which memories a turn starts
+ * with, and asks the host for memory only outside incognito.
  */
 
 import {
@@ -12,156 +11,9 @@ import {
   deleteMemory,
   listMemories,
   streamCompletion,
-  updateMemory,
-  type ClientToolCall,
-  type OpenAiFunctionTool
+  updateMemory
 } from './api'
 import type { Memory, Message } from './types'
-
-/** Names of the client-side tools the model may call. */
-export const MEMORY_SAVE_TOOL = 'save_memory'
-export const MEMORY_RECALL_TOOL = 'recall_memory'
-
-export function memoryToolDefinitions(): OpenAiFunctionTool[] {
-  return [
-    {
-      type: 'function',
-      function: {
-        name: MEMORY_SAVE_TOOL,
-        description:
-          'Save a durable fact, preference, or relationship about the user so it is ' +
-          'remembered across future conversations. Use for information the user states ' +
-          'about themselves or asks you to remember; do not use for one-off trivia of the ' +
-          'current conversation. Prefer a specific, self-contained sentence. When the fact ' +
-          'is time-sensitive, include the date or time frame it applies to (for example ' +
-          '"As of June 2026, ...") so dreaming can judge how fresh it is later.',
-        parameters: {
-          type: 'object',
-          properties: {
-            memory: {
-              type: 'string',
-              description:
-                'The fact to remember, as a specific self-contained sentence about the user.'
-            },
-            tags: {
-              type: 'array',
-              items: { type: 'string' },
-              description: 'Optional short tags to group related memories (e.g. work, family).'
-            }
-          },
-          required: ['memory']
-        }
-      }
-    },
-    {
-      type: 'function',
-      function: {
-        name: MEMORY_RECALL_TOOL,
-        description:
-          'Search the user\'s saved long-term memories for something relevant to the current ' +
-          'question. Call this when the user refers to something from a past conversation, a ' +
-          'preference, or a relationship that is not in the visible conversation.',
-        parameters: {
-          type: 'object',
-          properties: {
-            query: {
-              type: 'string',
-              description: 'Keywords to search the memory store for.'
-            }
-          },
-          required: ['query']
-        }
-      }
-    }
-  ]
-}
-
-export function isMemoryClientTool(name: string): boolean {
-  return name === MEMORY_SAVE_TOOL || name === MEMORY_RECALL_TOOL
-}
-
-type MemoryToolArguments = {
-  memory?: string
-  tags?: string[]
-  query?: string
-}
-
-function parseArguments(arguments_: string): MemoryToolArguments {
-  try {
-    const parsed = JSON.parse(arguments_) as Record<string, unknown>
-    return {
-      memory: typeof parsed.memory === 'string' ? parsed.memory : undefined,
-      tags: Array.isArray(parsed.tags)
-        ? parsed.tags.filter((tag): tag is string => typeof tag === 'string')
-        : undefined,
-      query: typeof parsed.query === 'string' ? parsed.query : undefined
-    }
-  } catch {
-    return {}
-  }
-}
-
-/**
- * Execute a client-side memory tool call, returning the output the model
- * should see as the `tool` result message.
- */
-export async function executeMemoryClientTool(
-  call: ClientToolCall,
-  source: { conversation_id?: string | null; message_id?: string | null } = {}
-): Promise<{ output: string; is_error: boolean }> {
-  const args = parseArguments(call.arguments)
-  if (call.name === MEMORY_SAVE_TOOL) {
-    const text = args.memory?.trim()
-    if (!text) {
-      return { output: 'Error: save_memory requires a non-empty "memory" string.', is_error: true }
-    }
-    try {
-      const memory = await createMemory({
-        text,
-        tags: args.tags,
-        kind: 'fact',
-        source_conversation_id: source.conversation_id ?? null,
-        source_message_id: source.message_id ?? null
-      })
-      return {
-        output: `Saved memory "${memory.text}".`,
-        is_error: false
-      }
-    } catch (error) {
-      return {
-        output: `Error saving memory: ${error instanceof Error ? error.message : String(error)}`,
-        is_error: true
-      }
-    }
-  }
-  if (call.name === MEMORY_RECALL_TOOL) {
-    try {
-      const memories = await listMemories(args.query)
-      if (memories.length === 0) {
-        return { output: 'No memories matched that search.', is_error: false }
-      }
-      const lines = memories
-        .slice(0, 10)
-        .map(
-          (memory) =>
-            `- ${memory.text} (saved ${memoryDay(memory.created_at)}${
-              memory.updated_at ? `, updated ${memoryDay(memory.updated_at)}` : ''
-            })`
-        )
-        .join('\n')
-      return {
-        output: `Matching memories:\n${lines}`,
-        is_error: false
-      }
-    } catch (error) {
-      return {
-        output: `Error recalling memories: ${error instanceof Error ? error.message : String(error)}`,
-        is_error: true
-      }
-    }
-  }
-  return { output: `Error: unknown memory tool ${call.name}.`, is_error: true }
-}
 
 /**
  * Load the memories a chat turn should see: keyword search for the user's text
