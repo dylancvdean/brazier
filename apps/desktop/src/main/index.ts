@@ -1741,8 +1741,13 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
     await openLocalDaemonForPairing()
     const active = await readyConnection()
     const local = active.profile.kind === 'local'
+    // A remote paired from an invite serves its own certificate: reach it with
+    // that, and let invites created through it carry it on.
     const verified = await verifyPairingOrigin(
-      active.address, origin, fetch, local ? localTlsCertificateSha256 : undefined
+      active.address,
+      origin,
+      local ? fetch : fetchFor(active.address, active.certificate_sha256),
+      local ? localTlsCertificateSha256 : active.certificate_sha256
     )
     if (profiles.current().id !== active.profile.id) throw new Error('The selected connection changed. Try again.')
     return { hostName: active.daemon.daemon?.display_name ?? active.profile.name, ...verified }
