@@ -648,6 +648,16 @@ mod context_tests {
         });
         let recalled = execute(&ctx, "c4", "recall_memory", r#"{"query":"coffee"}"#).await;
         assert_eq!(recalled.output, "No memories matched that search.");
+
+        // A turn that outlives its user's removal saves nothing.
+        ctx.memory = Some(MemoryTools {
+            db: db.clone(),
+            turn: turn_of(&ben.id),
+        });
+        db.delete_user(&ben.id).await.unwrap();
+        let saved = execute(&ctx, "c5", "save_memory", r#"{"memory":"Likes cocoa."}"#).await;
+        assert!(saved.is_error, "{}", saved.output);
+        assert!(db.user(&ben.id).list_memories().await.unwrap().is_empty());
     }
 
     #[test]
