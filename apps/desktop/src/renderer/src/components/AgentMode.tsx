@@ -1286,6 +1286,7 @@ export function AgentMode(props: Props): React.JSX.Element {
         const loadGen = ++loadGenRef.current
         const detail = await fetchAgentSession(id)
         if (loadGen !== loadGenRef.current) return
+        follower.follow()
         await onSessionBound?.(detail.session.id)
         if (loadGen !== loadGenRef.current) return
         sessionIdRef.current = detail.session.id

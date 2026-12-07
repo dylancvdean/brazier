@@ -231,6 +231,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   async function openSession(session: AgentSessionSummary) {
     // Queued tasks were written for the task being left: they are not sent to another one.
     unsend();
+    follower.follow();
     setShowDrawer(false);
     await attempt('Loading task…', async () => {
       let detail = await api.session(session.id);
