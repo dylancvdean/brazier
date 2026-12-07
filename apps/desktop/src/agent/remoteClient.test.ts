@@ -24,13 +24,16 @@ const session = {
   updated_at: '2026-01-01'
 }
 
-function pairedDaemon(): { http: typeof fetch; paths: string[] } {
+function pairedDaemon(toolRounds?: number): { http: typeof fetch; paths: string[] } {
   const paths: string[] = []
   const reply = (status: number, body: unknown): Response =>
     new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
   const http = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input)).pathname
     paths.push(path)
+    if (path === '/api/v1/agent/capabilities' && toolRounds !== undefined) {
+      return reply(200, { max_tool_rounds: toolRounds })
+    }
     expect(new Headers(init?.headers).get('authorization')).toBe('Bearer paired-key')
     if (path === '/api/v1/agent/tools') return reply(200, { data: [] })
     if (path === '/api/v1/agent/sessions/sess-1') {
@@ -85,6 +88,16 @@ describe('agent core on a paired remote client', () => {
     const { http } = pairedDaemon()
     const broker = new BrokerClient({ address: 'https://host.example', apiKey: 'paired-key', fetch: http })
     await expect(broker.runtimeInferenceSettings()).resolves.toEqual({ context_size: 8192 })
+    // The host's round limit is read from the agent capabilities instead.
+    const limited = new BrokerClient({
+      address: 'https://host.example',
+      apiKey: 'paired-key',
+      fetch: pairedDaemon(3).http
+    })
+    await expect(limited.runtimeInferenceSettings()).resolves.toEqual({
+      context_size: 8192,
+      max_tool_rounds: 3
+    })
   })
 
   it('still fails to open a session on errors other than a missing scope', async () => {

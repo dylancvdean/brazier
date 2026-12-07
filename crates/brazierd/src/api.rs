@@ -10033,6 +10033,8 @@ async fn agent_capabilities(State(state): State<AppState>) -> ApiResult<Json<Val
         "runtimes": agent_runtime_catalog(),
         "default_runtime_id": default_runtime_id,
         "tool_output_limit_chars": 24_000,
+        // Here as well as in the runtime settings, which a paired client may not read.
+        "max_tool_rounds": state.runtime.settings().await.max_tool_rounds,
     })))
 }
 
