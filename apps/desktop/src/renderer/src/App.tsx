@@ -157,6 +157,7 @@ import {
   modelDisplayName,
   modelKindFor,
   runtimeNoticeForModel,
+  seededChatModel,
   sortComputerUseModels,
   visionCapabilityTitle,
   withMergedCapabilities
@@ -1176,6 +1177,9 @@ export function App(): React.JSX.Element {
         // Selection happens before the daemon can load the weights. If that
         // load fails, do not leave a model highlighted in the top bar as if it
         // were active. Keep the error visible so the user can diagnose it.
+        // The next refresh of the model list would otherwise select the
+        // default again while the composer still waits on the failed load.
+        userUnloadedRef.current = true
         preparingModelRef.current = ''
         setSelectedModel('')
         setModelResidency(null)
@@ -1519,13 +1523,9 @@ export function App(): React.JSX.Element {
   // Chat and agent share one model, so the chat default seeds both. Only the
   // selection changes; the model itself loads on the next message.
   useEffect(() => {
-    setSelectedModel((current) => {
-      if (current && chatModels.some((model) => model.id === current)) return current
-      if (userUnloadedRef.current) return ''
-      const preferred = runtime?.default_chat_model
-      if (preferred && chatModels.some((model) => model.id === preferred)) return preferred
-      return ''
-    })
+    setSelectedModel((current) =>
+      seededChatModel(current, chatModels, runtime?.default_chat_model, userUnloadedRef.current)
+    )
   }, [chatModels, runtime?.default_chat_model])
 
   useEffect(() => {

@@ -10,6 +10,7 @@ import {
   modelLibraryKey,
   resolveLocalModelPath,
   runtimeNoticeForModel,
+  seededChatModel,
   sortComputerUseModels,
   stripGgufShardSuffix
 } from './model-utils'
@@ -237,5 +238,21 @@ describe('resolveLocalModelPath', () => {
       '/Volumes/Models/sub/ext.gguf'
     )
     expect(resolveLocalModelPath('remote:work/qwen', dataDir, [])).toBeNull()
+  })
+})
+
+describe('seededChatModel', () => {
+  const models = [model('gguf:a', 'llama.cpp'), model('gguf:b', 'llama.cpp')]
+
+  it('keeps the current model while it is installed, else seeds the default', () => {
+    expect(seededChatModel('gguf:b', models, 'gguf:a', false)).toBe('gguf:b')
+    expect(seededChatModel('', models, 'gguf:a', false)).toBe('gguf:a')
+    expect(seededChatModel('gguf:gone', models, 'gguf:a', false)).toBe('gguf:a')
+    expect(seededChatModel('', models, 'gguf:gone', false)).toBe('')
+  })
+
+  it('does not select the default again after an unload or a failed load', () => {
+    expect(seededChatModel('', models, 'gguf:a', true)).toBe('')
+    expect(seededChatModel('gguf:b', models, 'gguf:a', true)).toBe('gguf:b')
   })
 })
