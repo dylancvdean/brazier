@@ -9746,8 +9746,12 @@ async fn save_turn(
             metadata: thinking,
         });
     }
-    // A reply cut off while the model was still reasoning is kept for that reasoning.
-    if !answer.trim().is_empty() || !reasoning.trim().is_empty() {
+    // A reply cut off while the model was still reasoning is kept for that reasoning,
+    // and one cut off after its tools ran, before any text, is still marked as cut off.
+    if !answer.trim().is_empty()
+        || !reasoning.trim().is_empty()
+        || (unfinished.is_some() && !drafts.is_empty())
+    {
         drafts.push(CreateMessage {
             parent_id: None,
             role: brazier_protocol::types::Role::Assistant,
@@ -12986,13 +12990,18 @@ mod tests {
             .list_messages(&conversation.id)
             .await
             .unwrap();
-        assert_eq!(after_partial.len(), 13);
+        assert_eq!(after_partial.len(), 14);
         let opening = after_partial[10].tool_calls.as_ref().unwrap();
         assert_eq!(opening.as_array().unwrap().len(), 1);
         assert_eq!(opening[0]["id"], "image-1");
         assert_eq!(after_partial[11].tool_call_id.as_deref(), Some("image-1"));
         assert_eq!(
-            after_partial[12].content[0]["brazier_blob"]["sha256"],
+            after_partial[12].status.as_deref(),
+            Some("cancelled"),
+            "a turn cut off before it wrote anything more is still marked as cut off"
+        );
+        assert_eq!(
+            after_partial[13].content[0]["brazier_blob"]["sha256"],
             image.sha256
         );
     }
