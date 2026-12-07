@@ -32,8 +32,8 @@
     "react-native": "0.81.5"
   },
   "devDependencies": {
-    "@types/node": "^24.10.0",
-    "@types/react": "~19.1.10",
+    "@types/node": "^24.19.4",
+    "@types/react": "~19.1.17",
     "typescript": "^5.9.3"
   }
 }

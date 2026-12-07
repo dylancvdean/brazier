@@ -58,6 +58,9 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
         }
     };
     let sha256 = hex::encode(Sha256::digest(&certificate));
+    // rustls deprecates ring for lacking post-quantum key exchange; the daemon
+    // stays on it until the build moves to aws-lc-rs.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
