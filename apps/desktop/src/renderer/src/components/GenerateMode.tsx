@@ -56,7 +56,8 @@ type Props = {
   onError: (message: string | null) => void
   history: GenerateHistoryEntry[]
   activeHistoryId: string | null
-  onGenerated: (entry: GenerateHistoryEntry) => void
+  /** Returns false when the result belongs to a profile no longer on screen. */
+  onGenerated: (entry: GenerateHistoryEntry) => boolean
 }
 
 const IMAGE_RESOLUTION_PRESETS: ReadonlyArray<readonly [number, number, string]> = [
@@ -474,9 +475,7 @@ export function GenerateMode(props: Props): React.JSX.Element {
         }
       }
       const historyId = crypto.randomUUID()
-      lastGeneratedHistoryIdRef.current = historyId
-      setResults((current) => [enriched, ...current])
-      props.onGenerated({
+      const shown = props.onGenerated({
         id: historyId,
         prompt: body.prompt,
         negativePrompt: body.negative_prompt ?? '',
@@ -484,6 +483,10 @@ export function GenerateMode(props: Props): React.JSX.Element {
         result: enriched,
         createdAt: new Date().toISOString()
       })
+      if (shown) {
+        lastGeneratedHistoryIdRef.current = historyId
+        setResults((current) => [enriched, ...current])
+      }
     } catch (cause) {
       props.onError(isCancellation(cause) ? null : errorText(cause))
     } finally {

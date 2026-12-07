@@ -127,6 +127,7 @@ import { ErrorBoundary, RenderSlot } from './components/ErrorBoundary'
 import { ReasoningDisclosure, TurnTrace } from './components/ReasoningDisclosure'
 import { CommandPalette } from './components/CommandPalette'
 import { GenerateMode } from './components/GenerateMode'
+import { keepGenerated, readGenerateHistory, writeGenerateHistory } from './generateHistory'
 import { InferenceMenu } from './components/InferenceMenu'
 import { ManagePanel, buildServerCurlSnippet, type ManageSection } from './components/ManagePanel'
 import { ModelMenu } from './components/ModelMenu'
@@ -199,7 +200,6 @@ import { errorText, UNREACHABLE_TEXT } from './errorText'
 import { messagesAddedUnder, savedAnswer, waitForHostTurn } from './hostTurn'
 
 const ENABLED_TOOLS_KEY = 'brazier.enabledTools'
-const GENERATE_HISTORY_KEY = 'brazier.generateHistory.v1'
 /** How long the completed-dream notice stays before clearing itself. */
 const DREAM_STATUS_DISMISS_MS = 8_000
 
@@ -221,27 +221,6 @@ function shortcutLabel(key: string, shift = false): string {
 
 function profileStorageKey(base: string, profileId: string): string {
   return `${base}.${encodeURIComponent(profileId)}`
-}
-
-function readGenerateHistory(profileId: string): GenerateHistoryEntry[] {
-  try {
-    const value = localStorage.getItem(profileStorageKey(GENERATE_HISTORY_KEY, profileId))
-    const parsed = value ? (JSON.parse(value) as unknown) : []
-    return Array.isArray(parsed) ? (parsed as GenerateHistoryEntry[]) : []
-  } catch {
-    return []
-  }
-}
-
-function writeGenerateHistory(profileId: string, entries: GenerateHistoryEntry[]): void {
-  try {
-    localStorage.setItem(
-      profileStorageKey(GENERATE_HISTORY_KEY, profileId),
-      JSON.stringify(entries.slice(0, 100))
-    )
-  } catch {
-    // Best-effort local history.
-  }
 }
 
 /** "14:05" today, "Yesterday", a weekday within the week, otherwise "Sep 3". */
@@ -3824,12 +3803,19 @@ export function App(): React.JSX.Element {
             history={generateHistory}
             activeHistoryId={activeGenerateHistoryId}
             onGenerated={(entry) => {
+              // A generation that finishes after a switch to another profile
+              // belongs to the profile it was started in.
+              if (profileId !== profileIdRef.current) {
+                keepGenerated(profileId, entry)
+                return false
+              }
               setGenerateHistory((current) => {
                 const next = [entry, ...current]
                 writeGenerateHistory(profileId, next)
                 return next
               })
               setActiveGenerateHistoryId(entry.id)
+              return true
             }}
           />
           </ErrorBoundary>

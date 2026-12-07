@@ -3162,7 +3162,11 @@ async fn append_tool_round(round: ToolRound<'_, '_>) -> AppendRoundOutcome {
     for call in calls {
         let invocation = match tool_registry::route_call(ctx, client_tools, &call.name) {
             tool_registry::CallRoute::Host => {
-                tool_registry::execute(ctx, &call.id, &call.name, &call.arguments).await
+                let run = tool_registry::execute(ctx, &call.id, &call.name, &call.arguments);
+                match while_read(events, run).await {
+                    Some(invocation) => invocation,
+                    None => return AppendRoundOutcome::ChannelClosed,
+                }
             }
             // The client runs no tools of its own, so handing it this call
             // would end the turn with a call nothing can answer.
@@ -3229,6 +3233,22 @@ async fn append_tool_round(round: ToolRound<'_, '_>) -> AppendRoundOutcome {
         };
     }
     AppendRoundOutcome::Continue
+}
+
+/// Runs a tool call for as long as the turn's stream is read. A stopped turn
+/// drops the call, which ends a generation it started, instead of leaving it
+/// to run for a result nobody takes.
+async fn while_read<T>(
+    events: Option<&tokio::sync::mpsc::Sender<anyhow::Result<StreamEvent>>>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let Some(tx) = events else {
+        return Some(work.await);
+    };
+    tokio::select! {
+        done = work => Some(done),
+        () = tx.closed() => None,
+    }
 }
 
 /// Add documents a tool invocation produced (a PDF `fetch_url` just ingested)
@@ -3785,6 +3805,29 @@ mod tests {
         };
         register_invocation_documents(&mut ctx, &image);
         assert_eq!(ctx.documents.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_is_dropped_once_the_turn_is_no_longer_read() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<anyhow::Result<StreamEvent>>(1);
+        assert_eq!(while_read(Some(&tx), async { 1 }).await, Some(1));
+        assert_eq!(while_read(None, async { 2 }).await, Some(2));
+
+        struct Running(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job = Running(std::sync::Arc::clone(&stopped));
+        let call = async move {
+            let _job = job;
+            std::future::pending::<()>().await;
+        };
+        drop(rx);
+        assert_eq!(while_read(Some(&tx), call).await, None);
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]
