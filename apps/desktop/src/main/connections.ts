@@ -1233,10 +1233,17 @@ export class ConnectionProfileManager {
     })
     // Persist before the authenticated handshake: the server returns this key
     // once, so a transient handshake failure must not discard the credential.
+    // A name typed while pairing stays; one left blank, or left as the host's
+    // own name from an earlier pairing, follows the host.
+    const typed = input.name.trim()
+    const previous = this.store.get(candidate.id)
+    const followed = !typed ||
+      (previous?.kind === 'remote' && previous.followsHostName === true && typed === previous.name)
     let profile: RemoteConnectionProfile
     try {
       profile = this.store.upsert({
         ...candidate,
+        followsHostName: followed,
         apiKey: issued.apiKey,
         daemonInstanceId: input.expectedDaemonInstanceId,
         agentOnThisComputer: this.existingAgentPreference(candidate.id),
@@ -1250,10 +1257,9 @@ export class ConnectionProfileManager {
     const generation = isCurrent ? ++this.switchGeneration : this.switchGeneration
     if (isCurrent) this.activeConnection = undefined
     const daemon = (await this.resolve(profile)).daemon
-    // Keep a name typed while pairing; the host's own name follows the host.
-    const typed = input.name.trim()
     const hostName = followedHostName(daemon.daemon?.display_name)
-    if (hostName && (!typed || typed === hostName)) {
+    // The profile may have been deleted during the handshake; do not bring it back.
+    if (hostName && (followed || typed === hostName) && this.store.get(profile.id)?.kind === 'remote') {
       profile = this.store.upsert({ ...profile, name: hostName, followsHostName: true })
     }
     const ready: DaemonConnection = {

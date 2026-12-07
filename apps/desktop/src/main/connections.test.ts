@@ -290,6 +290,32 @@ describe('one-time remote pairing', () => {
     expect(manager.trustsCertificate('192.168.1.99', pin)).toBe(false)
   })
 
+  it('a paired profile follows the host\'s name unless one was typed while pairing', async () => {
+    let hostName = 'Brazier daemon'
+    const fetch_ = vi.fn(async (input: string | URL | Request) =>
+      new Response(JSON.stringify(String(input).endsWith('/claim')
+        ? { client, api_key: 'issued-client-key' }
+        : { ...daemonInfo(), daemon: { instance_id: 'i', display_name: hostName, platform: 'macos', architecture: 'aarch64' } }
+      ))) as typeof fetch
+    const store = new ConnectionProfileStore(temporarySettingsPath())
+    const manager = new ConnectionProfileManager(store, { startLocal: vi.fn(), stopLocal: vi.fn(), fetch: fetch_ })
+    const pairing = { baseUrl: 'https://192.168.1.20:7614', pairingId: 'pairing-1', code: 'SECRET-CODE' }
+
+    // A host with no name of its own, paired with the name left blank.
+    const { profile: { id } } = await manager.claimAndSave({ ...pairing, name: '' })
+    await manager.select(id)
+    hostName = 'Studio'
+    expect((await manager.reconnect()).profile.name).toBe('Studio')
+
+    // Pairing again with the prefilled name untouched, after the host was renamed.
+    hostName = 'Studio 2'
+    expect((await manager.claimAndSave({ ...pairing, id, name: 'Studio' })).profile.name).toBe('Studio 2')
+
+    expect((await manager.claimAndSave({ ...pairing, id, name: 'Mine' })).profile.name).toBe('Mine')
+    hostName = 'Studio 3'
+    expect((await manager.reconnect()).profile.name).toBe('Mine')
+  })
+
   it('pairing the current profile again as someone else replaces the certificate and the user', async () => {
     const first = 'c'.repeat(64)
     const second = 'd'.repeat(64)
