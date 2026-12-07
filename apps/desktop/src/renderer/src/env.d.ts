@@ -49,6 +49,7 @@ type BrazierDaemonInfo = {
   daemon?: {
     instance_id: string
     display_name: string
+    custom_name?: boolean
     platform: string
     architecture: string
   }

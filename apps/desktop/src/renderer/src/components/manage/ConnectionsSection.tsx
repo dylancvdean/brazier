@@ -31,8 +31,10 @@ import {
   type DaemonPairingRequest,
   type DaemonUser,
   type HostWarning,
-  listDaemonUsers
+  listDaemonUsers,
+  verifyDaemonConnection
 } from '../../api'
+import { HostName } from './HostName'
 import { HostUsers } from './HostUsers'
 import { hostAccess, inviteAgentBlock, userNameFor, type HostAccess } from './hostUserRules'
 import {
@@ -107,6 +109,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
   const [confirmRevoke, setConfirmRevoke] = useState<string | null>(null)
   const [grantableScopes, setGrantableScopes] = useState<ClientScope[] | null>(null)
   const [access, setAccess] = useState<HostAccess | null>(null)
+  const [host, setHost] = useState<{ name: string; custom: boolean } | null>(null)
   const [users, setUsers] = useState<DaemonUser[]>([])
   const [agentAccessWarning, setAgentAccessWarning] = useState<string | null>(null)
   const [inviteUserId, setInviteUserId] = useState<string | null>(null)
@@ -167,6 +170,10 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
       const { daemon } = await window.brazier.getConnection()
       const nextAccess = hostAccess(daemon)
       setAccess(nextAccess)
+      // Hosts that cannot be renamed do not say whether their name was chosen.
+      setHost(daemon.daemon && typeof daemon.daemon.custom_name === 'boolean'
+        ? { name: daemon.daemon.display_name, custom: daemon.daemon.custom_name }
+        : null)
       if (!nextAccess.canManage) {
         // Asking would only be refused; the section explains instead.
         setPairings([])
@@ -772,6 +779,19 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
           </button>
         ) : null}
       </form>
+
+      {host && access?.admin && access.canManage ? (
+        <HostName
+          name={host.name}
+          custom={host.custom}
+          onChanged={async () => {
+            // Ask the host again so everything showing its name follows.
+            await verifyDaemonConnection()
+            await reloadTrust()
+          }}
+          onError={setTrustError}
+        />
+      ) : null}
 
       {access?.admin && access.canManage ? (
         <HostUsers

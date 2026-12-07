@@ -1217,6 +1217,31 @@ describe('managing saved remotes', () => {
     expect(vi.mocked(fetchImpl).mock.calls.length).toBe(calls)
   })
 
+  it('takes the host\'s own name until the connection is named here', async () => {
+    const store = new ConnectionProfileStore(temporarySettingsPath())
+    // Saved before hosts had names of their own.
+    const remote = store.upsert({ name: 'Brazier daemon', baseUrl: 'https://lab.example', apiKey: 'key' })
+    const typed = store.upsert({ name: 'Lab', baseUrl: 'https://typed.example', apiKey: 'key' })
+    store.select(remote.id)
+    let hostName = 'Studio-Mac'
+    const fetchImpl = vi.fn(async () => Response.json({
+      ...daemonInfo(),
+      daemon: { instance_id: 'i', display_name: hostName, custom_name: false, platform: 'macos', architecture: 'aarch64' }
+    })) as unknown as typeof fetch
+    const manager = new ConnectionProfileManager(store, { startLocal: vi.fn(), stopLocal: vi.fn(), fetch: fetchImpl })
+
+    expect((await manager.connection()).profile.name).toBe('Studio-Mac')
+    hostName = 'Studio'
+    expect((await manager.reconnect()).profile.name).toBe('Studio')
+    expect(store.get(remote.id)).toMatchObject({ name: 'Studio', followsHostName: true })
+
+    manager.rename(remote.id, 'Mine')
+    hostName = 'Renamed again'
+    expect((await manager.reconnect()).profile.name).toBe('Mine')
+
+    expect((await manager.select(typed.id)).profile.name).toBe('Lab')
+  })
+
   it('reports healthy, unreachable and revoked remotes without selecting them', async () => {
     const store = new ConnectionProfileStore(temporarySettingsPath())
     const healthy = store.upsert({ name: 'Up', baseUrl: 'https://up.example', apiKey: 'a' })

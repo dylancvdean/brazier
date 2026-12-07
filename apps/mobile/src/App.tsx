@@ -9,7 +9,7 @@ import { hostGenerator, keepMediaFor } from './blobFiles.ts';
 import { Generate } from './Generate.tsx';
 import { HostModels } from './HostModels.tsx';
 import { HostSwitch } from './HostSwitch.tsx';
-import { defaultPreferences, DEVICE_ID, hostId, identifyHost, renameHost, userKey, selectHost, type Preferences } from './hosts.ts';
+import { defaultPreferences, DEVICE_ID, hostId, followHostName, identifyHost, renameHost, unnameHost, userKey, selectHost, type Preferences } from './hosts.ts';
 import { deviceBackend, deviceEngine, deviceGenerator, interruptedLoadReport } from './local/device.ts';
 import { Knowledge } from './Knowledge.tsx';
 import { Licenses } from './Licenses.tsx';
@@ -155,8 +155,7 @@ function Shell({ preferences, onPreferences }: {
         setSaved((current) => {
           const id = hostId(credential);
           const entry = current.index.hosts.find((host) => host.id === id);
-          // A host migrated from a single-host build has no name until it is first reached.
-          const named = entry?.name === '' ? renameHost(current.index, id, result.displayName) : current.index;
+          const named = followHostName(current.index, id, result.displayName);
           const index = identifyHost(named, id, result.user && {
             id: result.user.id, name: result.user.name, role: result.user.role,
             ...((shared ?? entry?.user?.shared) ? { shared: true } : {}),
@@ -247,7 +246,7 @@ function Shell({ preferences, onPreferences }: {
   const settings = <Settings saved={saved} theme={preferences.theme} error={storageError}
       onTheme={(theme) => onPreferences({ theme })}
       onSelect={(id) => { void applyIndex(selectHost(saved.index, id)); setView('chat'); }}
-      onRename={(id, next) => void applyIndex(renameHost(saved.index, id, next))}
+      onRename={(id, next) => void applyIndex(next.trim() ? renameHost(saved.index, id, next) : unnameHost(saved.index, id))}
       onRemove={(id) => void remove(id)} onAdd={() => setView('pairing')} onModels={() => setView('models')} onHostModels={() => setView('hostModels')}
       onUsers={host?.user?.role === 'admin' && host.scopes.includes('management') ? () => setView('users') : undefined}
       onKnowledge={() => setView('knowledge')} onMemory={() => setView('memory')} onLicenses={() => setView('licenses')} onClose={() => setView('chat')} />;

@@ -147,6 +147,11 @@ export async function listDaemonUsers(): Promise<{
   return { users: payload.data, agentAccessWarning: payload.agent_access_warning ?? null }
 }
 
+/** Name the connected host, or with `null` go back to its computer's name. Owner only. */
+export function renameDaemon(name: string | null): Promise<{ display_name: string; custom_name: boolean }> {
+  return request('/api/v1/daemon/name', { method: 'PUT', body: JSON.stringify({ name }) })
+}
+
 export function createDaemonUser(name: string): Promise<DaemonUser> {
   return request('/api/v1/auth/users', { method: 'POST', body: JSON.stringify({ name }) })
 }

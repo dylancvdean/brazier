@@ -110,6 +110,8 @@ pub struct IssuedClientCredential {
 pub struct DaemonIdentity {
     pub instance_id: String,
     pub display_name: String,
+    /// The owner named this host; otherwise the name is the one it was started with.
+    pub custom_name: bool,
     pub created_at: String,
 }
 
@@ -259,15 +261,33 @@ impl Database {
                 .await?;
         }
         let row = sqlx::query(
-            "SELECT instance_id, display_name, created_at FROM daemon_identity WHERE singleton = 1",
+            "SELECT instance_id, COALESCE(custom_display_name, display_name) AS display_name, \
+             custom_display_name IS NOT NULL AS custom_name, created_at \
+             FROM daemon_identity WHERE singleton = 1",
         )
         .fetch_one(&self.pool)
         .await?;
         Ok(DaemonIdentity {
             instance_id: row.try_get("instance_id")?,
             display_name: row.try_get("display_name")?,
+            custom_name: row.try_get("custom_name")?,
             created_at: row.try_get("created_at")?,
         })
+    }
+
+    /// Name this host as its owner chose, or with `None` go back to the name
+    /// it is started with.
+    pub async fn set_daemon_display_name(
+        &self,
+        name: Option<&str>,
+    ) -> anyhow::Result<DaemonIdentity> {
+        let name = name.map(valid_client_name).transpose()?;
+        self.daemon_identity(None).await?;
+        sqlx::query("UPDATE daemon_identity SET custom_display_name = ? WHERE singleton = 1")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        self.daemon_identity(None).await
     }
 
     /// Invite a device for the host's owner.
@@ -777,5 +797,20 @@ mod tests {
             .unwrap();
         assert_eq!(renamed.instance_id, first.instance_id);
         assert_eq!(renamed.display_name, "Basement GPU");
+    }
+
+    #[tokio::test]
+    async fn a_name_the_owner_chose_outranks_the_one_the_host_starts_with() {
+        let (_dir, db) = database().await;
+        db.daemon_identity(Some("studio-mac")).await.unwrap();
+        let named = db.set_daemon_display_name(Some(" Studio ")).await.unwrap();
+        assert_eq!(named.display_name, "Studio");
+        assert!(named.custom_name);
+        let restarted = db.daemon_identity(Some("studio-mac-2")).await.unwrap();
+        assert_eq!(restarted.display_name, "Studio");
+        let reset = db.set_daemon_display_name(None).await.unwrap();
+        assert_eq!(reset.display_name, "studio-mac-2");
+        assert!(!reset.custom_name);
+        assert!(db.set_daemon_display_name(Some("  ")).await.is_err());
     }
 }

@@ -41,6 +41,8 @@ export type RemoteConnectionProfile = {
   agentOnThisComputer?: boolean
   /** SHA-256 of the host's own HTTPS certificate, from the invite that paired it. */
   certificateSha256?: string
+  /** The name is the host's own and changes with it; a name typed here stays. */
+  followsHostName?: boolean
 }
 
 /** Which machine runs agent sessions and their tools. */
@@ -203,6 +205,8 @@ export type DaemonInfo = {
   daemon?: {
     instance_id: string
     display_name: string
+    /** The owner named the host; absent from hosts that cannot be renamed. */
+    custom_name?: boolean
     platform: string
     architecture: string
   }
@@ -354,6 +358,7 @@ function normalizeRemoteProfile(
     daemonInstanceId?: string
     agentOnThisComputer?: boolean
     certificateSha256?: string
+    followsHostName?: boolean
   },
   makeId: () => string
 ): RemoteConnectionProfile {
@@ -375,6 +380,7 @@ function normalizeRemoteProfile(
     apiKey,
     ...(input.daemonInstanceId ? { daemonInstanceId: input.daemonInstanceId } : {}),
     ...(input.agentOnThisComputer ? { agentOnThisComputer: true } : {}),
+    ...(input.followsHostName ? { followsHostName: true } : {}),
     ...(baseUrl.startsWith('https:') && isCertificateSha256(input.certificateSha256)
       ? { certificateSha256: input.certificateSha256 }
       : {})
@@ -420,6 +426,7 @@ function parseStoredRemote(
             ? candidate.daemonInstanceId
             : undefined,
           agentOnThisComputer: candidate.agentOnThisComputer === true,
+          followsHostName: candidate.followsHostName === true,
           certificateSha256: typeof candidate.certificateSha256 === 'string'
             ? candidate.certificateSha256
             : undefined
@@ -485,6 +492,7 @@ function writeStoredProfiles(
       baseUrl: profile.baseUrl,
       daemonInstanceId: profile.daemonInstanceId,
       ...(profile.agentOnThisComputer ? { agentOnThisComputer: true } : {}),
+      ...(profile.followsHostName ? { followsHostName: true } : {}),
       ...(profile.certificateSha256 ? { certificateSha256: profile.certificateSha256 } : {}),
       ...(profile.apiKey
         ? credentialCodec
@@ -551,6 +559,7 @@ export class ConnectionProfileStore {
       daemonInstanceId?: string
       agentOnThisComputer?: boolean
       certificateSha256?: string
+      followsHostName?: boolean
     }
   ): RemoteConnectionProfile {
     if (!this.remoteWritesAllowed) {
@@ -1027,6 +1036,16 @@ export async function fetchDaemonInfo(
   }
 }
 
+/** What every host that was never named calls itself; it tells nothing apart. */
+const UNNAMED_HOST = 'Brazier daemon'
+
+/** A host's own name as a profile name, or nothing when it has none worth showing. */
+function followedHostName(displayName: unknown): string | undefined {
+  if (typeof displayName !== 'string') return undefined
+  const name = displayName.replace(/\p{Cc}/gu, '').trim().slice(0, 80)
+  return name && name !== UNNAMED_HOST ? name : undefined
+}
+
 export function summarizeConnectionProfile(profile: ConnectionProfile): ConnectionProfileSummary {
   return {
     id: profile.id,
@@ -1103,7 +1122,7 @@ export class ConnectionProfileManager {
             return this.connection()
           }
           if (this.activeConnection === pending && generation === this.switchGeneration) {
-            this.rememberDaemonIdentity(profile, ready.daemon)
+            return this.rememberDaemonIdentity(profile, ready)
           }
           return ready
         }
@@ -1136,7 +1155,7 @@ export class ConnectionProfileManager {
     if (generation !== this.switchGeneration || this.store.current().id !== profile.id) {
       throw new Error('The selected connection changed. Try again.')
     }
-    this.rememberDaemonIdentity(profile, ready.daemon)
+    ready = this.rememberDaemonIdentity(profile, ready)
     this.activeConnection = Promise.resolve(ready)
     return ready
   }
@@ -1231,6 +1250,12 @@ export class ConnectionProfileManager {
     const generation = isCurrent ? ++this.switchGeneration : this.switchGeneration
     if (isCurrent) this.activeConnection = undefined
     const daemon = (await this.resolve(profile)).daemon
+    // Keep a name typed while pairing; the host's own name follows the host.
+    const typed = input.name.trim()
+    const hostName = followedHostName(daemon.daemon?.display_name)
+    if (hostName && (!typed || typed === hostName)) {
+      profile = this.store.upsert({ ...profile, name: hostName, followsHostName: true })
+    }
     const ready: DaemonConnection = {
       address: profile.baseUrl,
       api_key: issued.apiKey,
@@ -1278,11 +1303,11 @@ export class ConnectionProfileManager {
     const generation = ++this.switchGeneration
     // Validate before persisting. A typo or incompatible endpoint must not
     // strand the next launch on an unusable profile.
-    const ready = await this.resolve(profile)
+    const resolved = await this.resolve(profile)
     if (generation !== this.switchGeneration) {
       return this.connection()
     }
-    this.rememberDaemonIdentity(profile, ready.daemon)
+    const ready = this.rememberDaemonIdentity(profile, resolved)
     this.store.select(id)
     this.activeConnection = Promise.resolve(ready)
     return ready
@@ -1318,7 +1343,7 @@ export class ConnectionProfileManager {
     this.assertRunning()
     const existing = this.store.get(id)
     if (existing?.kind !== 'remote') throw new Error('Only remote connections can be renamed.')
-    const profile = this.store.upsert({ ...existing, name })
+    const profile = this.store.upsert({ ...existing, name, followsHostName: false })
     if (this.store.current().id === id) this.refreshActiveSummary()
     return profile
   }
@@ -1578,6 +1603,8 @@ export class ConnectionProfileManager {
           ? existing.daemonInstanceId
           : undefined,
         agentOnThisComputer: existing?.kind === 'remote' && existing.agentOnThisComputer === true,
+        followsHostName: existing?.kind === 'remote' && existing.followsHostName === true &&
+          input.name.trim() === existing.name,
         certificateSha256: existing?.kind === 'remote' && normalizeDaemonBaseUrl(input.baseUrl) === existing.baseUrl
           ? existing.certificateSha256
           : undefined
@@ -1591,10 +1618,21 @@ export class ConnectionProfileManager {
     return existing?.kind === 'remote' && existing.agentOnThisComputer === true
   }
 
-  private rememberDaemonIdentity(profile: ConnectionProfile, daemon: DaemonInfo): void {
-    if (profile.kind === 'remote' && !profile.daemonInstanceId && daemon.daemon?.instance_id) {
-      this.store.upsert({ ...profile, daemonInstanceId: daemon.daemon.instance_id })
-    }
+  /**
+   * Record what a reached host says about itself: its identity, and its name
+   * unless this profile was given one here.
+   */
+  private rememberDaemonIdentity(profile: ConnectionProfile, ready: DaemonConnection): DaemonConnection {
+    const stored = this.store.get(profile.id)
+    const daemon = ready.daemon.daemon
+    if (stored?.kind !== 'remote' || !daemon) return ready
+    // Profiles saved before hosts had names of their own all carry the old shared default.
+    const follows = stored.followsHostName || stored.name === UNNAMED_HOST
+    const name = follows ? followedHostName(daemon.display_name) ?? stored.name : stored.name
+    const daemonInstanceId = stored.daemonInstanceId ?? (daemon.instance_id || undefined)
+    if (name === stored.name && daemonInstanceId === stored.daemonInstanceId) return ready
+    const saved = this.store.upsert({ ...stored, name, daemonInstanceId, followsHostName: follows })
+    return ready.profile.id === saved.id ? { ...ready, profile: summarizeConnectionProfile(saved) } : ready
   }
 
   private async resolveLocal(): Promise<{

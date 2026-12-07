@@ -73,7 +73,7 @@ export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onR
           <Action label="Models" quiet onPress={onModels} />
         </View>
       </View>
-      {saved.index.hosts.map(({ id, user }) => {
+      {saved.index.hosts.map(({ id, user, renamed }) => {
         const credential = saved.credentials[id];
         if (!credential) return null;
         const active = saved.index.active === id;
@@ -88,6 +88,7 @@ export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onR
               <Action label="Save" disabled={!renaming.name.trim()} onPress={() => {
                 onRename(id, renaming.name); setRenaming(null);
               }} />
+              {renamed ? <Action label="Use host’s name" quiet onPress={() => { onRename(id, ''); setRenaming(null); }} /> : null}
               <Action label="Cancel" quiet onPress={() => setRenaming(null)} />
             </View>
           </> : <>

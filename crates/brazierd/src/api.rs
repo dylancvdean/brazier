@@ -279,6 +279,7 @@ pub fn router(state: AppState) -> Router {
 pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router {
     let protected = Router::new()
         .route("/api/v1/daemon/info", get(daemon_info))
+        .route("/api/v1/daemon/name", axum::routing::put(rename_daemon))
         .route(
             "/api/v1/auth/pairings",
             get(list_pairing_requests).post(create_pairing_request),
@@ -862,6 +863,9 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
         .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
     {
         return Some(AuthRequirement::Scoped(Inference));
+    }
+    if path == "/api/v1/daemon/name" {
+        return Some(AuthRequirement::Scoped(Management));
     }
     if path.starts_with("/api/v1/agent") || path.starts_with("/api/v1/computer") {
         return Some(AuthRequirement::Scoped(Agent));
@@ -1552,6 +1556,7 @@ async fn daemon_info(
         "daemon": {
             "instance_id": identity.instance_id,
             "display_name": identity.display_name,
+            "custom_name": identity.custom_name,
             "platform": std::env::consts::OS,
             "architecture": std::env::consts::ARCH,
         },
@@ -1564,6 +1569,38 @@ async fn daemon_info(
         // Who this device is on this host. Conversations, memories and the
         // rest of the private data it sees are this user's.
         "user": user_json(&user),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameDaemonRequest {
+    /// `null` or blank goes back to the name the host is started with.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// The name other devices see for this host. Sessions already running keep
+/// the name they started under.
+async fn rename_daemon(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<RenameDaemonRequest>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&auth)?;
+    let name = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let identity = state
+        .db
+        .set_daemon_display_name(name)
+        .await
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    Ok(Json(json!({
+        "instance_id": identity.instance_id,
+        "display_name": identity.display_name,
+        "custom_name": identity.custom_name,
     })))
 }
 
@@ -13704,6 +13741,72 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_owner_names_the_host_and_a_member_cannot() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+        state.db.daemon_identity(Some("studio-mac")).await.unwrap();
+        let member = state.db.create_user("Sam", false).await.unwrap();
+        let pairing = state
+            .db
+            .create_pairing_request_for(
+                &member.id,
+                "Sam's laptop",
+                &[crate::client_auth::ClientScope::Management],
+                60,
+            )
+            .await
+            .unwrap();
+        let issued = state
+            .db
+            .claim_pairing_request(&pairing.request.id, &pairing.code)
+            .await
+            .unwrap();
+        let app = router(state);
+        let rename = |name: Value, key: &'static str| {
+            let app = app.clone();
+            async move {
+                request_with_api_key(
+                    &app,
+                    "PUT",
+                    "/api/v1/daemon/name",
+                    json!({ "name": name }),
+                    key,
+                )
+                .await
+            }
+        };
+
+        let (status, body) = request_with_api_key(
+            &app,
+            "PUT",
+            "/api/v1/daemon/name",
+            json!({ "name": "Mine" }),
+            &issued.api_key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        let (status, named) = rename(json!(" Studio "), "owner-key").await;
+        assert_eq!(status, StatusCode::OK, "{named}");
+        assert_eq!(named["display_name"], "Studio");
+        assert_eq!(named["custom_name"], true);
+        let (_, info) =
+            request_with_api_key(&app, "GET", "/api/v1/daemon/info", Value::Null, "owner-key")
+                .await;
+        assert_eq!(info["daemon"]["display_name"], "Studio");
+        assert_eq!(info["daemon"]["custom_name"], true);
+
+        let (status, body) = rename(json!("x".repeat(81)), "owner-key").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        let (status, reset) = rename(json!(""), "owner-key").await;
+        assert_eq!(status, StatusCode::OK, "{reset}");
+        assert_eq!(reset["display_name"], "studio-mac");
+        assert_eq!(reset["custom_name"], false);
     }
 
     #[tokio::test]
