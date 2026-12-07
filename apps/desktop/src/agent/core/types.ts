@@ -105,6 +105,8 @@ export type AgentToolDefinition = {
   powerTool?: boolean
   /** The pi-shaped core, plus `request_permission`: all Simple mode offers. */
   simpleTool?: boolean
+  /** Off until the user turns it on for a session, in either mode. */
+  optIn?: boolean
 }
 
 export type AgentModelReference = {

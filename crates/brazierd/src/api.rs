@@ -10184,7 +10184,9 @@ fn validate_agent_enabled_tools(data_dir: &std::path::Path, enabled: &[String]) 
 /// Whether Simple mode offers a tool: the pi-shaped core, and the MCP tools
 /// the operator enabled, which are the counterpart of pi's extension tools.
 fn is_simple_mode_tool(name: &str) -> bool {
-    crate::agent_tools::SIMPLE_TOOLS.contains(&name) || crate::agent_policy::is_mcp_tool_name(name)
+    crate::agent_tools::SIMPLE_TOOLS.contains(&name)
+        || crate::agent_tools::OPT_IN_TOOLS.contains(&name)
+        || crate::agent_policy::is_mcp_tool_name(name)
 }
 
 /// The tool names a session gets by default for a given mode. `simple` is the
@@ -10196,7 +10198,10 @@ fn default_enabled_tools(
     enabled_power_tools: &[String],
     data_dir: &std::path::Path,
 ) -> Vec<String> {
-    let available = agent_tool_names(data_dir);
+    let available: Vec<String> = agent_tool_names(data_dir)
+        .into_iter()
+        .filter(|name| !crate::agent_tools::OPT_IN_TOOLS.contains(&name.as_str()))
+        .collect();
     if runtime_id != crate::agent_types::AGENT_RUNTIME_POWERFUL {
         return available
             .into_iter()
@@ -10550,6 +10555,12 @@ async fn delete_agent_session(
         }
     }
     state.agent_broker.terminate_session_processes(&id).await;
+    if let Some(computer_session) = state.agent_broker.take_computer_session(&id).await {
+        let _ = state
+            .computer_broker
+            .delete_session(&computer_session)
+            .await;
+    }
     if let Some(info) = owned_worktree.as_ref() {
         crate::agent_worktree::remove_worktree(info, query.discard_unapplied)
             .await
@@ -10986,6 +10997,17 @@ async fn put_agent_workspace_prompt(
     })))
 }
 
+/// The agent's `computer_use` tool controls this host, so a paired device needs
+/// its user's remote computer use setting, as it does for Computer mode.
+fn require_agent_computer_use(auth: &AuthContext, tool: &str) -> ApiResult<()> {
+    if tool != crate::agent_computer::TOOL_NAME || auth.computer_use {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(
+        "Remote computer use is off for your user on this host. Its owner can turn it on under Users.",
+    ))
+}
+
 /// The only way an agent tool call reaches the machine.
 async fn agent_exec_tool(
     State(state): State<AppState>,
@@ -11009,12 +11031,14 @@ async fn agent_exec_tool(
             request.tool
         )));
     }
+    require_agent_computer_use(&auth, &request.tool)?;
     require_agent_blobs(&state, &auth, &request.arguments).await?;
     let context = crate::agent_exec::BrokerContext {
         broker: state.agent_broker.as_ref(),
         db: &state.db,
         data_dir: &state.data_dir,
         session: &session,
+        computer: Some(state.computer_broker.as_ref()),
     };
     let response = crate::agent_exec::execute(&context, &request)
         .await
@@ -11049,6 +11073,7 @@ async fn agent_exec_tool_stream(
             request.tool
         )));
     }
+    require_agent_computer_use(&auth, &request.tool)?;
     require_agent_blobs(&state, &auth, &request.arguments).await?;
 
     let events = stream! {
@@ -11057,6 +11082,7 @@ async fn agent_exec_tool_stream(
             db: &state.db,
             data_dir: &state.data_dir,
             session: &session,
+            computer: Some(state.computer_broker.as_ref()),
         };
         let (bounded_tx, mut output_rx) = mpsc::channel::<String>(64);
         let (output_tx, mut forward_rx) = mpsc::unbounded_channel::<String>();

@@ -34,7 +34,9 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
 
   return {
     capabilities: () => call<AgentCapabilities>('/api/v1/agent/capabilities'),
-    tools: async () => (await call<{ data: AgentTool[] }>('/api/v1/agent/tools')).data,
+    // Computer use is not offered from a phone.
+    tools: async () => (await call<{ data: (AgentTool & { opt_in?: boolean })[] }>('/api/v1/agent/tools'))
+      .data.filter((tool) => tool.opt_in !== true),
     /** Only the sessions this device started: the host hides everyone else's from a paired key. */
     sessions: async () => (await call<{ data: AgentSessionSummary[] }>('/api/v1/agent/sessions')).data,
     session: (id: string) => call<AgentSessionDetail>(`/api/v1/agent/sessions/${encodeURIComponent(id)}`),

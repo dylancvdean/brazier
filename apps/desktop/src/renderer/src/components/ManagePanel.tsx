@@ -39,6 +39,7 @@ import {
   writeChatComputerSettings,
   type ChatComputerSettings
 } from '../chatComputerUse'
+import { agentComputerWithoutAsking, setAgentComputerWithoutAsking } from '../agentComputerUse'
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   activateRuntime,
@@ -2043,6 +2044,7 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
   }
 
   const [chatComputer, setChatComputer] = useState(readChatComputerSettings)
+  const [agentWithoutAsking, setAgentWithoutAsking] = useState(agentComputerWithoutAsking)
   function saveChatComputer(next: ChatComputerSettings): void {
     // The Tools menu owns `enabled`; keep whatever it last wrote.
     const saved = { ...next, enabled: readChatComputerSettings().enabled }
@@ -2093,6 +2095,32 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
             <small>
               Off: you approve each action, or all of them for one chat. On: it never asks. Every
               click, keystroke and page the model opens happens right away.
+            </small>
+          </span>
+        </label>
+      </div>
+
+      <div className="settings-group">
+        <div className="section-label">In agent</div>
+        <p className="model-help">
+          A vision model can call computer use as a tool when you turn it on in the task’s Tools
+          menu. It controls a separate browser on the computer the agent runs on.
+        </p>
+        <label className="settings-toggle">
+          <input
+            type="checkbox"
+            checked={agentWithoutAsking}
+            onChange={(event) => {
+              setAgentComputerWithoutAsking(event.target.checked)
+              setAgentWithoutAsking(event.target.checked)
+            }}
+          />
+          <span>
+            <strong>Allow without asking</strong>
+            <small>
+              Off: you approve each action, or all of them for one task. On: it never asks while
+              this app is open. Every click, keystroke and page the model opens happens right
+              away.
             </small>
           </span>
         </label>

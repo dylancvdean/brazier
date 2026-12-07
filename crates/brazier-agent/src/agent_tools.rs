@@ -25,6 +25,8 @@ pub fn definitions_with(flag: &PackFlag) -> Value {
         .into_iter()
         // Legacy names stay executable but are never offered to a model.
         .filter(|(name, ..)| flag.allows_tool(name) && !is_legacy_tool_name(name))
+        // The browser `computer_use` drives is not available on Windows.
+        .filter(|(name, ..)| cfg!(unix) || !OPT_IN_TOOLS.contains(name))
         .map(|(name, description, schema)| {
             let spec = tool_spec(name).expect("every definition has a policy spec");
             json!({
@@ -50,6 +52,10 @@ pub fn definitions_with(flag: &PackFlag) -> Value {
                 "pi_tool": PI_TOOLS.contains(&name),
                 // Offered in Simple mode. Everything else needs Powerful mode.
                 "simple_tool": SIMPLE_TOOLS.contains(&name),
+                // Never on by default; the user enables it per session.
+                "opt_in": OPT_IN_TOOLS.contains(&name),
+                // Returns screenshots, so only a model with image input can use it.
+                "needs_vision": name == crate::agent_computer::TOOL_NAME,
             })
         })
         .collect();
@@ -116,6 +122,7 @@ fn label(name: &str) -> &'static str {
         "web_search" => "Search web",
         "web_fetch" => "Fetch URL",
         "lsp_diagnostics" => "LSP diagnostics",
+        "computer_use" => "Computer use",
         _ => "Tool",
     }
 }
@@ -231,6 +238,7 @@ pub fn prompt_snippet(name: &str) -> Option<&'static str> {
         "web_search" => "Search the web",
         "web_fetch" => "Fetch a URL as text",
         "lsp_diagnostics" => "Get language-server diagnostics for a file",
+        "computer_use" => "See and control a web browser, one action at a time",
         _ => return None,
     })
 }
@@ -1089,8 +1097,16 @@ fn brazier_definitions() -> Vec<RawDefinition> {
                 vec!["path"],
             ),
         ),
+        (
+            crate::agent_computer::TOOL_NAME,
+            crate::agent_computer::description(),
+            crate::agent_computer::schema(),
+        ),
     ]
 }
+
+/// Tools a session has only after the user turns them on, in either mode.
+pub const OPT_IN_TOOLS: &[&str] = &[crate::agent_computer::TOOL_NAME];
 
 /// Names of the optional "Powerful" mode tools. Simple mode never exposes them.
 pub const POWER_TOOLS: &[&str] = &[

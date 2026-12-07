@@ -89,6 +89,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec { name: "web_search", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: false },
     ToolSpec { name: "web_fetch", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: false },
     ToolSpec { name: "lsp_diagnostics", risk: ToolRiskLevel::Read, executes: true, needs_workspace: true },
+    ToolSpec { name: "computer_use", risk: ToolRiskLevel::Execute, executes: true, needs_workspace: false },
 ];
 
 pub use brazier_protocol::agent_types::{
@@ -122,6 +123,51 @@ pub fn is_network_tool(name: &str) -> bool {
 /// real egress, and the language server must see the user's toolchain installs
 /// (Bubblewrap hides `$HOME`, so a sandboxed run cannot reach them). Approvals
 /// gate each call and sandbox-only mode refuses them.
+/// `computer_use` drives a browser on the machine, outside the sandbox. Every
+/// call is asked about, whatever the permission mode, unless the user allowed
+/// the tool for the session. Skipping the prompt altogether is the app's
+/// "allow without asking" setting, which answers the approval itself.
+fn decide_computer_use(request: &PolicyRequest<'_>) -> PolicyDecision {
+    use crate::agent_computer::{SCOPE_KEY, summary};
+    let environment = AgentEnvironment::Host;
+    let profile = SandboxProfile::Workspace;
+    if request.permission_mode == AgentPermissionMode::SandboxOnly {
+        return PolicyDecision::Deny {
+            reason: "Sandbox-only mode refuses computer use: the browser runs outside the sandbox."
+                .to_owned(),
+        };
+    }
+    if request
+        .session_grants
+        .iter()
+        .any(|granted| granted == &grant_key(environment, SCOPE_KEY))
+    {
+        return PolicyDecision::Allow {
+            environment,
+            profile,
+            rationale: "Computer use was allowed for this session.".to_owned(),
+        };
+    }
+    let summary = summary(request.arguments);
+    PolicyDecision::RequireApproval {
+        environment,
+        profile,
+        elevation: AgentElevationRequest {
+            reason: request
+                .reason
+                .map(str::to_owned)
+                .unwrap_or_else(|| summary.clone()),
+            proposed_command: None,
+            requested_filesystem_paths: Vec::new(),
+            requested_network_access: true,
+            requested_host_execution: true,
+        },
+        scope_key: SCOPE_KEY.to_owned(),
+        allow_session_scope: true,
+        summary,
+    }
+}
+
 pub fn is_host_tool(name: &str) -> bool {
     matches!(
         name,
@@ -232,6 +278,10 @@ pub fn decide(request: &PolicyRequest<'_>) -> PolicyDecision {
             reason: "This session has no workspace. Choose a folder before running tools."
                 .to_owned(),
         };
+    }
+
+    if request.tool == crate::agent_computer::TOOL_NAME {
+        return decide_computer_use(request);
     }
 
     // Configured MCP servers run as host processes and may make outbound
@@ -856,6 +906,63 @@ mod tests {
             reason: None,
             data_dir,
         }
+    }
+
+    #[test]
+    fn computer_use_asks_in_every_mode_until_allowed_for_the_session() {
+        let backend = SandboxBackend::detect();
+        let workspace = Path::new("/ws");
+        let data_dir = Path::new("/data");
+        let arguments = serde_json::json!({ "action": "screenshot" });
+        for mode in [
+            AgentPermissionMode::Ask,
+            AgentPermissionMode::ApproveForMe,
+            AgentPermissionMode::SkipPermissions,
+        ] {
+            let mut request = base(
+                "computer_use",
+                &arguments,
+                workspace,
+                &backend,
+                data_dir,
+                &[],
+            );
+            request.permission_mode = mode;
+            request.permission_settings.auto_approve_host_actions = true;
+            match decide(&request) {
+                PolicyDecision::RequireApproval {
+                    environment,
+                    allow_session_scope,
+                    scope_key,
+                    ..
+                } => {
+                    assert_eq!(environment, AgentEnvironment::Host);
+                    assert!(allow_session_scope);
+                    assert_eq!(scope_key, "computer-use");
+                }
+                other => panic!("{mode:?}: {other:?}"),
+            }
+        }
+        let grants = vec![grant_key(AgentEnvironment::Host, "computer-use")];
+        let request = base(
+            "computer_use",
+            &arguments,
+            workspace,
+            &backend,
+            data_dir,
+            &grants,
+        );
+        assert!(matches!(decide(&request), PolicyDecision::Allow { .. }));
+        let mut request = base(
+            "computer_use",
+            &arguments,
+            workspace,
+            &backend,
+            data_dir,
+            &[],
+        );
+        request.permission_mode = AgentPermissionMode::SandboxOnly;
+        assert!(matches!(decide(&request), PolicyDecision::Deny { .. }));
     }
 
     #[test]
