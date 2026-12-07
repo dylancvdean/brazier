@@ -1884,7 +1884,11 @@ export function AgentMode(props: Props): React.JSX.Element {
     // the task-per-worktree flow of mature coding-agent tools.
     setPendingWorkspace(nextWorkspace ?? null)
     setWorkspaceIsGit(nextWorkspaceIsGit)
-    setPendingEnabledTools(nextEnabledTools ? [...nextEnabledTools] : null)
+    // Computer use is turned on per task, so a new task starts without it.
+    const optIn = new Set(tools.filter((tool) => tool.opt_in === true).map((tool) => tool.name))
+    setPendingEnabledTools(
+      nextEnabledTools ? nextEnabledTools.filter((name) => !optIn.has(name)) : null
+    )
     setPendingPermissionMode(nextPermissionMode)
     setPendingConfineToWorktree(preferredWorktree(nextWorkspace, nextWorkspaceIsGit))
     setQueuedTurns([])
