@@ -10,7 +10,7 @@ const MARGIN = 8
  */
 export function InfoTip(props: { children: React.ReactNode; label?: string }): React.JSX.Element {
   const id = useId()
-  const anchor = useRef<HTMLButtonElement>(null)
+  const anchor = useRef<HTMLSpanElement>(null)
   const bubble = useRef<HTMLSpanElement>(null)
   const [open, setOpen] = useState(false)
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null)
@@ -39,9 +39,12 @@ export function InfoTip(props: { children: React.ReactNode; label?: string }): R
 
   return (
     <>
-      <button
+      {/* A span, not a button: inside a <label> a button would become the
+          labelled control in place of the field. */}
+      <span
         ref={anchor}
-        type="button"
+        role="img"
+        tabIndex={0}
         className="info-tip"
         aria-label={props.label ?? 'More information'}
         aria-describedby={open ? id : undefined}
@@ -50,13 +53,16 @@ export function InfoTip(props: { children: React.ReactNode; label?: string }): R
         onFocus={show}
         onBlur={hide}
         onKeyDown={(event) => {
-          if (event.key === 'Escape') hide()
+          if (event.key !== 'Escape' || !open) return
+          // Dismiss only the tip, not the panel behind it.
+          event.stopPropagation()
+          hide()
         }}
-        // Inside a <label>, a click would otherwise toggle the field.
+        // Inside a <label>, a click would otherwise focus or toggle the field.
         onClick={(event) => event.preventDefault()}
       >
         <Info size={12} />
-      </button>
+      </span>
       {open
         ? createPortal(
             <span
