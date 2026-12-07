@@ -1,4 +1,5 @@
 import { computerExecutionMode } from '../computerExecution'
+import { computerDaemonAddress } from '../daemonClient'
 import {
   Check,
   LoaderCircle,
@@ -745,7 +746,11 @@ export function ComputerMode(props: Props): React.JSX.Element {
       if (resumed.outcome) return resumed.outcome
     }
 
-    const activeModelId = active.model_id || modelId
+    // A session kept on this computer may name a model of a host used earlier.
+    const activeModelId =
+      (active.model_id && models.some((entry) => entry.id === active.model_id)
+        ? active.model_id
+        : modelId) || active.model_id || modelId
     const activeModel = models.find((entry) => entry.id === activeModelId)
     const adapter = resolveComputerAdapter(activeModelId, activeModel)
 
@@ -1149,12 +1154,16 @@ export function ComputerMode(props: Props): React.JSX.Element {
   ])
 
   useEffect(() => {
+    // Switching machines remounts this component after the choice is stored,
+    // so the stop must go to the daemon this instance was using.
+    const address = computerDaemonAddress()
+    address.catch(() => undefined)
     return () => {
       abortRef.current?.abort()
       abortRef.current = null
       const id = sessionRef.current?.id
       void window.brazier.computer.setActive(false)
-      if (id) void stopComputerSession(id).catch(() => undefined)
+      if (id) void stopComputerSession(id, address).catch(() => undefined)
     }
   }, [])
 
