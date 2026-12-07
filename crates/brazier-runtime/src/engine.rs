@@ -119,6 +119,16 @@ type LoadNotifier = Option<tokio::sync::mpsc::Sender<anyhow::Result<StreamEvent>
 
 /// Maximum model round-trips when the model keeps requesting tools.
 const MAX_TOOL_ROUNDS: usize = 4;
+/// Rounds in which every tool call failed do not count toward
+/// [`MAX_TOOL_ROUNDS`], so a model that fixes a bad call still gets its
+/// rounds. This bounds how many such rounds one turn may have.
+const MAX_FAILED_TOOL_ROUNDS: usize = 2;
+
+/// Whether a tool round counts toward the round limit: one whose calls all
+/// failed gave the model nothing to answer from.
+fn round_spent(invocations: &[tools::ToolInvocation]) -> bool {
+    invocations.is_empty() || invocations.iter().any(|invocation| !invocation.is_error)
+}
 
 #[async_trait]
 pub trait Engine: Send + Sync {
@@ -2970,13 +2980,15 @@ impl Engine for Runtime {
         };
         let client_tools = tool_registry::client_tool_names(&request);
         let mut audio_fallback_attempted = false;
-        for round in 0..MAX_TOOL_ROUNDS {
+        let mut spent_rounds = 0;
+        for round in 0..MAX_TOOL_ROUNDS + MAX_FAILED_TOOL_ROUNDS {
             if round > 0 {
                 endpoint = self
                     .ensure_round_endpoint(&backend, &request.model, profile.as_ref(), &None)
                     .await?;
             }
-            let last_round = round + 1 == MAX_TOOL_ROUNDS;
+            let last_round = spent_rounds + 1 >= MAX_TOOL_ROUNDS
+                || round + 1 == MAX_TOOL_ROUNDS + MAX_FAILED_TOOL_ROUNDS;
             let mut body = llama::translate_chat_request(
                 &request,
                 llama::ChatContext {
@@ -3036,6 +3048,7 @@ impl Engine for Runtime {
                     transcript,
                 });
             }
+            let round_start = invocations.len();
             match append_tool_round(ToolRound {
                 messages: &mut request.messages,
                 round_text,
@@ -3051,7 +3064,11 @@ impl Engine for Runtime {
             })
             .await
             {
-                AppendRoundOutcome::Continue => {}
+                AppendRoundOutcome::Continue => {
+                    if round_spent(&invocations[round_start..]) {
+                        spent_rounds += 1;
+                    }
+                }
                 AppendRoundOutcome::Stop { client_tool_calls } => {
                     return Ok(Generation {
                         text: String::new(),
@@ -3420,13 +3437,15 @@ async fn stream_tool_rounds(
     );
     let load_tx = Some(tx.clone());
     let client_tools = tool_registry::client_tool_names(&request);
-    for round in 0..MAX_TOOL_ROUNDS {
+    let mut spent_rounds = 0;
+    for round in 0..MAX_TOOL_ROUNDS + MAX_FAILED_TOOL_ROUNDS {
         if round > 0 {
             endpoint = runtime
                 .ensure_round_endpoint(backend, &request.model, profile.as_ref(), &load_tx)
                 .await?;
         }
-        let last_round = round + 1 == MAX_TOOL_ROUNDS;
+        let last_round = spent_rounds + 1 >= MAX_TOOL_ROUNDS
+            || round + 1 == MAX_TOOL_ROUNDS + MAX_FAILED_TOOL_ROUNDS;
         let mut body = llama::translate_chat_request(
             &request,
             llama::ChatContext {
@@ -3609,7 +3628,11 @@ async fn stream_tool_rounds(
         })
         .await
         {
-            AppendRoundOutcome::Continue => {}
+            AppendRoundOutcome::Continue => {
+                if round_spent(&invocations) {
+                    spent_rounds += 1;
+                }
+            }
             AppendRoundOutcome::Stop { client_tool_calls } => {
                 let _ = tx
                     .send(Ok(StreamEvent::ClientToolCalls(client_tool_calls)))
@@ -3647,6 +3670,22 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_round_of_only_failed_calls_does_not_count_toward_the_limit() {
+        let call = |is_error| tools::ToolInvocation {
+            call_id: "call_0".to_owned(),
+            name: "fetch_url".to_owned(),
+            arguments: "{}".to_owned(),
+            output: String::new(),
+            is_error,
+            media: Vec::new(),
+        };
+        assert!(!round_spent(&[call(true), call(true)]));
+        assert!(round_spent(&[call(true), call(false)]));
+        // A round handed to the client has no host results; it counts.
+        assert!(round_spent(&[]));
+    }
 
     #[test]
     fn gpu_buffers_beyond_dedicated_capacity_are_system_backed() {

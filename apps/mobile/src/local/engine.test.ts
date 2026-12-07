@@ -193,6 +193,24 @@ test('a reply runs the tools the model calls and reports each round as a host do
   ]);
 });
 
+test('rounds whose calls all failed do not use up the tool rounds, up to a limit', async () => {
+  const failing = { content: '', calls: [{ name: 'fetch_url', arguments: '{}' }] };
+  const working = { content: '', calls: [{ name: 'web_search', arguments: '{}' }] };
+  const run = async (rounds: typeof failing[]) => {
+    const seen: { roles: string; tools: number }[] = [];
+    const engine = localEngine([toolRuntime([...rounds, { content: 'Answer.', calls: failing.calls }], seen)],
+      async () => [model('gguf', 'llama.cpp')], localTools([]));
+    assert.equal(await engine.chat('gguf', [{ role: 'user', content: 'Hi' }], new AbortController().signal, () => undefined,
+      ['web_search', 'fetch_url']), 'Answer.');
+    return seen.map(({ tools }) => tools);
+  };
+  // Two failed rounds are free: the model still has its three working rounds.
+  assert.deepEqual(await run([failing, working, failing, working, working]), [2, 2, 2, 2, 2, 0]);
+  // A model that only ever fails is stopped all the same.
+  assert.deepEqual(await run([failing, failing, failing, failing, failing]), [2, 2, 2, 2, 2, 0]);
+  assert.deepEqual(await run([failing, working, working, working]), [2, 2, 2, 2, 0]);
+});
+
 test('the last round is asked without tools, and no tools means a plain chat', async () => {
   const seen: { roles: string; tools: number }[] = [];
   const call = { content: '', calls: [{ name: 'web_search', arguments: '{}' }] };

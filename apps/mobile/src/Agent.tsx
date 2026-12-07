@@ -1,4 +1,5 @@
 import { fetch } from 'expo/fetch';
+import { createBottomFollower } from './bottomFollower.ts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert, Keyboard, Modal, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
@@ -141,6 +142,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   const [deciding, setDeciding] = useState(false);
   const activeId = useRef<string | null>(null);
   const scroll = useRef<ScrollView>(null);
+  const follower = useRef(createBottomFollower()).current;
   const controller = useMemo(() => new AgentController(fetch, credential, (sessionId, event) => {
     if (sessionId === activeId.current) setView((current) => applyEvent(current, event));
   }), [credential]);
@@ -324,6 +326,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   }, [locked, queued]);
 
   async function send(prompt: string) {
+    follower.follow();
     let session = active;
     if (!session) {
       const created = await attempt('Starting task…', async () => {
@@ -438,7 +441,9 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
       {!model && !busy ? <Action label="Choose model" onPress={() => setSheet('models')} /> : null}
       {model && !workspace && !busy ? <Action label="Choose folder" onPress={() => { setFolder(''); setSheet('workspace'); }} /> : null}
     </Pressable> : <ScrollView style={styles.flex} contentContainerStyle={styles.messages} ref={scroll}
-      onContentSizeChange={() => scroll.current?.scrollToEnd({ animated: false })} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
+      onContentSizeChange={() => { if (follower.following()) scroll.current?.scrollToEnd({ animated: false }); }}
+      scrollEventThrottle={64} onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) =>
+        follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height })} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {rows.map((row) => {
         if (row.kind === 'tool') return <ToolRow key={row.key} entry={row.entry} />;
         const message = row.message;

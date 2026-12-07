@@ -37,6 +37,7 @@ import {
   Zap,
   ListPlus
 } from 'lucide-react'
+import { createBottomFollower } from './stickToBottom'
 import {
   type ChangeEvent,
   type ClipboardEvent,
@@ -825,7 +826,7 @@ export function App(): React.JSX.Element {
   const renameCancelledRef = useRef(false)
   const titleAbortControllersRef = useRef<Map<string, AbortController>>(new Map())
   const chatScrollContainerRef = useRef<HTMLDivElement>(null)
-  const stickToBottomRef = useRef(true)
+  const chatFollower = useRef(createBottomFollower()).current
   const modelOpIdRef = useRef(0)
   const userUnloadedRef = useRef(false)
 
@@ -1812,7 +1813,7 @@ export function App(): React.JSX.Element {
     // conversation.
     messageRefreshRef.current += 1
     const loadId = messageRefreshRef.current
-    stickToBottomRef.current = true
+    chatFollower.follow()
     if (incognito) {
       // The ephemeral session lives entirely in renderer state: no daemon
       // conversation to load, no runs, and any stale fetch is abandoned.
@@ -1852,9 +1853,11 @@ export function App(): React.JSX.Element {
   }, [conversationId, incognito])
 
   useEffect(() => {
-    if (!stickToBottomRef.current) return
-    scrollAnchor.current?.scrollIntoView({ behavior: liveText ? 'auto' : 'smooth' })
-  }, [chain.length, liveText])
+    if (!chatFollower.following()) return
+    // Anything that streams is followed at once; a smooth scroll would lag behind it.
+    const live = Boolean(liveText || streamingReasoning || streamingTools.length)
+    scrollAnchor.current?.scrollIntoView({ behavior: live ? 'auto' : 'smooth' })
+  }, [chatFollower, chatDisplayItems, liveText, streamingReasoning, streamingTools])
 
   // Entering Voice mode is exactly when a runtime or model installed since
   // launch would otherwise still look missing.
@@ -3010,16 +3013,22 @@ export function App(): React.JSX.Element {
       })
       if (turn !== chatTurnRef.current) return
     }
-    setStreamingText('')
-    setStreamingReasoning('')
-    setStreamingTools([])
-    setStreamingToolOffsets([])
-    setModelLoadStatus(null)
+    // The live reply stays on screen until the saved one is there to replace
+    // it, so the answer never blinks out while the conversation is re-read.
+    const clearLiveReply = (): void => {
+      setStreamingText('')
+      setStreamingReasoning('')
+      setStreamingTools([])
+      setStreamingToolOffsets([])
+      setModelLoadStatus(null)
+    }
     if (wasIncognito) {
+      clearLiveReply()
       setTipId(finalTipId)
     } else {
       await refreshMessages(activeConversationId, finalTipId)
       if (turn !== chatTurnRef.current) return
+      clearLiveReply()
       await refreshConversations()
       if (turn !== chatTurnRef.current) return
       void listRunSnapshots(activeConversationId)
@@ -3044,7 +3053,7 @@ export function App(): React.JSX.Element {
       openManage('runtimes')
       return
     }
-    stickToBottomRef.current = true
+    chatFollower.follow()
     const activeConversationId = incognito ? INCOGNITO_ID : conversationId
     if (!activeConversationId) return
     const turn = ++chatTurnRef.current
@@ -3182,7 +3191,7 @@ export function App(): React.JSX.Element {
       openManage('runtimes')
       return
     }
-    stickToBottomRef.current = true
+    chatFollower.follow()
     const turn = ++chatTurnRef.current
     const submittedAttachments = attachments
     const baseChainSnapshot = chain
@@ -3879,10 +3888,7 @@ export function App(): React.JSX.Element {
           ref={chatScrollContainerRef}
           className="chat"
           hidden={appMode !== 'chat'}
-          onScroll={(event) => {
-            const el = event.currentTarget
-            stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96
-          }}
+          onScroll={(event) => chatFollower.scrolled(event.currentTarget)}
         >
           {modelLoadStatus &&
             modelPrepareState !== 'loading' &&

@@ -1,4 +1,5 @@
 import { withReconnect } from './reconnect.ts';
+import { createBottomFollower } from './bottomFollower.ts';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
@@ -183,6 +184,7 @@ export function Chat({
   const shownChat = useRef<Conversation | null>(null);
   shownChat.current = selected;
   const scroll = useRef<ScrollView>(null);
+  const follower = useRef(createBottomFollower()).current;
   const afterDismiss = useRef<(() => void) | null>(null);
   // On iOS a modal whose screen is hidden while it is still closing never finishes, and no modal opens after it.
   const leave = (open: () => void) => {
@@ -381,6 +383,7 @@ export function Chat({
   }
 
   async function openConversation(conversation: Conversation) {
+    follower.follow();
     // Queued messages were written for the chat being left: they are not sent to another one.
     unsend();
     setShowDrawer(false);
@@ -515,6 +518,7 @@ export function Chat({
    * replied to; with `again` the shown reply is written anew from the message it answered.
    */
   async function send(outgoing: Outgoing | null, again?: { user: Message; history: Message[] }) {
+    follower.follow();
     if (!model || busy || currentTurn.current) return;
     const prompt = outgoing ? outgoing.text : null;
     if (prompt === null && (!selected || messages.at(-1)?.role !== 'user')) return;
@@ -685,7 +689,9 @@ export function Chat({
         ? <Action label="Add a model" onPress={onOpenModels!} />
         : <Action label="Choose model" onPress={() => setShowModels(true)} />) : null}
     </Pressable> : <ScrollView style={styles.flex} contentContainerStyle={styles.messages} ref={scroll}
-      onContentSizeChange={() => scroll.current?.scrollToEnd({ animated: false })} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
+      onContentSizeChange={() => { if (follower.following()) scroll.current?.scrollToEnd({ animated: false }); }}
+      scrollEventThrottle={64} onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) =>
+        follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height })} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {messages.map((message) => {
         const calls = savedCalls.get(message.id);
         const media = savedMedia.media.get(message.id);

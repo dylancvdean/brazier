@@ -14,6 +14,7 @@ import {
   Wrench,
   X
 } from 'lucide-react'
+import { createBottomFollower } from '../stickToBottom'
 import { AgentWorkerBanner } from './AgentWorkerBanner'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 
@@ -895,9 +896,17 @@ export function AgentMode(props: Props): React.JSX.Element {
    */
   const transcriptRows = useMemo(() => buildTranscriptRows(messages, timeline), [messages, timeline])
 
+  const follower = useRef(createBottomFollower()).current
+  const lastRow = transcriptRows.at(-1)
+  const ownMessage = lastRow?.kind === 'message' && lastRow.message.role === 'user' ? lastRow.message.timestamp : null
   useEffect(() => {
-    scrollAnchor.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [transcriptRows.length, streaming])
+    // The reader's own message brings the transcript back to the end.
+    if (ownMessage) follower.follow()
+  }, [follower, ownMessage])
+  useEffect(() => {
+    if (!follower.following()) return
+    scrollAnchor.current?.scrollIntoView({ behavior: streaming || reasoning ? 'auto' : 'smooth' })
+  }, [follower, transcriptRows.length, streaming, reasoning])
 
   /** Reduce one worker event into the view. */
   const applyEvent = useCallback((event: AgentEvent) => {
@@ -2219,7 +2228,7 @@ export function AgentMode(props: Props): React.JSX.Element {
         </div>
       )}
 
-      <div className="agent-transcript">
+      <div className="agent-transcript" onScroll={(event) => follower.scrolled(event.currentTarget)}>
         {messages.length === 0 && !streaming && (
           <div className="agent-empty">
             <div className="agent-empty-mark">
