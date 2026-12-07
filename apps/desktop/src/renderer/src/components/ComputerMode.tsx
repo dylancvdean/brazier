@@ -57,6 +57,7 @@ import {
   computerScreenshotDataUrl,
   computerTurnStateFromPause,
   continuationForResult,
+  createComputerTurnGuard,
   IDLE_COMPUTER_TURN_STATE,
   isComputerTurnBusy,
   observationError,
@@ -157,6 +158,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
   const [maxScreenshotsKept, setMaxScreenshotsKept] = useState(3)
 
   const abortRef = useRef<AbortController | null>(null)
+  const turnGuard = useRef(createComputerTurnGuard()).current
   const turnStateRef = useRef<ComputerTurnState>(IDLE_COMPUTER_TURN_STATE)
   const sessionRef = useRef<ComputerSession | null>(null)
   sessionRef.current = session
@@ -590,6 +592,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
     const previousState = turnStateRef.current
     abortRef.current?.abort()
     abortRef.current = null
+    turnGuard.retire()
     dispatchTurn({ type: 'stop' })
     setLiveThought('')
     await window.brazier.computer.setActive(false)
@@ -609,7 +612,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
       }
       void syncSteps(active.id).catch(() => undefined)
     }
-  }, [dispatchTurn])
+  }, [dispatchTurn, turnGuard])
 
   async function syncSteps(sessionId: string): Promise<ComputerStep[]> {
     const next = await listComputerSteps(sessionId)
@@ -825,7 +828,8 @@ export function ComputerMode(props: Props): React.JSX.Element {
     return controller.signal.aborted ? { kind: 'aborted' } : { kind: 'completed' }
   }
 
-  function applyLoopOutcome(outcome: LoopOutcome): void {
+  function applyLoopOutcome(turn: number, outcome: LoopOutcome): void {
+    if (!turnGuard.owns(turn)) return
     switch (outcome.kind) {
       case 'awaiting_approval':
         dispatchTurn({ type: 'require_approval', approval: outcome.approval })
@@ -879,6 +883,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
 
     onError(null)
     dispatchTurn({ type: 'start_turn' })
+    const turn = turnGuard.begin()
     setLiveThought('')
     const controller = new AbortController()
     abortRef.current = controller
@@ -897,7 +902,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
         await refreshSessions()
       }
       if (controller.signal.aborted) {
-        applyLoopOutcome({ kind: 'aborted' })
+        applyLoopOutcome(turn, { kind: 'aborted' })
         return
       }
       if (active.target === 'desktop') {
@@ -913,20 +918,23 @@ export function ComputerMode(props: Props): React.JSX.Element {
       }
       await appendComputerStep(active.id, { role: 'user', content: userText })
       const outcome = await runModelLoop(active, controller)
-      applyLoopOutcome(outcome)
+      applyLoopOutcome(turn, outcome)
     } catch (cause) {
-      if ((cause as Error).name !== 'AbortError') onError(errorText(cause))
+      if ((cause as Error).name !== 'AbortError' && turnGuard.owns(turn)) onError(errorText(cause))
     } finally {
-      const active = sessionRef.current
-      if (desktopSafetyActive && active?.target === 'desktop') {
-        void setComputerSafetyAuthority(active.id, false).catch(() => undefined)
+      // A stopped turn already gave up the desktop; a newer turn may hold it now.
+      if (turnGuard.owns(turn)) {
+        const active = sessionRef.current
+        if (desktopSafetyActive && active?.target === 'desktop') {
+          void setComputerSafetyAuthority(active.id, false).catch(() => undefined)
+        }
+        void window.brazier.computer.setActive(false)
+        // Only transitions `running -> idle`; never clobbers `awaiting_approval`,
+        // `awaiting_user`, or `stopped`.
+        dispatchTurn({ type: 'turn_finally' })
+        setLiveThought('')
       }
-      void window.brazier.computer.setActive(false)
-      // Only transitions `running -> idle`; never clobbers `awaiting_approval`,
-      // `awaiting_user`, or `stopped`.
-      dispatchTurn({ type: 'turn_finally' })
       if (abortRef.current === controller) abortRef.current = null
-      setLiveThought('')
       const id = sessionRef.current?.id
       if (id) void syncSteps(id).catch(() => undefined)
     }
@@ -970,6 +978,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
     }
 
     let safetyActive = false
+    const turn = turnGuard.begin()
     const controller = new AbortController()
     abortRef.current = controller
     try {
@@ -985,7 +994,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
         }
       }
       if (controller.signal.aborted) {
-        applyLoopOutcome({ kind: 'aborted' })
+        applyLoopOutcome(turn, { kind: 'aborted' })
         return
       }
 
@@ -1000,7 +1009,7 @@ export function ComputerMode(props: Props): React.JSX.Element {
       const activeSession = (await refreshActiveSession(session.id)) ?? session
 
       if (controller.signal.aborted) {
-        applyLoopOutcome({ kind: 'aborted' })
+        applyLoopOutcome(turn, { kind: 'aborted' })
         return
       }
 
@@ -1043,11 +1052,11 @@ export function ComputerMode(props: Props): React.JSX.Element {
         skipInitialScreenshot: hasObservation,
         initialActions: approval.remainingActions
       })
-      applyLoopOutcome(outcome)
+      applyLoopOutcome(turn, outcome)
     } catch (cause) {
-      if ((cause as Error).name !== 'AbortError') onError(errorText(cause))
+      if ((cause as Error).name !== 'AbortError' && turnGuard.owns(turn)) onError(errorText(cause))
       if (controller.signal.aborted || turnStateRef.current.kind === 'stopped') {
-        applyLoopOutcome({ kind: 'aborted' })
+        applyLoopOutcome(turn, { kind: 'aborted' })
       } else {
         try {
           const nextSteps = await syncSteps(session.id)
@@ -1057,17 +1066,19 @@ export function ComputerMode(props: Props): React.JSX.Element {
             setTurnState(restored)
           }
         } catch {
-          dispatchTurn({ type: 'turn_finished' })
+          if (turnGuard.owns(turn)) dispatchTurn({ type: 'turn_finished' })
         }
       }
     } finally {
-      if (safetyActive) {
-        void setComputerSafetyAuthority(session.id, false).catch(() => undefined)
-        void window.brazier.computer.setActive(false)
+      if (turnGuard.owns(turn)) {
+        if (safetyActive) {
+          void setComputerSafetyAuthority(session.id, false).catch(() => undefined)
+          void window.brazier.computer.setActive(false)
+        }
+        dispatchTurn({ type: 'turn_finally' })
+        setLiveThought('')
       }
-      dispatchTurn({ type: 'turn_finally' })
       if (abortRef.current === controller) abortRef.current = null
-      setLiveThought('')
       void syncSteps(session.id).catch(() => undefined)
     }
   }

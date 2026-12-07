@@ -156,6 +156,27 @@ export function transitionComputerTurnState(
   }
 }
 
+export type ComputerTurnGuard = {
+  begin: () => number
+  retire: () => void
+  owns: (turn: number) => boolean
+}
+
+/**
+ * Says which turn may still change the turn state. Stop retires the running
+ * turn, so what it reports while unwinding cannot land on the next one.
+ */
+export function createComputerTurnGuard(): ComputerTurnGuard {
+  let current = 0
+  return {
+    begin: () => ++current,
+    retire: () => {
+      current += 1
+    },
+    owns: (turn) => turn === current
+  }
+}
+
 export function computerActionLabel(action: ComputerAction | null | undefined): string {
   if (!action) return '—'
   switch (action.type) {

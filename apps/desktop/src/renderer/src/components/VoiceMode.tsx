@@ -30,6 +30,7 @@ import { VoiceSessionConfig } from './VoiceSessionConfig'
 import type { ManageSection } from './ManagePanel'
 import { Markdown } from './Markdown'
 import { errorText } from '../errorText'
+import { createBottomFollower } from '../stickToBottom'
 
 type Props = {
   models: LocalModel[]
@@ -136,9 +137,17 @@ export function VoiceMode(props: Props): React.JSX.Element {
         : ''
   const blocked = blockedReason !== ''
 
+  const follower = useRef(createBottomFollower()).current
+  const lastMessage = snapshot.messages.at(-1)
+  const ownMessage = lastMessage?.role === 'user' ? lastMessage.id : null
   useEffect(() => {
-    scrollAnchor.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [snapshot.messages.length, snapshot.streamingText])
+    // The reader's own turn brings the conversation back to the end.
+    if (ownMessage) follower.follow()
+  }, [follower, ownMessage])
+  useEffect(() => {
+    if (!follower.following()) return
+    scrollAnchor.current?.scrollIntoView({ behavior: snapshot.streamingText ? 'auto' : 'smooth' })
+  }, [follower, snapshot.messages.length, snapshot.streamingText, snapshot.partialTranscript])
 
   useEffect(() => {
     setResolvingApproval(false)
@@ -495,7 +504,10 @@ export function VoiceMode(props: Props): React.JSX.Element {
       ) : null}
 
       {live ? (
-        <div className="voice-conversation">
+        <div
+          className="voice-conversation"
+          onScroll={(event) => follower.scrolled(event.currentTarget)}
+        >
           {snapshot.messages.length === 0 && !snapshot.streamingText ? (
             <>
               <p className="voice-hint">
