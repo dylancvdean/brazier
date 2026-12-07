@@ -117,12 +117,20 @@ fn uses_apple_unified_memory(os: &str, gpu_layers: i32) -> bool {
 
 type LoadNotifier = Option<tokio::sync::mpsc::Sender<anyhow::Result<StreamEvent>>>;
 
-/// Maximum model round-trips when the model keeps requesting tools.
-const MAX_TOOL_ROUNDS: usize = 4;
-/// Rounds in which every tool call failed do not count toward
-/// [`MAX_TOOL_ROUNDS`], so a model that fixes a bad call still gets its
-/// rounds. This bounds how many such rounds one turn may have.
+/// Rounds in which every tool call failed do not count toward the round
+/// limit in the settings, so a model that fixes a bad call still gets its
+/// rounds. This bounds how many such rounds a limited turn may have.
 const MAX_FAILED_TOOL_ROUNDS: usize = 2;
+
+/// Whether this round is the last a turn may take under the limit in the
+/// settings, and so is asked without tools to end in an answer. A turn
+/// without a limit has no last round.
+fn is_last_round(limit: Option<u32>, spent_rounds: usize, round: usize) -> bool {
+    limit.is_some_and(|limit| {
+        let limit = limit as usize;
+        spent_rounds + 1 >= limit || round + 1 >= limit + MAX_FAILED_TOOL_ROUNDS
+    })
+}
 
 /// Whether a tool round counts toward the round limit: one whose calls all
 /// failed gave the model nothing to answer from.
@@ -2981,14 +2989,13 @@ impl Engine for Runtime {
         let client_tools = tool_registry::client_tool_names(&request);
         let mut audio_fallback_attempted = false;
         let mut spent_rounds = 0;
-        for round in 0..MAX_TOOL_ROUNDS + MAX_FAILED_TOOL_ROUNDS {
+        for round in 0.. {
             if round > 0 {
                 endpoint = self
                     .ensure_round_endpoint(&backend, &request.model, profile.as_ref(), &None)
                     .await?;
             }
-            let last_round = spent_rounds + 1 >= MAX_TOOL_ROUNDS
-                || round + 1 == MAX_TOOL_ROUNDS + MAX_FAILED_TOOL_ROUNDS;
+            let last_round = is_last_round(settings.max_tool_rounds, spent_rounds, round);
             let mut body = llama::translate_chat_request(
                 &request,
                 llama::ChatContext {
@@ -3089,7 +3096,7 @@ impl Engine for Runtime {
                 }
             }
         }
-        anyhow::bail!("generation exceeded the tool round limit");
+        unreachable!("a turn ends from within its rounds")
     }
 }
 
@@ -3438,14 +3445,13 @@ async fn stream_tool_rounds(
     let load_tx = Some(tx.clone());
     let client_tools = tool_registry::client_tool_names(&request);
     let mut spent_rounds = 0;
-    for round in 0..MAX_TOOL_ROUNDS + MAX_FAILED_TOOL_ROUNDS {
+    for round in 0.. {
         if round > 0 {
             endpoint = runtime
                 .ensure_round_endpoint(backend, &request.model, profile.as_ref(), &load_tx)
                 .await?;
         }
-        let last_round = spent_rounds + 1 >= MAX_TOOL_ROUNDS
-            || round + 1 == MAX_TOOL_ROUNDS + MAX_FAILED_TOOL_ROUNDS;
+        let last_round = is_last_round(settings.max_tool_rounds, spent_rounds, round);
         let mut body = llama::translate_chat_request(
             &request,
             llama::ChatContext {
@@ -3643,8 +3649,7 @@ async fn stream_tool_rounds(
             AppendRoundOutcome::ChannelClosed => return Ok(()),
         }
     }
-    send_generation_end(tx, prompt_tokens, completion_tokens, first_token_at).await;
-    Ok(())
+    unreachable!("a turn ends from within its rounds")
 }
 
 async fn send_generation_end(
@@ -3685,6 +3690,17 @@ mod tests {
         assert!(round_spent(&[call(true), call(false)]));
         // A round handed to the client has no host results; it counts.
         assert!(round_spent(&[]));
+    }
+
+    #[test]
+    fn a_turn_has_a_last_round_only_under_a_limit() {
+        assert!(!is_last_round(None, 500, 500));
+        assert!(!is_last_round(Some(4), 2, 2));
+        assert!(is_last_round(Some(4), 3, 3));
+        // Failed rounds are not spent, but only so many are let through.
+        assert!(!is_last_round(Some(4), 0, 4));
+        assert!(is_last_round(Some(4), 0, 5));
+        assert!(is_last_round(Some(1), 0, 0));
     }
 
     #[test]

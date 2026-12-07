@@ -1394,7 +1394,7 @@ export function App(): React.JSX.Element {
             ]
           })()
           let responseText = ''
-          const maxClientRounds = 4
+          const maxClientRounds = runtime?.max_tool_rounds ?? Infinity
           for (let round = 0; round < maxClientRounds; round += 1) {
             const result = await streamCompletion(
               requestMessages,
@@ -2781,7 +2781,7 @@ export function App(): React.JSX.Element {
     let unsavedToolRecords = toolRecords
     let hostAnswer: Message | undefined
     let hostSavedTip: string | undefined
-    const maxClientRounds = 4
+    const maxClientRounds = runtime?.max_tool_rounds ?? Infinity
     for (let round = 0; round < maxClientRounds; round += 1) {
       if (turn !== chatTurnRef.current) return
       setStreamingReasoning('')

@@ -551,6 +551,24 @@ export function InferenceMenu({
                 </p>
               </>
             )}
+            <label className="field-row">
+              <span>Tool round limit</span>
+              <input
+                type="number"
+                min={1}
+                step={1}
+                placeholder="No limit"
+                value={draft.max_tool_rounds ?? ''}
+                onChange={(event) => {
+                  const parsed = Math.round(Number(event.target.value))
+                  setDraft({ ...draft, max_tool_rounds: parsed > 0 ? parsed : null })
+                }}
+              />
+            </label>
+            <p className="inference-help">
+              How many times a model may call tools in one reply, in chat and in the agent. Empty
+              for no limit.
+            </p>
             <label className="settings-toggle inference-toggle">
               <input
                 type="checkbox"

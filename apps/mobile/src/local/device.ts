@@ -140,7 +140,11 @@ export const runtimes: readonly Runtime[] = [
 ];
 
 const searchState = { blockedUntil: 0 };
+let toolRoundLimit: number | null = null;
+/** Sets how many rounds of tool calls a reply written on this device may take; none when null. */
+export function setToolRoundLimit(limit: number | null): void { toolRoundLimit = limit; }
 const chatEngine = localEngine(runtimes, installedModels, {
+  roundLimit: () => toolRoundLimit,
   definitions: toolDefinitions,
   run: (name, args, signal) => runLocalTool(name, args, { fetch: fetch as unknown as ToolFetch, search: searchState }, signal),
 });

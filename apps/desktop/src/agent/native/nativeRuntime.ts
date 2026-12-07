@@ -271,6 +271,8 @@ export class NativeAgentSession implements AgentSession {
   private harmony: boolean
   private readonly llamaSlot: number
   private readonly maxTurnsPerRun?: number
+  /** The round limit in the host's settings; none when unset. */
+  private settingsTurnLimit?: number
   private readonly spawnSubagent: (
     parent: NativeAgentSession,
     request: ExecuteToolRequest
@@ -424,6 +426,7 @@ export class NativeAgentSession implements AgentSession {
     try {
       const settings = await this.broker.runtimeInferenceSettings()
       this.dropReasoningBetweenTurns = settings.drop_reasoning_between_turns ?? false
+      this.settingsTurnLimit = settings.max_tool_rounds ?? undefined
       this.reasoningEnabled = settings.enable_reasoning ?? this.reasoningEnabled
     } catch {
       // Keep the last known prefs if the daemon is briefly unreachable.
@@ -802,9 +805,8 @@ export class NativeAgentSession implements AgentSession {
       run
     )
 
-    const loopGuard = new LoopGuard(
-      this.maxTurnsPerRun !== undefined ? { maxTurnsPerRun: this.maxTurnsPerRun } : undefined
-    )
+    const maxTurnsPerRun = this.maxTurnsPerRun ?? this.settingsTurnLimit
+    const loopGuard = new LoopGuard(maxTurnsPerRun !== undefined ? { maxTurnsPerRun } : undefined)
     const toolImagesByCallId = new Map<string, ToolImage[]>()
     let nudge: string | undefined
     let emptyTurnNudged = false

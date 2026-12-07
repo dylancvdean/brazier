@@ -92,6 +92,10 @@ pub struct RuntimeSettings {
     /// request (it still appears in the UI). Default keeps reasoning in context.
     #[serde(default)]
     pub drop_reasoning_between_turns: bool,
+    /// Most model rounds one reply may take while it calls tools, in chat and
+    /// in the agent. Unset, a reply takes as many as the model asks for.
+    #[serde(default)]
+    pub max_tool_rounds: Option<u32>,
     /// Absolute path of an explicitly activated llama-server binary. When set,
     /// it takes precedence over discovery and managed installs.
     pub binary_override: Option<String>,
@@ -275,6 +279,7 @@ impl Default for RuntimeSettings {
             jit_loading: true,
             reasoning_budget_tokens: None,
             drop_reasoning_between_turns: false,
+            max_tool_rounds: None,
             binary_override: None,
             mlx_lm_python: None,
             mlx_vlm_python: None,
@@ -343,6 +348,10 @@ impl RuntimeSettings {
         anyhow::ensure!(
             self.reasoning_budget_tokens.is_none_or(|value| value > 0),
             "reasoning_budget_tokens must be greater than zero"
+        );
+        anyhow::ensure!(
+            self.max_tool_rounds.is_none_or(|value| value > 0),
+            "max_tool_rounds must be greater than zero"
         );
         for value in [&self.kv_cache_type_k, &self.kv_cache_type_v] {
             anyhow::ensure!(
