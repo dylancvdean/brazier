@@ -41,8 +41,9 @@ jobs:
         working-directory: apps/mobile/ios
         env:
           SDCPP_IOS_SLICES: simulator
-      - uses: actions/upload-artifact@v4
-        with:
-          name: podfile-lock
-          path: apps/mobile/ios/Podfile.lock
-      - run: git diff --stat && exit 1
+      - name: Print the regenerated lockfile
+        run: |
+          echo PODLOCK_BEGIN
+          base64 -i apps/mobile/ios/Podfile.lock
+          echo PODLOCK_END
+          exit 1
