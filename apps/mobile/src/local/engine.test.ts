@@ -152,7 +152,7 @@ function toolRuntime(rounds: { content: string; calls?: { name: string; argument
     },
   };
 }
-const localTools = (ran: string[], limit: number | null = 4) => ({
+const localTools = (ran: string[], limit: number | null = 3) => ({
   roundLimit: () => limit,
   definitions: (names: readonly string[]) => names.map((name) => ({ type: 'function', function: { name } })),
   run: async (name: string, args: string) => {
@@ -219,6 +219,11 @@ test('the last round is asked without tools, and no tools means a plain chat', a
     async () => [model('gguf', 'llama.cpp')], localTools([]));
   assert.equal(await engine.chat('gguf', [{ role: 'user', content: 'Hi' }], new AbortController().signal, () => undefined, ['web_search']), 'Answer.');
   assert.deepEqual(seen.map(({ tools }) => tools), [1, 1, 1, 0]);
+  // A limit of one still lets the model call tools once.
+  const once: { roles: string; tools: number }[] = [];
+  const single = localEngine([toolRuntime([call, { content: 'Answer.' }], once)], async () => [model('gguf', 'llama.cpp')], localTools([], 1));
+  assert.equal(await single.chat('gguf', [{ role: 'user', content: 'Hi' }], new AbortController().signal, () => undefined, ['web_search']), 'Answer.');
+  assert.deepEqual(once.map(({ tools }) => tools), [1, 0]);
   // Without a limit the model is given its tools for as long as it calls them.
   const free: { roles: string; tools: number }[] = [];
   const unlimited = localEngine([toolRuntime([...Array.from({ length: 12 }, () => call), { content: 'Finally.' }], free)],
