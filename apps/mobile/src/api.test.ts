@@ -218,7 +218,7 @@ test('chat follows the current history branch and omits non-text content from co
     { id: 'root', parent_id: null, role: 'user', content: 'question' },
     { id: 'earlier', parent_id: 'root', role: 'assistant', content: 'old branch' },
     { id: 'latest', parent_id: 'root', role: 'assistant', content: [{ type: 'text', text: 'answer' }, { type: 'image' }] },
-    { id: 'cancelled', parent_id: 'latest', role: 'assistant', content: 'partial', status: 'cancelled' },
+    { id: 'replaced', parent_id: 'latest', role: 'assistant', content: 'partial', status: 'superseded' },
   ]);
   assert.deepEqual(chatContext(history), [
     { role: 'user', content: 'question' },
@@ -615,13 +615,13 @@ const tree = [
   node('q1', 'user', null), node('a1', 'assistant', 'q1'), node('a1b', 'assistant', 'q1'),
   node('q2', 'user', 'a1b'), node('a2', 'assistant', 'q2'), node('q2b', 'user', 'a1b'),
   node('call', 'assistant', 'q2b'), node('result', 'tool', 'call'), node('a2b', 'assistant', 'result'),
-  node('stopped', 'assistant', 'q2b', 'partial', 'cancelled'),
+  node('replaced', 'assistant', 'q2b', 'partial', 'superseded'),
 ];
 
 test('branches are listed in order and switching one shows it to its newest end', () => {
   assert.deepEqual(branchSiblings(tree, 'a1').map(({ id }) => id), ['a1', 'a1b']);
   assert.deepEqual(branchSiblings(tree, 'q2b').map(({ id }) => id), ['q2', 'q2b']);
-  assert.deepEqual(branchSiblings(tree, 'call').map(({ id }) => id), ['call'], 'a cancelled reply is not a branch');
+  assert.deepEqual(branchSiblings(tree, 'call').map(({ id }) => id), ['call'], 'a superseded reply is not a branch');
   assert.deepEqual(branchSiblings([...tree, node('q0', 'user', null)], 'q1').map(({ id }) => id), ['q1', 'q0']);
   assert.deepEqual(branchSiblings(tree, 'gone'), []);
   assert.equal(latestBranchTip(tree, 'a1'), 'a1');
@@ -629,6 +629,14 @@ test('branches are listed in order and switching one shows it to its newest end'
   assert.equal(latestBranchTip(tree, 'q2'), 'a2');
   assert.deepEqual(chatBranch(tree, 'a2').map(({ id }) => id), ['q1', 'a1b', 'q2', 'a2']);
   assert.deepEqual(chatBranch(tree).map(({ id }) => id), ['q1', 'a1b', 'q2b', 'call', 'result', 'a2b']);
+});
+
+test('a reply the host saved unfinished is shown where it was stopped', () => {
+  const stopped = [node('q', 'user', null), node('call', 'assistant', 'q'), node('result', 'tool', 'call'),
+    node('partial', 'assistant', 'result', 'half an ans', 'cancelled')];
+  assert.deepEqual(viewedBranch(stopped, 'q').map(({ id }) => id), ['q', 'call', 'result', 'partial']);
+  assert.deepEqual(chatBranch([node('q', 'user', null), node('partial', 'assistant', 'q', 'half', 'failed')]).map(({ id }) => id),
+    ['q', 'partial']);
 });
 
 test('reading a conversation again keeps the branch being viewed and adds what was written to it', () => {
