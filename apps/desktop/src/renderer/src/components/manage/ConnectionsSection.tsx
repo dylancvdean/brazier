@@ -56,6 +56,15 @@ type RemoteProfileDraft = {
   pairingId: string
   pairingCode: string
   pairingExpiresAt?: number
+  /** The host's own certificate, as named by the pasted invite for its address. */
+  certificate?: { origin: string; sha256: string }
+}
+
+/** The invite's certificate, unless the address was edited away from the invite's. */
+function pinFor(draft: RemoteProfileDraft): string | undefined {
+  return draft.certificate?.origin === draft.baseUrl.trim().replace(/\/+$/, '')
+    ? draft.certificate.sha256
+    : undefined
 }
 
 const EMPTY_REMOTE_PROFILE: RemoteProfileDraft = {
@@ -334,7 +343,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
     setNotice(null)
     try {
       if (!review || review.draft !== draft) {
-        const result = await window.brazier.previewPairing(draft.baseUrl, draft.pairingId, draft.pairingCode)
+        const result = await window.brazier.previewPairing(draft.baseUrl, draft.pairingId, draft.pairingCode, pinFor(draft))
         setReview({ draft, result })
         return
       }
@@ -344,7 +353,8 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
         baseUrl: draft.baseUrl,
         pairingId: draft.pairingId,
         code: draft.pairingCode,
-        expectedDaemonInstanceId: review.result.daemon.instance_id
+        expectedDaemonInstanceId: review.result.daemon.instance_id,
+        certificateSha256: pinFor(draft)
       })
       setReview(null)
       setDraft(EMPTY_REMOTE_PROFILE)
@@ -445,7 +455,10 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
     setReview(null)
     setDraft({
       ...draft, baseUrl: invite.origin ?? draft.baseUrl, pairingId: invite.pairingId, pairingCode: invite.code,
-      pairingExpiresAt: invite.version === 1 ? invite.expiresAt : undefined
+      pairingExpiresAt: invite.version === 1 ? invite.expiresAt : undefined,
+      certificate: invite.version === 1 && invite.certificateSha256
+        ? { origin: invite.origin, sha256: invite.certificateSha256 }
+        : undefined
     })
   }
 

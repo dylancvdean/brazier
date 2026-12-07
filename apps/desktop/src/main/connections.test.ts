@@ -255,6 +255,68 @@ describe('one-time remote pairing', () => {
     ).resolves.toEqual({ client, apiKey: 'issued-client-key' })
   })
 
+  it('keeps the invite certificate with the paired profile and trusts only it', async () => {
+    const pin = 'c'.repeat(64)
+    const fetch_ = vi.fn(async (input: string | URL | Request) =>
+      new Response(JSON.stringify(
+        String(input).endsWith('/claim') ? { client, api_key: 'issued-client-key' } : daemonInfo()
+      ))) as typeof fetch
+    const path = temporarySettingsPath()
+    const store = new ConnectionProfileStore(path)
+    const manager = new ConnectionProfileManager(store, {
+      startLocal: vi.fn(),
+      stopLocal: vi.fn(),
+      fetch: fetch_
+    })
+    const { profile: { id } } = await manager.claimAndSave({
+      name: 'Studio',
+      baseUrl: 'https://192.168.1.20:7614',
+      pairingId: 'pairing-1',
+      code: 'SECRET-CODE',
+      certificateSha256: pin
+    })
+    expect(new ConnectionProfileStore(path).get(id)).toMatchObject({ certificateSha256: pin })
+
+    expect(manager.trustsCertificate('192.168.1.20', pin)).toBe(false)
+    await manager.select(id)
+    expect(manager.trustsCertificate('192.168.1.20', pin)).toBe(true)
+    expect(manager.trustsCertificate('192.168.1.21', pin)).toBe(false)
+    expect(manager.trustsCertificate('192.168.1.20', 'd'.repeat(64))).toBe(false)
+    expect(await manager.agentConnection()).toMatchObject({ certificateSha256: pin })
+
+    // The certificate belongs to the address it was issued for.
+    await manager.upsert({ id, name: 'Studio', baseUrl: 'https://192.168.1.99:7614', apiKey: 'k' })
+    expect(store.get(id)).not.toHaveProperty('certificateSha256')
+    expect(manager.trustsCertificate('192.168.1.99', pin)).toBe(false)
+  })
+
+  it('pairing the current profile again as someone else replaces the certificate and the user', async () => {
+    const first = 'c'.repeat(64)
+    const second = 'd'.repeat(64)
+    let user = { id: 'admin', name: 'Owner', role: 'admin', agent_allowed: true }
+    const fetch_ = vi.fn(async (input: string | URL | Request) =>
+      new Response(JSON.stringify(
+        String(input).endsWith('/claim') ? { client, api_key: 'issued-client-key' } : { ...daemonInfo(), user }
+      ))) as typeof fetch
+    const manager = new ConnectionProfileManager(new ConnectionProfileStore(temporarySettingsPath()), {
+      startLocal: vi.fn(),
+      stopLocal: vi.fn(),
+      fetch: fetch_
+    })
+    const pairing = { name: 'Studio', baseUrl: 'https://192.168.1.20:7614', pairingId: 'pairing-1', code: 'SECRET-CODE' }
+    const { profile: { id } } = await manager.claimAndSave({ ...pairing, certificateSha256: first })
+    await manager.select(id)
+
+    user = { id: 'u1', name: 'Maya', role: 'member', agent_allowed: false }
+    const again = await manager.claimAndSave({ ...pairing, id, certificateSha256: second })
+    expect(again.daemon.user).toMatchObject({ id: 'u1', name: 'Maya' })
+    expect((await manager.connection()).daemon.user).toMatchObject({ id: 'u1' })
+    expect(manager.trustsCertificate('192.168.1.20', first)).toBe(false)
+    expect(manager.trustsCertificate('192.168.1.20', second)).toBe(true)
+    // The connection in use carries the new certificate without a reconnect.
+    expect(await manager.agentConnection()).toMatchObject({ certificateSha256: second })
+  })
+
   it('persists the issued key before handshaking and never returns it to the renderer result', async () => {
     const calls: Array<{ url: string; authorization: string | null }> = []
     const fetch_ = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {

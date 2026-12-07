@@ -7,7 +7,8 @@
  * runtime lives here so a crash or a runaway loop cannot take the UI down.
  */
 
-import type { WorkerCommand, WorkerMessage } from './core/protocol'
+import { routedFetch } from './certificateFetch'
+import type { WorkerCommand, WorkerConnection, WorkerMessage } from './core/protocol'
 import { AgentWorkerCore } from './workerCore'
 
 type ParentPort = {
@@ -25,7 +26,13 @@ const post = (message: WorkerMessage): void => {
   parentPort.postMessage(message)
 }
 
-const core = new AgentWorkerCore(post)
+// A remote paired from an invite may serve its own certificate; see `certificateFetch`.
+let connection: WorkerConnection | undefined
+const core = new AgentWorkerCore(
+  post,
+  undefined,
+  routedFetch(fetch, () => [connection, connection?.inference])
+)
 
 // The core orders commands per session; see `AgentWorkerCore.handle`.
 parentPort.on('message', (event) => {
@@ -33,6 +40,7 @@ parentPort.on('message', (event) => {
   if (!command || typeof command !== 'object' || typeof command.type !== 'string') {
     return
   }
+  if (command.type === 'init') connection = command.connection
   void core.handle(command)
 })
 
