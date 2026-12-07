@@ -533,6 +533,8 @@ export function Chat({
     let opened = selected;
     let known = messages.length;
     const before = messages;
+    // The host keeps what it wrote before a stop or a failure: it is read back once the turn is over.
+    let kept = false;
     try {
       const chat = opened = selected ?? await api.createConversation(prompt || outgoing?.attachments[0]?.name || 'New chat');
       if (!selected) {
@@ -625,14 +627,17 @@ export function Chat({
       }
       if (answered || !turn.signal.aborted) { failed = true; report(cause); }
     } finally {
+      if (!answered && opened && hostTurn.current?.id === opened.id) {
+        kept = await follow(opened, known).catch(() => false);
+      }
       if (hostTurn.current?.id === opened?.id) hostTurn.current = null;
       detached.current = false;
       const stopped = turn.signal.aborted && !answered;
       // A turn that failed or was stopped does not carry on with the queue: what was not sent goes back to the composer.
       if (!stored || failed || stopped) unsend(stored || !outgoing ? [] : [outgoing]);
-      if (stopped) setError('Generation stopped. Unfinished replies are not saved.');
+      if (stopped && !kept) setError('Generation stopped. Unfinished replies are not saved.');
       // The reply being replaced is still saved: show it again when no new one took its place.
-      if (again && (failed || stopped) && shownChat.current?.id === opened?.id) show(before);
+      if (again && !kept && (failed || stopped) && shownChat.current?.id === opened?.id) show(before);
       currentTurn.current = null;
       setStreamed('');
       setThinking('');

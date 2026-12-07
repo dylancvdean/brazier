@@ -9543,12 +9543,15 @@ fn relay_turn(
         let mut reasoning = String::new();
         let mut media = Vec::new();
         let mut client_tools = false;
-        loop {
+        // Why the turn ended early, and the error the client is still owed.
+        let (unfinished, failure) = loop {
             let item = tokio::select! {
-                () = turn.running.cancelled() => break,
+                () = turn.running.cancelled() => break ("cancelled", None),
                 item = source.recv() => item,
             };
-            let Some(item) = item else { break };
+            let Some(item) = item else {
+                break ("failed", None);
+            };
             let ended = match &item {
                 Ok(StreamEvent::Content(text)) => {
                     answer.push_str(text);
@@ -9579,15 +9582,12 @@ fn relay_turn(
                 }
                 Ok(StreamEvent::End) => true,
                 Ok(_) => false,
-                Err(_) => {
-                    let _ = tx.send(item);
-                    break;
-                }
+                Err(_) => break ("failed", Some(item)),
             };
             if ended {
                 // A turn that hands tool calls back to the client is not complete.
                 if !client_tools {
-                    match save_turn(&turn, transcript, answer, reasoning, media).await {
+                    match save_turn(&turn, transcript, answer, reasoning, media, None).await {
                         Ok(saved) => {
                             *saved_turn
                                 .lock()
@@ -9597,18 +9597,86 @@ fn relay_turn(
                         Err(error) => {
                             // The client must not take a reply that was not kept for a saved one.
                             let _ = tx.send(Err(error.context("the reply could not be saved")));
-                            break;
+                            return;
                         }
                     }
                 }
                 let _ = tx.send(item);
-                break;
+                return;
             }
             // The client may be gone; the turn carries on without it.
             let _ = tx.send(item);
+        };
+        // What was written before a stop or a failure is kept, marked as unfinished,
+        // so the reply on screen does not vanish. The client reads it once the turn is over.
+        if !client_tools {
+            let (transcript, cut) = finished_rounds(transcript);
+            if let Some((text, thinking)) = cut {
+                answer = text;
+                reasoning = thinking;
+            }
+            let kept: std::collections::HashSet<&str> = transcript
+                .iter()
+                .filter_map(|message| message.tool_call_id.as_deref())
+                .collect();
+            media.retain(|(call_id, _)| kept.contains(call_id.as_str()));
+            if let Err(error) = save_turn(
+                &turn,
+                transcript,
+                answer,
+                reasoning,
+                media,
+                Some(unfinished),
+            )
+            .await
+            {
+                tracing::warn!(error = %error, "could not save an unfinished reply");
+            }
+        }
+        if let Some(failure) = failure {
+            let _ = tx.send(failure);
         }
     });
     rx
+}
+
+/// The tool rounds of an interrupted turn that ran to the end: a round still
+/// missing a result cannot be sent back to a model. The text and reasoning
+/// that opened a dropped round are returned so they are kept as the reply.
+fn finished_rounds(
+    mut transcript: Vec<OpenAiMessage>,
+) -> (Vec<OpenAiMessage>, Option<(String, String)>) {
+    let Some(start) = transcript
+        .iter()
+        .rposition(|message| message.role == "assistant" && message.tool_calls.is_some())
+    else {
+        return (Vec::new(), None);
+    };
+    let answered: std::collections::HashSet<&str> = transcript[start + 1..]
+        .iter()
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .collect();
+    let complete = transcript[start]
+        .tool_calls
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|calls| {
+            calls.iter().all(|call| {
+                call.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| answered.contains(id))
+            })
+        });
+    if complete {
+        return (transcript, None);
+    }
+    let opening = transcript.swap_remove(start);
+    transcript.truncate(start);
+    let text = opening.content.as_str().unwrap_or_default().to_owned();
+    (
+        transcript,
+        Some((text, opening.reasoning_content.unwrap_or_default())),
+    )
 }
 
 /// Stores a finished turn the way the clients do: each tool round, then the
@@ -9619,6 +9687,8 @@ async fn save_turn(
     answer: String,
     reasoning: String,
     media: Vec<(String, brazier_runtime::tools::ToolMedia)>,
+    // "cancelled" or "failed" for a reply that did not run to its end.
+    unfinished: Option<&str>,
 ) -> anyhow::Result<Vec<Value>> {
     // Kept where the desktop app keeps it, so every client shows the same reasoning.
     let reasoning_metadata = |reasoning: Option<&str>| {
@@ -9673,7 +9743,7 @@ async fn save_turn(
             tool_call_id: None,
             source: None,
             correlation_id: None,
-            status: None,
+            status: unfinished.map(str::to_owned),
             metadata: reasoning_metadata(Some(&reasoning)),
         });
     }
@@ -12675,7 +12745,7 @@ mod tests {
             StreamEvent::TranscriptMessage(message(
                 "assistant",
                 json!("Let me look."),
-                Some(calls),
+                Some(calls.clone()),
                 None,
             )),
             StreamEvent::TranscriptMessage(message("tool", json!("Paris"), None, Some("call-1"))),
@@ -12741,7 +12811,7 @@ mod tests {
             "the reasoning is saved where the desktop app saves it"
         );
 
-        // A turn that is stopped saves nothing.
+        // A turn that is stopped keeps what was written, marked as cut short.
         let (tx, source) = mpsc::channel(8);
         let mut relayed = relay_turn(source, Some(turn(&stored[3].id)), slot());
         tx.send(Ok(StreamEvent::Content("Never finished".to_owned())))
@@ -12758,15 +12828,73 @@ mod tests {
         );
         assert!(!turns::wait(&conversation.id, Duration::from_secs(5)).await);
         assert!(tx.is_closed(), "the model is no longer being read");
+        let after_stop = state
+            .db
+            .user(ADMIN)
+            .list_messages(&conversation.id)
+            .await
+            .unwrap();
+        assert_eq!(after_stop.len(), 6);
+        assert_eq!(after_stop[5].content, json!("Never finished"));
+        assert_eq!(after_stop[5].status.as_deref(), Some("cancelled"));
+
+        // A turn that fails keeps its finished tool rounds; a round still
+        // waiting on a result is kept as the text that opened it.
+        let (tx, source) = mpsc::channel(8);
+        let mut relayed = relay_turn(source, Some(turn(&stored[3].id)), slot());
+        let second = json!([{ "id": "call-2", "type": "function",
+            "function": { "name": "web_search", "arguments": "{}" } }]);
+        for event in [
+            StreamEvent::TranscriptMessage(message(
+                "assistant",
+                json!("Let me look."),
+                Some(calls.clone()),
+                None,
+            )),
+            StreamEvent::TranscriptMessage(message("tool", json!("Paris"), None, Some("call-1"))),
+            StreamEvent::TranscriptMessage(message(
+                "assistant",
+                json!("One more."),
+                Some(second),
+                None,
+            )),
+        ] {
+            tx.send(Ok(event)).await.unwrap();
+        }
+        tx.send(Err(anyhow::anyhow!("the model crashed")))
+            .await
+            .unwrap();
+        let mut failure = None;
+        while let Some(item) = relayed.recv().await {
+            if let Err(error) = item {
+                failure = Some(error.to_string());
+            }
+        }
+        assert_eq!(failure.as_deref(), Some("the model crashed"));
+        assert!(!turns::wait(&conversation.id, Duration::from_secs(5)).await);
+        let after_failure = state
+            .db
+            .user(ADMIN)
+            .list_messages(&conversation.id)
+            .await
+            .unwrap();
+        let kept: Vec<(&str, &Value, Option<&str>)> = after_failure[6..]
+            .iter()
+            .map(|message| {
+                (
+                    message.role.as_str(),
+                    &message.content,
+                    message.status.as_deref(),
+                )
+            })
+            .collect();
         assert_eq!(
-            state
-                .db
-                .user(ADMIN)
-                .list_messages(&conversation.id)
-                .await
-                .unwrap()
-                .len(),
-            5
+            kept,
+            vec![
+                ("assistant", &json!("Let me look."), None),
+                ("tool", &json!("Paris"), None),
+                ("assistant", &json!("One more."), Some("failed")),
+            ]
         );
 
         // A reply that ran out while the model was still reasoning keeps that reasoning.
@@ -12783,9 +12911,9 @@ mod tests {
             .list_messages(&conversation.id)
             .await
             .unwrap();
-        assert_eq!(stored.len(), 6);
+        assert_eq!(stored.len(), 10);
         assert_eq!(
-            stored[5].metadata.as_ref().unwrap()["reasoning_content"],
+            stored[9].metadata.as_ref().unwrap()["reasoning_content"],
             "Still thinking"
         );
     }

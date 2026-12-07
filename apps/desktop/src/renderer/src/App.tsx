@@ -924,15 +924,30 @@ export function App(): React.JSX.Element {
   const abortRef = useRef<AbortController | undefined>(undefined)
   /** The conversation whose reply the daemon host is writing and will save. */
   const hostTurnRef = useRef<string | null>(null)
+  const refreshStoppedTurnRef = useRef<(conversation: string) => Promise<void>>(async () => {})
   const abortChatGeneration = useCallback((options?: { keepHostTurn?: boolean }): void => {
     // Leaving a conversation lets the host finish and save its reply; a stop
     // (or anything that takes the model away) ends the host's turn too.
     const hostTurn = hostTurnRef.current
     hostTurnRef.current = null
-    if (hostTurn && !options?.keepHostTurn) {
-      void cancelConversationTurn(hostTurn).catch(() => undefined)
-    }
     chatTurnRef.current += 1
+    if (hostTurn && !options?.keepHostTurn) {
+      // The host keeps what it wrote before the stop: show it once the turn is over.
+      const turn = chatTurnRef.current
+      const current = (): boolean =>
+        turn === chatTurnRef.current && conversationIdRef.current === hostTurn
+      void cancelConversationTurn(hostTurn)
+        .then(() =>
+          waitForHostTurn({
+            active: (seconds) => conversationTurnActive(hostTurn, seconds),
+            current
+          })
+        )
+        .then((outcome) => {
+          if (outcome === 'finished' && current()) return refreshStoppedTurnRef.current(hostTurn)
+        })
+        .catch(() => undefined)
+    }
     abortRef.current?.abort()
     abortRef.current = undefined
     setBusy(false)
@@ -1632,6 +1647,8 @@ export function App(): React.JSX.Element {
       ? refreshedMessageTip(data, current, previousLast)
       : preferredTip ?? data.at(-1)?.id ?? null)
   }
+
+  refreshStoppedTurnRef.current = (id) => refreshMessages(id)
 
   async function refreshRuntime(): Promise<void> {
     const { daemon } = await connection()
@@ -2843,6 +2860,11 @@ export function App(): React.JSX.Element {
           )
           if (turn !== chatTurnRef.current) return
           if (added.length === 0) fail()
+          if (added.some((message) => message.status === 'failed' || message.status === 'cancelled')) {
+            // The host kept what it wrote before the turn failed: show it with the error.
+            await refreshMessages(activeConversationId, added.at(-1)?.id)
+            fail()
+          }
           hostTurnRef.current = null
           const recovered = savedAnswer(added)
           if (runtime && recovered) {
