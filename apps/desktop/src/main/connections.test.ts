@@ -625,8 +625,7 @@ describe('daemon compatibility handshake', () => {
       id: 'u1',
       name: 'Maya',
       role: 'member',
-      agent_allowed: false,
-      remote_computer_use: false
+      agent_allowed: false
     })
     const older = await fetchDaemonInfo('https://gpu.example', 'k', { fetch: respond(undefined) })
     expect(older.user).toBeUndefined()

@@ -44,6 +44,8 @@ type Props = {
   agentMode: boolean
   /** Computer mode is showing; on a remote it gets its own device pill. */
   computerMode?: boolean
+  /** This app holds the host's own key; the host does not limit its computer use. */
+  owner?: boolean
   /** A response is streaming; moving it mid-turn would discard it. */
   busy: boolean
   /** Unsaved work a switch would throw away, e.g. "the incognito chat". */
@@ -171,7 +173,8 @@ export function LocationPills(props: Props): React.JSX.Element {
   const computerChoices = computerExecutionChoices(
     profile,
     props.user,
-    localComputerAvailable(window.brazier.platform)
+    localComputerAvailable(window.brazier.platform),
+    props.owner
   )
   const userLabel = remoteUserLabel(profile, props.user)
   const identityNote = remoteIdentityNote(profile, props.user)

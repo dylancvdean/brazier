@@ -86,7 +86,9 @@ export function remoteIdentityNote(
 export function computerExecutionChoices(
   profile: ActiveConnectionProfile,
   user: HostIdentity | undefined,
-  localAvailable: boolean
+  localAvailable: boolean,
+  /** Connected with the host's own key rather than as a paired device. */
+  owner = false
 ): AgentExecutionChoice[] {
   if (profile.kind !== 'remote') return []
   return [
@@ -95,7 +97,7 @@ export function computerExecutionChoices(
       label: profile.name,
       detail: `Controls a browser or the screen on ${profile.hostLabel}.`,
       disabledReason:
-        user?.remote_computer_use === false
+        !owner && user?.remote_computer_use === false
           ? `Remote computer use is off for you on ${profile.name}. Its owner can turn it on under Users.`
           : null
     },

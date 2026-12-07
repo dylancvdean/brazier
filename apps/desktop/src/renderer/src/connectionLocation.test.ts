@@ -104,6 +104,11 @@ describe('computer execution choices', () => {
     expect(local.disabledReason).toBeNull()
     const [allowed] = computerExecutionChoices(remote, { ...user, remote_computer_use: true }, true)
     expect(allowed.disabledReason).toBeNull()
+    // The host's own key is never limited by the per-user setting.
+    expect(
+      computerExecutionChoices(remote, { ...user, remote_computer_use: false }, true, true)[0]
+        .disabledReason
+    ).toBeNull()
     // A host from before the setting does not report it and is not blocked.
     expect(computerExecutionChoices(remote, user, true)[0].disabledReason).toBeNull()
   })

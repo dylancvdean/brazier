@@ -3786,6 +3786,7 @@ export function App(): React.JSX.Element {
             busy={busy || coordinatorWorking || Boolean(shellComposer?.running)}
         discards={incognito && messages.length > 0 ? 'the incognito chat' : null}
             scopes={daemonClient?.scopes}
+            owner={daemonClient?.owner}
             user={daemonUser}
             onReconnect={() => void reconnectDaemon()}
             onManage={() => openManage('connections')}
