@@ -3616,6 +3616,16 @@ export type StoredBlob = {
   mime_type: string
   size_bytes: number
   original_name?: string | null
+  /** This upload put the file on the host; it was not there before. */
+  created?: boolean
+}
+
+/**
+ * Delete an uploaded file no saved message names, such as one attached to an
+ * incognito chat. The host keeps a file that is in use.
+ */
+export async function deleteAttachmentBlob(sha256: string): Promise<void> {
+  await request(`/api/v1/blobs/${encodeURIComponent(sha256)}`, { method: 'DELETE' })
 }
 
 export async function fetchBlob(sha256: string, signal?: AbortSignal): Promise<Blob> {

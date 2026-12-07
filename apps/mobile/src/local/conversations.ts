@@ -124,7 +124,7 @@ export function conversationStore(files: TextFiles, newId: () => string, now: ()
     }),
     messages,
     createMessage,
-    async appendUserMessage(id: string, viewedBranch: readonly Message[], content: string) {
+    async appendUserMessage(id: string, viewedBranch: readonly Message[], content: unknown) {
       const user = await createMessage(id, { parent_id: viewedBranch.at(-1)?.id ?? null, role: 'user', content });
       return { user, history: [...viewedBranch, user] };
     },

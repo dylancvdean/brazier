@@ -348,7 +348,7 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/blobs",
             post(upload_blob).layer(DefaultBodyLimit::max(70 * 1024 * 1024)),
         )
-        .route("/api/v1/blobs/{sha256}", get(get_blob))
+        .route("/api/v1/blobs/{sha256}", get(get_blob).delete(delete_blob))
         .route("/api/v1/queue", get(queue_status))
         .route(
             "/api/v1/huggingface/token",
@@ -1815,6 +1815,11 @@ async fn list_messages(
     Ok(Json(json!({ "data": messages })))
 }
 
+/// Held for reading while an upload or a message makes a file its own, and for
+/// writing while a file nothing kept is deleted, so a delete never removes a
+/// file that a message saved meanwhile refers to.
+static BLOB_REFERENCES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 async fn create_message(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -1826,6 +1831,7 @@ async fn create_message(
             "incognito conversations are ephemeral and cannot store messages",
         ));
     }
+    let _referencing = BLOB_REFERENCES.read().await;
     register_message_blobs(&state, &auth.user_id, &request.content)
         .await
         .map_err(ApiError::bad_request)?;
@@ -2011,6 +2017,7 @@ async fn update_message(
     Json(request): Json<crate::types::UpdateMessage>,
 ) -> ApiResult<Json<Value>> {
     owned_conversation(&state, &auth, &id).await?;
+    let _referencing = BLOB_REFERENCES.read().await;
     if let Some(content) = request.content.as_ref() {
         register_message_blobs(&state, &auth.user_id, content)
             .await
@@ -2167,6 +2174,35 @@ struct UploadBlobRequest {
     filename: Option<String>,
 }
 
+/// Uploads in progress, by content, from before their file is written until
+/// their hold on it is recorded.
+static UPLOADING_BLOBS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+struct UploadingBlob(String);
+
+impl UploadingBlob {
+    fn begin(sha256: &str) -> Self {
+        let mut uploading = UPLOADING_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
+        uploading.push(sha256.to_owned());
+        Self(sha256.to_owned())
+    }
+
+    /// Whether another upload of the same content is in progress.
+    fn shared(&self) -> bool {
+        let uploading = UPLOADING_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
+        uploading.iter().filter(|other| **other == self.0).count() > 1
+    }
+}
+
+impl Drop for UploadingBlob {
+    fn drop(&mut self) {
+        let mut uploading = UPLOADING_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = uploading.iter().position(|other| *other == self.0) {
+            uploading.swap_remove(index);
+        }
+    }
+}
+
 /// Uploading bytes makes the blob the uploader's, whoever else holds the same
 /// content: they have just shown they have it.
 async fn upload_blob(
@@ -2178,6 +2214,31 @@ async fn upload_blob(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(request.data_base64.trim())
         .map_err(|error| ApiError::bad_request(format!("invalid base64 payload: {error}")))?;
+    let _referencing = BLOB_REFERENCES.read().await;
+    let store = auth.store(&state);
+    // Whether this upload made the file the caller's. A client that made it
+    // for something it then discards, such as an incognito chat, may give it
+    // up again; one the caller already held is in use elsewhere. So is a file
+    // the host has that no user holds yet: something older still names it,
+    // such as a tool result of an Agent session, and it must outlive the chat.
+    let sha256 = blob_store::sha256_hex(&bytes);
+    // Another upload of the same bytes may have written the file and not yet
+    // recorded its hold; that file is not one the host made. In this order,
+    // such an upload is seen either in progress or by its hold.
+    let uploading = UploadingBlob::begin(&sha256);
+    let unclaimed = blob_store::blob_path(&state.data_dir, &sha256)
+        .is_ok_and(|path| path.is_file())
+        && !uploading.shared()
+        && !state
+            .db
+            .blob_is_referenced(&sha256)
+            .await
+            .map_err(ApiError::internal)?;
+    let created = !unclaimed
+        && !store
+            .holds_blob(&sha256)
+            .await
+            .map_err(ApiError::internal)?;
     let stored = blob_store::store_bytes(
         &state.data_dir,
         &bytes,
@@ -2186,7 +2247,6 @@ async fn upload_blob(
     )
     .await
     .map_err(ApiError::bad_request)?;
-    let store = auth.store(&state);
     store
         .grant_blob(&stored.sha256)
         .await
@@ -2200,7 +2260,59 @@ async fn upload_blob(
         )
         .await
         .map_err(ApiError::internal)?;
-    Ok((StatusCode::CREATED, Json(json!(stored))))
+    let mut body = json!(stored);
+    body["created"] = json!(created);
+    Ok((StatusCode::CREATED, Json(body)))
+}
+
+/// Give up the caller's hold on an uploaded file they did not keep: none of
+/// their saved messages names it and it is not in their Generate history.
+/// Anything else stays, answered `deleted: false`. The file leaves the disk
+/// only when no other user holds it and nothing else refers to it. A file the
+/// caller does not hold is not found, whoever else holds it.
+async fn delete_blob(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(sha256): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let sha256 = sha256.to_ascii_lowercase();
+    let path = blob_store::blob_path(&state.data_dir, &sha256).map_err(ApiError::bad_request)?;
+    let data_dir = state.data_dir.clone();
+    let generations = tokio::task::spawn_blocking(move || generation_log::list_all(&data_dir))
+        .await
+        .map_err(ApiError::internal)?;
+    let generated = |by: Option<&str>| {
+        generations.iter().any(|entry| {
+            entry.blob.sha256.eq_ignore_ascii_case(&sha256)
+                && by.is_none_or(|user_id| entry.user_id == user_id)
+        })
+    };
+    let store = auth.store(&state);
+    let _deleting = BLOB_REFERENCES.write().await;
+    if !store
+        .holds_blob(&sha256)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::not_found(format!("blob not found: {sha256}")));
+    }
+    if generated(Some(&auth.user_id)) {
+        return Ok(Json(json!({ "deleted": false })));
+    }
+    let released = store
+        .release_blob(&sha256)
+        .await
+        .map_err(ApiError::internal)?;
+    if released == (crate::users::ReleasedBlob::Released { orphaned: true }) && !generated(None) {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ApiError::internal(error)),
+        }
+    }
+    Ok(Json(json!({
+        "deleted": matches!(released, crate::users::ReleasedBlob::Released { .. })
+    })))
 }
 
 async fn get_blob(
@@ -9570,6 +9682,7 @@ async fn save_turn(
     }
     for mut draft in drafts {
         draft.parent_id = parent.clone();
+        let _referencing = BLOB_REFERENCES.read().await;
         if let Err(error) = register_message_blobs(&turn.state, &turn.user_id, &draft.content).await
         {
             tracing::warn!(error = %error, "could not index the media of a saved turn");
@@ -11754,6 +11867,183 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn an_upload_nothing_kept_can_be_deleted_and_one_a_message_names_cannot() {
+        use base64::Engine as _;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let upload = |text: &'static str| {
+            json!({
+                "mime_type": "text/plain",
+                "filename": "notes.txt",
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(text),
+            })
+        };
+        let (status, first) = json_request(&app, "POST", "/api/v1/blobs", upload("private")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(first["created"], true);
+        let (_, again) = json_request(&app, "POST", "/api/v1/blobs", upload("private")).await;
+        assert_eq!(again["created"], false, "the caller already held the file");
+        let sha256 = first["sha256"].as_str().unwrap();
+        let path = blob_store::blob_path(dir.path(), sha256).unwrap();
+        let (status, body) = json_request(
+            &app,
+            "DELETE",
+            &format!("/api/v1/blobs/{sha256}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!((status, &body["deleted"]), (StatusCode::OK, &json!(true)));
+        assert!(!path.exists());
+
+        let (_, kept) = json_request(&app, "POST", "/api/v1/blobs", upload("kept")).await;
+        let sha256 = kept["sha256"].as_str().unwrap();
+        let conversation = state
+            .db
+            .user(ADMIN)
+            .create_conversation("Chat")
+            .await
+            .unwrap();
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v1/conversations/{}/messages", conversation.id),
+            json!({"parent_id": null, "role": "user", "content": [{
+                "type": "brazier_blob",
+                "brazier_blob": {"sha256": sha256, "mime_type": "text/plain", "name": "notes.txt"}
+            }]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (_, body) = json_request(
+            &app,
+            "DELETE",
+            &format!("/api/v1/blobs/{sha256}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(body["deleted"], false);
+        assert!(blob_store::blob_path(dir.path(), sha256).unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn deleting_an_upload_gives_up_only_the_callers_hold_on_it() {
+        use base64::Engine as _;
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let ben = state.db.create_user("Ben", false).await.unwrap();
+        let admin = AuthContext::owner("owner");
+        let pairing = state
+            .db
+            .create_pairing_request_for(
+                &ben.id,
+                "Ben's phone",
+                &[crate::client_auth::ClientScope::Inference],
+                60,
+            )
+            .await
+            .unwrap();
+        let claimed = state
+            .db
+            .claim_pairing_request(&pairing.request.id, &pairing.code)
+            .await
+            .unwrap();
+        let ben_auth = AuthContext::paired(claimed.client, &ben);
+        let upload = |auth: &AuthContext, text: &'static str| {
+            let (state, auth) = (state.clone(), auth.clone());
+            async move {
+                let (_, Json(body)) = upload_blob(
+                    State(state),
+                    Extension(auth),
+                    Json(UploadBlobRequest {
+                        mime_type: "text/plain".to_owned(),
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(text),
+                        filename: Some("notes.txt".to_owned()),
+                    }),
+                )
+                .await
+                .unwrap();
+                body
+            }
+        };
+        let delete = |auth: &AuthContext, sha256: &str| {
+            delete_blob(
+                State(state.clone()),
+                Extension(auth.clone()),
+                Path(sha256.to_owned()),
+            )
+        };
+
+        // Another user's file is not found, and stays theirs.
+        let admins = upload(&admin, "the admin's").await;
+        let sha256 = admins["sha256"].as_str().unwrap().to_owned();
+        let path = blob_store::blob_path(dir.path(), &sha256).unwrap();
+        let refused = delete(&ben_auth, &sha256).await.unwrap_err();
+        assert_eq!(refused.status, StatusCode::NOT_FOUND);
+        assert!(path.exists());
+        assert!(state.db.user(ADMIN).holds_blob(&sha256).await.unwrap());
+
+        // The same content uploaded by both: each gives up their own hold, and
+        // the file goes with the last one.
+        let bens = upload(&ben_auth, "the admin's").await;
+        assert_eq!(bens["created"], true, "new to Ben, though on the host");
+        let Json(body) = delete(&ben_auth, &sha256).await.unwrap();
+        assert_eq!(body["deleted"], true);
+        assert!(path.exists(), "the admin still holds it");
+        assert!(state.db.user(ADMIN).holds_blob(&sha256).await.unwrap());
+        assert_eq!(
+            delete(&ben_auth, &sha256).await.unwrap_err().status,
+            StatusCode::NOT_FOUND
+        );
+        let Json(body) = delete(&admin, &sha256).await.unwrap();
+        assert_eq!(body["deleted"], true);
+        assert!(!path.exists());
+
+        // A file the host made that nobody holds yet is not the uploader's to
+        // discard: whatever made it may still name it.
+        let made = blob_store::store_bytes(dir.path(), b"made by a tool", "text/plain", None)
+            .await
+            .unwrap();
+        let found = upload(&ben_auth, "made by a tool").await;
+        assert_eq!(found["sha256"], made.sha256);
+        assert_eq!(found["created"], false);
+
+        // A file in one user's saved chat survives the other discarding it,
+        // and that user's own delete keeps it.
+        let shared = upload(&admin, "shared").await;
+        let sha256 = shared["sha256"].as_str().unwrap().to_owned();
+        let path = blob_store::blob_path(dir.path(), &sha256).unwrap();
+        upload(&ben_auth, "shared").await;
+        let conversation = state
+            .db
+            .user(ADMIN)
+            .create_conversation("Chat")
+            .await
+            .unwrap();
+        let _saved = create_message(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path(conversation.id.clone()),
+            Json(
+                serde_json::from_value(json!({"parent_id": null, "role": "user", "content": [{
+                    "type": "brazier_blob",
+                    "brazier_blob": {"sha256": sha256, "mime_type": "text/plain", "name": "notes.txt"}
+                }]}))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        let Json(body) = delete(&ben_auth, &sha256).await.unwrap();
+        assert_eq!(body["deleted"], true);
+        let Json(body) = delete(&admin, &sha256).await.unwrap();
+        assert_eq!(body["deleted"], false);
+        assert!(path.exists());
+        assert!(state.db.user(ADMIN).holds_blob(&sha256).await.unwrap());
+        assert!(!state.db.user(&ben.id).holds_blob(&sha256).await.unwrap());
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+import { inlineText, type TextAttachment } from './local/documents.ts';
 import { isCertificateSha256, normalizeShareableOrigin, PAIRING_SCOPES, type PairingScope } from '../../../packages/pairing/src/invite.ts';
 import type {
   Bundle, ChatTemplate, DraftOptions, HostHardware, HostModel, HubFiles, HubModel, ModelSettings, ModelTrust, Recommendations,
@@ -47,7 +48,7 @@ export type DownloadJob = {
   total_bytes: number | null; error: string | null; label: string | null;
 };
 export type Model = {
-  id: string; name?: string; engine?: string; owned_by?: string; capabilities?: { output_modalities: string[] };
+  id: string; name?: string; engine?: string; owned_by?: string; capabilities?: { output_modalities: string[]; input_modalities?: string[]; audio_input?: string | null };
   /** What an installed video model can be given besides the prompt. Hosts before this field leave it out. */
   conditioning?: 'text' | 'init_image' | 'first_last_frame' | 'references' | null;
 };
@@ -67,7 +68,15 @@ export function reasoningOf(message: Pick<Message, 'metadata'>): string {
   const reasoning = message.metadata?.reasoning_content;
   return typeof reasoning === 'string' ? reasoning.trim() : '';
 }
-export type OpenAiMessage = { role: string; content: string; tool_calls?: unknown[]; tool_call_id?: string };
+/** `parts` is the message with its attachments, as a host reads it; a model on this device reads `content` only. */
+export type OpenAiMessage = { role: string; content: string; parts?: unknown[]; tool_calls?: unknown[]; tool_call_id?: string };
+/**
+ * A file sent with a message. A host keeps it under `sha256`; `created` says this upload put it there, so it
+ * is this app's to delete. A model on this device is given the file's `text` instead, and there is no `sha256`.
+ */
+export type Attachment = { id: string; name: string; type: string; sha256: string; created?: boolean; text?: TextAttachment };
+/** What the host and the chosen model can be sent besides text and documents. */
+export type AttachmentSupport = { image: boolean; audio: boolean; video: boolean };
 export type Tool = { name: string; title: string; description?: string; network: boolean; source?: string; server_name?: string };
 export type ToolCall = {
   call_id: string; name: string; arguments: string; output: string; is_error: boolean;
@@ -299,9 +308,42 @@ export function daemonClient(fetch: Request, credential: Credential) {
       return (await json<{ data: Message[] }>(messagesPath(id))).data;
     },
     createMessage,
-    async appendUserMessage(id: string, viewedBranch: readonly Message[], content: string) {
+    async appendUserMessage(id: string, viewedBranch: readonly Message[], content: unknown) {
       const user = await createMessage(id, { parent_id: viewedBranch.at(-1)?.id ?? null, role: 'user', content });
       return { user, history: [...viewedBranch, user] };
+    },
+    /** Stores a file on the host for a message to name. */
+    async uploadAttachment(file: { base64: string; mimeType: string; name: string }, signal?: AbortSignal): Promise<Attachment> {
+      const stored = await json<{ sha256?: unknown; mime_type?: unknown; created?: unknown }>('/api/v1/blobs', post({
+        mime_type: file.mimeType || 'application/octet-stream', data_base64: file.base64, filename: file.name,
+      }, signal));
+      if (typeof stored?.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(stored.sha256)) throw new DaemonError('The host did not keep the file.');
+      return {
+        id: `${stored.sha256}-${Date.now()}-${Math.random().toString(36).slice(2)}`, name: file.name, sha256: stored.sha256,
+        type: file.mimeType || (typeof stored.mime_type === 'string' ? stored.mime_type : 'application/octet-stream'),
+        ...(stored.created === true ? { created: true } : {}),
+      };
+    },
+    /** Deletes an uploaded file no saved message names. A host too old to delete uploads keeps it. */
+    async deleteAttachment(sha256: string): Promise<void> {
+      try {
+        await json(`/api/v1/blobs/${encodeURIComponent(sha256)}`, { method: 'DELETE' });
+      } catch (cause) {
+        if (!(cause instanceof DaemonError && (cause.status === 404 || cause.status === 405))) throw cause;
+      }
+    },
+    /** What `model` can be sent on this host, as the desktop app decides it. A host that cannot say takes documents only. */
+    async attachmentSupport(model: Model | undefined): Promise<AttachmentSupport> {
+      type Features = { video_preprocess?: boolean; audio_interfaces?: { batch_asr?: { available?: boolean } } };
+      const features = await json<{ features?: Features }>('/api/v1/capabilities').then((body): Features => body?.features ?? {}, (cause): Features => {
+        if (cause instanceof DaemonError && cause.status === 401) throw cause;
+        return {};
+      });
+      const image = !!model?.capabilities?.input_modalities?.includes('image');
+      return {
+        image, audio: !!features.audio_interfaces?.batch_asr?.available || model?.capabilities?.audio_input === 'native',
+        video: !!features.video_preprocess && image,
+      };
     },
     async tools(): Promise<Tool[]> {
       return (await json<{ data: Tool[] }>('/api/v1/tools')).data;
@@ -402,7 +444,7 @@ export function daemonClient(fetch: Request, credential: Credential) {
     ): Promise<string> {
       const response = await request(fetch, credential.origin, '/v1/chat/completions', {
         ...post({
-          model, messages, stream: true,
+          model, messages: messages.map(({ parts, ...message }) => parts ? { ...message, content: parts } : message), stream: true,
           ...(tools.length ? { builtin_tools: true, builtin_tool_names: tools } : {}),
           // The host offers the model save_memory and recall_memory, and runs them, when its memory is on.
           brazier_memory: turn ? { source_conversation_id: turn.conversation, source_message_id: turn.parent } : {},
@@ -441,12 +483,14 @@ export function messageText(content: unknown): string {
   return content.flatMap((part) => part?.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('\n');
 }
 
-export function chatBranch(messages: Message[]): Message[] {
-  const visible = messages.filter((message) => !['queued', 'cancelled', 'superseded'].includes(message.status ?? ''));
+const hiddenStatus = (message: Message) => ['queued', 'cancelled', 'superseded'].includes(message.status ?? '');
+
+/** The messages from the start of the conversation to `tip`; without one, to the newest message. */
+export function chatBranch(messages: Message[], tip?: string | null): Message[] {
   const byId = new Map(messages.map((message) => [message.id, message]));
   const branch: Message[] = [];
   const seen = new Set<string>();
-  let next = visible.at(-1);
+  let next = (tip ? byId.get(tip) : undefined) ?? messages.filter((message) => !hiddenStatus(message)).at(-1);
   while (next && !seen.has(next.id)) {
     seen.add(next.id);
     branch.push(next);
@@ -455,15 +499,107 @@ export function chatBranch(messages: Message[]): Message[] {
   return branch.reverse();
 }
 
+/** The newest message reached from `start` by following the newest reply at each step, as the desktop app does. */
+export function latestBranchTip(messages: readonly Message[], start: string): string {
+  const newest = new Map<string, string>();
+  for (const message of messages) if (message.parent_id && !hiddenStatus(message)) newest.set(message.parent_id, message.id);
+  const seen = new Set<string>();
+  let current = start;
+  while (!seen.has(current) && newest.has(current)) { seen.add(current); current = newest.get(current)!; }
+  return current;
+}
+
+/**
+ * The branch to show after the conversation was read again: the one being viewed, with whatever was added to its
+ * end. Without a viewed message, or once it is gone, the newest branch.
+ */
+export function viewedBranch(messages: Message[], viewed?: string | null): Message[] {
+  return viewed && messages.some(({ id }) => id === viewed) ? chatBranch(messages, latestBranchTip(messages, viewed)) : chatBranch(messages);
+}
+
+/** The alternatives to one message, oldest first, including the message itself. */
+export function branchSiblings(messages: readonly Message[], id: string): Message[] {
+  const message = messages.find((candidate) => candidate.id === id);
+  if (!message) return [];
+  return messages.filter((candidate) => candidate === message || (!hiddenStatus(candidate) && candidate.parent_id === message.parent_id &&
+    (message.parent_id !== null || candidate.role === message.role)));
+}
+
+const blobPart = (part: unknown) => (part as { type?: unknown })?.type === 'brazier_blob';
+/** A file read on this device: its text is in the message. */
+const filePart = (part: unknown): TextAttachment | null => {
+  const file = (part as { type?: unknown; brazier_text?: Partial<TextAttachment> })?.type === 'brazier_text'
+    ? (part as { brazier_text?: Partial<TextAttachment> }).brazier_text : null;
+  return typeof file?.name === 'string' && typeof file.text === 'string' ? {
+    name: file.name, text: file.text, mime_type: typeof file.mime_type === 'string' ? file.mime_type : 'text/plain',
+    lines: Number(file.lines) || file.text.split('\n').length, characters: Number(file.characters) || file.text.length,
+    truncated: file.truncated === true,
+  } : null;
+};
+const textPart = (part: unknown) => (part as { type?: unknown })?.type === 'text' && typeof (part as { text?: unknown }).text === 'string';
+// Media right after a tool result, in a user-role message, is the host handing it to the model, not something the user sent.
+const hostHandover = (branch: readonly Message[], index: number) =>
+  branch[index].role === 'user' && branch[index - 1]?.role === 'tool' && typeof branch[index].content !== 'string';
+/** Whether the message is text, or text and attached files: what this app can send again. */
+const resendable = (content: unknown) => typeof content === 'string' ||
+  (Array.isArray(content) && content.length > 0 && content.every((part) => textPart(part) || blobPart(part) || filePart(part)));
+
+/**
+ * Where a branch can be switched: each message the user sent, and the first message of each reply (a reply with
+ * tool rounds is several messages, switched as one). Keyed by the last message of the turn, under which the
+ * switch is shown.
+ */
+export function branchPoints(branch: readonly Message[]): Map<string, string> {
+  const points = new Map<string, string>();
+  let root: string | null = null;
+  let last: string | null = null;
+  branch.forEach((message, index) => {
+    if (message.role === 'user' && !hostHandover(branch, index)) {
+      if (root && last) points.set(last, root);
+      root = last = null;
+      points.set(message.id, message.id);
+      return;
+    }
+    root ??= message.id;
+    last = message.id;
+  });
+  if (root && last) points.set(last, root);
+  return points;
+}
+
+/** The content of a message the user sends: plain text, or text and files as the desktop app saves them. */
+export function userContent(text: string, attachments: readonly Attachment[] = []): string | object[] {
+  if (!attachments.length) return text;
+  return [
+    ...(text ? [{ type: 'text', text }] : []),
+    ...attachments.map(({ sha256, type, name, text: file }) => file ? { type: 'brazier_text', brazier_text: file }
+      : { type: 'brazier_blob', brazier_blob: { sha256, mime_type: type, name } }),
+  ];
+}
+
+/** The files sent with a message, for sending them again with an edit. */
+export function attachmentsOf(content: unknown): Attachment[] {
+  if (!Array.isArray(content)) return [];
+  return content.flatMap((part, index): Attachment[] => {
+    const file = filePart(part);
+    if (file) return [{ id: `text-${index}-${file.name}`, sha256: '', type: file.mime_type, name: file.name, text: file }];
+    const blob = blobPart(part) ? (part as { brazier_blob?: { sha256?: unknown; mime_type?: unknown; name?: unknown } }).brazier_blob : null;
+    if (typeof blob?.sha256 !== 'string' || typeof blob.mime_type !== 'string') return [];
+    const kind = blob.mime_type.split('/')[0];
+    return [{
+      id: `${blob.sha256}-${index}`, sha256: blob.sha256, type: blob.mime_type,
+      name: typeof blob.name === 'string' && blob.name ? blob.name : ['image', 'audio', 'video'].includes(kind) ? kind : 'attachment',
+    }];
+  });
+}
+
 /**
  * The conversation up to the user message the shown reply answers, for writing that reply again; null when
  * there is no reply to redo. The old reply stays saved as another branch, as on the desktop app.
  */
 export function regenerationPoint(branch: readonly Message[]): { user: Message; history: Message[] } | null {
-  // Media right after a tool result, in a user-role message, is the host handing it to the model, not something the user sent.
-  const at = branch.map(({ role, content }, index) =>
-    role === 'user' && !(branch[index - 1]?.role === 'tool' && typeof content !== 'string')).lastIndexOf(true);
-  if (at < 0 || at === branch.length - 1 || typeof branch[at].content !== 'string') return null;
+  const at = branch.map(({ role }, index) => role === 'user' && !hostHandover(branch, index)).lastIndexOf(true);
+  if (at < 0 || at === branch.length - 1 || !resendable(branch[at].content)) return null;
   return { user: branch[at], history: branch.slice(0, at + 1) };
 }
 
@@ -478,10 +614,14 @@ export function chatContext(messages: Message[]): OpenAiMessage[] {
     if (message.role === 'assistant' && message.tool_calls?.length) {
       return [{ role: 'assistant', content: wireContent(message.content), tool_calls: message.tool_calls }];
     }
-    const content = messageText(message.content);
-    return content.trim() && ['system', 'user', 'assistant'].includes(message.role)
-      ? [{ role: message.role, content }]
-      : [];
+    if (!['system', 'user', 'assistant'].includes(message.role)) return [];
+    // A file read on this device is given to the model as its text, after what the user wrote.
+    const read = message.role === 'user' && Array.isArray(message.content) ? message.content.flatMap((part) => filePart(part) ?? []) : [];
+    const content = [messageText(message.content), ...read.map(inlineText)].filter(Boolean).join('\n\n');
+    // Files the user attached go to a host as it saved them; it reads them for the model.
+    const files = message.role === 'user' && Array.isArray(message.content) ? message.content.filter(blobPart) : [];
+    if (files.length) return [{ role: 'user', content, parts: [...(content.trim() ? [{ type: 'text', text: content }] : []), ...files] }];
+    return content.trim() ? [{ role: message.role, content }] : [];
   });
 }
 
