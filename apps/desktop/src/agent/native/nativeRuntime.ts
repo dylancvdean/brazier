@@ -806,9 +806,9 @@ export class NativeAgentSession implements AgentSession {
    * reader saw it, so it stays in the transcript, marked with why it ends.
    */
   private savePartialReply(run: ActiveRun, reason: string): void {
-    const text = run.liveText?.trim()
+    const text = run.liveText
     run.liveText = undefined
-    if (!text) return
+    if (!text?.trim()) return
     run.partialSaved = true
     this.commitMessage(
       { role: 'assistant', text, timestamp: new Date().toISOString(), error: reason },
