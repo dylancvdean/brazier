@@ -12,7 +12,8 @@ import { networkInterfaces } from 'node:os'
 import type { TLSSocket } from 'node:tls'
 import { dirname } from 'node:path'
 
-import { normalizeShareableOrigin } from '../../../../packages/pairing/src/invite'
+import { isCertificateSha256, normalizeShareableOrigin } from '../../../../packages/pairing/src/invite'
+import { certificateFetch, UNTRUSTED_CERTIFICATE } from '../agent/certificateFetch'
 import { isRendererDevelopmentOrigin } from './rendererTrust'
 
 export const LOCAL_CONNECTION_PROFILE_ID = 'local'
@@ -38,6 +39,8 @@ export type RemoteConnectionProfile = {
   daemonInstanceId?: string
   /** Agent sessions and tools run on this computer; only inference is remote. */
   agentOnThisComputer?: boolean
+  /** SHA-256 of the host's own HTTPS certificate, from the invite that paired it. */
+  certificateSha256?: string
 }
 
 /** Which machine runs agent sessions and their tools. */
@@ -53,7 +56,8 @@ export type AgentExecutionState = {
 export type AgentWorkerConnection = {
   address: string
   apiKey: string | null
-  inference?: { address: string; apiKey: string | null }
+  certificateSha256?: string
+  inference?: { address: string; apiKey: string | null; certificateSha256?: string }
 }
 
 export type ConnectionProfile = LocalConnectionProfile | RemoteConnectionProfile
@@ -92,6 +96,8 @@ export type PairingClaimInput = {
   pairingId: string
   code: string
   expectedDaemonInstanceId?: string
+  /** The certificate the invite says the host serves. */
+  certificateSha256?: string
 }
 
 export type PairingPreview = {
@@ -215,6 +221,8 @@ export type DaemonConnection = {
   api_key: string | null
   profile: ConnectionProfileSummary
   daemon: DaemonInfo
+  /** SHA-256 of the host's own HTTPS certificate, when its invite carried one. */
+  certificate_sha256?: string
 }
 
 export type ConnectionTestResult = Pick<DaemonConnection, 'profile' | 'daemon'>
@@ -342,7 +350,11 @@ function normalizeApiKey(value: unknown): string | null {
 }
 
 function normalizeRemoteProfile(
-  input: RemoteConnectionProfileInput & { daemonInstanceId?: string; agentOnThisComputer?: boolean },
+  input: RemoteConnectionProfileInput & {
+    daemonInstanceId?: string
+    agentOnThisComputer?: boolean
+    certificateSha256?: string
+  },
   makeId: () => string
 ): RemoteConnectionProfile {
   const id = input.id === undefined ? makeId() : input.id
@@ -362,7 +374,10 @@ function normalizeRemoteProfile(
     baseUrl,
     apiKey,
     ...(input.daemonInstanceId ? { daemonInstanceId: input.daemonInstanceId } : {}),
-    ...(input.agentOnThisComputer ? { agentOnThisComputer: true } : {})
+    ...(input.agentOnThisComputer ? { agentOnThisComputer: true } : {}),
+    ...(baseUrl.startsWith('https:') && isCertificateSha256(input.certificateSha256)
+      ? { certificateSha256: input.certificateSha256 }
+      : {})
   }
 }
 
@@ -404,7 +419,10 @@ function parseStoredRemote(
           daemonInstanceId: typeof candidate.daemonInstanceId === 'string'
             ? candidate.daemonInstanceId
             : undefined,
-          agentOnThisComputer: candidate.agentOnThisComputer === true
+          agentOnThisComputer: candidate.agentOnThisComputer === true,
+          certificateSha256: typeof candidate.certificateSha256 === 'string'
+            ? candidate.certificateSha256
+            : undefined
         },
         randomUUID
       ),
@@ -467,6 +485,7 @@ function writeStoredProfiles(
       baseUrl: profile.baseUrl,
       daemonInstanceId: profile.daemonInstanceId,
       ...(profile.agentOnThisComputer ? { agentOnThisComputer: true } : {}),
+      ...(profile.certificateSha256 ? { certificateSha256: profile.certificateSha256 } : {}),
       ...(profile.apiKey
         ? credentialCodec
           ? { encryptedApiKey: credentialCodec.encrypt(profile.apiKey) }
@@ -528,7 +547,11 @@ export class ConnectionProfileStore {
   }
 
   upsert(
-    input: RemoteConnectionProfileInput & { daemonInstanceId?: string; agentOnThisComputer?: boolean }
+    input: RemoteConnectionProfileInput & {
+      daemonInstanceId?: string
+      agentOnThisComputer?: boolean
+      certificateSha256?: string
+    }
   ): RemoteConnectionProfile {
     if (!this.remoteWritesAllowed) {
       throw new Error('Remote credentials cannot be saved while secure storage is unavailable.')
@@ -651,18 +674,36 @@ function pairedClient(value: unknown): PairedClient | null {
   }
 }
 
+type PairingRequestOptions = {
+  fetch?: typeof fetch
+  timeoutMs?: number
+  expectedDaemonInstanceId?: string
+  /** The certificate the invite says the host serves; accepted besides a trusted one. */
+  certificateSha256?: string
+}
+
+/**
+ * The fetch for one host: the platform's, or one that also accepts exactly the
+ * host's own certificate when an invite named it.
+ */
+export function fetchFor(address: string, certificateSha256: string | undefined): typeof fetch {
+  return certificateSha256 && isCertificateSha256(certificateSha256) && address.startsWith('https:')
+    ? certificateFetch(certificateSha256)
+    : fetch
+}
+
 /** Claim a one-time pairing without sending an owner bearer to the prospective host. */
 async function requestPairing(
   baseUrl: string,
   pairingId: string,
   code: string,
   action: 'preview' | 'claim',
-  options: { fetch?: typeof fetch; timeoutMs?: number; expectedDaemonInstanceId?: string } = {}
+  options: PairingRequestOptions = {}
 ): Promise<Record<string, unknown> | null> {
   const address = normalizePairingDaemonBaseUrl(baseUrl)
   const id = cleanPairingSecret(pairingId, 'Pairing id')
   const pairingCode = cleanPairingSecret(code, 'Pairing code')
-  const fetch_ = options.fetch ?? fetch
+  const fetch_ = options.fetch ?? fetchFor(address, options.certificateSha256)
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS)
   try {
@@ -678,7 +719,10 @@ async function requestPairing(
     } catch (cause) {
       if (controller.signal.aborted) throw new Error('The pairing request timed out.')
       const transportCode = (cause as { cause?: { code?: string } })?.cause?.code
-      if (transportCode && /CERT|TLS|SSL/.test(transportCode)) {
+      if (
+        (transportCode && /CERT|TLS|SSL/.test(transportCode)) ||
+        (cause instanceof Error && cause.message.startsWith(UNTRUSTED_CERTIFICATE))
+      ) {
         throw new Error('Could not verify the host’s HTTPS certificate. Use an HTTPS address with a certificate this device trusts.')
       }
       throw new Error(
@@ -706,7 +750,7 @@ export async function claimPairingCredential(
   baseUrl: string,
   pairingId: string,
   code: string,
-  options: { fetch?: typeof fetch; timeoutMs?: number; expectedDaemonInstanceId?: string } = {}
+  options: PairingRequestOptions = {}
 ): Promise<{ client: PairedClient; apiKey: string }> {
   const value = await requestPairing(baseUrl, pairingId, code, 'claim', options)
   const client = pairedClient(value?.client)
@@ -720,9 +764,10 @@ export async function claimPairingCredential(
 export async function previewPairing(
   baseUrl: string,
   pairingId: string,
-  code: string
+  code: string,
+  options: PairingRequestOptions = {}
 ): Promise<PairingPreview> {
-  const value = await requestPairing(baseUrl, pairingId, code, 'preview')
+  const value = await requestPairing(baseUrl, pairingId, code, 'preview', options)
   const pairing = value?.pairing as PairingPreview['pairing'] | undefined
   const daemon = value?.daemon as PairingPreview['daemon'] | undefined
   if (pairing?.id !== pairingId.trim() || typeof pairing.client_name !== 'string' ||
@@ -833,7 +878,7 @@ export function pinnedFetch(certificateSha256: string): { fetch: typeof fetch; p
           const tls = socket as TLSSocket
           const fingerprint = tls.getPeerCertificate().fingerprint256?.replace(/:/g, '').toLowerCase()
           if (fingerprint === certificateSha256) pinned = true
-          else if (!tls.authorized) request.destroy(new Error(`Untrusted HTTPS certificate: ${String(tls.authorizationError)}`))
+          else if (!tls.authorized) request.destroy(new Error(`${UNTRUSTED_CERTIFICATE}: ${String(tls.authorizationError)}`))
         })
       })
       request.on('error', reject)
@@ -1164,7 +1209,8 @@ export class ConnectionProfileManager {
     const issued = await claimPairingCredential(candidate.baseUrl, input.pairingId, input.code, {
       fetch: this.dependencies.fetch,
       timeoutMs: this.dependencies.handshakeTimeoutMs,
-      expectedDaemonInstanceId: input.expectedDaemonInstanceId
+      expectedDaemonInstanceId: input.expectedDaemonInstanceId,
+      certificateSha256: input.certificateSha256
     })
     // Persist before the authenticated handshake: the server returns this key
     // once, so a transient handshake failure must not discard the credential.
@@ -1174,7 +1220,9 @@ export class ConnectionProfileManager {
         ...candidate,
         apiKey: issued.apiKey,
         daemonInstanceId: input.expectedDaemonInstanceId,
-        agentOnThisComputer: this.existingAgentPreference(candidate.id)
+        agentOnThisComputer: this.existingAgentPreference(candidate.id),
+        // The certificate belongs to this pairing: a new invite replaces it.
+        certificateSha256: input.certificateSha256
       })
     } catch {
       throw new Error('Invite claimed, but the credential was not saved. Check secure storage and available disk space. Ask the host to revoke the newly paired client and create a fresh invite.')
@@ -1187,7 +1235,8 @@ export class ConnectionProfileManager {
       address: profile.baseUrl,
       api_key: issued.apiKey,
       profile: summarizeConnectionProfile(profile),
-      daemon
+      daemon,
+      ...(profile.certificateSha256 ? { certificate_sha256: profile.certificateSha256 } : {})
     }
     if (
       generation === this.switchGeneration &&
@@ -1331,14 +1380,15 @@ export class ConnectionProfileManager {
       ready = await this.connection()
       profile = this.store.current()
     }
+    const certificate = ready.certificate_sha256 ? { certificateSha256: ready.certificate_sha256 } : {}
     if (profile.kind !== 'remote' || !profile.agentOnThisComputer || ready.profile.id !== profile.id) {
-      return { address: ready.address, apiKey: ready.api_key, execution: 'host' }
+      return { address: ready.address, apiKey: ready.api_key, ...certificate, execution: 'host' }
     }
     const local = await this.resolve(this.store.get(LOCAL_CONNECTION_PROFILE_ID)!)
     return {
       address: local.address,
       apiKey: local.api_key,
-      inference: { address: ready.address, apiKey: ready.api_key },
+      inference: { address: ready.address, apiKey: ready.api_key, ...certificate },
       execution: 'local'
     }
   }
@@ -1382,6 +1432,17 @@ export class ConnectionProfileManager {
       this.shutdownPromise = Promise.reject(error)
     }
     return this.shutdownPromise
+  }
+
+  /**
+   * Whether the renderer may accept a certificate Chromium does not trust: only
+   * the selected remote's own, as named by the invite that paired it.
+   */
+  trustsCertificate(hostname: string, certificateSha256: string): boolean {
+    const profile = this.store.current()
+    return profile.kind === 'remote' &&
+      profile.certificateSha256 === certificateSha256 &&
+      new URL(profile.baseUrl).hostname.replace(/^\[|\]$/g, '') === hostname.replace(/^\[|\]$/g, '')
   }
 
   /** Main-process network guard for renderer-direct fetch/WebSocket traffic. */
@@ -1487,7 +1548,7 @@ export class ConnectionProfileManager {
 
     const address = normalizeDaemonBaseUrl(profile.baseUrl)
     const daemon = await fetchDaemonInfo(address, profile.apiKey, {
-      fetch: this.dependencies.fetch,
+      fetch: this.dependencies.fetch ?? fetchFor(address, profile.certificateSha256),
       timeoutMs: this.dependencies.handshakeTimeoutMs
     })
     if (profile.daemonInstanceId && daemon.daemon?.instance_id !== profile.daemonInstanceId) {
@@ -1497,7 +1558,8 @@ export class ConnectionProfileManager {
       address,
       api_key: profile.apiKey,
       profile: summarizeConnectionProfile(profile),
-      daemon
+      daemon,
+      ...(profile.certificateSha256 ? { certificate_sha256: profile.certificateSha256 } : {})
     }
   }
 
@@ -1515,7 +1577,10 @@ export class ConnectionProfileManager {
         daemonInstanceId: existing?.kind === 'remote' && normalizeDaemonBaseUrl(input.baseUrl) === existing.baseUrl
           ? existing.daemonInstanceId
           : undefined,
-        agentOnThisComputer: existing?.kind === 'remote' && existing.agentOnThisComputer === true
+        agentOnThisComputer: existing?.kind === 'remote' && existing.agentOnThisComputer === true,
+        certificateSha256: existing?.kind === 'remote' && normalizeDaemonBaseUrl(input.baseUrl) === existing.baseUrl
+          ? existing.certificateSha256
+          : undefined
       },
       randomUUID
     )

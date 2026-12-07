@@ -17,8 +17,10 @@ import type {
 export type WorkerConnection = {
   address: string
   apiKey: string | null
+  /** SHA-256 of the daemon's own HTTPS certificate, when its invite carried one. */
+  certificateSha256?: string
   /** The daemon serving the model when sessions and tools run elsewhere. */
-  inference?: { address: string; apiKey: string | null }
+  inference?: { address: string; apiKey: string | null; certificateSha256?: string }
 }
 
 export type WorkerCommand =
