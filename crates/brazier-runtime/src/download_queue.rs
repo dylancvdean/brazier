@@ -236,7 +236,6 @@ async fn run_one(
     // A job paused or cancelled while it waited in line and then resumed is
     // in the queue twice. The entry that arrives while the other is at work
     // must not start a second transfer into the same partial file.
-    let mut seen_stopped = false;
     let cancel = loop {
         let Some(cancel) = active.register_if_idle(&work.job_id) else {
             return false;
@@ -246,13 +245,11 @@ async fn run_one(
         match status {
             Ok(job) if matches!(job.status.as_str(), "pending" | "downloading") => break cancel,
             Ok(_) => {
-                active.finish_if_matches(&work.job_id, &cancel);
                 // A resume that landed after the read above had its own entry
-                // refused while this one was registered, so look once more.
-                if seen_stopped {
+                // refused while this one was registered, so look again.
+                if !active.finish_if_matches(&work.job_id, &cancel) {
                     return false;
                 }
-                seen_stopped = true;
             }
             Err(error) => {
                 tracing::error!(

@@ -72,6 +72,8 @@ impl StopFlag {
 
 struct Entry {
     flag: Arc<StopFlag>,
+    /// Another queue entry for the job was turned away while this one held it.
+    refused: bool,
 }
 
 #[derive(Default)]
@@ -89,7 +91,13 @@ impl ActiveDownloads {
         self.jobs
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .insert(job_id.to_owned(), Entry { flag: flag.clone() });
+            .insert(
+                job_id.to_owned(),
+                Entry {
+                    flag: flag.clone(),
+                    refused: false,
+                },
+            );
         flag
     }
 
@@ -99,11 +107,18 @@ impl ActiveDownloads {
             .jobs
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if jobs.contains_key(job_id) {
+        if let Some(entry) = jobs.get_mut(job_id) {
+            entry.refused = true;
             return None;
         }
         let flag = Arc::new(StopFlag::default());
-        jobs.insert(job_id.to_owned(), Entry { flag: flag.clone() });
+        jobs.insert(
+            job_id.to_owned(),
+            Entry {
+                flag: flag.clone(),
+                refused: false,
+            },
+        );
         Some(flag)
     }
 
@@ -150,7 +165,8 @@ impl ActiveDownloads {
 
     /// Remove `job_id` only if the registered entry is still this worker's flag,
     /// preventing a stopping worker from removing a newer resumed worker's flag.
-    pub fn finish_if_matches(&self, job_id: &str, flag: &Arc<StopFlag>) {
+    /// Returns whether another entry for the job was refused meanwhile.
+    pub fn finish_if_matches(&self, job_id: &str, flag: &Arc<StopFlag>) -> bool {
         let mut jobs = self
             .jobs
             .lock()
@@ -159,8 +175,9 @@ impl ActiveDownloads {
             .get(job_id)
             .is_some_and(|entry| Arc::ptr_eq(&entry.flag, flag))
         {
-            jobs.remove(job_id);
+            return jobs.remove(job_id).is_some_and(|entry| entry.refused);
         }
+        false
     }
 }
 
@@ -201,11 +218,16 @@ mod tests {
         let active = ActiveDownloads::new();
         let flag = active.register_if_idle("job-1").expect("first worker");
         assert!(active.register_if_idle("job-1").is_none());
+        let unrefused = active.register_if_idle("job-2").expect("another job");
+        assert!(!active.finish_if_matches("job-2", &unrefused));
 
         assert!(active.stop("job-1", StopReason::Pause));
         assert_eq!(flag.reason(), Some(StopReason::Pause));
 
-        active.finish_if_matches("job-1", &flag);
+        assert!(
+            active.finish_if_matches("job-1", &flag),
+            "the worker learns an entry was turned away"
+        );
         assert!(active.register_if_idle("job-1").is_some());
     }
 
