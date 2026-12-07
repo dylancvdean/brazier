@@ -97,7 +97,20 @@ pub struct MediaContext<'a> {
 
 pub type ProgressFn = Box<dyn Fn(String, String) + Send + Sync>;
 
+/// What stands in for earlier media the selected model cannot be given.
+fn left_out_notice(kind: &str, name: &str) -> Value {
+    json!({
+        "type": "text",
+        "text": format!("[Attached {kind} {name} is not shown: the selected model cannot read it.]")
+    })
+}
+
 /// Rewrite `brazier_blob` parts into engine-ready OpenAI content parts.
+///
+/// Media in the message being answered must be readable by the selected model,
+/// or the turn fails with the reason. Media in earlier messages that it cannot
+/// read is left out with a note instead: the conversation keeps it, so a model
+/// that can read it gets it again.
 pub async fn prepare_messages(
     ctx: &MediaContext<'_>,
     messages: &mut [OpenAiMessage],
@@ -109,7 +122,14 @@ pub async fn prepare_messages(
         }
     };
 
-    for message in messages.iter_mut() {
+    let vision = ctx
+        .model_caps
+        .input_modalities
+        .iter()
+        .any(|modality| modality == "image");
+    let latest_user = messages.iter().rposition(|message| message.role == "user");
+    for (index, message) in messages.iter_mut().enumerate() {
+        let earlier = latest_user.is_some_and(|latest| index < latest);
         let Value::Array(parts) = &message.content else {
             continue;
         };
@@ -136,11 +156,12 @@ pub async fn prepare_messages(
                 .unwrap_or("attachment");
 
             if mime.starts_with("image/") {
+                if earlier && !vision {
+                    next_parts.push(left_out_notice("image", name));
+                    continue;
+                }
                 anyhow::ensure!(
-                    ctx.model_caps
-                        .input_modalities
-                        .iter()
-                        .any(|modality| modality == "image"),
+                    vision,
                     "Selected model does not support vision. Choose a model with an mmproj projector (llama.cpp) or an mlx-vlm snapshot."
                 );
                 emit("hydrate", &format!("Preparing image {name}…"));
@@ -162,22 +183,25 @@ pub async fn prepare_messages(
                         "type": "text",
                         "text": format!("[Transcript of {name}]\n{transcript}")
                     }));
+                } else if earlier {
+                    next_parts.push(left_out_notice("audio", name));
                 } else {
                     anyhow::bail!(
                         "No audio-attachment path is available. Either select a native-audio chat model (audio_input=native), or enable batch ASR by building whisper.cpp and downloading a Whisper model. Realtime Voice is separate: it uses a PersonaPlex runtime and model."
                     );
                 }
             } else if mime.starts_with("video/") {
+                if earlier && !(ctx.features.video_preprocess && vision) {
+                    next_parts.push(left_out_notice("video", name));
+                    continue;
+                }
                 anyhow::ensure!(
                     ctx.features.video_preprocess,
                     "{}",
                     ffmpeg_missing_message()
                 );
                 anyhow::ensure!(
-                    ctx.model_caps
-                        .input_modalities
-                        .iter()
-                        .any(|modality| modality == "image"),
+                    vision,
                     "Video attachments need a vision-capable chat model (llama.cpp + mmproj or mlx-vlm) so sampled frames can be understood."
                 );
                 emit("extract_frames", &format!("Sampling frames from {name}…"));
@@ -922,6 +946,79 @@ mod tests {
             "whisper.cpp refuses anything but 16 kHz mono PCM: {info:?}"
         );
         assert!((info.duration_seconds() - 1.0).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn earlier_media_the_model_cannot_read_is_left_out_and_current_media_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let stored =
+            blob_store::store_bytes(dir.path(), b"\x89PNG\r\n\x1a\nfake", "image/png", None)
+                .await
+                .unwrap();
+        let caps = ModelCapabilities::default();
+        let ctx = MediaContext {
+            data_dir: dir.path(),
+            model_caps: &caps,
+            features: PipelineFeatures {
+                asr: false,
+                video_preprocess: false,
+            },
+            whisper_binary: None,
+            whisper_model: None,
+            whisper_model_pref: None,
+            whisper_profile: None,
+        };
+        let media = |mime: &str, name: &str| {
+            json!({"type": "brazier_blob", "brazier_blob": {
+                "sha256": stored.sha256, "mime_type": mime, "name": name
+            }})
+        };
+        let message = |role: &str, content: Value| OpenAiMessage {
+            role: role.into(),
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        let mut messages = vec![
+            message(
+                "user",
+                json!([
+                    {"type": "text", "text": "what is this?"},
+                    media("image/png", "x.png"),
+                    media("audio/wav", "a.wav"),
+                    media("video/mp4", "v.mp4")
+                ]),
+            ),
+            message("assistant", json!("a picture")),
+            message("user", json!("and in one word?")),
+        ];
+        prepare_messages(&ctx, &mut messages, None).await.unwrap();
+        let texts: Vec<&str> = messages[0]
+            .content
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| {
+                assert_eq!(part["type"], "text");
+                part["text"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "what is this?",
+                "[Attached image x.png is not shown: the selected model cannot read it.]",
+                "[Attached audio a.wav is not shown: the selected model cannot read it.]",
+                "[Attached video v.mp4 is not shown: the selected model cannot read it.]",
+            ]
+        );
+
+        let mut current = vec![message("user", json!([media("image/png", "x.png")]))];
+        let error = prepare_messages(&ctx, &mut current, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("does not support vision"));
     }
 
     #[tokio::test]

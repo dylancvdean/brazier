@@ -325,6 +325,73 @@ impl Database {
         Ok(true)
     }
 
+    /// Give up a user's hold on a blob they no longer want, such as a file
+    /// attached to a chat that was never saved. Their hold stays while one of
+    /// their saved messages names the blob. The blob's record goes with the
+    /// last hold on it, and then its file can go too.
+    pub(crate) async fn release_blob(
+        &self,
+        user_id: &str,
+        sha256: &str,
+    ) -> anyhow::Result<ReleasedBlob> {
+        blob_store::validate_sha256(sha256)?;
+        let sha256 = &sha256.to_ascii_lowercase();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let held: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM attachment_owners WHERE user_id = ? AND sha256 = ?)",
+        )
+        .bind(user_id)
+        .bind(sha256)
+        .fetch_one(&mut *tx)
+        .await?;
+        if held == 0 {
+            return Ok(ReleasedBlob::NotHeld);
+        }
+        let saved: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM message_attachments                 JOIN messages ON messages.id = message_attachments.message_id                 JOIN conversations ON conversations.id = messages.conversation_id                 WHERE message_attachments.sha256 = ? AND conversations.user_id = ?)",
+        )
+        .bind(sha256)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if saved != 0 {
+            return Ok(ReleasedBlob::Kept);
+        }
+        sqlx::query("DELETE FROM attachment_owners WHERE user_id = ? AND sha256 = ?")
+            .bind(user_id)
+            .bind(sha256)
+            .execute(&mut *tx)
+            .await?;
+        let still_used: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM attachment_owners WHERE sha256 = ?1) \
+                OR EXISTS(SELECT 1 FROM message_attachments WHERE sha256 = ?1)",
+        )
+        .bind(sha256)
+        .fetch_one(&mut *tx)
+        .await?;
+        if still_used == 0 {
+            sqlx::query("DELETE FROM attachments WHERE sha256 = ?")
+                .bind(sha256)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(ReleasedBlob::Released {
+            orphaned: still_used == 0,
+        })
+    }
+
+    /// Whether a user holds a blob, without taking one nobody holds.
+    pub(crate) async fn holds_blob(&self, user_id: &str, sha256: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM attachment_owners WHERE user_id = ? AND sha256 = ?)",
+        )
+        .bind(user_id)
+        .bind(sha256.to_ascii_lowercase())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub(crate) async fn claim_blobs(&self, user_id: &str, blobs: &[String]) -> anyhow::Result<()> {
         for sha256 in blobs {
             anyhow::ensure!(
@@ -348,6 +415,17 @@ impl Database {
     pub fn user<'a>(&'a self, user_id: &'a str) -> UserStore<'a> {
         UserStore { db: self, user_id }
     }
+}
+
+/// What became of a user's hold on a blob they asked to give up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleasedBlob {
+    /// The user does not hold it.
+    NotHeld,
+    /// One of the user's saved messages names it, so the hold stays.
+    Kept,
+    /// The hold is gone. `orphaned` when nothing else refers to the blob.
+    Released { orphaned: bool },
 }
 
 /// The private data of one user. Every id is checked against that user first.
@@ -529,6 +607,16 @@ impl UserStore<'_> {
     /// made it for them.
     pub async fn grant_blob(&self, sha256: &str) -> anyhow::Result<()> {
         self.db.grant_blob(self.user_id, sha256).await
+    }
+
+    /// See [`Database::release_blob`].
+    pub async fn release_blob(&self, sha256: &str) -> anyhow::Result<ReleasedBlob> {
+        self.db.release_blob(self.user_id, sha256).await
+    }
+
+    /// See [`Database::holds_blob`].
+    pub async fn holds_blob(&self, sha256: &str) -> anyhow::Result<bool> {
+        self.db.holds_blob(self.user_id, sha256).await
     }
 
     /// See [`Database::claim_blob`].

@@ -225,12 +225,6 @@ code {
   background: #0a0a0a;
 }
 
-.conversation-menu-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 4;
-}
-
 .conversation-menu p {
   max-width: 180px;
   margin: 4px 8px 6px;
@@ -2107,6 +2101,29 @@ code {
   margin-right: 7px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+.edit-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 7px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.edit-notice button {
+  padding: 3px 9px;
+  border: 1px solid #343434;
+  border-radius: 6px;
+  color: #d0d0d0;
+  font-size: 12px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.edit-notice button:hover:not(:disabled) {
+  background: #242424;
 }
 
 .attachment-tray,
@@ -9054,4 +9071,45 @@ input[type='range']:focus-visible {
   white-space: normal;
   font-size: 12px;
   line-height: 1.45;
+}
+
+/* Host users (Manage → Connections) and who this device is on a remote. */
+.location-pill-user {
+  flex: none;
+  max-width: 120px;
+  overflow: hidden;
+  padding-left: 7px;
+  border-left: 1px solid #3a3a3a;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.generation-activity.queue-wait .generation-activity-head {
+  flex-wrap: wrap;
+}
+
+.host-user-add,
+.host-user-rename {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.host-user-add {
+  margin-top: 10px;
+}
+
+.host-user-add input,
+.host-user-rename input {
+  flex: 1;
+  min-width: 0;
+  max-width: 320px;
+}
+
+.host-user-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
 }

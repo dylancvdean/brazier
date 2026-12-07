@@ -4,15 +4,22 @@ import {
   ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
 } from 'react-native';
 import {
-  chatBranch, chatContext, DaemonError, messageText, reasoningOf, regenerationPoint, toolCallsOf, turnPath, waitingForTurn,
-  type Conversation, type Credential, type Message, type Model, type Tool, type ToolCall, type TranscriptMessage,
+  attachmentsOf, branchPoints, branchSiblings, chatBranch, chatContext, DaemonError, latestBranchTip, messageText, reasoningOf,
+  regenerationPoint, toolCallsOf, turnPath, userContent, viewedBranch, waitingForTurn,
+  type Attachment, type AttachmentSupport, type Conversation, type Credential, type Message, type Model, type Tool, type ToolCall,
+  type TranscriptMessage,
 } from './api.ts';
+import { acceptAttachments, attachmentGlyph } from './attachments.ts';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
 import { Conversations } from './Conversations.tsx';
 import type { ChatBackend } from './local/engine.ts';
+import type { NewMessage } from './local/conversations.ts';
+import { extractText } from './local/documents.ts';
 import { Markdown } from './Markdown.tsx';
 import { generatedMediaMessage, mediaByMessage, toolCallMedia } from './media.ts';
+import { forgetBlobFile } from './blobFiles.ts';
 import { MediaList } from './Media.tsx';
+import { pickFiles, pickLibraryMedia, type PickedFile } from './photos.ts';
 import { useTheme } from './theme.ts';
 import { Action, barTextScale, Busy, dragDismiss, ErrorText, errorText, IconButton, KeyboardScreen, Queued, Sheet, useStyles } from './ui.tsx';
 
@@ -47,6 +54,37 @@ function Reasoning({ text, live = false }: { text: string; live?: boolean }) {
   </Pressable>;
 }
 
+/** A message waiting to be sent, with the files attached to it. */
+type Outgoing = { text: string; attachments: Attachment[] };
+const outgoingLabel = ({ text, attachments }: Outgoing) =>
+  [text, attachments.map(({ name }) => `📎 ${name}`).join(', ')].filter(Boolean).join('\n');
+
+/** An incognito chat is kept in this screen's memory only: no conversation is made for it, here or on a host. */
+const INCOGNITO: Conversation = { id: 'incognito', title: 'Incognito chat' };
+const noAttachments: AttachmentSupport = { image: false, audio: false, video: false };
+
+/** Steps through the alternatives to a message: other replies to the same message, or other edits of it. */
+function BranchSwitch({ messages, id, disabled, onSelect }: {
+  messages: readonly Message[]; id: string; disabled: boolean; onSelect: (id: string) => void;
+}) {
+  const styles = useStyles();
+  const siblings = branchSiblings(messages, id);
+  const index = siblings.findIndex((message) => message.id === id);
+  if (siblings.length < 2 || index < 0) return null;
+  const step = (glyph: string, label: string, to: number) => {
+    const off = disabled || to < 0 || to >= siblings.length;
+    return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled: off }} disabled={off}
+      hitSlop={10} style={[{ paddingHorizontal: 6 }, off && styles.disabled]} onPress={() => onSelect(siblings[to].id)}>
+      <Text style={[styles.listMeta, { fontSize: 18 }]}>{glyph}</Text>
+    </Pressable>;
+  };
+  return <View accessibilityLabel={`Branch ${index + 1} of ${siblings.length}`} style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+    {step('‹', 'Previous branch', index - 1)}
+    <Text style={styles.listMeta}>{index + 1}/{siblings.length}</Text>
+    {step('›', 'Next branch', index + 1)}
+  </View>;
+}
+
 /**
  * `backend` is a paired host or this device. With `onOpenModels` set the chat is on this device: its tools
  * run on the phone, and the host-only entry point (Agent) is not shown.
@@ -70,7 +108,44 @@ export function Chat({
   const [showModels, setShowModels] = useState(false);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [selected, setSelected] = useState<Conversation | null>(null);
+  // The branch on screen, and every message known of the conversation: the other branches are found in it.
   const [messages, setMessages] = useState<Message[]>([]);
+  const [tree, setTree] = useState<Message[]>([]);
+  const shown = useRef<Message[]>([]);
+  /** Shows `branch`. With `all`, the conversation as it was just read; otherwise the branch is added to what is known. */
+  const show = (branch: Message[], all?: Message[]) => {
+    shown.current = branch;
+    setMessages(branch);
+    setTree((known) => {
+      if (all) return all;
+      const ids = new Set(known.map(({ id }) => id));
+      const added = branch.filter(({ id }) => !ids.has(id));
+      return added.length ? [...known, ...added] : known;
+    });
+  };
+  const incognito = selected?.id === INCOGNITO.id;
+  const ephemeral = useRef(0);
+  // Files sent with the next message. They are on the host as soon as they are chosen.
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [support, setSupport] = useState(noAttachments);
+  // Files sent to the host for the incognito chat, and whether that put them there. They go when the chat is discarded.
+  const privateFiles = useRef(new Map<string, boolean>());
+  // Counts incognito chats thrown away, so a file still on its way to the host knows its chat is gone.
+  const privateChat = useRef(0);
+  const forgetPrivateFiles = () => {
+    for (const [sha256, created] of privateFiles.current) {
+      if (created) void api.deleteAttachment?.(sha256).catch(() => undefined);
+      // The copy this phone kept to show the file goes too.
+      if (credential) forgetBlobFile(credential, sha256);
+    }
+    privateFiles.current.clear();
+    privateChat.current += 1;
+  };
+  const [showAttach, setShowAttach] = useState(false);
+  const [attaching, setAttaching] = useState('');
+  // While a sent message is being edited the conversation is shown up to it. Cancel goes back to the branch
+  // shown `before`, and to what was in the composer.
+  const [editing, setEditing] = useState<{ before: Message[]; draft: string; attachments: Attachment[] } | null>(null);
   const [showDrawer, setShowDrawer] = useState(false);
   const [draft, setDraft] = useState('');
   const [streamed, setStreamed] = useState('');
@@ -89,14 +164,16 @@ export function Chat({
   const [checking, setChecking] = useState(false);
   const currentTurn = useRef<AbortController | null>(null);
   // Messages sent while something else is running; they go out in order, one turn each.
-  const [queued, setQueued] = useState<string[]>([]);
-  const queue = useRef<string[]>([]);
-  const setQueue = (next: string[]) => { queue.current = next; setQueued(next); };
-  /** Puts `first` and everything queued back in the composer, ahead of what is typed there. */
-  const unsend = (first: string[] = []) => {
+  const [queued, setQueued] = useState<Outgoing[]>([]);
+  const queue = useRef<Outgoing[]>([]);
+  const setQueue = (next: Outgoing[]) => { queue.current = next; setQueued(next); };
+  /** Puts `first` and everything queued back in the composer, ahead of what is typed and attached there. */
+  const unsend = (first: Outgoing[] = []) => {
     const unsent = [...first, ...queue.current];
     setQueue([]);
-    if (unsent.length) setDraft((current) => [...unsent, current].filter(Boolean).join('\n\n'));
+    if (!unsent.length) return;
+    setDraft((current) => [...unsent.map(({ text }) => text), current].filter(Boolean).join('\n\n'));
+    setAttachments((current) => [...unsent.flatMap((entry) => entry.attachments), ...current]);
   };
   // The conversation whose reply the host is writing and will save itself, with or without this app.
   const hostTurn = useRef<Conversation | null>(null);
@@ -109,7 +186,7 @@ export function Chat({
   const afterDismiss = useRef<(() => void) | null>(null);
   // On iOS a modal whose screen is hidden while it is still closing never finishes, and no modal opens after it.
   const leave = (open: () => void) => {
-    setShowDrawer(false); setShowModels(false);
+    setShowDrawer(false); setShowModels(false); setShowAttach(false);
     if (Platform.OS === 'ios') afterDismiss.current = open; else open();
   };
   const dismissed = () => { const open = afterDismiss.current; afterDismiss.current = null; open?.(); };
@@ -134,9 +211,10 @@ export function Chat({
       setTools(offered);
       setModels(available);
       setConversations(history);
-      if (selected && !history.some(({ id }) => id === selected.id)) {
+      if (selected && !incognito && !history.some(({ id }) => id === selected.id)) {
         setSelected(null);
-        setMessages([]);
+        setEditing(null);
+        show([], []);
       }
       if (model && !available.some(({ id }) => id === model)) setModel('');
     } catch (cause) {
@@ -148,7 +226,7 @@ export function Chat({
 
   useEffect(() => {
     void refresh();
-    return () => { mounted.current = false; currentTurn.current?.abort(); };
+    return () => { mounted.current = false; currentTurn.current?.abort(); forgetPrivateFiles(); };
   }, []);
 
   /**
@@ -156,7 +234,7 @@ export function Chat({
    * writing one and has nothing new.
    */
   async function follow(chat: Conversation, known: number): Promise<boolean> {
-    if (!api.turnActive) return false;
+    if (!api.turnActive || chat.id === INCOGNITO.id) return false;
     // Asked again when the host cannot be reached: this is often called just as the connection broke.
     setChecking(true);
     let active = await withReconnect({
@@ -170,7 +248,7 @@ export function Chat({
       setStatus('Still writing on the host…');
     }
     // The turn may be waiting behind another user's request rather than being written.
-    const queue = !active || !api.queue ? undefined : setInterval(() => {
+    const turnQueue = !active || !api.queue ? undefined : setInterval(() => {
       void api.queue!().then((state) => {
         if (hostTurn.current?.id !== chat.id) return;
         setStatus(state?.waiting_for_other_user ? waitingForTurn(hostName) : 'Still writing on the host…');
@@ -188,11 +266,13 @@ export function Chat({
         }
       }
       if (!mounted.current || shownChat.current?.id !== chat.id) return true;
-      const saved = chatBranch(await api.messages(chat.id));
-      setMessages(saved);
+      // The branch being viewed stays on screen: a reply to it is added to its end.
+      const all = await api.messages(chat.id);
+      const saved = viewedBranch(all, shown.current.at(-1)?.id);
+      show(saved, all);
       return saved.length > known;
     } finally {
-      clearInterval(queue);
+      clearInterval(turnQueue);
       if (hostTurn.current?.id === chat.id) {
         hostTurn.current = null;
         setStatus('');
@@ -218,7 +298,7 @@ export function Chat({
       }, () => undefined);
       return;
     }
-    if (local || !selected || busy || currentTurn.current) return;
+    if (local || !selected || incognito || editing || busy || currentTurn.current) return;
     void follow(selected, messages.length).catch(() => undefined);
   };
   useEffect(() => {
@@ -288,6 +368,18 @@ export function Chat({
     }
   }
 
+  /** Runs `proceed` once the incognito chat on screen, if any, may be thrown away. */
+  function discardThen(proceed: () => void) {
+    if (!incognito) return proceed();
+    // What was typed for the incognito chat goes with it, not into the chat opened next.
+    const discard = () => { setQueue([]); setDraft(''); setAttachments([]); forgetPrivateFiles(); proceed(); };
+    if (!messages.length) return discard();
+    Alert.alert('Discard this chat?', 'An incognito chat is not saved.', [
+      { text: 'Keep', style: 'cancel' },
+      { text: 'Discard', style: 'destructive', onPress: discard },
+    ], { cancelable: true });
+  }
+
   async function openConversation(conversation: Conversation) {
     // Queued messages were written for the chat being left: they are not sent to another one.
     unsend();
@@ -295,8 +387,10 @@ export function Chat({
     setBusy('Loading conversation…');
     setError('');
     try {
-      const saved = chatBranch(await api.messages(conversation.id));
-      setMessages(saved);
+      const all = await api.messages(conversation.id);
+      const saved = chatBranch(all);
+      setEditing(null);
+      show(saved, all);
       setSelected(conversation);
       shownChat.current = conversation;
       setBusy('');
@@ -309,18 +403,106 @@ export function Chat({
     }
   }
 
-  function newChat() {
-    setQueue([]); setSelected(null); setMessages([]); setDraft(''); setError(''); setShowDrawer(false);
+  function newChat(private_ = false) {
+    setQueue([]); setSelected(private_ ? INCOGNITO : null); shownChat.current = private_ ? INCOGNITO : null;
+    show([], []); setEditing(null); setDraft(''); setAttachments([]); setError(''); setShowDrawer(false);
   }
 
   function submit() {
     const prompt = draft.trim();
-    if (!prompt) return;
+    if ((!prompt && !attachments.length) || attaching) return;
+    const next = { text: prompt, attachments };
     setDraft('');
-    if (busy || currentTurn.current || !model) return setQueue([...queue.current, prompt]);
+    setAttachments([]);
+    if (busy || currentTurn.current || !model) return setQueue([...queue.current, next]);
     Keyboard.dismiss();
-    void send(prompt);
+    void send(next);
   }
+
+  useEffect(() => {
+    let current = true;
+    setSupport(noAttachments);
+    void api.attachmentSupport?.(models.find(({ id }) => id === model)).then((next) => { if (current) setSupport(next); }, () => undefined);
+    return () => { current = false; };
+  }, [model, models]);
+
+  /**
+   * Adds the files chosen with `pick` to the next message. They are sent to the host at once; on this device
+   * their text is read instead.
+   */
+  function attach(pick: () => Promise<PickedFile[]>) {
+    const run = async () => {
+      setError('');
+      const refused: string[] = [];
+      let picked: PickedFile[] = [];
+      try {
+        picked = await pick();
+        const privately = shownChat.current?.id === INCOGNITO.id ? privateChat.current : null;
+        const { accepted, error: unreadable } = local ? { accepted: picked, error: '' } : acceptAttachments(picked, support);
+        if (unreadable) refused.push(unreadable);
+        for (const [index, file] of accepted.entries()) {
+          if (!mounted.current) return;
+          if (local) {
+            setAttaching(`Reading ${file.name}…`);
+            try {
+              const text = extractText(file.name, file.mimeType, await file.bytes!());
+              setAttachments((current) => [...current, { id: `${Date.now()}-${index}-${file.name}`, name: file.name, type: file.mimeType, sha256: '', text }]);
+            } catch (cause) {
+              refused.push(errorText(cause));
+            }
+            continue;
+          }
+          setAttaching(accepted.length > 1 ? `Sending file ${index + 1} of ${accepted.length} to ${hostName}…` : `Sending ${file.name} to ${hostName}…`);
+          const stored = await api.uploadAttachment!({ base64: await file.read(), mimeType: file.mimeType, name: file.name });
+          if (privately !== null && privately !== privateChat.current) {
+            // The incognito chat this was for was left while it was on its way.
+            if (stored.created) void api.deleteAttachment?.(stored.sha256).catch(() => undefined);
+            return;
+          }
+          if (privately !== null) privateFiles.current.set(stored.sha256, !!stored.created || !!privateFiles.current.get(stored.sha256));
+          setAttachments((current) => [...current, stored]);
+        }
+        if (refused.length) setError(refused.join(' '));
+      } catch (cause) {
+        report(cause);
+      } finally {
+        for (const file of picked) file.discard?.();
+        setAttaching('');
+      }
+    };
+    // On iOS a picker asked for while the sheet is still closing never opens.
+    setShowAttach(false);
+    if (Platform.OS === 'ios') afterDismiss.current = () => void run(); else void run();
+  }
+
+  /** Puts a sent message back in the composer. Sending it makes a new branch beside the old one, as on the desktop app. */
+  function edit(message: Message) {
+    const at = messages.indexOf(message);
+    if (at < 0 || busy) return;
+    setEditing(editing ?? { before: messages, draft, attachments });
+    setDraft(messageText(message.content));
+    setAttachments(attachmentsOf(message.content));
+    setError('');
+    show(messages.slice(0, at));
+  }
+
+  function cancelEdit() {
+    if (!editing) return;
+    show(editing.before);
+    setEditing(null);
+    setDraft(editing.draft);
+    setAttachments(editing.attachments);
+  }
+
+  /** Saves a message of the chat, or for an incognito chat only keeps it on screen. */
+  const persist = (chat: Conversation, message: NewMessage): Promise<Message> => chat.id !== INCOGNITO.id
+    ? api.createMessage(chat.id, message)
+    : Promise.resolve({
+      id: `ephemeral-${ephemeral.current += 1}`, parent_id: message.parent_id, role: message.role, content: message.content,
+      ...(message.tool_calls?.length ? { tool_calls: message.tool_calls } : {}),
+      ...(message.tool_call_id ? { tool_call_id: message.tool_call_id } : {}),
+      ...(message.metadata ? { metadata: message.metadata } : {}),
+    });
 
   useEffect(() => {
     if (busy || currentTurn.current || !model || !queued.length) return;
@@ -332,8 +514,9 @@ export function Chat({
    * Sends `prompt`. Null answers the message already at the end of the conversation, which was sent but never
    * replied to; with `again` the shown reply is written anew from the message it answered.
    */
-  async function send(prompt: string | null, again?: { user: Message; history: Message[] }) {
+  async function send(outgoing: Outgoing | null, again?: { user: Message; history: Message[] }) {
     if (!model || busy || currentTurn.current) return;
+    const prompt = outgoing ? outgoing.text : null;
     if (prompt === null && (!selected || messages.at(-1)?.role !== 'user')) return;
     const turn = new AbortController();
     currentTurn.current = turn;
@@ -345,9 +528,9 @@ export function Chat({
     let answered = false;
     let opened = selected;
     let known = messages.length;
-    const shown = messages;
+    const before = messages;
     try {
-      const chat = opened = selected ?? await api.createConversation(prompt!);
+      const chat = opened = selected ?? await api.createConversation(prompt || outgoing?.attachments[0]?.name || 'New chat');
       if (!selected) {
         setSelected(chat);
         shownChat.current = chat;
@@ -357,21 +540,31 @@ export function Chat({
       // The reply may have been saved, or still be on its way, without this app having heard: a second answer
       // would put the first on a branch nobody sees.
       if (prompt === null && !local && await follow(chat, messages.length)) { answered = true; return; }
-      const { user, history } = again ?? (prompt === null ? { user: messages.at(-1)!, history: messages }
-        : await api.appendUserMessage(chat.id, selected ? messages : [], prompt));
+      const base = selected ? messages : [];
+      const content = userContent(prompt ?? '', outgoing?.attachments);
+      let turnStart = again ?? (prompt === null ? { user: messages.at(-1)!, history: messages } : null);
+      if (!turnStart && chat.id === INCOGNITO.id) {
+        const sent = await persist(chat, { parent_id: base.at(-1)?.id ?? null, role: 'user', content });
+        turnStart = { user: sent, history: [...base, sent] };
+      }
+      const { user, history } = turnStart ?? await api.appendUserMessage(chat.id, base, content);
       stored = true;
-      setMessages(history);
+      setEditing(null);
+      show(history);
       known = history.length;
       if (turn.signal.aborted) return;
       // Named for its conversation, the reply is saved by the host even if this app is closed meanwhile.
-      const saving = !local && api.turnActive ? { conversation: chat.id, parent: user.id } : undefined;
+      // An incognito chat is never named to the host, which then keeps nothing of it.
+      const saving = !local && chat.id !== INCOGNITO.id && api.turnActive ? { conversation: chat.id, parent: user.id } : undefined;
       if (saving) { hostTurn.current = chat; allowCompletionNotice(); }
       let hostSaved: Message[] | null = null;
       const transcript: TranscriptMessage[] = [];
       const calls: ToolCall[] = [];
       // What the model reasoned since its last tool round; saved with the message it led to.
       let thought = '';
-      const remembered = await api.recall?.(prompt ?? messageText(user.content)).catch(() => null);
+      const asked = prompt || messageText(user.content);
+      // Memory is off in an incognito chat.
+      const remembered = asked && chat.id !== INCOGNITO.id ? await api.recall?.(asked).catch(() => null) : null;
       if (turn.signal.aborted) return;
       // Sent with this turn only: memories are the host's to keep, not part of the conversation.
       const context = [...(remembered ? [{ role: 'system', content: remembered }] : []), ...chatContext(history)];
@@ -395,7 +588,7 @@ export function Chat({
       }, enabledTools.map(({ name }) => name), saving);
       if (hostSaved) {
         answered = true;
-        setMessages([...history, ...hostSaved as Message[]]);
+        show([...history, ...hostSaved as Message[]]);
         return;
       }
       if (turn.signal.aborted) return;
@@ -403,7 +596,7 @@ export function Chat({
       let parent = user.id;
       const saved = [...history];
       for (const entry of transcript) {
-        const step = await api.createMessage(chat.id, {
+        const step = await persist(chat, {
           parent_id: parent, role: entry.role, content: entry.content ?? '',
           tool_calls: entry.tool_calls ?? null, tool_call_id: entry.tool_call_id ?? null,
           ...(entry.role === 'assistant' ? { model, ...reasoningMetadata(entry.reasoning_content) } : {}),
@@ -412,11 +605,11 @@ export function Chat({
         parent = step.id;
       }
       if (answer.trim()) {
-        saved.push(await api.createMessage(chat.id, { parent_id: parent, role: 'assistant', content: answer, model, ...reasoningMetadata(thought) }));
+        saved.push(await persist(chat, { parent_id: parent, role: 'assistant', content: answer, model, ...reasoningMetadata(thought) }));
       }
       const generated = generatedMediaMessage(calls);
-      if (generated) saved.push(await api.createMessage(chat.id, { parent_id: saved.at(-1)!.id, ...generated, model }));
-      setMessages(saved);
+      if (generated) saved.push(await persist(chat, { parent_id: saved.at(-1)!.id, ...generated, model }));
+      show(saved);
     } catch (cause) {
       // A stream that broke is not a reply that failed: the host may still be writing it, or have saved it.
       const lost = hostTurn.current && opened && !answered && (detached.current || !turn.signal.aborted) &&
@@ -432,10 +625,10 @@ export function Chat({
       detached.current = false;
       const stopped = turn.signal.aborted && !answered;
       // A turn that failed or was stopped does not carry on with the queue: what was not sent goes back to the composer.
-      if (!stored || failed || stopped) unsend(stored || prompt === null ? [] : [prompt]);
+      if (!stored || failed || stopped) unsend(stored || !outgoing ? [] : [outgoing]);
       if (stopped) setError('Generation stopped. Unfinished replies are not saved.');
       // The reply being replaced is still saved: show it again when no new one took its place.
-      if (again && (failed || stopped) && shownChat.current?.id === opened?.id) setMessages(shown);
+      if (again && (failed || stopped) && shownChat.current?.id === opened?.id) show(before);
       currentTurn.current = null;
       setStreamed('');
       setThinking('');
@@ -447,10 +640,16 @@ export function Chat({
 
   // A reply that never arrived (the app was closed, the turn failed or was stopped) leaves the conversation ending
   // in the user's message. Answering it again must not send that message twice.
-  const unanswered = !!selected && !busy && !checking && !queued.length && messages.at(-1)?.role === 'user';
+  const unanswered = !!selected && !busy && !checking && !editing && !queued.length && messages.at(-1)?.role === 'user';
   const modelName = (id: string) => models.find((entry) => entry.id === id)?.name ?? id;
-  const visible = messages.filter(({ role }) => role === 'user' || role === 'assistant');
-  const redo = useMemo(() => model && selected ? regenerationPoint(messages) : null, [model, selected, messages]);
+  const blank = !messages.some(({ role }) => role === 'user' || role === 'assistant');
+  const redo = useMemo(() => model && selected && !editing ? regenerationPoint(messages) : null, [model, selected, editing, messages]);
+  const points = useMemo(() => branchPoints(messages), [messages]);
+  const idle = !busy && !queued.length;
+  // Not while a message is being edited: its replacement belongs where the edit began.
+  const branchSwitch = (id: string) => <BranchSwitch messages={tree} id={id} disabled={!idle || !!editing}
+    onSelect={(to) => show(chatBranch(tree, latestBranchTip(tree, to)))} />;
+  const sendable = !!draft.trim() || attachments.length > 0;
   const savedCalls = useMemo(() => toolCallsOf(messages), [messages]);
   const savedMedia = useMemo(() => mediaByMessage(messages), [messages]);
   const toggleTool = (name: string) => onDisabledTools(disabledTools.includes(name)
@@ -467,35 +666,71 @@ export function Chat({
         hitSlop={6} style={[styles.chip, !!busy && styles.disabled]} onPress={() => setShowModels(true)}>
         <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{modelName(model) || 'Choose model'} ▾</Text>
       </Pressable>
-      <IconButton glyph="＋" label="New chat" disabled={!!busy} onPress={newChat} />
+      <IconButton glyph="＋" label="New chat" disabled={!!busy} onPress={() => discardThen(newChat)} />
     </View>
+    {incognito ? <View style={[styles.row, { paddingHorizontal: 14, paddingVertical: 6, borderBottomWidth: 1, borderColor: palette.line }]}>
+      <Text accessibilityLiveRegion="polite" style={[styles.listMeta, styles.flex]}>Incognito. Nothing is saved, and memory is off.</Text>
+      <Pressable accessibilityRole="button" accessibilityLabel="Leave incognito" accessibilityState={{ disabled: !!busy }} disabled={!!busy}
+        hitSlop={10} style={!!busy && styles.disabled} onPress={() => discardThen(newChat)}>
+        <Text style={[styles.chipText, { color: palette.accent }]}>Leave</Text>
+      </Pressable>
+    </View> : null}
     {error ? <ErrorText message={error} style={{ margin: 10 }} /> : null}
-    {visible.length === 0 && !streamed && !thinking && !running.length && !queued.length ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
-      <Text style={styles.brand}>Brazier</Text>
-      <Text style={styles.emptyText}>{model ? (local ? 'Replies are generated on this device.' : `Connected to ${hostName}.`)
+    {blank && !streamed && !thinking && !running.length && !queued.length ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
+      <Text style={styles.brand}>{incognito ? 'Incognito chat' : 'Brazier'}</Text>
+      <Text style={styles.emptyText}>{model ? (incognito ? 'Nothing here is saved, and memory is off.'
+        : local ? 'Replies are generated on this device.' : `Connected to ${hostName}.`)
         : local && !models.length && !busy ? 'Add a model to chat on this device.' : 'Choose a chat model to start.'}</Text>
       {!model && !busy ? (local && !models.length
         ? <Action label="Add a model" onPress={onOpenModels!} />
         : <Action label="Choose model" onPress={() => setShowModels(true)} />) : null}
     </Pressable> : <ScrollView style={styles.flex} contentContainerStyle={styles.messages} ref={scroll}
       onContentSizeChange={() => scroll.current?.scrollToEnd({ animated: false })} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
-      {visible.map((message) => {
+      {messages.map((message) => {
         const calls = savedCalls.get(message.id);
         const media = savedMedia.media.get(message.id);
-        if (!media && savedMedia.moved.has(message.id)) return null;
+        const root = points.get(message.id);
+        const written = message.role === 'user' || message.role === 'assistant';
         const text = messageText(message.content) || (calls || media || reasoningOf(message) ? '' : 'Non-text message');
-        if (message.role === 'user') {
+        if (message.role === 'user' && root === message.id) {
+          const files = attachmentsOf(message.content).filter((file) => file.text);
+          const editable = idle && (typeof message.content === 'string' || attachmentsOf(message.content).length > 0);
           return <View key={message.id} style={{ gap: 6 }}>
-            {text ? <View style={styles.userBubble}><Text selectable style={styles.body}>{text}</Text></View> : null}
+            {text && !(files.length && text === 'Non-text message') ? <View style={styles.userBubble}><Text selectable style={styles.body}>{text}</Text></View> : null}
+            {files.length ? <View style={[styles.row, { justifyContent: 'flex-end' }]}>
+              {files.map((file) => <View key={file.id} accessible accessibilityLabel={`Attached file ${file.name}`} style={styles.chip}>
+                <Text numberOfLines={1} style={styles.chipText}>{attachmentGlyph(file.type)} {file.name}{file.text?.truncated ? ' · cut short' : ''}</Text>
+              </View>)}
+            </View> : null}
             {media && credential ? <MediaList credential={credential} blobs={media} /> : null}
+            <View style={{ flexDirection: 'row', alignSelf: 'flex-end', alignItems: 'center', gap: 14 }}>
+              {editable ? <Pressable accessibilityRole="button" accessibilityLabel="Edit and resend as a new branch" hitSlop={10}
+                onPress={() => edit(message)}><Text style={styles.listMeta}>✎ Edit</Text></Pressable> : null}
+              {branchSwitch(message.id)}
+            </View>
           </View>;
         }
-        return <View key={message.id} style={styles.assistant}>
+        // Under the last message of a reply: the switch between replies, and for the newest reply, writing it again.
+        const last = root && message.id === messages.at(-1)?.id;
+        const under = root ? <View key={`${message.id}-branch`} style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}>
+          {last && redo && idle ? <Pressable accessibilityRole="button" accessibilityLabel="Regenerate reply"
+            hitSlop={6} onPress={() => void send({ text: messageText(redo.user.content), attachments: [] }, redo)}>
+            <Text style={styles.listMeta}>↻ Regenerate</Text>
+          </Pressable> : null}
+          {branchSwitch(root)}
+        </View> : null;
+        if (!written || (!media && savedMedia.moved.has(message.id))) return under;
+        if (message.role === 'user') {
+          return [<View key={message.id} style={{ gap: 6 }}>
+            {media && credential ? <MediaList credential={credential} blobs={media} /> : null}
+          </View>, under];
+        }
+        return [<View key={message.id} style={styles.assistant}>
           <Reasoning text={reasoningOf(message)} />
           {text ? <Markdown text={text} /> : null}
           {calls ? <ToolCalls calls={calls} /> : null}
           {media && credential ? <MediaList credential={credential} blobs={media} /> : null}
-        </View>;
+        </View>, under];
       })}
       {running.length ? <View style={styles.assistant}>
         <ToolCalls calls={running} />
@@ -505,26 +740,36 @@ export function Chat({
         <Reasoning live={!streamed} text={thinking} />
         {streamed ? <Markdown text={streamed} /> : null}
       </View> : null}
-      {redo && !busy && !queued.length ? <Pressable accessibilityRole="button" accessibilityLabel="Regenerate reply"
-        hitSlop={6} style={{ alignSelf: 'flex-start' }} onPress={() => void send(messageText(redo.user.content), redo)}>
-        <Text style={styles.listMeta}>↻ Regenerate</Text>
-      </Pressable> : null}
       {unanswered ? <View style={{ gap: 6, alignItems: 'flex-start' }}>
         <Text style={styles.listMeta}>This message has no reply.</Text>
         <Action label="Retry" quiet disabled={!model} onPress={() => void send(null)} />
       </View> : null}
-      <Queued messages={queued} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
+      <Queued messages={queued.map(outgoingLabel)} onRemove={(index) => setQueue(queued.filter((_, at) => at !== index))} />
     </ScrollView>}
-    {busy ? <Busy inline label={generating && status ? status : busy} /> : null}
+    {busy ? <Busy inline label={generating && status ? status : busy} /> : attaching ? <Busy inline label={attaching} /> : null}
+    {editing ? <View style={[styles.row, { paddingHorizontal: 16, paddingTop: 4 }]}>
+      <Text style={[styles.listMeta, styles.flex]}>Editing a message. Sending it starts a new branch.</Text>
+      <Pressable accessibilityRole="button" accessibilityLabel="Cancel edit" accessibilityState={{ disabled: !!busy }} disabled={!!busy}
+        hitSlop={10} onPress={cancelEdit}>
+        <Text style={[styles.chipText, { color: palette.accent }]}>Cancel</Text>
+      </Pressable>
+    </View> : null}
+    {attachments.length ? <View style={[styles.row, { paddingHorizontal: 12, paddingTop: 6 }]}>
+      {attachments.map((file) => <Pressable key={file.id} accessibilityRole="button" accessibilityLabel={`Remove ${file.name}`}
+        style={styles.chip} onPress={() => setAttachments((current) => current.filter(({ id }) => id !== file.id))}>
+        <Text numberOfLines={1} style={styles.chipText}>{attachmentGlyph(file.type)} {file.name}  ✕</Text>
+      </Pressable>)}
+    </View> : null}
     <View style={styles.composer}>
+      {api.uploadAttachment || local ? <IconButton glyph="📎" label="Attach files" disabled={!!attaching} onPress={() => setShowAttach(true)} /> : null}
       {offeredTools.length ? <IconButton glyph={enabledTools.length ? '⚙' : '⊘'}
         label={`Tools, ${enabledTools.length} of ${offeredTools.length} on`} onPress={() => setShowTools(true)} /> : null}
       <TextInput accessibilityLabel="Message" placeholder={local ? 'Message a model on this device' : `Message ${hostName}`} placeholderTextColor={palette.muted}
         style={styles.composeInput} keyboardAppearance={palette.dark ? 'dark' : 'light'} value={draft} onChangeText={setDraft} multiline />
       {generating ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send}
         onPress={stop}><Text style={styles.sendText}>■</Text></Pressable> : null}
-      {!generating || draft.trim() ? <Pressable accessibilityRole="button" accessibilityLabel={busy ? 'Queue message' : 'Send'} hitSlop={6}
-        disabled={!draft.trim() || (!model && !busy)} style={[styles.send, (!draft.trim() || (!model && !busy)) && styles.disabled]}
+      {!generating || sendable ? <Pressable accessibilityRole="button" accessibilityLabel={busy ? 'Queue message' : 'Send'} hitSlop={6}
+        disabled={!sendable || !!attaching || (!model && !busy)} style={[styles.send, (!sendable || !!attaching || (!model && !busy)) && styles.disabled]}
         onPress={submit}><Text style={styles.sendText}>↑</Text></Pressable> : null}
     </View>
 
@@ -541,6 +786,25 @@ export function Chat({
           ? <Action label="Manage models" quiet onPress={() => leave(onOpenModels!)} />
           : <Action label="Refresh" quiet disabled={!!busy} onPress={() => void refresh()} />}</View>
       </ScrollView>
+    </Sheet>
+
+    <Sheet title="Attach files" visible={showAttach} onClose={() => setShowAttach(false)} onDismiss={dismissed}>
+      {local ? null : <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => attach(pickLibraryMedia)}>
+        <Text style={styles.iconText}>🖼</Text>
+        <View style={styles.flex}>
+          <Text style={styles.listText}>Photos</Text>
+          <Text style={styles.listMeta}>{support.image ? (support.video ? 'Photos and videos' : 'Photos') + ' from your library.'
+            : 'The chosen model does not read images.'}</Text>
+        </View>
+      </Pressable>}
+      <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => attach(pickFiles)}>
+        <Text style={styles.iconText}>📄</Text>
+        <View style={styles.flex}>
+          <Text style={styles.listText}>Files</Text>
+          <Text style={styles.listMeta}>{local ? 'Text files, and the text of Word (.docx), RTF and HTML documents. A long file is cut short.'
+            : `Documents such as PDF, Word, text and CSV${support.audio ? ', and audio' : ''}.`}</Text>
+        </View>
+      </Pressable>
     </Sheet>
 
     <Sheet title={`Tools · ${enabledTools.length} of ${offeredTools.length} on`} visible={showTools} onClose={() => setShowTools(false)}>
@@ -575,17 +839,21 @@ export function Chat({
             <Text style={styles.brand}>Brazier</Text>
             <Text numberOfLines={1} style={styles.subtitle}>{hostName}</Text>
           </View>
-          <View style={{ paddingHorizontal: 18 }}><Action label="New chat" disabled={!!busy} onPress={newChat} /></View>
+          <View style={{ paddingHorizontal: 18, gap: 8 }}>
+            <Action label="New chat" disabled={!!busy} onPress={() => discardThen(newChat)} />
+            <Action label={incognito ? 'Leave incognito' : 'Incognito chat'} quiet disabled={!!busy}
+              onPress={() => incognito ? discardThen(newChat) : newChat(true)} />
+          </View>
           <Text style={[styles.section, { paddingHorizontal: 18 }]}>Conversations</Text>
           <Conversations api={api} conversations={conversations} selectedId={selected?.id} disabled={!!busy}
-            loading={busy === 'Refreshing…'} onOpen={(chat) => void openConversation(chat)}
+            loading={busy === 'Refreshing…'} onOpen={(chat) => discardThen(() => void openConversation(chat))}
             onRenamed={(chat) => {
               setConversations((current) => current.map((entry) => entry.id === chat.id ? chat : entry));
               setSelected((current) => current?.id === chat.id ? chat : current);
             }}
             onDeleted={(id) => {
               setConversations((current) => current.filter((entry) => entry.id !== id));
-              if (selected?.id === id) { setSelected(null); setMessages([]); }
+              if (selected?.id === id) { setSelected(null); setEditing(null); show([], []); }
             }}
             onUnauthorized={(cause) => {
               if (!(cause instanceof DaemonError && cause.status === 401)) return false;

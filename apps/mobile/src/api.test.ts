@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { encodePairingInvite, parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
-  chatBranch, chatContext, toolCallsOf, claimInvite, consumeChatStream, daemonClient, DaemonError,
+  attachmentsOf, branchPoints, branchSiblings, chatBranch, chatContext, latestBranchTip, toolCallsOf, userContent, viewedBranch, claimInvite, consumeChatStream, daemonClient, DaemonError,
   hostUser, pairingOrigin, parseCredential, previewInvite, reasoningOf, regenerationPoint, UnreachableError,
 } from './api.ts';
 
@@ -605,4 +605,90 @@ test('an invitation is created for the chosen user and cancelled by id', async (
   ]);
   answer = { pairing: { id: 'p-2', scopes: ['root'], expires_at: 2_000_000_000 }, code: 'c-2' };
   await assert.rejects(client.createPairing('u1', 'Phone', ['inference']), /invalid invitation/);
+});
+
+const sha = 'a'.repeat(64);
+const node = (id: string, role: string, parent: string | null, content: unknown = id, status?: string) =>
+  ({ id, role, parent_id: parent, content, ...(status ? { status } : {}) });
+// q1 has two replies; the second reply was followed up twice (an edit of the follow-up).
+const tree = [
+  node('q1', 'user', null), node('a1', 'assistant', 'q1'), node('a1b', 'assistant', 'q1'),
+  node('q2', 'user', 'a1b'), node('a2', 'assistant', 'q2'), node('q2b', 'user', 'a1b'),
+  node('call', 'assistant', 'q2b'), node('result', 'tool', 'call'), node('a2b', 'assistant', 'result'),
+  node('stopped', 'assistant', 'q2b', 'partial', 'cancelled'),
+];
+
+test('branches are listed in order and switching one shows it to its newest end', () => {
+  assert.deepEqual(branchSiblings(tree, 'a1').map(({ id }) => id), ['a1', 'a1b']);
+  assert.deepEqual(branchSiblings(tree, 'q2b').map(({ id }) => id), ['q2', 'q2b']);
+  assert.deepEqual(branchSiblings(tree, 'call').map(({ id }) => id), ['call'], 'a cancelled reply is not a branch');
+  assert.deepEqual(branchSiblings([...tree, node('q0', 'user', null)], 'q1').map(({ id }) => id), ['q1', 'q0']);
+  assert.deepEqual(branchSiblings(tree, 'gone'), []);
+  assert.equal(latestBranchTip(tree, 'a1'), 'a1');
+  assert.equal(latestBranchTip(tree, 'a1b'), 'a2b');
+  assert.equal(latestBranchTip(tree, 'q2'), 'a2');
+  assert.deepEqual(chatBranch(tree, 'a2').map(({ id }) => id), ['q1', 'a1b', 'q2', 'a2']);
+  assert.deepEqual(chatBranch(tree).map(({ id }) => id), ['q1', 'a1b', 'q2b', 'call', 'result', 'a2b']);
+});
+
+test('reading a conversation again keeps the branch being viewed and adds what was written to it', () => {
+  const later = [...tree, node('q3', 'user', 'a1'), node('a3', 'assistant', 'q3')];
+  assert.deepEqual(viewedBranch(later, 'a2').map(({ id }) => id), ['q1', 'a1b', 'q2', 'a2']);
+  assert.deepEqual(viewedBranch(later, 'a1').map(({ id }) => id), ['q1', 'a1', 'q3', 'a3']);
+  assert.deepEqual(viewedBranch(later, 'deleted').map(({ id }) => id), ['q1', 'a1', 'q3', 'a3']);
+  assert.deepEqual(viewedBranch(later).map(({ id }) => id), ['q1', 'a1', 'q3', 'a3']);
+});
+
+test('a branch is switched at each sent message and once per reply, tool rounds included', () => {
+  const branch = chatBranch(tree);
+  assert.deepEqual([...branchPoints(branch)], [['q1', 'q1'], ['a1b', 'a1b'], ['q2b', 'q2b'], ['a2b', 'call']]);
+  const handed = [node('q', 'user', null), node('call', 'assistant', 'q'), node('result', 'tool', 'call'),
+    node('note', 'user', 'result', [{ type: 'brazier_blob' }]), node('a', 'assistant', 'note')];
+  assert.deepEqual([...branchPoints(handed)], [['q', 'q'], ['a', 'call']], 'media the host hands the model stays inside the reply');
+  assert.deepEqual([...branchPoints([node('q', 'user', null)])], [['q', 'q']]);
+});
+
+test('attachments are saved as the desktop app saves them, sent to the host, and restored for an edit', () => {
+  const file = { id: 'one', name: 'notes.pdf', type: 'application/pdf', sha256: sha };
+  assert.equal(userContent('plain'), 'plain');
+  const part = { type: 'brazier_blob', brazier_blob: { sha256: sha, mime_type: 'application/pdf', name: 'notes.pdf' } };
+  assert.deepEqual(userContent('read this', [file]), [{ type: 'text', text: 'read this' }, part]);
+  assert.deepEqual(userContent('', [file]), [part]);
+  assert.deepEqual(attachmentsOf(userContent('read this', [file])).map(({ id: _, ...rest }) => rest),
+    [{ name: 'notes.pdf', type: 'application/pdf', sha256: sha }]);
+  assert.equal(attachmentsOf([{ type: 'brazier_blob', brazier_blob: { sha256: sha, mime_type: 'image/png' } }])[0].name, 'image');
+  assert.deepEqual(attachmentsOf('text'), []);
+  const sent = node('q', 'user', null, userContent('read this', [file]));
+  assert.deepEqual(chatContext([sent, node('a', 'assistant', 'q', 'done'), node('q2', 'user', 'a', [part])]), [
+    { role: 'user', content: 'read this', parts: [{ type: 'text', text: 'read this' }, part] },
+    { role: 'assistant', content: 'done' },
+    { role: 'user', content: '', parts: [part] },
+  ]);
+  assert.equal(regenerationPoint([sent, node('a', 'assistant', 'q', 'done')])?.user.id, 'q', 'a reply to a message with files can be written again');
+});
+
+test('a host is sent attachments as message content, and uploads name the file', async () => {
+  const bodies: Record<string, unknown> = {};
+  const deleted: string[] = [];
+  const client = daemonClient(async (url, init) => {
+    const path = url.slice(origin.length);
+    if (init.body) bodies[path] = JSON.parse(init.body);
+    if (path === '/api/v1/blobs') return Response.json({ sha256: sha, mime_type: 'image/jpeg', created: true }, { status: 201 });
+    if (init.method === 'DELETE') { deleted.push(path); return Response.json({ error: { message: 'gone' } }, { status: deleted.length > 1 ? 405 : 200 }); }
+    if (path === '/api/v1/capabilities') return Response.json({ features: { video_preprocess: true, audio_interfaces: { batch_asr: { available: false } } } });
+    return new Response('data: [DONE]\n\n');
+  }, credential);
+  const stored = await client.uploadAttachment({ base64: 'AAAA', mimeType: 'image/jpeg', name: 'IMG_1.jpg' });
+  assert.deepEqual(bodies['/api/v1/blobs'], { mime_type: 'image/jpeg', data_base64: 'AAAA', filename: 'IMG_1.jpg' });
+  assert.deepEqual({ ...stored, id: '' }, { id: '', name: 'IMG_1.jpg', type: 'image/jpeg', sha256: sha, created: true });
+  await client.deleteAttachment(sha);
+  await client.deleteAttachment(sha);
+  assert.deepEqual(deleted, [`/api/v1/blobs/${sha}`, `/api/v1/blobs/${sha}`], 'a host too old to delete uploads is not an error');
+  const parts = userContent('what is this?', [stored]);
+  await client.chat('m', chatContext([node('q', 'user', null, parts)]), new AbortController().signal, () => undefined);
+  assert.deepEqual((bodies['/v1/chat/completions'] as { messages: unknown }).messages, [{ role: 'user', content: parts }]);
+  const vision = { id: 'v', capabilities: { output_modalities: ['text'], input_modalities: ['text', 'image'] } };
+  assert.deepEqual(await client.attachmentSupport(vision), { image: true, audio: false, video: true });
+  assert.deepEqual(await client.attachmentSupport({ id: 't', capabilities: { output_modalities: ['text'], audio_input: 'native' } }),
+    { image: false, audio: true, video: false });
 });

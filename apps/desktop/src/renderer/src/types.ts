@@ -67,6 +67,8 @@ export type Attachment = {
   name: string
   type: string
   sha256: string
+  /** This upload put the file on the host, so discarding the chat may delete it. */
+  created?: boolean
 }
 
 export type HubModel = {
