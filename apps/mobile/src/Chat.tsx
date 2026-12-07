@@ -623,7 +623,14 @@ export function Chat({
       if (lost) {
         currentTurn.current = null;
         setStreamed(''); setRunning([]);
-        if (await follow(opened!, known).catch(() => false)) { answered = true; return; }
+        if (await follow(opened!, known).catch(() => false)) {
+          // What the host saved of a reply that was stopped elsewhere, or failed, is not an answer: the queue waits.
+          const end = shown.current.at(-1)?.status;
+          if (end !== 'cancelled' && end !== 'failed') { answered = true; return; }
+          kept = failed = true;
+          if (end === 'failed') report(cause);
+          return;
+        }
       }
       if (answered || !turn.signal.aborted) { failed = true; report(cause); }
     } finally {
