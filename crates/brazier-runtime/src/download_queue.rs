@@ -236,26 +236,35 @@ async fn run_one(
     // A job paused or cancelled while it waited in line and then resumed is
     // in the queue twice. The entry that arrives while the other is at work
     // must not start a second transfer into the same partial file.
-    let Some(cancel) = active.register_if_idle(&work.job_id) else {
-        return false;
+    let mut seen_stopped = false;
+    let cancel = loop {
+        let Some(cancel) = active.register_if_idle(&work.job_id) else {
+            return false;
+        };
+        // A job cancelled or paused while still waiting in line should not start.
+        let status = db.get_download_job_public(&work.job_id).await;
+        match status {
+            Ok(job) if matches!(job.status.as_str(), "pending" | "downloading") => break cancel,
+            Ok(_) => {
+                active.finish_if_matches(&work.job_id, &cancel);
+                // A resume that landed after the read above had its own entry
+                // refused while this one was registered, so look once more.
+                if seen_stopped {
+                    return false;
+                }
+                seen_stopped = true;
+            }
+            Err(error) => {
+                tracing::error!(
+                    job_id = %work.job_id,
+                    error = %error,
+                    "refusing to start download without durable job state"
+                );
+                active.finish_if_matches(&work.job_id, &cancel);
+                return false;
+            }
+        }
     };
-    // A job cancelled or paused while still waiting in line should not start.
-    match db.get_download_job_public(&work.job_id).await {
-        Ok(job) if matches!(job.status.as_str(), "pending" | "downloading") => {}
-        Ok(_) => {
-            active.finish_if_matches(&work.job_id, &cancel);
-            return false;
-        }
-        Err(error) => {
-            tracing::error!(
-                job_id = %work.job_id,
-                error = %error,
-                "refusing to start download without durable job state"
-            );
-            active.finish_if_matches(&work.job_id, &cancel);
-            return false;
-        }
-    }
 
     let mut attempt = 0;
     let result = loop {
@@ -523,6 +532,43 @@ mod tests {
             matches!(status.as_str(), "pending" | "downloading"),
             "{status}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_job_paused_in_line_does_not_start_and_can_be_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("brazier.sqlite"))
+            .await
+            .unwrap();
+        let job = db
+            .create_download_job("acme/demo", "model.gguf", "main")
+            .await
+            .unwrap();
+        db.pause_download_job(&job.id).await.unwrap();
+        let active = ActiveDownloads::new();
+
+        let started = run_one(
+            &reqwest::Client::new(),
+            dir.path(),
+            &db,
+            &active,
+            QueuedDownload {
+                job_id: job.id.clone(),
+                work: QueuedWork::Gguf(DownloadRequest {
+                    repo_id: "acme/demo".into(),
+                    filename: "model.gguf".into(),
+                    revision: "main".into(),
+                    engine: "llama.cpp".into(),
+                    beside_model_id: None,
+                }),
+            },
+        )
+        .await;
+
+        assert!(!started);
+        assert!(!active.is_running(&job.id), "a resume is not refused");
+        let status = db.get_download_job_public(&job.id).await.unwrap().status;
+        assert_eq!(status, "paused");
     }
 
     #[test]
