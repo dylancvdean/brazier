@@ -87,10 +87,12 @@ export type ToolTurn =
 export type LocalTools = {
   definitions(names: readonly string[]): object[];
   run(name: string, args: string, signal: AbortSignal): Promise<ToolResult>;
+  /** Most rounds of tool calls one reply may take; the last is asked without tools so it ends in an answer. None when unset. */
+  roundLimit?(): number | null;
 };
 
-/** Rounds of tool calls in one reply; the last round is asked without tools so it ends in an answer. */
-export const MAX_TOOL_ROUNDS = 4;
+/** Rounds whose calls all failed do not count toward a round limit; a limited turn may have this many. */
+export const MAX_FAILED_TOOL_ROUNDS = 2;
 /** A result this long would crowd the question out of a phone model's context. */
 const MAX_RESULT_CHARS = 4_000;
 /**
@@ -296,11 +298,15 @@ export function localEngine(
           return answer;
         }
         const turns = toolTurns(messages);
+        let spent = 0;
+        const limit = localTools!.roundLimit?.() ?? null;
         for (let round = 1; ; round += 1) {
+          const last = limit !== null && (spent >= limit || round > limit + MAX_FAILED_TOOL_ROUNDS);
           const { content, calls } = await runtime.generateWithTools!(
-            turns, round < MAX_TOOL_ROUNDS ? definitions : [], signal, onToken, onReasoning);
+            turns, last ? [] : definitions, signal, onToken, onReasoning);
           stopped();
-          if (!calls.length || round === MAX_TOOL_ROUNDS) return content;
+          if (!calls.length || last) return content;
+          let worked = false;
           const wire = calls.map((call): WireCall => ({
             id: callId(), type: 'function',
             function: { name: call.name, arguments: call.arguments || '{}' },
@@ -312,12 +318,14 @@ export function localEngine(
             const result = tools.includes(name) ? await survivable(name, () => localTools!.run(name, args, signal), signal)
               : { output: `Error: the tool ${name} is not available.`, is_error: true };
             stopped();
+            worked ||= !result.is_error;
             const output = result.output.length > MAX_RESULT_CHARS
               ? `${result.output.slice(0, MAX_RESULT_CHARS)}\n[Cut short.]` : result.output;
             turns.push({ role: 'tool', content: output, tool_call_id: call.id });
             onToolCall?.({ call_id: call.id, name, arguments: args, output, is_error: result.is_error });
             onTranscript?.({ role: 'tool', content: output, tool_call_id: call.id });
           }
+          if (worked) spent += 1;
         }
       });
     },

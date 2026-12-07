@@ -10,7 +10,7 @@ import { Generate } from './Generate.tsx';
 import { HostModels } from './HostModels.tsx';
 import { HostSwitch } from './HostSwitch.tsx';
 import { defaultPreferences, DEVICE_ID, hostId, followHostName, identifyHost, renameHost, unnameHost, userKey, selectHost, type Preferences } from './hosts.ts';
-import { deviceBackend, deviceEngine, deviceGenerator, interruptedLoadReport } from './local/device.ts';
+import { deviceBackend, deviceEngine, deviceGenerator, interruptedLoadReport, setToolRoundLimit } from './local/device.ts';
 import { Knowledge } from './Knowledge.tsx';
 import { Licenses } from './Licenses.tsx';
 import { Users } from './Users.tsx';
@@ -36,6 +36,7 @@ export function App() {
   const system = useColorScheme();
   const [preferences, setPreferences] = useState<Preferences>(defaultPreferences);
   useEffect(() => { void loadPreferences().then(setPreferences); }, []);
+  useEffect(() => { setToolRoundLimit(preferences.toolRounds ?? null); }, [preferences.toolRounds]);
   // A model load that closed the app last time left a note; offer it once as a report.
   useEffect(() => {
     void interruptedLoadReport().then((report) => {
@@ -245,6 +246,7 @@ function Shell({ preferences, onPreferences }: {
 
   const settings = <Settings saved={saved} theme={preferences.theme} error={storageError}
       onTheme={(theme) => onPreferences({ theme })}
+      toolRounds={preferences.toolRounds} onToolRounds={(toolRounds) => onPreferences({ toolRounds })}
       onSelect={(id) => { void applyIndex(selectHost(saved.index, id)); setView('chat'); }}
       onRename={(id, next) => void applyIndex(next.trim() ? renameHost(saved.index, id, next) : unnameHost(saved.index, id))}
       onRemove={(id) => void remove(id)} onAdd={() => setView('pairing')} onModels={() => setView('models')} onHostModels={() => setView('hostModels')}

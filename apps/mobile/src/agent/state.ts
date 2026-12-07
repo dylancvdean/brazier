@@ -201,8 +201,12 @@ const patch = (view: AgentView, toolCallId: string, change: Partial<TimelineEntr
   ...view, timeline: view.timeline.map((entry) => entry.toolCallId === toolCallId ? { ...entry, ...change } : entry),
 });
 
-const stopped = (view: AgentView): AgentView => ({
+/** A run that ended at `at`. Text of a reply it was still writing stays, as the run stored it. */
+const stopped = (view: AgentView, at: string): AgentView => ({
   ...view, running: false, streaming: '', reasoning: '', approvals: [], progress: '',
+  messages: assistantText(view.streaming).trim() ? [...view.messages, {
+    role: 'assistant', text: view.streaming, ...(view.reasoning.trim() ? { reasoning: view.reasoning } : {}), timestamp: at,
+  }] : view.messages,
   // Nothing is still running once the run ends, whatever the last event said.
   timeline: view.timeline.map((entry) => ['running', 'reviewing', 'awaiting-approval'].includes(entry.status)
     ? { ...entry, status: 'failed' as const, error: entry.error ?? 'Stopped before it finished.' } : entry),
@@ -282,11 +286,11 @@ export function applyEvent(view: AgentView, event: AgentEvent): AgentView {
       return isVisible(event.message) ? { ...next, messages: [...next.messages, event.message] } : next;
     }
     case 'run-completed':
-      return { ...stopped(view), summary: event.summary };
+      return { ...stopped(view, event.timestamp), summary: event.summary };
     case 'run-cancelled':
-      return stopped(view);
+      return stopped(view, event.timestamp);
     case 'run-failed':
-      return { ...stopped(view), error: agentErrorText(event.error) };
+      return { ...stopped(view, event.timestamp), error: agentErrorText(event.error) };
     case 'compacted':
       return {
         ...view, messages: [

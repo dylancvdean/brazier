@@ -95,6 +95,7 @@ export type AgentCapabilitiesResponse = {
   }>
   default_runtime_id?: string
   tool_output_limit_chars: number
+  max_tool_rounds?: number | null
 }
 
 export type AgentPreferenceResponse = {
@@ -553,6 +554,7 @@ export class BrokerClient {
     max_tokens?: number | null
     enable_reasoning?: boolean
     drop_reasoning_between_turns?: boolean
+    max_tool_rounds?: number | null
   }> {
     try {
       return await this.request('/api/v1/runtime/settings', undefined, this.inference)
@@ -560,9 +562,21 @@ export class BrokerClient {
       // Runtime settings need the `management` scope, which a paired client
       // with only `inference` and `agent` does not hold. It gets a cautious
       // context window, replaced by the live prompt size during a run, and
-      // leaves reasoning to the host's own setting.
+      // leaves reasoning to the host's own setting. The round limit is also
+      // in the agent capabilities, which it can read.
       if (cause instanceof BrokerError && cause.status === 403) {
-        return { context_size: FALLBACK_CONTEXT_SIZE }
+        const max_tool_rounds = await this.request<AgentCapabilitiesResponse>(
+          '/api/v1/agent/capabilities',
+          undefined,
+          this.inference
+        ).then(
+          (capabilities) => capabilities.max_tool_rounds,
+          () => undefined
+        )
+        return {
+          context_size: FALLBACK_CONTEXT_SIZE,
+          ...(max_tool_rounds ? { max_tool_rounds } : {})
+        }
       }
       throw cause
     }

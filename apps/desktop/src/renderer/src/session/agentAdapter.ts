@@ -399,6 +399,8 @@ export class WorkerAgentAdapter implements AgentAdapter {
         // authoritative answer so we do not prematurely end a running turn.
         if (event.message.role !== 'assistant') return
         if (event.message.toolCalls && event.message.toolCalls.length > 0) return
+        // A reply cut short by a stop or failure is not the turn's answer.
+        if (event.message.error) return
         const text = event.message.text.trim()
         if (!text) return
         this.lastAssistantText = text

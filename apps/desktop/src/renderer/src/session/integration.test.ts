@@ -422,6 +422,24 @@ describe('coordinator over the real agent adapter', () => {
     expect(chat.assistantMessages()[0].content).toBe('All 42 tests passed.')
   })
 
+  it('does not take a reply cut short by a failure as the answer', async () => {
+    const { bridge, voice, chat } = await wired()
+    voice.emit({ type: 'userTranscriptFinal', utteranceId: 'utt-cut', text: 'Explain it.' })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    bridge.emit('agent-1', agentEvent('run-started'))
+    bridge.emit(
+      'agent-1',
+      agentEvent('message-committed', {
+        message: { role: 'assistant', text: 'It starts by', timestamp: '', error: 'Connection lost.' }
+      })
+    )
+    bridge.emit('agent-1', agentEvent('run-failed', { error: 'Connection lost.' }))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(chat.assistantMessages().filter((message) => message.content === 'It starts by')).toHaveLength(0)
+  })
+
   it('cancels through the bridge only for the live turn', async () => {
     const { bridge, voice, coordinator } = await wired()
     voice.emit({ type: 'userTranscriptFinal', utteranceId: 'utt-1', text: 'Start the long build.' })

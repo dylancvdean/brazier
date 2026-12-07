@@ -17,6 +17,7 @@ import {
   pendingApprovalForState,
   pendingUserQuestionForState,
   recoverComputerPause,
+  createComputerTurnGuard,
   transitionComputerTurnState,
   type PendingComputerApproval
 } from './computerHistory'
@@ -403,5 +404,34 @@ describe('computer continuation state', () => {
       coordinateSpace: 'norm1000'
     })
     expect(uiTarsPrompt).toContain("Action: click(start_box='(500,320)')")
+  })
+})
+
+describe('computer turn guard', () => {
+  it('lets the running turn change the state', () => {
+    const guard = createComputerTurnGuard()
+    const turn = guard.begin()
+    expect(guard.owns(turn)).toBe(true)
+  })
+
+  it('keeps a stopped turn from ending the turn that replaced it', () => {
+    const guard = createComputerTurnGuard()
+    let state = transitionComputerTurnState(IDLE_COMPUTER_TURN_STATE, { type: 'start_turn' })
+    const first = guard.begin()
+
+    guard.retire()
+    state = transitionComputerTurnState(state, { type: 'stop' })
+    expect(guard.owns(first)).toBe(false)
+
+    state = transitionComputerTurnState(state, { type: 'start_turn' })
+    const second = guard.begin()
+
+    // The first turn unwinds only now. Unguarded, its `stop` and
+    // `turn_finally` would show the second turn as stopped while it runs.
+    expect(transitionComputerTurnState(state, { type: 'stop' })).toEqual({ kind: 'stopped' })
+    if (guard.owns(first)) state = transitionComputerTurnState(state, { type: 'stop' })
+    if (guard.owns(first)) state = transitionComputerTurnState(state, { type: 'turn_finally' })
+    expect(state).toEqual({ kind: 'running' })
+    expect(guard.owns(second)).toBe(true)
   })
 })

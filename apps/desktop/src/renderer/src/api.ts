@@ -720,6 +720,8 @@ export type RuntimeSettings = {
   reasoning_budget_tokens?: number | null
   /** When true, omit prior-turn reasoning from the next model request. Default keeps it. */
   drop_reasoning_between_turns?: boolean
+  /** Most model rounds one reply may take while it calls tools, in chat and in the agent. Unset for no limit. */
+  max_tool_rounds?: number | null
   binary_override: string | null
   mlx_lm_python?: string | null
   mlx_vlm_python?: string | null

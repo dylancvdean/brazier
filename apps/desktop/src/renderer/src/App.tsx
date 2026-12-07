@@ -37,6 +37,7 @@ import {
   Zap,
   ListPlus
 } from 'lucide-react'
+import { createBottomFollower } from './stickToBottom'
 import {
   type ChangeEvent,
   type ClipboardEvent,
@@ -126,6 +127,7 @@ import { ErrorBoundary, RenderSlot } from './components/ErrorBoundary'
 import { ReasoningDisclosure, TurnTrace } from './components/ReasoningDisclosure'
 import { CommandPalette } from './components/CommandPalette'
 import { GenerateMode } from './components/GenerateMode'
+import { keepGenerated, readGenerateHistory, writeGenerateHistory } from './generateHistory'
 import { InferenceMenu } from './components/InferenceMenu'
 import { ManagePanel, buildServerCurlSnippet, type ManageSection } from './components/ManagePanel'
 import { ModelMenu } from './components/ModelMenu'
@@ -156,11 +158,18 @@ import {
   modelDisplayName,
   modelKindFor,
   runtimeNoticeForModel,
+  seededChatModel,
   sortComputerUseModels,
   visionCapabilityTitle,
   withMergedCapabilities
 } from './model-utils'
-import { branchSiblings, messageChain, refreshedMessageTip, ROOT_TIP } from './graph'
+import {
+  branchSiblings,
+  messageChain,
+  refreshedMessageTip,
+  ROOT_TIP,
+  withUnreadMessages
+} from './graph'
 import { buildChatDisplayItems, isHostMediaContext } from './chatDisplay'
 import {
   CHAT_SLASH_SUGGESTIONS,
@@ -198,7 +207,6 @@ import { errorText, UNREACHABLE_TEXT } from './errorText'
 import { messagesAddedUnder, savedAnswer, waitForHostTurn } from './hostTurn'
 
 const ENABLED_TOOLS_KEY = 'brazier.enabledTools'
-const GENERATE_HISTORY_KEY = 'brazier.generateHistory.v1'
 /** How long the completed-dream notice stays before clearing itself. */
 const DREAM_STATUS_DISMISS_MS = 8_000
 
@@ -220,27 +228,6 @@ function shortcutLabel(key: string, shift = false): string {
 
 function profileStorageKey(base: string, profileId: string): string {
   return `${base}.${encodeURIComponent(profileId)}`
-}
-
-function readGenerateHistory(profileId: string): GenerateHistoryEntry[] {
-  try {
-    const value = localStorage.getItem(profileStorageKey(GENERATE_HISTORY_KEY, profileId))
-    const parsed = value ? (JSON.parse(value) as unknown) : []
-    return Array.isArray(parsed) ? (parsed as GenerateHistoryEntry[]) : []
-  } catch {
-    return []
-  }
-}
-
-function writeGenerateHistory(profileId: string, entries: GenerateHistoryEntry[]): void {
-  try {
-    localStorage.setItem(
-      profileStorageKey(GENERATE_HISTORY_KEY, profileId),
-      JSON.stringify(entries.slice(0, 100))
-    )
-  } catch {
-    // Best-effort local history.
-  }
 }
 
 /** "14:05" today, "Yesterday", a weekday within the week, otherwise "Sep 3". */
@@ -825,7 +812,7 @@ export function App(): React.JSX.Element {
   const renameCancelledRef = useRef(false)
   const titleAbortControllersRef = useRef<Map<string, AbortController>>(new Map())
   const chatScrollContainerRef = useRef<HTMLDivElement>(null)
-  const stickToBottomRef = useRef(true)
+  const chatFollower = useRef(createBottomFollower()).current
   const modelOpIdRef = useRef(0)
   const userUnloadedRef = useRef(false)
 
@@ -923,15 +910,30 @@ export function App(): React.JSX.Element {
   const abortRef = useRef<AbortController | undefined>(undefined)
   /** The conversation whose reply the daemon host is writing and will save. */
   const hostTurnRef = useRef<string | null>(null)
+  const refreshStoppedTurnRef = useRef<(conversation: string) => Promise<void>>(async () => {})
   const abortChatGeneration = useCallback((options?: { keepHostTurn?: boolean }): void => {
     // Leaving a conversation lets the host finish and save its reply; a stop
     // (or anything that takes the model away) ends the host's turn too.
     const hostTurn = hostTurnRef.current
     hostTurnRef.current = null
-    if (hostTurn && !options?.keepHostTurn) {
-      void cancelConversationTurn(hostTurn).catch(() => undefined)
-    }
     chatTurnRef.current += 1
+    if (hostTurn && !options?.keepHostTurn) {
+      // The host keeps what it wrote before the stop: show it once the turn is over.
+      const turn = chatTurnRef.current
+      const current = (): boolean =>
+        turn === chatTurnRef.current && conversationIdRef.current === hostTurn
+      void cancelConversationTurn(hostTurn)
+        .then(() =>
+          waitForHostTurn({
+            active: (seconds) => conversationTurnActive(hostTurn, seconds),
+            current
+          })
+        )
+        .then((outcome) => {
+          if (outcome === 'finished' && current()) return refreshStoppedTurnRef.current(hostTurn)
+        })
+        .catch(() => undefined)
+    }
     abortRef.current?.abort()
     abortRef.current = undefined
     setBusy(false)
@@ -1154,6 +1156,9 @@ export function App(): React.JSX.Element {
         // Selection happens before the daemon can load the weights. If that
         // load fails, do not leave a model highlighted in the top bar as if it
         // were active. Keep the error visible so the user can diagnose it.
+        // The next refresh of the model list would otherwise select the
+        // default again while the composer still waits on the failed load.
+        userUnloadedRef.current = true
         preparingModelRef.current = ''
         setSelectedModel('')
         setModelResidency(null)
@@ -1378,8 +1383,8 @@ export function App(): React.JSX.Element {
             ]
           })()
           let responseText = ''
-          const maxClientRounds = 4
-          for (let round = 0; round < maxClientRounds; round += 1) {
+          const maxClientRounds = runtime?.max_tool_rounds ?? Infinity
+          for (let round = 0; round <= maxClientRounds; round += 1) {
             const result = await streamCompletion(
               requestMessages,
               selectedModel,
@@ -1497,13 +1502,9 @@ export function App(): React.JSX.Element {
   // Chat and agent share one model, so the chat default seeds both. Only the
   // selection changes; the model itself loads on the next message.
   useEffect(() => {
-    setSelectedModel((current) => {
-      if (current && chatModels.some((model) => model.id === current)) return current
-      if (userUnloadedRef.current) return ''
-      const preferred = runtime?.default_chat_model
-      if (preferred && chatModels.some((model) => model.id === preferred)) return preferred
-      return ''
-    })
+    setSelectedModel((current) =>
+      seededChatModel(current, chatModels, runtime?.default_chat_model, userUnloadedRef.current)
+    )
   }, [chatModels, runtime?.default_chat_model])
 
   useEffect(() => {
@@ -1625,12 +1626,19 @@ export function App(): React.JSX.Element {
     const data = await listMessages(id)
     if (refreshId !== messageRefreshRef.current || id !== conversationIdRef.current) return
     if (background && (busyRef.current || incognitoRef.current || turn !== chatTurnRef.current)) return
+    if (busyRef.current && turn !== chatTurnRef.current) {
+      // A turn began during the read: its messages stay, and so does its place.
+      setMessages((current) => withUnreadMessages(data, current, id))
+      return
+    }
     const previousLast = lastMessageIdRef.current
     setMessages(data)
     setTipId((current) => background
       ? refreshedMessageTip(data, current, previousLast)
       : preferredTip ?? data.at(-1)?.id ?? null)
   }
+
+  refreshStoppedTurnRef.current = (id) => refreshMessages(id)
 
   async function refreshRuntime(): Promise<void> {
     const { daemon } = await connection()
@@ -1812,7 +1820,7 @@ export function App(): React.JSX.Element {
     // conversation.
     messageRefreshRef.current += 1
     const loadId = messageRefreshRef.current
-    stickToBottomRef.current = true
+    chatFollower.follow()
     if (incognito) {
       // The ephemeral session lives entirely in renderer state: no daemon
       // conversation to load, no runs, and any stale fetch is abandoned.
@@ -1852,9 +1860,11 @@ export function App(): React.JSX.Element {
   }, [conversationId, incognito])
 
   useEffect(() => {
-    if (!stickToBottomRef.current) return
-    scrollAnchor.current?.scrollIntoView({ behavior: liveText ? 'auto' : 'smooth' })
-  }, [chain.length, liveText])
+    if (!chatFollower.following()) return
+    // Anything that streams is followed at once; a smooth scroll would lag behind it.
+    const live = Boolean(liveText || streamingReasoning || streamingTools.length)
+    scrollAnchor.current?.scrollIntoView({ behavior: live ? 'auto' : 'smooth' })
+  }, [chatFollower, chatDisplayItems, liveText, streamingReasoning, streamingTools])
 
   // Entering Voice mode is exactly when a runtime or model installed since
   // launch would otherwise still look missing.
@@ -2761,8 +2771,8 @@ export function App(): React.JSX.Element {
     let unsavedToolRecords = toolRecords
     let hostAnswer: Message | undefined
     let hostSavedTip: string | undefined
-    const maxClientRounds = 4
-    for (let round = 0; round < maxClientRounds; round += 1) {
+    const maxClientRounds = runtime?.max_tool_rounds ?? Infinity
+    for (let round = 0; round <= maxClientRounds; round += 1) {
       if (turn !== chatTurnRef.current) return
       setStreamingReasoning('')
       let roundReasoning = ''
@@ -2840,6 +2850,11 @@ export function App(): React.JSX.Element {
           )
           if (turn !== chatTurnRef.current) return
           if (added.length === 0) fail()
+          if (added.some((message) => message.status === 'failed' || message.status === 'cancelled')) {
+            // The host kept what it wrote before the turn failed: show it with the error.
+            await refreshMessages(activeConversationId, added.at(-1)?.id)
+            fail()
+          }
           hostTurnRef.current = null
           const recovered = savedAnswer(added)
           if (runtime && recovered) {
@@ -3010,16 +3025,22 @@ export function App(): React.JSX.Element {
       })
       if (turn !== chatTurnRef.current) return
     }
-    setStreamingText('')
-    setStreamingReasoning('')
-    setStreamingTools([])
-    setStreamingToolOffsets([])
-    setModelLoadStatus(null)
+    // The live reply stays on screen until the saved one is there to replace
+    // it, so the answer never blinks out while the conversation is re-read.
+    const clearLiveReply = (): void => {
+      setStreamingText('')
+      setStreamingReasoning('')
+      setStreamingTools([])
+      setStreamingToolOffsets([])
+      setModelLoadStatus(null)
+    }
     if (wasIncognito) {
+      clearLiveReply()
       setTipId(finalTipId)
     } else {
       await refreshMessages(activeConversationId, finalTipId)
       if (turn !== chatTurnRef.current) return
+      clearLiveReply()
       await refreshConversations()
       if (turn !== chatTurnRef.current) return
       void listRunSnapshots(activeConversationId)
@@ -3044,7 +3065,7 @@ export function App(): React.JSX.Element {
       openManage('runtimes')
       return
     }
-    stickToBottomRef.current = true
+    chatFollower.follow()
     const activeConversationId = incognito ? INCOGNITO_ID : conversationId
     if (!activeConversationId) return
     const turn = ++chatTurnRef.current
@@ -3182,7 +3203,7 @@ export function App(): React.JSX.Element {
       openManage('runtimes')
       return
     }
-    stickToBottomRef.current = true
+    chatFollower.follow()
     const turn = ++chatTurnRef.current
     const submittedAttachments = attachments
     const baseChainSnapshot = chain
@@ -3236,7 +3257,11 @@ export function App(): React.JSX.Element {
         turn
       )
       if (turn !== chatTurnRef.current) return
-      if (!incognitoRef.current) setMessages((current) => [...current, userMessage])
+      if (!incognitoRef.current) {
+        setMessages((current) =>
+          current.some((entry) => entry.id === userMessage.id) ? current : [...current, userMessage]
+        )
+      }
       setTipId(userMessage.id)
       setEditing(null)
       setDraft('')
@@ -3793,12 +3818,19 @@ export function App(): React.JSX.Element {
             history={generateHistory}
             activeHistoryId={activeGenerateHistoryId}
             onGenerated={(entry) => {
+              // A generation that finishes after a switch to another profile
+              // belongs to the profile it was started in.
+              if (profileId !== profileIdRef.current) {
+                keepGenerated(profileId, entry)
+                return false
+              }
               setGenerateHistory((current) => {
                 const next = [entry, ...current]
                 writeGenerateHistory(profileId, next)
                 return next
               })
               setActiveGenerateHistoryId(entry.id)
+              return true
             }}
           />
           </ErrorBoundary>
@@ -3879,10 +3911,7 @@ export function App(): React.JSX.Element {
           ref={chatScrollContainerRef}
           className="chat"
           hidden={appMode !== 'chat'}
-          onScroll={(event) => {
-            const el = event.currentTarget
-            stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96
-          }}
+          onScroll={(event) => chatFollower.scrolled(event.currentTarget)}
         >
           {modelLoadStatus &&
             modelPrepareState !== 'loading' &&

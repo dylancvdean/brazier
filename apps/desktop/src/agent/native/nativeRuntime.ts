@@ -217,6 +217,11 @@ type ActiveRun = {
   queue: EventQueue
   summary: AgentRunSummary
   outcome?: RunOutcome
+  /** Reply text the model request in flight has shown so far. */
+  liveText?: string
+  /** The reasoning shown with it. */
+  liveReasoning?: string
+  partialSaved?: boolean
 }
 
 /** Retries for a model request that failed before producing any output. */
@@ -271,6 +276,8 @@ export class NativeAgentSession implements AgentSession {
   private harmony: boolean
   private readonly llamaSlot: number
   private readonly maxTurnsPerRun?: number
+  /** The round limit in the host's settings; none when unset. */
+  private settingsTurnLimit?: number
   private readonly spawnSubagent: (
     parent: NativeAgentSession,
     request: ExecuteToolRequest
@@ -424,6 +431,7 @@ export class NativeAgentSession implements AgentSession {
     try {
       const settings = await this.broker.runtimeInferenceSettings()
       this.dropReasoningBetweenTurns = settings.drop_reasoning_between_turns ?? false
+      this.settingsTurnLimit = settings.max_tool_rounds ?? undefined
       this.reasoningEnabled = settings.enable_reasoning ?? this.reasoningEnabled
     } catch {
       // Keep the last known prefs if the daemon is briefly unreachable.
@@ -768,6 +776,12 @@ export class NativeAgentSession implements AgentSession {
    */
   private async finish(run: ActiveRun, outcome: RunOutcome, error?: string): Promise<void> {
     if (run.outcome) return
+    if (outcome !== 'completed') {
+      this.savePartialReply(
+        run,
+        outcome === 'cancelled' ? 'Stopped before the reply finished.' : (error ?? 'The run failed.')
+      )
+    }
     if (outcome === 'completed') {
       const summary: AgentRunSummary = {
         ...run.summary,
@@ -789,6 +803,29 @@ export class NativeAgentSession implements AgentSession {
     await this.setRunStatus(outcome, run)
   }
 
+  /**
+   * Keep what a stopped or failed model request had already written: the
+   * reader saw it, so it stays in the transcript, marked with why it ends.
+   */
+  private savePartialReply(run: ActiveRun, reason: string): void {
+    const text = run.liveText
+    const reasoning = run.liveReasoning?.trim()
+    run.liveText = undefined
+    run.liveReasoning = undefined
+    if (!text?.trim()) return
+    run.partialSaved = true
+    this.commitMessage(
+      {
+        role: 'assistant',
+        text,
+        ...(reasoning ? { reasoning } : {}),
+        timestamp: new Date().toISOString(),
+        error: reason
+      },
+      run
+    )
+  }
+
   private async executeRun(run: ActiveRun, input: AgentUserInput): Promise<void> {
     const abortController = run.abort
     await this.refreshInferencePrefs()
@@ -802,9 +839,14 @@ export class NativeAgentSession implements AgentSession {
       run
     )
 
-    const loopGuard = new LoopGuard(
-      this.maxTurnsPerRun !== undefined ? { maxTurnsPerRun: this.maxTurnsPerRun } : undefined
-    )
+    // The limit in the settings counts rounds of tool calls: the turn after
+    // them is asked without tools, so the run ends in an answer.
+    const answerTurn =
+      this.maxTurnsPerRun === undefined && this.settingsTurnLimit !== undefined
+        ? this.settingsTurnLimit + 1
+        : undefined
+    const maxTurnsPerRun = this.maxTurnsPerRun ?? answerTurn
+    const loopGuard = new LoopGuard(maxTurnsPerRun !== undefined ? { maxTurnsPerRun } : undefined)
     const toolImagesByCallId = new Map<string, ToolImage[]>()
     let nudge: string | undefined
     let emptyTurnNudged = false
@@ -833,7 +875,7 @@ export class NativeAgentSession implements AgentSession {
 
       const activeDefs = this.activeDefinitions()
       const activeDefsMap = new Map(activeDefs.map((def) => [def.name, def]))
-      const toolSpecs = this.buildToolSpecs(activeDefs)
+      const toolSpecs = turnGate.turn === answerTurn ? [] : this.buildToolSpecs(activeDefs)
 
       let overflowRetried = false
       let transientRetries = 0
@@ -842,6 +884,9 @@ export class NativeAgentSession implements AgentSession {
 
       while (true) {
         splitter = new ThinkStreamSplitter()
+        run.liveText = undefined
+        run.liveReasoning = undefined
+        let backendReasoning = ''
         const anchorLen = this.state.messages.length
         let producedOutput = false
         try {
@@ -873,6 +918,8 @@ export class NativeAgentSession implements AgentSession {
               onReasoningDelta: (delta) => {
                 producedOutput = true
                 splitter.markBackendReasoning()
+                backendReasoning += delta
+                if (!run.outcome) run.liveReasoning = backendReasoning + splitter.reasoningText
                 this.emit(run, {
                   ...this.base(run, 'text-delta'),
                   delta,
@@ -887,6 +934,10 @@ export class NativeAgentSession implements AgentSession {
                     delta: chunk.delta,
                     channel: chunk.channel
                   } as AgentEvent)
+                }
+                if (!run.outcome) {
+                  run.liveText = splitter.visibleText
+                  run.liveReasoning = backendReasoning + splitter.reasoningText
                 }
               }
             },
@@ -924,6 +975,10 @@ export class NativeAgentSession implements AgentSession {
           throw cause
         }
       }
+      // A stop that the request outlived has already saved this reply.
+      if (run.partialSaved) return
+      run.liveText = undefined
+      run.liveReasoning = undefined
 
       for (const chunk of splitter.flush()) {
         this.emit(run, {

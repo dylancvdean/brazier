@@ -623,6 +623,95 @@ describe('NativeAgentSession run lifecycle', () => {
     expect(events.at(-1)).toMatchObject({ type: 'run-failed' })
   })
 
+  it('keeps what a failed model request had already written', async () => {
+    const broker = makeMockBroker({
+      streamChatCompletion: vi.fn(
+        async (_req: StreamChatCompletionRequest, callbacks?: StreamChatCompletionCallbacks) => {
+          callbacks?.onReasoningDelta?.('Thinking it over.')
+          callbacks?.onContentDelta?.('Partial ans')
+          throw new StreamInterruptedError()
+        }
+      )
+    })
+    const session = await sessionFor(broker)
+    const events = await collect(session.run({ text: 'hi' }))
+
+    const saved = session.getState().messages.at(-1)
+    expect(saved).toMatchObject({
+      role: 'assistant',
+      text: 'Partial ans',
+      reasoning: 'Thinking it over.'
+    })
+    expect(saved && 'error' in saved ? saved.error : undefined).toBeTruthy()
+    // The saved copy reaches the view before the run is reported failed.
+    expect(events.slice(-2).map((event) => event.type)).toEqual(['message-committed', 'run-failed'])
+    expect(broker.appendMessages).toHaveBeenCalledWith('sess-life', [saved])
+  })
+
+  it('keeps what a stopped reply had already written, once', async () => {
+    let streaming!: () => void
+    const started = new Promise<void>((resolve) => {
+      streaming = resolve
+    })
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const broker = makeMockBroker({
+      streamChatCompletion: vi.fn(
+        async (_req: StreamChatCompletionRequest, callbacks?: StreamChatCompletionCallbacks) => {
+          callbacks?.onContentDelta?.('Half a rep')
+          streaming()
+          // Ignores the abort and finishes anyway, like a slow server.
+          await held
+          callbacks?.onContentDelta?.('ly.')
+          return { content: 'Half a reply.', reasoning: '', toolCalls: [], finishReason: 'stop' }
+        }
+      )
+    })
+    const session = await sessionFor(broker)
+    const run = collect(session.run({ text: 'hi' }))
+    await started
+    await session.cancel()
+    const events = await run
+    release()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(events.slice(-2).map((event) => event.type)).toEqual([
+      'message-committed',
+      'run-cancelled'
+    ])
+    const replies = session.getState().messages.filter((message) => message.role === 'assistant')
+    expect(replies).toHaveLength(1)
+    expect(replies[0]).toMatchObject({ text: 'Half a rep', error: 'Stopped before the reply finished.' })
+  })
+
+  it('asks for the answer without tools once the round limit in the settings is used', async () => {
+    const requests: StreamChatCompletionRequest[] = []
+    const broker = makeMockBroker({
+      runtimeInferenceSettings: vi.fn(async () => ({ context_size: 32768, max_tool_rounds: 2 })),
+      streamChatCompletion: vi.fn(async (req: StreamChatCompletionRequest) => {
+        requests.push(req)
+        if (!req.tools) {
+          return { content: 'Answer.', reasoning: '', toolCalls: [], finishReason: 'stop' }
+        }
+        const path = `file-${requests.length}.ts`
+        return {
+          content: '',
+          reasoning: '',
+          toolCalls: [{ id: `c${requests.length}`, name: 'read', arguments: JSON.stringify({ path }) }],
+          finishReason: 'tool_calls'
+        }
+      })
+    })
+    const session = await sessionFor(broker)
+    const events = await collect(session.run({ text: 'hi' }))
+
+    expect(requests.map((request) => Boolean(request.tools))).toEqual([true, true, false])
+    expect(events.some((event) => JSON.stringify(event).includes('harness notice'))).toBe(false)
+    expect(terminal(events)).toEqual(['run-completed'])
+  })
+
   it('nudges once instead of ending the run on an empty reply', async () => {
     const requests: StreamChatCompletionRequest[] = []
     const broker = makeMockBroker({

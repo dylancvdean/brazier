@@ -1,4 +1,5 @@
 import { withReconnect } from './reconnect.ts';
+import { createBottomFollower } from './bottomFollower.ts';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator, Alert, AppState, Keyboard, Modal, Platform, Pressable, SafeAreaView, ScrollView, Text, TextInput, View,
@@ -183,6 +184,7 @@ export function Chat({
   const shownChat = useRef<Conversation | null>(null);
   shownChat.current = selected;
   const scroll = useRef<ScrollView>(null);
+  const follower = useRef(createBottomFollower()).current;
   const afterDismiss = useRef<(() => void) | null>(null);
   // On iOS a modal whose screen is hidden while it is still closing never finishes, and no modal opens after it.
   const leave = (open: () => void) => {
@@ -381,6 +383,7 @@ export function Chat({
   }
 
   async function openConversation(conversation: Conversation) {
+    follower.follow();
     // Queued messages were written for the chat being left: they are not sent to another one.
     unsend();
     setShowDrawer(false);
@@ -515,6 +518,7 @@ export function Chat({
    * replied to; with `again` the shown reply is written anew from the message it answered.
    */
   async function send(outgoing: Outgoing | null, again?: { user: Message; history: Message[] }) {
+    follower.follow();
     if (!model || busy || currentTurn.current) return;
     const prompt = outgoing ? outgoing.text : null;
     if (prompt === null && (!selected || messages.at(-1)?.role !== 'user')) return;
@@ -529,6 +533,8 @@ export function Chat({
     let opened = selected;
     let known = messages.length;
     const before = messages;
+    // The host keeps what it wrote before a stop or a failure: it is read back once the turn is over.
+    let kept = false;
     try {
       const chat = opened = selected ?? await api.createConversation(prompt || outgoing?.attachments[0]?.name || 'New chat');
       if (!selected) {
@@ -617,18 +623,28 @@ export function Chat({
       if (lost) {
         currentTurn.current = null;
         setStreamed(''); setRunning([]);
-        if (await follow(opened!, known).catch(() => false)) { answered = true; return; }
+        if (await follow(opened!, known).catch(() => false)) {
+          // What the host saved of a reply that was stopped elsewhere, or failed, is not an answer: the queue waits.
+          const ends = shown.current.slice(known).map(({ status }) => status);
+          if (!ends.includes('cancelled') && !ends.includes('failed')) { answered = true; return; }
+          kept = failed = true;
+          if (ends.includes('failed')) report(cause);
+          return;
+        }
       }
       if (answered || !turn.signal.aborted) { failed = true; report(cause); }
     } finally {
+      if (!answered && opened && hostTurn.current?.id === opened.id) {
+        kept = await follow(opened, known).catch(() => false);
+      }
       if (hostTurn.current?.id === opened?.id) hostTurn.current = null;
       detached.current = false;
       const stopped = turn.signal.aborted && !answered;
       // A turn that failed or was stopped does not carry on with the queue: what was not sent goes back to the composer.
       if (!stored || failed || stopped) unsend(stored || !outgoing ? [] : [outgoing]);
-      if (stopped) setError('Generation stopped. Unfinished replies are not saved.');
+      if (stopped && !kept) setError('Generation stopped. Unfinished replies are not saved.');
       // The reply being replaced is still saved: show it again when no new one took its place.
-      if (again && (failed || stopped) && shownChat.current?.id === opened?.id) show(before);
+      if (again && !kept && (failed || stopped) && shownChat.current?.id === opened?.id) show(before);
       currentTurn.current = null;
       setStreamed('');
       setThinking('');
@@ -685,7 +701,9 @@ export function Chat({
         ? <Action label="Add a model" onPress={onOpenModels!} />
         : <Action label="Choose model" onPress={() => setShowModels(true)} />) : null}
     </Pressable> : <ScrollView style={styles.flex} contentContainerStyle={styles.messages} ref={scroll}
-      onContentSizeChange={() => scroll.current?.scrollToEnd({ animated: false })} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
+      onContentSizeChange={() => { if (follower.following()) scroll.current?.scrollToEnd({ animated: false }); }}
+      scrollEventThrottle={64} onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) =>
+        follower.scrolled({ top: contentOffset.y, contentHeight: contentSize.height, viewHeight: layoutMeasurement.height })} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
       {messages.map((message) => {
         const calls = savedCalls.get(message.id);
         const media = savedMedia.media.get(message.id);

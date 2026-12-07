@@ -476,6 +476,7 @@ export type PreloadedInferenceSettings = {
   max_tokens?: number | null
   enable_reasoning?: boolean
   drop_reasoning_between_turns?: boolean
+  max_tool_rounds?: number | null
 }
 
 export interface AgentSession {

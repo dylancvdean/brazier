@@ -38,6 +38,8 @@ test('host ids are safe storage keys and preferences fall back to the system the
   assert.deepEqual(parsePreferences('{"theme":"light"}'), { theme: 'light', disabledTools: [], disabledLocalTools: [] });
   assert.deepEqual(parsePreferences('{"theme":"neon","disabledTools":["web_search",3],"disabledLocalTools":["fetch_url",null]}'),
     { theme: 'system', disabledTools: ['web_search'], disabledLocalTools: ['fetch_url'] });
+  assert.equal(parsePreferences('{"toolRounds":6}').toolRounds, 6);
+  assert.equal(parsePreferences('{"toolRounds":0}').toolRounds, undefined);
   assert.deepEqual(parsePreferences('not json'), { theme: 'system', disabledTools: [], disabledLocalTools: [] });
 });
 

@@ -11,6 +11,8 @@ export type Preferences = {
   theme: ThemePreference; disabledTools: string[];
   /** The same for the tools that run on this device, kept apart because they share the hosts' tool names. */
   disabledLocalTools: string[];
+  /** Most rounds of tool calls a reply written on this device may take. Unset, there is no limit. */
+  toolRounds?: number;
 };
 
 /** The built-in "This device" entry. Host ids never contain "@", so it cannot collide with one. */
@@ -139,7 +141,9 @@ export function parsePreferences(raw: string | null): Preferences {
     const value = JSON.parse(raw) as Partial<Preferences>;
     const names = (list: unknown) => Array.isArray(list)
       ? list.filter((name): name is string => typeof name === 'string') : [];
+    const rounds = value.toolRounds;
     return {
+      ...(typeof rounds === 'number' && Number.isInteger(rounds) && rounds > 0 ? { toolRounds: rounds } : {}),
       disabledLocalTools: names(value.disabledLocalTools),
       theme: value.theme === 'dark' || value.theme === 'light' ? value.theme : 'system',
       disabledTools: Array.isArray(value.disabledTools)

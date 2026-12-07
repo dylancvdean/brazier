@@ -74,6 +74,23 @@ export function isChatModel(model: LocalModel | undefined): boolean {
   )
 }
 
+/**
+ * The chat model to show as selected when the model list or the default
+ * changes: the current one while it is still installed, else the default.
+ * `held` keeps the selection empty after an unload or a failed load.
+ */
+export function seededChatModel(
+  current: string,
+  models: readonly LocalModel[],
+  preferred: string | null | undefined,
+  held: boolean
+): string {
+  if (current && models.some((model) => model.id === current)) return current
+  if (held) return ''
+  if (preferred && models.some((model) => model.id === preferred)) return preferred
+  return ''
+}
+
 export function isImageGenModel(model: LocalModel | undefined): boolean {
   return Boolean(model?.id.startsWith('sdcpp-image:'))
 }

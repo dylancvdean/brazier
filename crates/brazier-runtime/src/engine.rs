@@ -117,8 +117,26 @@ fn uses_apple_unified_memory(os: &str, gpu_layers: i32) -> bool {
 
 type LoadNotifier = Option<tokio::sync::mpsc::Sender<anyhow::Result<StreamEvent>>>;
 
-/// Maximum model round-trips when the model keeps requesting tools.
-const MAX_TOOL_ROUNDS: usize = 4;
+/// Rounds in which every tool call failed do not count toward the round
+/// limit in the settings, so a model that fixes a bad call still gets its
+/// rounds. This bounds how many such rounds a limited turn may have.
+const MAX_FAILED_TOOL_ROUNDS: usize = 2;
+
+/// Whether a turn has had the rounds of tool calls the limit in the settings
+/// allows, so this round is asked without tools to end in an answer. A turn
+/// without a limit has no last round.
+fn is_last_round(limit: Option<u32>, spent_rounds: usize, round: usize) -> bool {
+    limit.is_some_and(|limit| {
+        let limit = limit as usize;
+        spent_rounds >= limit || round >= limit + MAX_FAILED_TOOL_ROUNDS
+    })
+}
+
+/// Whether a tool round counts toward the round limit: one whose calls all
+/// failed gave the model nothing to answer from.
+fn round_spent(invocations: &[tools::ToolInvocation]) -> bool {
+    invocations.is_empty() || invocations.iter().any(|invocation| !invocation.is_error)
+}
 
 #[async_trait]
 pub trait Engine: Send + Sync {
@@ -2970,13 +2988,14 @@ impl Engine for Runtime {
         };
         let client_tools = tool_registry::client_tool_names(&request);
         let mut audio_fallback_attempted = false;
-        for round in 0..MAX_TOOL_ROUNDS {
+        let mut spent_rounds = 0;
+        for round in 0.. {
             if round > 0 {
                 endpoint = self
                     .ensure_round_endpoint(&backend, &request.model, profile.as_ref(), &None)
                     .await?;
             }
-            let last_round = round + 1 == MAX_TOOL_ROUNDS;
+            let last_round = is_last_round(settings.max_tool_rounds, spent_rounds, round);
             let mut body = llama::translate_chat_request(
                 &request,
                 llama::ChatContext {
@@ -3036,6 +3055,7 @@ impl Engine for Runtime {
                     transcript,
                 });
             }
+            let round_start = invocations.len();
             match append_tool_round(ToolRound {
                 messages: &mut request.messages,
                 round_text,
@@ -3051,7 +3071,11 @@ impl Engine for Runtime {
             })
             .await
             {
-                AppendRoundOutcome::Continue => {}
+                AppendRoundOutcome::Continue => {
+                    if round_spent(&invocations[round_start..]) {
+                        spent_rounds += 1;
+                    }
+                }
                 AppendRoundOutcome::Stop { client_tool_calls } => {
                     return Ok(Generation {
                         text: String::new(),
@@ -3072,7 +3096,7 @@ impl Engine for Runtime {
                 }
             }
         }
-        anyhow::bail!("generation exceeded the tool round limit");
+        unreachable!("a turn ends from within its rounds")
     }
 }
 
@@ -3138,7 +3162,11 @@ async fn append_tool_round(round: ToolRound<'_, '_>) -> AppendRoundOutcome {
     for call in calls {
         let invocation = match tool_registry::route_call(ctx, client_tools, &call.name) {
             tool_registry::CallRoute::Host => {
-                tool_registry::execute(ctx, &call.id, &call.name, &call.arguments).await
+                let run = tool_registry::execute(ctx, &call.id, &call.name, &call.arguments);
+                match while_read(events, run).await {
+                    Some(invocation) => invocation,
+                    None => return AppendRoundOutcome::ChannelClosed,
+                }
             }
             // The client runs no tools of its own, so handing it this call
             // would end the turn with a call nothing can answer.
@@ -3205,6 +3233,22 @@ async fn append_tool_round(round: ToolRound<'_, '_>) -> AppendRoundOutcome {
         };
     }
     AppendRoundOutcome::Continue
+}
+
+/// Runs a tool call for as long as the turn's stream is read. A stopped turn
+/// drops the call, which ends a generation it started, instead of leaving it
+/// to run for a result nobody takes.
+async fn while_read<T>(
+    events: Option<&tokio::sync::mpsc::Sender<anyhow::Result<StreamEvent>>>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let Some(tx) = events else {
+        return Some(work.await);
+    };
+    tokio::select! {
+        done = work => Some(done),
+        () = tx.closed() => None,
+    }
 }
 
 /// Add documents a tool invocation produced (a PDF `fetch_url` just ingested)
@@ -3420,13 +3464,14 @@ async fn stream_tool_rounds(
     );
     let load_tx = Some(tx.clone());
     let client_tools = tool_registry::client_tool_names(&request);
-    for round in 0..MAX_TOOL_ROUNDS {
+    let mut spent_rounds = 0;
+    for round in 0.. {
         if round > 0 {
             endpoint = runtime
                 .ensure_round_endpoint(backend, &request.model, profile.as_ref(), &load_tx)
                 .await?;
         }
-        let last_round = round + 1 == MAX_TOOL_ROUNDS;
+        let last_round = is_last_round(settings.max_tool_rounds, spent_rounds, round);
         let mut body = llama::translate_chat_request(
             &request,
             llama::ChatContext {
@@ -3609,7 +3654,11 @@ async fn stream_tool_rounds(
         })
         .await
         {
-            AppendRoundOutcome::Continue => {}
+            AppendRoundOutcome::Continue => {
+                if round_spent(&invocations) {
+                    spent_rounds += 1;
+                }
+            }
             AppendRoundOutcome::Stop { client_tool_calls } => {
                 let _ = tx
                     .send(Ok(StreamEvent::ClientToolCalls(client_tool_calls)))
@@ -3620,8 +3669,7 @@ async fn stream_tool_rounds(
             AppendRoundOutcome::ChannelClosed => return Ok(()),
         }
     }
-    send_generation_end(tx, prompt_tokens, completion_tokens, first_token_at).await;
-    Ok(())
+    unreachable!("a turn ends from within its rounds")
 }
 
 async fn send_generation_end(
@@ -3647,6 +3695,35 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_round_of_only_failed_calls_does_not_count_toward_the_limit() {
+        let call = |is_error| tools::ToolInvocation {
+            call_id: "call_0".to_owned(),
+            name: "fetch_url".to_owned(),
+            arguments: "{}".to_owned(),
+            output: String::new(),
+            is_error,
+            media: Vec::new(),
+        };
+        assert!(!round_spent(&[call(true), call(true)]));
+        assert!(round_spent(&[call(true), call(false)]));
+        // A round handed to the client has no host results; it counts.
+        assert!(round_spent(&[]));
+    }
+
+    #[test]
+    fn a_turn_has_a_last_round_only_under_a_limit() {
+        assert!(!is_last_round(None, 500, 500));
+        assert!(!is_last_round(Some(4), 3, 3));
+        assert!(is_last_round(Some(4), 4, 4));
+        // Failed rounds are not spent, but only so many are let through.
+        assert!(!is_last_round(Some(4), 0, 5));
+        assert!(is_last_round(Some(4), 0, 6));
+        // A limit of one still lets the model call tools once.
+        assert!(!is_last_round(Some(1), 0, 0));
+        assert!(is_last_round(Some(1), 1, 1));
+    }
 
     #[test]
     fn gpu_buffers_beyond_dedicated_capacity_are_system_backed() {
@@ -3730,6 +3807,29 @@ mod tests {
         };
         register_invocation_documents(&mut ctx, &image);
         assert_eq!(ctx.documents.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_is_dropped_once_the_turn_is_no_longer_read() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<anyhow::Result<StreamEvent>>(1);
+        assert_eq!(while_read(Some(&tx), async { 1 }).await, Some(1));
+        assert_eq!(while_read(None, async { 2 }).await, Some(2));
+
+        struct Running(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job = Running(std::sync::Arc::clone(&stopped));
+        let call = async move {
+            let _job = job;
+            std::future::pending::<()>().await;
+        };
+        drop(rx);
+        assert_eq!(while_read(Some(&tx), call).await, None);
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]

@@ -7,7 +7,8 @@
  * the model still repeats a blocked call or exceeds `maxTurnsPerRun`.
  */
 
-export const DEFAULT_MAX_TURNS_PER_RUN = 40
+/** A run has no turn limit unless the settings give one. */
+export const DEFAULT_MAX_TURNS_PER_RUN = Infinity
 
 export type LoopBeforeDecision =
   | { action: 'allow' }

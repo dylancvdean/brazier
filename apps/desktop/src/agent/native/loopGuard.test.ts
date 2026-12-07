@@ -9,9 +9,16 @@ describe('LoopGuard', () => {
     )
   })
 
-  it('enforces maxTurnsPerRun = 40 by default', () => {
+  it('has no turn limit by default', () => {
     const guard = new LoopGuard()
     expect(guard.maxTurnsPerRun).toBe(DEFAULT_MAX_TURNS_PER_RUN)
+    for (let i = 1; i <= 500; i += 1) {
+      expect(guard.startTurn().allowed).toBe(true)
+    }
+  })
+
+  it('enforces the maxTurnsPerRun it is given', () => {
+    const guard = new LoopGuard({ maxTurnsPerRun: 40 })
     for (let i = 1; i <= 40; i += 1) {
       expect(guard.startTurn().allowed).toBe(true)
     }
