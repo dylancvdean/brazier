@@ -161,6 +161,27 @@ test('offers a paired device only the modes it may use', () => {
   assert.ok(!permissionModesFor(null).includes('skip-permissions'));
 });
 
+test('a reply stopped while it was being written stays in the transcript, once', () => {
+  const writing = reduce([
+    { ...base(), type: 'run-started' },
+    { ...base(), type: 'text-delta', channel: 'reasoning', delta: 'think' },
+    { ...base(), type: 'text-delta', channel: 'text', delta: 'half' },
+  ]);
+  const cancelled = applyEvent(writing, { ...base(), type: 'run-cancelled' });
+  assert.deepEqual([cancelled.streaming, cancelled.reasoning], ['', '']);
+  assert.deepEqual(cancelled.messages.map((message) => message.role === 'assistant' && [message.text, message.reasoning]), [['half', 'think']]);
+
+  const failed = applyEvent(writing, { ...base(), type: 'run-failed', error: 'boom' });
+  assert.deepEqual(failed.messages.map((message) => message.role === 'assistant' && message.text), ['half']);
+
+  // A reply that was committed is not added again when the run ends.
+  const finished = reduce([
+    { ...base(), type: 'message-committed', message: { role: 'assistant', text: 'half', timestamp: 't' } },
+    { ...base(), type: 'run-completed', summary: { filesChanged: [], commandsRun: [], toolCalls: 0, failures: [], hostActions: [], approvalsRequested: 0, text: '' } },
+  ], writing);
+  assert.equal(finished.messages.length, 1);
+});
+
 test('lists power tools only when the host enabled them for the session', () => {
   const tool = (name: string, power_tool = false) => ({ name, label: name, description: '', risk: 'read', needs_workspace: true, power_tool });
   const catalog = [tool('read_file'), tool('browser', true)];
