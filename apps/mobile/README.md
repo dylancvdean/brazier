@@ -280,8 +280,31 @@ device both implement it, and each on-device runtime is a `Runtime` behind it.
 
 A model's reasoning is shown folded above its reply, with a paired host or on
 this device, and is saved with the reply. **Regenerate** under the last reply
-writes it again; the earlier reply stays saved as another branch, which the
-desktop app can switch to.
+writes it again, and **Edit** under a message you sent puts it back in the
+composer to send again. Either way the earlier version stays saved as another
+branch; where a message has more than one, **‹ 2/3 ›** under it switches
+between them, as in the desktop app.
+
+With a paired host, **📎** attaches photos and videos from the library and
+files: documents always, images with a vision model, audio when the host
+transcribes or the model hears, video when the host has ffmpeg and the model
+sees. A photo stored as HEIC is sent as a JPEG, whether it comes from Photos
+or from Files. A file is sent to the host when it is chosen, 50 MB at most.
+Earlier media the chosen model cannot read is left out of what the model is
+sent, with a note in its place, and stays in the conversation for a model that
+can.
+
+For a model on this device, **📎** attaches text files and the text of Word
+(.docx), RTF and HTML documents, read on the phone and saved in the message.
+The first 6,000 characters of a file are kept. PDF and media need a paired
+host.
+
+**Incognito chat**, in the conversation drawer, is kept only on the screen:
+no conversation is made on the host or the phone, the host is not asked to
+save the reply, and memories are not recalled. Leaving it, or closing the app,
+discards it, and deletes from the host the files that were attached to it
+(unless the same file is also in a saved message or already was on the host).
+If the app is closed instead, those files stay on the host.
 
 Chats with a paired host use what the host remembers: each turn recalls the
 host's saved memories with the host's memory settings (the defaults when the
