@@ -623,6 +623,32 @@ describe('NativeAgentSession run lifecycle', () => {
     expect(events.at(-1)).toMatchObject({ type: 'run-failed' })
   })
 
+  it('asks for the answer without tools once the round limit in the settings is used', async () => {
+    const requests: StreamChatCompletionRequest[] = []
+    const broker = makeMockBroker({
+      runtimeInferenceSettings: vi.fn(async () => ({ context_size: 32768, max_tool_rounds: 2 })),
+      streamChatCompletion: vi.fn(async (req: StreamChatCompletionRequest) => {
+        requests.push(req)
+        if (!req.tools) {
+          return { content: 'Answer.', reasoning: '', toolCalls: [], finishReason: 'stop' }
+        }
+        const path = `file-${requests.length}.ts`
+        return {
+          content: '',
+          reasoning: '',
+          toolCalls: [{ id: `c${requests.length}`, name: 'read', arguments: JSON.stringify({ path }) }],
+          finishReason: 'tool_calls'
+        }
+      })
+    })
+    const session = await sessionFor(broker)
+    const events = await collect(session.run({ text: 'hi' }))
+
+    expect(requests.map((request) => Boolean(request.tools))).toEqual([true, true, false])
+    expect(events.some((event) => JSON.stringify(event).includes('harness notice'))).toBe(false)
+    expect(terminal(events)).toEqual(['run-completed'])
+  })
+
   it('nudges once instead of ending the run on an empty reply', async () => {
     const requests: StreamChatCompletionRequest[] = []
     const broker = makeMockBroker({
