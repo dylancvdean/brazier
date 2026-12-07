@@ -301,7 +301,7 @@ export function localEngine(
         let spent = 0;
         const limit = localTools!.roundLimit?.() ?? null;
         for (let round = 1; ; round += 1) {
-          const last = limit !== null && (spent + 1 >= limit || round >= limit + MAX_FAILED_TOOL_ROUNDS);
+          const last = limit !== null && (spent >= limit || round > limit + MAX_FAILED_TOOL_ROUNDS);
           const { content, calls } = await runtime.generateWithTools!(
             turns, last ? [] : definitions, signal, onToken, onReasoning);
           stopped();

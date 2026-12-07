@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { messageChain, childCounts, branchSiblings, refreshedMessageTip, ROOT_TIP } from './graph'
+import { messageChain, childCounts, branchSiblings, refreshedMessageTip, withUnreadMessages, ROOT_TIP } from './graph'
 import type { Message } from './types'
 
 const base = {
@@ -31,6 +31,17 @@ describe('message graph', () => {
     expect(tip).toBe(ROOT_TIP)
     expect(messageChain(refreshed, tip).at(-1)?.id ?? null).toBeNull()
     expect(refreshedMessageTip(refreshed, 'fork', 'fork')).toBe('remote')
+  })
+
+  it('keeps a message sent while the conversation was being read, once', () => {
+    const sent = { ...base, id: 'sent', parent_id: 'fork', conversation_id: messages[0]!.conversation_id }
+    const shown = [...messages, sent]
+    expect(withUnreadMessages(messages, shown, sent.conversation_id).map((message) => message.id)).toEqual([
+      ...messages.map((message) => message.id),
+      'sent'
+    ])
+    expect(withUnreadMessages(shown, shown, sent.conversation_id)).toHaveLength(shown.length)
+    expect(withUnreadMessages(messages, shown, 'another')).toBe(messages)
   })
 
   it('counts branch points', () => {
