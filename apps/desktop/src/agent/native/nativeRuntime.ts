@@ -217,6 +217,9 @@ type ActiveRun = {
   queue: EventQueue
   summary: AgentRunSummary
   outcome?: RunOutcome
+  /** Reply text the model request in flight has shown so far. */
+  liveText?: string
+  partialSaved?: boolean
 }
 
 /** Retries for a model request that failed before producing any output. */
@@ -771,6 +774,12 @@ export class NativeAgentSession implements AgentSession {
    */
   private async finish(run: ActiveRun, outcome: RunOutcome, error?: string): Promise<void> {
     if (run.outcome) return
+    if (outcome !== 'completed') {
+      this.savePartialReply(
+        run,
+        outcome === 'cancelled' ? 'Stopped before the reply finished.' : (error ?? 'The run failed.')
+      )
+    }
     if (outcome === 'completed') {
       const summary: AgentRunSummary = {
         ...run.summary,
@@ -790,6 +799,21 @@ export class NativeAgentSession implements AgentSession {
     run.outcome = outcome
     run.queue.close()
     await this.setRunStatus(outcome, run)
+  }
+
+  /**
+   * Keep what a stopped or failed model request had already written: the
+   * reader saw it, so it stays in the transcript, marked with why it ends.
+   */
+  private savePartialReply(run: ActiveRun, reason: string): void {
+    const text = run.liveText
+    run.liveText = undefined
+    if (!text?.trim()) return
+    run.partialSaved = true
+    this.commitMessage(
+      { role: 'assistant', text, timestamp: new Date().toISOString(), error: reason },
+      run
+    )
   }
 
   private async executeRun(run: ActiveRun, input: AgentUserInput): Promise<void> {
@@ -850,6 +874,7 @@ export class NativeAgentSession implements AgentSession {
 
       while (true) {
         splitter = new ThinkStreamSplitter()
+        run.liveText = undefined
         const anchorLen = this.state.messages.length
         let producedOutput = false
         try {
@@ -896,6 +921,7 @@ export class NativeAgentSession implements AgentSession {
                     channel: chunk.channel
                   } as AgentEvent)
                 }
+                if (!run.outcome) run.liveText = splitter.visibleText
               }
             },
             abortController.signal
@@ -932,6 +958,9 @@ export class NativeAgentSession implements AgentSession {
           throw cause
         }
       }
+      // A stop that the request outlived has already saved this reply.
+      if (run.partialSaved) return
+      run.liveText = undefined
 
       for (const chunk of splitter.flush()) {
         this.emit(run, {
