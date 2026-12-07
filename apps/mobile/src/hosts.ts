@@ -1,7 +1,9 @@
 import type { Credential } from './api.ts';
 import type { ThemePreference } from './theme.ts';
 
-export type HostEntry = { id: string; name: string };
+/** Who this phone is on a host, as last heard from it. `shared`: the owner's phone knows the host has other users. */
+export type HostIdentity = { id?: string; name: string; role: 'admin' | 'member'; shared?: boolean };
+export type HostEntry = { id: string; name: string; user?: HostIdentity };
 export type HostIndex = { active: string | null; hosts: HostEntry[] };
 /** Tools are on unless listed in `disabledTools`, so tools a host adds later start enabled. */
 export type Preferences = {
@@ -30,10 +32,46 @@ export function parseIndex(raw: string | null): HostIndex {
     if (typeof host?.id !== 'string' || !host.id || typeof host.name !== 'string' || seen.has(host.id)) return false;
     seen.add(host.id);
     return true;
-  }).map(({ id, name }) => ({ id, name }));
+  }).map(({ id, name, user }) => {
+    const identity = parseIdentity(user);
+    return { id, name, ...(identity ? { user: identity } : {}) };
+  });
   const active = value.active === DEVICE_ID || hosts.some(({ id }) => id === value.active)
     ? value.active : hosts[0]?.id ?? null;
   return { active, hosts };
+}
+
+/** The id every host gives its owner. */
+const ADMIN_USER_ID = 'admin';
+
+function parseIdentity(value: unknown): HostIdentity | undefined {
+  const user = value as Partial<HostIdentity> | null | undefined;
+  if (typeof user?.name !== 'string' || !user.name.trim()) return undefined;
+  return {
+    ...(typeof user.id === 'string' && user.id ? { id: user.id } : {}),
+    name: user.name.trim(), role: user.role === 'admin' ? 'admin' : 'member', ...(user.shared === true ? { shared: true } : {}),
+  };
+}
+
+/**
+ * The name to show this phone's user by on a host, or '' when it would tell nothing: a host with one
+ * person has only its owner, and says nothing new by naming them.
+ */
+export function identityName(user: HostIdentity | undefined): string {
+  return user && (user.role === 'member' || user.shared) ? user.name : '';
+}
+
+/** What tells this phone's user on a host apart from another it was paired as there; empty for the owner. */
+export function userKey(user: HostIdentity | undefined): string {
+  return user?.id && user.id !== ADMIN_USER_ID ? `:${user.id}` : '';
+}
+
+/** Records who this phone is on a host; the same index when nothing changed. */
+export function identifyHost(index: HostIndex, id: string, user: HostIdentity | undefined): HostIndex {
+  const entry = index.hosts.find((host) => host.id === id);
+  const next = parseIdentity(user);
+  if (!entry || JSON.stringify(entry.user) === JSON.stringify(next)) return index;
+  return { ...index, hosts: index.hosts.map((host) => host.id !== id ? host : { id, name: host.name, ...(next ? { user: next } : {}) }) };
 }
 
 /** Add or replace a host and make it the active one. */
@@ -53,7 +91,7 @@ export function removeHost(index: HostIndex, id: string): HostIndex {
 export function renameHost(index: HostIndex, id: string, name: string): HostIndex {
   const trimmed = name.trim();
   if (!trimmed) return index;
-  return { ...index, hosts: index.hosts.map((host) => host.id === id ? { id, name: trimmed } : host) };
+  return { ...index, hosts: index.hosts.map((host) => host.id === id ? { ...host, name: trimmed } : host) };
 }
 
 export type LocationChoice = { id: string; name: string; detail: string; selected: boolean };
@@ -62,11 +100,12 @@ export type LocationChoice = { id: string; name: string; detail: string; selecte
 export function locationChoices(index: HostIndex, credentials: Readonly<Record<string, Pick<Credential, 'origin'>>>): LocationChoice[] {
   return [
     { id: DEVICE_ID, name: 'This device', detail: 'Models on this phone', selected: index.active === DEVICE_ID },
-    ...index.hosts.flatMap(({ id, name }) => {
+    ...index.hosts.flatMap(({ id, name, user }) => {
       const origin = credentials[id]?.origin;
       if (!origin) return [];
       const address = new URL(origin).host;
-      return [{ id, name: name || address, detail: address, selected: index.active === id }];
+      const as = identityName(user);
+      return [{ id, name: name || address, detail: as ? `${address}  ·  as ${as}` : address, selected: index.active === id }];
     }),
   ];
 }

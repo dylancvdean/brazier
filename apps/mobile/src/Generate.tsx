@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, Image, Keyboard, Platform, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
-import { DaemonError, type Model } from './api.ts';
+import { DaemonError, waitingForTurn, type Model } from './api.ts';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
 import { Gallery } from './Gallery.tsx';
 import { whenLabel } from './history.ts';
@@ -34,11 +34,15 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   const styles = useStyles();
   const palette = useTheme();
   const [models, setModels] = useState<Model[] | null>(null);
+  /** The model list could not be read, which is not the same as the host having none. */
+  const [unlisted, setUnlisted] = useState(false);
   const [form, setForm] = useState(() => blank('image'));
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [shown, setShown] = useState<HistoryEntry | null>(null);
   const [active, setActive] = useState<ActiveGeneration | null>(null);
   const [running, setRunning] = useState(false);
+  // This user's job is waiting behind another user's on the host.
+  const [queued, setQueued] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState('');
   const [showModels, setShowModels] = useState(false);
@@ -59,7 +63,8 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
     const job = waiting.current;
     if (!job || !api.watch || !alive.current) return;
     if (idle.current.job !== job) idle.current = { job, polls: 0, seen: false };
-    if (found) { idle.current.seen = true; idle.current.polls = 0; return; }
+    // A job waiting behind another user's is not running yet, and is not lost either.
+    if (found || api.queued?.()) { idle.current.seen = true; idle.current.polls = 0; return; }
     // A connection lost while the app is open (a change of network) can stay silent too: a host that worked on
     // the job and has since been idle this long has answered, and the answer did not arrive.
     if (idle.current.seen && (idle.current.polls += 1) >= ORPHAN_POLLS) orphan.current = job;
@@ -95,11 +100,12 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       const found = await api.models();
       if (!alive.current) return;
       setModels(found);
+      setUnlisted(false);
       // A model on this device can have been deleted in Models since it was chosen.
       setForm((previous) => previous.modelId && !(api.local && !found.some(({ id }) => id === previous.modelId)) ? previous
         : { ...previous, modelId: generationModels(found, previous.modality)[0]?.id ?? '' });
     } catch (cause) {
-      if (alive.current) { setModels((previous) => previous ?? []); report(cause); }
+      if (alive.current) { setModels((previous) => previous ?? []); setUnlisted(true); report(cause); }
     }
   }
 
@@ -124,6 +130,11 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       // Nothing new, and the host is no longer working: the job failed or was stopped there.
       void api.active().then((found) => {
         if (found || !alive.current || awaited.current !== since) return;
+        // Still waiting its turn behind another user's job: look again shortly.
+        if (api.queued?.()) {
+          setTimeout(() => { if (alive.current && awaited.current === since) setResumed((count) => count + 1); }, 5_000);
+          return;
+        }
         // The host lists a result a moment after it stops working: look once more before calling it lost.
         if (!since.checked) {
           since.checked = true;
@@ -168,7 +179,9 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   useEffect(() => {
     if (api.local && !running) return undefined;
     let current = true;
-    const poll = () => api.active().then((found) => { if (current) { setActive(found); settle(found); } }, () => undefined);
+    const poll = () => api.active().then((found) => {
+      if (current) { setActive(found); setQueued(api.queued?.() === true); settle(found); }
+    }, () => undefined);
     void poll();
     const timer = setInterval(poll, running || active ? 1000 : 5000);
     return () => { current = false; clearInterval(timer); };
@@ -318,11 +331,11 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
           </Text>
         </Pressable>)}
       </View>}
-      {models && !choices.length ? <Text style={styles.emptyText}>
+      {models && !choices.length && !unlisted ? <Text style={styles.emptyText}>
         {api.local ? `No ${form.modality} model is on this device. Add one in Models${form.modality === 'image' ? ' from a Hugging Face repository' : ''}.`
           : `No ${form.modality} model is installed on ${hostName}. Add one in the desktop app’s Models view.`}
       </Text> : null}
-      {models && !choices.length && onOpenModels ? <Action label="Add a model" onPress={onOpenModels} /> : null}
+      {models && !choices.length && !unlisted && onOpenModels ? <Action label="Add a model" onPress={onOpenModels} /> : null}
       <TextInput accessibilityLabel="Prompt" style={[styles.input, styles.invite]} multiline value={form.prompt}
         onChangeText={(prompt) => set({ prompt })} editable={!running} placeholderTextColor={palette.muted}
         placeholder={form.modality === 'image' ? 'Describe the image' : 'Describe the video'} />
@@ -361,7 +374,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       {error ? <Text selectable accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
       {busy ? <View style={styles.card}>
         <Text accessibilityRole="progressbar" style={styles.listText}>
-          {cancelling ? 'Stopping…' : progress.label}
+          {cancelling ? 'Stopping…' : running && !active && queued ? waitingForTurn(hostName) : progress.label}
         </Text>
         {active && !running ? <Text numberOfLines={2} style={styles.listMeta}>
           {active.origin === 'model' ? 'Started by a chat' : 'Started elsewhere'}: {active.prompt}
@@ -395,7 +408,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
           <Text style={styles.listText}>{label(id)}</Text>
         </Pressable>)}
         {!choices.length ? <Text style={[styles.emptyText, { padding: 18 }]}>
-          {models ? `No ${form.modality} model is installed on ${hostName}.` : 'Loading models…'}
+          {unlisted ? `Could not read the models on ${hostName}.` : models ? `No ${form.modality} model is installed on ${hostName}.` : 'Loading models…'}
         </Text> : null}
       </ScrollView>
     </Sheet>

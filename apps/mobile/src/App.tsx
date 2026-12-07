@@ -5,14 +5,15 @@ import { withReconnect } from './reconnect.ts';
 import { Alert, AppState, BackHandler, Pressable, ScrollView, Share, Text, useColorScheme, View } from 'react-native';
 import { daemonClient, DaemonError, UnreachableError, type Credential, type Host } from './api.ts';
 import { Chat } from './Chat.tsx';
-import { hostGenerator } from './blobFiles.ts';
+import { hostGenerator, keepMediaFor } from './blobFiles.ts';
 import { Generate } from './Generate.tsx';
 import { HostModels } from './HostModels.tsx';
 import { HostSwitch } from './HostSwitch.tsx';
-import { defaultPreferences, DEVICE_ID, hostId, renameHost, selectHost, type Preferences } from './hosts.ts';
+import { defaultPreferences, DEVICE_ID, hostId, identifyHost, renameHost, userKey, selectHost, type Preferences } from './hosts.ts';
 import { deviceBackend, deviceEngine, deviceGenerator, interruptedLoadReport } from './local/device.ts';
 import { Knowledge } from './Knowledge.tsx';
 import { Licenses } from './Licenses.tsx';
+import { Users } from './Users.tsx';
 import { Memories } from './Memories.tsx';
 import { Models } from './Models.tsx';
 import { backStep, type AppView } from './navigation.ts';
@@ -104,6 +105,8 @@ function Shell({ preferences, onPreferences }: {
   latestCredential.current = credential;
   function reportAccess(error: unknown) {
     if (credential !== latestCredential.current) return;
+    // The owner can change what this phone's user may do while the app is open; ask the host again.
+    if (error instanceof DaemonError && error.status === 403) { setRevision((value) => value + 1); return; }
     const pairAgain = error instanceof DaemonError && [401, 409].includes(error.status ?? 0);
     setAccess({ message: errorText(error), pairAgain });
     // A host that cannot be reached for now keeps its screens: a draft, an open conversation or a running
@@ -145,11 +148,20 @@ function Shell({ preferences, onPreferences }: {
         setVerified({ credential, host: result });
         // A check on return to the foreground can succeed after an earlier one failed.
         setAccess(null);
-        // A host migrated from a single-host build has no name until it is first reached.
+        // The owner's phone learns whether the host has other users, so one person alone is not shown a name.
+        const shared = result.user?.role === 'admin' && result.scopes.includes('management')
+          ? await daemonClient(fetch, credential).users().then(({ data }) => data.length > 1, () => undefined) : undefined;
+        if (!active) return;
         setSaved((current) => {
           const id = hostId(credential);
-          if (current.index.hosts.find((entry) => entry.id === id)?.name !== '') return current;
-          const index = renameHost(current.index, id, result.displayName);
+          const entry = current.index.hosts.find((host) => host.id === id);
+          // A host migrated from a single-host build has no name until it is first reached.
+          const named = entry?.name === '' ? renameHost(current.index, id, result.displayName) : current.index;
+          const index = identifyHost(named, id, result.user && {
+            id: result.user.id, name: result.user.name, role: result.user.role,
+            ...((shared ?? entry?.user?.shared) ? { shared: true } : {}),
+          });
+          if (index === current.index) return current;
           void saveIndex(index).catch(() => undefined);
           return { ...current, index };
         });
@@ -220,8 +232,8 @@ function Shell({ preferences, onPreferences }: {
         {storageError ? <ErrorText message={storageError} /> : null}
       </>} footer={!credential && !onDevice ? <Action label="Use models on this device instead" quiet
         onPress={() => { void applyIndex(selectHost(saved.index, DEVICE_ID)); setView('chat'); }} /> : null}
-        onCancel={credential || onDevice ? () => setView('settings') : undefined} onPaired={async (issued, name) => {
-        const index = await saveHost(saved.index, issued, name);
+        onCancel={credential || onDevice ? () => setView('settings') : undefined} onPaired={async (issued, name, user) => {
+        const index = await saveHost(saved.index, issued, name, user && { id: user.id, name: user.name, role: user.role });
         setSaved({ index, credentials: { ...saved.credentials, [hostId(issued)]: issued } });
         setStorageError('');
         setView('chat');
@@ -237,6 +249,7 @@ function Shell({ preferences, onPreferences }: {
       onSelect={(id) => { void applyIndex(selectHost(saved.index, id)); setView('chat'); }}
       onRename={(id, next) => void applyIndex(renameHost(saved.index, id, next))}
       onRemove={(id) => void remove(id)} onAdd={() => setView('pairing')} onModels={() => setView('models')} onHostModels={() => setView('hostModels')}
+      onUsers={host?.user?.role === 'admin' && host.scopes.includes('management') ? () => setView('users') : undefined}
       onKnowledge={() => setView('knowledge')} onMemory={() => setView('memory')} onLicenses={() => setView('licenses')} onClose={() => setView('chat')} />;
   const models = <Models onClose={() => setView(onDevice ? 'chat' : 'settings')}
     onChanged={() => setModelsRevision((value) => value + 1)} />;
@@ -249,13 +262,19 @@ function Shell({ preferences, onPreferences }: {
   const location = (title?: string, busy?: boolean) => <HostSwitch saved={saved} title={title} busy={busy}
     onSelect={choose} onManage={() => setView('settings')} />;
   const licenses = <Licenses onClose={() => setView('settings')} />;
+  const identity = credential ? saved.index.hosts.find(({ id }) => id === hostId(credential))?.user : undefined;
+  if (credential) keepMediaFor(credential, userKey(identity));
+  const users = <Users client={onDevice || access || !host?.scopes.includes('management') || host.user?.role !== 'admin' ? null : hostBackend}
+    invite={credential && host ? { origin: credential.origin, hostName: name, scopes: host.scopes,
+      ...(credential.certificateSha256 ? { certificateSha256: credential.certificateSha256 } : {}) } : null}
+    hostName={name} onChanged={() => setRevision((value) => value + 1)} onClose={() => setView('settings')} />;
   const memory = <Memories client={onDevice || access || !host ? null : hostBackend} onDevice={onDevice} hostName={name} onClose={() => setView('settings')} />;
 
 
   // Chat stays mounted behind Settings and Models so a draft or a running reply survives the visit.
   if (onDevice || !credential || !hostBackend || !generator) {
     return <>
-      {view === 'settings' ? settings : view === 'models' ? models : view === 'hostModels' ? hostModels : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : view === 'memory' ? memory : null}
+      {view === 'settings' ? settings : view === 'models' ? models : view === 'hostModels' ? hostModels : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : view === 'memory' ? memory : view === 'users' ? users : null}
       {generateOpened ? <View style={view === 'generate' ? styles.flex : { display: 'none' }}>
         <Generate key={DEVICE_ID} generator={deviceGenerator} hostName="This device" visible={view === 'generate'}
           onUnauthorized={() => undefined} onClose={() => setView('chat')} onOpenModels={() => setView('models')} />
@@ -279,6 +298,7 @@ function Shell({ preferences, onPreferences }: {
   if (view === 'knowledge' && (blocked || !host)) return knowledge;
   if (view === 'licenses' && (blocked || !host)) return licenses;
   if (view === 'memory' && (blocked || !host)) return memory;
+  if (view === 'users' && (blocked || !host)) return users;
 
   if (blocked) {
     const access = blocked;
@@ -286,7 +306,9 @@ function Shell({ preferences, onPreferences }: {
       <Text style={styles.brand}>Brazier</Text>
       <Text accessibilityRole="header" style={styles.heading}>
         {access.pairAgain ? `Pair with ${name} again` : `Can’t reach ${name}`}</Text>
-      <Text accessibilityRole="alert" style={styles.body}>{access.message}</Text>
+      <Text accessibilityRole="alert" style={styles.body}>{access.pairAgain && identity?.role === 'member'
+        ? `This phone no longer has access to ${name} as ${identity.name}. The host’s owner removed this device or ${identity.name}’s account. Ask them for a new invitation, then pair again.`
+        : access.message}</Text>
       {storageError ? <ErrorText message={storageError} /> : null}
       {location()}
       {access.pairAgain
@@ -314,23 +336,24 @@ function Shell({ preferences, onPreferences }: {
       style={{ paddingHorizontal: 12, paddingVertical: 6 }} onPress={() => setRevision((value) => value + 1)}>
       <Text accessibilityLiveRegion="polite" style={styles.listMeta}>Can’t reach {name}. Reconnecting… Tap to retry now.</Text>
     </Pressable> : null}
-    {view === 'settings' ? settings : view === 'models' ? models : view === 'hostModels' ? hostModels : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : view === 'memory' ? memory : null}
+    {view === 'settings' ? settings : view === 'models' ? models : view === 'hostModels' ? hostModels : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : view === 'memory' ? memory : view === 'users' ? users : null}
     {/* Stays mounted once opened so a running generation is not lost on returning to the chat. */}
     {generateOpened ? <View style={view === 'generate' ? styles.flex : { display: 'none' }}>
-      <Generate key={hostId(credential)} generator={generator} hostName={name} visible={view === 'generate'}
+      <Generate key={hostId(credential) + userKey(identity)} generator={generator} hostName={name} visible={view === 'generate'}
         onUnauthorized={reportAccess} onClose={() => setView('chat')} />
     </View> : null}
     <View style={main === 'chat' ? styles.flex : { display: 'none' }}>
-      <Chat key={hostId(credential)} backend={hostBackend} credential={credential} hostName={name} modelsRevision={modelsRevision}
+      <Chat key={hostId(credential) + userKey(identity)} backend={hostBackend} credential={credential} hostName={name} modelsRevision={modelsRevision}
         disabledTools={preferences.disabledTools} onDisabledTools={(disabledTools) => onPreferences({ disabledTools })}
         onUnauthorized={reportAccess} onOpenSettings={() => setView('settings')} onOpenAgent={() => setAgent('shown')}
         onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} location={location} />
     </View>
     {agent === 'unopened' ? null : <View style={main === 'agent' ? styles.flex : { display: 'none' }}>
       {host.scopes.includes('agent')
-        ? <Agent key={hostId(credential)} credential={credential} hostName={name} onUnauthorized={reportAccess}
+        ? <Agent key={hostId(credential) + userKey(identity)} credential={credential} hostName={name} onUnauthorized={reportAccess}
           onOpenChat={() => setAgent('hidden')} onOpenSettings={() => setView('settings')} />
-        : <AgentUnavailable hostName={name} onBack={() => setAgent('hidden')} />}
+        : <AgentUnavailable hostName={name} userName={host.user?.role === 'member' && !host.user.agent_allowed ? host.user.name : undefined}
+          onRetry={() => setRevision((value) => value + 1)} onBack={() => setAgent('hidden')} />}
     </View>}
   </>;
 }

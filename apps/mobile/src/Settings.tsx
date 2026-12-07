@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Alert, BackHandler, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
-import { DEVICE_ID, type HostIndex } from './hosts.ts';
+import { DEVICE_ID, identityName, type HostIndex } from './hosts.ts';
 import type { SavedHosts } from './storage.ts';
 import { useTheme, type ThemePreference } from './theme.ts';
 import { Action, barTextScale, dragDismiss, ErrorText, IconButton, KeyboardScreen, useStyles } from './ui.tsx';
@@ -13,8 +13,10 @@ export function hostLabel(index: HostIndex, id: string, origin: string): string 
   return index.hosts.find((host) => host.id === id)?.name || new URL(origin).host;
 }
 
-export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onRemove, onAdd, onModels, onHostModels, onKnowledge, onMemory, onLicenses, onClose }: {
+export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onRemove, onAdd, onModels, onHostModels, onKnowledge, onMemory, onUsers, onLicenses, onClose }: {
   saved: SavedHosts; theme: ThemePreference; error: string;
+  /** Set on the owner's phone when it may manage the host in use. */
+  onUsers?: () => void;
   onTheme: (theme: ThemePreference) => void; onSelect: (id: string) => void;
   onRename: (id: string, name: string) => void; onRemove: (id: string) => void;
   onAdd: () => void; onModels: () => void; onHostModels: () => void; onKnowledge: () => void; onMemory: () => void; onLicenses: () => void; onClose?: () => void;
@@ -71,7 +73,7 @@ export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onR
           <Action label="Models" quiet onPress={onModels} />
         </View>
       </View>
-      {saved.index.hosts.map(({ id }) => {
+      {saved.index.hosts.map(({ id, user }) => {
         const credential = saved.credentials[id];
         if (!credential) return null;
         const active = saved.index.active === id;
@@ -91,10 +93,13 @@ export function Settings({ saved, theme, error, onTheme, onSelect, onRename, onR
           </> : <>
             <Text style={styles.body}>{label}{active ? '  ·  In use' : ''}</Text>
             <Text selectable style={styles.listMeta}>{credential.origin}</Text>
+            {identityName(user) ? <Text style={styles.listMeta}>
+              Signed in as {user?.name}{user?.role === 'admin' ? '  ·  Owner' : ''}</Text> : null}
             <View style={styles.row}>
               {active ? <Action label="Models" quiet onPress={onHostModels} />
                 : <Action label="Use this host" onPress={() => onSelect(id)} />}
               <Action label="Rename" quiet onPress={() => setRenaming({ id, name: label })} />
+              {active && onUsers ? <Action label="Users" quiet onPress={onUsers} /> : null}
               <Action label="Remove" danger onPress={() => Alert.alert(
                 `Remove ${label}?`, 'This device forgets the host. Revoke the device on the host to end its access.',
                 [{ text: 'Cancel', style: 'cancel' }, { text: 'Remove', style: 'destructive', onPress: () => onRemove(id) }],

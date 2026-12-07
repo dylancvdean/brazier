@@ -5,7 +5,7 @@ import { BackHandler, Platform, ScrollView, Text, TextInput, View } from 'react-
 import { parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
 import {
   claimInvite, pairingOrigin, previewInvite, UnreachableError,
-  type Credential, type InviteInput, type Preview,
+  type Credential, type HostUser, type InviteInput, type Preview,
 } from './api.ts';
 import { checkLocalNetwork } from './localNetwork';
 import { pinCertificate } from './tlsPinning';
@@ -29,7 +29,7 @@ const fields = [
 
 /** `onPaired` must persist the credential and throw if it cannot. `header` and `footer` scroll with the form. */
 export function Pairing({ onPaired, onCancel, header, footer }: {
-  onPaired: (credential: Credential, hostName: string) => Promise<void>; onCancel?: () => void;
+  onPaired: (credential: Credential, hostName: string, user?: HostUser) => Promise<void>; onCancel?: () => void;
   header?: ReactNode; footer?: ReactNode;
 }) {
   const styles = useStyles();
@@ -109,7 +109,7 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
     try {
       const issued = await claimInvite(fetch, review.input, review.preview);
       try {
-        await onPaired(issued, review.preview.daemon.display_name);
+        await onPaired(issued, review.preview.daemon.display_name, review.preview.user);
       } catch {
         throw new Error('Invite claimed, but the credential was not saved. Ask the host to revoke this device and issue a fresh invite.');
       }
@@ -125,10 +125,13 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
 
   return <ScrollView contentContainerStyle={styles.panel} keyboardShouldPersistTaps="handled" keyboardDismissMode={dragDismiss}>
     {header}
-    <Text accessibilityRole="header" style={styles.heading}>{review ? 'Review pairing' : 'Pair with your host'}</Text>
+    <Text accessibilityRole="header" style={styles.heading}>{!review ? 'Pair with your host'
+      : review.preview.user ? `Joining ${review.preview.daemon.display_name} as ${review.preview.user.name}` : 'Review pairing'}</Text>
     {error ? <ErrorText message={error} /> : null}
     {review ? <>
-      <Text style={styles.body}>Check that these match what the host shows, then confirm.</Text>
+      <Text style={styles.body}>{review.preview.user?.role === 'member'
+        ? `This phone will see ${review.preview.user.name}’s conversations, files and memories on this host, and nobody else’s. Check that these match what the host shows, then confirm.`
+        : 'Check that these match what the host shows, then confirm.'}</Text>
       <View style={styles.card}>
         {([
           ['Host', review.preview.daemon.display_name], ['Address', review.input.origin],
@@ -138,6 +141,11 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
           <Text style={styles.body}>{value}</Text>
         </View>)}
       </View>
+      {review.preview.warnings?.map(({ code, message }) => <View key={code + message} accessible accessibilityRole="alert"
+        style={[styles.card, { borderColor: palette.danger }]}>
+        <Text style={styles.label}>{code === 'agent_host_access' ? 'Agent access' : 'Before you confirm'}</Text>
+        <Text style={styles.body}>{message}</Text>
+      </View>)}
       {busy ? <Busy label={busy} /> : null}
       <Action label="Confirm and pair" disabled={!!busy} onPress={() => void claim()} />
       <Action label="Cancel" disabled={!!busy} quiet onPress={cancelReview} />

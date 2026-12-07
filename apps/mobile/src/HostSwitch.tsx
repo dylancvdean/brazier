@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { Platform, Pressable, ScrollView, Text, View } from 'react-native';
-import { locationChoices } from './hosts.ts';
+import { identityName, locationChoices } from './hosts.ts';
 import type { SavedHosts } from './storage.ts';
 import { Action, barTextScale, Sheet, useStyles } from './ui.tsx';
 
@@ -24,8 +24,11 @@ export function HostSwitch({ saved, title, busy = false, onSelect, onManage }: {
   };
   const dismissed = () => { const next = afterDismiss.current; afterDismiss.current = null; next?.(); };
   const choices = locationChoices(saved.index, saved.credentials);
-  const current = choices.find(({ selected }) => selected)?.name ?? 'Choose';
-  const hint = `Inference runs on ${current}. Change`;
+  const place = choices.find(({ selected }) => selected)?.name ?? 'Choose';
+  // On a host with other users, the name this phone is known by there.
+  const as = identityName(saved.index.hosts.find(({ id }) => id === saved.index.active)?.user);
+  const current = as ? `${place}  ·  ${as}` : place;
+  const hint = `Inference runs on ${place}${as ? `, as ${as}` : ''}. Change`;
   return <>
     {title === undefined
       ? <Pressable accessibilityRole="button" accessibilityLabel={hint} hitSlop={6} style={[styles.chip, { alignSelf: 'center' }]}
