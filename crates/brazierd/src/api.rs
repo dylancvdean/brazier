@@ -9444,7 +9444,16 @@ async fn queued_stream(
                    user_id: String| async move {
         // The turn is this user's until its stream ends or nobody is reading.
         let _permit = permit;
-        while let Some(item) = source.recv().await {
+        loop {
+            // A stopped turn is no longer read: let go of the model's stream
+            // now, so a tool still running for it stops too.
+            let item = tokio::select! {
+                item = source.recv() => item,
+                () = tx.closed() => break,
+            };
+            let Some(item) = item else {
+                break;
+            };
             if let Ok(StreamEvent::Tool(invocation)) = &item {
                 for blob in &invocation.media {
                     grant_blob(&state, &user_id, &blob.sha256).await;
@@ -9640,9 +9649,11 @@ fn relay_turn(
     rx
 }
 
-/// The tool rounds of an interrupted turn that ran to the end: a round still
-/// missing a result cannot be sent back to a model. The text and reasoning
-/// that opened a dropped round are returned so they are kept as the reply.
+/// The tool rounds of an interrupted turn that ran to the end: a call still
+/// missing a result cannot be sent back to a model. A round cut short keeps
+/// the calls that were answered, and with them what they made. The text and
+/// reasoning that opened a round with no answer are returned so they are
+/// kept as the reply.
 fn finished_rounds(
     mut transcript: Vec<OpenAiMessage>,
 ) -> (Vec<OpenAiMessage>, Option<(String, String)>) {
@@ -9656,18 +9667,21 @@ fn finished_rounds(
         .iter()
         .filter_map(|message| message.tool_call_id.as_deref())
         .collect();
-    let complete = transcript[start]
+    let answered_calls: Vec<Value> = transcript[start]
         .tool_calls
         .as_ref()
         .and_then(Value::as_array)
-        .is_some_and(|calls| {
-            calls.iter().all(|call| {
-                call.get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| answered.contains(id))
-            })
-        });
-    if complete {
+        .into_iter()
+        .flatten()
+        .filter(|call| {
+            call.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| answered.contains(id))
+        })
+        .cloned()
+        .collect();
+    if !answered_calls.is_empty() {
+        transcript[start].tool_calls = Some(Value::Array(answered_calls));
         return (transcript, None);
     }
     let opening = transcript.swap_remove(start);
@@ -12917,6 +12931,69 @@ mod tests {
         assert_eq!(
             stored[9].metadata.as_ref().unwrap()["reasoning_content"],
             "Still thinking"
+        );
+
+        // A turn stopped part-way through a round keeps the calls that were
+        // answered and the media they made.
+        let image = blob_store::store_bytes(
+            &state.data_dir,
+            b"first image",
+            "image/png",
+            Some("generated.png"),
+        )
+        .await
+        .unwrap();
+        let (tx, source) = mpsc::channel(8);
+        let mut relayed = relay_turn(source, Some(turn(&stored[3].id)), slot());
+        let both = json!([
+            { "id": "image-1", "type": "function",
+              "function": { "name": "generate_image", "arguments": "{}" } },
+            { "id": "image-2", "type": "function",
+              "function": { "name": "generate_image", "arguments": "{}" } },
+        ]);
+        for event in [
+            StreamEvent::TranscriptMessage(message(
+                "assistant",
+                json!("Two pictures."),
+                Some(both),
+                None,
+            )),
+            StreamEvent::Tool(brazier_runtime::tools::ToolInvocation {
+                call_id: "image-1".to_owned(),
+                name: "generate_image".to_owned(),
+                arguments: "{}".to_owned(),
+                output: "done".to_owned(),
+                is_error: false,
+                media: vec![brazier_runtime::tools::ToolMedia {
+                    sha256: image.sha256.clone(),
+                    mime_type: "image/png".to_owned(),
+                    name: None,
+                }],
+            }),
+            StreamEvent::TranscriptMessage(message("tool", json!("done"), None, Some("image-1"))),
+        ] {
+            tx.send(Ok(event)).await.unwrap();
+        }
+        for _ in 0..3 {
+            assert!(relayed.recv().await.is_some());
+        }
+        assert!(turns::cancel(&conversation.id));
+        assert!(relayed.recv().await.is_none());
+        assert!(!turns::wait(&conversation.id, Duration::from_secs(5)).await);
+        let after_partial = state
+            .db
+            .user(ADMIN)
+            .list_messages(&conversation.id)
+            .await
+            .unwrap();
+        assert_eq!(after_partial.len(), 13);
+        let opening = after_partial[10].tool_calls.as_ref().unwrap();
+        assert_eq!(opening.as_array().unwrap().len(), 1);
+        assert_eq!(opening[0]["id"], "image-1");
+        assert_eq!(after_partial[11].tool_call_id.as_deref(), Some("image-1"));
+        assert_eq!(
+            after_partial[12].content[0]["brazier_blob"]["sha256"],
+            image.sha256
         );
     }
 
