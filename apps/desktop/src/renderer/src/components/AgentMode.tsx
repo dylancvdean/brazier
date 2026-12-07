@@ -1198,6 +1198,7 @@ export function AgentMode(props: Props): React.JSX.Element {
       case 'run-cancelled': {
         setRunning(false)
         setStreaming('')
+        setReasoning('')
         setApprovals([])
         setPrefill(null)
         reconcileActiveSession()
@@ -1206,6 +1207,7 @@ export function AgentMode(props: Props): React.JSX.Element {
       case 'run-failed': {
         setRunning(false)
         setStreaming('')
+        setReasoning('')
         setApprovals([])
         setPrefill(null)
         onError(event.error)
