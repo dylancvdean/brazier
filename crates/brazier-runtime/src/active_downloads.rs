@@ -93,6 +93,20 @@ impl ActiveDownloads {
         flag
     }
 
+    /// Register a worker unless one is already registered for this job.
+    pub fn register_if_idle(&self, job_id: &str) -> Option<Arc<StopFlag>> {
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if jobs.contains_key(job_id) {
+            return None;
+        }
+        let flag = Arc::new(StopFlag::default());
+        jobs.insert(job_id.to_owned(), Entry { flag: flag.clone() });
+        Some(flag)
+    }
+
     /// Ask a running download to stop. Returns false when it is not running,
     /// in which case the caller updates the job row directly.
     pub fn stop(&self, job_id: &str, reason: StopReason) -> bool {
@@ -180,6 +194,19 @@ mod tests {
         flag.request(StopReason::Cancel);
         flag.request(StopReason::Pause);
         assert_eq!(flag.reason(), Some(StopReason::Cancel));
+    }
+
+    #[test]
+    fn a_second_worker_for_a_running_job_is_refused() {
+        let active = ActiveDownloads::new();
+        let flag = active.register_if_idle("job-1").expect("first worker");
+        assert!(active.register_if_idle("job-1").is_none());
+
+        assert!(active.stop("job-1", StopReason::Pause));
+        assert_eq!(flag.reason(), Some(StopReason::Pause));
+
+        active.finish_if_matches("job-1", &flag);
+        assert!(active.register_if_idle("job-1").is_some());
     }
 
     #[test]
