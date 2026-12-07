@@ -584,10 +584,16 @@ export async function computerPreview(sessionId: string): Promise<ComputerAction
   })
 }
 
-export async function stopComputerSession(sessionId: string): Promise<void> {
-  await computerRequest(`/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/stop`, {
-    method: 'POST'
-  })
+export async function stopComputerSession(
+  sessionId: string,
+  /** The daemon that owns the session, when Computer mode may have moved since. */
+  address?: Promise<string>
+): Promise<void> {
+  await computerRequest(
+    `/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/stop`,
+    { method: 'POST' },
+    address
+  )
 }
 
 export async function setComputerSafetyAuthority(

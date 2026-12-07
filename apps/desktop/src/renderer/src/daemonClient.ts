@@ -106,8 +106,12 @@ export async function computerDaemonAddress(): Promise<string> {
 }
 
 /** `request`, addressed to the daemon Computer mode acts on. */
-export async function computerRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  return requestAt(await computerDaemonAddress(), path, init)
+export async function computerRequest<T>(
+  path: string,
+  init?: RequestInit,
+  address: Promise<string> = computerDaemonAddress()
+): Promise<T> {
+  return requestAt(await address, path, init)
 }
 
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
