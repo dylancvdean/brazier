@@ -3904,18 +3904,39 @@ async fn computer_stream(
         .subscribe_screencast(&id)
         .await
         .map_err(ApiError::bad_request)?;
+    // A stream outlives the request that opened it, so a paired device's
+    // access is checked again while it runs.
+    let mut recheck = tokio::time::interval(Duration::from_secs(2));
     let events = stream! {
         loop {
-            match frames.recv().await {
-                Ok(data) => yield Ok::<Event, Infallible>(Event::default().data(data)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
+            tokio::select! {
+                frame = frames.recv() => match frame {
+                    Ok(data) => yield Ok::<Event, Infallible>(Event::default().data(data)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                },
+                _ = recheck.tick() => {
+                    if !computer_use_still_allowed(&state, &auth).await {
+                        break;
+                    }
+                }
             }
         }
     };
     Ok(Sse::new(events)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
         .into_response())
+}
+
+/// Whether a caller that was let into Computer Use may still use it.
+async fn computer_use_still_allowed(state: &AppState, auth: &AuthContext) -> bool {
+    if auth.owner {
+        return true;
+    }
+    match state.db.get_user(&auth.user_id).await {
+        Ok(Some(user)) => user.remote_computer_use && (user.is_admin() || user.agent_allowed),
+        _ => false,
+    }
 }
 
 async fn computer_exec_action(
