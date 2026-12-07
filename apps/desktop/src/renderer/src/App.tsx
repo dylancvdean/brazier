@@ -161,7 +161,13 @@ import {
   visionCapabilityTitle,
   withMergedCapabilities
 } from './model-utils'
-import { branchSiblings, messageChain, refreshedMessageTip, ROOT_TIP } from './graph'
+import {
+  branchSiblings,
+  messageChain,
+  refreshedMessageTip,
+  ROOT_TIP,
+  withUnreadMessages
+} from './graph'
 import { buildChatDisplayItems, isHostMediaContext } from './chatDisplay'
 import {
   CHAT_SLASH_SUGGESTIONS,
@@ -1641,6 +1647,11 @@ export function App(): React.JSX.Element {
     const data = await listMessages(id)
     if (refreshId !== messageRefreshRef.current || id !== conversationIdRef.current) return
     if (background && (busyRef.current || incognitoRef.current || turn !== chatTurnRef.current)) return
+    if (busyRef.current && turn !== chatTurnRef.current) {
+      // A turn began during the read: its messages stay, and so does its place.
+      setMessages((current) => withUnreadMessages(data, current, id))
+      return
+    }
     const previousLast = lastMessageIdRef.current
     setMessages(data)
     setTipId((current) => background
@@ -3267,7 +3278,11 @@ export function App(): React.JSX.Element {
         turn
       )
       if (turn !== chatTurnRef.current) return
-      if (!incognitoRef.current) setMessages((current) => [...current, userMessage])
+      if (!incognitoRef.current) {
+        setMessages((current) =>
+          current.some((entry) => entry.id === userMessage.id) ? current : [...current, userMessage]
+        )
+      }
       setTipId(userMessage.id)
       setEditing(null)
       setDraft('')
