@@ -225,12 +225,6 @@ code {
   background: #0a0a0a;
 }
 
-.conversation-menu-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 4;
-}
-
 .conversation-menu p {
   max-width: 180px;
   margin: 4px 8px 6px;
@@ -2107,6 +2101,29 @@ code {
   margin-right: 7px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+.edit-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 7px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.edit-notice button {
+  padding: 3px 9px;
+  border: 1px solid #343434;
+  border-radius: 6px;
+  color: #d0d0d0;
+  font-size: 12px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.edit-notice button:hover:not(:disabled) {
+  background: #242424;
 }
 
 .attachment-tray,
