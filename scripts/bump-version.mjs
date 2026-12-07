@@ -32,8 +32,9 @@ replace('crates/brazier-runtime/python/streaming_asr_pkg/pyproject.toml', /^vers
 replace('crates/brazier-runtime/python/streaming_asr_pkg/brazier_streaming_asr/__init__.py', /^__version__ = ".+"$/m, `__version__ = "${version}"`)
 replace('PKGBUILD', /^pkgver=.+$/m, `pkgver=${pkgbuildVersion}`)
 
-// Workspace package versions are recorded in Cargo.lock. Regenerate it while
-// keeping dependency resolution offline so a version bump cannot upgrade deps.
-execFileSync('cargo', ['generate-lockfile', '--offline'], { cwd: root, stdio: 'inherit' })
+// Workspace package versions are recorded in Cargo.lock. Update only those
+// entries: regenerating the file re-resolves every dependency, which fails
+// once a locked version has been yanked.
+execFileSync('cargo', ['update', '--workspace', '--offline'], { cwd: root, stdio: 'inherit' })
 
 console.log(`Bumped Brazier to ${version}. Review and commit the changed files.`)
