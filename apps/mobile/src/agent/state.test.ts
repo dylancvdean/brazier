@@ -171,12 +171,15 @@ test('a reply stopped while it was being written stays in the transcript, once',
   assert.deepEqual([cancelled.streaming, cancelled.reasoning], ['', '']);
   assert.deepEqual(cancelled.messages.map((message) => message.role === 'assistant' && [message.text, message.reasoning]), [['half', 'think']]);
 
-  // A run that failed commits its partial reply itself before it ends.
-  const failed = reduce([
-    { ...base(), type: 'message-committed', message: { role: 'assistant', text: 'half', timestamp: 't' } },
-    { ...base(), type: 'run-failed', error: 'boom' },
-  ], writing);
+  const failed = applyEvent(writing, { ...base(), type: 'run-failed', error: 'boom' });
   assert.deepEqual(failed.messages.map((message) => message.role === 'assistant' && message.text), ['half']);
+
+  // A reply that was committed is not added again when the run ends.
+  const finished = reduce([
+    { ...base(), type: 'message-committed', message: { role: 'assistant', text: 'half', timestamp: 't' } },
+    { ...base(), type: 'run-completed', summary: { filesChanged: [], commandsRun: [], toolCalls: 0, failures: [], hostActions: [], approvalsRequested: 0, text: '' } },
+  ], writing);
+  assert.equal(finished.messages.length, 1);
 });
 
 test('lists power tools only when the host enabled them for the session', () => {

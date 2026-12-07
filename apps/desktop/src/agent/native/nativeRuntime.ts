@@ -495,24 +495,18 @@ export class NativeAgentSession implements AgentSession {
 
   /**
    * Keep the text of a reply that was stopped or cut off mid-stream, so it stays in the
-   * transcript and the next run can carry on from it.
+   * transcript and the next run can carry on from it. It is stored without a
+   * `message-committed` event: listeners take that event as a finished answer.
    */
-  private commitPartialReply(
-    run: ActiveRun,
-    splitter: ThinkStreamSplitter,
-    backendReasoning: string
-  ): void {
+  private commitPartialReply(splitter: ThinkStreamSplitter, backendReasoning: string): void {
     if (this.disposed || !splitter.visibleText.trim()) return
     const reasoning = (backendReasoning + splitter.reasoningText).trim()
-    this.commitMessage(
-      {
-        role: 'assistant',
-        text: splitter.visibleText,
-        reasoning: reasoning || undefined,
-        timestamp: new Date().toISOString()
-      },
-      run
-    )
+    this.commitMessage({
+      role: 'assistant',
+      text: splitter.visibleText,
+      reasoning: reasoning || undefined,
+      timestamp: new Date().toISOString()
+    })
   }
 
   private activeDefinitions(): AgentToolDefinition[] {
@@ -935,7 +929,7 @@ export class NativeAgentSession implements AgentSession {
           break
         } catch (cause) {
           if (abortController.signal.aborted) {
-            this.commitPartialReply(run, splitter, streamedReasoning)
+            this.commitPartialReply(splitter, streamedReasoning)
             throw cause
           }
           if (cause instanceof ContextOverflowError && !overflowRetried) {
@@ -956,7 +950,7 @@ export class NativeAgentSession implements AgentSession {
             if (abortController.signal.aborted) throw cause
             continue
           }
-          this.commitPartialReply(run, splitter, streamedReasoning)
+          this.commitPartialReply(splitter, streamedReasoning)
           throw cause
         }
       }

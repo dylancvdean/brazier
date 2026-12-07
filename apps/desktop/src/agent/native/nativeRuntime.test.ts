@@ -636,8 +636,13 @@ describe('NativeAgentSession run lifecycle', () => {
     const events = await collect(session.run({ text: 'hi' }))
 
     const partial = { role: 'assistant', text: 'Partial ans' }
-    expect(events.at(-2)).toMatchObject({ type: 'message-committed', message: partial })
     expect(events.at(-1)).toMatchObject({ type: 'run-failed' })
+    // Not announced as a committed message, which listeners take as a finished answer.
+    expect(
+      events.filter(
+        (event) => event.type === 'message-committed' && event.message.role === 'assistant'
+      )
+    ).toEqual([])
     expect(session.getState().messages.at(-1)).toMatchObject(partial)
     expect(broker.appendMessages).toHaveBeenLastCalledWith('sess-life', [
       expect.objectContaining(partial)
