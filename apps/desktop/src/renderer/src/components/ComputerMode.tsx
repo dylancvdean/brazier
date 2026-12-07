@@ -1,3 +1,4 @@
+import { computerExecutionMode } from '../computerExecution'
 import {
   Check,
   LoaderCircle,
@@ -141,6 +142,10 @@ export function ComputerMode(props: Props): React.JSX.Element {
   const { modelId, models, onError, onComposerChange, onSidebarChange, onOpenManage } = props
   const connectionProfile = useConnectionProfile()
   const [daemonPlatform, setDaemonPlatform] = useState<string | null>(null)
+  // On a remote, Computer mode acts on that host or on this computer; see the topbar pill.
+  // Changing it remounts this component, so reading it once is enough.
+  const actsHere =
+    connectionProfile.kind !== 'remote' || computerExecutionMode(connectionProfile) === 'local'
   const [osPermissions, setOsPermissions] = useState<OsPermissionStatus | null>(null)
   const modelLabel = useMemo(() => {
     const model = models.find((entry) => entry.id === modelId)
@@ -176,6 +181,11 @@ export function ComputerMode(props: Props): React.JSX.Element {
   const resolvingApproval = turnState.kind === 'resolving_approval'
 
   useEffect(() => {
+    if (connectionProfile.kind === 'remote' && actsHere) {
+      // Acting on this computer: its platform decides what is offered, not the host's.
+      setDaemonPlatform(window.brazier.platform)
+      return
+    }
     let current = true
     void window.brazier
       .getConnection()
@@ -188,12 +198,12 @@ export function ComputerMode(props: Props): React.JSX.Element {
     return () => {
       current = false
     }
-  }, [connectionProfile.id])
+  }, [connectionProfile.id, connectionProfile.kind, actsHere])
 
   useEffect(() => {
     if (
       target !== 'desktop' ||
-      connectionProfile.kind === 'remote' ||
+      !actsHere ||
       daemonPlatform === null ||
       daemonPlatform === 'windows'
     ) {
@@ -1085,14 +1095,14 @@ export function ComputerMode(props: Props): React.JSX.Element {
 
   const desktopPermissionsMissing =
     target === 'desktop' &&
-    connectionProfile.kind !== 'remote' &&
+    actsHere &&
     daemonPlatform !== 'windows' &&
     hasMissingOsPermissions(osPermissions)
 
   const targetUnavailable =
     daemonPlatform === null
       ? 'Checking for Computer Use…'
-      : target === 'desktop' && connectionProfile.kind === 'remote'
+      : target === 'desktop' && !actsHere
         ? `Desktop control isn’t enabled on ${connectionProfile.name}. Use Browser instead.`
         : daemonPlatform === 'windows'
           ? 'Computer Use isn’t available on Windows yet. Agent mode works.'
@@ -1187,8 +1197,8 @@ export function ComputerMode(props: Props): React.JSX.Element {
               onChange={(event) => setTarget(event.target.value as ComputerTarget)}
             >
               <option value="browser">Browser</option>
-              <option value="desktop" disabled={connectionProfile.kind === 'remote'}>
-                Desktop{connectionProfile.kind === 'remote' ? ' (activation required on the host)' : ''}
+              <option value="desktop" disabled={!actsHere}>
+                Desktop{!actsHere ? ' (activation required on the host)' : ''}
               </option>
             </select>
           </label>

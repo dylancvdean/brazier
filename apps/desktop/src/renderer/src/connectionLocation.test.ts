@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   agentExecutionChoices,
+  computerExecutionChoices,
   connectionStatusAdvice,
   connectionStatusLabel,
   remoteIdentityNote,
@@ -83,5 +84,31 @@ describe('who this device is on a remote', () => {
     expect(host.disabledReason).toContain('has not turned on Agent for you')
     const [allowed] = agentExecutionChoices(remote, ['inference'], { ...maya, agent_allowed: true })
     expect(allowed.disabledReason).toContain('not allowed to run agent tasks')
+  })
+})
+
+describe('computer execution choices', () => {
+  const user = { id: 'u1', name: 'Dee', role: 'member' as const, agent_allowed: true }
+
+  it('offers nothing while this computer is selected', () => {
+    expect(computerExecutionChoices(LOCAL_CONNECTION_PROFILE, undefined, true)).toEqual([])
+  })
+
+  it('disables the host until its owner allows remote computer use', () => {
+    const [host, local] = computerExecutionChoices(
+      remote,
+      { ...user, remote_computer_use: false },
+      true
+    )
+    expect(host.disabledReason).toContain('Remote computer use is off')
+    expect(local.disabledReason).toBeNull()
+    const [allowed] = computerExecutionChoices(remote, { ...user, remote_computer_use: true }, true)
+    expect(allowed.disabledReason).toBeNull()
+    // A host from before the setting does not report it and is not blocked.
+    expect(computerExecutionChoices(remote, user, true)[0].disabledReason).toBeNull()
+  })
+
+  it('disables this computer where computer use is unavailable', () => {
+    expect(computerExecutionChoices(remote, user, false)[1].disabledReason).toContain('Windows')
   })
 })
