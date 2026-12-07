@@ -144,10 +144,23 @@ export function VoiceMode(props: Props): React.JSX.Element {
     // The reader's own turn brings the conversation back to the end.
     if (ownMessage) follower.follow()
   }, [follower, ownMessage])
+  const openConversation = lastMessage?.conversationId ?? null
+  const sessionLive = snapshot.voiceStatus === 'live'
+  useEffect(() => {
+    // Another conversation or a new session starts at the end.
+    follower.follow()
+  }, [follower, openConversation, sessionLive])
   useEffect(() => {
     if (!follower.following()) return
     scrollAnchor.current?.scrollIntoView({ behavior: snapshot.streamingText ? 'auto' : 'smooth' })
-  }, [follower, snapshot.messages.length, snapshot.streamingText, snapshot.partialTranscript])
+  }, [
+    follower,
+    openConversation,
+    sessionLive,
+    snapshot.messages.length,
+    snapshot.streamingText,
+    snapshot.partialTranscript
+  ])
 
   useEffect(() => {
     setResolvingApproval(false)
