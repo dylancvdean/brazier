@@ -623,6 +623,60 @@ describe('NativeAgentSession run lifecycle', () => {
     expect(events.at(-1)).toMatchObject({ type: 'run-failed' })
   })
 
+  it('keeps the text of a reply that was cut off mid-stream', async () => {
+    const broker = makeMockBroker({
+      streamChatCompletion: vi.fn(
+        async (_req: StreamChatCompletionRequest, callbacks?: StreamChatCompletionCallbacks) => {
+          callbacks?.onContentDelta?.('Partial ans')
+          throw new StreamInterruptedError()
+        }
+      )
+    })
+    const session = await sessionFor(broker)
+    const events = await collect(session.run({ text: 'hi' }))
+
+    const partial = { role: 'assistant', text: 'Partial ans' }
+    expect(events.at(-2)).toMatchObject({ type: 'message-committed', message: partial })
+    expect(events.at(-1)).toMatchObject({ type: 'run-failed' })
+    expect(session.getState().messages.at(-1)).toMatchObject(partial)
+    expect(broker.appendMessages).toHaveBeenLastCalledWith('sess-life', [
+      expect.objectContaining(partial)
+    ])
+  })
+
+  it('keeps the text of a reply that was stopped mid-stream', async () => {
+    let streaming!: () => void
+    const started = new Promise<void>((resolve) => {
+      streaming = resolve
+    })
+    const broker = makeMockBroker({
+      streamChatCompletion: vi.fn(
+        (
+          _req: StreamChatCompletionRequest,
+          callbacks?: StreamChatCompletionCallbacks,
+          signal?: AbortSignal
+        ) =>
+          new Promise<StreamChatCompletionResult>((_resolve, reject) => {
+            callbacks?.onContentDelta?.('Half an ')
+            signal?.addEventListener('abort', () => reject(new Error('aborted')))
+            streaming()
+          })
+      )
+    })
+    const session = await sessionFor(broker)
+    const first = collect(session.run({ text: 'hi' }))
+    await started
+    await session.cancel()
+
+    expect(terminal(await first)).toEqual(['run-cancelled'])
+    await vi.waitFor(() =>
+      expect(session.getState().messages.at(-1)).toMatchObject({
+        role: 'assistant',
+        text: 'Half an '
+      })
+    )
+  })
+
   it('nudges once instead of ending the run on an empty reply', async () => {
     const requests: StreamChatCompletionRequest[] = []
     const broker = makeMockBroker({

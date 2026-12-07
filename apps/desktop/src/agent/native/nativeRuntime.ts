@@ -493,6 +493,28 @@ export class NativeAgentSession implements AgentSession {
     )
   }
 
+  /**
+   * Keep the text of a reply that was stopped or cut off mid-stream, so it stays in the
+   * transcript and the next run can carry on from it.
+   */
+  private commitPartialReply(
+    run: ActiveRun,
+    splitter: ThinkStreamSplitter,
+    backendReasoning: string
+  ): void {
+    if (this.disposed || !splitter.visibleText.trim()) return
+    const reasoning = (backendReasoning + splitter.reasoningText).trim()
+    this.commitMessage(
+      {
+        role: 'assistant',
+        text: splitter.visibleText,
+        reasoning: reasoning || undefined,
+        timestamp: new Date().toISOString()
+      },
+      run
+    )
+  }
+
   private activeDefinitions(): AgentToolDefinition[] {
     return this.definitions.filter((def) => this.enabledTools.includes(def.name))
   }
@@ -846,6 +868,7 @@ export class NativeAgentSession implements AgentSession {
         splitter = new ThinkStreamSplitter()
         const anchorLen = this.state.messages.length
         let producedOutput = false
+        let streamedReasoning = ''
         try {
           turnResult = await this.broker.streamChatCompletion(
             {
@@ -875,6 +898,7 @@ export class NativeAgentSession implements AgentSession {
               onReasoningDelta: (delta) => {
                 producedOutput = true
                 splitter.markBackendReasoning()
+                streamedReasoning += delta
                 this.emit(run, {
                   ...this.base(run, 'text-delta'),
                   delta,
@@ -904,7 +928,10 @@ export class NativeAgentSession implements AgentSession {
           }
           break
         } catch (cause) {
-          if (abortController.signal.aborted) throw cause
+          if (abortController.signal.aborted) {
+            this.commitPartialReply(run, splitter, streamedReasoning)
+            throw cause
+          }
           if (cause instanceof ContextOverflowError && !overflowRetried) {
             overflowRetried = true
             await this.compact(run)
@@ -923,6 +950,7 @@ export class NativeAgentSession implements AgentSession {
             if (abortController.signal.aborted) throw cause
             continue
           }
+          this.commitPartialReply(run, splitter, streamedReasoning)
           throw cause
         }
       }
