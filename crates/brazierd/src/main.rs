@@ -261,10 +261,9 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Some(brazierd::tls::load_or_create(&data_dir)?)
     };
-    if certificate
-        .as_ref()
-        .is_some_and(|value| value.classical_remains)
-    {
+    // Checked on every start, not only when serving HTTPS: the daemon may now
+    // sit on loopback behind a proxy that still forwards the old credentials.
+    if brazierd::tls::classical_remains(&data_dir) {
         let revoked = state.db.revoke_all_api_clients().await?;
         brazierd::tls::forget_classical(&data_dir)?;
         tracing::warn!(
