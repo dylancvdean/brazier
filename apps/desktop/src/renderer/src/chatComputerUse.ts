@@ -173,6 +173,10 @@ type RunOptions = {
 
 const sessions = new Map<string, ComputerSession>()
 const allowedForSession = new Set<string>()
+/** "Allow for this session" covers the chat and the target the prompt named, not the other target. */
+function grantKey(conversationId: string, target: ComputerTarget): string {
+  return `${target}:${conversationId}`
+}
 let desktopActiveFor: string | null = null
 
 function post<T>(path: string, body: unknown): Promise<T> {
@@ -194,6 +198,19 @@ async function sessionFor(options: RunOptions): Promise<ComputerSession> {
   })
   sessions.set(key, created)
   return created
+}
+
+/** Close what a deleted chat was using: its browser, and its "this session" approvals. */
+export function forgetChatComputer(conversationId: string): void {
+  for (const target of ['browser', 'desktop'] as const) {
+    allowedForSession.delete(grantKey(conversationId, target))
+  }
+  const session = sessions.get(conversationId)
+  if (!session) return
+  sessions.delete(conversationId)
+  void localComputerRequest(`/api/v1/computer/sessions/${encodeURIComponent(session.id)}`, {
+    method: 'DELETE'
+  }).catch(() => undefined)
 }
 
 async function holdDesktop(session: ComputerSession): Promise<void> {
@@ -238,7 +255,8 @@ export async function runChatComputerCall(options: RunOptions): Promise<ChatComp
   const action = chatComputerAction(options.call)
   if (action.type === 'error') return failure(action.error)
 
-  if (!options.settings.withoutAsking && !allowedForSession.has(options.conversationId)) {
+  const grant = grantKey(options.conversationId, options.settings.target)
+  if (!options.settings.withoutAsking && !allowedForSession.has(grant)) {
     const decision = await options.ask({
       summary: describeChatComputerAction(action),
       target: options.settings.target
@@ -246,15 +264,20 @@ export async function runChatComputerCall(options: RunOptions): Promise<ChatComp
     if (decision === 'deny') {
       return failure('the user declined this action. Do not retry it; ask what they would like instead.')
     }
-    if (decision === 'session') allowedForSession.add(options.conversationId)
+    if (decision === 'session') allowedForSession.add(grant)
   }
   if (options.signal.aborted) throw new DOMException('Stopped.', 'AbortError')
 
   let result: ComputerActionResult
   try {
+    const stopIfAborted = (): void => {
+      if (options.signal.aborted) throw new DOMException('Stopped.', 'AbortError')
+    }
     let session = await sessionFor(options)
-    await holdDesktop(session)
     try {
+      stopIfAborted()
+      await holdDesktop(session)
+      stopIfAborted()
       result = await post('/api/v1/computer/exec', { session_id: session.id, action })
     } catch (cause) {
       // The daemon restarted or the session was removed: start a fresh one once.
@@ -262,7 +285,9 @@ export async function runChatComputerCall(options: RunOptions): Promise<ChatComp
       sessions.delete(options.conversationId)
       if (desktopActiveFor === session.id) desktopActiveFor = null
       session = await sessionFor(options)
+      stopIfAborted()
       await holdDesktop(session)
+      stopIfAborted()
       result = await post('/api/v1/computer/exec', { session_id: session.id, action })
     }
     if (!result.screenshot_base64 && (result.status === 'ok' || result.status === 'finished')) {

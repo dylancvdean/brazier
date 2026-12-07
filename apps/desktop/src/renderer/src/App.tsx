@@ -178,6 +178,7 @@ import {
   chatComputerHoldsDesktop,
   chatComputerTool,
   dropOldComputerScreenshots,
+  forgetChatComputer,
   readChatComputerSettings,
   releaseChatComputer,
   runChatComputerCall,
@@ -2328,6 +2329,7 @@ export function App(): React.JSX.Element {
     }
     try {
       await deleteConversation(conversation.id)
+      forgetChatComputer(conversation.id)
       const refreshId = ++conversationRefreshRef.current
       const activeProfile = profileIdRef.current
       const remaining = await listConversations('')
@@ -2841,7 +2843,7 @@ export function App(): React.JSX.Element {
         {
           builtinTools: toolsEnabled,
           builtinToolNames: toolsEnabled ? enabledTools : undefined,
-          extraTools: computerTool ? [computerTool] : undefined,
+          extraTools: computerTool && round < maxClientRounds ? [computerTool] : undefined,
           memory: memoryEnabled
             ? { conversation: activeConversationId, message: userMessage.id }
             : undefined,
@@ -2966,7 +2968,8 @@ export function App(): React.JSX.Element {
         requestMessages = [...requestMessages, created]
         parentId = created.id
       }
-      if (result.clientToolCalls.length === 0) {
+      // The last round is the answer: an action run now would never be shown to the model.
+      if (result.clientToolCalls.length === 0 || round >= maxClientRounds) {
         break
       }
       // A call that comes back is `computer_use`, which this app runs on the
@@ -2978,7 +2981,11 @@ export function App(): React.JSX.Element {
             ? await runChatComputerCall({
                 conversationId: activeConversationId,
                 call,
-                settings: computerSettings,
+                // Read now, so turning "Allow without asking" off applies to the next action.
+                settings: {
+                  ...computerSettings,
+                  withoutAsking: readChatComputerSettings().withoutAsking
+                },
                 modelId: selectedModel,
                 signal: controller.signal,
                 ask: (request) =>
