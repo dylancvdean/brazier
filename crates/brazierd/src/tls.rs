@@ -2,7 +2,9 @@
 //!
 //! The daemon keeps one self-signed certificate per data directory. Clients
 //! never rely on a CA for it: pairing invites carry the certificate's SHA-256
-//! fingerprint, and paired clients pin that exact certificate. Each accepted
+//! fingerprint, and paired clients pin that exact certificate. The only key
+//! exchange offered is the X25519 and ML-KEM-768 hybrid, so a recorded session
+//! stays private unless both are broken. Each accepted
 //! connection is sniffed so the same port also serves plaintext HTTP to
 //! loopback callers (the desktop app) and, only when explicitly allowed, to
 //! other devices.
@@ -27,8 +29,10 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
-const CERTIFICATE_FILE: &str = "daemon-certificate.der";
-const KEY_FILE: &str = "daemon-key.der";
+const CERTIFICATE_FILE: &str = "daemon-certificate-v2.der";
+const KEY_FILE: &str = "daemon-key-v2.der";
+/// The certificate served while the key exchange was elliptic-curve only.
+const CLASSICAL_FILES: [&str; 2] = ["daemon-certificate.der", "daemon-key.der"];
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 const MAX_PENDING_HANDSHAKES: usize = 256;
@@ -58,12 +62,12 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
         }
     };
     let sha256 = hex::encode(Sha256::digest(&certificate));
-    // rustls deprecates ring for lacking post-quantum key exchange; the daemon
-    // stays on it until the build moves to aws-lc-rs.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    });
     let config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .context("configure TLS protocol versions")?
         .with_no_client_auth()
         .with_single_cert(
@@ -75,6 +79,29 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
         sha256,
         acceptor: TlsAcceptor::from(Arc::new(config)),
     })
+}
+
+/// Whether the certificate from before the hybrid key exchange is still on
+/// disk. Credentials sent under it may have been recorded: revoke them, then
+/// call `forget_classical`.
+pub fn classical_remains(data_dir: &Path) -> bool {
+    CLASSICAL_FILES
+        .iter()
+        .any(|name| data_dir.join("tls").join(name).exists())
+}
+
+/// Removes the certificate from before the hybrid key exchange.
+pub fn forget_classical(data_dir: &Path) -> anyhow::Result<()> {
+    for name in CLASSICAL_FILES {
+        let path = data_dir.join("tls").join(name);
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(error).with_context(|| format!("remove {}", path.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn generate() -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
@@ -282,5 +309,53 @@ mod tests {
         std::fs::remove_file(directory.path().join("tls").join(KEY_FILE)).unwrap();
         let second = load_or_create(directory.path()).unwrap();
         assert_ne!(first.sha256, second.sha256);
+    }
+
+    #[test]
+    fn a_certificate_from_before_the_hybrid_key_exchange_is_reported_until_forgotten() {
+        let directory = tempfile::tempdir().unwrap();
+        let tls = directory.path().join("tls");
+        std::fs::create_dir_all(&tls).unwrap();
+        for name in CLASSICAL_FILES {
+            std::fs::write(tls.join(name), b"old").unwrap();
+        }
+        load_or_create(directory.path()).unwrap();
+        assert!(classical_remains(directory.path()));
+        forget_classical(directory.path()).unwrap();
+        assert!(!classical_remains(directory.path()));
+    }
+
+    async fn handshake(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>) -> bool {
+        let directory = tempfile::tempdir().unwrap();
+        let certificate = load_or_create(directory.path()).unwrap();
+        let der = std::fs::read(directory.path().join("tls").join(CERTIFICATE_FILE)).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(der)).unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: groups,
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move { certificate.acceptor.accept(far).await.is_ok() });
+        let name = rustls::pki_types::ServerName::try_from("brazier.local").unwrap();
+        let connected = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(name, near)
+            .await;
+        // The client stays open while the server finishes its side.
+        let accepted = server.await.unwrap();
+        connected.is_ok() && accepted
+    }
+
+    #[tokio::test]
+    async fn only_the_hybrid_key_exchange_is_accepted() {
+        use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, X25519, X25519MLKEM768};
+        assert!(handshake(vec![X25519MLKEM768]).await);
+        assert!(handshake(vec![X25519, X25519MLKEM768]).await);
+        assert!(!handshake(vec![X25519, SECP256R1]).await);
     }
 }

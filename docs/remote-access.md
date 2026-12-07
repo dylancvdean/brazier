@@ -27,7 +27,10 @@ accept exactly that certificate for the invite's host and port, so LAN pairing
 on `https://<lan-ip>:<port>` works without a proxy or a CA. A desktop that
 pairs from such an invite keeps the certificate with the saved connection and
 accepts it for that address only; changing the address drops it, and pairing
-again replaces it:
+again replaces it. The listener accepts TLS 1.3 with the X25519MLKEM768 hybrid
+key exchange only, so a client whose TLS stack lacks it cannot connect. A data
+directory from before this requirement gets a new certificate on its next
+start and every paired device is revoked and must pair again:
 
 ```sh
 brazierd --service --host 0.0.0.0
