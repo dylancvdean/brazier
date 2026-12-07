@@ -589,7 +589,7 @@ export function messageText(content: unknown): string {
   return content.flatMap((part) => part?.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('\n');
 }
 
-const hiddenStatus = (message: Message) => ['queued', 'cancelled', 'superseded'].includes(message.status ?? '');
+const hiddenStatus = (message: Message) => ['queued', 'superseded'].includes(message.status ?? '');
 
 /** The messages from the start of the conversation to `tip`; without one, to the newest message. */
 export function chatBranch(messages: Message[], tip?: string | null): Message[] {

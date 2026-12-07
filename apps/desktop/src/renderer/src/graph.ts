@@ -14,6 +14,19 @@ export function refreshedMessageTip(
   return messages.at(-1)?.id ?? null
 }
 
+/**
+ * The messages read from the host, plus those already on screen that the read
+ * was too early to include: a turn that started while it was under way has
+ * added its own.
+ */
+export function withUnreadMessages(read: Message[], shown: Message[], conversationId: string): Message[] {
+  const ids = new Set(read.map((message) => message.id))
+  const unread = shown.filter(
+    (message) => message.conversation_id === conversationId && !ids.has(message.id)
+  )
+  return unread.length > 0 ? [...read, ...unread] : read
+}
+
 export function messageChain(messages: Message[], tipId?: string | null): Message[] {
   if (messages.length === 0 || tipId === ROOT_TIP) return []
   const byId = new Map(messages.map((message) => [message.id, message]))

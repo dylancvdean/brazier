@@ -122,13 +122,13 @@ type LoadNotifier = Option<tokio::sync::mpsc::Sender<anyhow::Result<StreamEvent>
 /// rounds. This bounds how many such rounds a limited turn may have.
 const MAX_FAILED_TOOL_ROUNDS: usize = 2;
 
-/// Whether this round is the last a turn may take under the limit in the
-/// settings, and so is asked without tools to end in an answer. A turn
+/// Whether a turn has had the rounds of tool calls the limit in the settings
+/// allows, so this round is asked without tools to end in an answer. A turn
 /// without a limit has no last round.
 fn is_last_round(limit: Option<u32>, spent_rounds: usize, round: usize) -> bool {
     limit.is_some_and(|limit| {
         let limit = limit as usize;
-        spent_rounds + 1 >= limit || round + 1 >= limit + MAX_FAILED_TOOL_ROUNDS
+        spent_rounds >= limit || round >= limit + MAX_FAILED_TOOL_ROUNDS
     })
 }
 
@@ -3695,12 +3695,14 @@ mod tests {
     #[test]
     fn a_turn_has_a_last_round_only_under_a_limit() {
         assert!(!is_last_round(None, 500, 500));
-        assert!(!is_last_round(Some(4), 2, 2));
-        assert!(is_last_round(Some(4), 3, 3));
+        assert!(!is_last_round(Some(4), 3, 3));
+        assert!(is_last_round(Some(4), 4, 4));
         // Failed rounds are not spent, but only so many are let through.
-        assert!(!is_last_round(Some(4), 0, 4));
-        assert!(is_last_round(Some(4), 0, 5));
-        assert!(is_last_round(Some(1), 0, 0));
+        assert!(!is_last_round(Some(4), 0, 5));
+        assert!(is_last_round(Some(4), 0, 6));
+        // A limit of one still lets the model call tools once.
+        assert!(!is_last_round(Some(1), 0, 0));
+        assert!(is_last_round(Some(1), 1, 1));
     }
 
     #[test]

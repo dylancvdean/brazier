@@ -829,7 +829,13 @@ export class NativeAgentSession implements AgentSession {
       run
     )
 
-    const maxTurnsPerRun = this.maxTurnsPerRun ?? this.settingsTurnLimit
+    // The limit in the settings counts rounds of tool calls: the turn after
+    // them is asked without tools, so the run ends in an answer.
+    const answerTurn =
+      this.maxTurnsPerRun === undefined && this.settingsTurnLimit !== undefined
+        ? this.settingsTurnLimit + 1
+        : undefined
+    const maxTurnsPerRun = this.maxTurnsPerRun ?? answerTurn
     const loopGuard = new LoopGuard(maxTurnsPerRun !== undefined ? { maxTurnsPerRun } : undefined)
     const toolImagesByCallId = new Map<string, ToolImage[]>()
     let nudge: string | undefined
@@ -859,7 +865,7 @@ export class NativeAgentSession implements AgentSession {
 
       const activeDefs = this.activeDefinitions()
       const activeDefsMap = new Map(activeDefs.map((def) => [def.name, def]))
-      const toolSpecs = this.buildToolSpecs(activeDefs)
+      const toolSpecs = turnGate.turn === answerTurn ? [] : this.buildToolSpecs(activeDefs)
 
       let overflowRetried = false
       let transientRetries = 0

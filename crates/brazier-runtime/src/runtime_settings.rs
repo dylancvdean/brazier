@@ -92,8 +92,8 @@ pub struct RuntimeSettings {
     /// request (it still appears in the UI). Default keeps reasoning in context.
     #[serde(default)]
     pub drop_reasoning_between_turns: bool,
-    /// Most model rounds one reply may take while it calls tools, in chat and
-    /// in the agent. Unset, a reply takes as many as the model asks for.
+    /// Most rounds of tool calls one reply may take before it must answer, in
+    /// chat and in the agent. Unset, a reply takes as many as the model asks for.
     #[serde(default)]
     pub max_tool_rounds: Option<u32>,
     /// Absolute path of an explicitly activated llama-server binary. When set,
