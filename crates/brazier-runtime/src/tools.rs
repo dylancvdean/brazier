@@ -1616,6 +1616,10 @@ mod generation_tests {
     use super::*;
     use crate::tool_registry::ConversationImage;
 
+    /// The engine runs one job at a time and refuses a second. Tests that
+    /// reach it take turns, so one never sees the other as "busy".
+    static ENGINE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// A stand-in for sd-cli that records its argv and writes an output file.
     fn stub_sd_cli(dir: &std::path::Path) -> std::path::PathBuf {
         let path = dir.join("fake-sd-cli");
@@ -1684,6 +1688,7 @@ exit 0
             sha256: sha256.clone(),
             mime_type: "image/png".into(),
         }];
+        let _turn = ENGINE_TURN.lock().await;
         let invocation = execute_with_context(
             &reqwest::Client::new(),
             Some(dir.path()),
@@ -1784,7 +1789,8 @@ exit 0
             "{}",
             refused.output
         );
-        // Past the ownership check; another test may hold the one engine.
+        // Past the ownership check.
+        let _turn = ENGINE_TURN.lock().await;
         let allowed = call(vec![sha256.clone()]).await;
         assert!(
             !allowed.output.contains("not in this conversation"),
