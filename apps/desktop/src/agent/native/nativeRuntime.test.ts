@@ -627,6 +627,7 @@ describe('NativeAgentSession run lifecycle', () => {
     const broker = makeMockBroker({
       streamChatCompletion: vi.fn(
         async (_req: StreamChatCompletionRequest, callbacks?: StreamChatCompletionCallbacks) => {
+          callbacks?.onReasoningDelta?.('Thinking it over.')
           callbacks?.onContentDelta?.('Partial ans')
           throw new StreamInterruptedError()
         }
@@ -636,7 +637,11 @@ describe('NativeAgentSession run lifecycle', () => {
     const events = await collect(session.run({ text: 'hi' }))
 
     const saved = session.getState().messages.at(-1)
-    expect(saved).toMatchObject({ role: 'assistant', text: 'Partial ans' })
+    expect(saved).toMatchObject({
+      role: 'assistant',
+      text: 'Partial ans',
+      reasoning: 'Thinking it over.'
+    })
     expect(saved && 'error' in saved ? saved.error : undefined).toBeTruthy()
     // The saved copy reaches the view before the run is reported failed.
     expect(events.slice(-2).map((event) => event.type)).toEqual(['message-committed', 'run-failed'])

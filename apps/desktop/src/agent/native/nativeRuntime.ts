@@ -219,6 +219,8 @@ type ActiveRun = {
   outcome?: RunOutcome
   /** Reply text the model request in flight has shown so far. */
   liveText?: string
+  /** The reasoning shown with it. */
+  liveReasoning?: string
   partialSaved?: boolean
 }
 
@@ -807,11 +809,19 @@ export class NativeAgentSession implements AgentSession {
    */
   private savePartialReply(run: ActiveRun, reason: string): void {
     const text = run.liveText
+    const reasoning = run.liveReasoning?.trim()
     run.liveText = undefined
+    run.liveReasoning = undefined
     if (!text?.trim()) return
     run.partialSaved = true
     this.commitMessage(
-      { role: 'assistant', text, timestamp: new Date().toISOString(), error: reason },
+      {
+        role: 'assistant',
+        text,
+        ...(reasoning ? { reasoning } : {}),
+        timestamp: new Date().toISOString(),
+        error: reason
+      },
       run
     )
   }
@@ -875,6 +885,8 @@ export class NativeAgentSession implements AgentSession {
       while (true) {
         splitter = new ThinkStreamSplitter()
         run.liveText = undefined
+        run.liveReasoning = undefined
+        let backendReasoning = ''
         const anchorLen = this.state.messages.length
         let producedOutput = false
         try {
@@ -906,6 +918,8 @@ export class NativeAgentSession implements AgentSession {
               onReasoningDelta: (delta) => {
                 producedOutput = true
                 splitter.markBackendReasoning()
+                backendReasoning += delta
+                if (!run.outcome) run.liveReasoning = backendReasoning + splitter.reasoningText
                 this.emit(run, {
                   ...this.base(run, 'text-delta'),
                   delta,
@@ -921,7 +935,10 @@ export class NativeAgentSession implements AgentSession {
                     channel: chunk.channel
                   } as AgentEvent)
                 }
-                if (!run.outcome) run.liveText = splitter.visibleText
+                if (!run.outcome) {
+                  run.liveText = splitter.visibleText
+                  run.liveReasoning = backendReasoning + splitter.reasoningText
+                }
               }
             },
             abortController.signal
@@ -961,6 +978,7 @@ export class NativeAgentSession implements AgentSession {
       // A stop that the request outlived has already saved this reply.
       if (run.partialSaved) return
       run.liveText = undefined
+      run.liveReasoning = undefined
 
       for (const chunk of splitter.flush()) {
         this.emit(run, {
