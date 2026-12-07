@@ -11,7 +11,10 @@ import {
   agentExecutionChoices,
   connectionStatusAdvice,
   connectionStatusLabel,
+  remoteIdentityNote,
+  remoteUserLabel,
   statusDotClass,
+  type HostIdentity,
   type ProbeState
 } from '../connectionLocation'
 import { inferenceLocationLabel, type ActiveConnectionProfile } from '../connectionProfile'
@@ -28,6 +31,8 @@ type Props = {
   discards?: string | null
   /** Scopes the selected remote granted this device. */
   scopes?: readonly string[]
+  /** Who this device is on the selected host. */
+  user?: HostIdentity
   onReconnect: () => void
   onManage: () => void
   onError: (message: string | null) => void
@@ -132,7 +137,9 @@ export function LocationPills(props: Props): React.JSX.Element {
   const label = inferenceLocationLabel(profile)
   const remote = profile.kind === 'remote'
   const agentMode = remote && profile.agentOnThisComputer ? 'local' : 'host'
-  const choices = agentExecutionChoices(profile, props.scopes)
+  const choices = agentExecutionChoices(profile, props.scopes, props.user)
+  const userLabel = remoteUserLabel(profile, props.user)
+  const identityNote = remoteIdentityNote(profile, props.user)
   const busyReason = props.busy
     ? 'Stop the response before moving it to another machine.'
     : props.discards
@@ -153,12 +160,13 @@ export function LocationPills(props: Props): React.JSX.Element {
           className={`location-pill${remote ? ' remote' : ''}`}
           aria-haspopup="menu"
           aria-expanded={open === 'inference'}
-          title={`Inference runs on ${remote ? `${profile.name} (${profile.hostLabel})` : 'this computer'}`}
+          title={`Inference runs on ${remote ? `${profile.name} (${profile.hostLabel})` : 'this computer'}${userLabel ? `, where you are ${userLabel}` : ''}`}
           onClick={() => setOpen(open === 'inference' ? null : 'inference')}
         >
           <span className={`status-dot ${daemonStatus}`} />
           {remote ? <Server size={13} /> : <Cpu size={13} />}
           <span className="location-pill-label">{label}</span>
+          {userLabel && <span className="location-pill-user">{userLabel}</span>}
           <ChevronDown size={12} />
         </button>
         {open === 'inference' && (
@@ -217,6 +225,7 @@ export function LocationPills(props: Props): React.JSX.Element {
                 <LoaderCircle className="spin" size={14} /> Loading connections…
               </div>
             )}
+            {identityNote && <p className="location-menu-note">{identityNote}</p>}
             {busyReason && <p className="location-menu-note">{busyReason}</p>}
             {daemonStatus === 'offline' && (
               <button

@@ -15,6 +15,7 @@ import {
   ConnectionProfileStore,
   claimPairingCredential,
   fetchDaemonInfo,
+  hostWarnings,
   localNetworkAddress,
   tailscaleAddress,
   localPairingOrigin,
@@ -522,6 +523,23 @@ describe('daemon compatibility handshake', () => {
         url: 'https://gpu.example/api/v1/daemon/info',
         authorization: 'Bearer test-key'
       }
+    ])
+  })
+
+  it('reads who this device is on the host and drops a malformed user', async () => {
+    const info = { product: 'brazier', version: '1.0.0', management_api: { major: 1, minor: 1 } }
+    const respond = (user: unknown): typeof fetch =>
+      (async () => Response.json({ ...info, user })) as typeof fetch
+    const member = await fetchDaemonInfo('https://gpu.example', 'k', {
+      fetch: respond({ id: 'u1', name: ' Maya ', role: 'member', agent_allowed: false, extra: 1 })
+    })
+    expect(member.user).toEqual({ id: 'u1', name: 'Maya', role: 'member', agent_allowed: false })
+    const older = await fetchDaemonInfo('https://gpu.example', 'k', { fetch: respond(undefined) })
+    expect(older.user).toBeUndefined()
+    const malformed = await fetchDaemonInfo('https://gpu.example', 'k', { fetch: respond({ name: 7 }) })
+    expect(malformed.user).toBeUndefined()
+    expect(hostWarnings([{ code: 'agent_host_access', message: ' careful ' }, { code: 'x' }, null])).toEqual([
+      { code: 'agent_host_access', message: 'careful' }
     ])
   })
 

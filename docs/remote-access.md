@@ -199,6 +199,19 @@ In Agent mode on a remote, a second pill chooses where the agent's tools, files 
 
 Agent sessions stay on the machine that ran them, so each choice has its own session list.
 
+### People on a host
+
+On the host's own desktop (or any device paired as its owner with management access), **Manage → Connections** has a **People** group: add a person, rename them, sign all their devices out, or remove them. Removing a person deletes their chats, memories, files, generations and agent sessions on that host and asks first. There is no screen that shows another person's chats or memories.
+
+- **Invites** go to a chosen person (**Who is this device for**, yourself by default). The choice appears once the host has a second person.
+- **Agent and Computer Use** are off for a new person. Turning them on shows the host's warning first, and an invite for that person can include Agent only afterwards.
+- A receiving desktop shows **Joining <host> as <person>** and any warning in the invite review, before the claim is sent.
+- The pill beside the model picker shows the person's name next to a remote host; its menu says whose data the device sees.
+- While a request waits for another person's job on the host, a bar above the composer says so. It never says who the other person is.
+- A person who is not the owner sees and revokes only their own devices; a device without management access is told why it cannot list them.
+
+A host with one person shows a single line and an **Add person** field in that group; nothing else changes.
+
 ### Manage saved remotes
 
 **Manage → Connections** shows each remote's state: connected, unreachable, access revoked, access denied, or a different daemon at the saved address. Renaming a remote never contacts it, so it works while the host is offline. A revoked credential (`401`) is repaired by pasting a new invite into the same connection (**Pair again**); deleting the active remote returns the desktop to this computer.

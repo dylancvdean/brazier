@@ -98,20 +98,86 @@ export type DaemonPairingRequest = {
   max_attempts: number
   consumed_at?: string | null
   created_at: string
+  /** The user the new device will belong to. Absent from hosts without users. */
+  user_id?: string
 }
 
 export type DaemonApiClient = {
   id: string
   name: string
+  /** The user this device belongs to. Absent from hosts without users. */
+  user_id?: string
   scopes: ClientScope[]
   created_at: string
   last_used_at?: string | null
   revoked_at?: string | null
 }
 
+export type HostWarning = { code: string; message: string }
+
 export type CreatedDaemonPairing = {
   pairing: DaemonPairingRequest
   code: string
+  user?: { id: string; name: string; role: 'admin' | 'member'; agent_allowed: boolean }
+  warnings?: HostWarning[]
+}
+
+/** A person who uses the host, as its admin sees them. */
+export type DaemonUser = {
+  id: string
+  name: string
+  role: 'admin' | 'member'
+  /** Whether this user's devices may run Agent and Computer Use on the host. */
+  agent_allowed: boolean
+  created_at?: string
+  device_count?: number
+  warnings?: HostWarning[]
+}
+
+/** Every user of the host. Admin only: a member's request is refused. */
+export async function listDaemonUsers(): Promise<{
+  users: DaemonUser[]
+  /** The host's own wording for what allowing Agent gives a member. */
+  agentAccessWarning: string | null
+}> {
+  const payload = await request<{ data: DaemonUser[]; agent_access_warning?: string }>(
+    '/api/v1/auth/users'
+  )
+  return { users: payload.data, agentAccessWarning: payload.agent_access_warning ?? null }
+}
+
+export function createDaemonUser(name: string): Promise<DaemonUser> {
+  return request('/api/v1/auth/users', { method: 'POST', body: JSON.stringify({ name }) })
+}
+
+export function updateDaemonUser(
+  id: string,
+  patch: { name?: string; agent_allowed?: boolean }
+): Promise<DaemonUser> {
+  return request(`/api/v1/auth/users/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch)
+  })
+}
+
+/** Removes the user, revokes their devices and deletes their data on the host. */
+export function deleteDaemonUser(id: string): Promise<void> {
+  return request(`/api/v1/auth/users/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+/** The caller's place in the host's GPU queue, shared between its users. */
+export type QueueStatus = {
+  running: number
+  queued: number
+  busy_with_other_user: boolean
+  waiting_for_other_user: boolean
+  users_ahead: number
+}
+
+/** Null on a host without users, where nothing waits behind another person. */
+export async function fetchQueueStatus(): Promise<QueueStatus | null> {
+  const { daemon } = await connection()
+  return daemon.user ? request('/api/v1/queue') : null
 }
 
 export function isPendingDaemonPairing(
@@ -129,13 +195,16 @@ export function createDaemonPairing(input: {
   clientName: string
   scopes: ClientScope[]
   ttlSeconds?: number
+  /** The user the device will belong to; the host defaults to the caller's own. */
+  userId?: string
 }): Promise<CreatedDaemonPairing> {
   return request('/api/v1/auth/pairings', {
     method: 'POST',
     body: JSON.stringify({
       client_name: input.clientName,
       scopes: input.scopes,
-      ttl_seconds: input.ttlSeconds ?? 300
+      ttl_seconds: input.ttlSeconds ?? 300,
+      ...(input.userId ? { user_id: input.userId } : {})
     })
   })
 }
@@ -260,14 +329,25 @@ export const DEFAULT_MEMORY_PREFERENCE: MemoryPreference = {
   dream_prompt: null
 }
 
-export function fetchMemoryPreference(): Promise<MemoryPreference> {
-  return request('/api/v1/preferences/memory')
+/**
+ * Memory settings are each user's own. A host with users serves them to any
+ * device that can chat; an older host, and a device that only manages, use
+ * the management route to the same setting.
+ */
+async function memorySettingsPath(): Promise<string> {
+  const { daemon } = await connection()
+  const chats = !daemon.client || daemon.client.owner || daemon.client.scopes.includes('inference')
+  return daemon.user && chats ? '/api/v1/memories/settings' : '/api/v1/preferences/memory'
 }
 
-export function saveMemoryPreference(
+export async function fetchMemoryPreference(): Promise<MemoryPreference> {
+  return request(await memorySettingsPath())
+}
+
+export async function saveMemoryPreference(
   preference: MemoryPreference
 ): Promise<MemoryPreference> {
-  return request('/api/v1/preferences/memory', {
+  return request(await memorySettingsPath(), {
     method: 'PUT',
     body: JSON.stringify(preference)
   })
@@ -2205,9 +2285,30 @@ export type ActiveGeneration = {
   total_steps: number
 }
 
+/** The caller's own running generation, and whether the host is busy for someone else. */
+export type GenerationActivityState = {
+  active: ActiveGeneration | null
+  /** Another user's job holds the GPU; it is never described. */
+  busyWithOtherUser: boolean
+  /** One of the caller's requests is waiting behind another user's job. */
+  waitingForOtherUser: boolean
+}
+
+export async function fetchGenerationActivity(): Promise<GenerationActivityState> {
+  const payload = await request<{
+    active: ActiveGeneration | null
+    busy_with_other_user?: boolean
+    waiting_for_other_user?: boolean
+  }>('/api/v1/generate/active')
+  return {
+    active: payload.active,
+    busyWithOtherUser: payload.busy_with_other_user === true,
+    waitingForOtherUser: payload.waiting_for_other_user === true
+  }
+}
+
 export async function fetchActiveGeneration(): Promise<ActiveGeneration | null> {
-  const payload = await request<{ active: ActiveGeneration | null }>('/api/v1/generate/active')
-  return payload.active
+  return (await fetchGenerationActivity()).active
 }
 
 /** Stop the running generation. Resolves false when nothing was running. */

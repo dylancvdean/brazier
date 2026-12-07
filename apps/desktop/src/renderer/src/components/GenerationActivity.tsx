@@ -1,11 +1,11 @@
-import { Image, LoaderCircle, Square, Video } from 'lucide-react'
+import { Image, LoaderCircle, Square, Users, Video } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import {
   cancelGeneration,
-  fetchActiveGeneration,
+  fetchGenerationActivity,
   type ActiveGeneration
 } from '../api'
-import { useConnectionProfile } from '../connectionProfile'
+import { hostPhrase, useConnectionProfile } from '../connectionProfile'
 import { startPolling } from '../polling'
 import { useBlobUrls } from '../useBlobUrls'
 
@@ -29,12 +29,21 @@ export function GenerationActivity({
   onStopped?: () => void
 }): React.JSX.Element | null {
   const [active, setActive] = useState<ActiveGeneration | null>(null)
+  const [waiting, setWaiting] = useState(false)
   const [stopping, setStopping] = useState(false)
   const profile = useConnectionProfile()
 
   useEffect(() => {
     setActive(null)
-    return startPolling(fetchActiveGeneration, setActive, 1000)
+    setWaiting(false)
+    return startPolling(
+      fetchGenerationActivity,
+      (state) => {
+        setActive(state.active)
+        setWaiting(state.waitingForOtherUser)
+      },
+      1000
+    )
   }, [profile.id])
 
   const initBlob = active?.init_image_blob ?? null
@@ -46,7 +55,22 @@ export function GenerationActivity({
     if (!active) setStopping(false)
   }, [active])
 
-  if (!active) return null
+  if (!active) {
+    // A request held behind someone else's job would otherwise look stalled.
+    // The host never says who the other user is or what they asked for.
+    return waiting ? (
+      <section className="generation-activity queue-wait" role="status" aria-live="polite">
+        <div className="generation-activity-head">
+          <Users size={14} />
+          <strong>Waiting for another user’s job</strong>
+          <span className="generation-activity-timing">
+            {hostPhrase(profile)} is busy with someone else’s request. Yours starts as soon as it
+            finishes.
+          </span>
+        </div>
+      </section>
+    ) : null
+  }
 
   async function stop(): Promise<void> {
     setStopping(true)

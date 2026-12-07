@@ -47,6 +47,36 @@ export function statusDotClass(state: ProbeState): string {
   return state.status === 'healthy' ? 'healthy' : 'offline'
 }
 
+/** Who this device is on the selected host, as `daemon/info` reports it. */
+export type HostIdentity = {
+  id: string
+  name: string
+  role: 'admin' | 'member'
+  agent_allowed: boolean
+}
+
+/**
+ * The name to show beside a remote host: the member this device is paired as.
+ * The host's owner sees the host alone, as before users existed.
+ */
+export function remoteUserLabel(
+  profile: ActiveConnectionProfile,
+  user: HostIdentity | undefined
+): string | null {
+  return profile.kind === 'remote' && user?.role === 'member' ? user.name : null
+}
+
+/** One line saying whose data this device sees on a remote host. */
+export function remoteIdentityNote(
+  profile: ActiveConnectionProfile,
+  user: HostIdentity | undefined
+): string | null {
+  if (profile.kind !== 'remote' || !user) return null
+  return user.role === 'admin'
+    ? `You are the owner of ${profile.name}.`
+    : `You are ${user.name} on ${profile.name}. Your chats, memories and files there are private to you; models and settings are shared.`
+}
+
 export type AgentExecutionChoice = {
   mode: 'host' | 'local'
   label: string
@@ -60,10 +90,12 @@ export type AgentExecutionChoice = {
  */
 export function agentExecutionChoices(
   profile: ActiveConnectionProfile,
-  scopes: readonly string[] | undefined
+  scopes: readonly string[] | undefined,
+  user?: HostIdentity
 ): AgentExecutionChoice[] {
   if (profile.kind !== 'remote') return []
   const remoteAllowed = !scopes || scopes.includes('agent')
+  const userBlocked = user?.role === 'member' && !user.agent_allowed
   return [
     {
       mode: 'host',
@@ -71,7 +103,9 @@ export function agentExecutionChoices(
       detail: `Tools, files and commands run on ${profile.hostLabel}.`,
       disabledReason: remoteAllowed
         ? null
-        : `This device is not allowed to run agent tasks on ${profile.name}.`
+        : userBlocked
+          ? `The owner of ${profile.name} has not turned on Agent for you. Ask them to allow it, then pair this device again with Agent access.`
+          : `This device is not allowed to run agent tasks on ${profile.name}.`
     },
     {
       mode: 'local',
