@@ -9113,3 +9113,48 @@ input[type='range']:focus-visible {
   gap: 8px;
   margin-top: 4px;
 }
+
+/* --- Info hover ---------------------------------------------------------- */
+
+.info-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-left: 5px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: #6f6f6f;
+  background: none;
+  vertical-align: -3px;
+  cursor: help;
+}
+
+.info-tip:hover,
+.info-tip:focus-visible {
+  color: #c9c9c9;
+}
+
+.info-tip-bubble {
+  position: fixed;
+  z-index: 200;
+  max-width: 300px;
+  padding: 8px 10px;
+  border: 1px solid #2a2a2a;
+  border-radius: 8px;
+  color: #c4c4c4;
+  background: #111;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: normal;
+  line-height: 1.5;
+  text-transform: none;
+  pointer-events: none;
+}
+
+.info-tip-bubble code {
+  font-size: 11px;
+}

@@ -1029,12 +1029,12 @@ export function App(): React.JSX.Element {
   const canAttach = canAttachDocuments || canAttachImage || canAttachAudio || canAttachVideo
   const canUseTools = selectedCapabilities?.tools !== false
   const audioBadgeTitle = selectedNativeAudio
-    ? 'Native audio: this chat model can consume audio directly; falls back to batch ASR if the engine rejects input_audio'
+    ? 'This model takes audio directly'
     : pipelineFeatures.asr
-      ? 'Batch ASR: attachments are transcribed with whisper.cpp, then sent as text'
+      ? 'Audio attachments are transcribed with whisper.cpp and sent as text'
       : pipelineFeatures.streaming_asr
-        ? 'Streaming ASR is available via /v1/audio/transcriptions?stream=true; chat attachments still use batch ASR or native audio'
-        : 'No audio path yet — build whisper.cpp + download a Whisper model, install streaming ASR, or select a native-audio chat model.'
+        ? 'Audio attachments need whisper.cpp or a model that takes audio'
+        : 'Audio attachments need whisper.cpp with a Whisper model, or a model that takes audio'
 
   const updateEnabledTools = useCallback(
     (next: string[]): void => {
