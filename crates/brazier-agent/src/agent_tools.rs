@@ -1545,10 +1545,12 @@ mod tests {
                 "{legacy} and {current} disagree on risk"
             );
         }
-        for spec in TOOL_SPECS
-            .iter()
-            .filter(|spec| !is_legacy_tool_name(spec.name))
-        {
+        // Computer use keeps its policy spec on Windows but is not offered there.
+        let unoffered = usize::from(cfg!(windows));
+        for spec in TOOL_SPECS.iter().filter(|spec| {
+            !is_legacy_tool_name(spec.name)
+                && !(cfg!(windows) && spec.name == crate::agent_computer::TOOL_NAME)
+        }) {
             assert!(
                 names.contains(&spec.name),
                 "{} has a policy spec but no definition",
@@ -1557,7 +1559,7 @@ mod tests {
         }
         assert_eq!(
             names.len(),
-            TOOL_SPECS.len() - crate::agent_policy::LEGACY_TOOL_ALIASES.len(),
+            TOOL_SPECS.len() - crate::agent_policy::LEGACY_TOOL_ALIASES.len() - unoffered,
             "definitions and policy specs must stay in step"
         );
     }
