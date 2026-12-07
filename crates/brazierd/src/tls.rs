@@ -40,10 +40,6 @@ const MAX_PENDING_HANDSHAKES: usize = 256;
 pub struct DaemonCertificate {
     pub sha256: String,
     pub acceptor: TlsAcceptor,
-    /// The certificate from before the hybrid key exchange is still on disk.
-    /// Credentials sent under it may have been recorded: revoke them, then
-    /// call `forget_classical`.
-    pub classical_remains: bool,
 }
 
 /// Load the data directory's certificate, creating it on first use.
@@ -53,9 +49,6 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
         .with_context(|| format!("create {}", directory.display()))?;
     let certificate_path = directory.join(CERTIFICATE_FILE);
     let key_path = directory.join(KEY_FILE);
-    let classical_remains = CLASSICAL_FILES
-        .iter()
-        .any(|name| directory.join(name).exists());
     let (certificate, key) = match (std::fs::read(&certificate_path), std::fs::read(&key_path)) {
         (Ok(certificate), Ok(key)) => (certificate, key),
         _ => {
@@ -85,8 +78,16 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
     Ok(DaemonCertificate {
         sha256,
         acceptor: TlsAcceptor::from(Arc::new(config)),
-        classical_remains,
     })
+}
+
+/// Whether the certificate from before the hybrid key exchange is still on
+/// disk. Credentials sent under it may have been recorded: revoke them, then
+/// call `forget_classical`.
+pub fn classical_remains(data_dir: &Path) -> bool {
+    CLASSICAL_FILES
+        .iter()
+        .any(|name| data_dir.join("tls").join(name).exists())
 }
 
 /// Removes the certificate from before the hybrid key exchange.
@@ -318,10 +319,10 @@ mod tests {
         for name in CLASSICAL_FILES {
             std::fs::write(tls.join(name), b"old").unwrap();
         }
-        assert!(load_or_create(directory.path()).unwrap().classical_remains);
-        assert!(load_or_create(directory.path()).unwrap().classical_remains);
+        load_or_create(directory.path()).unwrap();
+        assert!(classical_remains(directory.path()));
         forget_classical(directory.path()).unwrap();
-        assert!(!load_or_create(directory.path()).unwrap().classical_remains);
+        assert!(!classical_remains(directory.path()));
     }
 
     async fn handshake(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>) -> bool {
