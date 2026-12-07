@@ -108,6 +108,7 @@ import {
   rememberedConnectionProfileId,
   type ConnectionProfileSummary
 } from './api'
+import { profileUserChanged } from './profileUser'
 import { AgentMode, type AgentComposerControls, type AgentSidebarControls } from './components/AgentMode'
 import { AgentSessionSidebar } from './components/AgentSessionSidebar'
 import { ComputerMode, type ComputerSidebarControls } from './components/ComputerMode'
@@ -729,6 +730,8 @@ export function App(): React.JSX.Element {
     useState<WorkspaceModesPreference>(DEFAULT_WORKSPACE_MODES)
   const [daemonClient, setDaemonClient] =
     useState<Extract<Awaited<ReturnType<typeof verifyDaemonConnection>>, { status: 'healthy' }>['daemon']['client']>()
+  const [daemonUser, setDaemonUser] =
+    useState<Extract<Awaited<ReturnType<typeof verifyDaemonConnection>>, { status: 'healthy' }>['daemon']['user']>()
   const workspaceModes = useMemo(() => {
     // Computer Use is unavailable on Windows in this beta, whatever the
     // daemon-wide preference says (it may have been enabled from another host).
@@ -1749,6 +1752,16 @@ export function App(): React.JSX.Element {
     }
     cacheVerifiedConnection(result)
     setDaemonClient(result.daemon.client)
+    setDaemonUser(result.daemon.user)
+    if (profileUserChanged(profileIdRef.current, result.daemon.user)) {
+      // The profile was paired again as someone else: what this device cached
+      // for the previous user is not theirs to see.
+      writeCachedConversations(profileIdRef.current, [])
+      writeGenerateHistory(profileIdRef.current, [])
+      setConversations([])
+      setGenerateHistory([])
+      setActiveGenerateHistoryId(null)
+    }
     setConnectionProblem(null)
     // The reducer decides whether this reconnect needs a rehydrate.
     updateDaemonConnection({ type: 'reachable', version: result.daemon.version })
@@ -3591,6 +3604,7 @@ export function App(): React.JSX.Element {
             busy={busy || coordinatorWorking || Boolean(shellComposer?.running)}
         discards={incognito && messages.length > 0 ? 'the incognito chat' : null}
             scopes={daemonClient?.scopes}
+            user={daemonUser}
             onReconnect={() => void reconnectDaemon()}
             onManage={() => openManage('connections')}
             onError={setError}

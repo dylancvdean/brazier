@@ -4,6 +4,8 @@ import {
   agentExecutionChoices,
   connectionStatusAdvice,
   connectionStatusLabel,
+  remoteIdentityNote,
+  remoteUserLabel,
   statusDotClass
 } from './connectionLocation'
 import { agentHostProfile, LOCAL_CONNECTION_PROFILE } from './connectionProfile'
@@ -56,5 +58,30 @@ describe('agent execution choices', () => {
     expect(agentHostProfile({ ...remote, agentOnThisComputer: true })).toBe(
       LOCAL_CONNECTION_PROFILE
     )
+  })
+})
+
+describe('who this device is on a remote', () => {
+  const maya = { id: 'u1', name: 'Maya', role: 'member' as const, agent_allowed: false }
+  const owner = { id: 'admin', name: 'Owner', role: 'admin' as const, agent_allowed: true }
+
+  it('names a member beside the host and leaves the owner and this computer as they were', () => {
+    expect(remoteUserLabel(remote, maya)).toBe('Maya')
+    expect(remoteUserLabel(remote, owner)).toBeNull()
+    expect(remoteUserLabel(remote, undefined)).toBeNull()
+    expect(remoteUserLabel(LOCAL_CONNECTION_PROFILE, owner)).toBeNull()
+  })
+
+  it('says whose data the device sees', () => {
+    expect(remoteIdentityNote(remote, maya)).toContain('You are Maya on Lab GPU')
+    expect(remoteIdentityNote(remote, owner)).toBe('You are the owner of Lab GPU.')
+    expect(remoteIdentityNote(LOCAL_CONNECTION_PROFILE, owner)).toBeNull()
+  })
+
+  it('explains that the owner has not allowed Agent for a member', () => {
+    const [host] = agentExecutionChoices(remote, ['inference'], maya)
+    expect(host.disabledReason).toContain('has not turned on Agent for you')
+    const [allowed] = agentExecutionChoices(remote, ['inference'], { ...maya, agent_allowed: true })
+    expect(allowed.disabledReason).toContain('not allowed to run agent tasks')
   })
 })

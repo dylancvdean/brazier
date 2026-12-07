@@ -3123,7 +3123,10 @@ function DiscoverSection(props: SectionProps): React.JSX.Element {
     void Promise.all(
       models.map(async (model) => {
         try {
-          const response = await listHubFiles(model.id)
+          const response = await listHubFiles(
+            model.id,
+            discoverEngine === 'whisper.cpp' ? 'whisper.cpp' : 'llama.cpp'
+          )
           const files = response.data
           const ggufs = files.filter((file) => {
             const lower = file.path.toLowerCase()
@@ -3149,7 +3152,7 @@ function DiscoverSection(props: SectionProps): React.JSX.Element {
     return () => {
       cancelled = true
     }
-  }, [isSdcpp, hasSearched, results, suggested, props.hardware])
+  }, [isSdcpp, discoverEngine, hasSearched, results, suggested, props.hardware])
 
   useEffect(() => {
     if (!isSdcpp || bundles.length > 0) return
@@ -3375,7 +3378,7 @@ function DiscoverSection(props: SectionProps): React.JSX.Element {
     props.onError(null)
     try {
       const [files, trust] = await Promise.all([
-        listHubFiles(model.id),
+        listHubFiles(model.id, discoverEngine === 'whisper.cpp' ? 'whisper.cpp' : 'llama.cpp'),
         fetchModelTrust(model.id)
       ])
       setRepoFiles((current) => ({ ...current, [model.id]: files.data }))

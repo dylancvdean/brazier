@@ -108,6 +108,47 @@ export type PairingPreview = {
     expires_at: number
   }
   daemon: { instance_id: string; display_name: string }
+  /** The user the new device will belong to. Absent from hosts without users. */
+  user?: HostUser
+  /** What the host requires a client to show before the invite is accepted. */
+  warnings: HostWarning[]
+}
+
+/** A person who uses a host. Every paired device belongs to one. */
+export type HostUser = {
+  id: string
+  name: string
+  role: 'admin' | 'member'
+  agent_allowed: boolean
+}
+
+export type HostWarning = { code: string; message: string }
+
+export function hostUser(value: unknown): HostUser | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const candidate = value as Record<string, unknown>
+  if (typeof candidate.id !== 'string' || !candidate.id || typeof candidate.name !== 'string') {
+    return undefined
+  }
+  return {
+    id: candidate.id,
+    name: candidate.name.trim().slice(0, 120) || 'Unnamed user',
+    role: candidate.role === 'admin' ? 'admin' : 'member',
+    agent_allowed: candidate.agent_allowed === true
+  }
+}
+
+export function hostWarnings(value: unknown): HostWarning[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((entry) => {
+    const candidate = entry as { code?: unknown; message?: unknown } | null
+    return typeof candidate?.message === 'string' && candidate.message.trim()
+      ? [{
+          code: typeof candidate.code === 'string' ? candidate.code : 'warning',
+          message: candidate.message.trim().slice(0, 1_000)
+        }]
+      : []
+  })
 }
 
 export type VerifiedPairingOrigin = { hostName: string; previewReachable: boolean; certificateSha256?: string }
@@ -171,6 +212,8 @@ export type DaemonInfo = {
     scopes: ClientScope[]
     owner: boolean
   }
+  /** Who this device is on the host. Absent from hosts without users. */
+  user?: HostUser
 }
 
 export type DaemonConnection = {
@@ -735,7 +778,12 @@ export async function previewPairing(
       typeof daemon.display_name !== 'string') {
     throw new Error('The host returned an invalid pairing preview.')
   }
-  return { pairing, daemon }
+  return {
+    pairing,
+    daemon,
+    ...(hostUser(value?.user) ? { user: hostUser(value?.user) } : {}),
+    warnings: hostWarnings(value?.warnings)
+  }
 }
 
 const VIRTUAL_INTERFACE = /^(docker|br-|veth|virbr|vmnet|vboxnet|vEthernet|cni|flannel|podman|lxc|lxd|tailscale|utun|zt)/i
@@ -971,7 +1019,9 @@ export async function fetchDaemonInfo(
     ) {
       throw new Error('The host returned an invalid compatibility response.')
     }
-    return value as DaemonInfo
+    const { user: _user, ...info } = value
+    const user = hostUser(value.user)
+    return { ...info, ...(user ? { user } : {}) } as DaemonInfo
   } finally {
     clearTimeout(timeout)
   }
