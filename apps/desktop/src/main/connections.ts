@@ -1235,7 +1235,8 @@ export class ConnectionProfileManager {
       address: profile.baseUrl,
       api_key: issued.apiKey,
       profile: summarizeConnectionProfile(profile),
-      daemon
+      daemon,
+      ...(profile.certificateSha256 ? { certificate_sha256: profile.certificateSha256 } : {})
     }
     if (
       generation === this.switchGeneration &&
