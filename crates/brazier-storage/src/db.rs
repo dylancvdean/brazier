@@ -1166,6 +1166,18 @@ impl Database {
                 .await?;
             tx.commit().await?;
         }
+        if version < 18 {
+            let mut tx = self.pool.begin().await?;
+            // A name the owner chose in Settings. It outranks the name the host
+            // is started with, which is the computer's own.
+            sqlx::query("ALTER TABLE daemon_identity ADD COLUMN custom_display_name TEXT")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT OR IGNORE INTO schema_migrations(version) VALUES (18)")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
 
         Ok(())
     }
@@ -2345,6 +2357,7 @@ mod tests {
             "attachments (sha256 TEXT PRIMARY KEY)",
             "api_clients (id TEXT PRIMARY KEY)",
             "api_pairing_requests (id TEXT PRIMARY KEY)",
+            "daemon_identity (singleton INTEGER PRIMARY KEY, instance_id TEXT, display_name TEXT)",
         ] {
             sqlx::query(&format!("CREATE TABLE {table}"))
                 .execute(&pool)

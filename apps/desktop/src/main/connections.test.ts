@@ -290,6 +290,32 @@ describe('one-time remote pairing', () => {
     expect(manager.trustsCertificate('192.168.1.99', pin)).toBe(false)
   })
 
+  it('a paired profile follows the host\'s name unless one was typed while pairing', async () => {
+    let hostName = 'Brazier daemon'
+    const fetch_ = vi.fn(async (input: string | URL | Request) =>
+      new Response(JSON.stringify(String(input).endsWith('/claim')
+        ? { client, api_key: 'issued-client-key' }
+        : { ...daemonInfo(), daemon: { instance_id: 'i', display_name: hostName, platform: 'macos', architecture: 'aarch64' } }
+      ))) as typeof fetch
+    const store = new ConnectionProfileStore(temporarySettingsPath())
+    const manager = new ConnectionProfileManager(store, { startLocal: vi.fn(), stopLocal: vi.fn(), fetch: fetch_ })
+    const pairing = { baseUrl: 'https://192.168.1.20:7614', pairingId: 'pairing-1', code: 'SECRET-CODE' }
+
+    // A host with no name of its own, paired with the name left blank.
+    const { profile: { id } } = await manager.claimAndSave({ ...pairing, name: '' })
+    await manager.select(id)
+    hostName = 'Studio'
+    expect((await manager.reconnect()).profile.name).toBe('Studio')
+
+    // Pairing again with the prefilled name untouched, after the host was renamed.
+    hostName = 'Studio 2'
+    expect((await manager.claimAndSave({ ...pairing, id, name: 'Studio' })).profile.name).toBe('Studio 2')
+
+    expect((await manager.claimAndSave({ ...pairing, id, name: 'Mine' })).profile.name).toBe('Mine')
+    hostName = 'Studio 3'
+    expect((await manager.reconnect()).profile.name).toBe('Mine')
+  })
+
   it('pairing the current profile again as someone else replaces the certificate and the user', async () => {
     const first = 'c'.repeat(64)
     const second = 'd'.repeat(64)
@@ -1215,6 +1241,31 @@ describe('managing saved remotes', () => {
     manager.rename(remote.id, 'Lab GPU')
     expect((await manager.connection()).profile.name).toBe('Lab GPU')
     expect(vi.mocked(fetchImpl).mock.calls.length).toBe(calls)
+  })
+
+  it('takes the host\'s own name until the connection is named here', async () => {
+    const store = new ConnectionProfileStore(temporarySettingsPath())
+    // Saved before hosts had names of their own.
+    const remote = store.upsert({ name: 'Brazier daemon', baseUrl: 'https://lab.example', apiKey: 'key' })
+    const typed = store.upsert({ name: 'Lab', baseUrl: 'https://typed.example', apiKey: 'key' })
+    store.select(remote.id)
+    let hostName = 'Studio-Mac'
+    const fetchImpl = vi.fn(async () => Response.json({
+      ...daemonInfo(),
+      daemon: { instance_id: 'i', display_name: hostName, custom_name: false, platform: 'macos', architecture: 'aarch64' }
+    })) as unknown as typeof fetch
+    const manager = new ConnectionProfileManager(store, { startLocal: vi.fn(), stopLocal: vi.fn(), fetch: fetchImpl })
+
+    expect((await manager.connection()).profile.name).toBe('Studio-Mac')
+    hostName = 'Studio'
+    expect((await manager.reconnect()).profile.name).toBe('Studio')
+    expect(store.get(remote.id)).toMatchObject({ name: 'Studio', followsHostName: true })
+
+    manager.rename(remote.id, 'Mine')
+    hostName = 'Renamed again'
+    expect((await manager.reconnect()).profile.name).toBe('Mine')
+
+    expect((await manager.select(typed.id)).profile.name).toBe('Lab')
   })
 
   it('reports healthy, unreachable and revoked remotes without selecting them', async () => {

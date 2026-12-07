@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  DEVICE_ID, emptyIndex, hostId, identifyHost, identityName, locationChoices, userKey, parseIndex, parsePreferences, removeHost, renameHost, selectHost, upsertHost,
+  DEVICE_ID, emptyIndex, followHostName, hostId, identifyHost, identityName, locationChoices, userKey, parseIndex, parsePreferences, removeHost, renameHost, selectHost, unnameHost, upsertHost,
 } from './hosts.ts';
 
 test('pairing a host adds it and makes it active; pairing it again replaces it', () => {
@@ -88,4 +88,21 @@ test('what the phone keeps for a host is told apart by user, and the owner keeps
   assert.equal(userKey({ id: 'admin', name: 'Owner', role: 'admin' }), '');
   assert.equal(userKey({ name: 'Owner', role: 'admin' }), '');
   assert.equal(userKey(undefined), '');
+});
+
+test('a host is called what it calls itself until this phone names it', () => {
+  const paired = upsertHost(emptyIndex, { id: 'a', name: 'Brazier daemon' });
+  const followed = followHostName(paired, 'a', ' Studio-Mac ');
+  assert.equal(followed.hosts[0].name, 'Studio-Mac');
+  assert.equal(followHostName(followed, 'a', 'Studio-Mac'), followed);
+  assert.equal(followHostName(followed, 'a', ''), followed);
+
+  const mine = renameHost(followed, 'a', 'Desk');
+  assert.equal(followHostName(mine, 'a', 'Studio'), mine);
+  assert.deepEqual(parseIndex(JSON.stringify(mine)), mine);
+  assert.equal(identifyHost(mine, 'a', { name: 'Sam', role: 'member' }).hosts[0].renamed, true);
+
+  const handedBack = unnameHost(mine, 'a');
+  assert.deepEqual(handedBack.hosts[0], { id: 'a', name: 'Desk' });
+  assert.equal(followHostName(handedBack, 'a', 'Studio').hosts[0].name, 'Studio');
 });

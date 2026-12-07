@@ -3,7 +3,8 @@ import type { ThemePreference } from './theme.ts';
 
 /** Who this phone is on a host, as last heard from it. `shared`: the owner's phone knows the host has other users. */
 export type HostIdentity = { id?: string; name: string; role: 'admin' | 'member'; shared?: boolean };
-export type HostEntry = { id: string; name: string; user?: HostIdentity };
+/** `renamed`: the name was typed on this phone, so it stays when the host is renamed. */
+export type HostEntry = { id: string; name: string; renamed?: true; user?: HostIdentity };
 export type HostIndex = { active: string | null; hosts: HostEntry[] };
 /** Tools are on unless listed in `disabledTools`, so tools a host adds later start enabled. */
 export type Preferences = {
@@ -32,9 +33,9 @@ export function parseIndex(raw: string | null): HostIndex {
     if (typeof host?.id !== 'string' || !host.id || typeof host.name !== 'string' || seen.has(host.id)) return false;
     seen.add(host.id);
     return true;
-  }).map(({ id, name, user }) => {
+  }).map(({ id, name, renamed, user }) => {
     const identity = parseIdentity(user);
-    return { id, name, ...(identity ? { user: identity } : {}) };
+    return { id, name, ...(renamed === true ? { renamed: true as const } : {}), ...(identity ? { user: identity } : {}) };
   });
   const active = value.active === DEVICE_ID || hosts.some(({ id }) => id === value.active)
     ? value.active : hosts[0]?.id ?? null;
@@ -71,7 +72,7 @@ export function identifyHost(index: HostIndex, id: string, user: HostIdentity | 
   const entry = index.hosts.find((host) => host.id === id);
   const next = parseIdentity(user);
   if (!entry || JSON.stringify(entry.user) === JSON.stringify(next)) return index;
-  return { ...index, hosts: index.hosts.map((host) => host.id !== id ? host : { id, name: host.name, ...(next ? { user: next } : {}) }) };
+  return { ...index, hosts: index.hosts.map((host) => host.id !== id ? host : { id, name: host.name, ...(host.renamed ? { renamed: true as const } : {}), ...(next ? { user: next } : {}) }) };
 }
 
 /** Add or replace a host and make it the active one. */
@@ -88,10 +89,28 @@ export function removeHost(index: HostIndex, id: string): HostIndex {
   return { active: index.active === id ? hosts[0]?.id ?? null : index.active, hosts };
 }
 
+/** Give a host a name of this phone's own, which outlasts the host being renamed. */
 export function renameHost(index: HostIndex, id: string, name: string): HostIndex {
   const trimmed = name.trim();
   if (!trimmed) return index;
-  return { ...index, hosts: index.hosts.map((host) => host.id === id ? { ...host, name: trimmed } : host) };
+  return { ...index, hosts: index.hosts.map((host) => host.id === id ? { ...host, name: trimmed, renamed: true as const } : host) };
+}
+
+/** Drop this phone's own name for a host, so it goes by the host's again once that is next heard. */
+export function unnameHost(index: HostIndex, id: string): HostIndex {
+  return { ...index, hosts: index.hosts.map((host) => {
+    if (host.id !== id || !host.renamed) return host;
+    const { renamed: _renamed, ...rest } = host;
+    return rest;
+  }) };
+}
+
+/** Take the name a host gives itself, unless this phone named it; the same index when nothing changed. */
+export function followHostName(index: HostIndex, id: string, hostName: string): HostIndex {
+  const name = hostName.trim();
+  const entry = index.hosts.find((host) => host.id === id);
+  if (!entry || entry.renamed || !name || entry.name === name) return index;
+  return { ...index, hosts: index.hosts.map((host) => host.id === id ? { ...host, name } : host) };
 }
 
 export type LocationChoice = { id: string; name: string; detail: string; selected: boolean };
