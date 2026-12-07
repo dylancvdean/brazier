@@ -261,6 +261,17 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Some(brazierd::tls::load_or_create(&data_dir)?)
     };
+    if certificate
+        .as_ref()
+        .is_some_and(|value| value.classical_remains)
+    {
+        let revoked = state.db.revoke_all_api_clients().await?;
+        brazierd::tls::forget_classical(&data_dir)?;
+        tracing::warn!(
+            revoked,
+            "the host certificate was replaced for post-quantum key exchange; paired devices must pair again"
+        );
+    }
     let tls_certificate_sha256 = certificate.as_ref().map(|value| value.sha256.clone());
     if let Some(sha256) = &tls_certificate_sha256 {
         tracing::info!(%sha256, "serving HTTPS to other devices");

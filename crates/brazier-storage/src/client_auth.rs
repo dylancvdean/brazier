@@ -529,6 +529,16 @@ impl Database {
             == 1)
     }
 
+    /// Revokes every paired device, returning how many there were.
+    pub async fn revoke_all_api_clients(&self) -> anyhow::Result<u64> {
+        let result = sqlx::query(
+            "UPDATE api_clients SET revoked_at = datetime('now') WHERE revoked_at IS NULL",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     /// The user a device belongs to, revoked or not. `None` for an unknown id.
     pub async fn api_client_user_id(&self, id: &str) -> anyhow::Result<Option<String>> {
         Ok(
