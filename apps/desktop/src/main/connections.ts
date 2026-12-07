@@ -1097,6 +1097,7 @@ export class ConnectionProfileManager {
   private resolvedLocalControlKey?: string
   private resolvedLocalApiKey?: string | null
   private localStarted = false
+  private localComputerUse = false
   private stopped = false
   private shutdownPromise?: Promise<void>
   private switchGeneration = 0
@@ -1427,6 +1428,26 @@ export class ConnectionProfileManager {
     }
   }
 
+  /**
+   * This computer's daemon, for chat's `computer_use` tool. Its actions run on
+   * the computer the person is at, whichever daemon serves the model.
+   */
+  async localComputerConnection(): Promise<{ address: string; apiKey: string | null }> {
+    const local = await this.resolve(this.store.get(LOCAL_CONNECTION_PROFILE_ID)!)
+    this.localComputerUse = true
+    return { address: local.address, apiKey: local.api_key }
+  }
+
+  /** The local daemon chat's `computer_use` tool has used, if any. */
+  usedLocalComputerConnection(): { address: string; apiKey: string | null } | null {
+    if (!this.localComputerUse || !this.resolvedLocalAddress) return null
+    return { address: this.resolvedLocalAddress, apiKey: this.resolvedLocalApiKey ?? null }
+  }
+
+  private localDaemonInUse(): boolean {
+    return this.agentRunsLocally() || this.localComputerUse
+  }
+
   private agentRunsLocally(): boolean {
     const profile = this.store.current()
     return profile.kind === 'remote' && profile.agentOnThisComputer === true
@@ -1496,9 +1517,10 @@ export class ConnectionProfileManager {
       )
     }
     if (sameEndpoint(url, new URL(profile.baseUrl))) return true
-    // Agent mode's own daemon, while a remote serves the model.
+    // This computer's daemon for agent mode or chat's computer use, while a
+    // remote serves the model.
     return Boolean(
-      profile.agentOnThisComputer &&
+      (profile.agentOnThisComputer || this.localComputerUse) &&
         this.resolvedLocalAddress &&
         sameEndpoint(url, new URL(this.resolvedLocalAddress))
     )
@@ -1518,7 +1540,7 @@ export class ConnectionProfileManager {
     const ready = await this.connection()
     if (sameEndpoint(url, new URL(ready.address))) return ready.api_key
     if (
-      this.agentRunsLocally() &&
+      this.localDaemonInUse() &&
       this.resolvedLocalAddress &&
       sameEndpoint(url, new URL(this.resolvedLocalAddress))
     ) {
@@ -1539,7 +1561,7 @@ export class ConnectionProfileManager {
     if (!this.resolvedLocalAddress || !sameEndpoint(url, new URL(this.resolvedLocalAddress))) {
       return null
     }
-    if (this.store.current().kind === 'remote' && !this.agentRunsLocally()) return null
+    if (this.store.current().kind === 'remote' && !this.localDaemonInUse()) return null
     return this.resolvedLocalControlKey ?? null
   }
 

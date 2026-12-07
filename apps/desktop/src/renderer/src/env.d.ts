@@ -228,6 +228,7 @@ declare global {
       revealFile(path: string): Promise<void>
       computer: {
         setActive(active: boolean): Promise<void>
+        localAddress(): Promise<string>
         prepareSafety(): Promise<void>
         inputGuardStatus(): Promise<{
           supported: boolean

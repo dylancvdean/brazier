@@ -49,7 +49,12 @@ function messageText(message: Message): string {
 
 /** Opens the host's notes since they were labelled; saved conversations from before lack it. */
 const HOST_NOTE_PREFIX = '[Automatic note from Brazier, not written by the user] '
-const HOST_MEDIA_NOTICES = ['The requested media was generated', 'The requested document pages were rendered']
+const HOST_MEDIA_NOTICES = [
+  'The requested media was generated',
+  'The requested document pages were rendered',
+  // Chat's `computer_use` tool; see `CHAT_COMPUTER_SCREENSHOT_NOTE`.
+  'Screenshot after the computer action'
+]
 
 function hostNoticeText(text: string): string {
   return text.startsWith(HOST_NOTE_PREFIX) ? text.slice(HOST_NOTE_PREFIX.length) : text

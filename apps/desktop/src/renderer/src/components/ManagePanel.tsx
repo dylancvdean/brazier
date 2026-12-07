@@ -34,6 +34,11 @@ import {
   Trash2,
   X
 } from 'lucide-react'
+import {
+  readChatComputerSettings,
+  writeChatComputerSettings,
+  type ChatComputerSettings
+} from '../chatComputerUse'
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   activateRuntime,
@@ -2037,6 +2042,14 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
     }
   }
 
+  const [chatComputer, setChatComputer] = useState(readChatComputerSettings)
+  function saveChatComputer(next: ChatComputerSettings): void {
+    // The Tools menu owns `enabled`; keep whatever it last wrote.
+    const saved = { ...next, enabled: readChatComputerSettings().enabled }
+    writeChatComputerSettings(saved)
+    setChatComputer(saved)
+  }
+
   return (
     <section>
       <header className="manage-heading">
@@ -2045,6 +2058,45 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
           Permissions, timing, and screenshot history. Any vision-capable chat model can drive it.
         </p>
       </header>
+
+      <div className="settings-group">
+        <div className="section-label">In chat</div>
+        <p className="model-help">
+          A vision model can call computer use as a tool when you turn it on in the chat’s Tools
+          menu. It always controls this computer, wherever the model runs.
+        </p>
+        <label className="model-field" style={{ maxWidth: 360, marginBottom: 12 }}>
+          <span>Controls</span>
+          <select
+            value={chatComputer.target}
+            onChange={(event) =>
+              saveChatComputer({
+                ...chatComputer,
+                target: event.target.value === 'desktop' ? 'desktop' : 'browser'
+              })
+            }
+          >
+            <option value="browser">A separate browser</option>
+            <option value="desktop">This computer’s screen</option>
+          </select>
+        </label>
+        <label className="settings-toggle">
+          <input
+            type="checkbox"
+            checked={chatComputer.withoutAsking}
+            onChange={(event) =>
+              saveChatComputer({ ...chatComputer, withoutAsking: event.target.checked })
+            }
+          />
+          <span>
+            <strong>Allow without asking</strong>
+            <small>
+              Off: you approve each action, or all of them for one chat. On: it never asks. Every
+              click, keystroke and page the model opens happens right away.
+            </small>
+          </span>
+        </label>
+      </div>
 
       <div className="settings-group">
         <div className="section-label">Execution &amp; permissions</div>

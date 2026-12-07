@@ -28,9 +28,12 @@ type ToolGroup = {
 /** Group bundled tools first, then one group per MCP server. */
 function groupTools(tools: SelectableTool[]): ToolGroup[] {
   const bundled: SelectableTool[] = []
+  const local: SelectableTool[] = []
   const byServer = new Map<string, SelectableTool[]>()
   for (const tool of tools) {
-    if (tool.source === 'mcp' || tool.name.startsWith('mcp/')) {
+    if (tool.source === 'computer') {
+      local.push(tool)
+    } else if (tool.source === 'mcp' || tool.name.startsWith('mcp/')) {
       const server = tool.name.split('/')[1] ?? 'mcp'
       const list = byServer.get(server) ?? []
       list.push(tool)
@@ -40,6 +43,7 @@ function groupTools(tools: SelectableTool[]): ToolGroup[] {
     }
   }
   const groups: ToolGroup[] = []
+  if (local.length > 0) groups.push({ key: 'computer', label: 'This computer', tools: local })
   if (bundled.length > 0) groups.push({ key: 'bundled', label: 'Bundled', tools: bundled })
   for (const [server, list] of byServer) {
     groups.push({ key: `mcp:${server}`, label: `MCP · ${server}`, tools: list })
