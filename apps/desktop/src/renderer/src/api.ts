@@ -119,7 +119,7 @@ export type HostWarning = { code: string; message: string }
 export type CreatedDaemonPairing = {
   pairing: DaemonPairingRequest
   code: string
-  user?: { id: string; name: string; role: 'admin' | 'member'; agent_allowed: boolean }
+  user?: { id: string; name: string; role: 'admin' | 'member'; agent_allowed: boolean; remote_computer_use?: boolean }
   warnings?: HostWarning[]
 }
 
@@ -130,6 +130,8 @@ export type DaemonUser = {
   role: 'admin' | 'member'
   /** Whether this user's devices may run Agent and Computer Use on the host. */
   agent_allowed: boolean
+  /** Whether this user's paired devices may use Computer Use on the host. */
+  remote_computer_use?: boolean
   created_at?: string
   device_count?: number
   warnings?: HostWarning[]
@@ -158,7 +160,7 @@ export function createDaemonUser(name: string): Promise<DaemonUser> {
 
 export function updateDaemonUser(
   id: string,
-  patch: { name?: string; agent_allowed?: boolean }
+  patch: { name?: string; agent_allowed?: boolean; remote_computer_use?: boolean }
 ): Promise<DaemonUser> {
   return request(`/api/v1/auth/users/${encodeURIComponent(id)}`, {
     method: 'PATCH',

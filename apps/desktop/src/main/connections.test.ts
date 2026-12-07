@@ -621,7 +621,13 @@ describe('daemon compatibility handshake', () => {
     const member = await fetchDaemonInfo('https://gpu.example', 'k', {
       fetch: respond({ id: 'u1', name: ' Maya ', role: 'member', agent_allowed: false, extra: 1 })
     })
-    expect(member.user).toEqual({ id: 'u1', name: 'Maya', role: 'member', agent_allowed: false })
+    expect(member.user).toEqual({
+      id: 'u1',
+      name: 'Maya',
+      role: 'member',
+      agent_allowed: false,
+      remote_computer_use: false
+    })
     const older = await fetchDaemonInfo('https://gpu.example', 'k', { fetch: respond(undefined) })
     expect(older.user).toBeUndefined()
     const malformed = await fetchDaemonInfo('https://gpu.example', 'k', { fetch: respond({ name: 7 }) })

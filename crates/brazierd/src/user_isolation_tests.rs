@@ -996,6 +996,17 @@ async fn a_users_agent_sessions_approvals_and_artifacts_are_out_of_reach_of_othe
     assert_eq!(status, StatusCode::OK);
 
     if !cfg!(windows) {
+        for id in [&ana.id, &ben.id] {
+            let (status, _) = call(
+                &host,
+                "owner-key",
+                "PATCH",
+                &format!("/api/v1/auth/users/{id}"),
+                json!({ "remote_computer_use": true }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
         let (status, computer) = call(
             &host,
             &ana.key,
@@ -1157,4 +1168,36 @@ async fn a_request_behind_another_users_says_it_is_waiting() {
     .expect("a closed stream leaves the queue");
     drop(running);
     assert_eq!(host.state.gpu_queue.active_user(), None);
+}
+
+#[tokio::test]
+async fn a_paired_device_uses_computer_use_only_once_the_owner_allows_its_user() {
+    let host = host().await;
+    let scopes = [ClientScope::Inference, ClientScope::Agent];
+    let ana = person(&host, "Ana", &scopes, true).await;
+    let own_device = pair(&host, "owner-key", crate::users::ADMIN_USER_ID, &scopes).await;
+    let sessions = "/api/v1/computer/sessions";
+
+    // Off for every user's paired devices, the owner's included.
+    for key in [&ana.key, &own_device] {
+        let (status, body) = call(&host, key, "GET", sessions, Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "remote_computer_use_off");
+    }
+    // The host's own app is not a remote device.
+    let (status, _) = call(&host, "owner-key", "GET", sessions, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let user = format!("/api/v1/auth/users/{}", ana.id);
+    let change = json!({ "remote_computer_use": true });
+    let (status, _) = call(&host, &ana.key, "PATCH", &user, change.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, allowed) = call(&host, "owner-key", "PATCH", &user, change).await;
+    assert_eq!(status, StatusCode::OK, "{allowed}");
+    assert_eq!(allowed["remote_computer_use"], true);
+
+    let (status, _) = call(&host, &ana.key, "GET", sessions, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&host, &own_device, "GET", sessions, Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

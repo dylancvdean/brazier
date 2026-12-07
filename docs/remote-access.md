@@ -127,13 +127,18 @@ accepted.
 | --- | --- | --- |
 | `GET /api/v1/auth/users` | admin + `management` | Users with `device_count`, plus `agent_access_warning` to show beside the Agent switch |
 | `POST /api/v1/auth/users` | admin + `management` | `{ "name", "agent_allowed"?: false }` → `201` with the user |
-| `PATCH /api/v1/auth/users/<id>` | admin + `management` | `{ "name"?, "agent_allowed"? }`; `warnings` is set when Agent is on for a member |
+| `PATCH /api/v1/auth/users/<id>` | admin + `management` | `{ "name"?, "agent_allowed"?, "remote_computer_use"? }`; `warnings` is set when Agent is on for a member |
 | `DELETE /api/v1/auth/users/<id>` | admin + `management` | Revokes the user's devices and deletes their data. The admin cannot be removed |
-| `GET /api/v1/daemon/info` | any device | Adds `user: { id, name, role, agent_allowed }`: who this device is on this host |
+| `GET /api/v1/daemon/info` | any device | Adds `user: { id, name, role, agent_allowed, remote_computer_use }`: who this device is on this host |
 | `GET`/`PUT /api/v1/memories/settings` | `inference` | The caller's own memory settings. `PUT { "enabled": bool }` changes the switch alone; a field left out keeps its value |
 | `GET /api/v1/queue` | `inference` | The caller's place in the GPU queue (below) |
 
-A user is `{ "id", "name", "role": "admin" | "member", "agent_allowed" }`.
+A user is `{ "id", "name", "role": "admin" | "member", "agent_allowed", "remote_computer_use" }`.
+
+Computer Use on the host from a paired device also needs `remote_computer_use` on
+the device's user. It is off for every user, the owner included, until the owner
+turns it on; until then `/api/v1/computer/*` answers `403` with code
+`remote_computer_use_off`. The host's own app is not affected.
 `GET`/`PUT /api/v1/preferences/memory` remains for management clients and reads
 and writes the caller's own setting too.
 
@@ -210,7 +215,8 @@ Agent sessions stay on the machine that ran them, so each choice has its own ses
 On the host's own desktop (or any device paired as its owner with management access), **Manage → Connections** has a **People** group: add a person, rename them, sign all their devices out, or remove them. Removing a person deletes their chats, memories, files, generations and agent sessions on that host and asks first. There is no screen that shows another person's chats or memories.
 
 - **Invites** go to a chosen person (**Who is this device for**, yourself by default). The choice appears once the host has a second person.
-- **Agent and Computer Use** are off for a new person. Turning them on shows the host's warning first, and an invite for that person can include Agent only afterwards.
+- **Agent** is off for a new person. Turning it on shows the host's warning first, and an invite for that person can include Agent only afterwards.
+- **Remote computer use** is off for everyone. The owner turns it on per person to let that person's devices control the host's screen and browser.
 - A receiving desktop shows **Joining <host> as <person>** and any warning in the invite review, before the claim is sent.
 - The pill beside the model picker shows the person's name next to a remote host; its menu says whose data the device sees.
 - While a request waits for another person's job on the host, a bar above the composer says so. It never says who the other person is.
