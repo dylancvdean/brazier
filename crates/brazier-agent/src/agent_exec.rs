@@ -76,8 +76,6 @@ const SKIPPED_DIRECTORIES: &[&str] = &[
 pub struct AgentBroker {
     backend: SandboxBackend,
     processes: Mutex<HashMap<String, BackgroundProcess>>,
-    /// The Computer Use session behind each agent session's `computer_use` tool.
-    computer_sessions: Mutex<HashMap<String, String>>,
     /// Signalled whenever any approval is decided, so long-polls return fast.
     approvals_changed: Arc<Notify>,
 }
@@ -96,15 +94,8 @@ impl AgentBroker {
         Self {
             backend: SandboxBackend::detect(),
             processes: Mutex::new(HashMap::new()),
-            computer_sessions: Mutex::new(HashMap::new()),
             approvals_changed: Arc::new(Notify::new()),
         }
-    }
-
-    /// The Computer Use session an agent session's tool opened, removed from
-    /// the broker so the caller can close it.
-    pub async fn take_computer_session(&self, agent_session_id: &str) -> Option<String> {
-        self.computer_sessions.lock().await.remove(agent_session_id)
     }
 
     pub fn backend(&self) -> &SandboxBackend {
@@ -655,28 +646,13 @@ async fn computer_use(
     let Some(computer) = context.computer else {
         anyhow::bail!("computer use is not available here");
     };
-    let agent_session = &context.session.id;
-    let existing = context
-        .broker
-        .computer_sessions
-        .lock()
-        .await
-        .get(agent_session)
-        .cloned();
-    let (session_id, outcome) = crate::agent_computer::run(
+    let outcome = crate::agent_computer::run(
         computer,
-        existing,
-        &context.session.owner_client_id,
+        &context.session.id,
         &context.session.model,
         arguments,
     )
     .await?;
-    context
-        .broker
-        .computer_sessions
-        .lock()
-        .await
-        .insert(agent_session.clone(), session_id);
     Ok(ToolOutcome {
         output: outcome.output,
         is_error: outcome.is_error,

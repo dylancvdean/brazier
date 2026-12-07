@@ -202,43 +202,78 @@ pub struct Outcome {
     pub images: Vec<ToolImage>,
 }
 
-/// Run one call in the Computer Use session `session_id`, creating it when
-/// `session_id` is `None` or names a session that is gone. Returns the session
-/// used, for the caller to keep for the next call.
+/// Who owns the Computer Use session behind an agent session's tool. It is
+/// no client's id, so no device can reach through the Computer Use API a
+/// session that runs without asking; the asking is done by the agent policy.
+pub fn session_owner(agent_session_id: &str) -> String {
+    format!("agent-session:{agent_session_id}")
+}
+
+/// Close the Computer Use sessions an agent session's tool opened.
+#[cfg(feature = "execution")]
+pub async fn close(broker: &ComputerBroker, agent_session_id: &str) {
+    let owner = session_owner(agent_session_id);
+    for session in broker.list_sessions().await {
+        if session.owner_client_id == owner {
+            let _ = broker.delete_session(&session.id).await;
+        }
+    }
+}
+
+#[cfg(feature = "execution")]
+async fn open(broker: &ComputerBroker, owner: &str, model: &str) -> Result<String> {
+    Ok(broker
+        .create_session_owned(
+            Some("Agent".to_owned()),
+            ComputerTarget::Browser,
+            Some(model.to_owned()),
+            ComputerPermissionMode::AllowAll,
+            None,
+            owner,
+        )
+        .await?
+        .id)
+}
+
+/// Run one call in the agent session's Computer Use session, opening it on
+/// first use.
 #[cfg(feature = "execution")]
 pub async fn run(
     broker: &ComputerBroker,
-    session_id: Option<String>,
-    owner_client_id: &str,
+    agent_session_id: &str,
     model: &str,
     arguments: &Value,
-) -> Result<(String, Outcome)> {
+) -> Result<Outcome> {
     let action = action(arguments)?;
-    let session_id = match session_id {
-        Some(id) if broker.get_session(&id).await.is_ok() => id,
-        _ => {
-            broker
-                .create_session_owned(
-                    Some("Agent".to_owned()),
-                    ComputerTarget::Browser,
-                    Some(model.to_owned()),
-                    ComputerPermissionMode::AllowAll,
-                    None,
-                    owner_client_id,
-                )
-                .await?
-                .id
-        }
+    let owner = session_owner(agent_session_id);
+    let existing = broker
+        .list_sessions()
+        .await
+        .into_iter()
+        .find(|session| session.owner_client_id == owner)
+        .map(|session| session.id);
+    let reused = existing.is_some();
+    let mut session_id = match existing {
+        Some(id) => id,
+        None => open(broker, &owner, model).await?,
     };
     let took_screenshot = action == ComputerAction::Screenshot;
-    let mut result = broker
-        .execute(ComputerExecRequest {
-            session_id: session_id.clone(),
-            action,
-            approval_id: None,
-            settle_delay_ms: None,
-        })
-        .await?;
+    let request = |session_id: &str| ComputerExecRequest {
+        session_id: session_id.to_owned(),
+        action: action.clone(),
+        approval_id: None,
+        settle_delay_ms: None,
+    };
+    let mut result = match broker.execute(request(&session_id)).await {
+        Ok(result) => result,
+        // A session kept from before a daemon restart has lost its browser.
+        Err(_) if reused => {
+            let _ = broker.delete_session(&session_id).await;
+            session_id = open(broker, &owner, model).await?;
+            broker.execute(request(&session_id)).await?
+        }
+        Err(error) => return Err(error),
+    };
     if !matches!(
         result.status,
         ComputerActionStatus::Ok | ComputerActionStatus::Finished
@@ -246,14 +281,11 @@ pub async fn run(
         let reason = result
             .message
             .unwrap_or_else(|| "the action did not run.".to_owned());
-        return Ok((
-            session_id,
-            Outcome {
-                output: format!("Error: {reason}"),
-                is_error: true,
-                images: Vec::new(),
-            },
-        ));
+        return Ok(Outcome {
+            output: format!("Error: {reason}"),
+            is_error: true,
+            images: Vec::new(),
+        });
     }
     if result.screenshot_base64.is_none()
         && let Ok(shot) = broker.live_screenshot(&session_id).await
@@ -288,14 +320,11 @@ pub async fn run(
     } else {
         " The screenshot is attached."
     });
-    Ok((
-        session_id,
-        Outcome {
-            output,
-            is_error: false,
-            images,
-        },
-    ))
+    Ok(Outcome {
+        output,
+        is_error: false,
+        images,
+    })
 }
 
 #[cfg(test)]

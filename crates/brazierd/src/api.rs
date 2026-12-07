@@ -10555,12 +10555,7 @@ async fn delete_agent_session(
         }
     }
     state.agent_broker.terminate_session_processes(&id).await;
-    if let Some(computer_session) = state.agent_broker.take_computer_session(&id).await {
-        let _ = state
-            .computer_broker
-            .delete_session(&computer_session)
-            .await;
-    }
+    crate::agent_computer::close(&state.computer_broker, &id).await;
     if let Some(info) = owned_worktree.as_ref() {
         crate::agent_worktree::remove_worktree(info, query.discard_unapplied)
             .await
