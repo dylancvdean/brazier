@@ -252,28 +252,21 @@ pub async fn run(
         .into_iter()
         .find(|session| session.owner_client_id == owner)
         .map(|session| session.id);
-    let reused = existing.is_some();
-    let mut session_id = match existing {
+    let session_id = match existing {
         Some(id) => id,
         None => open(broker, &owner, model).await?,
     };
     let took_screenshot = action == ComputerAction::Screenshot;
-    let request = |session_id: &str| ComputerExecRequest {
-        session_id: session_id.to_owned(),
-        action: action.clone(),
-        approval_id: None,
-        settle_delay_ms: None,
-    };
-    let mut result = match broker.execute(request(&session_id)).await {
-        Ok(result) => result,
-        // A session kept from before a daemon restart has lost its browser.
-        Err(_) if reused => {
-            let _ = broker.delete_session(&session_id).await;
-            session_id = open(broker, &owner, model).await?;
-            broker.execute(request(&session_id)).await?
-        }
-        Err(error) => return Err(error),
-    };
+    // The broker reopens the browser of a session kept from before a restart,
+    // so a failed action is reported, never repeated.
+    let mut result = broker
+        .execute(ComputerExecRequest {
+            session_id: session_id.clone(),
+            action,
+            approval_id: None,
+            settle_delay_ms: None,
+        })
+        .await?;
     if !matches!(
         result.status,
         ComputerActionStatus::Ok | ComputerActionStatus::Finished
