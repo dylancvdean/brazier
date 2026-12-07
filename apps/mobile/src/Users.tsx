@@ -203,13 +203,13 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
             <Switch accessibilityLabel={`Agent for ${user.name}`} value={user.agent_allowed} disabled={busy}
               onValueChange={(allowed) => allowAgent(user, allowed)} trackColor={{ true: palette.accent }} />
           </View>}
-          <View style={[styles.row, { alignItems: 'center', justifyContent: 'space-between' }]}>
+          {user.remote_computer_use === undefined ? null : <View style={[styles.row, { alignItems: 'center', justifyContent: 'space-between' }]}>
             <Text style={[styles.listMeta, { flex: 1 }]}>Remote computer use</Text>
             <Switch accessibilityLabel={`Remote computer use for ${user.name}`} value={user.remote_computer_use === true}
-              disabled={busy || (user.role !== 'admin' && !user.agent_allowed)}
+              disabled={busy || (user.role !== 'admin' && !user.agent_allowed && !user.remote_computer_use)}
               onValueChange={(allowed) => { if (client) change(() => client.updateUser(user.id, { remote_computer_use: allowed })); }}
               trackColor={{ true: palette.accent }} />
-          </View>
+          </View>}
           <View style={styles.row}>
             {invite ? <Action label="Invite a device" quiet disabled={busy || !!inviting?.created}
               onPress={() => setInviting({ userId: user.id, device: '', agent: false, management: false })} /> : null}

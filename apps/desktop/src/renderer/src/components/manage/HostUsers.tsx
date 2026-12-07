@@ -144,11 +144,13 @@ export function HostUsers(props: {
                       <span>Allow Agent</span>
                     </label>
                   ) : null}
+                  {/* Hosts from before this setting leave it out and would ignore a change. */}
+                  {user.remote_computer_use === undefined ? null : (
                   <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      checked={user.remote_computer_use === true}
-                      disabled={working != null || (!admin && !user.agent_allowed)}
+                      checked={user.remote_computer_use}
+                      disabled={working != null || (!admin && !user.agent_allowed && !user.remote_computer_use)}
                       onChange={(event) =>
                         void run(`computer:${user.id}`, () =>
                           updateDaemonUser(user.id, { remote_computer_use: event.target.checked })
@@ -163,6 +165,7 @@ export function HostUsers(props: {
                       </small>
                     </span>
                   </label>
+                  )}
                   {!admin && user.agent_allowed && confirming !== 'agent' ? (
                     <p className="runtime-update-note" role="note">{agentWarning}</p>
                   ) : null}
