@@ -271,6 +271,8 @@ contextBridge.exposeInMainWorld('brazier', {
   revealFile: (path: string): Promise<void> => invoke('brazier:reveal-file', path),
   computer: {
     setActive: (active: boolean): Promise<void> => invoke('brazier:computer:set-active', active),
+    /** Base URL of this computer's daemon, which runs chat's computer use. */
+    localAddress: (): Promise<string> => invoke('brazier:computer:local-address'),
     prepareSafety: (): Promise<void> => invoke('brazier:computer:prepare-safety'),
     inputGuardStatus: (): Promise<BrazierInputGuardStatus> =>
       invoke('brazier:computer:input-guard-status'),

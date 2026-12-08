@@ -86,6 +86,14 @@ export async function agentRequest<T>(path: string, init?: RequestInit): Promise
   return requestAt(await agentDaemonAddress(), path, init)
 }
 
+/**
+ * `request`, addressed to this computer's daemon. Chat's `computer_use` tool
+ * acts on the computer the person is at, whichever daemon serves the model.
+ */
+export async function localComputerRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  return requestAt(await window.brazier.computer.localAddress(), path, init)
+}
+
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const daemon = await connection()
   return requestAt(daemon.address, path, init)

@@ -379,6 +379,22 @@ async function revokeAllDesktopAuthority(): Promise<void> {
   try {
     const profiles = connectionProfiles
     if (!profiles) return
+    // Chat's computer use acts through this computer's daemon even while a
+    // remote is selected, so that daemon is told first.
+    const local = profiles.usedLocalComputerConnection()
+    if (local && profiles.current().kind === 'remote') {
+      const headers = new Headers({ 'content-type': 'application/json' })
+      if (local.apiKey) headers.set('authorization', `Bearer ${local.apiKey}`)
+      await fetchFor(local.address, localTlsCertificateSha256)(
+        `${local.address}/api/v1/computer/desktop-authority/revoke-all`,
+        { method: 'POST', headers, body: '{}', signal: AbortSignal.timeout(5_000) }
+      ).catch((error: unknown) =>
+        report(
+          `[computer-safety] local revoke-all failed: ${error instanceof Error ? error.message : String(error)}`,
+          'warn'
+        )
+      )
+    }
     const ready = await profiles.connection()
     const headers = new Headers({ 'content-type': 'application/json' })
     if (ready.api_key) headers.set('authorization', `Bearer ${ready.api_key}`)
@@ -1855,6 +1871,10 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
   })
   handleTrusted('brazier:computer:set-active', (_event, active: boolean) =>
     setComputerUseActive(active === true))
+  handleTrusted('brazier:computer:local-address', async () => {
+    if (process.platform === 'win32') throw new Error('Computer use isn’t available on Windows yet.')
+    return (await profiles.localComputerConnection()).address
+  })
   handleTrusted('brazier:computer:prepare-safety', () => prepareComputerSafety())
   handleTrusted('brazier:computer:input-guard-status', () => inputGuardStatus())
   handleTrusted('brazier:computer:setup-input-guard', () => setupInputGuard())

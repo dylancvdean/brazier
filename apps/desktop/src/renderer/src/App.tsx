@@ -35,7 +35,8 @@ import {
   Wrench,
   X,
   Zap,
-  ListPlus
+  ListPlus,
+  MonitorSmartphone
 } from 'lucide-react'
 import { createBottomFollower } from './stickToBottom'
 import {
@@ -171,6 +172,20 @@ import {
   withUnreadMessages
 } from './graph'
 import { buildChatDisplayItems, isHostMediaContext } from './chatDisplay'
+import {
+  CHAT_COMPUTER_SCREENSHOT_NOTE,
+  CHAT_COMPUTER_TOOL,
+  chatComputerHoldsDesktop,
+  chatComputerTool,
+  dropOldComputerScreenshots,
+  forgetChatComputer,
+  readChatComputerSettings,
+  releaseChatComputer,
+  runChatComputerCall,
+  writeChatComputerSettings,
+  type ChatComputerDecision,
+  type ChatComputerOutcome
+} from './chatComputerUse'
 import {
   CHAT_SLASH_SUGGESTIONS,
   composerCompletionsFor,
@@ -680,6 +695,12 @@ export function App(): React.JSX.Element {
   const [availableTools, setAvailableTools] = useState<BundledTool[]>([])
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false)
   const toolsEnabled = enabledTools.length > 0
+  const [chatComputerOn, setChatComputerOn] = useState(() => readChatComputerSettings().enabled)
+  const [computerAsk, setComputerAsk] = useState<{
+    summary: string
+    target: 'browser' | 'desktop'
+    resolve: (decision: ChatComputerDecision) => void
+  } | null>(null)
   const [daemonConnection, dispatchDaemonConnection] = useReducer(
     daemonConnectionReducer,
     INITIAL_DAEMON_CONNECTION
@@ -1028,6 +1049,24 @@ export function App(): React.JSX.Element {
   const canAttachDocuments = true
   const canAttach = canAttachDocuments || canAttachImage || canAttachAudio || canAttachVideo
   const canUseTools = selectedCapabilities?.tools !== false
+  const canOfferChatComputer =
+    canUseTools && canAttachImage && !incognito && window.brazier.platform !== 'win32'
+  const chatComputerUsable = chatComputerOn && canOfferChatComputer
+  const toolsOnCount = enabledTools.length + (chatComputerUsable ? 1 : 0)
+
+  function setChatComputer(on: boolean): void {
+    writeChatComputerSettings({ ...readChatComputerSettings(), enabled: on })
+    setChatComputerOn(on)
+  }
+
+  // Esc is the stop while a reply controls the desktop.
+  useEffect(
+    () =>
+      window.brazier.computer.onEscape(() => {
+        if (chatComputerHoldsDesktop()) abortChatGeneration()
+      }),
+    [abortChatGeneration]
+  )
   const audioBadgeTitle = selectedNativeAudio
     ? 'This model takes audio directly'
     : pipelineFeatures.asr
@@ -2290,6 +2329,7 @@ export function App(): React.JSX.Element {
     }
     try {
       await deleteConversation(conversation.id)
+      forgetChatComputer(conversation.id)
       const refreshId = ++conversationRefreshRef.current
       const activeProfile = profileIdRef.current
       const remaining = await listConversations('')
@@ -2731,7 +2771,13 @@ export function App(): React.JSX.Element {
     } = params
     const wasIncognito = incognitoRef.current
     const memoryEnabled = (memoryPreference?.enabled ?? true) && !wasIncognito
-    let requestMessages = [...baseChain]
+    let requestMessages = dropOldComputerScreenshots([...baseChain])
+    // Offered only to a model that can see the screenshots it gets back.
+    const computerSettings = readChatComputerSettings()
+    const computerTool =
+      computerSettings.enabled && canOfferChatComputer
+        ? chatComputerTool(computerSettings.target)
+        : null
     let latestGenerationRate: number | null = null
 
     // Recall relevant memories into this turn before the first request. The
@@ -2797,10 +2843,11 @@ export function App(): React.JSX.Element {
         {
           builtinTools: toolsEnabled,
           builtinToolNames: toolsEnabled ? enabledTools : undefined,
+          extraTools: computerTool && round < maxClientRounds ? [computerTool] : undefined,
           memory: memoryEnabled
             ? { conversation: activeConversationId, message: userMessage.id }
             : undefined,
-          toolChoice: toolsEnabled || memoryEnabled ? 'auto' : undefined,
+          toolChoice: toolsEnabled || memoryEnabled || computerTool ? 'auto' : undefined,
           onLoad: (event) => {
             if (turn === chatTurnRef.current) setModelLoadStatus(event.message)
           },
@@ -2921,34 +2968,89 @@ export function App(): React.JSX.Element {
         requestMessages = [...requestMessages, created]
         parentId = created.id
       }
-      if (result.clientToolCalls.length === 0) {
+      // The last round is the answer: an action run now would never be shown to the model.
+      if (result.clientToolCalls.length === 0 || round >= maxClientRounds) {
         break
       }
-      // The host runs every tool this chat offers, so a call that comes back
-      // is a name the model made up. It is answered with an error the model
-      // can read, so the reply continues instead of failing.
+      // A call that comes back is `computer_use`, which this app runs on the
+      // computer it is on, or a name the model made up. Either way the model
+      // gets a result it can read, so the reply continues instead of failing.
       for (const call of result.clientToolCalls) {
-        {
-          const outcome = {
-            output: `Error: there is no tool named \`${call.name}\`. Use one of the tools you were given, or answer directly.`,
-            is_error: true
-          }
-          if (turn !== chatTurnRef.current) return
-          const toolMessage = await persistChatMessage(
-            activeConversationId,
-            {
-              parent_id: parentId,
-              role: 'tool',
-              content: outcome.output,
-              tool_call_id: call.id,
-              source: 'tool'
-            },
-            turn
-          )
-          if (turn !== chatTurnRef.current) return
-          requestMessages = [...requestMessages, toolMessage]
-          parentId = toolMessage.id
-        }
+        const outcome: ChatComputerOutcome =
+          call.name === CHAT_COMPUTER_TOOL && computerTool
+            ? await runChatComputerCall({
+                conversationId: activeConversationId,
+                call,
+                // Read now, so turning "Allow without asking" off applies to the next action.
+                settings: {
+                  ...computerSettings,
+                  withoutAsking: readChatComputerSettings().withoutAsking
+                },
+                modelId: selectedModel,
+                signal: controller.signal,
+                ask: (request) =>
+                  new Promise<ChatComputerDecision>((resolve) => {
+                    const settle = (decision: ChatComputerDecision): void => {
+                      controller.signal.removeEventListener('abort', stopped)
+                      setComputerAsk((current) => (current?.resolve === settle ? null : current))
+                      resolve(decision)
+                    }
+                    const stopped = (): void => settle('deny')
+                    controller.signal.addEventListener('abort', stopped)
+                    setComputerAsk({ ...request, resolve: settle })
+                  })
+              })
+            : {
+                output: `Error: there is no tool named \`${call.name}\`. Use one of the tools you were given, or answer directly.`,
+                is_error: true
+              }
+        if (turn !== chatTurnRef.current) return
+        const toolMessage = await persistChatMessage(
+          activeConversationId,
+          {
+            parent_id: parentId,
+            role: 'tool',
+            content: outcome.output,
+            tool_call_id: call.id,
+            source: 'tool'
+          },
+          turn
+        )
+        if (turn !== chatTurnRef.current) return
+        requestMessages = [...requestMessages, toolMessage]
+        parentId = toolMessage.id
+        if (!outcome.screenshot) continue
+        // A tool result is text only, so the screenshot follows it the way the
+        // host hands a vision model generated media.
+        const bytes = Uint8Array.from(atob(outcome.screenshot.base64), (char) => char.charCodeAt(0))
+        const blob = await uploadAttachmentBlob(
+          new File([bytes], 'screenshot.png', { type: outcome.screenshot.mimeType })
+        )
+        if (turn !== chatTurnRef.current) return
+        const shown = await persistChatMessage(
+          activeConversationId,
+          {
+            parent_id: parentId,
+            role: 'user',
+            content: [
+              { type: 'text', text: CHAT_COMPUTER_SCREENSHOT_NOTE },
+              {
+                type: 'brazier_blob',
+                brazier_blob: {
+                  sha256: blob.sha256,
+                  mime_type: blob.mime_type,
+                  name: 'screenshot.png',
+                  call_id: call.id
+                }
+              }
+            ],
+            source: 'tool'
+          },
+          turn
+        )
+        if (turn !== chatTurnRef.current) return
+        requestMessages = dropOldComputerScreenshots([...requestMessages, shown])
+        parentId = shown.id
       }
     }
     const assistant = hostAnswer ?? await persistChatMessage(
@@ -3116,6 +3218,7 @@ export function App(): React.JSX.Element {
         setModelLoadStatus(null)
         abortRef.current = undefined
       }
+      void releaseChatComputer()
     }
   }
 
@@ -3296,6 +3399,7 @@ export function App(): React.JSX.Element {
         setModelLoadStatus(null)
         abortRef.current = undefined
       }
+      void releaseChatComputer()
     }
   }
 
@@ -4290,6 +4394,32 @@ export function App(): React.JSX.Element {
               ))}
             </div>
           )}
+          {computerAsk && appMode === 'chat' ? (
+            <div className="agent-approval chat-computer-ask" role="alertdialog" aria-label="Computer use">
+              <div className="agent-approval-head">
+                <MonitorSmartphone size={16} />
+                <div>
+                  <strong>{computerAsk.summary}</strong>
+                  <span>
+                    {computerAsk.target === 'desktop'
+                      ? 'The model wants to do this on this computer.'
+                      : 'The model wants to do this in a browser on this computer.'}
+                  </span>
+                </div>
+              </div>
+              <div className="agent-approval-actions">
+                <button type="button" className="agent-deny" onClick={() => computerAsk.resolve('deny')}>
+                  Deny
+                </button>
+                <button type="button" onClick={() => computerAsk.resolve('session')}>
+                  Allow for this session
+                </button>
+                <button type="button" onClick={() => computerAsk.resolve('once')}>
+                  Allow this action
+                </button>
+              </div>
+            </div>
+          ) : null}
           {/* One composer, for the modes that take typed input. Voice owns its
               whole screen and has no text box, and Generate carries its own
               prompt form: in both cases a second input would be a second,
@@ -4422,14 +4552,14 @@ export function App(): React.JSX.Element {
                   tool sets and permissions are their own, and they take no media. */}
               <div className="tool-menu-anchor" hidden={shellComposerMode}>
                 <button
-                  className={toolsEnabled ? 'attach-button tools-on' : 'attach-button'}
+                  className={toolsOnCount > 0 ? 'attach-button tools-on' : 'attach-button'}
                   type="button"
                   disabled={!canUseTools}
                   title={
                     !canUseTools
                       ? 'This model doesn’t support tools'
-                      : toolsEnabled
-                        ? `Tools (${enabledTools.length} on)`
+                      : toolsOnCount > 0
+                        ? `Tools (${toolsOnCount} on)`
                         : 'Tools'
                   }
                   aria-label="Tools"
@@ -4439,27 +4569,48 @@ export function App(): React.JSX.Element {
                   }}
                 >
                   <Wrench size={17} />
-                  {toolsEnabled && <span className="tool-count">{enabledTools.length}</span>}
+                  {toolsOnCount > 0 && <span className="tool-count">{toolsOnCount}</span>}
                 </button>
                 {toolsMenuOpen && (
                   <ToolsMenu
-                    tools={availableTools}
-                    enabled={enabledTools}
+                    tools={
+                      canOfferChatComputer
+                        ? [
+                            {
+                              name: CHAT_COMPUTER_TOOL,
+                              title: 'Computer use',
+                              description: 'Let the model see and control this computer.',
+                              source: 'computer'
+                            },
+                            ...availableTools
+                          ]
+                        : availableTools
+                    }
+                    enabled={
+                      chatComputerUsable ? [CHAT_COMPUTER_TOOL, ...enabledTools] : enabledTools
+                    }
                     disabled={!canUseTools}
-                    onToggle={(name, on) =>
+                    onToggle={(name, on) => {
+                      if (name === CHAT_COMPUTER_TOOL) {
+                        setChatComputer(on)
+                        return
+                      }
                       updateEnabledTools(
                         on
                           ? Array.from(new Set([...enabledTools, name]))
                           : enabledTools.filter((entry) => entry !== name)
                       )
-                    }
-                    onSetAll={(names, on) =>
+                    }}
+                    onSetAll={(names, on) => {
+                      // "All" leaves computer use alone; it is turned on by itself.
+                      if (!on) setChatComputer(false)
+                      const hostTools = names.filter((name) => name !== CHAT_COMPUTER_TOOL)
                       updateEnabledTools(
                         on
-                          ? Array.from(new Set([...enabledTools, ...names]))
-                          : enabledTools.filter((entry) => !names.includes(entry))
+                          ? Array.from(new Set([...enabledTools, ...hostTools]))
+                          : enabledTools.filter((entry) => !hostTools.includes(entry))
                       )
-                    }
+                    }}
                     onClose={() => setToolsMenuOpen(false)}
                   />
                 )}
