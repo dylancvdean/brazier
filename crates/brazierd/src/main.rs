@@ -30,6 +30,9 @@ struct Args {
     /// publish a stable, non-secret readiness descriptor.
     #[arg(long)]
     service: bool,
+    /// Publish owner-only readiness for local desktop launchers.
+    #[arg(long, conflicts_with = "service")]
+    desktop: bool,
     /// Override where service readiness metadata is written. It contains no
     /// credential and is owner-only on Unix.
     #[arg(long, requires = "service")]
@@ -92,6 +95,13 @@ fn validate_remote_transport(args: &Args) -> anyhow::Result<()> {
         !args.no_auth || args.host.is_loopback(),
         "--no-auth is only permitted on a loopback listener"
     );
+    anyhow::ensure!(
+        !args.desktop
+            || args.host.is_unspecified()
+            || matches!(args.host, IpAddr::V4(ip) if ip == Ipv4Addr::LOCALHOST)
+            || args.host == IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        "--desktop needs a listener reachable at 127.0.0.1 or ::1"
+    );
     Ok(())
 }
 
@@ -128,8 +138,7 @@ fn parse_stdin_api_keys(contents: &str) -> anyhow::Result<Vec<String>> {
     Ok(keys)
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     if let Some(code) = brazier_agent::agent_sandbox::maybe_run_windows_helper() {
         std::process::exit(code);
@@ -154,9 +163,26 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
-    tokio::fs::create_dir_all(&data_dir)
-        .await
-        .context("create data directory")?;
+    std::fs::create_dir_all(&data_dir).context("create data directory")?;
+    let Some(data_lock) = brazierd::local_daemon::DataDirLock::try_acquire(&data_dir)? else {
+        eprintln!(
+            "Another brazierd already owns the data directory: {}",
+            data_dir.display()
+        );
+        std::process::exit(brazierd::local_daemon::DATA_DIR_BUSY_EXIT_CODE);
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve(args, data_dir, allowed_origins, &data_lock))
+}
+
+async fn serve(
+    args: Args,
+    data_dir: PathBuf,
+    allowed_origins: Vec<axum::http::HeaderValue>,
+    data_lock: &brazierd::local_daemon::DataDirLock,
+) -> anyhow::Result<()> {
     // Release lookups persist across restarts so Manage → Runtimes never waits
     // on GitHub just to show what is installed.
     brazierd::github_releases::set_cache_dir(data_dir.join("state"));
@@ -177,6 +203,8 @@ async fn main() -> anyhow::Result<()> {
     let interrupted_downloads = db.interrupt_running_download_jobs().await?;
     db.interrupt_running_agent_sessions().await?;
     let api_keys = resolve_api_keys(&args, &data_dir)?;
+    let desktop_api_key =
+        (args.desktop && !args.no_auth).then(|| format!("brazier_{}", Uuid::new_v4().simple()));
     // Local-control routes also require a loopback peer, so a LAN listener can
     // still hand this proof to the desktop that spawned it.
     let local_control_key =
@@ -223,6 +251,7 @@ async fn main() -> anyhow::Result<()> {
         db,
         runtime: Arc::clone(&runtime),
         api_keys: api_keys.clone(),
+        desktop_api_key: desktop_api_key.clone(),
         local_control_key: local_control_key.clone(),
         http,
         data_dir: data_dir.clone(),
@@ -254,6 +283,16 @@ async fn main() -> anyhow::Result<()> {
         .context("bind daemon listener")?;
     let address = listener.local_addr()?;
     let address_url = format!("http://{address}");
+    let desktop_address = if address.ip().is_unspecified() {
+        let loopback = if address.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        };
+        format!("http://{}", SocketAddr::new(loopback, address.port()))
+    } else {
+        address_url.clone()
+    };
     // Loopback callers keep plaintext on the same port; other devices get the
     // pinned self-signed certificate unless plaintext was explicitly allowed.
     let certificate = if args.host.is_loopback() {
@@ -287,6 +326,14 @@ async fn main() -> anyhow::Result<()> {
         brazierd::service::write_ready_descriptor(&ready_path, &address_url)?;
         tracing::info!(ready_file = %ready_path.display(), "wrote service readiness descriptor");
     }
+    if args.desktop {
+        data_lock.publish(
+            &desktop_address,
+            desktop_api_key.as_deref(),
+            local_control_key.as_deref(),
+            tls_certificate_sha256.as_deref(),
+        )?;
+    }
     if args.service {
         // Service mode never emits the bearer to stdout: the readiness
         // descriptor on disk deliberately omits it, and the daemon's stdout is
@@ -299,16 +346,13 @@ async fn main() -> anyhow::Result<()> {
             }))?
         );
     } else {
-        // Non-service mode runs bound to loopback; the desktop launcher reads
-        // the first key from stdout to authenticate its loopback connection.
+        // The launcher reads its credential from the protected stdout pipe.
         println!(
             "BRAZIER_READY {}",
             serde_json::to_string(&serde_json::json!({
-                "address": address_url,
+                "address": if args.desktop { &desktop_address } else { &address_url },
                 "pid": std::process::id(),
-                // The desktop's internal connection uses the first key; extra keys
-                // are passed for its configured clients, not reported here.
-                "api_key": api_keys.first(),
+                "api_key": if args.desktop { desktop_api_key.as_ref() } else { api_keys.first() },
                 "local_control_key": local_control_key,
                 "tls_certificate_sha256": tls_certificate_sha256
             }))?

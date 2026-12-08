@@ -1,5 +1,6 @@
 pub mod api;
 pub mod fair_queue;
+pub mod local_daemon;
 pub mod service;
 pub mod support;
 pub mod tls;
@@ -38,6 +39,7 @@ pub struct AppState {
     pub db: Database,
     pub runtime: Arc<Runtime>,
     pub api_keys: Vec<String>,
+    pub desktop_api_key: Option<String>,
     /// One-time per-process credential handed only to the local desktop main
     /// process. It is separate from API bearer keys so a loopback reverse
     /// proxy cannot turn a remote request into a trusted local elevation.
