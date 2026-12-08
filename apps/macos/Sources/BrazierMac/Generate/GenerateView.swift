@@ -424,7 +424,8 @@ struct GenerateView: View {
             gallery.insert(.init(id: output.history_id ?? UUID().uuidString, blob: output.blob, metadata: output.metadata), at: 0)
             await loadHistory()
         } catch {
-            if !error.localizedDescription.localizedCaseInsensitiveContains("generation cancelled") {
+            if !error.localizedDescription.localizedCaseInsensitiveContains("generation cancelled"),
+               error.localizedDescription != "generation stopped by the user before it started" {
                 self.error = error.localizedDescription
             }
         }
