@@ -1,0 +1,641 @@
+import BrazierKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct AgentWorkspace: View {
+    let store: AppStore
+
+    var body: some View {
+        if let client = store.client {
+            AgentWorkspaceContent(client: client, store: store)
+                .id(store.info?.boot_id)
+        } else {
+            ContentUnavailableView("Agent", systemImage: "cpu", description: Text("Connect to a Brazier host to start."))
+        }
+    }
+}
+
+private struct AgentWorkspaceContent: View {
+    let client: BrazierClient
+    let store: AppStore
+    @State private var sessions: [AgentSession] = []
+    @State private var selected: AgentSession?
+    @State private var messages: [AgentMessage] = []
+    @State private var followRevision = 0
+    @State private var run: AgentRun?
+    @State private var activity: [AgentRunKey: AgentRunActivity] = [:]
+    @State private var childMessages: [AgentRunKey: [AgentMessage]] = [:]
+    @State private var draft = ""
+    @State private var worktree = false
+    @State private var workspace = ""
+    @State private var model = ""
+    @State private var mode = "default"
+    @State private var permission = "ask"
+    @State private var catalog: [JSONValue] = []
+    @State private var enabledTools: Set<String>?
+    @State private var issue: String?
+    @State private var notice: String?
+    @State private var updating = false
+    @State private var approvalInFlight = false
+    @State private var confirmApply = false
+    @State private var confirmDelete = false
+    @State private var discardUnapplied = false
+    @State private var editingTitle = false
+    @State private var newTitle = ""
+    @State private var chooseWorkspace = false
+    @State private var chooseImages = false
+    @State private var attachments: [AttachedImage] = []
+    @State private var inferenceConnections: [AgentInferenceConnection] = []
+    @State private var inferenceConnection = ""
+
+    private struct AttachedImage: Identifiable {
+        let id = UUID()
+        let name: String
+        let dataURL: String
+        let count: Int
+    }
+
+    private var blocked: Bool { run?.live == true || run?.status == "interrupted" }
+    private var effectiveModel: String { model.isEmpty ? store.model : model }
+    private var activeActivity: AgentRunActivity? { run.flatMap { activity[$0.key] } }
+
+    var body: some View {
+        HSplitView {
+            sidebar.frame(minWidth: 150, idealWidth: 185, maxWidth: 260)
+            VStack(spacing: 0) {
+                header
+                Divider()
+                transcript
+                Divider()
+                composer
+            }
+            .frame(minWidth: 380, maxWidth: .infinity)
+        }
+        .task {
+            await refreshSessions()
+            inferenceConnections = (try? await client.agentInferenceConnections()) ?? []
+        }
+        .task(id: selected?.id) { await loadSelection(selected?.id) }
+        .task(id: Subscription(key: run?.key, revision: followRevision)) {
+            guard let run else { return }
+            await follow(run.key)
+        }
+        .confirmationDialog("Apply worktree changes to the source checkout?", isPresented: $confirmApply,
+                            titleVisibility: .visible) {
+            Button("Apply Changes") { perform(applyWorktree) }
+        } message: {
+            Text("The changes will be copied into the source checkout on \(store.profile.name). Review them before applying.")
+        }
+        .confirmationDialog("Delete this agent session?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button(discardUnapplied ? "Discard Worktree Changes and Delete" : "Delete Session", role: .destructive) {
+                perform(deleteSession)
+            }
+        } message: {
+            if discardUnapplied { Text("Unapplied changes in this task's worktree will be removed.") }
+        }
+        .alert("Rename Session", isPresented: $editingTitle) {
+            TextField("Title", text: $newTitle)
+            Button("Rename") { perform(renameSession) }
+            Button("Cancel", role: .cancel) {}
+        }
+        .fileImporter(isPresented: $chooseWorkspace, allowedContentTypes: [.folder]) { result in
+            if case .success(let url) = result { workspace = url.path }
+        }
+        .fileImporter(isPresented: $chooseImages, allowedContentTypes: [.png, .jpeg, .webP, .gif],
+                      allowsMultipleSelection: true) { result in
+            do {
+                for url in try result.get() { try attach(url) }
+            } catch { issue = error.localizedDescription }
+        }
+    }
+
+    private struct Subscription: Equatable {
+        let key: AgentRunKey?
+        let revision: Int
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                select(nil)
+            } label: {
+                Label("New Agent Session", systemImage: "square.and.pencil")
+            }
+            .padding([.top, .horizontal], 10)
+            .disabled(updating)
+            List {
+                Section("Sessions") {
+                    ForEach(sessions) { session in
+                        Button {
+                            select(session)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(session.title).lineLimit(1)
+                                if session.last_run_status != "idle" {
+                                    Text(session.last_run_status.capitalized)
+                                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 3)
+                            .background(selected?.id == session.id ? Color.accentColor.opacity(0.14) : .clear)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(updating)
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(selected?.title ?? "New Agent Session", systemImage: "cpu")
+                    .font(.headline).lineLimit(1)
+                Spacer()
+                if let selected {
+                    Menu {
+                        Button("Rename…") { newTitle = selected.title; editingTitle = true }
+                        Button("Compact Context") { perform(compact) }.disabled(blocked)
+                        if selected.runtime_metadata?["worktree"]?["path"]?.string != nil {
+                            Button("Apply Worktree Changes…") { confirmApply = true }.disabled(blocked)
+                        }
+                        Button("Delete Session…", role: .destructive) { perform(inspectBeforeDelete) }.disabled(blocked)
+                    } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton).fixedSize().disabled(updating)
+                }
+                if run?.status == "interrupted", run?.canResume == true {
+                    Button("Resume") { perform(resume) }.disabled(updating)
+                }
+                if blocked {
+                    Button(run?.live == true ? "Stop" : "Discard Run") { perform(cancel) }
+                        .disabled(updating)
+                }
+            }
+            if let selected {
+                Text([selected.model, selected.runtime_id.capitalized, selected.permission_mode,
+                      selected.workspace_path].compactMap { $0 }.joined(separator: "  •  "))
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            } else {
+                HStack {
+                    Picker("Model", selection: $model) {
+                        Text(store.model.isEmpty ? "Select a model" : store.model).tag("")
+                        ForEach(store.models.filter { $0.id != store.model }) { Text($0.id).tag($0.id) }
+                    }
+                    Picker("Mode", selection: $mode) {
+                        Text("Default").tag("default")
+                        Text("Simple").tag("simple")
+                        Text("Powerful").tag("powerful")
+                    }
+                    .fixedSize()
+                }
+                HStack {
+                    TextField("Workspace path on \(store.profile.name) (optional)", text: $workspace)
+                    if store.profile.id == ConnectionProfile.local.id {
+                        Button("Choose…") { chooseWorkspace = true }
+                    }
+                    Toggle("Git worktree", isOn: $worktree).fixedSize().disabled(workspace.isEmpty)
+                }
+            }
+            HStack {
+                Picker("Permissions", selection: $permission) {
+                    Text("Ask before actions").tag("ask")
+                    Text("Approve for me").tag("approve-for-me")
+                    Text("Sandbox only").tag("sandbox-only")
+                }
+                .fixedSize().disabled(blocked || updating)
+                .onChange(of: permission) { _, value in
+                    guard let selected, selected.permission_mode != value else { return }
+                    perform {
+                        do { self.selected = try await client.updateAgentSession(selected.id,
+                                  settings: .object(["permission_mode": .string(value)])) }
+                        catch { permission = selected.permission_mode; throw error }
+                    }
+                }
+                Button("Tools…") { perform(loadTools) }
+                    .popover(isPresented: $showTools) { toolsPopover }
+                    .disabled(updating)
+                Spacer()
+                if let run {
+                    Text(activity.contains(where: { $0.value.approval != nil }) && run.live
+                         ? "Awaiting Approval" : run.status.replacingOccurrences(of: "-", with: " ").capitalized)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if !inferenceConnections.isEmpty {
+                Picker("Inference", selection: $inferenceConnection) {
+                    Text("Use session model host").tag("")
+                    ForEach(inferenceConnections) { Text($0.label).tag($0.id) }
+                }.fixedSize().disabled(blocked || updating)
+                Text("Tools and approvals stay on \(store.profile.name).").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+    }
+
+    @State private var showTools = false
+
+    private var toolsPopover: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Tools on \(store.profile.name)").font(.headline)
+            Text("Tool execution is governed by this host's policy.").font(.caption).foregroundStyle(.secondary)
+            List {
+                ForEach(catalog.compactMap { entry in
+                    (entry["name"]?.string ?? entry["id"]?.string).map { name in (name, entry) }
+                }, id: \.0) { name, entry in
+                    Toggle(isOn: Binding(get: { enabledTools?.contains(name) == true }, set: { enabled in
+                        var next = enabledTools ?? []
+                        if enabled { next.insert(name) } else { next.remove(name) }
+                        if let selected {
+                            perform {
+                                self.selected = try await client.updateAgentSession(selected.id,
+                                    settings: .object(["enabled_tools": .array(next.sorted().map(JSONValue.string))]))
+                                enabledTools = next
+                            }
+                        } else { enabledTools = next }
+                    })) {
+                        VStack(alignment: .leading) {
+                            Text(name)
+                            if let description = entry["description"]?.string {
+                                Text(description).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                        }
+                    }
+                    .disabled(blocked || updating)
+                }
+            }
+        }
+        .padding(12).frame(width: 370, height: 340)
+    }
+
+    private var transcript: some View {
+        ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if messages.isEmpty && run == nil {
+                        ContentUnavailableView("What should the agent work on?", systemImage: "sparkles",
+                                               description: Text("Choose a model and enter a task. The agent runs on \(store.profile.name)."))
+                            .frame(minHeight: 230)
+                    }
+                    ForEach(messages) { message in
+                        if message.role != "system" {
+                            messageRow(message)
+                        }
+                    }
+                    if let run, let state = activity[run.key] {
+                        activityRows(state)
+                        ForEach(state.children, id: \.self) { child in
+                            if let childState = activity[child] {
+                                DisclosureGroup("Subagent · \(child.run.prefix(8))") {
+                                    ForEach(childMessages[child] ?? []) { message in
+                                        if message.role != "system" { messageRow(message) }
+                                    }
+                                    activityRows(childState)
+                                }
+                            }
+                        }
+                    }
+                    if let error = run?.error { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red) }
+                    Color.clear.frame(height: 1).id("bottom")
+                }
+                .padding(16)
+            }
+            .onChange(of: messages.count) { scroll.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: activeActivity?.cursor) {
+                if run?.live == true { scroll.scrollTo("bottom", anchor: .bottom) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func messageRow(_ message: AgentMessage) -> some View {
+        let payload = message.payload
+        let content = payload["text"]?.text ?? payload["content"]?.text ?? payload["output"]?.text ?? ""
+        if !content.isEmpty || payload["reasoning"]?.string != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(message.role == "user" ? "You" : message.role.capitalized,
+                      systemImage: message.role == "user" ? "person.crop.circle" : "cpu")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                if let reasoning = payload["reasoning"]?.string, !reasoning.isEmpty {
+                    DisclosureGroup("Reasoning") { Text(reasoning).textSelection(.enabled) }
+                }
+                if message.role == "assistant" { MessageContentView(text: content) }
+                else { Text(content).textSelection(.enabled) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(.quaternary.opacity(message.role == "user" ? 0.6 : 0.25), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    @ViewBuilder
+    private func activityRows(_ state: AgentRunActivity) -> some View {
+        if let progress = state.progress {
+            Label(progress, systemImage: "hourglass").font(.caption).foregroundStyle(.secondary)
+        }
+        if !state.tools.isEmpty {
+            DisclosureGroup("Run Activity · \(state.tools.count) events") {
+                ForEach(state.tools, id: \.sequence) { event in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text([event.payload["tool"]?.string, event.type].compactMap { $0 }
+                             .joined(separator: " · ")).font(.caption.bold())
+                        if let value = ["output", "chunk", "error", "reason", "summary", "prompt"]
+                            .compactMap({ event.payload[$0]?.string }).first, !value.isEmpty {
+                            Text(value).font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 2)
+                }
+            }
+        }
+        if !state.reasoning.isEmpty {
+            DisclosureGroup("Reasoning") { Text(state.reasoning).textSelection(.enabled) }
+        }
+        if !state.text.isEmpty { MessageContentView(text: state.text) }
+        if let approval = state.approval, state.outcome == nil {
+            approvalCard(approval, run: state.key)
+        }
+    }
+
+    private func approvalCard(_ approval: RunApproval, run key: AgentRunKey) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label("Approval Required", systemImage: "exclamationmark.shield").font(.headline)
+            Text(approval.summary).textSelection(.enabled)
+            Text(executionHostLabel(approval.location)).font(.caption).textSelection(.enabled)
+            if let environment = approval.details["environment"]?.string,
+               let risk = approval.details["risk"]?.string {
+                Text("Environment: \(environment)  ·  Risk: \(risk)").font(.caption)
+            }
+            if let note = approval.details["sandbox"]?["backend"]?.string {
+                Text("Isolation backend: \(note)").font(.caption)
+            }
+            if let command = approval.details["elevation"]?["proposed_command"]?.string {
+                Text(command).font(.caption.monospaced()).textSelection(.enabled)
+            }
+            HStack {
+                Button("Deny") { decide(key, approval: approval, approve: false) }
+                Spacer()
+                if approval.allowsSession {
+                    Button("Allow for Session") { decide(key, approval: approval, approve: true, forSession: true) }
+                }
+                Button("Allow Once") { decide(key, approval: approval, approve: true) }
+            }.disabled(approvalInFlight || !blocked)
+        }
+        .padding(12)
+        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if let issue { Label(issue, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.red) }
+            if let notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
+            if !attachments.isEmpty {
+                HStack {
+                    ForEach(attachments) { item in
+                        Button("\(item.name) ×") { attachments.removeAll { $0.id == item.id } }
+                            .font(.caption).lineLimit(1)
+                    }
+                }
+            }
+            HStack(alignment: .bottom) {
+                TextField("Describe a task…", text: $draft, axis: .vertical)
+                    .lineLimit(2...7)
+                Button { chooseImages = true } label: { Image(systemName: "paperclip") }
+                    .help("Attach an image").disabled(updating || blocked)
+                Button("Run", systemImage: "arrow.up.circle") { perform(send) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.return, modifiers: [.command])
+                    .disabled(blocked || updating || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                              (selected == nil && effectiveModel.isEmpty))
+            }
+        }.padding(12)
+    }
+
+    private func refreshSessions() async {
+        do { sessions = try await client.agentSessions() }
+        catch { if !Task.isCancelled { issue = error.localizedDescription } }
+    }
+
+    private func select(_ session: AgentSession?) {
+        if selected?.id == session?.id, session != nil { return }
+        messages = []
+        run = nil
+        activity = [:]
+        childMessages = [:]
+        selected = session
+        draft = ""
+        attachments = []
+        notice = nil
+        issue = nil
+        permission = session?.permission_mode ?? "ask"
+        enabledTools = session?.enabled_tools.map(Set.init)
+    }
+
+    private func loadSelection(_ id: String?) async {
+        guard let id else { return }
+        do {
+            async let transcript = client.agentMessages(id)
+            async let history = client.agentRuns(id)
+            let result = try await (transcript, history)
+            guard !Task.isCancelled, selected?.id == id else { return }
+            messages = result.0
+            if run == nil { run = result.1.first }
+        } catch { if !Task.isCancelled, selected?.id == id { issue = error.localizedDescription } }
+    }
+
+    private func follow(_ key: AgentRunKey) async {
+        var failures = 0
+        while !Task.isCancelled, selected?.id == key.session {
+            do {
+                try await consume(key, asChild: false)
+                guard !Task.isCancelled, run?.key == key else { return }
+                let latest = try await client.agentRun(key)
+                guard !Task.isCancelled, run?.key == key else { return }
+                run = latest
+                if !latest.live {
+                    await refreshSessions()
+                    return
+                }
+                failures = 0
+            } catch {
+                if Task.isCancelled || run?.key != key { return }
+                failures += 1
+                issue = "Run stream reconnecting: \(error.localizedDescription)"
+            }
+            do { try await Task.sleep(for: .seconds(min(8, 1 + failures))) } catch { return }
+        }
+    }
+
+    private func consume(_ key: AgentRunKey, asChild: Bool) async throws {
+        try await withThrowingTaskGroup(of: Void.self) { children in
+            var following: Set<AgentRunKey> = []
+            for child in activity[key]?.children ?? [] {
+                following.insert(child)
+                children.addTask { try await followChild(child, parent: key) }
+            }
+            let cursor = activity[key]?.cursor ?? 0
+            for try await frame in client.agentEventFrames(key, after: cursor) {
+                try Task.checkCancellation()
+                let event = try JSONDecoder().decode(AgentRunEvent.self, from: Data(frame.utf8))
+                var state = activity[key] ?? AgentRunActivity(key: key)
+                guard state.apply(event) else { continue }
+                if ["message-committed", "compacted", "run-completed", "run-failed",
+                              "run-interrupted", "run-cancelled"].contains(event.type) {
+                    let transcript = try await client.agentMessages(key.session)
+                    try Task.checkCancellation()
+                    if asChild { childMessages[key] = transcript }
+                    else {
+                        guard run?.key == key else { return }
+                        messages = transcript
+                    }
+                }
+                activity[key] = state
+                if issue?.hasPrefix("Run stream reconnecting:") == true { issue = nil }
+                for child in state.children where following.insert(child).inserted {
+                    children.addTask { try await followChild(child, parent: key) }
+                }
+            }
+            children.cancelAll()
+        }
+    }
+
+    private func followChild(_ child: AgentRunKey, parent: AgentRunKey) async throws {
+        while !Task.isCancelled, run?.key == parent {
+            do {
+                try await consume(child, asChild: true)
+                if try await !client.agentRun(child).live { return }
+            } catch { if Task.isCancelled { return } }
+            try await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    private func perform(_ operation: @escaping @MainActor () async throws -> Void) {
+        guard !updating else { return }
+        updating = true
+        issue = nil
+        Task {
+            defer { updating = false }
+            do { try await operation() }
+            catch { issue = error.localizedDescription }
+        }
+    }
+
+    private func send() async throws {
+        let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty, !blocked else { return }
+        let session: AgentSession
+        if let selected { session = selected }
+        else {
+            var settings: [String: JSONValue] = [
+                "title": .string(String(prompt.prefix(70))), "model": .string(effectiveModel),
+                "permission_mode": .string(permission)
+            ]
+            if mode != "default" { settings["runtime_id"] = .string(mode) }
+            if !workspace.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                settings["workspace_path"] = .string(workspace.trimmingCharacters(in: .whitespacesAndNewlines))
+                settings["confine_to_worktree"] = .bool(worktree)
+            }
+            if let enabledTools { settings["enabled_tools"] = .array(enabledTools.sorted().map(JSONValue.string)) }
+            session = try await client.createAgentSession(.object(settings))
+            selected = session
+            sessions.insert(session, at: 0)
+        }
+        let key = AgentRunKey(session: session.id, run: UUID().uuidString)
+        do {
+            run = try await client.startAgentRun(key, prompt: prompt, images: attachments.map(\.dataURL),
+                                                inferenceConnection: inferenceConnection.isEmpty ? nil : inferenceConnection)
+        }
+        catch {
+            guard let recovered = try? await client.agentRun(key) else { throw error }
+            run = recovered
+        }
+        draft = ""
+        attachments = []
+    }
+
+    private func cancel() async throws {
+        if let run { self.run = try await client.cancelAgentRun(run.key) }
+    }
+
+    private func resume() async throws {
+        if let run {
+            self.run = try await client.resumeAgentRun(run.key)
+            followRevision += 1
+        }
+    }
+
+    private func compact() async throws {
+        if let selected {
+            run = try await client.compactAgentSession(selected.id,
+                inferenceConnection: inferenceConnection.isEmpty ? nil : inferenceConnection)
+        }
+    }
+
+    private func decide(_ key: AgentRunKey, approval: RunApproval, approve: Bool, forSession: Bool = false) {
+        guard !approvalInFlight, activity[key]?.approval?.id == approval.id else { return }
+        approvalInFlight = true
+        issue = nil
+        Task {
+            defer { approvalInFlight = false }
+            do { try await client.decideAgentApproval(key, approval: approval, approve: approve, forSession: forSession) }
+            catch { issue = error.localizedDescription }
+        }
+    }
+
+    private func applyWorktree() async throws {
+        guard let selected else { return }
+        let applied = try await client.applyAgentWorktree(selected.id)
+        notice = applied["already_up_to_date"] == .bool(true) ? "The source checkout is already up to date."
+            : "Applied \(applied["changed_paths"]?.elements.count ?? 0) changes to the source checkout."
+    }
+
+    private func renameSession() async throws {
+        guard let selected, !newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        self.selected = try await client.updateAgentSession(selected.id, settings: .object(["title": .string(newTitle)]))
+        await refreshSessions()
+    }
+
+    private func deleteSession() async throws {
+        guard let selected else { return }
+        try await client.deleteAgentSession(selected.id, discardUnapplied: discardUnapplied)
+        select(nil)
+        await refreshSessions()
+    }
+
+    private func inspectBeforeDelete() async throws {
+        guard let selected else { return }
+        let status = try await client.agentWorktree(selected.id)
+        discardUnapplied = status["worktree"]?["has_discardable_changes"] == .bool(true)
+        confirmDelete = true
+    }
+
+    private func loadTools() async throws {
+        let result = try await client.agentToolCatalog()
+        catalog = result["data"]?.elements ?? result["tools"]?.elements ?? result.elements
+        showTools = true
+    }
+
+    private func attach(_ url: URL) throws {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey])
+        guard let mime = values.contentType?.preferredMIMEType,
+              ["image/png", "image/jpeg", "image/webp", "image/gif"].contains(mime),
+              let size = values.fileSize, attachments.count < 8,
+              size + attachments.reduce(0, { $0 + $1.count }) <= 14 * 1_024 * 1_024 else {
+            throw BrazierError.response("Attach up to eight PNG, JPEG, WebP or GIF images (14 MiB total).")
+        }
+        let data = try Data(contentsOf: url)
+        attachments.append(AttachedImage(name: url.lastPathComponent,
+                                         dataURL: "data:\(mime);base64,\(data.base64EncodedString())", count: data.count))
+    }
+}
+
+func executionHostLabel(_ location: JSONValue) -> String {
+    let host = location["daemon_display_name"]?.string ?? "Daemon"
+    let platform = [location["platform"]?.string, location["arch"]?.string].compactMap { $0 }.joined(separator: " ")
+    let id = location["daemon_instance_id"]?.string ?? ""
+    return [host, platform, id].filter { !$0.isEmpty }.joined(separator: " · ")
+}

@@ -95,9 +95,16 @@ struct WorkspaceRoot: View {
             .navigationSplitViewColumnWidth(min: 220, ideal: 240, max: 320)
         } detail: {
             Group {
-                if store.surface == .chat {
+                switch store.surface {
+                case .chat:
                     ChatView(store: store) { showingDownloads = true }
-                } else {
+                case .agent:
+                    AgentWorkspace(store: store)
+                        .id(store.profile.id)
+                case .computer:
+                    ComputerWorkspace(store: store)
+                        .id(store.profile.id)
+                default:
                     ContentUnavailableView(store.surface.rawValue, systemImage: store.surface.icon,
                                            description: Text("This workspace will be available in a future native update."))
                 }

@@ -8,6 +8,7 @@ final class LocalDaemon {
         let product: String
         let address: String
         let api_key: String?
+        let local_control_key: String?
         let boot_id: String
         let pid: Int32
         let version: String
@@ -22,8 +23,9 @@ final class LocalDaemon {
     private var owned: Process?
     private var pending: Task<BrazierClient, Error>?
 
-    let directory = ProcessInfo.processInfo.environment["BRAZIER_DATA_DIR"].map { URL(fileURLWithPath: $0) }
+    static let defaultDirectory = ProcessInfo.processInfo.environment["BRAZIER_DATA_DIR"].map { URL(fileURLWithPath: $0) }
         ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/Brazier")
+    let directory = LocalDaemon.defaultDirectory
 
     func connection() async throws -> BrazierClient {
         if let pending { return try await pending.value }
@@ -43,6 +45,11 @@ final class LocalDaemon {
             else { throw BrazierError.response("The brazierd executable is missing from this application.") }
             process.executableURL = executable
             process.arguments = ["--desktop", "--data-dir", directory.path]
+            var environment = ProcessInfo.processInfo.environment
+            if environment["BRAZIER_CHROMIUM_PATH"] == nil {
+                environment["BRAZIER_CHROMIUM_PATH"] = DesktopAuthority.chromiumExecutable()
+            }
+            process.environment = environment
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.standardError
@@ -92,7 +99,7 @@ final class LocalDaemon {
               let health = try? JSONDecoder().decode(Health.self, from: data),
               health.status == "healthy", health.boot_id == ready.boot_id else { return nil }
         guard ready.management_api.major == 1 else { throw BrazierError.incompatible(ready.version) }
-        let client = BrazierClient(origin: url, apiKey: ready.api_key)
+        let client = BrazierClient(origin: url, apiKey: ready.api_key, localControlKey: ready.local_control_key)
         let info = try await client.info()
         guard info.boot_id == ready.boot_id else { return nil }
         return client
