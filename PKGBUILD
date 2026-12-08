@@ -54,8 +54,7 @@ build() {
   export CFLAGS="${CFLAGS//-flto=auto/}"
   export CXXFLAGS="${CXXFLAGS//-flto=auto/}"
   cargo clean
-  pnpm --filter @brazier/desktop run build:agent
-  pnpm --filter @brazier/desktop exec electron-vite build
+  pnpm --filter @brazier/desktop run build
   cargo build --release --locked -p brazierd -p brazier-safety -p brazier-input-guard
   pnpm --filter @brazier/desktop run licenses
 }

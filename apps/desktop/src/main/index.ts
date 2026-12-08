@@ -1304,7 +1304,7 @@ function installRendererConnectionGuard(profiles: ConnectionProfileManager): voi
 }
 
 /**
- * Point the agent worker at the daemon that runs agent sessions for the
+ * Point the agent bridge at the daemon that runs agent sessions for the
  * selected profile: the selected daemon, or this computer's daemon with the
  * remote serving only the model.
  */
@@ -1354,9 +1354,7 @@ async function restartLocalDaemon(): Promise<void> {
 }
 
 async function resetForConnectionSwitch(ready: DaemonConnection): Promise<void> {
-  // An agent worker is initialized with one immutable daemon credential. Stop
-  // it before publishing the new selection so no request can cross profiles,
-  // and immediately point the supervisor at the new connection.
+  // Drop the old event subscriptions before publishing the new selection.
   await agent.shutdown()
   await pointAgentAtSelection()
   broadcastConnectionChanged(ready.profile)
@@ -2094,7 +2092,7 @@ async function shutdownApplication(): Promise<void> {
   try {
     await agent.shutdown()
   } catch (error) {
-    report(`[brazier] agent worker shutdown failed: ${error instanceof Error ? error.message : String(error)}`, 'error')
+    report(`[brazier] agent bridge shutdown failed: ${error instanceof Error ? error.message : String(error)}`, 'error')
   }
   try {
     await connectionProfiles?.shutdown()

@@ -54,7 +54,7 @@ export type AgentExecutionState = {
   selectable: boolean
 }
 
-/** Connection handed to the agent worker; `inference` is set when it differs. */
+/** Agent daemon connection; `inference` is set when it differs. */
 export type AgentWorkerConnection = {
   address: string
   apiKey: string | null
@@ -1394,7 +1394,7 @@ export class ConnectionProfileManager {
   }
 
   /**
-   * The daemon the agent worker and the renderer's agent API talk to. With a
+   * The daemon the agent bridge and the renderer's agent API talk to. With a
    * remote profile set to run agents here, that is this computer's daemon
    * (started on demand) and the remote serves only the model.
    */

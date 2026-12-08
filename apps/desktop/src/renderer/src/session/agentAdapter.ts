@@ -148,12 +148,12 @@ export class WorkerAgentAdapter implements AgentAdapter {
       return
     }
     assertDaemonMutationAllowed({ method: 'POST' })
-    // The worker resolves this when the run ends; the coordinator does not wait
+    // The bridge resolves this when the run ends; the coordinator does not wait
     // on it, because the response arrives as events.
     void window.brazier.agent
       .run(sessionId, { text: request.text, runId })
       .then(() => {
-        // The worker posts every event before this promise resolves. Reaching
+        // The bridge posts every event before this promise resolves. Reaching
         // here with the turn still open means the terminal event never arrived,
         // and the coordinator would wait forever.
         if (this.activeCorrelationId !== request.correlationId) return
