@@ -34,6 +34,7 @@ private struct AgentWorkspaceContent: View {
     @State private var catalog: [JSONValue] = []
     @State private var toolPreferences: AgentToolPreferences?
     @State private var enabledTools: Set<String>?
+    @State private var pendingToolOverrides: [String: Bool] = [:]
     @State private var issue: String?
     @State private var notice: String?
     @State private var updating = false
@@ -244,7 +245,19 @@ private struct AgentWorkspaceContent: View {
     }
 
     private var effectiveEnabledTools: Set<String> {
-        enabledTools ?? toolPreferences?.defaultTools(in: catalog, runtime: toolRuntime) ?? []
+        var tools = enabledTools ?? toolPreferences?.defaultTools(in: catalog, runtime: toolRuntime) ?? []
+        if selected == nil {
+            for entry in availableTools {
+                guard let name = entry["name"]?.string, let enabled = pendingToolOverrides[name] else { continue }
+                if enabled { tools.insert(name) } else { tools.remove(name) }
+            }
+        }
+        return tools
+    }
+
+    private var availableTools: [JSONValue] {
+        let existing = Set(selected?.enabled_tools ?? [])
+        return catalog.filter { AgentToolPreferences.isAvailable($0, runtime: toolRuntime, existing: existing) }
     }
 
     private var toolsPopover: some View {
@@ -252,8 +265,8 @@ private struct AgentWorkspaceContent: View {
             Text("Tools on \(store.profile.name)").font(.headline)
             Text("Tool execution is governed by this host's policy.").font(.caption).foregroundStyle(.secondary)
             List {
-                ForEach(catalog.compactMap { entry in
-                    (entry["name"]?.string ?? entry["id"]?.string).map { name in (name, entry) }
+                ForEach(availableTools.compactMap { entry in
+                    entry["name"]?.string.map { name in (name, entry) }
                 }, id: \.0) { name, entry in
                     Toggle(isOn: Binding(get: { effectiveEnabledTools.contains(name) }, set: { enabled in
                         var next = effectiveEnabledTools
@@ -264,7 +277,7 @@ private struct AgentWorkspaceContent: View {
                                     settings: .object(["enabled_tools": .array(next.sorted().map(JSONValue.string))]))
                                 enabledTools = next
                             }
-                        } else { enabledTools = next }
+                        } else { pendingToolOverrides[name] = enabled }
                     })) {
                         VStack(alignment: .leading) {
                             Text(name)
@@ -440,6 +453,7 @@ private struct AgentWorkspaceContent: View {
         issue = nil
         permission = session?.permission_mode ?? "ask"
         enabledTools = session?.enabled_tools.map(Set.init)
+        pendingToolOverrides = [:]
     }
 
     private func loadSelection(_ id: String?) async {
@@ -541,14 +555,18 @@ private struct AgentWorkspaceContent: View {
                 "title": .string(String(prompt.prefix(70))), "model": .string(effectiveModel),
                 "permission_mode": .string(permission)
             ]
-            if mode != "default" { settings["runtime_id"] = .string(mode) }
+            if mode != "default" || !pendingToolOverrides.isEmpty { settings["runtime_id"] = .string(toolRuntime) }
             if !workspace.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 settings["workspace_path"] = .string(workspace.trimmingCharacters(in: .whitespacesAndNewlines))
                 settings["confine_to_worktree"] = .bool(worktree)
             }
-            if let enabledTools { settings["enabled_tools"] = .array(enabledTools.sorted().map(JSONValue.string)) }
+            if !pendingToolOverrides.isEmpty {
+                settings["enabled_tools"] = .array(effectiveEnabledTools.sorted().map(JSONValue.string))
+            }
             session = try await client.createAgentSession(.object(settings))
             selected = session
+            enabledTools = session.enabled_tools.map(Set.init)
+            pendingToolOverrides = [:]
             sessions.insert(session, at: 0)
         }
         let key = AgentRunKey(session: session.id, run: UUID().uuidString)

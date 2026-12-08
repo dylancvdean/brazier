@@ -3,6 +3,18 @@ import XCTest
 @testable import BrazierKit
 
 final class AgentComputerTests: XCTestCase {
+    func testAgentSimpleModeOffersCoreOptInMCPAndGrandfatheredToolsOnly() {
+        let advanced = JSONValue.object(["name": .string("advanced")])
+        XCTAssertFalse(AgentToolPreferences.isAvailable(advanced, runtime: "simple"))
+        XCTAssertTrue(AgentToolPreferences.isAvailable(advanced, runtime: "simple", existing: ["advanced"]))
+        XCTAssertTrue(AgentToolPreferences.isAvailable(advanced, runtime: "powerful"))
+        for entry in [JSONValue.object(["name": .string("read"), "simple_tool": .bool(true)]),
+                      .object(["name": .string("optional"), "opt_in": .bool(true)]),
+                      .object(["name": .string("mcp/server/tool")])] {
+            XCTAssertTrue(AgentToolPreferences.isAvailable(entry, runtime: "simple"))
+        }
+    }
+
     func testAgentToolDefaultsMatchRuntimeAndHostPowerPreferences() throws {
         let preferences = try JSONDecoder().decode(AgentToolPreferences.self, from: Data(
             #"{"default_runtime_id":"powerful","power_tools":["web_search"]}"#.utf8))

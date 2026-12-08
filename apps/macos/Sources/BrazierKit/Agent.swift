@@ -4,6 +4,12 @@ public struct AgentToolPreferences: Decodable, Sendable {
     public let default_runtime_id: String
     public let power_tools: [String]
 
+    public static func isAvailable(_ tool: JSONValue, runtime: String, existing: Set<String> = []) -> Bool {
+        guard let name = tool["name"]?.string else { return false }
+        return runtime == "powerful" || tool["simple_tool"] == .bool(true) ||
+            tool["opt_in"] == .bool(true) || name.hasPrefix("mcp/") || existing.contains(name)
+    }
+
     public func defaultTools(in catalog: [JSONValue], runtime: String) -> Set<String> {
         let powerful = runtime == "powerful"
         return Set(catalog.compactMap { tool in
@@ -11,7 +17,7 @@ public struct AgentToolPreferences: Decodable, Sendable {
             if powerful {
                 return tool["power_tool"] != .bool(true) || power_tools.contains(name) ? name : nil
             }
-            return tool["simple_tool"] == .bool(true) || name.hasPrefix("mcp/") ? name : nil
+            return Self.isAvailable(tool, runtime: runtime) ? name : nil
         })
     }
 }
