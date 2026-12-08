@@ -42,27 +42,54 @@ struct ManageView: View {
     @AppStorage("manageSection") private var section: ManageSection = .library
 
     var body: some View {
-        HStack(spacing: 0) {
-            List(selection: Binding(get: { section }, set: { if let next = $0 { section = next } })) {
+        GeometryReader { geometry in
+            let compact = geometry.size.width < 780
+            let layout = compact ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            layout {
+                if compact { sectionPicker } else { sidebar }
+                Rectangle()
+                    .fill(Color(nsColor: .separatorColor))
+                    .frame(width: compact ? nil : 1, height: compact ? 1 : nil)
+                Group {
+                    if let client = store.client {
+                        detail(client).id("\(store.profile.id)-\(section.rawValue)")
+                    } else {
+                        ContentUnavailableView("Not Connected", systemImage: "bolt.horizontal.circle",
+                                               description: Text(store.issue ?? "Connect to a Brazier host to manage it."))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private var sidebar: some View {
+        List(selection: Binding(get: { section }, set: { if let next = $0 { section = next } })) {
+            ForEach(ManageSection.groups, id: \.0) { title, sections in
+                Section(title) {
+                    ForEach(sections) { item in Label(item.rawValue, systemImage: item.icon).tag(item) }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .frame(width: 210)
+    }
+
+    private var sectionPicker: some View {
+        HStack {
+            Picker("Manage section", selection: $section) {
                 ForEach(ManageSection.groups, id: \.0) { title, sections in
                     Section(title) {
                         ForEach(sections) { item in Label(item.rawValue, systemImage: item.icon).tag(item) }
                     }
                 }
             }
-            .listStyle(.sidebar)
-            .frame(width: 210)
-            Divider()
-            Group {
-                if let client = store.client {
-                    detail(client).id("\(store.profile.id)-\(section.rawValue)")
-                } else {
-                    ContentUnavailableView("Not Connected", systemImage: "bolt.horizontal.circle",
-                                           description: Text(store.issue ?? "Connect to a Brazier host to manage it."))
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .pickerStyle(.menu)
+            .labelsHidden()
+            Spacer()
         }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
     }
 
     @ViewBuilder private func detail(_ client: BrazierClient) -> some View {

@@ -46,16 +46,13 @@ struct LibrarySection: View {
                         }
                     }
                 }
-                HStack {
-                    Picker("Kind", selection: $adapterKind) {
-                        Text("LoRA").tag("lora")
-                        Text("ControlNet").tag("controlnet")
-                    }.fixedSize()
-                    Spacer()
-                    Button("Register Adapter File…") {
-                        guard let path = choosePath(types: ["safetensors", "gguf", "bin", "ckpt"]) else { return }
-                        activity { try await client.registerAdapter(kind: adapterKind, path: path, name: nil); try await reload() }
-                    }
+                Picker("Kind", selection: $adapterKind) {
+                    Text("LoRA").tag("lora")
+                    Text("ControlNet").tag("controlnet")
+                }
+                Button("Register Adapter File…") {
+                    guard let path = choosePath(types: ["safetensors", "gguf", "bin", "ckpt"]) else { return }
+                    activity { try await client.registerAdapter(kind: adapterKind, path: path, name: nil); try await reload() }
                 }
             }
             Section("Library Folders") {
@@ -107,9 +104,11 @@ struct LibrarySection: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(model.displayName).font(.headline).lineLimit(1)
+                    Text(model.displayName).font(.headline)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text([model.engine, model.repo_id, model.library_label, bytes(model.size_bytes)].compactMap { $0 }.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 if profiles[model.id].map({ !$0.fields.isEmpty }) == true {
@@ -234,12 +233,12 @@ struct ModelSettingsSheet: View {
                         }
                     }
                 }
+                if activity.issue != nil { Section { ActivityFooter(activity: activity) } }
             }.formStyle(.grouped)
             HStack {
                 Button("Reset to Defaults", role: .destructive) {
                     activity { try await client.resetModelProfile(model.id); saved(); dismiss() }
                 }
-                ActivityFooter(activity: activity)
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") {
@@ -253,7 +252,7 @@ struct ModelSettingsSheet: View {
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
             }.padding(16)
         }
-        .frame(width: 560, height: 640)
+        .frame(width: 600, height: 500)
         .disabled(activity.running != nil)
     }
 }

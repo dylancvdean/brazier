@@ -63,7 +63,7 @@ struct WelcomeView: View {
             footer
         }
         .padding(26)
-        .frame(width: stage == .models ? 640 : 560, height: 600)
+        .frame(width: 640, height: 500)
         .interactiveDismissDisabled(activity.running != nil)
         .task {
             guard let client = store.client else { return }
@@ -74,7 +74,7 @@ struct WelcomeView: View {
 
     private var features: some View {
         ScrollView {
-            VStack(spacing: 8) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 8)], spacing: 8) {
                 ForEach(Self.features, id: \.0) { key, label, blurb in
                     choice(label, blurb, on: wanted.contains(key)) {
                         if let index = wanted.firstIndex(of: key) { wanted.remove(at: index) } else { wanted.append(key) }

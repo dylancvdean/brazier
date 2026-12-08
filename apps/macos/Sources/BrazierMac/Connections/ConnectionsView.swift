@@ -2,6 +2,10 @@ import BrazierKit
 import SwiftUI
 
 struct ConnectionsView: View {
+    private enum Tab: Hashable {
+        case addHost, pair, invite
+    }
+
     @Environment(\.dismiss) private var dismiss
     let store: AppStore
     var embedded = false
@@ -15,7 +19,8 @@ struct ConnectionsView: View {
     @State private var working = false
     @State private var error: String?
     @State private var editing: ConnectionProfile?
-    @State private var tab = 0
+    @State private var tab = Tab.addHost
+    @State private var profilesHeight: CGFloat = 30
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -25,11 +30,66 @@ struct ConnectionsView: View {
                 Spacer()
                 if !embedded { Button("Done") { dismiss() }.keyboardShortcut(.cancelAction) }
             }
+            ScrollView {
+                profiles.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { profilesHeight = $0 }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: min(profilesHeight, 120))
+            ViewThatFits(in: .horizontal) {
+                Picker("Connection action", selection: $tab) { tabs }
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                Picker("Connection action", selection: $tab) { tabs }
+                    .pickerStyle(.menu)
+            }
+            .labelsHidden()
+            Group {
+                switch tab {
+                case .addHost: addHostForm
+                case .pair: pairForm
+                case .invite: InviteHostView(store: store).id(store.profile.id)
+                }
+            }
+            if working { ProgressView().controlSize(.small) }
+            if let error {
+                ScrollView {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.orange)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 64)
+            }
+        }
+        .disabled(working || store.busy)
+        .padding(20)
+        .frame(width: embedded ? nil : 600, height: embedded ? nil : 500)
+        .frame(maxWidth: embedded ? 640 : nil, maxHeight: embedded ? .infinity : nil, alignment: .top)
+        .interactiveDismissDisabled(working)
+        .alert("Discard this incognito chat?", isPresented: Bindable(store).confirmingConnectionDiscard) {
+            Button("Keep Chat", role: .cancel) { store.resolveConnectionDiscard(false) }
+            Button("Discard and Connect", role: .destructive) { store.resolveConnectionDiscard(true) }
+        } message: {
+            Text("Switching the connection will clear your unsaved incognito messages and attachments.")
+        }
+        .onDisappear { store.resolveConnectionDiscard(false) }
+    }
+
+    @ViewBuilder private var tabs: some View {
+        Text("Add Host").tag(Tab.addHost)
+        Text("Pair").tag(Tab.pair)
+        if !embedded { Text("Invite Devices").tag(Tab.invite) }
+    }
+
+    private var profiles: some View {
+        VStack(alignment: .leading, spacing: 8) {
             ForEach(store.profiles) { profile in
                 HStack {
-                    Label(profile.name, systemImage: profile.origin == nil ? "desktopcomputer" : "network")
-                    if profile.id == store.profile.id {
-                        Text(store.info?.version ?? "Not connected").font(.caption).foregroundStyle(.secondary)
+                    VStack(alignment: .leading) {
+                        Label(profile.name, systemImage: profile.origin == nil ? "desktopcomputer" : "network")
+                        if profile.id == store.profile.id {
+                            Text(store.info?.version ?? "Not connected").font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                     Spacer()
                     Button(profile.id == store.profile.id ? "Reconnect" : "Connect") {
@@ -42,7 +102,7 @@ struct ConnectionsView: View {
                             address = profile.origin?.absoluteString ?? ""
                             pin = profile.certificateSha256 ?? ""
                             key = ""
-                            tab = 0
+                            tab = .addHost
                         }
                         Button("Forget", role: .destructive) {
                             perform { await store.removeRemote(profile); error = store.issue }
@@ -50,92 +110,71 @@ struct ConnectionsView: View {
                     }
                 }
             }
-            Divider()
-            TabView(selection: $tab) {
-                Form {
-                    TextField("Name", text: $name, prompt: Text("Host’s name"))
-                    TextField("HTTPS origin", text: $address, prompt: Text("https://host.example:7614"))
-                    SecureField("API key", text: $key, prompt: editing == nil ? nil : Text("Leave blank to keep the stored key"))
-                    TextField("Certificate SHA-256", text: $pin, prompt: Text("Optional for a self-signed certificate"))
-                    Button(editing == nil ? "Verify and Save" : "Save Changes") {
-                        perform {
-                            if try await store.saveRemote(name: name, address: address, key: key.isEmpty ? nil : key,
-                                                          pin: ConnectionProfile.certificatePin(pin), replacing: editing) {
-                                resetProfileForm()
-                            }
-                        }
+        }
+    }
+
+    private var addHostForm: some View {
+        Form {
+            TextField("Name", text: $name, prompt: Text("Host’s name"))
+            TextField("HTTPS origin", text: $address, prompt: Text("https://host.example:7614"))
+            SecureField("API key", text: $key, prompt: editing == nil ? nil : Text("Leave blank to keep the stored key"))
+            TextField("Certificate SHA-256", text: $pin, prompt: Text("Optional for a self-signed certificate"))
+            Button(editing == nil ? "Verify and Save" : "Save Changes") {
+                perform {
+                    if try await store.saveRemote(name: name, address: address, key: key.isEmpty ? nil : key,
+                                                  pin: ConnectionProfile.certificatePin(pin), replacing: editing) {
+                        resetProfileForm()
                     }
-                    .disabled(address.isEmpty)
-                    if editing != nil { Button("Cancel Edit", action: resetProfileForm) }
-                }
-                .tabItem { Label("Add Host", systemImage: "plus") }
-                .tag(0)
-                Form {
-                    if let preview, let invite {
-                        Text(preview.daemon.display_name).font(.headline)
-                        LabeledContent("Address", value: invite.origin)
-                        LabeledContent("Device", value: preview.pairing.client_name)
-                        LabeledContent("Permissions", value: preview.pairing.scopes.joined(separator: ", "))
-                        HStack {
-                            Button("Back") { self.preview = nil; self.invite = nil }
-                            Button("Pair with Host") {
-                                perform {
-                                    let origin = try ConnectionProfile.remoteOrigin(invite.origin)
-                                    let client = BrazierClient(origin: origin, certificateSha256: invite.certificateSha256)
-                                    let identity = preview.daemon.instance_id
-                                    guard try await store.saveRemote(name: preview.daemon.display_name, address: invite.origin,
-                                                                      key: nil, pin: invite.certificateSha256, identity: identity,
-                                                                      claiming: { try await client.claim(invite, expectedIdentity: identity) })
-                                    else { return }
-                                    self.preview = nil
-                                    self.invite = nil
-                                    invitation = ""
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    } else {
-                        Text("Paste a pairing invitation from a Brazier host. Review its identity and permissions before pairing.")
-                            .foregroundStyle(.secondary)
-                        SecureField("Pairing invitation", text: $invitation)
-                        Button("Review Invitation") {
-                            perform {
-                                let parsed = try PairingInvite.parse(invitation)
-                                let origin = try ConnectionProfile.remoteOrigin(parsed.origin)
-                                let client = BrazierClient(origin: origin, certificateSha256: parsed.certificateSha256)
-                                preview = try await client.preview(parsed)
-                                invite = parsed
-                            }
-                        }
-                        .disabled(invitation.isEmpty)
-                    }
-                }
-                .tabItem { Label("Pair", systemImage: "link") }
-                .tag(1)
-                if !embedded {
-                    InviteHostView(store: store)
-                        .id(store.profile.id)
-                        .tabItem { Label("Invite Devices", systemImage: "person.badge.plus") }
-                        .tag(2)
                 }
             }
-            .formStyle(.grouped)
-            .frame(height: tab == 2 ? 470 : 240)
-            if working { ProgressView().controlSize(.small) }
-            if let error { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
+            .disabled(address.isEmpty)
+            if editing != nil { Button("Cancel Edit", action: resetProfileForm) }
         }
-        .disabled(working || store.busy)
-        .padding(20)
-        .frame(width: embedded ? nil : 530)
-        .frame(maxWidth: embedded ? 620 : nil, maxHeight: embedded ? .infinity : nil, alignment: .top)
-        .interactiveDismissDisabled(working)
-        .alert("Discard this incognito chat?", isPresented: Bindable(store).confirmingConnectionDiscard) {
-            Button("Keep Chat", role: .cancel) { store.resolveConnectionDiscard(false) }
-            Button("Discard and Connect", role: .destructive) { store.resolveConnectionDiscard(true) }
-        } message: {
-            Text("Switching the connection will clear your unsaved incognito messages and attachments.")
+        .formStyle(.grouped)
+    }
+
+    private var pairForm: some View {
+        Form {
+            if let preview, let invite {
+                Text(preview.daemon.display_name).font(.headline)
+                LabeledContent("Address", value: invite.origin)
+                LabeledContent("Device", value: preview.pairing.client_name)
+                LabeledContent("Permissions", value: preview.pairing.scopes.joined(separator: ", "))
+                HStack {
+                    Button("Back") { self.preview = nil; self.invite = nil }
+                    Button("Pair with Host") {
+                        perform {
+                            let origin = try ConnectionProfile.remoteOrigin(invite.origin)
+                            let client = BrazierClient(origin: origin, certificateSha256: invite.certificateSha256)
+                            let identity = preview.daemon.instance_id
+                            guard try await store.saveRemote(name: preview.daemon.display_name, address: invite.origin,
+                                                              key: nil, pin: invite.certificateSha256, identity: identity,
+                                                              claiming: { try await client.claim(invite, expectedIdentity: identity) })
+                            else { return }
+                            self.preview = nil
+                            self.invite = nil
+                            invitation = ""
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else {
+                Text("Paste a pairing invitation from a Brazier host. Review its identity and permissions before pairing.")
+                    .foregroundStyle(.secondary)
+                SecureField("Pairing invitation", text: $invitation)
+                Button("Review Invitation") {
+                    perform {
+                        let parsed = try PairingInvite.parse(invitation)
+                        let origin = try ConnectionProfile.remoteOrigin(parsed.origin)
+                        let client = BrazierClient(origin: origin, certificateSha256: parsed.certificateSha256)
+                        preview = try await client.preview(parsed)
+                        invite = parsed
+                    }
+                }
+                .disabled(invitation.isEmpty)
+            }
         }
-        .onDisappear { store.resolveConnectionDiscard(false) }
+        .formStyle(.grouped)
     }
 
     private func resetProfileForm() {
