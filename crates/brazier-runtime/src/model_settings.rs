@@ -311,6 +311,7 @@ pub struct VoiceProfile {
 /// One model's overrides, in the shape its kind takes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ModelProfile {
     Text(TextProfile),
     Image(DiffusionProfile),
