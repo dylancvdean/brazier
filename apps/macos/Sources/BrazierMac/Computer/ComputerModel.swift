@@ -61,7 +61,8 @@ enum ComputerModel {
             else { return nil }
             value = fenced
         }
-        guard let type = value["type"]?.string, actions(target).contains(type) else { return nil }
+        guard let type = value["type"]?.string, actions(target).contains(type),
+              ComputerActionArguments.areValid(value) else { return nil }
         return value
     }
 }

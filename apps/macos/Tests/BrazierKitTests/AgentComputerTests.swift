@@ -3,6 +3,19 @@ import XCTest
 @testable import BrazierKit
 
 final class AgentComputerTests: XCTestCase {
+    func testComputerActionsRejectMissingOrIncorrectArgumentTypes() throws {
+        func valid(_ json: String) throws -> Bool {
+            ComputerActionArguments.areValid(try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8)))
+        }
+        XCTAssertFalse(try valid(#"{"type":"left_click"}"#))
+        XCTAssertFalse(try valid(#"{"type":"left_click","x":0,"y":"20"}"#))
+        XCTAssertTrue(try valid(#"{"type":"left_click","x":0,"y":20}"#))
+        XCTAssertFalse(try valid(#"{"type":"left_click_drag","start_x":0,"start_y":0,"end_x":20}"#))
+        XCTAssertFalse(try valid(#"{"type":"keypress","keys":[1]}"#))
+        XCTAssertFalse(try valid(#"{"type":"wait","milliseconds":1.5}"#))
+        XCTAssertTrue(try valid(#"{"type":"wait"}"#))
+    }
+
     func testManualBrowserInteractionIsAllowedDuringAQuestionButNotAnApproval() throws {
         XCTAssertTrue(ComputerPause.allowsBrowserInteraction(.question("Can you sign in?"), busy: false, stopped: false))
         let pending = try JSONDecoder().decode(ComputerResult.self, from: Data(#"{"status":"needs_approval"}"#.utf8))

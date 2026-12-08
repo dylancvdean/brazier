@@ -13,6 +13,39 @@ public enum ComputerTarget: String, Codable, CaseIterable, Sendable {
     case browser, desktop
 }
 
+public enum ComputerActionArguments {
+    public static func areValid(_ value: JSONValue) -> Bool {
+        func numbers(_ keys: String...) -> Bool {
+            keys.allSatisfy { key in
+                guard case .number(let number) = value[key] else { return false }
+                return number.isFinite
+            }
+        }
+
+        switch value["type"]?.string {
+        case "left_click", "right_click", "double_click", "triple_click", "mouse_move":
+            return numbers("x", "y")
+        case "left_click_drag": return numbers("start_x", "start_y", "end_x", "end_y")
+        case "scroll": return numbers("x", "y", "delta_x", "delta_y")
+        case "type": return value["text"]?.string != nil
+        case "keypress":
+            guard case .array(let keys) = value["keys"] else { return false }
+            return keys.allSatisfy { $0.string != nil }
+        case "wait":
+            guard let milliseconds = value["milliseconds"] else { return true }
+            guard case .number(let number) = milliseconds else { return false }
+            return UInt64(exactly: number) != nil
+        case "visit_url": return value["url"]?.string != nil
+        case "web_search": return value["query"]?.string != nil
+        case "memorize": return value["fact"]?.string != nil
+        case "ask_user": return value["question"]?.string != nil
+        case "terminate": return value["response"] == nil || value["response"] == .null || value["response"]?.string != nil
+        case "screenshot": return true
+        default: return false
+        }
+    }
+}
+
 public struct ComputerStep: Decodable, Identifiable, Sendable {
     public let id: String
     public let role: String

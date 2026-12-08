@@ -412,12 +412,15 @@ private struct ComputerWorkspaceContent: View {
         let chosen = session.model_id ?? effectiveModel
         let useFara = chosen.lowercased().contains("fara")
         let useTools = !useFara && store.models.first { $0.id == chosen }?.capabilities?.tools != false
+        var repairCount = 0
+        var repairMessage: JSONValue?
         for _ in 0..<24 {
             try Task.checkCancellation()
             try await sync(session.id)
             let instructions = ComputerModel.instructions(target: session.target, memories: session.memories,
                                                           fara: useFara, useTools: useTools)
-            let history = ComputerHistory.messages(steps, system: instructions, screenshotLimit: screenshotLimit)
+            var history = ComputerHistory.messages(steps, system: instructions, screenshotLimit: screenshotLimit)
+            if let repairMessage { history.append(repairMessage) }
             var answer = ""
             var reasoning = ""
             var calls: [Int: (name: String, arguments: String)] = [:]
@@ -433,6 +436,7 @@ private struct ComputerWorkspaceContent: View {
                 }
             }
             let actions: [JSONValue]
+            let trimmedAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
             if !calls.isEmpty {
                 actions = calls.keys.sorted().compactMap { index in
                     guard let call = calls[index], call.name == "computer_use" else { return nil }
@@ -448,9 +452,24 @@ private struct ComputerWorkspaceContent: View {
                 try await client.appendComputerStep(session.id, role: "assistant", content: answer, thought: reasoning)
             }
             if actions.isEmpty {
+                if !calls.isEmpty || trimmedAnswer.hasPrefix("{") ||
+                    (!useTools && !useFara && trimmedAnswer.hasPrefix("```")) {
+                    guard repairCount < 2 else {
+                        throw BrazierError.response("The computer-use model did not produce a valid action. Try again or choose another model.")
+                    }
+                    repairCount += 1
+                    let format = useTools ? "Call computer_use with one action." : "Return one JSON action object."
+                    repairMessage = .object([
+                        "role": .string("user"),
+                        "content": .string("Your computer action was invalid. \(format) Include every required field; clicks need numeric x and y coordinates.")
+                    ])
+                    continue
+                }
                 try await sync(session.id)
                 return
             }
+            repairCount = 0
+            repairMessage = nil
             // Re-observe after each action; subsequent coordinates may refer to the previous frame.
             guard let action = actions.first else { return }
             let result = try await client.executeComputerAction(session.id, action: action)
