@@ -249,6 +249,7 @@ export type ConnectionProfileManagerDependencies = {
     local_control_key?: string | null
   }>
   stopLocal: () => void | Promise<void>
+  discardGenerationReferences?: () => Promise<void>
   ensureLocalDaemon?: () => Promise<DaemonConnection>
   fetch?: typeof fetch
   handshakeTimeoutMs?: number
@@ -1103,6 +1104,7 @@ export class ConnectionProfileManager {
   private stopped = false
   private shutdownPromise?: Promise<void>
   private switchGeneration = 0
+  private draftCleanup?: Promise<void>
 
   constructor(
     readonly store: ConnectionProfileStore,
@@ -1146,6 +1148,7 @@ export class ConnectionProfileManager {
    * cached connection exited or is no longer reachable.
    */
   async reconnect(): Promise<DaemonConnection> {
+    if (this.draftCleanup) await this.draftCleanup
     this.assertRunning()
     const generation = this.switchGeneration
     const profile = this.store.current()
@@ -1212,7 +1215,7 @@ export class ConnectionProfileManager {
       generation === this.switchGeneration &&
       this.store.current().id === profile.id
     ) {
-      this.activeConnection = Promise.resolve(ready)
+      await this.activateAfterDraftCleanup(ready)
     }
     return profile
   }
@@ -1279,7 +1282,7 @@ export class ConnectionProfileManager {
       generation === this.switchGeneration &&
       profile.id === this.store.current().id
     ) {
-      this.activeConnection = Promise.resolve(ready)
+      await this.activateAfterDraftCleanup(ready)
     }
     return { profile: ready.profile, daemon, client: issued.client }
   }
@@ -1299,11 +1302,10 @@ export class ConnectionProfileManager {
       deleted &&
       wasActive &&
       generation === this.switchGeneration &&
-      this.store.current().id === LOCAL_CONNECTION_PROFILE_ID
+      this.store.current().id === LOCAL_CONNECTION_PROFILE_ID &&
+      localReplacement
     ) {
-      this.activeConnection = localReplacement
-        ? Promise.resolve(localReplacement)
-        : undefined
+      await this.activateAfterDraftCleanup(localReplacement)
     }
     return deleted
   }
@@ -1320,9 +1322,26 @@ export class ConnectionProfileManager {
       return this.connection()
     }
     const ready = this.rememberDaemonIdentity(profile, resolved)
+    const switching = id !== this.store.current().id
     this.store.select(id)
+    if (switching) return this.activateAfterDraftCleanup(ready)
+    if (this.draftCleanup) return this.connection()
     this.activeConnection = Promise.resolve(ready)
     return ready
+  }
+
+  private async activateAfterDraftCleanup(ready: DaemonConnection): Promise<DaemonConnection> {
+    // Persist first so a failed profile change keeps the old draft. Don't
+    // publish the usable connection until cleanup on the old host finishes.
+    const cleanup = this.dependencies.discardGenerationReferences?.()
+    this.draftCleanup = cleanup
+    const pending = Promise.resolve(cleanup).then(() => {
+      if (this.draftCleanup === cleanup) this.draftCleanup = undefined
+      return ready
+    })
+    this.activeConnection = pending
+    await pending
+    return this.activeConnection === pending ? ready : this.connection()
   }
 
   invalidate(): void {
@@ -1484,7 +1503,9 @@ export class ConnectionProfileManager {
     // preserves immediate ownership release while allowing normal app quit to
     // wait for the daemon's real exit.
     try {
-      this.shutdownPromise = Promise.resolve(stopLocal ? this.dependencies.stopLocal() : undefined)
+      const cleanup = this.dependencies.discardGenerationReferences?.()
+      const stop = () => stopLocal ? this.dependencies.stopLocal() : undefined
+      this.shutdownPromise = cleanup ? cleanup.then(stop) : Promise.resolve(stop())
     } catch (error) {
       this.shutdownPromise = Promise.reject(error)
     }

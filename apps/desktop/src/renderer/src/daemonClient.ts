@@ -119,7 +119,7 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return requestAt(daemon.address, path, init)
 }
 
-export async function requestAt<T>(address: string, path: string, init?: RequestInit): Promise<T> {
+async function requestAt<T>(address: string, path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers)
   headers.set('content-type', 'application/json')
   const response = await daemonFetch(`${address}${path}`, { ...init, headers })
