@@ -795,10 +795,7 @@ function daemonLaunch(settings: StoredServerSettings): {
   insecureRemote?: boolean
   jitLoading?: boolean
 } {
-  // A device paired through this daemon while another app launched it keeps
-  // its saved port. A loopback listener on that port would shut it out.
-  const pairedThroughDaemon = settings.enabled && settings.localhostOnly && savedDaemonRemoteAccessPort() === settings.port
-  const remote = (settings.enabled && !settings.localhostOnly) || settings.pairedRemoteAccess || pairedThroughDaemon
+  const remote = (settings.enabled && !settings.localhostOnly) || settings.pairedRemoteAccess
   if (!settings.enabled && !remote) return { listening: false, remote }
   return {
     listening: true,
@@ -821,6 +818,18 @@ function savedDaemonRemoteAccessPort(): number | undefined {
   } catch {
     return undefined
   }
+}
+
+/**
+ * Devices paired while another app launched the daemon use its saved port. A
+ * loopback server on that same port would shut them out, so treat them like
+ * devices paired here: listen for them until none remain.
+ */
+function adoptDaemonPairing(): void {
+  const settings = loadServerSettings()
+  if (settings.pairedRemoteAccess || !settings.enabled || !settings.localhostOnly) return
+  if (savedDaemonRemoteAccessPort() !== settings.port) return
+  saveServerSettings({ ...settings, pairedRemoteAccess: true })
 }
 
 function sameDaemonLaunch(a: StoredServerSettings, b: StoredServerSettings): boolean {
@@ -949,6 +958,7 @@ async function startDaemon(): Promise<LocalDaemonConnection> {
       throw cause
     }
   }
+  adoptDaemonPairing()
   const settings = loadServerSettings()
   try {
     return await launch(settings)
