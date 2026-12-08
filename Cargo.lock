@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "brazier-agent"
-version = "0.5.0-beta.6"
+version = "0.5.0-beta.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "brazier-formats"
-version = "0.5.0-beta.6"
+version = "0.5.0-beta.7"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "brazier-input-guard"
-version = "0.5.0-beta.6"
+version = "0.5.0-beta.7"
 dependencies = [
  "anyhow",
  "libc",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "brazier-knowledge"
-version = "0.5.0-beta.6"
+version = "0.5.0-beta.7"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "brazier-protocol"
-version = "0.5.0-beta.6"
+version = "0.5.0-beta.7"
 dependencies = [
  "hex",
  "serde",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "brazier-runtime"
-version = "0.5.0-beta.6"
+version = "0.5.0-beta.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "brazier-safety"
-version = "0.5.0-beta.6"
+version = "0.5.0-beta.7"
 dependencies = [
  "anyhow",
  "futures",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "brazier-storage"
-version = "0.5.0-beta.6"
+version = "0.5.0-beta.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "brazierd"
-version = "0.5.0-beta.6"
+version = "0.5.0-beta.7"
 dependencies = [
  "anyhow",
  "async-stream",
