@@ -160,7 +160,7 @@ struct RemoteServersSection: View {
                     Spacer()
                     Button(editing == nil ? "Add" : "Save") {
                         activity {
-                            let id = editing?.id ?? Self.slug(label.isEmpty ? baseURL : label)
+                            let id = editing?.id ?? Self.uniqueID(Self.slug(label.isEmpty ? baseURL : label), taken: Set(connections.map(\.id)))
                             try await client.saveRemoteConnection(id: id, label: label.isEmpty ? baseURL : label, baseURL: baseURL,
                                                                   apiKey: apiKey.isEmpty ? nil : apiKey, enabled: enabled,
                                                                   llamaCompatible: llamaCompatible)
@@ -176,6 +176,11 @@ struct RemoteServersSection: View {
         }
         .formStyle(.grouped)
         .task { activity { try await reload() } }
+    }
+
+    static func uniqueID(_ base: String, taken: Set<String>) -> String {
+        guard taken.contains(base) else { return base }
+        return (2...).lazy.map { "\(base)-\($0)" }.first { !taken.contains($0) }!
     }
 
     static func slug(_ text: String) -> String {
