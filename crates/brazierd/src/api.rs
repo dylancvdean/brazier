@@ -10725,6 +10725,12 @@ async fn list_agent_approvals(
     Ok(Json(json!({ "data": pending })))
 }
 
+#[derive(Deserialize)]
+struct CancelAgentRunQuery {
+    #[serde(default)]
+    legacy_only: bool,
+}
+
 /// Stop a run: kill the session's processes (and any child subagents) and
 /// expire anything still waiting on the user, so no approved-after-the-fact
 /// command runs later.
@@ -10732,9 +10738,21 @@ async fn cancel_agent_run(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
+    Query(query): Query<CancelAgentRunQuery>,
 ) -> ApiResult<Json<Value>> {
-    let session = authorized_agent_session(&state, &auth, &id).await?;
     let active = state.agent_runs.active.lock().await;
+    let session = authorized_agent_session(&state, &auth, &id).await?;
+    if query.legacy_only
+        && (active.contains_key(&id)
+            || !matches!(
+                session.last_run_status.as_str(),
+                "running" | "awaiting-approval"
+            ))
+    {
+        return Err(ApiError::conflict(
+            "This session no longer has an active legacy run.",
+        ));
+    }
     if AgentRuns::signal_cancel(&active, &id) {
         return Ok(Json(
             json!({ "terminated_processes": 0, "expired_approvals": 0 }),
@@ -12264,6 +12282,17 @@ mod tests {
             StatusCode::CONFLICT
         );
         let approval = held["approvalId"].as_str().unwrap();
+        assert_eq!(
+            json_request(
+                &app,
+                "POST",
+                &format!("/api/v1/agent/sessions/{session_id}/cancel?legacy_only=true"),
+                json!({}),
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
         let (_, pending) = get_request(&app, &format!("/api/v1/agent/approvals/{approval}")).await;
         assert!(!workspace.path().join("hello.txt").exists());
         if shutdown {

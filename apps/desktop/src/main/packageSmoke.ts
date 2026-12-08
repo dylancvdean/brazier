@@ -52,7 +52,7 @@ function headers(connection: SmokeConnection): Headers {
 
 /**
  * Exercise the dependency path a source build cannot prove: the installed
- * daemon, the unpacked Pi dependency closure, and worker session hydration.
+ * daemon and its Agent session API.
  * No model is called and the temporary daemon record is removed afterwards.
  */
 export async function runPackageSmoke(
@@ -131,9 +131,7 @@ export async function runPackageSmoke(
     error = cause instanceof Error ? cause.message : String(cause)
   } finally {
     const cleanupErrors: string[] = []
-    // Let the worker persist its final session status before deleting the
-    // temporary daemon record; reversing this order creates a misleading 404
-    // during an otherwise successful packaged-app smoke.
+    // Keep the legacy qualification field names while checking bridge cleanup.
     await dependencies.shutdownWorker().then(() => {
       checks.worker_shutdown = true
     }).catch((cause) => {
