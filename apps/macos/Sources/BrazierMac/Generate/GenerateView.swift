@@ -155,7 +155,7 @@ struct GenerateView: View {
             }.padding([.top, .horizontal], 12)
             List(history.filter { $0.modality == modality }) { entry in
                 Button {
-                    discardReferences()
+                    if selected != entry.id { discardReferences() }
                     selected = entry.id
                     prompt = entry.prompt
                     negative = entry.negativePrompt
