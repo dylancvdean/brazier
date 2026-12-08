@@ -1794,6 +1794,7 @@ async fn import_conversation(
     Extension(auth): Extension<AuthContext>,
     Json(export): Json<ConversationExport>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    let _referencing = BLOB_REFERENCES.read().await;
     let conversation = auth
         .store(&state)
         .import_conversation(&state.data_dir, export)
@@ -12440,6 +12441,64 @@ mod tests {
             updated["content"][0]["brazier_blob"]["sha256"],
             stored.sha256
         );
+    }
+
+    #[tokio::test]
+    async fn importing_a_draft_attachment_keeps_it_and_requires_the_file() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let (status, blob) = json_request(
+            &app,
+            "POST",
+            "/api/v1/blobs",
+            json!({
+                "mime_type": "image/png",
+                "data_base64": "aGVsbG8=",
+                "draft_id": "reference"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let hash = blob["sha256"].as_str().unwrap();
+        let path = blob_store::blob_path(dir.path(), hash).unwrap();
+        let conversation = state
+            .db
+            .user(ADMIN)
+            .create_conversation("Photo")
+            .await
+            .unwrap();
+        let export = json!({
+            "schema_version": 2,
+            "exported_at": conversation.created_at,
+            "conversation": conversation,
+            "messages": [{
+                "id": "original-message",
+                "conversation_id": conversation.id,
+                "role": "user",
+                "created_at": conversation.created_at,
+                "content": [{
+                    "type": "brazier_blob",
+                    "brazier_blob": { "sha256": hash, "mime_type": "image/png" }
+                }]
+            }]
+        });
+        let import = || json_request(&app, "POST", "/api/v1/conversations/import", export.clone());
+        let (status, body) = import().await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, _) = json_request(
+            &app,
+            "DELETE",
+            "/api/v1/blobs/drafts/reference",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"hello");
+
+        tokio::fs::remove_file(&path).await.unwrap();
+        let (status, body) = import().await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
 
     #[tokio::test]

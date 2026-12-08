@@ -1741,8 +1741,17 @@ impl Database {
             self.grant_blob(user_id, &stored.sha256).await?;
         }
         for message in &export.messages {
-            self.claim_blobs(user_id, &blob_store::blob_refs_in_content(&message.content))
-                .await?;
+            let hashes = blob_store::blob_refs_in_content(&message.content);
+            for sha256 in &hashes {
+                let path = blob_store::blob_path(data_dir, sha256)?;
+                anyhow::ensure!(
+                    tokio::fs::metadata(path)
+                        .await
+                        .is_ok_and(|meta| meta.is_file()),
+                    "blob not found: {sha256}"
+                );
+            }
+            self.claim_blobs(user_id, &hashes).await?;
         }
         let title = export.conversation.title.trim();
         let title = if title.is_empty() {
