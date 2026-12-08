@@ -4,7 +4,7 @@ The daemon-hosted runtime supports structured tool calls, text-encoded tool
 calls (Qwen/Hermes, XML, Harmony, Mistral, and known-tool fenced JSON), and
 manual approvals. It separates inline reasoning from visible text when a
 model does not provide a reasoning channel. It does not yet replace Electron's
-worker: compaction, model review of approvals, subagents, and Electron's
+worker: model review of approvals, subagents, and Electron's
 split tool/inference host mode are not supported by this API yet.
 
 A run asks the model configured on an existing agent session to answer a new
@@ -116,6 +116,7 @@ data: {"type":"text-delta","sessionId":"session-id","runId":"client-run","timest
 | `prefill-progress` | `total`, `cached`, `processed`, `elapsedMs`, `contextTotal` (nullable) |
 | `text-delta` | `channel` (`text` or `reasoning`), `delta` |
 | `message-committed` | `message`; persisted transcript entry (`role`, `timestamp`, and role-dependent fields) |
+| `compacted` | `state` (`compactedAt`, `removedMessages`, `summary`, `summarySource`), `keptMessages` (replacement transcript) |
 | `tool-call-proposed` | `toolCallId`, `tool`, `args`, `environment`, `risk` |
 | `tool-started` | `toolCallId`, `tool`, `args`, `environment`, `sandbox` |
 | `tool-output` | `toolCallId`, `tool`, `chunk` |
@@ -129,7 +130,8 @@ data: {"type":"text-delta","sessionId":"session-id","runId":"client-run","timest
 Track the highest sequence actually applied, not merely received, and send it
 as `Last-Event-ID` on reconnect. The server replays events strictly after that
 sequence before following the live run. Ignore SSE keepalive comments. Treat a
-committed message as canonical; streamed text is provisional. The stream
+committed message as canonical; streamed text is provisional. Replace the
+client transcript with `keptMessages` on `compacted`. The stream
 closes after replay once the run is no longer running or awaiting approval.
 If it ends without an outcome, fetch the run and reconnect if it is still live.
 

@@ -3,7 +3,7 @@ use tokio::sync::{Mutex, Notify, watch};
 
 use super::*;
 use crate::{
-    agent_harness::{self, LoopDecision, LoopGuard, RunSummary},
+    agent_harness::{self, LoopDecision, LoopGuard, RunSummary, compaction},
     agent_types::{
         AgentEnvironment, AgentSessionRecord, AppendAgentMessage, ApprovalDecisionRequest,
         ApprovalStatus, ToolExecRequest, ToolExecResponse, ToolExecStatus,
@@ -469,6 +469,75 @@ impl Call {
 }
 
 impl Runner<'_> {
+    async fn summary_prose(&self, text: &str) -> anyhow::Result<String> {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": self.run.model,
+            "messages": [
+                {"role": "system", "content": compaction::SUMMARY_PROMPT},
+                {"role": "user", "content": text},
+            ],
+            "stream": true,
+            "brazier_mode": "agent",
+            "llama_slot": 0,
+            "max_tokens": 600,
+            "temperature": 0.2,
+        }))?;
+        let mut tokens = queued_model_stream(self.state, &self.auth.user_id, request, true)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        let mut prose = String::new();
+        while let Some(event) = tokens.recv().await {
+            match event? {
+                StreamEvent::Content(delta) => prose.push_str(&delta),
+                StreamEvent::End => return Ok(prose),
+                _ => {}
+            }
+        }
+        anyhow::bail!("compaction summary stream closed early")
+    }
+
+    async fn compact(
+        &self,
+        transcript: &[crate::agent_types::AgentMessageRecord],
+        clip_tail: bool,
+    ) -> ApiResult<bool> {
+        let ledger = self
+            .state
+            .db
+            .list_tool_executions(&self.run.session_id)
+            .await
+            .map_err(ApiError::internal)?;
+        let plan = compaction::plan(transcript, &ledger, clip_tail);
+        if plan.removed == 0 && !plan.clipped {
+            return Ok(false);
+        }
+        let narrative = if plan.removed > 0 {
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                self.summary_prose(&plan.narrative_input),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
+        };
+        let (summary, source) = compaction::merge(narrative.as_deref(), &plan.facts);
+        self.state
+            .db
+            .compact_agent_run(
+                &self.run,
+                json!({
+                    "summary": summary, "removedMessages": plan.removed, "summarySource": source,
+                }),
+                plan.kept,
+            )
+            .await
+            .map_err(ApiError::internal)?;
+        self.state.agent_runs.changed.notify_waiters();
+        Ok(true)
+    }
+
     async fn emit_delta(&mut self, channel: &str, delta: &str) -> ApiResult<()> {
         if delta.is_empty() {
             return Ok(());
@@ -559,7 +628,13 @@ impl Runner<'_> {
         let settings = self.state.runtime.settings().await;
         let mut guard = LoopGuard::default();
         let mut rounds = 0;
-        loop {
+        let mut overflow_retried = false;
+        let mut already_compacted = false;
+        let mut context = model_settings::load(&self.state.data_dir)
+            .text(&self.run.model)
+            .and_then(|profile| profile.context_size)
+            .unwrap_or(8192);
+        'turn: loop {
             self.auth = current_auth(self.state, &self.auth).await?;
             require_inference(&self.auth)?;
             let Json(prompt) = agent_system_prompt(
@@ -604,9 +679,25 @@ impl Runner<'_> {
                 .map_err(ApiError::internal)?;
             let messages = agent_harness::request_messages(
                 &prompt["system_prompt"],
-                transcript.into_iter().map(|entry| entry.payload),
+                transcript.iter().map(|entry| entry.payload.clone()),
                 settings.drop_reasoning_between_turns,
             );
+            if !already_compacted
+                && compaction::should_compact(
+                    &transcript,
+                    prompt["system_prompt"].as_str().map_or(0, str::len)
+                        + definitions
+                            .iter()
+                            .map(|tool| tool.to_string().len())
+                            .sum::<usize>(),
+                    context,
+                )
+            {
+                already_compacted = true;
+                if self.compact(&transcript, false).await? {
+                    continue;
+                }
+            }
             require_request_blobs(self.state, &self.auth, &messages).await?;
             let request: ChatCompletionRequest = serde_json::from_value(json!({
                 "model": self.run.model, "messages": messages, "stream": true, "brazier_mode": "agent",
@@ -618,7 +709,25 @@ impl Runner<'_> {
             let mut calls = Vec::new();
             let mut ended = false;
             while let Some(item) = tokens.recv().await {
-                match item.map_err(ApiError::from_anyhow)? {
+                let item = match item {
+                    Ok(item) => item,
+                    Err(error)
+                        if !overflow_retried
+                            && self.live_text.is_empty()
+                            && self.live_reasoning.is_empty()
+                            && compaction::context_overflow(&error.to_string()) =>
+                    {
+                        drop(tokens);
+                        overflow_retried = true;
+                        already_compacted = true;
+                        if self.compact(&transcript, true).await? {
+                            continue 'turn;
+                        }
+                        return Err(ApiError::engine_failure(error));
+                    }
+                    Err(error) => return Err(ApiError::from_anyhow(error)),
+                };
+                match item {
                     StreamEvent::Content(delta) => {
                         for (channel, delta) in splitter.push(&delta) {
                             self.emit_delta(channel, &delta).await?;
@@ -629,11 +738,29 @@ impl Runner<'_> {
                         self.emit_delta("reasoning", &delta).await?;
                     }
                     StreamEvent::ClientToolCalls(turn_calls) => calls = turn_calls,
-                    StreamEvent::Load { phase, message } => self.emit_event("model-loading", json!({ "phase": phase, "message": message })).await?,
-                    StreamEvent::PrefillProgress { total, cached, processed, elapsed_ms, context_total } => self.emit_event(
-                        "prefill-progress", json!({ "total":total,"cached":cached,"processed":processed,"elapsedMs":elapsed_ms,"contextTotal":context_total }),
-                    ).await?,
-                    StreamEvent::End => { ended = true; break; }
+                    StreamEvent::Load { phase, message } => {
+                        self.emit_event(
+                            "model-loading",
+                            json!({ "phase": phase, "message": message }),
+                        )
+                        .await?
+                    }
+                    StreamEvent::PrefillProgress {
+                        total,
+                        cached,
+                        processed,
+                        elapsed_ms,
+                        context_total,
+                    } => {
+                        if let Some(size) = context_total.filter(|size| *size > 0) {
+                            context = size;
+                        }
+                        self.emit_event("prefill-progress", json!({ "total":total,"cached":cached,"processed":processed,"elapsedMs":elapsed_ms,"contextTotal":context_total })).await?;
+                    }
+                    StreamEvent::End => {
+                        ended = true;
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -716,6 +843,8 @@ impl Runner<'_> {
             }
             self.emit("run-checkpoint", json!({}), None, RunUpdate::Checkpoint)
                 .await?;
+            already_compacted = false;
+            overflow_retried = false;
         }
     }
 

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::types::OpenAiMessage;
 
+pub(crate) mod compaction;
 pub(crate) mod stream;
 
 #[derive(Default)]

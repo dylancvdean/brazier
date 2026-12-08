@@ -139,6 +139,74 @@ async fn update_session_status(
 }
 
 impl Database {
+    pub async fn compact_agent_run(
+        &self,
+        run: &AgentRunRecord,
+        mut state: Value,
+        mut kept: Vec<Value>,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let timestamp: String = sqlx::query_scalar("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
+            .fetch_one(&mut *tx)
+            .await?;
+        state["compactedAt"] = json!(timestamp);
+        if state["removedMessages"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+        {
+            kept.insert(
+                0,
+                json!({"role":"system","text":state["summary"],"timestamp":timestamp}),
+            );
+        }
+        let changed = sqlx::query(
+            "UPDATE agent_sessions SET compaction_json = ?, updated_at = datetime('now')
+             WHERE id = ? AND EXISTS (
+                 SELECT 1 FROM agent_runs WHERE id = ? AND session_id = ? AND status = 'running'
+             )",
+        )
+        .bind(state.to_string())
+        .bind(&run.session_id)
+        .bind(&run.id)
+        .bind(&run.session_id)
+        .execute(&mut *tx)
+        .await?;
+        anyhow::ensure!(changed.rows_affected() == 1, "agent run is not active");
+        sqlx::query("DELETE FROM agent_messages WHERE session_id = ?")
+            .bind(&run.session_id)
+            .execute(&mut *tx)
+            .await?;
+        for (index, payload) in kept.iter().enumerate() {
+            let role = payload["role"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("message missing role"))?;
+            sqlx::query(
+                "INSERT INTO agent_messages (id, session_id, seq, role, payload_json)
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&run.session_id)
+            .bind(index as i64 + 1)
+            .bind(role)
+            .bind(payload.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        append_event(
+            &mut tx,
+            &run.id,
+            &run.session_id,
+            "compacted",
+            json!({
+                "state": state, "keptMessages": kept,
+            }),
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn create_agent_run(
         &self,
         session_id: &str,

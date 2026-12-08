@@ -12240,6 +12240,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compaction_replaces_the_transcript_and_journals_the_same_payload() {
+        use crate::agent_types::AppendAgentMessage;
+
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({"model":"gguf:test"}),
+        )
+        .await;
+        let session_id = session["id"].as_str().unwrap();
+        let run = state
+            .db
+            .create_agent_run(
+                session_id,
+                ADMIN,
+                "compact-test",
+                &AppendAgentMessage {
+                    role: "user".into(),
+                    payload: json!({"role":"user","text":"Old"}),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let kept = json!({"role":"user","text":"New"});
+        state.db.compact_agent_run(&run, json!({
+            "summary":"Earlier request", "removedMessages":1, "summarySource":"deterministic",
+        }), vec![kept.clone()]).await.unwrap();
+
+        let messages = state.db.agent_messages(session_id).await.unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].payload["text"], "Earlier request");
+        assert_eq!(messages[1].payload, kept);
+        let events = state.db.agent_run_events(&run.id, 2).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "compacted");
+        assert_eq!(
+            events[0]["keptMessages"],
+            json!([messages[0].payload, kept])
+        );
+        assert_eq!(
+            events[0]["state"]["compactedAt"],
+            messages[0].payload["timestamp"]
+        );
+    }
+
+    #[tokio::test]
     async fn daemon_agent_run_recovery_only_resumes_safe_checkpoints() {
         use crate::agent_types::AppendAgentMessage;
         use brazier_storage::agent_run_store::RunUpdate;
