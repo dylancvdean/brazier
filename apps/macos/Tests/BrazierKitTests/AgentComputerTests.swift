@@ -3,6 +3,21 @@ import XCTest
 @testable import BrazierKit
 
 final class AgentComputerTests: XCTestCase {
+    func testAgentToolDefaultsMatchRuntimeAndHostPowerPreferences() throws {
+        let preferences = try JSONDecoder().decode(AgentToolPreferences.self, from: Data(
+            #"{"default_runtime_id":"powerful","power_tools":["web_search"]}"#.utf8))
+        let catalog: [JSONValue] = [
+            .object(["name": .string("read"), "simple_tool": .bool(true)]),
+            .object(["name": .string("mcp/server/tool")]),
+            .object(["name": .string("web_search"), "power_tool": .bool(true)]),
+            .object(["name": .string("other_power_tool"), "power_tool": .bool(true)]),
+            .object(["name": .string("optional"), "opt_in": .bool(true)])
+        ]
+        XCTAssertEqual(preferences.defaultTools(in: catalog, runtime: "simple"), ["read", "mcp/server/tool"])
+        XCTAssertEqual(preferences.defaultTools(in: catalog, runtime: preferences.default_runtime_id),
+                       ["read", "mcp/server/tool", "web_search"])
+    }
+
     private let parent = AgentRunKey(session: "session", run: "run")
 
     private func event(_ sequence: Int, type: String, fields: String = "") throws -> AgentRunEvent {

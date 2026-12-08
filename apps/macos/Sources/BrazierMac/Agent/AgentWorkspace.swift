@@ -32,6 +32,7 @@ private struct AgentWorkspaceContent: View {
     @State private var mode = "default"
     @State private var permission = "ask"
     @State private var catalog: [JSONValue] = []
+    @State private var toolPreferences: AgentToolPreferences?
     @State private var enabledTools: Set<String>?
     @State private var issue: String?
     @State private var notice: String?
@@ -238,6 +239,14 @@ private struct AgentWorkspaceContent: View {
 
     @State private var showTools = false
 
+    private var toolRuntime: String {
+        selected?.runtime_id ?? (mode == "default" ? toolPreferences?.default_runtime_id ?? "simple" : mode)
+    }
+
+    private var effectiveEnabledTools: Set<String> {
+        enabledTools ?? toolPreferences?.defaultTools(in: catalog, runtime: toolRuntime) ?? []
+    }
+
     private var toolsPopover: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Tools on \(store.profile.name)").font(.headline)
@@ -246,8 +255,8 @@ private struct AgentWorkspaceContent: View {
                 ForEach(catalog.compactMap { entry in
                     (entry["name"]?.string ?? entry["id"]?.string).map { name in (name, entry) }
                 }, id: \.0) { name, entry in
-                    Toggle(isOn: Binding(get: { enabledTools?.contains(name) == true }, set: { enabled in
-                        var next = enabledTools ?? []
+                    Toggle(isOn: Binding(get: { effectiveEnabledTools.contains(name) }, set: { enabled in
+                        var next = effectiveEnabledTools
                         if enabled { next.insert(name) } else { next.remove(name) }
                         if let selected {
                             perform {
@@ -612,8 +621,11 @@ private struct AgentWorkspaceContent: View {
     }
 
     private func loadTools() async throws {
-        let result = try await client.agentToolCatalog()
+        async let definitions = client.agentToolCatalog()
+        async let preferences = client.agentToolPreferences()
+        let (result, settings) = try await (definitions, preferences)
         catalog = result["data"]?.elements ?? result["tools"]?.elements ?? result.elements
+        toolPreferences = settings
         showTools = true
     }
 

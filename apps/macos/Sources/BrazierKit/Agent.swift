@@ -1,5 +1,21 @@
 import Foundation
 
+public struct AgentToolPreferences: Decodable, Sendable {
+    public let default_runtime_id: String
+    public let power_tools: [String]
+
+    public func defaultTools(in catalog: [JSONValue], runtime: String) -> Set<String> {
+        let powerful = runtime == "powerful"
+        return Set(catalog.compactMap { tool in
+            guard let name = tool["name"]?.string, tool["opt_in"] != .bool(true) else { return nil }
+            if powerful {
+                return tool["power_tool"] != .bool(true) || power_tools.contains(name) ? name : nil
+            }
+            return tool["simple_tool"] == .bool(true) || name.hasPrefix("mcp/") ? name : nil
+        })
+    }
+}
+
 public struct AgentSession: Decodable, Identifiable, Sendable {
     public let id: String
     public let title: String
@@ -237,6 +253,10 @@ extension BrazierClient {
     }
 
     public func agentToolCatalog() async throws -> JSONValue { try await request("/api/v1/agent/tools") }
+
+    public func agentToolPreferences() async throws -> AgentToolPreferences {
+        try await request("/api/v1/preferences/agent")
+    }
 
     public func agentInferenceConnections() async throws -> [AgentInferenceConnection] {
         let result: AgentList<AgentInferenceConnection> = try await request("/api/v1/remote/connections")
