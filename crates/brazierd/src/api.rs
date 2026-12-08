@@ -12574,6 +12574,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{run}");
         let run_id = run["id"].as_str().unwrap();
+        assert_eq!(run["canResume"], false);
         let events = tokio::time::timeout(Duration::from_secs(5), async {
             let response = app
                 .oneshot(
