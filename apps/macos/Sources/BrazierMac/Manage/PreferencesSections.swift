@@ -40,7 +40,11 @@ struct WorkspaceModesSection: View {
                 modelPicker("Image", key: "default_image_gen_model", kind: .image)
                 modelPicker("Video", key: "default_video_gen_model", kind: .video)
                 modelPicker("Voice", key: "default_voice_model", kind: .voice)
-                TextField("Voice persona", text: textBinding("default_voice_persona"), prompt: Text("Default"))
+                HStack {
+                    TextField("Voice persona", text: textBinding("default_voice_persona"), prompt: Text("Default"))
+                        .onSubmit(savePersona)
+                    Button("Save", action: savePersona)
+                }
             }
             Section("Generated Media") {
                 Toggle("Show generated images to the chat model", isOn: toggle("show_generated_images_to_model"))
@@ -76,6 +80,8 @@ struct WorkspaceModesSection: View {
     private func textBinding(_ key: String) -> Binding<String> {
         Binding(get: { settings[key]?.string ?? "" }, set: { settings = settings.setting(key, $0.isEmpty ? .null : .string($0)) })
     }
+
+    private func savePersona() { save("default_voice_persona", settings["default_voice_persona"] ?? .null) }
 
     private func save(_ key: String, _ value: JSONValue) {
         settings = settings.setting(key, value)
