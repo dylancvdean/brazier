@@ -1193,6 +1193,28 @@ impl Database {
             tx.commit().await?;
         }
 
+        if version < 20 {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS attachment_draft_leases (
+                    user_id TEXT NOT NULL,
+                    draft_id TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    preserve INTEGER NOT NULL,
+                    PRIMARY KEY (user_id, draft_id, sha256)
+                 )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("CREATE INDEX IF NOT EXISTS attachment_draft_leases_sha ON attachment_draft_leases(sha256)")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT OR IGNORE INTO schema_migrations(version) VALUES (20)")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+
         Ok(())
     }
 
