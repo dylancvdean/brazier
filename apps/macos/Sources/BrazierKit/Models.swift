@@ -190,6 +190,9 @@ public struct Blob: Codable, Identifiable, Sendable {
 }
 
 public struct DaemonInfo: Decodable, Sendable {
+    public struct User: Decodable, Sendable {
+        public let id: String
+    }
     public struct Identity: Decodable, Sendable {
         public let instance_id: String
         public let display_name: String
@@ -203,4 +206,5 @@ public struct DaemonInfo: Decodable, Sendable {
     public let boot_id: String?
     public let management_api: APIVersion
     public let daemon: Identity
+    public let user: User?
 }

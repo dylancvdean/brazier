@@ -85,8 +85,13 @@ final class AppStore {
                 connected = try await daemon.connection()
             }
             let host = try await connected.info(expectedIdentity: next.instanceID)
-            let changed = next.id != profile.id || host.boot_id != info?.boot_id
-            if changed { clearChat() }
+            let changed = next.id != profile.id || next.origin != profile.origin ||
+                host.daemon.instance_id != info?.daemon.instance_id || host.boot_id != info?.boot_id ||
+                host.user?.id != info?.user?.id
+            if changed {
+                clearChat()
+                conversations = []
+            }
             issue = nil
             info = host
             client = connected
