@@ -946,7 +946,7 @@ impl Runner<'_> {
         let mut context = model_settings::load(&self.state.data_dir)
             .text(&self.run.model)
             .and_then(|profile| profile.context_size)
-            .unwrap_or(8192);
+            .unwrap_or(settings.context_size);
         let parallel = agent_harness::parallel_tools(&self.run.model);
         'turn: loop {
             self.auth = current_auth(self.state, &self.auth).await?;
