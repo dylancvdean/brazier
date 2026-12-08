@@ -204,4 +204,14 @@ final class ManageTests: XCTestCase {
         try? await client().revokeClient("c/d")
         XCTAssertFalse(MockDaemon.requests[1].url?.absoluteString.contains("c/d") ?? true)
     }
+
+    func testSavingOneRuntimeSettingKeepsTheOthers() async throws {
+        MockDaemon.reset([
+            "GET /api/v1/runtime/settings": .init(body: #"{"gpu_layers":0,"threads":4,"brave_api_key":"k"}"#),
+            "PUT /api/v1/runtime/settings": .init(body: #"{"gpu_layers":0,"threads":8,"brave_api_key":"k"}"#)
+        ])
+        _ = try await client().saveRuntimeSettings(.object(["threads": .number(8)]))
+        let sent = MockDaemon.requests.last.flatMap(MockDaemon.body)
+        XCTAssertEqual(sent, .object(["gpu_layers": .number(0), "threads": .number(8), "brave_api_key": .string("k")]))
+    }
 }

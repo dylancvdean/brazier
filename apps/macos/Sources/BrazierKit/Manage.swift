@@ -761,9 +761,13 @@ extension BrazierClient {
     // Settings
     public func runtimeSettings() async throws -> JSONValue { try await request("/api/v1/runtime/settings") }
 
+    /// Applies `patch` on top of the daemon's current settings. The endpoint
+    /// replaces the whole document, so omitted fields would reset to defaults.
     @discardableResult
     public func saveRuntimeSettings(_ patch: JSONValue) async throws -> JSONValue {
-        try await request("/api/v1/runtime/settings", method: "PUT", body: patch)
+        let current: JSONValue = try await request("/api/v1/runtime/settings")
+        let merged = current.fields.merging(patch.fields) { _, new in new }
+        return try await request("/api/v1/runtime/settings", method: "PUT", body: .object(merged))
     }
 
     public func modelSettings() async throws -> ModelSettings { try await request("/api/v1/models/settings") }
