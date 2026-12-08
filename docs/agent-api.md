@@ -2,9 +2,9 @@
 
 The daemon-hosted runtime supports structured tool calls, text-encoded tool
 calls (Qwen/Hermes, XML, Harmony, Mistral, and known-tool fenced JSON), and
-manual approvals. It separates inline reasoning from visible text when a
-model does not provide a reasoning channel. It does not yet replace Electron's
-worker: model review of approvals, subagents, and Electron's
+manual approvals and model review. It separates inline reasoning from visible
+text when a model does not provide a reasoning channel. It does not yet
+replace Electron's worker: subagents and Electron's
 split tool/inference host mode are not supported by this API yet.
 
 A run asks the model configured on an existing agent session to answer a new
@@ -96,6 +96,12 @@ An optional `note` is a string. Approval is not tool completion; continue
 reading events for the result. The daemon rechecks the approved arguments and
 its policy before execution.
 
+In `approve-for-me` permission mode, the run asks its model to review
+eligible sandboxed actions against the original user instructions. A clear
+approval grants one execution. Host, destructive, unisolated, and network
+elevations, an incomplete set of user instructions after compaction, and an
+unclear or failed review all fall back to a human decision.
+
 ## Stream and state
 
 The SSE `event` field equals JSON `type`. Each event has `sessionId`, `runId`,
@@ -121,7 +127,8 @@ data: {"type":"text-delta","sessionId":"session-id","runId":"client-run","timest
 | `tool-started` | `toolCallId`, `tool`, `args`, `environment`, `sandbox` |
 | `tool-output` | `toolCallId`, `tool`, `chunk` |
 | `approval-required` | `toolCallId`, `approval` (broker approval object) |
-| `approval-resolved` | `toolCallId`, `approvalId`, `status`, `decidedBy` |
+| `approval-reviewed` | `toolCallId`, `approvalId`, `phase` (`started`, `approved`, `escalated`), optional `reason` |
+| `approval-resolved` | `toolCallId`, `approvalId`, `status`, `decidedBy` (`user`, `model-review`, `system`) |
 | `tool-completed` | `toolCallId`, `tool`, `environment`, `sandbox`, `output`, `truncated`, `changedPaths`, `durationMs`; optional or null `artifactId`, `exitCode`, `executionId` |
 | `tool-failed` | `toolCallId`, `tool`, `environment`, `sandbox`, `error`, `denied`, `durationMs` |
 | `run-completed` | `summary` (observed tool calls, changed files, command and approval counts, host actions and failures) |

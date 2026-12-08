@@ -3,10 +3,11 @@ use tokio::sync::{Mutex, Notify, watch};
 
 use super::*;
 use crate::{
-    agent_harness::{self, LoopDecision, LoopGuard, RunSummary, compaction},
+    agent_harness::{self, LoopDecision, LoopGuard, RunSummary, compaction, review},
     agent_types::{
-        AgentEnvironment, AgentSessionRecord, AppendAgentMessage, ApprovalDecisionRequest,
-        ApprovalStatus, ToolExecRequest, ToolExecResponse, ToolExecStatus,
+        AgentApproval, AgentEnvironment, AgentPermissionMode, AgentSessionRecord,
+        AppendAgentMessage, ApprovalDecisionRequest, ApprovalScope, ApprovalStatus,
+        ToolExecRequest, ToolExecResponse, ToolExecStatus,
     },
     client_auth::ClientScope,
 };
@@ -469,17 +470,22 @@ impl Call {
 }
 
 impl Runner<'_> {
-    async fn summary_prose(&self, text: &str) -> anyhow::Result<String> {
+    async fn model_text(
+        &self,
+        system: &str,
+        text: &str,
+        max_tokens: u32,
+    ) -> anyhow::Result<String> {
         let request: ChatCompletionRequest = serde_json::from_value(json!({
             "model": self.run.model,
             "messages": [
-                {"role": "system", "content": compaction::SUMMARY_PROMPT},
+                {"role": "system", "content": system},
                 {"role": "user", "content": text},
             ],
             "stream": true,
             "brazier_mode": "agent",
             "llama_slot": 0,
-            "max_tokens": 600,
+            "max_tokens": max_tokens,
             "temperature": 0.2,
         }))?;
         let mut tokens = queued_model_stream(self.state, &self.auth.user_id, request, true)
@@ -493,7 +499,7 @@ impl Runner<'_> {
                 _ => {}
             }
         }
-        anyhow::bail!("compaction summary stream closed early")
+        anyhow::bail!("agent model stream closed early")
     }
 
     async fn compact(
@@ -514,7 +520,7 @@ impl Runner<'_> {
         let narrative = if plan.removed > 0 {
             tokio::time::timeout(
                 Duration::from_secs(30),
-                self.summary_prose(&plan.narrative_input),
+                self.model_text(compaction::SUMMARY_PROMPT, &plan.narrative_input, 600),
             )
             .await
             .ok()
@@ -536,6 +542,135 @@ impl Runner<'_> {
             .map_err(ApiError::internal)?;
         self.state.agent_runs.changed.notify_waiters();
         Ok(true)
+    }
+
+    async fn review_event(
+        &mut self,
+        call: &Call,
+        approval: &AgentApproval,
+        phase: &str,
+        reason: Option<&str>,
+        update: RunUpdate<'_>,
+    ) -> ApiResult<()> {
+        let mut fields = json!({"toolCallId":call.id,"approvalId":approval.id,"phase":phase});
+        if let Some(reason) = reason {
+            fields["reason"] = json!(reason);
+        }
+        self.emit("approval-reviewed", fields, None, update).await
+    }
+
+    async fn review_approval(&mut self, call: &Call, approval: &AgentApproval) -> ApiResult<bool> {
+        let session = self
+            .state
+            .db
+            .agent_session(&self.run.session_id)
+            .await
+            .map_err(ApiError::internal)?;
+        if session.permission_mode != AgentPermissionMode::ApproveForMe {
+            return Ok(false);
+        }
+        let mut escalation = review::ineligible(approval).map(str::to_owned);
+        if escalation.is_none() && session.compaction.is_some() {
+            escalation = Some("Some user instructions may have been compacted. Please review this action directly.".into());
+        }
+        if escalation.is_none() {
+            let transcript = self
+                .state
+                .db
+                .agent_messages(&self.run.session_id)
+                .await
+                .map_err(ApiError::internal)?;
+            let instructions: Vec<_> = transcript
+                .iter()
+                .filter(|message| message.role == "user")
+                .filter_map(|message| message.payload["text"].as_str())
+                .collect();
+            if let Some(input) = review::input(&instructions, approval, None) {
+                self.review_event(
+                    call,
+                    approval,
+                    "started",
+                    None,
+                    RunUpdate::AwaitingApproval(&approval.id),
+                )
+                .await?;
+                let response = tokio::time::timeout(
+                    Duration::from_secs(120),
+                    self.model_text(review::SYSTEM, &input, 256),
+                )
+                .await;
+                match response {
+                    Ok(Ok(text)) => {
+                        let verdict = review::verdict(&text);
+                        if verdict.approved {
+                            let auth = current_auth(self.state, &self.auth).await?;
+                            let latest = self
+                                .state
+                                .db
+                                .agent_session(&self.run.session_id)
+                                .await
+                                .map_err(ApiError::internal)?;
+                            if latest.permission_mode == AgentPermissionMode::ApproveForMe {
+                                let recorded = decide(
+                                    State(self.state.clone()),
+                                    Extension(auth),
+                                    Path((
+                                        self.run.session_id.clone(),
+                                        self.run.id.clone(),
+                                        approval.id.clone(),
+                                    )),
+                                    Json(ApprovalDecisionRequest {
+                                        decision: "approve".into(),
+                                        scope: Some(ApprovalScope::Once),
+                                        note: Some(format!(
+                                            "Approved for you by model review: {}",
+                                            verdict.reason
+                                        )),
+                                        expected_execution_location: Some(
+                                            approval.execution_location.clone(),
+                                        ),
+                                    }),
+                                )
+                                .await;
+                                if matches!(recorded, Ok(Json(decision)) if decision.status == ApprovalStatus::Approved)
+                                {
+                                    self.review_event(
+                                        call,
+                                        approval,
+                                        "approved",
+                                        Some(&verdict.reason),
+                                        RunUpdate::Event,
+                                    )
+                                    .await?;
+                                    return Ok(true);
+                                }
+                                escalation = Some(
+                                    "The approval could not be recorded or was already decided."
+                                        .into(),
+                                );
+                            } else {
+                                escalation =
+                                    Some("Approve for me was turned off during the review.".into());
+                            }
+                        } else {
+                            escalation = Some(verdict.reason);
+                        }
+                    }
+                    _ => escalation = Some("The review could not complete.".into()),
+                }
+            } else {
+                escalation = Some("No user instructions were available for review.".into());
+            }
+        }
+        self.review_event(
+            call,
+            approval,
+            "escalated",
+            escalation.as_deref(),
+            RunUpdate::Event,
+        )
+        .await?;
+        Ok(false)
     }
 
     async fn emit_delta(&mut self, channel: &str, delta: &str) -> ApiResult<()> {
@@ -887,13 +1022,16 @@ impl Runner<'_> {
             && let Some(approval) = &held.approval
         {
             let id = approval.id.clone();
-            self.emit(
-                "approval-required",
-                json!({ "toolCallId":call.id, "approval":approval }),
-                None,
-                RunUpdate::AwaitingApproval(&id),
-            )
-            .await?;
+            let reviewed = self.review_approval(call, approval).await?;
+            if !reviewed {
+                self.emit(
+                    "approval-required",
+                    json!({ "toolCallId":call.id, "approval":approval }),
+                    None,
+                    RunUpdate::AwaitingApproval(&id),
+                )
+                .await?;
+            }
             let decided = loop {
                 let auth = current_auth(self.state, &self.auth).await?;
                 let Json(decided) = get_agent_approval(
@@ -909,7 +1047,9 @@ impl Runner<'_> {
                     break decided;
                 }
             };
-            let source = if matches!(
+            let source = if reviewed {
+                "model-review"
+            } else if matches!(
                 decided.status,
                 ApprovalStatus::Approved | ApprovalStatus::Denied
             ) {

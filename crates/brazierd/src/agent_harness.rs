@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::types::OpenAiMessage;
 
 pub(crate) mod compaction;
+pub(crate) mod review;
 pub(crate) mod stream;
 
 #[derive(Default)]
@@ -200,6 +201,7 @@ pub(crate) struct RunSummary {
     failures: Vec<String>,
     host_actions: Vec<String>,
     approvals_requested: usize,
+    approvals_auto_approved: usize,
     text: String,
 }
 
@@ -209,6 +211,9 @@ impl RunSummary {
         match kind {
             "tool-call-proposed" => self.tool_calls += 1,
             "approval-required" => self.approvals_requested += 1,
+            "approval-reviewed" if event["phase"] == "approved" => {
+                self.approvals_auto_approved += 1
+            }
             "tool-started" if matches!(tool, "bash" | "shell_run" | "shell_start") => {
                 if let Some(command) = event["args"]["command"].as_str()
                     && !command.is_empty()
