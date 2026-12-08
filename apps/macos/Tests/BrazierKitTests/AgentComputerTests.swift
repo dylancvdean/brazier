@@ -3,6 +3,15 @@ import XCTest
 @testable import BrazierKit
 
 final class AgentComputerTests: XCTestCase {
+    func testComputerToolModelCanReplyWithJSONWithoutTriggeringRepair() {
+        XCTAssertFalse(ComputerActionArguments.shouldRepairMissingAction(
+            hasToolCalls: false, expectsJSONAction: false, reply: #"{"answer":"Done"}"#))
+        XCTAssertTrue(ComputerActionArguments.shouldRepairMissingAction(
+            hasToolCalls: true, expectsJSONAction: false, reply: ""))
+        XCTAssertTrue(ComputerActionArguments.shouldRepairMissingAction(
+            hasToolCalls: false, expectsJSONAction: true, reply: #"{"type":"left_click"}"#))
+    }
+
     func testAgentCapabilitiesProvideDefaultsWithoutManagementPreferences() throws {
         let capabilities = try JSONDecoder().decode(AgentToolPreferences.self,
             from: Data(#"{"default_runtime_id":"powerful"}"#.utf8))

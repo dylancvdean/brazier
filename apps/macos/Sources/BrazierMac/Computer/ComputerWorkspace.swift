@@ -436,7 +436,6 @@ private struct ComputerWorkspaceContent: View {
                 }
             }
             let actions: [JSONValue]
-            let trimmedAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
             if !calls.isEmpty {
                 actions = calls.keys.sorted().compactMap { index in
                     guard let call = calls[index], call.name == "computer_use" else { return nil }
@@ -452,8 +451,8 @@ private struct ComputerWorkspaceContent: View {
                 try await client.appendComputerStep(session.id, role: "assistant", content: answer, thought: reasoning)
             }
             if actions.isEmpty {
-                if !calls.isEmpty || trimmedAnswer.hasPrefix("{") ||
-                    (!useTools && !useFara && trimmedAnswer.hasPrefix("```")) {
+                if ComputerActionArguments.shouldRepairMissingAction(hasToolCalls: !calls.isEmpty,
+                    expectsJSONAction: !useTools && !useFara, reply: answer) {
                     guard repairCount < 2 else {
                         throw BrazierError.response("The computer-use model did not produce a valid action. Try again or choose another model.")
                     }

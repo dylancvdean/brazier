@@ -14,6 +14,13 @@ public enum ComputerTarget: String, Codable, CaseIterable, Sendable {
 }
 
 public enum ComputerActionArguments {
+    public static func shouldRepairMissingAction(hasToolCalls: Bool, expectsJSONAction: Bool, reply: String) -> Bool {
+        if hasToolCalls { return true }
+        guard expectsJSONAction else { return false }
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("{") || trimmed.hasPrefix("```")
+    }
+
     public static func areValid(_ value: JSONValue) -> Bool {
         func numbers(_ keys: String...) -> Bool {
             keys.allSatisfy { key in
