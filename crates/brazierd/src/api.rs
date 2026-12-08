@@ -931,11 +931,25 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         .and_then(|value| value.strip_prefix("Bearer "));
     use subtle::{Choice, ConstantTimeEq};
     let owner_matched = match supplied {
-        Some(key_bytes) => state
-            .api_keys
-            .iter()
-            .map(|expected| expected.as_bytes().ct_eq(key_bytes.as_bytes()))
-            .fold(Choice::from(0), |acc, eq| acc | eq),
+        Some(key_bytes) => {
+            let peer = ClientAddr(
+                request
+                    .extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|ConnectInfo(addr)| *addr),
+            );
+            state
+                .api_keys
+                .iter()
+                .chain(
+                    state
+                        .desktop_api_key
+                        .iter()
+                        .filter(|_| is_direct_loopback(&peer, request.headers())),
+                )
+                .map(|expected| expected.as_bytes().ct_eq(key_bytes.as_bytes()))
+                .fold(Choice::from(0), |acc, eq| acc | eq)
+        }
         None => Choice::from(0),
     };
     let context = if bool::from(owner_matched) {
@@ -1072,7 +1086,7 @@ async fn user_or_not_found(state: &AppState, id: &str) -> ApiResult<crate::users
 
 static DAEMON_BOOT_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-fn daemon_boot_id() -> &'static str {
+pub(crate) fn daemon_boot_id() -> &'static str {
     DAEMON_BOOT_ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
 }
 
@@ -1085,11 +1099,7 @@ async fn health(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     state.db.ping().await.map_err(ApiError::internal)?;
-    // A reverse proxy on the same host connects over loopback for remote peers.
-    let proxied = ["forwarded", "x-forwarded-for", "x-real-ip"]
-        .iter()
-        .any(|name| headers.contains_key(*name));
-    if proxied || !client_is_loopback(&client) {
+    if !is_direct_loopback(&client, &headers) {
         return Ok(Json(json!({ "status": "healthy", "database": "ok" })));
     }
     Ok(Json(json!({
@@ -1582,7 +1592,7 @@ async fn daemon_info(
         "version": env!("CARGO_PKG_VERSION"),
         "boot_id": daemon_boot_id(),
         // Minor 1: users (`user` below, `/api/v1/auth/users`, per-user data).
-        "management_api": { "major": 1, "minor": 1 },
+        "management_api": crate::service::ManagementApiVersion::CURRENT,
         "openai_api": { "chat_completions": "/v1/chat/completions", "responses": "/v1/responses" },
         "daemon": {
             "instance_id": identity.instance_id,
@@ -3586,6 +3596,13 @@ fn client_is_loopback(client: &ClientAddr) -> bool {
         .0
         .map(|addr| addr.ip().is_loopback())
         .unwrap_or(false)
+}
+
+fn is_direct_loopback(client: &ClientAddr, headers: &HeaderMap) -> bool {
+    client_is_loopback(client)
+        && !["forwarded", "x-forwarded-for", "x-real-ip"]
+            .iter()
+            .any(|name| headers.contains_key(*name))
 }
 
 fn require_elevated_permission_step_up(
@@ -12015,6 +12032,7 @@ mod tests {
             db,
             runtime,
             api_keys: Vec::new(),
+            desktop_api_key: None,
             local_control_key: Some("test-local-control".to_owned()),
             http,
             data_dir: data_dir.to_path_buf(),
@@ -15043,6 +15061,47 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    #[tokio::test]
+    async fn desktop_discovery_credential_requires_direct_loopback() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["configured-key".to_owned()];
+        state.desktop_api_key = Some("desktop-key".to_owned());
+        let app = router(state);
+        for (address, forwarded, key, expected) in [
+            ([127, 0, 0, 1], false, "desktop-key", StatusCode::OK),
+            (
+                [127, 0, 0, 1],
+                true,
+                "desktop-key",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                [192, 168, 1, 20],
+                false,
+                "desktop-key",
+                StatusCode::UNAUTHORIZED,
+            ),
+            ([192, 168, 1, 20], false, "configured-key", StatusCode::OK),
+        ] {
+            let mut request = Request::builder()
+                .uri("/api/v1/daemon/info")
+                .extension(ConnectInfo(SocketAddr::from((address, 42_010))))
+                .header("authorization", format!("Bearer {key}"));
+            if forwarded {
+                request = request.header("forwarded", "for=203.0.113.7");
+            }
+            assert_eq!(
+                app.clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status(),
+                expected,
+            );
+        }
     }
 
     #[tokio::test]

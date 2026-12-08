@@ -11,6 +11,7 @@ import { AgentSupervisor, registerAgentIpc } from './agent'
 import { createRendererRecovery } from './rendererRecovery'
 import { terminateChildAndWait } from './childLifecycle'
 import { DesktopLifecycle } from './desktopLifecycle'
+import { DATA_DIR_BUSY_EXIT_CODE, discoverLocalDaemon, type LocalDaemonConnection } from './localDaemon'
 import {
   ConnectionProfileManager,
   ConnectionProfileStore,
@@ -158,14 +159,6 @@ if (process.platform === 'linux') {
 // can make the first process look gone.
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 if (!hasSingleInstanceLock) app.quit()
-
-type Connection = {
-  address: string
-  api_key: string | null
-  local_control_key: string | null
-  pid?: number
-  tls_certificate_sha256?: string | null
-}
 
 let computerSafetyOverlay: BrowserWindow | null = null
 let nativeComputerSafety: ChildProcessWithoutNullStreams | null = null
@@ -538,6 +531,7 @@ async function prepareComputerSafety(): Promise<void> {
  * failure revokes control instead of leaving an invisible session running. */
 async function setComputerUseActive(active: boolean): Promise<void> {
   if (!active) {
+    if (borrowedDaemon && !computerUseActive && !computerSafetyStarting) return
     computerUseActive = false
     computerSafetyGeneration += 1
     computerSafetyStarting = false
@@ -906,21 +900,52 @@ process.on('unhandledRejection', (reason) => {
   report(`[main] unhandled rejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}`, 'error')
 })
 
-async function startDaemon(): Promise<Connection> {
+class DataDirectoryBusyError extends Error {}
+
+function useExistingDaemon(connection: LocalDaemonConnection): LocalDaemonConnection {
+  borrowedDaemon = true
+  localTlsCertificateSha256 = connection.tls_certificate_sha256 ?? undefined
+  localDaemonRemote = localTlsCertificateSha256 !== undefined
+  return connection
+}
+
+async function startDaemon(): Promise<LocalDaemonConnection> {
+  await daemonCleanup
+  const discover = async (waitMs = 0): Promise<LocalDaemonConnection | null> => {
+    if (process.env.BRAZIER_PACKAGE_SMOKE === '1') return null
+    const ready = await discoverLocalDaemon(dataDirectory(), { waitMs })
+    return ready ? useExistingDaemon(ready) : null
+  }
+  const existing = await discover()
+  if (existing) return existing
+  const launch = async (settings: StoredServerSettings): Promise<LocalDaemonConnection> => {
+    try {
+      return await launchDaemon(settings)
+    } catch (cause) {
+      if (!(cause instanceof DataDirectoryBusyError)) throw cause
+      try {
+        const winner = await discover(15_000)
+        if (winner) return winner
+      } catch (incompatible) {
+        throw new DataDirectoryBusyError(incompatible instanceof Error ? incompatible.message : String(incompatible))
+      }
+      throw cause
+    }
+  }
   const settings = loadServerSettings()
   try {
-    return await launchDaemon(settings)
+    return await launch(settings)
   } catch (cause) {
     const unpaired = { ...settings, pairedRemoteAccess: false }
-    if (sameDaemonLaunch(settings, unpaired)) throw cause
+    if (cause instanceof DataDirectoryBusyError || sameDaemonLaunch(settings, unpaired)) throw cause
     // Keep Brazier usable when the pairing port is taken; paired devices
     // reconnect after the next successful launch.
     report(`[server] could not open the paired-device listener; staying private: ${cause instanceof Error ? cause.message : String(cause)}`, 'warn')
-    return launchDaemon(unpaired)
+    return launch(unpaired)
   }
 }
 
-async function launchDaemon(serverSettings: StoredServerSettings): Promise<Connection> {
+async function launchDaemon(serverSettings: StoredServerSettings): Promise<LocalDaemonConnection> {
   await daemonCleanup
   const directory = dataDirectory()
   const installedDaemon = join(__dirname, '../..', process.platform === 'win32' ? 'brazierd.exe' : 'brazierd')
@@ -933,6 +958,7 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Conne
   const args = (installedApp || useInstalledDaemon)
     ? ['--data-dir', directory]
     : ['run', '-q', '-p', 'brazierd', '--', '--data-dir', directory]
+  args.push('--desktop')
   let daemonKeysForStdin: string[] = []
   const launch = daemonLaunch(serverSettings)
   if (launch.listening) {
@@ -971,11 +997,14 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Conne
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true
   })
+  borrowedDaemon = false
   daemon = child
+  let childReady = false
   child.once('exit', (code, signal) => {
     if (daemon === child) {
       daemon = undefined
       daemonProcessId = undefined
+      if (!childReady) return
       connectionProfiles?.invalidateLocalConnection()
       if (
         connectionProfiles &&
@@ -988,6 +1017,9 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Conne
         broadcastConnectionChanged(connectionProfiles.current())
       }
     }
+  })
+  child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EPIPE') report('[brazierd] could not write credentials to the daemon pipe', 'warn')
   })
   child.stdin.end(
     daemonKeysForStdin.length > 0 ? `${daemonKeysForStdin.join('\n')}\n` : undefined
@@ -1021,7 +1053,10 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Conne
     }, 30_000)
     child.once('error', fail)
     child.once('exit', (code) => {
-      if (!settled) fail(new Error(`Brazier exited before it was ready (status ${code ?? 'unknown'}).`))
+      if (settled) return
+      fail(code === DATA_DIR_BUSY_EXIT_CODE
+        ? new DataDirectoryBusyError('Another Brazier daemon owns this data directory but could not be connected. Quit the app or service using it, then retry.')
+        : new Error(`Brazier exited before it was ready (status ${code ?? 'unknown'}).`))
     })
     child.stdout.on('data', (chunk) => {
       buffer += chunk.toString()
@@ -1030,11 +1065,12 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Conne
       for (const line of lines) {
         if (!line.startsWith('BRAZIER_READY ') || settled) continue
         try {
-          const connection = JSON.parse(line.slice('BRAZIER_READY '.length)) as Connection
+          const connection = JSON.parse(line.slice('BRAZIER_READY '.length)) as LocalDaemonConnection
           if (!connection.address) throw new Error('readiness payload has no address')
           if (daemon === child && Number.isInteger(connection.pid) && Number(connection.pid) > 0) {
             daemonProcessId = Number(connection.pid)
           }
+          childReady = true
           if (daemon === child) {
             localDaemonRemote = launch.remote
             localTlsCertificateSha256 = typeof connection.tls_certificate_sha256 === 'string'
@@ -1055,6 +1091,7 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Conne
 let daemonCleanup: Promise<void> = Promise.resolve()
 let localTlsCertificateSha256: string | undefined
 let localDaemonRemote = false
+let borrowedDaemon = false
 
 function trackDaemonCleanup(cleanup: Promise<void>): Promise<void> {
   const next = daemonCleanup.then(() => cleanup, () => cleanup)
@@ -1068,6 +1105,9 @@ function stopLocalDaemonAndWait(timeoutMs = 10_000): Promise<void> {
   const processId = daemonProcessId
   daemon = undefined
   daemonProcessId = undefined
+  borrowedDaemon = false
+  localDaemonRemote = false
+  localTlsCertificateSha256 = undefined
   if (!child) return daemonCleanup
   return trackDaemonCleanup(
     terminateChildAndWait(child, {
@@ -1735,6 +1775,10 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
   // keep it open until none remain (checked at launch).
   const openLocalDaemonForPairing = async (): Promise<void> => {
     if (profiles.current().kind !== 'local') return
+    await readyConnection()
+    // A borrowed listener cannot be restarted here, but the advertised HTTPS
+    // origin may already reach it through a reverse proxy. Verify that normally.
+    if (borrowedDaemon) return
     const previous = loadServerSettings()
     if (previous.pairedRemoteAccess) return
     saveServerSettings({ ...previous, pairedRemoteAccess: true })
@@ -1774,7 +1818,7 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
       // Before the first invite the daemon may be on an ephemeral loopback
       // port; pairing reopens it on the configured one.
       return localPairingOrigin(
-        daemonLaunch(settings).remote ? ready.address : `http://127.0.0.1:${settings.port}`,
+        localDaemonRemote ? ready.address : `http://127.0.0.1:${settings.port}`,
         undefined,
         network
       )
@@ -1901,6 +1945,9 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
         jitLoading: requested.jitLoading !== false,
         pairedRemoteAccess: previous.pairedRemoteAccess,
         apiKeys: previous.apiKeys
+      }
+      if (!sameDaemonLaunch(previous, next) && borrowedDaemon && profiles.current().kind === 'local') {
+        throw new Error('The local daemon was started by the other Brazier app. Change its listener settings there or quit it first.')
       }
       saveServerSettings(next)
       if (!sameDaemonLaunch(previous, next) && daemon && profiles.current().kind === 'local') {
@@ -2049,7 +2096,7 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
 async function closeUnpairedLocalListener(readyConnection: () => Promise<DaemonConnection>): Promise<void> {
   if (!loadServerSettings().pairedRemoteAccess || connectionProfiles?.current().kind !== 'local') return
   const ready = await readyConnection()
-  if (ready.profile.kind !== 'local') return
+  if (ready.profile.kind !== 'local' || !daemon) return
   const list = async <T,>(path: string): Promise<T[]> => {
     const response = await fetch(`${ready.address}${path}`, {
       headers: ready.api_key ? { authorization: `Bearer ${ready.api_key}` } : {}
