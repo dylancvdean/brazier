@@ -704,6 +704,14 @@ extension BrazierClient {
             return
         }
         guard let file else { throw BrazierError.response("Choose a file to download.") }
+        if engine == .diffusion {
+            // sd.cpp checkpoints install as bundles so the VAE and text encoders come along.
+            let proposal: JSONValue = try await request("/api/v1/models/sdcpp/assemble", method: "POST",
+                                                        body: .object(["repo_id": .string(repo), "path": .string(file)]))
+            guard let bundle = proposal["bundle"] else { throw BrazierError.response("The daemon could not assemble \(file).") }
+            try await data("/api/v1/models/sdcpp/install/queue", method: "POST", body: .object(["bundle": bundle]))
+            return
+        }
         try await data("/api/v1/models/download/queue", method: "POST", body: .object([
             "repo_id": .string(repo), "filename": .string(file), "revision": .string("main"),
             "engine": .string(engine == .whisper ? "whisper.cpp" : "llama.cpp")

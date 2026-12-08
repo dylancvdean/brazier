@@ -214,4 +214,14 @@ final class ManageTests: XCTestCase {
         let sent = MockDaemon.requests.last.flatMap(MockDaemon.body)
         XCTAssertEqual(sent, .object(["gpu_layers": .number(0), "threads": .number(8), "brave_api_key": .string("k")]))
     }
+
+    func testDiffusionFilesQueueAsAssembledBundles() async throws {
+        MockDaemon.reset([
+            "POST /api/v1/models/sdcpp/assemble": .init(body: #"{"bundle":{"id":"custom-flux"},"warnings":[]}"#),
+            "POST /api/v1/models/sdcpp/install/queue": .init(body: #"{"job_id":"j"}"#)
+        ])
+        try await client().queue("city96/FLUX.1-dev-gguf", file: "flux1-dev-Q4_K_S.gguf", engine: .diffusion)
+        XCTAssertEqual(MockDaemon.requests.map { $0.url?.path }, ["/api/v1/models/sdcpp/assemble", "/api/v1/models/sdcpp/install/queue"])
+        XCTAssertEqual(MockDaemon.requests.last.flatMap(MockDaemon.body), .object(["bundle": .object(["id": .string("custom-flux")])]))
+    }
 }
