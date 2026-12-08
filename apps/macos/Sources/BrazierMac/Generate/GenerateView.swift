@@ -248,7 +248,7 @@ struct GenerateView: View {
 
     @ViewBuilder private var conditioning: some View {
         if modality == .video {
-            switch bundle?.conditioning {
+            switch bundle?.conditioning ?? available.first(where: { $0.id == model })?.conditioning {
             case "init_image": attachment(.first)
             case "first_last_frame": attachment(.first); attachment(.last)
             case "references": attachment(.images); attachment(.videos); attachment(.audio)

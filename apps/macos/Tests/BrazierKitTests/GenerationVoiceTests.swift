@@ -3,6 +3,12 @@ import XCTest
 @testable import BrazierKit
 
 final class GenerationVoiceTests: XCTestCase {
+    func testInstalledVideoModelDecodesConditioningWithoutCatalog() throws {
+        let model = try decode(Model.self, #"{"id":"sdcpp-video:model","conditioning":"first_last_frame"}"#)
+        XCTAssertEqual(model.conditioning, "first_last_frame")
+        XCTAssertNil(try decode(Model.self, #"{"id":"gguf:model"}"#).conditioning)
+    }
+
     func testGenerationProfileOverridesCuratedAndIntegratedDefaults() throws {
         let profile = try decode(GenerationDefaults.self, #"{"kind":"video","height":448,"seed":42}"#)
         let catalog = try decode(GenerationDefaults.self, #"{"width":832,"height":480,"cfg_scale":1,"video_frames":49,"steps":4,"fps":24}"#)

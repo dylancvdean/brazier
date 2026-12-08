@@ -160,6 +160,7 @@ public struct Model: Codable, Identifiable, Sendable {
     public let id: String
     public let engine: String?
     public let capabilities: Capabilities?
+    public let conditioning: String?
 
     public struct Capabilities: Codable, Sendable {
         public let output_modalities: [String]
