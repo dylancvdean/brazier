@@ -411,7 +411,15 @@ struct GenerateView: View {
         let expectedModel = model
         let expectedModality = modality
         do {
-            let bytes = try await Task.detached { try Data(contentsOf: url) }.value
+            let bytes = try await Task.detached {
+                let limit = 50 * 1024 * 1024
+                let tooLarge = BrazierError.response("Generation attachments cannot exceed 50 MiB.")
+                let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                if let size, size > limit { throw tooLarge }
+                let data = try Data(contentsOf: url)
+                guard data.count <= limit else { throw tooLarge }
+                return data
+            }.value
             let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
             let blob = try await client.upload(bytes, name: url.lastPathComponent, mimeType: mime)
             return expectedModel == model && expectedModality == modality ? blob : nil
