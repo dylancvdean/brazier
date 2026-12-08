@@ -1,0 +1,466 @@
+import Foundation
+
+public struct BrazierClient: Sendable {
+    private let origin: URL
+    private let apiKey: String?
+    private let session: URLSession
+
+    public init(origin: URL, apiKey: String? = nil, certificateSha256: String? = nil) {
+        self.origin = origin
+        self.apiKey = apiKey
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 90
+        configuration.urlCache = nil
+        configuration.httpShouldSetCookies = false
+        session = URLSession(configuration: configuration,
+                             delegate: ConnectionTrust(origin: origin, fingerprint: certificateSha256),
+                             delegateQueue: nil)
+    }
+
+    public func request<Response: Decodable>(_ path: String, method: String = "GET",
+                                             body: JSONValue? = nil) async throws -> Response {
+        try JSONDecoder().decode(Response.self, from: await data(path, method: method, body: body))
+    }
+
+    @discardableResult
+    public func data(_ path: String, method: String = "GET", body: JSONValue? = nil) async throws -> Data {
+        let (data, response) = try await session.data(for: urlRequest(path, method: method, body: body))
+        try check(response, data)
+        return data
+    }
+
+    private func urlRequest(_ path: String, method: String, body: JSONValue?,
+                            headers: [String: String] = [:]) throws -> URLRequest {
+        guard path.hasPrefix("/"), !path.hasPrefix("//"),
+              let url = URL(string: path, relativeTo: origin)?.absoluteURL,
+              url.host == origin.host, url.scheme == origin.scheme, url.port == origin.port
+        else { throw BrazierError.response("Invalid daemon request path.") }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let apiKey { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
+        if let body {
+            request.httpBody = try JSONEncoder().encode(body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        return request
+    }
+
+    private func check(_ response: URLResponse, _ body: Data) throws {
+        guard let http = response as? HTTPURLResponse else {
+            throw BrazierError.response("The host did not return an HTTP response.")
+        }
+        guard 200..<300 ~= http.statusCode else {
+            let payload = try? JSONDecoder().decode(JSONValue.self, from: body)
+            throw BrazierError.response(payload?["error"]?["message"]?.string ?? "The host returned HTTP \(http.statusCode).")
+        }
+    }
+
+    public func info(expectedIdentity: String? = nil) async throws -> DaemonInfo {
+        let info: DaemonInfo = try await request("/api/v1/daemon/info")
+        guard info.product == "brazier" else { throw BrazierError.response("This server is not a Brazier host.") }
+        guard info.management_api.major == 1 else { throw BrazierError.incompatible(info.version) }
+        if let expectedIdentity, info.daemon.instance_id != expectedIdentity { throw BrazierError.wrongIdentity }
+        return info
+    }
+
+    private struct List<T: Decodable>: Decodable { let data: [T] }
+
+    public func conversations(matching query: String = "") async throws -> [Conversation] {
+        var components = URLComponents()
+        components.path = "/api/v1/conversations"
+        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            components.queryItems = [URLQueryItem(name: "q", value: query)]
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
+        let response: List<Conversation> = try await request(components.string ?? "/api/v1/conversations")
+        return response.data
+    }
+
+    public func createConversation(title: String) async throws -> Conversation {
+        try await request("/api/v1/conversations", method: "POST", body: .object(["title": .string(title)]))
+    }
+
+    public func rename(_ conversation: String, title: String) async throws {
+        try await data("/api/v1/conversations/\(conversation)", method: "PATCH", body: .object(["title": .string(title)]))
+    }
+
+    public func deleteConversation(_ id: String) async throws {
+        try await data("/api/v1/conversations/\(id)", method: "DELETE")
+    }
+
+    public func exportConversation(_ id: String) async throws -> Data {
+        try await data("/api/v1/conversations/\(id)/export")
+    }
+
+    public func importConversation(_ bundle: Data) async throws -> Conversation {
+        let payload = try JSONDecoder().decode(JSONValue.self, from: bundle)
+        return try await request("/api/v1/conversations/import", method: "POST", body: payload)
+    }
+
+    public func messages(in conversation: String) async throws -> [Message] {
+        let response: List<Message> = try await request("/api/v1/conversations/\(conversation)/messages")
+        return response.data
+    }
+
+    public func append(_ message: Message, to conversation: String) async throws -> Message {
+        try await request("/api/v1/conversations/\(conversation)/messages", method: "POST", body: .object([
+            "role": .string(message.role), "content": message.content,
+            "parent_id": message.parent_id.map(JSONValue.string) ?? .null
+        ]))
+    }
+
+    public func models() async throws -> [Model] {
+        let response: List<Model> = try await request("/v1/models")
+        return response.data
+    }
+
+    public func downloads() async throws -> [DownloadJob] {
+        let response: List<DownloadJob> = try await request("/api/v1/models/downloads")
+        return response.data
+    }
+
+    public enum DownloadAction: String, Sendable { case pause, resume, cancel, dismiss }
+
+    public func updateDownload(_ id: String, _ action: DownloadAction) async throws {
+        try await data("/api/v1/models/download/\(action.rawValue)", method: "POST", body: .object(["job_id": .string(id)]))
+    }
+
+    public func cancelRuntimeBuild(_ id: String) async throws {
+        try await data("/api/v1/runtimes/build/cancel-job", method: "POST", body: .object(["job_id": .string(id)]))
+    }
+
+    public func queueDownload(repo: String, file: String) async throws {
+        try await data("/api/v1/models/download/queue", method: "POST", body: .object([
+            "repo_id": .string(repo), "filename": .string(file), "revision": .string("main"), "engine": .string("llama.cpp")
+        ]))
+    }
+
+    public struct ChatRecommendation: Decodable, Sendable {
+        public let id: String
+        public let label: String
+        public let summary: String?
+        public let bytes: UInt64?
+        public let unresolved: String?
+        let repo_id: String?
+        let files: [String]?
+        let companion_files: [String]?
+        let runtime_build: JSONValue?
+        let bundle_id: String?
+        let parts: [BundlePart]?
+        let variant: String?
+        public let gated: Bool?
+
+        struct BundlePart: Decodable, Sendable { let bundle_id: String; let variant: String? }
+        var bundles: [BundlePart] { parts ?? bundle_id.map { [.init(bundle_id: $0, variant: nil)] } ?? [] }
+        public var canInstall: Bool { unresolved == nil && (files?.isEmpty == false || !bundles.isEmpty) }
+    }
+
+    public struct Recommendations: Decodable, Sendable {
+        public struct Voice: Decodable, Sendable {
+            public struct Model: Decodable, Identifiable, Sendable {
+                public let id: String
+                public let label: String
+                public let kind: String
+                public let repo_id: String
+                public let filename: String?
+                public let gated: Bool
+            }
+            public let models: [Model]
+        }
+        public let categories: [String: ChatRecommendation]
+        public let voice: Voice?
+        public let tier_gb: Int?
+    }
+
+    public func recommendations() async throws -> Recommendations {
+        try await request("/api/v1/recommendations")
+    }
+
+    public func installRecommendation(_ recommendation: ChatRecommendation, category: String) async throws {
+        guard recommendation.canInstall else { return }
+        if !recommendation.bundles.isEmpty {
+            let needsCatalog = recommendation.bundles.contains { $0.variant != nil || recommendation.variant != nil }
+            let catalog: List<JSONValue>? = needsCatalog ? try await request("/api/v1/models/sdcpp/catalog") : nil
+            for part in recommendation.bundles {
+                let id = part.bundle_id
+                var body: JSONValue = .object(["id": .string(id)])
+                if let variant = part.variant ?? recommendation.variant {
+                    guard let bundle = catalog?.data.first(where: { $0["id"]?.string == id }) else {
+                        throw BrazierError.response("Recommended bundle \(id) is unavailable.")
+                    }
+                    body = .object(["bundle": try Self.resolveBundleVariant(variant, in: bundle)])
+                }
+                try await data("/api/v1/models/sdcpp/install/queue", method: "POST", body: body)
+            }
+            return
+        }
+        guard let files = recommendation.files, let repo = recommendation.repo_id else { return }
+        var body: [String: JSONValue] = [
+            "recommendation_id": .string(recommendation.id),
+            "categories": .array([.string(category)]),
+            "required_bytes": .number(Double(recommendation.bytes ?? 0)),
+            "works": .array((files + (recommendation.companion_files ?? [])).map { file in
+                .object(["kind": .string("gguf"), "repo_id": .string(repo),
+                         "filename": .string(file), "revision": .string("main"), "engine": .string("llama.cpp")])
+            })
+        ]
+        if case .object(var build) = recommendation.runtime_build {
+            build["name"] = build.removeValue(forKey: "label")
+            body["build"] = .object(build)
+        }
+        try await data("/api/v1/recommendations/setups", method: "POST", body: .object(body))
+    }
+
+    static func resolveBundleVariant(_ label: String, in bundle: JSONValue) throws -> JSONValue {
+        guard case .object(var fields) = bundle, let id = fields["id"]?.string,
+              let key = fields["key"]?.string, let components = fields["components"] else {
+            throw BrazierError.response("The host returned an invalid model bundle.")
+        }
+        var picked: [String] = []
+        var matched = false
+        fields["components"] = .array(components.elements.map { component in
+            guard case .object(var values) = component,
+                  let variant = component["variants"]?.elements.first(where: { $0["label"]?.string == label }),
+                  let path = variant["path"]?.string else { return component }
+            matched = true
+            if variant["in_place"] != .bool(true) { picked.append(label) }
+            values["path"] = .string(path)
+            if let repository = variant["repo_id"]?.string, !repository.isEmpty { values["repo_id"] = .string(repository) }
+            for field in ["flag", "approx_bytes"] {
+                if let value = variant[field], value != .null { values[field] = value }
+            }
+            return .object(values)
+        })
+        guard matched else { throw BrazierError.response("Recommended variant \(label) is unavailable for \(id).") }
+        if !picked.isEmpty {
+            let slug = picked.joined(separator: "-").lowercased()
+                .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            fields["id"] = .string("\(id)-\(slug)")
+            fields["key"] = .string("\(key)-\(slug)")
+        }
+        return .object(fields)
+    }
+
+    public func installVoiceModel(_ model: Recommendations.Voice.Model) async throws {
+        if model.kind == "whisper", let filename = model.filename {
+            try await data("/api/v1/models/download/queue", method: "POST", body: .object([
+                "repo_id": .string(model.repo_id), "filename": .string(filename), "engine": .string("whisper.cpp")
+            ]))
+        } else if model.kind == "personaplex" {
+            try await data("/api/v1/models/download/queue/snapshot/personaplex", method: "POST",
+                           body: .object(["repo_id": .string(model.repo_id)]))
+        }
+    }
+
+    public func recommendationSetups() async throws -> [RecommendationSetup] {
+        let response: List<RecommendationSetup> = try await request("/api/v1/recommendations/setups")
+        return response.data
+    }
+
+    public func cancelSetup(_ id: String) async throws {
+        try await data("/api/v1/recommendations/setups/\(id)/cancel", method: "POST")
+    }
+
+    public func clearFinishedDownloads() async throws {
+        try await data("/api/v1/models/downloads/finished", method: "DELETE")
+    }
+
+    public struct Hardware: Decodable, Sendable {
+        public let os: String
+        public let architecture: String
+        public let memory_bytes: Int64?
+        public let recommended_target: String
+    }
+
+    public struct Toolchain: Decodable, Sendable {
+        public struct OS: Decodable, Sendable { public let family: String }
+        public struct Tool: Decodable, Identifiable, Sendable {
+            public let id: String
+            public let label: String
+            public let available: Bool
+            public let install_hint: String?
+        }
+        public let tools: [Tool]
+        public let os: OS
+        public var canInstallPrerequisites: Bool { os.family == "macos" && tools.contains { !$0.available } }
+    }
+
+    public func hardware() async throws -> Hardware { try await request("/api/v1/hardware") }
+
+    public func toolchain(_ needs: [String: Bool], install: Bool = false) async throws -> Toolchain {
+        if install {
+            struct Result: Decodable { let status: Toolchain }
+            let result: Result = try await request("/api/v1/toolchain", method: "POST",
+                                                   body: .object(needs.mapValues(JSONValue.bool)))
+            return result.status
+        }
+        let query = needs.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: "&")
+        return try await request("/api/v1/toolchain?\(query)")
+    }
+
+    public func hasHuggingFaceToken() async throws -> Bool {
+        struct Status: Decodable { let configured: Bool }
+        let value: Status = try await request("/api/v1/huggingface/token")
+        return value.configured
+    }
+
+    public func saveHuggingFaceToken(_ token: String) async throws {
+        try await data("/api/v1/huggingface/token", method: "PUT", body: .object(["token": .string(token)]))
+    }
+
+    public func saveWorkspaceModes(_ modes: [String: Bool]) async throws {
+        try await data("/api/v1/preferences/workspace", method: "PUT", body: .object(["modes": .object(modes.mapValues(JSONValue.bool))]))
+    }
+
+    public func workspaceModes() async throws -> [String: Bool] {
+        struct Modes: Decodable { let modes: [String: Bool] }
+        let result: Modes = try await request("/api/v1/preferences/workspace")
+        return result.modes
+    }
+
+    public func upload(_ bytes: Data, name: String, mimeType: String) async throws -> Blob {
+        try await request("/api/v1/blobs", method: "POST", body: .object([
+            "filename": .string(name), "mime_type": .string(mimeType), "data_base64": .string(bytes.base64EncodedString())
+        ]))
+    }
+
+    public func blob(_ hash: String) async throws -> Data {
+        try await data("/api/v1/blobs/\(hash)")
+    }
+
+    public func discardBlob(_ hash: String) async throws {
+        try await data("/api/v1/blobs/\(hash)", method: "DELETE")
+    }
+
+    public func cancelTurn(in conversation: String) async throws {
+        try await data("/api/v1/conversations/\(conversation)/turn/cancel", method: "POST")
+    }
+
+    public func preview(_ invite: PairingInvite) async throws -> PairingPreview {
+        let result: PairingPreview = try await request("/api/v1/auth/pairings/\(invite.pairingId)/preview",
+                                                        method: "POST", body: .object(["code": .string(invite.code)]))
+        guard result.pairing.id == invite.pairingId else { throw BrazierError.wrongIdentity }
+        return result
+    }
+
+    public func verifyPairingOrigin(expectedIdentity: String) async throws {
+        struct Probe: Decodable { let instance_id: String }
+        let probe: Probe = try await request("/api/v1/auth/pairings/00000000-0000-0000-0000-000000000000/preview",
+                                             method: "POST", body: .object(["code": .string("")]))
+        guard probe.instance_id == expectedIdentity else { throw BrazierError.wrongIdentity }
+    }
+
+    public func createInvite(origin: URL, pin: String?, host: DaemonInfo.Identity, name: String,
+                             scopes: [String]) async throws -> PairingInvite {
+        try await BrazierClient(origin: origin, certificateSha256: pin).verifyPairingOrigin(expectedIdentity: host.instance_id)
+        struct Created: Decodable { let pairing: PairingPreview.Pairing; let code: String }
+        let created: Created = try await request("/api/v1/auth/pairings", method: "POST", body: .object([
+            "client_name": .string(name), "scopes": .array(scopes.map(JSONValue.string)), "ttl_seconds": .number(300)
+        ]))
+        return PairingInvite(origin: origin, hostName: host.display_name, pairing: created.pairing, code: created.code, pin: pin)
+    }
+
+    public func pairingRequests() async throws -> [PairingPreview.Pairing] {
+        let response: List<PairingPreview.Pairing> = try await request("/api/v1/auth/pairings")
+        return response.data
+    }
+
+    public func pairedDevices() async throws -> [PairedDevice] {
+        let response: List<PairedDevice> = try await request("/api/v1/auth/clients")
+        return response.data
+    }
+
+    public func cancelPairing(_ pairing: PairingPreview.Pairing) async throws {
+        try await data("/api/v1/auth/pairings/\(pairing.id)", method: "DELETE")
+    }
+
+    public func revokeDevice(_ device: PairedDevice) async throws {
+        try await data("/api/v1/auth/clients/\(device.id)", method: "DELETE")
+    }
+
+    public func claim(_ invite: PairingInvite, expectedIdentity: String) async throws -> String {
+        struct Claim: Decodable { let api_key: String }
+        let result: Claim = try await request("/api/v1/auth/pairings/\(invite.pairingId)/claim", method: "POST", body: .object([
+            "code": .string(invite.code), "expected_daemon_instance_id": .string(expectedIdentity)
+        ]))
+        guard !result.api_key.isEmpty else { throw BrazierError.response("The host did not provide a pairing credential.") }
+        return result.api_key
+    }
+
+    public struct HostTurn: Sendable {
+        public let conversation: String
+        public let parent: String
+        public init(conversation: String, parent: String) { self.conversation = conversation; self.parent = parent }
+    }
+
+    public enum ChatEvent: Sendable {
+        case text(String), reasoning(String), tool(ToolTrace), status(String), saved([Message])
+    }
+
+    private struct Chunk: Decodable {
+        struct Choice: Decodable {
+            struct Delta: Decodable { let content: String?; let reasoning_content: String? }
+            let delta: Delta?
+        }
+        struct Extension: Decodable {
+            struct Status: Decodable { let message: String }
+            let load: Status?
+            let tool_call: ToolTrace?
+            let saved_messages: [Message]?
+        }
+        struct ErrorPayload: Decodable { let message: String }
+        let choices: [Choice]?
+        let brazier: Extension?
+        let error: ErrorPayload?
+    }
+
+    public func chat(_ messages: [Message], model: String, turn: HostTurn?) -> AsyncThrowingStream<ChatEvent, Error> {
+        AsyncThrowingStream { stream in
+            let task = Task {
+                do {
+                    var headers = ["x-brazier-mode": "chat", "Accept": "text/event-stream"]
+                    if let turn {
+                        headers["x-brazier-conversation"] = turn.conversation
+                        headers["x-brazier-parent-message"] = turn.parent
+                    }
+                    let body: JSONValue = .object([
+                        "model": .string(model), "stream": .bool(true),
+                        "messages": .array(messages.filter {
+                            $0.status != "superseded" && $0.metadata?["generated_media_display"] != .bool(true)
+                        }.map(\.completionMessage))
+                    ])
+                    let request = try urlRequest("/v1/chat/completions", method: "POST", body: body, headers: headers)
+                    let (bytes, response) = try await session.bytes(for: request)
+                    if let http = response as? HTTPURLResponse, !(200..<300 ~= http.statusCode) {
+                        var payload = Data()
+                        for try await byte in bytes {
+                            payload.append(byte)
+                            if payload.count >= 65_536 { break }
+                        }
+                        try check(response, payload)
+                    }
+                    var parser = ServerEvents()
+                    let decoder = JSONDecoder()
+                    for try await byte in bytes {
+                        guard let frame = parser.consume(byte), !frame.isEmpty else { continue }
+                        if frame == "[DONE]" { stream.finish(); return }
+                        let chunk = try decoder.decode(Chunk.self, from: Data(frame.utf8))
+                        if let error = chunk.error { throw BrazierError.response(error.message) }
+                        if let status = chunk.brazier?.load?.message { stream.yield(.status(status)) }
+                        if let saved = chunk.brazier?.saved_messages { stream.yield(.saved(saved)) }
+                        if let text = chunk.choices?.first?.delta?.content { stream.yield(.text(text)) }
+                        if let reasoning = chunk.choices?.first?.delta?.reasoning_content { stream.yield(.reasoning(reasoning)) }
+                        if let call = chunk.brazier?.tool_call { stream.yield(.tool(call)) }
+                    }
+                    throw BrazierError.incompleteStream
+                } catch {
+                    stream.finish(throwing: error)
+                }
+            }
+            stream.onTermination = { _ in task.cancel() }
+        }
+    }
+}

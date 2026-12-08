@@ -88,6 +88,17 @@ jobs:
         run: pnpm --filter @brazier/mobile --fail-if-no-match test
       - run: pnpm --filter @brazier/desktop --fail-if-no-match build
 
+  native-macos:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: apps/macos
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test --arch arm64
+      - run: swift build --arch arm64 -c release
+      - run: bash -n scripts/bundle.sh && bash -n scripts/release.sh
+
   qualification-contracts:
     runs-on: ubuntu-latest
     steps:
