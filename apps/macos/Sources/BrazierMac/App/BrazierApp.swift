@@ -10,14 +10,16 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if finishingCleanup { return .terminateLater }
-        guard let cleanup = store.takeAttachmentCleanup() else { return .terminateNow }
+        let cleanup = store.takeAttachmentCleanup()
+        guard cleanup != nil || DesktopAuthority.shared.active else { return .terminateNow }
         finishingCleanup = true
         let timeout = Task {
             try? await Task.sleep(for: .seconds(3))
             if !Task.isCancelled { finishTermination(sender) }
         }
         Task {
-            await cleanup()
+            await DesktopAuthority.shared.end(emergency: true)
+            await cleanup?()
             timeout.cancel()
             finishTermination(sender)
         }

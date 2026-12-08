@@ -95,11 +95,38 @@ struct WorkspaceRoot: View {
             .navigationSplitViewColumnWidth(min: 220, ideal: 240, max: 320)
         } detail: {
             Group {
-                if store.surface == .chat {
+                switch store.surface {
+                case .chat:
                     ChatView(store: store) { showingDownloads = true }
-                } else if store.surface == .manage {
+                case .agent:
+                    AgentWorkspace(store: store)
+                        .id(store.profile.id)
+                case .computer:
+                    ComputerWorkspace(store: store)
+                        .id(store.profile.id)
+                case .generate, .voice:
+                    if let client = store.client {
+                        if store.surface == .generate {
+                            GenerateView(client: client) { showingDownloads = true }
+                                .id(store.profile.id)
+                        } else {
+                            VoiceView(store: store, client: client) { showingDownloads = true }
+                                .id(store.profile.id)
+                        }
+                    } else if store.connecting {
+                        ProgressView("Connecting to Brazier…")
+                    } else {
+                        ContentUnavailableView {
+                            Label("No Host Connected", systemImage: "network.slash")
+                        } description: {
+                            Text(store.issue ?? "Connect to a Brazier host to continue.")
+                        } actions: {
+                            Button("Reconnect") { Task { await store.connect() } }
+                        }
+                    }
+                case .manage:
                     ManageView(store: store)
-                } else {
+                default:
                     ContentUnavailableView(store.surface.rawValue, systemImage: store.surface.icon,
                                            description: Text("This workspace will be available in a future native update."))
                 }

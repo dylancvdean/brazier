@@ -26,8 +26,9 @@ final class LocalDaemon {
     private(set) var certificateSha256: String?
     private var pending: Task<BrazierClient, Error>?
 
-    let directory = ProcessInfo.processInfo.environment["BRAZIER_DATA_DIR"].map { URL(fileURLWithPath: $0) }
+    static let defaultDirectory = ProcessInfo.processInfo.environment["BRAZIER_DATA_DIR"].map { URL(fileURLWithPath: $0) }
         ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/Brazier")
+    let directory = LocalDaemon.defaultDirectory
 
     func connection() async throws -> BrazierClient {
         if let pending { return try await pending.value }
@@ -47,6 +48,11 @@ final class LocalDaemon {
             else { throw BrazierError.response("The brazierd executable is missing from this application.") }
             process.executableURL = executable
             process.arguments = ["--desktop", "--data-dir", directory.path]
+            var environment = ProcessInfo.processInfo.environment
+            if environment["BRAZIER_CHROMIUM_PATH"] == nil {
+                environment["BRAZIER_CHROMIUM_PATH"] = DesktopAuthority.chromiumExecutable()
+            }
+            process.environment = environment
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.standardError

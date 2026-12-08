@@ -18,7 +18,14 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use rustls::{
+    DigitallySignedStruct, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::types::{ModelCapabilities, ModelDescriptor};
 
@@ -41,6 +48,8 @@ pub struct StoredConnection {
     /// `id_slot` on chat requests (for KV slot pinning with parallel subagents).
     #[serde(default)]
     pub llama_cpp_compatible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_sha256: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -57,6 +66,8 @@ pub struct PublicConnection {
     /// Whether a key is stored. Never the key itself.
     pub has_api_key: bool,
     pub llama_cpp_compatible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate_sha256: Option<String>,
 }
 
 impl From<&StoredConnection> for PublicConnection {
@@ -68,6 +79,7 @@ impl From<&StoredConnection> for PublicConnection {
             enabled: connection.enabled,
             has_api_key: connection.api_key.is_some(),
             llama_cpp_compatible: connection.llama_cpp_compatible,
+            certificate_sha256: connection.certificate_sha256.clone(),
         }
     }
 }
@@ -105,10 +117,25 @@ pub async fn upsert(data_dir: &Path, connection: StoredConnection) -> anyhow::Re
         .iter()
         .find(|entry| entry.id == connection.id)
         .cloned()
-        && connection.api_key.is_none()
     {
-        connection.api_key = existing.api_key;
+        if connection.api_key.is_none() {
+            connection.api_key = existing.api_key;
+        }
+        if connection.certificate_sha256.is_none() {
+            connection.certificate_sha256 = existing.certificate_sha256;
+            if connection.certificate_sha256.is_some() {
+                anyhow::ensure!(
+                    reqwest::Url::parse(&connection.base_url)?.origin()
+                        == reqwest::Url::parse(&existing.base_url)?.origin(),
+                    "changing the origin of a pinned connection requires an explicit certificate pin",
+                );
+            }
+        }
     }
+    connection.certificate_sha256 = connection
+        .certificate_sha256
+        .map(|pin| pin.trim().to_ascii_lowercase())
+        .filter(|pin| !pin.is_empty());
     connection.api_key = connection
         .api_key
         .map(|key| key.trim().to_owned())
@@ -174,11 +201,15 @@ pub fn normalize_base_url(url: &str) -> anyhow::Result<String> {
 }
 
 fn validate_connection_transport(connection: &StoredConnection) -> anyhow::Result<()> {
-    if connection.api_key.is_none() {
-        return Ok(());
-    }
     let parsed = reqwest::Url::parse(&connection.base_url)?;
-    if parsed.scheme() == "https" {
+    if let Some(pin) = connection.certificate_sha256.as_deref() {
+        anyhow::ensure!(
+            parsed.scheme() == "https",
+            "certificate pinning requires HTTPS"
+        );
+        parse_pin(pin)?;
+    }
+    if connection.api_key.is_none() || parsed.scheme() == "https" {
         return Ok(());
     }
     let host = parsed.host_str().context("that base URL has no host")?;
@@ -200,6 +231,78 @@ fn validate_connection_transport(connection: &StoredConnection) -> anyhow::Resul
         "an API key requires HTTPS unless the remote server is a private address literal"
     );
     Ok(())
+}
+
+fn parse_pin(pin: &str) -> anyhow::Result<[u8; 32]> {
+    let mut hash = [0; 32];
+    hex::decode_to_slice(pin, &mut hash)
+        .context("certificate_sha256 must be a 64-character hex SHA-256 fingerprint")?;
+    Ok(hash)
+}
+
+#[derive(Debug)]
+struct PinnedCertificate {
+    expected: [u8; 32],
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PinnedCertificate {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        _chain: &[CertificateDer<'_>],
+        _name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if Sha256::digest(leaf.as_ref())[..] == self.expected[..] {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "remote TLS certificate fingerprint mismatch".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, signature, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, signature, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+pub(crate) fn client(pin: Option<&str>) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(pin) = pin {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let verifier = PinnedCertificate {
+            expected: parse_pin(pin)?,
+            algorithms: provider.signature_verification_algorithms,
+        };
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
+            .with_no_client_auth();
+        builder = builder.https_only(true).use_preconfigured_tls(tls);
+    }
+    Ok(builder.build()?)
 }
 
 /// The model id a conversation stores for a model served remotely.
@@ -248,9 +351,7 @@ pub async fn fetch_model_names(
     connection: &StoredConnection,
 ) -> anyhow::Result<Vec<String>> {
     validate_connection_transport(connection)?;
-    let no_redirects = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let no_redirects = client(connection.certificate_sha256.as_deref())?;
     let mut request = no_redirects
         .get(format!("{}/v1/models", connection.base_url))
         .timeout(std::time::Duration::from_secs(15));
@@ -388,6 +489,7 @@ mod tests {
             api_key: Some("secret".into()),
             enabled: true,
             llama_cpp_compatible: false,
+            certificate_sha256: None,
         };
 
         assert!(validate_connection_transport(&connection("https://api.example.com")).is_ok());
@@ -428,6 +530,7 @@ mod tests {
                 api_key: Some("secret".into()),
                 enabled: true,
                 llama_cpp_compatible: false,
+                certificate_sha256: None,
             },
         )
         .await
@@ -441,6 +544,7 @@ mod tests {
                 api_key: None,
                 enabled: false,
                 llama_cpp_compatible: false,
+                certificate_sha256: None,
             },
         )
         .await
@@ -468,6 +572,7 @@ mod tests {
             api_key: Some("secret".into()),
             enabled: true,
             llama_cpp_compatible: false,
+            certificate_sha256: None,
         };
         upsert(dir.path(), connection.clone()).await.unwrap();
         upsert(
@@ -535,6 +640,7 @@ mod tests {
                 api_key: Some("sk-test".into()),
                 enabled: true,
                 llama_cpp_compatible: false,
+                certificate_sha256: None,
             },
         )
         .await
@@ -565,6 +671,7 @@ mod tests {
                 api_key: None,
                 enabled: true,
                 llama_cpp_compatible: false,
+                certificate_sha256: None,
             },
         )
         .await
@@ -597,6 +704,7 @@ mod tests {
                 api_key: None,
                 enabled: false,
                 llama_cpp_compatible: false,
+                certificate_sha256: None,
             },
         )
         .await

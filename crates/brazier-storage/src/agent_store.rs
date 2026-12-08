@@ -1080,6 +1080,43 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn agent_compaction_waits_for_another_writer() {
+        let (_dir, db) = database().await;
+        let session = db
+            .create_agent_session(session_request(None))
+            .await
+            .unwrap();
+        let run = db
+            .create_agent_run(&session.id, &session.user_id, "compact", None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut writer = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("UPDATE agent_sessions SET title = 'Concurrent write' WHERE id = ?")
+            .bind(&session.id)
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let compact = db.compact_agent_run(
+            &run,
+            json!({"summary":"Earlier request","removedMessages":1}),
+            Vec::new(),
+        );
+        tokio::pin!(compact);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut compact)
+                .await
+                .is_err()
+        );
+        writer.commit().await.unwrap();
+        compact.await.unwrap();
+        assert_eq!(
+            db.agent_run_events(&run.id, 1).await.unwrap()[0]["type"],
+            "compacted"
+        );
+    }
+
     fn elevation() -> AgentElevationRequest {
         AgentElevationRequest {
             reason: "Needs to build".to_owned(),

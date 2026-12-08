@@ -55,6 +55,9 @@ use crate::{
 
 type ApiResult<T> = Result<T, ApiError>;
 
+mod agent_runs;
+pub use agent_runs::AgentRuns;
+
 /// A direct download still needs a durable job row: the HTTP response is only
 /// how the current screen receives progress, while the download tray is what
 /// lets the work remain visible after that screen goes away.
@@ -280,6 +283,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
     let protected = Router::new()
         .route("/api/v1/daemon/info", get(daemon_info))
         .route("/api/v1/daemon/name", axum::routing::put(rename_daemon))
+        .route(
+            "/api/v1/daemon/remote-access",
+            get(remote_access_status).put(set_remote_access),
+        )
         .route(
             "/api/v1/auth/pairings",
             get(list_pairing_requests).post(create_pairing_request),
@@ -561,6 +568,7 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/agent/sessions/{id}/prompt",
             get(agent_system_prompt),
         )
+        .merge(agent_runs::routes())
         .route("/api/v1/agent/exec", post(agent_exec_tool))
         .route("/api/v1/agent/exec/stream", post(agent_exec_tool_stream))
         .route(
@@ -869,7 +877,7 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
     {
         return Some(AuthRequirement::Scoped(Inference));
     }
-    if path == "/api/v1/daemon/name" {
+    if matches!(path, "/api/v1/daemon/name" | "/api/v1/daemon/remote-access") {
         return Some(AuthRequirement::Scoped(Management));
     }
     if path.starts_with("/api/v1/agent") || path.starts_with("/api/v1/computer") {
@@ -1573,6 +1581,49 @@ async fn delete_user(
 /// assumes a daemon speaks its management API. Keep this independent from the
 /// much larger capabilities response: compatibility must be checkable even
 /// while model discovery is slow or a remote engine is unavailable.
+#[derive(Debug, Deserialize)]
+struct SetRemoteAccess {
+    enabled: bool,
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+/// Whether other devices can reach this daemon for pairing.
+async fn remote_access_status(Extension(auth): Extension<AuthContext>) -> ApiResult<Json<Value>> {
+    if !auth.owner {
+        return Err(ApiError::forbidden(
+            "only the host can change remote access",
+        ));
+    }
+    let status = match crate::remote_access::controller() {
+        Some(controller) => json!(controller.status().await),
+        None => json!({ "enabled": false, "listening": false, "port": null,
+                        "tls_certificate_sha256": null, "managed_by_launcher": true }),
+    };
+    Ok(Json(status))
+}
+
+/// Opens or closes the HTTPS listener for other devices without a restart.
+async fn set_remote_access(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    client: ClientAddr,
+    headers: HeaderMap,
+    Json(body): Json<SetRemoteAccess>,
+) -> ApiResult<Json<Value>> {
+    require_local_control(&state, &auth, &headers, client_is_loopback(&client))?;
+    let controller = crate::remote_access::controller().ok_or_else(|| {
+        ApiError::conflict("this daemon's network listener is managed by how it was launched")
+    })?;
+    let status = if body.enabled {
+        controller.enable(body.port).await
+    } else {
+        controller.disable().await
+    }
+    .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    Ok(Json(json!(status)))
+}
+
 async fn daemon_info(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -2540,6 +2591,8 @@ struct RemoteConnectionRequest {
     enabled: bool,
     #[serde(default)]
     llama_cpp_compatible: bool,
+    #[serde(default)]
+    certificate_sha256: Option<String>,
 }
 
 fn default_enabled() -> bool {
@@ -2567,6 +2620,7 @@ async fn save_remote_connection(
             api_key: request.api_key,
             enabled: request.enabled,
             llama_cpp_compatible: request.llama_cpp_compatible,
+            certificate_sha256: request.certificate_sha256,
         },
     )
     .await
@@ -9498,10 +9552,30 @@ const QUEUED_MESSAGE: &str = "Waiting for another user's request to finish on th
 async fn queued_stream(
     state: &AppState,
     user_id: &str,
+    request: ChatCompletionRequest,
+) -> ApiResult<mpsc::Receiver<anyhow::Result<StreamEvent>>> {
+    queued_model_stream(state, user_id, request, false).await
+}
+
+async fn queued_model_stream(
+    state: &AppState,
+    user_id: &str,
     mut request: ChatCompletionRequest,
+    agent_broker_owns_tools: bool,
 ) -> ApiResult<mpsc::Receiver<anyhow::Result<StreamEvent>>> {
     let (tx, rx) = mpsc::channel(64);
     let (state, user_id) = (state.clone(), user_id.to_owned());
+    async fn generate(
+        state: &AppState,
+        request: &ChatCompletionRequest,
+        agent_broker_owns_tools: bool,
+    ) -> anyhow::Result<mpsc::Receiver<anyhow::Result<StreamEvent>>> {
+        if agent_broker_owns_tools {
+            state.runtime.generate_agent_stream(request).await
+        } else {
+            state.runtime.generate_stream(request).await
+        }
+    }
     let forward = |mut source: mpsc::Receiver<anyhow::Result<StreamEvent>>,
                    permit: crate::fair_queue::Permit,
                    tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
@@ -9531,9 +9605,7 @@ async fn queued_stream(
     };
     match state.gpu_queue.try_enter(&user_id) {
         Ok(permit) => {
-            let source = state
-                .runtime
-                .generate_stream(&request)
+            let source = generate(&state, &request, agent_broker_owns_tools)
                 .await
                 .map_err(ApiError::from_anyhow)?;
             tokio::spawn(forward(source, permit, tx, state, user_id));
@@ -9556,7 +9628,7 @@ async fn queued_stream(
                     }
                 };
                 recheck_memory_turn(&state, &user_id, &mut request).await;
-                match state.runtime.generate_stream(&request).await {
+                match generate(&state, &request, agent_broker_owns_tools).await {
                     Ok(source) => forward(source, permit, tx, state, user_id).await,
                     Err(error) => {
                         let _ = tx.send(Err(error)).await;
@@ -10550,7 +10622,13 @@ async fn delete_agent_session(
     Path(id): Path<String>,
     Query(query): Query<DeleteAgentSessionQuery>,
 ) -> ApiResult<Json<Value>> {
+    let active = state.agent_runs.active.lock().await;
     let session = authorized_agent_session(&state, &auth, &id).await?;
+    if active.contains_key(&id) {
+        return Err(ApiError::conflict(
+            "Cancel the active run before deleting its session.",
+        ));
+    }
     // Subagents share their parent's worktree metadata for workspace visibility;
     // the parent owns the worktree lifecycle, never the child.
     let owned_worktree = if is_subagent_session(session.runtime_metadata.as_ref()) {
@@ -10612,7 +10690,10 @@ async fn apply_agent_worktree(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let session = authorized_agent_session(&state, &auth, &id).await?;
-    if session.last_run_status == "running" {
+    if matches!(
+        session.last_run_status.as_str(),
+        "running" | "awaiting-approval"
+    ) {
         return Err(ApiError::bad_request(
             "stop the agent before applying its worktree changes",
         ));
@@ -10666,6 +10747,12 @@ async fn append_agent_messages(
 ) -> ApiResult<Json<Value>> {
     // Confirm the session exists before writing rows against it.
     authorized_agent_session(&state, &auth, &id).await?;
+    let active = state.agent_runs.active.lock().await;
+    if active.contains_key(&id) {
+        return Err(ApiError::conflict(
+            "The daemon run is writing the session transcript.",
+        ));
+    }
     let messages = state
         .db
         .append_agent_messages(&id, &request.messages, request.replace)
@@ -10702,6 +10789,12 @@ async fn list_agent_approvals(
     Ok(Json(json!({ "data": pending })))
 }
 
+#[derive(Deserialize)]
+struct CancelAgentRunQuery {
+    #[serde(default)]
+    legacy_only: bool,
+}
+
 /// Stop a run: kill the session's processes (and any child subagents) and
 /// expire anything still waiting on the user, so no approved-after-the-fact
 /// command runs later.
@@ -10709,8 +10802,26 @@ async fn cancel_agent_run(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
+    Query(query): Query<CancelAgentRunQuery>,
 ) -> ApiResult<Json<Value>> {
+    let active = state.agent_runs.active.lock().await;
     let session = authorized_agent_session(&state, &auth, &id).await?;
+    if query.legacy_only
+        && (active.contains_key(&id)
+            || !matches!(
+                session.last_run_status.as_str(),
+                "running" | "awaiting-approval"
+            ))
+    {
+        return Err(ApiError::conflict(
+            "This session no longer has an active legacy run.",
+        ));
+    }
+    if AgentRuns::signal_cancel(&active, &id) {
+        return Ok(Json(
+            json!({ "terminated_processes": 0, "expired_approvals": 0 }),
+        ));
+    }
     let mut terminated = state.agent_broker.terminate_session_processes(&id).await;
     let mut expired = state
         .db
@@ -11026,25 +11137,7 @@ async fn agent_exec_tool(
     Extension(auth): Extension<AuthContext>,
     Json(request): Json<crate::agent_types::ToolExecRequest>,
 ) -> ApiResult<Json<crate::agent_types::ToolExecResponse>> {
-    let session = authorized_agent_session(&state, &auth, &request.session_id).await?;
-    if let Some(enabled) = &session.enabled_tools
-        && !crate::agent_policy::selection_enables(enabled, &request.tool)
-    {
-        return Err(ApiError::bad_request(format!(
-            "tool `{}` is not enabled for this session",
-            request.tool
-        )));
-    }
-    if crate::agent_policy::is_mcp_tool_name(&request.tool)
-        && !agent_tool_names(&state.data_dir).contains(&request.tool)
-    {
-        return Err(ApiError::bad_request(format!(
-            "MCP tool `{}` is not enabled or advertised",
-            request.tool
-        )));
-    }
-    require_agent_computer_use(&auth, &request.tool)?;
-    require_agent_blobs(&state, &auth, &request.arguments).await?;
+    let session = authorize_agent_tool(&state, &auth, &request).await?;
     let context = crate::agent_exec::BrokerContext {
         broker: state.agent_broker.as_ref(),
         db: &state.db,
@@ -11058,17 +11151,12 @@ async fn agent_exec_tool(
     Ok(Json(response))
 }
 
-/// Stream foreground tool output while preserving the normal final response.
-///
-/// Each SSE `output` event contains one display chunk. The terminal `result`
-/// event contains the same response `/exec` would return, including persisted
-/// execution and artifact identifiers.
-async fn agent_exec_tool_stream(
-    State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
-    Json(request): Json<crate::agent_types::ToolExecRequest>,
-) -> ApiResult<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>> {
-    let session = authorized_agent_session(&state, &auth, &request.session_id).await?;
+async fn authorize_agent_tool(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &crate::agent_types::ToolExecRequest,
+) -> ApiResult<crate::agent_types::AgentSessionRecord> {
+    let session = authorized_agent_session(state, auth, &request.session_id).await?;
     if let Some(enabled) = &session.enabled_tools
         && !crate::agent_policy::selection_enables(enabled, &request.tool)
     {
@@ -11085,8 +11173,22 @@ async fn agent_exec_tool_stream(
             request.tool
         )));
     }
-    require_agent_computer_use(&auth, &request.tool)?;
-    require_agent_blobs(&state, &auth, &request.arguments).await?;
+    require_agent_computer_use(auth, &request.tool)?;
+    require_agent_blobs(state, auth, &request.arguments).await?;
+    Ok(session)
+}
+
+/// Stream foreground tool output while preserving the normal final response.
+///
+/// Each SSE `output` event contains one display chunk. The terminal `result`
+/// event contains the same response `/exec` would return, including persisted
+/// execution and artifact identifiers.
+async fn agent_exec_tool_stream(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<crate::agent_types::ToolExecRequest>,
+) -> ApiResult<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>> {
+    let session = authorize_agent_tool(&state, &auth, &request).await?;
 
     let events = stream! {
         let context = crate::agent_exec::BrokerContext {
@@ -11352,7 +11454,10 @@ async fn set_worktree_confinement(
     discard_unapplied: bool,
 ) -> ApiResult<crate::agent_types::AgentSessionRecord> {
     let existing = crate::agent_worktree::worktree_from_metadata(session.runtime_metadata.as_ref());
-    if session.last_run_status == "running" {
+    if matches!(
+        session.last_run_status.as_str(),
+        "running" | "awaiting-approval"
+    ) {
         return Err(ApiError::bad_request(
             "stop the agent before changing worktree confinement",
         ));
@@ -11984,6 +12089,7 @@ mod tests {
             download_queue,
             runtimes_cache: Arc::new(Mutex::new(None)),
             agent_broker: Arc::new(crate::agent_exec::AgentBroker::new()),
+            agent_runs: Arc::default(),
             computer_broker: Arc::new(
                 crate::computer_exec::ComputerBroker::open_at(
                     data_dir.join("computer_sessions.json"),
@@ -12081,6 +12187,829 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn only_the_local_desktop_can_open_remote_access() {
+        let dir = tempdir().unwrap();
+        let app = router(test_state(dir.path()).await);
+        for peer in [[127, 0, 0, 1], [192, 168, 1, 20]] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/api/v1/daemon/remote-access")
+                        .header("content-type", "application/json")
+                        .extension(ConnectInfo(SocketAddr::from((peer, 42_000))))
+                        .body(Body::from(r#"{"enabled":true}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let (status, _) = json_request(
+            &app,
+            "PUT",
+            "/api/v1/daemon/remote-access",
+            json!({ "enabled": true }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "no controller outside a desktop launch"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_agent_inference_checks_the_certificate_before_sending_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let cert = crate::tls::load_or_create(dir.path()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener =
+            crate::tls::DaemonListener::new(listener, Some(cert.acceptor), false).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded = calls.clone();
+        let inference = Router::new().route("/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"test-model"}]}))
+        })).route("/v1/chat/completions", post(move || {
+            let recorded = recorded.clone();
+            async move {
+                recorded.fetch_add(1, Ordering::Relaxed);
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Pinned\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+            }
+        }));
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        for (pin, success) in [(cert.sha256, true), ("00".repeat(32), false)] {
+            let connection = remote::StoredConnection {
+                id: "pinned".into(),
+                label: "Pinned".into(),
+                base_url: format!("https://{address}"),
+                api_key: Some("fixture".into()),
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: Some(pin),
+            };
+            assert_eq!(
+                remote::fetch_model_names(&state.http, &connection)
+                    .await
+                    .is_ok(),
+                success
+            );
+            remote::upsert(&state.data_dir, connection).await.unwrap();
+            let request = serde_json::from_value(json!({
+                "model": "remote:pinned/test-model",
+                "messages": [{"role":"user","content":"Hi"}],
+                "stream": true,
+            }))
+            .unwrap();
+            let mut tokens = state.runtime.generate_agent_stream(&request).await.unwrap();
+            let mut saw_content = false;
+            let mut saw_error = false;
+            while let Some(event) = tokens.recv().await {
+                match event {
+                    Ok(StreamEvent::Content(content)) => saw_content |= content == "Pinned",
+                    Err(_) => saw_error = true,
+                    _ => {}
+                }
+            }
+            assert_eq!(saw_content, success);
+            assert_ne!(saw_error, success);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_agent_run_waits_for_a_decision_and_replays_events() {
+        exercise_daemon_agent_approval(false).await;
+    }
+
+    #[tokio::test]
+    async fn daemon_shutdown_releases_a_run_waiting_for_approval() {
+        exercise_daemon_agent_approval(true).await;
+    }
+
+    async fn exercise_daemon_agent_approval(shutdown: bool) {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inference = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(request): Json<Value>| async move {
+                let delta = if request["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool") {
+                    assert_eq!(request["messages"].as_array().unwrap().last().unwrap()["content"], "The user denied this action.");
+                    json!({"content":"The file was not written."})
+                } else {
+                    assert!(request["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "write"));
+                    json!({"tool_calls":[{
+                        "index":0,"id":"call-write","type":"function",
+                        "function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"hi\"}"}
+                    }]})
+                };
+                let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
+                let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+                ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+            }),
+        );
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "test".into(),
+                label: "Test".into(),
+                base_url: format!("http://{address}/v1"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let app = router(state.clone());
+        let (status, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": remote::model_id("test", "dummy"),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let session_id = session["id"].as_str().unwrap();
+        let runs = format!("/api/v1/agent/sessions/{session_id}/runs");
+        let run = format!("{runs}/client-run");
+        let (status, started) = json_request(
+            &app,
+            "POST",
+            &runs,
+            json!({"runId":"client-run","text":"Write a file"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let held = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (status, current) = get_request(&app, &run).await;
+                assert_eq!(status, StatusCode::OK, "{current}");
+                assert_ne!(current["status"], "failed", "{current}");
+                if current["status"] == "awaiting-approval" {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            json_request(&app, "POST", &runs, json!({"text":"Another prompt"}))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        let approval = held["approvalId"].as_str().unwrap();
+        assert_eq!(
+            json_request(
+                &app,
+                "POST",
+                &format!("/api/v1/agent/sessions/{session_id}/cancel?legacy_only=true"),
+                json!({}),
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        let (_, pending) = get_request(&app, &format!("/api/v1/agent/approvals/{approval}")).await;
+        assert!(!workspace.path().join("hello.txt").exists());
+        if shutdown {
+            let (_, collected) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(state.agent_runs.shutdown(), async {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("{run}/events"))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    response.into_body().collect().await.unwrap().to_bytes()
+                })
+            })
+            .await
+            .unwrap();
+            let sse = std::str::from_utf8(&collected).unwrap();
+            assert!(sse.contains("event: run-cancelled"), "{sse}");
+            let (_, expired) =
+                get_request(&app, &format!("/api/v1/agent/approvals/{approval}")).await;
+            assert_eq!(expired["status"], "expired");
+            assert!(!workspace.path().join("hello.txt").exists());
+            mock.abort();
+            return;
+        }
+        let (status, response) = json_request(
+            &app,
+            "POST",
+            &format!("{run}/approvals/{approval}"),
+            json!({
+                "decision":"deny", "scope":"once",
+                "expected_execution_location":pending["execution_location"],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let sse = tokio::time::timeout(Duration::from_secs(5), async {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{run}/events?after=9"))
+                        .header("Last-Event-ID", "2")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            String::from_utf8(
+                response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(!sse.contains("event: run-started"), "{sse}");
+        assert!(sse.contains("id: 3\n"), "{sse}");
+        for kind in [
+            "approval-required",
+            "approval-resolved",
+            "tool-failed",
+            "text-delta",
+            "run-completed",
+        ] {
+            assert!(sse.contains(&format!("event: {kind}")), "{sse}");
+        }
+        assert!(!workspace.path().join("hello.txt").exists());
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn split_agent_run_sends_the_session_model_to_inference_but_reads_files_locally() {
+        exercise_split_agent_run(0).await;
+    }
+
+    #[tokio::test]
+    async fn split_agent_run_compacts_and_retries_after_an_inference_overflow() {
+        exercise_split_agent_run(1).await;
+    }
+
+    #[tokio::test]
+    async fn split_agent_run_fails_if_the_retried_request_still_overflows() {
+        exercise_split_agent_run(2).await;
+    }
+
+    async fn exercise_split_agent_run(overflow_rounds: usize) {
+        use crate::agent_types::AppendAgentMessage;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        std::fs::write(workspace.path().join("here.txt"), "Execution host only").unwrap();
+        let state = test_state(dir.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let generation_attempts = Arc::new(AtomicUsize::new(0));
+        let upstream_attempts = generation_attempts.clone();
+        let mock = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(request): Json<Value>| {
+                    let upstream_attempts = upstream_attempts.clone();
+                    async move {
+                    assert_eq!(request["model"], "gguf:upstream");
+                    let chunk = if request["max_tokens"] == 600 {
+                        json!({"choices":[{"index":0,"delta":{"content":"Earlier conversation"},"finish_reason":"stop"}]})
+                    } else if upstream_attempts.fetch_add(1, Ordering::Relaxed) < overflow_rounds {
+                        json!({
+                            "choices":[{"index":0,"delta":{},"finish_reason":"error"}],
+                            "error":{"message":"Maximum context length exceeded"}
+                        })
+                    } else if let Some(tool) = request["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|message| message["role"] == "tool")
+                    {
+                        assert!(
+                            tool["content"]
+                                .as_str()
+                                .unwrap()
+                                .contains("Execution host only")
+                        );
+                        json!({"choices":[{"index":0,"delta":{"content":"Read locally"},"finish_reason":"stop"}]})
+                    } else {
+                        json!({"choices":[{"index":0,"finish_reason":"tool_calls","delta":{"tool_calls":[{
+                            "index":0,"id":"read-local","type":"function",
+                            "function":{"name":"read","arguments":"{\"path\":\"here.txt\"}"}
+                        }]}}]})
+                    };
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {{\"prompt_progress\":{{\"total\":100,\"processed\":100}}}}\n\ndata: {chunk}\n\ndata: [DONE]\n\n"),
+                    )
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "inference".into(),
+                label: "Inference".into(),
+                base_url: format!("http://{address}"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let app = router(state.clone());
+        let (status, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "model":"gguf:upstream", "enabled_tools":["read"],
+                "workspace_path":workspace.path().display().to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let id = session["id"].as_str().unwrap();
+        let runs = format!("/api/v1/agent/sessions/{id}/runs");
+        let local_context = state.runtime.settings().await.context_size as usize;
+        let history = (0..9)
+            .map(|_| AppendAgentMessage {
+                role: "user".into(),
+                payload: json!({"role":"user","text":"a".repeat(local_context.div_ceil(2))}),
+            })
+            .collect::<Vec<_>>();
+        state
+            .db
+            .append_agent_messages(id, &history, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            json_request(
+                &app,
+                "POST",
+                &runs,
+                json!({
+                    "inferenceConnection":"missing","text":"Read a file",
+                })
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, run) = json_request(
+            &app,
+            "POST",
+            &runs,
+            json!({
+                "runId":"split-run","inferenceConnection":"inference","text":"Read a file",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+        assert_eq!(run["model"], "remote:inference/gguf:upstream");
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{runs}/split-run/events"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            response.into_body().collect().await.unwrap().to_bytes()
+        })
+        .await
+        .unwrap();
+        let events = std::str::from_utf8(&events).unwrap();
+        assert_eq!(
+            generation_attempts.load(Ordering::Relaxed),
+            if overflow_rounds == 2 {
+                2
+            } else {
+                overflow_rounds + 2
+            }
+        );
+        assert_eq!(
+            events.matches("event: compacted").count(),
+            usize::from(overflow_rounds > 0),
+            "{events}"
+        );
+        if overflow_rounds < 2 {
+            assert!(events.contains("event: tool-completed"), "{events}");
+            assert!(events.contains("event: run-completed"), "{events}");
+        } else {
+            assert!(events.contains("event: run-failed"), "{events}");
+            assert!(
+                events.contains("Maximum context length exceeded"),
+                "{events}"
+            );
+            assert!(!events.contains("event: run-completed"), "{events}");
+        }
+        assert_eq!(
+            state.db.agent_session(id).await.unwrap().model,
+            "gguf:upstream"
+        );
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn delegated_agent_run_keeps_its_own_event_stream_and_returns_its_answer() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inference = Router::new().route("/v1/chat/completions", post(|Json(request): Json<Value>| async move {
+            let messages = request["messages"].as_array().unwrap();
+            let delta = if messages.iter().any(|message| message["role"] == "tool") {
+                assert_eq!(messages.last().unwrap()["content"], "Child answer");
+                json!({"content":"Parent answer"})
+            } else if messages.iter().any(|message| message["content"] == "Find one detail") {
+                assert!(request["tools"].as_array().unwrap().iter().all(|tool| tool["function"]["name"] != "spawn_subagent"));
+                json!({"content":"Child answer"})
+            } else {
+                json!({"tool_calls":[{
+                    "index":0,"id":"call-child","type":"function",
+                    "function":{"name":"spawn_subagent","arguments":"{\"prompt\":\"Find one detail\"}"}
+                }]})
+            };
+            let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
+            let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+            ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+        }));
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "test".into(),
+                label: "Test".into(),
+                base_url: format!("http://{address}"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let app = router(state.clone());
+        let (status, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "model":"remote:test/qwen3", "runtime_id":"powerful",
+                "enabled_tools":["spawn_subagent","read"],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let id = session["id"].as_str().unwrap();
+        let runs = format!("/api/v1/agent/sessions/{id}/runs");
+        let (status, result) = json_request(
+            &app,
+            "POST",
+            &runs,
+            json!({
+                "runId":"parent-run","text":"Delegate the detail",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{runs}/parent-run/events"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            response.into_body().collect().await.unwrap().to_bytes()
+        })
+        .await
+        .unwrap();
+        let events = std::str::from_utf8(&events).unwrap();
+        assert!(events.contains("event: subagent-started"), "{events}");
+        assert!(events.contains("event: subagent-completed"), "{events}");
+        assert!(events.contains("Parent answer"), "{events}");
+        assert!(events.contains("event: run-completed"), "{events}");
+        let events = state.db.agent_run_events("parent-run", 0).await.unwrap();
+        let started = events
+            .iter()
+            .find(|value| value["type"] == "subagent-started")
+            .unwrap();
+        let child_session = started["childSessionId"].as_str().unwrap();
+        let child_run = started["childRunId"].as_str().unwrap();
+        assert_eq!(
+            state
+                .db
+                .agent_run(child_session, child_run)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "completed"
+        );
+        assert_ne!(child_run, "parent-run");
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_is_a_run_without_an_extra_user_or_assistant_message() {
+        use crate::agent_types::AppendAgentMessage;
+
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({"model":"gguf:test"}),
+        )
+        .await;
+        let id = session["id"].as_str().unwrap();
+        for index in 0..9 {
+            state
+                .db
+                .append_agent_messages(
+                    id,
+                    &[AppendAgentMessage {
+                        role: "user".into(),
+                        payload: json!({"role":"user","text":format!("message {index}")}),
+                    }],
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+        let (status, run) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v1/agent/sessions/{id}/compact"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+        let run_id = run["id"].as_str().unwrap();
+        assert_eq!(run["canResume"], false);
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/agent/sessions/{id}/runs/{run_id}/events"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            response.into_body().collect().await.unwrap().to_bytes()
+        })
+        .await
+        .unwrap();
+        let events = std::str::from_utf8(&events).unwrap();
+        assert!(events.contains("event: compacted"), "{events}");
+        assert!(events.contains("event: run-completed"), "{events}");
+        assert!(!events.contains("event: message-committed"), "{events}");
+        let messages = state.db.agent_messages(id).await.unwrap();
+        assert_eq!(messages.len(), 7);
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[6].payload["text"], "message 8");
+    }
+
+    #[tokio::test]
+    async fn compaction_replaces_the_transcript_and_journals_the_same_payload() {
+        use crate::agent_types::AppendAgentMessage;
+
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({"model":"gguf:test"}),
+        )
+        .await;
+        let session_id = session["id"].as_str().unwrap();
+        let run = state
+            .db
+            .create_agent_run(
+                session_id,
+                ADMIN,
+                "compact-test",
+                Some(&AppendAgentMessage {
+                    role: "user".into(),
+                    payload: json!({"role":"user","text":"Old"}),
+                }),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let kept = json!({"role":"user","text":"New"});
+        state.db.compact_agent_run(&run, json!({
+            "summary":"Earlier request", "removedMessages":1, "summarySource":"deterministic",
+        }), vec![kept.clone()]).await.unwrap();
+
+        let messages = state.db.agent_messages(session_id).await.unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].payload["text"], "Earlier request");
+        assert_eq!(messages[1].payload, kept);
+        let events = state.db.agent_run_events(&run.id, 2).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "compacted");
+        assert_eq!(events[0]["state"]["instructionsCompacted"], true);
+        assert_eq!(
+            events[0]["keptMessages"],
+            json!([messages[0].payload, kept])
+        );
+        assert_eq!(
+            events[0]["state"]["compactedAt"],
+            messages[0].payload["timestamp"]
+        );
+        state
+            .db
+            .compact_agent_run(
+                &run,
+                json!({
+                    "summary":"No additional messages removed", "removedMessages":0,
+                }),
+                messages
+                    .iter()
+                    .map(|message| message.payload.clone())
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        let session = state.db.agent_session(session_id).await.unwrap();
+        assert_eq!(session.compaction.unwrap()["instructionsCompacted"], true);
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_a_legacy_worker_session_without_a_run_record() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({"model":"gguf:test"}),
+        )
+        .await;
+        let id = session["id"].as_str().unwrap();
+        state
+            .db
+            .update_agent_session(
+                id,
+                crate::agent_types::UpdateAgentSession {
+                    last_run_status: Some("running".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        state.db.recover_agent_runs().await.unwrap();
+        assert_eq!(
+            state.db.agent_session(id).await.unwrap().last_run_status,
+            "interrupted"
+        );
+        assert!(state.db.list_agent_runs(id).await.unwrap().is_empty());
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v1/agent/sessions/{id}/compact"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn daemon_agent_run_recovery_only_resumes_safe_checkpoints() {
+        use crate::agent_types::AppendAgentMessage;
+        use brazier_storage::agent_run_store::RunUpdate;
+
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({"model":"gguf:test"}),
+        )
+        .await;
+        let session_id = session["id"].as_str().unwrap();
+        let input = AppendAgentMessage {
+            role: "user".into(),
+            payload: json!({"role":"user","text":"Hi"}),
+        };
+        let run = state
+            .db
+            .create_agent_run(session_id, ADMIN, "run-test", Some(&input), None)
+            .await
+            .unwrap()
+            .unwrap();
+        state.db.recover_agent_runs().await.unwrap();
+        let interrupted = state
+            .db
+            .agent_run(session_id, &run.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(interrupted.status, "interrupted");
+        assert!(interrupted.can_resume);
+        let resumed = state
+            .db
+            .resume_agent_run(&interrupted)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.status, "running");
+        let events = state.db.agent_run_events(&run.id, 2).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| (
+                    event["sequence"].as_i64().unwrap(),
+                    event["type"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [(3, "run-interrupted"), (4, "run-resumed")]
+        );
+        assert_eq!(state.db.agent_messages(session_id).await.unwrap().len(), 1);
+
+        state
+            .db
+            .append_agent_run_event(
+                &run,
+                "message-committed",
+                json!({}),
+                None,
+                RunUpdate::ToolsPending,
+            )
+            .await
+            .unwrap();
+        state.db.recover_agent_runs().await.unwrap();
+        let uri = format!("/api/v1/agent/sessions/{session_id}/runs/{}", run.id);
+        let (_, interrupted) = get_request(&app, &uri).await;
+        assert_eq!(interrupted["canResume"], false);
+        assert_eq!(
+            json_request(&app, "POST", &format!("{uri}/resume"), Value::Null)
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            json_request(&app, "POST", &format!("{uri}/cancel"), Value::Null)
+                .await
+                .1["status"],
+            "cancelled"
+        );
     }
 
     #[tokio::test]
