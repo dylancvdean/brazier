@@ -75,6 +75,22 @@ pub(crate) fn plan(
     clip_tail: bool,
 ) -> Plan {
     let mut split = messages.len().saturating_sub(KEEP_TAIL);
+    if messages
+        .get(split)
+        .is_some_and(|message| message.role == "tool")
+        && messages[split..]
+            .iter()
+            .all(|message| message.role == "tool")
+        && let Some(assistant) = messages[..split]
+            .iter()
+            .rposition(|message| message.role != "tool")
+        && messages[assistant].role == "assistant"
+        && messages[assistant].payload["toolCalls"]
+            .as_array()
+            .is_some_and(|calls| !calls.is_empty())
+    {
+        split = assistant;
+    }
     while split < messages.len() && messages[split].role == "tool" {
         split += 1;
     }
@@ -271,6 +287,23 @@ mod tests {
             merge(Some(" \n"), &plan.facts),
             (plan.facts, "deterministic")
         );
+    }
+
+    #[test]
+    fn keeps_the_newest_tool_batch_even_when_it_exceeds_the_tail() {
+        let mut transcript = vec![
+            record("user", json!({"role":"user","text":"Request"})),
+            record(
+                "assistant",
+                json!({"role":"assistant","toolCalls":[{"id":"one"}]}),
+            ),
+        ];
+        transcript
+            .extend((0..8).map(|index| record("tool", json!({"role":"tool","output":index}))));
+        let plan = plan(&transcript, &[], false);
+        assert_eq!(plan.removed, 1);
+        assert_eq!(plan.kept.len(), 9);
+        assert_eq!(plan.kept[8]["output"], 7);
     }
 
     #[test]
