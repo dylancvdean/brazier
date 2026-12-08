@@ -240,13 +240,22 @@ final class AppStore {
         selecting = false
         draft = ""
         attachments = []
-        let hashes = unsavedBlobs
-        unsavedBlobs = []
-        if let client {
-            Task { for hash in hashes { try? await client.discardBlob(hash) } }
-        }
+        if let cleanup = takeAttachmentCleanup() { Task { await cleanup() } }
         editing = nil
         draftBeforeEdit = nil
+    }
+
+    func takeAttachmentCleanup() -> (@Sendable () async -> Void)? {
+        let hashes = unsavedBlobs
+        unsavedBlobs = []
+        guard let client, !hashes.isEmpty else { return nil }
+        return {
+            await withTaskGroup(of: Void.self) { group in
+                for hash in hashes {
+                    group.addTask { try? await client.discardBlob(hash) }
+                }
+            }
+        }
     }
 
     func newChat(privateMode: Bool = false) {

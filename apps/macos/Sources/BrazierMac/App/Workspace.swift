@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct WorkspaceRoot: View {
-    @State private var store: AppStore
+    let store: AppStore
     @Binding var showingPalette: Bool
     @Binding var showingWelcome: Bool
     @Binding var showingConnections: Bool
@@ -15,15 +15,6 @@ struct WorkspaceRoot: View {
     @State private var deleting: Conversation?
     @State private var importing = false
     @State private var columns: NavigationSplitViewVisibility = .all
-
-    init(daemon: LocalDaemon, showingPalette: Binding<Bool>, showingWelcome: Binding<Bool>,
-         showingConnections: Binding<Bool>, showingDownloads: Binding<Bool>) {
-        _store = State(initialValue: AppStore(daemon: daemon))
-        _showingPalette = showingPalette
-        _showingWelcome = showingWelcome
-        _showingConnections = showingConnections
-        _showingDownloads = showingDownloads
-    }
 
     var body: some View {
         @Bindable var store = store

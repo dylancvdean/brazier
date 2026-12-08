@@ -5,6 +5,30 @@ import SwiftUI
 @MainActor
 final class DesktopDelegate: NSObject, NSApplicationDelegate {
     let daemon = LocalDaemon()
+    private(set) lazy var store = AppStore(daemon: daemon)
+    private var finishingCleanup = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if finishingCleanup { return .terminateLater }
+        guard let cleanup = store.takeAttachmentCleanup() else { return .terminateNow }
+        finishingCleanup = true
+        let timeout = Task {
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled { finishTermination(sender) }
+        }
+        Task {
+            await cleanup()
+            timeout.cancel()
+            finishTermination(sender)
+        }
+        return .terminateLater
+    }
+
+    private func finishTermination(_ sender: NSApplication) {
+        guard finishingCleanup else { return }
+        finishingCleanup = false
+        sender.reply(toApplicationShouldTerminate: true)
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         daemon.shutdown()
@@ -28,7 +52,7 @@ struct BrazierApp: App {
 
     var body: some Scene {
         Window("Brazier Native", id: "main") {
-            WorkspaceRoot(daemon: delegate.daemon, showingPalette: $showingPalette, showingWelcome: $showingWelcome,
+            WorkspaceRoot(store: delegate.store, showingPalette: $showingPalette, showingWelcome: $showingWelcome,
                           showingConnections: $showingConnections, showingDownloads: $showingDownloads)
                 .frame(minWidth: 820, minHeight: 560)
                 .onAppear { if !finishedWelcome { showingWelcome = true } }
