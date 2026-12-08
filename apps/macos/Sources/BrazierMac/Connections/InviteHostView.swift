@@ -135,6 +135,14 @@ struct InviteHostView: View {
                 do { try await reload(client) } catch { issue = error.localizedDescription }
             }
         }
+        .task(id: invites.contains(where: \.pending)) {
+            // While an invitation is pending, poll so a claim shows up in Paired Devices at once.
+            while invites.contains(where: \.pending), let client = store.client {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { return }
+                try? await reload(client)
+            }
+        }
         .alert("Revoke this device?", isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } })) {
             Button("Revoke", role: .destructive) {
                 if let revoking { perform { try await $0.revokeDevice(revoking); try await reload($0) } }
