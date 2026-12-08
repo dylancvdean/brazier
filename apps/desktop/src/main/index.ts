@@ -531,6 +531,7 @@ async function prepareComputerSafety(): Promise<void> {
  * failure revokes control instead of leaving an invisible session running. */
 async function setComputerUseActive(active: boolean): Promise<void> {
   if (!active) {
+    if (borrowedDaemon && !computerUseActive && !computerSafetyStarting) return
     computerUseActive = false
     computerSafetyGeneration += 1
     computerSafetyStarting = false
