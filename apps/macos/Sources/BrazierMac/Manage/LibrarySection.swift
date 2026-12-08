@@ -300,7 +300,7 @@ struct SettingFieldRow: View {
     static func text(_ value: JSONValue?) -> String {
         switch value {
         case .string(let text): return text
-        case .number(let number): return number.rounded() == number ? String(Int(number)) : String(number)
+        case .number(let number): return number.rounded() == number ? String(Int(number)) : String(format: "%g", number)
         default: return ""
         }
     }
