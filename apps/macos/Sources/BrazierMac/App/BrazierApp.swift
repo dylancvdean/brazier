@@ -6,7 +6,21 @@ import SwiftUI
 final class DesktopDelegate: NSObject, NSApplicationDelegate {
     let daemon = LocalDaemon()
     private(set) lazy var store = AppStore(daemon: daemon)
+    let workspaceWindow = WorkspaceWindow()
     private var finishingCleanup = false
+
+    override init() {
+        super.init()
+        workspaceWindow.onClose = { [weak self] in
+            self?.store.workspaceWillClose.send()
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        !workspaceWindow.reopenIfHidden()
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if finishingCleanup { return .terminateLater }
@@ -57,12 +71,14 @@ struct BrazierApp: App {
             WorkspaceRoot(store: delegate.store, showingPalette: $showingPalette, showingWelcome: $showingWelcome,
                           showingConnections: $showingConnections, showingDownloads: $showingDownloads)
                 .frame(minWidth: 820, minHeight: 560)
+                .background(WorkspaceWindowReader(workspace: delegate.workspaceWindow))
                 .onAppear { if !finishedWelcome { showingWelcome = true } }
         }
         .defaultSize(width: 1080, height: 720)
         .commands {
             WorkspaceCommands(showingPalette: $showingPalette, showingWelcome: $showingWelcome,
-                              showingConnections: $showingConnections, showingDownloads: $showingDownloads, updater: updater)
+                              showingConnections: $showingConnections, showingDownloads: $showingDownloads,
+                              workspaceWindow: delegate.workspaceWindow, updater: updater)
         }
     }
 }
@@ -73,6 +89,7 @@ struct WorkspaceCommands: Commands {
     @Binding var showingWelcome: Bool
     @Binding var showingConnections: Bool
     @Binding var showingDownloads: Bool
+    let workspaceWindow: WorkspaceWindow
     let updater: SPUStandardUpdaterController?
 
     var body: some Commands {
@@ -89,28 +106,37 @@ struct WorkspaceCommands: Commands {
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 .disabled(store == nil)
         }
+        CommandGroup(after: .windowArrangement) {
+            Button("Show Main Window") { workspaceWindow.show() }
+        }
         CommandMenu("Workspace") {
-            Button("Find Conversations") { store?.searchRevision += 1 }.keyboardShortcut("f")
-            Button("Toggle Sidebar") { store?.sidebarRevision += 1 }.keyboardShortcut("b")
+            Button("Find Conversations") { store?.searchRevision += 1 }.keyboardShortcut("f").disabled(store == nil)
+            Button("Toggle Sidebar") { store?.sidebarRevision += 1 }.keyboardShortcut("b").disabled(store == nil)
             Button("Choose Model…") {
                 store?.openModelPicker()
             }.keyboardShortcut("m", modifiers: [.command, .shift])
+                .disabled(store == nil)
             Button("Toggle Incognito") {
                 if let store { store.newChat(privateMode: !store.incognito) }
             }.keyboardShortcut("i", modifiers: [.command, .shift])
-            Button("Command Palette…") { showingPalette = true }.keyboardShortcut("k")
-            Button("Manage") { store?.surface = .manage }.keyboardShortcut(",")
-            Button("Connections…") { showingConnections = true }
-            Button("Downloads…") { showingDownloads = true }.keyboardShortcut("j")
+                .disabled(store == nil)
+            Button("Command Palette…") { showingPalette = true }.keyboardShortcut("k").disabled(store == nil)
+            Button("Manage") { store?.surface = .manage }.keyboardShortcut(",").disabled(store == nil)
+            Button("Connections…") { showingConnections = true }.disabled(store == nil)
+            Button("Downloads…") { showingDownloads = true }.keyboardShortcut("j").disabled(store == nil)
             Button("Stop Response") { store?.stop() }.keyboardShortcut(".").disabled(store?.busy != true)
             Divider()
             ForEach(Array((store?.enabledSurfaces ?? Surface.shortcutOrder).enumerated()), id: \.element) { index, surface in
                 Button(surface.rawValue) { store?.surface = surface }
                     .keyboardShortcut(KeyEquivalent(Character(String(index + 1))))
+                    .disabled(store == nil)
             }
         }
         CommandGroup(replacing: .help) {
-            Button("Welcome to Brazier Native") { showingWelcome = true }
+            Button("Welcome to Brazier Native") {
+                workspaceWindow.show()
+                showingWelcome = true
+            }
         }
     }
 }

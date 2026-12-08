@@ -53,6 +53,7 @@ struct VoiceView: View {
         }
         .task { await voice.load(client) }
         .onDisappear { Task { await voice.stop(client) } }
+        .onReceive(store.workspaceWillClose) { Task { await voice.stop(client) } }
     }
 
     private var status: some View {

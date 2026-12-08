@@ -14,6 +14,6 @@ let package = Package(
     targets: [
         .target(name: "BrazierKit"),
         .executableTarget(name: "BrazierMac", dependencies: ["BrazierKit", "Sparkle"]),
-        .testTarget(name: "BrazierKitTests", dependencies: ["BrazierKit"])
+        .testTarget(name: "BrazierKitTests", dependencies: ["BrazierKit", "BrazierMac"])
     ]
 )

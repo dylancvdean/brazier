@@ -76,6 +76,7 @@ private struct ComputerWorkspaceContent: View {
         .task(id: selected?.id) { await loadHistory(selected?.id) }
         .task(id: PreviewIdentity(session: selected?.id, idle: !busy)) { await livePreview() }
         .onDisappear { interrupt() }
+        .onReceive(store.workspaceWillClose) { interrupt() }
         .confirmationDialog("Allow this session to control this Mac?", isPresented: $showConsent,
                             titleVisibility: .visible) {
             Button("Allow Desktop Control") { consent?(); consent = nil }
@@ -600,6 +601,7 @@ private struct ComputerWorkspaceContent: View {
     }
 
     private func interrupt() {
+        turn?.cancel()
         if busy { stop() }
     }
 
