@@ -3475,12 +3475,10 @@ async fn stream_tool_rounds(
     let mut first_token_at: Option<Instant> = None;
     // The fraction shown to the user must use the context the server actually
     // launched with, not merely the model's native maximum.
-    let context_total = Some(
-        profile
-            .as_ref()
-            .and_then(|profile| profile.context_size)
-            .unwrap_or(settings.context_size),
-    );
+    let context_total = profile
+        .as_ref()
+        .and_then(|profile| profile.context_size)
+        .or(local_generation.then_some(settings.context_size));
     let load_tx = Some(tx.clone());
     let client_tools = tool_registry::client_tool_names(&request);
     let mut spent_rounds = 0;
