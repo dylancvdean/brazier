@@ -14,8 +14,28 @@ public enum ComputerTarget: String, Codable, CaseIterable, Sendable {
 }
 
 public enum ComputerActionArguments {
+    private static let common = [
+        "screenshot", "left_click", "right_click", "double_click", "triple_click", "mouse_move",
+        "left_click_drag", "type", "keypress", "scroll", "wait", "memorize", "ask_user", "terminate"
+    ]
+
+    public static func names(for target: ComputerTarget) -> [String] {
+        target == .browser ? common + ["visit_url", "web_search"] : common
+    }
+
+    public static func decode(_ input: String) -> JSONValue? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = try? JSONDecoder().decode(JSONValue.self, from: Data(trimmed.utf8)) { return exact }
+        guard trimmed.hasPrefix("```"), trimmed.hasSuffix("```"), let newline = trimmed.firstIndex(of: "\n") else { return nil }
+        let start = trimmed.index(after: newline)
+        let end = trimmed.index(trimmed.endIndex, offsetBy: -3)
+        guard start <= end else { return nil }
+        return try? JSONDecoder().decode(JSONValue.self, from: Data(trimmed[start..<end].utf8))
+    }
+
     public static func shouldRepairMissingAction(hasToolCalls: Bool, expectsJSONAction: Bool, reply: String) -> Bool {
         if hasToolCalls { return true }
+        if let type = decode(reply)?["type"]?.string, names(for: .browser).contains(type) { return true }
         guard expectsJSONAction else { return false }
         let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.hasPrefix("{") || trimmed.hasPrefix("```")

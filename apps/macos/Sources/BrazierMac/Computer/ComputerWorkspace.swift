@@ -457,7 +457,8 @@ private struct ComputerWorkspaceContent: View {
                         throw BrazierError.response("The computer-use model did not produce a valid action. Try again or choose another model.")
                     }
                     repairCount += 1
-                    let format = useTools ? "Call computer_use with one action." : "Return one JSON action object."
+                    let format = useFara ? "Return one Fara XML tool call." :
+                        (useTools ? "Call computer_use with one action." : "Return one JSON action object.")
                     repairMessage = .object([
                         "role": .string("user"),
                         "content": .string("Your computer action was invalid. \(format) Include every required field; clicks need numeric x and y coordinates.")
