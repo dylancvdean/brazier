@@ -269,7 +269,7 @@ declare global {
           mode: import('../../agent/core/types').AgentPermissionMode
         ): Promise<unknown>
         closeSession(sessionId: string): Promise<unknown>
-        onMessage(listener: (message: import('../../agent/core/protocol').WorkerMessage) => void): () => void
+        onMessage(listener: (message: import('../../agent/daemonProtocol').WorkerMessage) => void): () => void
       }
     }
   }

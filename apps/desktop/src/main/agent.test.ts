@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { WorkerMessage } from '../agent/core/protocol'
+import type { WorkerMessage } from '../agent/daemonProtocol'
 
 vi.mock('electron', () => ({
   BrowserWindow: { getAllWindows: () => [] },

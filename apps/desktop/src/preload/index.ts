@@ -4,7 +4,7 @@ import {
   AGENT_IPC,
   type WorkerCommandInput,
   type WorkerMessage
-} from '../agent/core/protocol'
+} from '../agent/daemonProtocol'
 import type { AgentModelReference, AgentPermissionMode, AgentUserInput } from '../agent/core/types'
 import type {
   AgentExecutionMode,

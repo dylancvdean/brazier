@@ -27,7 +27,7 @@ import type {
   SandboxDescription,
   ToolExecutionRecord
 } from '../../../agent/core/types'
-import type { WorkerMessage } from '../../../agent/core/protocol'
+import type { WorkerMessage } from '../../../agent/daemonProtocol'
 import {
   applyAgentWorktree,
   createAgentSession,

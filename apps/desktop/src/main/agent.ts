@@ -7,7 +7,7 @@ import {
   type WorkerCommandInput,
   type WorkerConnection,
   type WorkerMessage
-} from '../agent/core/protocol'
+} from '../agent/daemonProtocol'
 import type { AgentCompactionState, AgentEvent, AgentMessage, AgentSubagentStartedEvent } from '../agent/core/types'
 import { routedFetch } from '../agent/certificateFetch'
 import { readSseData } from '../renderer/src/sse'

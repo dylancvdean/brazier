@@ -13,7 +13,7 @@ import { decideAgentApproval, fetchAgentSession, updateAgentSession } from '../a
 import { getConversation, updateConversation } from '../api'
 import type { AgentEvent } from '../../../agent/core/types'
 import type { ExecutionLocation } from '../../../agent/core/types'
-import type { WorkerMessage } from '../../../agent/core/protocol'
+import type { WorkerMessage } from '../../../agent/daemonProtocol'
 import type { AgentAdapter, AgentAdapterEvent, AgentRunStatusReport, AgentTurnRequest } from './adapters'
 import { assertDaemonMutationAllowed } from '../daemonAvailability'
 
