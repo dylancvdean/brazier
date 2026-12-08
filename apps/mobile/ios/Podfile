@@ -63,6 +63,14 @@ target 'Brazier' do
       :mac_catalyst_enabled => false,
       :ccache_enabled => ccache_enabled?(podfile_properties),
     )
+    # Some pods (libwebp, SDWebImage) still declare iOS 9, which current Xcode rejects.
+    installer.pods_project.targets.each do |pod_target|
+      pod_target.build_configurations.each do |build_configuration|
+        declared = build_configuration.build_settings['IPHONEOS_DEPLOYMENT_TARGET']
+        next if declared.nil? || Gem::Version.new(declared) >= Gem::Version.new('15.1')
+        build_configuration.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.1'
+      end
+    end
   end
 
   # MLX comes from Swift packages and needs iOS 17, so it is its own framework target.
