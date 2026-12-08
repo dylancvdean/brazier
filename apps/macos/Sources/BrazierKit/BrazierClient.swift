@@ -276,6 +276,7 @@ public struct BrazierClient: Sendable {
     }
 
     public struct Toolchain: Decodable, Sendable {
+        public struct OS: Decodable, Sendable { public let family: String }
         public struct Tool: Decodable, Identifiable, Sendable {
             public let id: String
             public let label: String
@@ -283,6 +284,8 @@ public struct BrazierClient: Sendable {
             public let install_hint: String?
         }
         public let tools: [Tool]
+        public let os: OS
+        public var canInstallPrerequisites: Bool { os.family == "macos" && tools.contains { !$0.available } }
     }
 
     public func hardware() async throws -> Hardware { try await request("/api/v1/hardware") }

@@ -63,7 +63,7 @@ struct WelcomeView: View {
                                     if !tool.available, let hint = tool.install_hint { Text(hint).foregroundStyle(.secondary) }
                                 }
                             }
-                            if toolchain.tools.contains(where: { !$0.available }) {
+                            if toolchain.canInstallPrerequisites {
                                 Button("Install Host Prerequisites") {
                                     perform { self.toolchain = try await $0.toolchain(needs, install: true) }
                                 }

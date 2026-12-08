@@ -3,6 +3,17 @@ import XCTest
 @testable import BrazierKit
 
 final class BrazierKitTests: XCTestCase {
+    func testAutomaticPrerequisiteInstallDependsOnHostOS() throws {
+        for family in ["macos", "linux", "windows"] {
+            let wire = """
+            {"os":{"family":"\(family)"},"tools":[{"id":"uv","label":"uv","available":false,"install_hint":"Install uv"}]}
+            """
+            let status = try JSONDecoder().decode(BrazierClient.Toolchain.self, from: Data(wire.utf8))
+            XCTAssertEqual(status.canInstallPrerequisites, family == "macos")
+            XCTAssertEqual(status.tools.first?.install_hint, "Install uv")
+        }
+    }
+
     func testRecommendedBundleVariantOverridesCatalogDefault() throws {
         let wire = #"""
         {"id":"image","key":"image","components":[
