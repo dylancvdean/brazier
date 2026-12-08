@@ -42,6 +42,22 @@ Engines always run as separate processes. A crash, leak, or hang stays in the
 engine's process and cannot take down the daemon. That is the main reason not
 to have in-process plugins (dylibs or WASM).
 
+### Packaging a model-specific executable
+
+A recipe can launch any executable supported by the host. An HTTP server or
+BEP worker that already implements a supported operation can be the entry
+point directly. For a one-shot CLI, Python API, or proprietary wire format,
+the recipe author ships a small adapter as the entry point. Brazier supervises
+that adapter. The user installs both pieces in one plan.
+
+For example, a transcription adapter receives a BEP request with a staged
+audio path, invokes the CLI with the exact model and input paths as separate
+arguments, checks its exit status, translates the transcript into BEP events,
+and emits a terminal event. It must propagate cancellation to the CLI, keep
+descendants in the supervised process group, and send diagnostic output to
+stderr. The adapter and its dependencies are versioned and pinned alongside
+the executable. The daemon never guesses what arbitrary stdout means.
+
 ### Manifest
 
 ```json
@@ -98,6 +114,22 @@ to have in-process plugins (dylibs or WASM).
 }
 ```
 
+A store recipe has its own publisher-qualified `id`, which is the engine id
+used for installation, settings, pins, and routing. Independent recipes for
+the same upstream executable use distinct ids and can coexist. One recipe
+can contain several named platform variants under that id. The single-target
+form above is shorthand for one default variant.
+
+Each variant declares host constraints (OS, architecture, accelerator and,
+where relevant, device generation, driver/runtime ranges and memory), its
+install artifacts and dependency lock, and any launch overrides. The daemon
+checks the host before downloading, selects the first compatible variant in
+author-declared order, and includes the selected variant and resolved hashes
+in the review plan. A missing required probe yields an explanation and an
+unverified status. An incompatible target is ineligible. Browse can explain
+either result. For Python, pin transitive distributions and hashes per
+variant. For source builds, pin source revisions and fetched build inputs.
+
 The fields:
 
 - **`id`**: `{publisher}.{name}`, lowercase `[a-z0-9-]` in each part. The
@@ -108,8 +140,7 @@ The fields:
 - **`kinds`**: any of `chat`, `embeddings`, `image`, `video`,
   `transcription`, `streaming-transcription`, `speech`. Realtime full-duplex
   voice stays built-in for now.
-- **`platforms`**: where the engine can be installed. Manage hides an engine
-  on a platform it doesn't list, and its models are not offered there.
+- **`platforms`**: where the engine can be installed. Manage offers compatible variants and explains why other variants are unavailable.
 - **`install.method`**:
   - `prebuilt`: a per-platform archive URL with its sha256.
   - `python`: a managed Python environment with pinned requirements, as
@@ -126,12 +157,15 @@ The fields:
   - Declared settings, as `{settings.<name>}`.
   - `{settings.extra_args...}` expands a reviewed list of extra arguments, as
     vLLM's extra arguments do today.
-  - The daemon always binds the engine to loopback and always picks the port.
+  - For HTTP the daemon selects a port and requires the entry point to bind to loopback.
 - **`protocol`**: see [Protocols](#protocols).
 - **`models.match`**: rules that let the engine claim models in the shared
   model library or the Hugging Face catalog. A rule matches on file globs and
   on `config.json` keys such as `architectures`, `model_type`, or
-  `quantization_config.quant_method`. A rule can also say `"format": "exl3"`.
+  `quantization_config.quant_method`. A rule can also say `"format": "exl3"`. For a tuned executable that only
+  supports particular weights, allow an exact repository id and revision or
+  verified local artifact digest. A matching architecture alone is insufficient
+  when the recipe requires a particular checkpoint.
 - **`capabilities`**: uses the `ModelCapabilities` shape from
   `brazier-protocol`. It is a ceiling, not a promise. See
   [Capabilities](#capabilities).
@@ -152,7 +186,7 @@ the first `/` always separates the engine from the model. This follows
 knows the built-in prefixes and the `ext:` namespace, so adding an engine never
 changes routing code. A model in the shared library that more than one engine
 claims has one id per engine, and the model picker groups them as "run with …".
-The default engine is chosen in this order: the user's pin for that model, then
+First filter by requested operation, required capabilities, model match and compatible host variant. Among eligible engines the default order is: the user's pin for that model, then
 the built-in engine, then the first installed engine in alphabetical order.
 
 ### Protocols
@@ -161,7 +195,7 @@ the built-in engine, then the first installed engine in alphabetical order.
 
 | Type | Used for | Daemon client |
 |---|---|---|
-| `openai-chat` | chat, embeddings | the existing streaming chat client (llama.cpp/vLLM/remote path) |
+| `openai-chat` | chat, embeddings | streaming chat for chat requests, a separate embeddings request and vector decoder for embeddings |
 | `openai-images` | image | `/v1/images/generations`, results fed into the Generate pipeline |
 | `openai-audio` | transcription, speech | `/v1/audio/transcriptions`, `/v1/audio/speech` |
 | `bep` | anything else | Brazier Engine Protocol, below |
@@ -194,6 +228,13 @@ runtime with only a Python API.
   refuses an engine that speaks a newer major version and ignores fields it
   doesn't know.
 
+Each advertised operation needs a defined request, input and result type,
+cancellation semantics and an end-to-end test. Include distinct speech and
+video generation requests. Streaming transcription needs audio chunks,
+end-of-input, partial and final transcripts, and bounded buffering. Enable
+each operation in the catalog only after its daemon and client paths pass.
+Full-duplex voice remains a separate future protocol extension.
+
 Small SDKs (`brazier-engine` for Python, a `brazier-engine` crate for Rust)
 implement the framing, so wrapping a custom pipeline is about one handler
 function per request kind.
@@ -206,7 +247,7 @@ do:
 - **Start**: reserve a loopback port, start the process in its own process
   group, and poll health until ready or until `ready_timeout_secs` passes.
   BEP engines are ready when they send `hello`.
-- **Logs**: stdout and stderr go to `<data-dir>/logs/engines/{id}.log`,
+- **Logs**: diagnostic output (stderr only for BEP) goes to `<data-dir>/logs/engines/{id}.log`,
   rotated, and are included in support bundles.
 - **Residency**: the engine participates in `ModelResidency` like any local
   engine. JIT loading, idle unload, and "one heavy model at a time" apply.
@@ -231,7 +272,7 @@ daemon takes the intersection with what it can observe:
 - the model's own config: modalities, context length, chat template tool
   support
 
-That intersection is what clients see in `ModelDescriptor.capabilities`.
+Publish supported operations on each model descriptor so pickers can select chat, embeddings, image, video, transcription or speech directly. That intersection is what clients see in `ModelDescriptor.capabilities`.
 Requests that need a capability the model lacks fail before inference, as they
 do today. `computer_use` is never self-declared. It needs the conformance
 suite's computer-use check to have passed for that engine and model family.
@@ -275,7 +316,13 @@ daemon.
   requested secrets, and the trust warning. This is the same review the
   build-plan flow uses for source builds.
 - **Upgrades** install side by side and switch `current` when the engine is
-  idle. The previous version is kept for one-click rollback until the next
+  idle and a staged smoke inference passes for the selected model and
+  operation. Run the candidate under supervision before switching the pointer
+  atomically. Failure leaves the previous version selected and restartable.
+  On first install, distinguish installed from verified ready until the first
+  operation-specific smoke test passes, and surface actionable failures. If
+  no model is selected yet, defer verification until one is chosen.
+  The previous version is kept for one-click rollback until the next
   upgrade.
 - **Removal** deletes the engine directory and its settings. Models in the
   shared library stay. The `ext:` ids that pointed at it disappear from the
@@ -284,7 +331,7 @@ daemon.
 ### Community index
 
 The index is a separate repository (working name `dylancvdean/brazier-engines`).
-It holds one reviewed manifest per engine and a generated `index.json`.
+It holds one reviewed manifest per recipe id and a generated `index.json`.
 
 - **Entries**: each entry pins the manifest's sha256 and, for every install
   artifact, its URL and sha256 or a git revision.
@@ -313,14 +360,13 @@ isolation.
 - **Install warnings**: every install shows that the engine runs native code
   with full access to the user's account. The wording is stronger for
   unlisted sources (URL, git, local) than for index entries.
-- **Daemon credentials**: engines get none, beyond the secrets the user
-  approved at install. Their environment is built from scratch rather than
-  inherited, and they never see the daemon's API keys, remote connection keys,
-  or pairing material.
-- **Network exposure**: engines bind to loopback on a port the daemon
-  chooses, and only the daemon talks to them. Clients never reach an engine
-  directly, so authentication, remote access, and CORS stay the daemon's
-  responsibility.
+- **Daemon credentials** — Brazier constructs a clean environment and passes
+  only explicitly approved secrets. Install steps, wrappers, and engines can
+  read files and use network resources accessible to the user's account.
+  Install review discloses this access for listed and unlisted recipes.
+- **Network exposure** — Brazier supplies a loopback endpoint for HTTP engines
+  and routes client requests through the daemon. An unsandboxed executable
+  can open additional listeners or outbound connections.
 - **Pinning**: a hash or revision mismatch at install or upgrade aborts the
   operation.
 
@@ -346,9 +392,10 @@ with their trust badge, health, and logs, and has a Browse view of the index.
 Both render the install-plan review and the settings schema generically. The
 model picker and model library show which engine serves each model.
 
-**Mobile and remote clients** need no changes. Extension models appear in the
-model list with their `engine` field and capabilities, and chat, agent, and
-voice route through the daemon as they do for built-ins.
+**All clients** select models by descriptor operations and capabilities.
+Migrate prefix-based chat, Generate, Voice and settings selectors, including
+Electron and mobile. Keep legacy prefix inference only for older daemons
+that omit operation metadata. Cover extension ids in each relevant picker.
 
 ## Developer tooling and testing
 
@@ -369,7 +416,10 @@ voice route through the daemon as they do for built-ins.
   Each claimed capability also has a check: tool-call round trip, image input,
   reasoning separation, transcription, image output, and computer use. The
   output is a JSON report that index entries can include as "qualified on" with
-  hardware notes.
+  hardware notes. Show “tested on” only for a real report identifying the
+  recipe version, variant, executable digest, model revision or digest,
+  operation and hardware/runtime configuration. Keep a host constraint match
+  and a mock CI pass distinct from this evidence.
 - **Mock engine**: an in-repo mock under the brazier-runtime test fixtures
   speaks both `openai-chat` and `bep` with scripted, deterministic responses.
   Runtime tests use it to cover:
@@ -400,16 +450,12 @@ voice route through the daemon as they do for built-ins.
 
 | Phase | Scope | Done when |
 |---|---|---|
-| 0. Registry | Replace `engine_for_model_id` and the `Runtime` match arms with an `EngineRegistry` of adapters, with built-ins as adapters | No behavior change; existing tests pass; adding an engine touches no routing code |
-| 1. Process engines | Manifest v1, `openai-chat`, `prebuilt`/`python`/`external` installs, `ext:` ids, lifecycle, logs, mock engine, `engine validate`/`run` | An engine such as SGLang or TabbyAPI installs from a local folder and chats, including tools, from Electron and Native |
-| 2. Product surface | Engines API, Manage UI in Electron and Native, install-plan review, settings schema rendering, `models.match` in library and catalog, capability probing | A user installs an engine from a URL, configures it, and picks its models without editing files |
-| 3. Index | `brazier-engines` repo, signing, CI validation, Browse view, update notices | Listed engines install with one confirmation, and tampered entries are refused |
-| 4. BEP and kinds | BEP, Python and Rust SDKs, `openai-images`/`openai-audio`, image, transcription, speech, and embeddings kinds, `engine conformance`, `docs/engines.md` | A Python BEP engine generates images in Generate, and a transcription engine works in Voice |
-| 5. Built-ins | Move built-ins to manifests where they add nothing special (likely vLLM, mlx-vlm, whisper.cpp), and move their settings into schemas | Fewer engine-specific `RuntimeSettings` fields and recipes |
-
-Phase 1 alone covers most of the current wave of tuned engines, because most of
-them ship an OpenAI-compatible server: SGLang, TabbyAPI/ExLlamaV3, MLC LLM,
-ik_llama.cpp, KTransformers, llamafile, LMDeploy, and TensorRT-LLM's server.
+| 0. Registry seam | Register existing built-in dispatch behind a registry and preserve existing model ids | Existing callers and tests pass. Built-ins can migrate individually |
+| 1. End-to-end proof | One external chat server and one model-specific transcription CLI with a packaged BEP wrapper. Implement the necessary install, operation metadata, Voice and chat picker, supervision and smoke-test paths | On clean supported hosts, select a model, approve a recipe, then chat or transcribe in the existing UI without entering paths or flags. Unsupported hosts get a reason before download. Cancellation stops the CLI. A failed upgrade preserves the working install |
+| 2. Product surface | Generalize install variants, model matching, settings and Manage in Electron and Native. Migrate operation selectors across clients. Ship real conformance for the first two operations | Independent recipes for one upstream engine coexist. A model pin selects an eligible recipe. Authors can reproduce qualification results |
+| 3. Index | Signed index, submission review, Browse, qualification display and updates | Listed compatible recipes install with one confirmation. Tampered artifacts are refused. A real qualification report identifies the tested configuration |
+| 4. Remaining operations | Complete BEP SDKs, HTTP image/audio adapters, embeddings, image, video, speech and streaming transcription contracts and authoring guides | Each enabled operation passes a real model test through its normal consumer, including cancellation and the expected output type |
+| 5. Built-ins | Move suitable built-ins and settings to manifests incrementally | Existing tools, model ids, saved settings and workflows continue to work |
 
 ## Not planned
 
