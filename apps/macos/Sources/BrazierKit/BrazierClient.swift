@@ -326,10 +326,21 @@ public struct BrazierClient: Sendable {
         return result.modes
     }
 
-    public func upload(_ bytes: Data, name: String, mimeType: String) async throws -> Blob {
-        try await request("/api/v1/blobs", method: "POST", body: .object([
+    public func upload(_ bytes: Data, name: String, mimeType: String, draft: UUID? = nil) async throws -> Blob {
+        try await request("/api/v1/blobs", method: "POST",
+                          body: Self.blobUploadBody(bytes, name: name, mimeType: mimeType, draft: draft))
+    }
+
+    static func blobUploadBody(_ bytes: Data, name: String, mimeType: String, draft: UUID?) -> JSONValue {
+        var body: [String: JSONValue] = [
             "filename": .string(name), "mime_type": .string(mimeType), "data_base64": .string(bytes.base64EncodedString())
-        ]))
+        ]
+        if let draft { body["draft_id"] = .string(draft.uuidString) }
+        return .object(body)
+    }
+
+    public func releaseBlobDraft(_ draft: UUID) async throws {
+        try await data("/api/v1/blobs/drafts/\(draft.uuidString)", method: "DELETE")
     }
 
     public func blob(_ hash: String) async throws -> Data {

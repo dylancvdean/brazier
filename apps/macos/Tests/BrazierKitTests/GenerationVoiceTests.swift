@@ -3,6 +3,15 @@ import XCTest
 @testable import BrazierKit
 
 final class GenerationVoiceTests: XCTestCase {
+    func testBlobUploadUsesAnOptionalDraftLease() {
+        let draft = UUID()
+        let bytes = Data("ref".utf8)
+        let leased = BrazierClient.blobUploadBody(bytes, name: "ref.wav", mimeType: "audio/wav", draft: draft)
+        XCTAssertEqual(leased["draft_id"], .string(draft.uuidString))
+        XCTAssertEqual(leased["data_base64"], .string("cmVm"))
+        XCTAssertNil(BrazierClient.blobUploadBody(bytes, name: "ref.wav", mimeType: "audio/wav", draft: nil)["draft_id"])
+    }
+
     func testInstalledVideoModelDecodesConditioningWithoutCatalog() throws {
         let model = try decode(Model.self, #"{"id":"sdcpp-video:model","conditioning":"first_last_frame"}"#)
         XCTAssertEqual(model.conditioning, "first_last_frame")

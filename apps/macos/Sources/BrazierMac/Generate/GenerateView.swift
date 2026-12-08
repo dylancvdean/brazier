@@ -27,8 +27,16 @@ struct GenerateView: View {
     @State private var deleting: GenerationEntry?
     @State private var error: String?
     @State private var loading = true
-    @State private var input: [Input: [Blob]] = [:]
-    @State private var soundtracks: [String: Blob] = [:]
+    @State private var input: [Input: [Reference]] = [:]
+    @State private var soundtracks: [String: Reference] = [:]
+    @State private var draftEpoch = UUID()
+
+    private struct Reference: Identifiable {
+        let blob: Blob
+        let lease: UUID
+        var id: String { blob.id }
+        var name: String { blob.name }
+    }
 
     private struct Output: Identifiable {
         let id: String
@@ -118,6 +126,7 @@ struct GenerateView: View {
             applyDefaults()
         }
         .onChange(of: model) { applyDefaults() }
+        .onDisappear { discardReferences() }
         .task { await load() }
         .task {
             while !Task.isCancelled {
@@ -146,6 +155,7 @@ struct GenerateView: View {
             }.padding([.top, .horizontal], 12)
             List(history.filter { $0.modality == modality }) { entry in
                 Button {
+                    discardReferences()
                     selected = entry.id
                     prompt = entry.prompt
                     negative = entry.negativePrompt
@@ -277,11 +287,18 @@ struct GenerateView: View {
         VStack(alignment: .leading, spacing: 5) {
             Button(kind.rawValue, systemImage: "paperclip") {
                 Task {
-                    if let file = await pick(type: kind.type), canAddReference(kind) {
-                        if kind.isFrame { input[kind] = [file] }
-                        else if !(input[kind] ?? []).contains(where: { $0.id == file.id }) {
-                            input[kind, default: []].append(file)
-                        }
+                    guard let file = await pick(type: kind.type) else { return }
+                    guard canAddReference(kind) else {
+                        release([file])
+                        return
+                    }
+                    if kind.isFrame {
+                        release(input[kind] ?? [])
+                        input[kind] = [file]
+                    } else if !(input[kind] ?? []).contains(where: { $0.id == file.id }) {
+                        input[kind, default: []].append(file)
+                    } else {
+                        release([file])
                     }
                 }
             }.disabled(!canAddReference(kind))
@@ -291,22 +308,25 @@ struct GenerateView: View {
                     if kind == .videos {
                         Button(soundtracks[file.id]?.name ?? "Add Soundtrack…") {
                             Task {
-                                if let audio = await pick(type: .audio),
-                                   input[.videos]?.contains(where: { $0.id == file.id }) == true,
-                                   canAddReference(.audio, replacingSoundtrackFor: file.id) {
-                                    soundtracks[file.id] = audio
+                                guard let audio = await pick(type: .audio) else { return }
+                                guard input[.videos]?.contains(where: { $0.lease == file.lease }) == true,
+                                      canAddReference(.audio, replacingSoundtrackFor: file.id) else {
+                                    release([audio])
+                                    return
                                 }
+                                if let old = soundtracks.updateValue(audio, forKey: file.id) { release([old]) }
                             }
                         }.disabled(!canAddReference(.audio, replacingSoundtrackFor: file.id))
                         if soundtracks[file.id] != nil {
                             Button("Remove soundtrack", systemImage: "speaker.slash") {
-                                soundtracks[file.id] = nil
+                                if let old = soundtracks.removeValue(forKey: file.id) { release([old]) }
                             }.labelStyle(.iconOnly)
                         }
                     }
                     Button("Remove \(file.name)", systemImage: "xmark") {
                         input[kind]?.removeAll { $0.id == file.id }
-                        soundtracks[file.id] = nil
+                        release([file])
+                        if kind == .videos, let old = soundtracks.removeValue(forKey: file.id) { release([old]) }
                     }.labelStyle(.iconOnly)
                 }.font(.caption)
             }
@@ -353,8 +373,7 @@ struct GenerateView: View {
     }
 
     private func applyDefaults() {
-        input = [:]
-        soundtracks = [:]
+        discardReferences()
         let integrated = hardware?["amd_apu"] == .bool(true) || hardware?["intel_igpu"] == .bool(true)
         let target = runtime?["target"]?.string == "auto" ? hardware?["recommended_target"]?.string : runtime?["target"]?.string
         values.apply(profile: profiles[model], catalog: bundle?.defaults, modality: modality,
@@ -383,8 +402,7 @@ struct GenerateView: View {
     private func reset(clearPrompts: Bool = true) {
         selected = nil
         gallery = []
-        input = [:]
-        soundtracks = [:]
+        discardReferences()
         if clearPrompts { prompt = ""; negative = "" }
     }
 
@@ -431,12 +449,27 @@ struct GenerateView: View {
         }
     }
 
-    private func pick(type: UTType) async -> Blob? {
+    private func discardReferences() {
+        draftEpoch = UUID()
+        let references = input.values.flatMap { $0 } + Array(soundtracks.values)
+        input = [:]
+        soundtracks = [:]
+        release(references)
+    }
+
+    private func release(_ references: [Reference]) {
+        let client = client
+        for reference in references {
+            Task { try? await client.releaseBlobDraft(reference.lease) }
+        }
+    }
+
+    private func pick(type: UTType) async -> Reference? {
+        let epoch = draftEpoch
+        let lease = UUID()
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [type]
-        guard await panel.begin() == .OK, let url = panel.url else { return nil }
-        let expectedModel = model
-        let expectedModality = modality
+        guard await panel.begin() == .OK, let url = panel.url, epoch == draftEpoch else { return nil }
         do {
             let bytes = try await Task.detached {
                 let limit = 50 * 1024 * 1024
@@ -448,10 +481,17 @@ struct GenerateView: View {
                 return data
             }.value
             let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-            let blob = try await client.upload(bytes, name: url.lastPathComponent, mimeType: mime)
-            return expectedModel == model && expectedModality == modality ? blob : nil
+            guard epoch == draftEpoch else { return nil }
+            let blob = try await client.upload(bytes, name: url.lastPathComponent, mimeType: mime, draft: lease)
+            let reference = Reference(blob: blob, lease: lease)
+            guard epoch == draftEpoch else {
+                release([reference])
+                return nil
+            }
+            return reference
         } catch {
-            self.error = error.localizedDescription
+            try? await client.releaseBlobDraft(lease)
+            if epoch == draftEpoch { self.error = error.localizedDescription }
             return nil
         }
     }
