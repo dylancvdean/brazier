@@ -23,6 +23,9 @@ enum Surface: String, CaseIterable, Identifiable {
 final class AppStore {
     var surface: Surface = .chat
     var query = ""
+    var sidebarRevision = 0
+    var searchRevision = 0
+    var modelPickerRevision = 0
     var conversations: [Conversation] = []
     var selection: String?
     var messages: [Message] = []
@@ -51,6 +54,7 @@ final class AppStore {
     @ObservationIgnored private var generation: Task<Void, Never>?
     @ObservationIgnored private var selectionRevision = 0
     @ObservationIgnored private var unsavedBlobs: Set<String> = []
+    @ObservationIgnored private var draftBeforeEdit: String?
 
     init(daemon: LocalDaemon) {
         self.daemon = daemon
@@ -59,6 +63,8 @@ final class AppStore {
     }
 
     var path: [Message] { MessageGraph(messages).path(to: leaf) }
+    var selectedConversation: Conversation?
+    var selecting = false
 
     func report(_ error: Error) {
         if !(error is CancellationError) { issue = error.localizedDescription }
@@ -89,15 +95,26 @@ final class AppStore {
         } catch { report(error) }
     }
 
-    func saveRemote(name: String, address: String, key: String?, pin: String?, identity: String? = nil) async throws {
+    func saveRemote(name: String, address: String, key: String?, pin: String?, identity: String? = nil,
+                    replacing previous: ConnectionProfile? = nil) async throws {
         let origin = try ConnectionProfile.remoteOrigin(address)
-        let client = BrazierClient(origin: origin, apiKey: key, certificateSha256: pin)
-        let host = try await client.info(expectedIdentity: identity)
-        let entry = ConnectionProfile(name: name.isEmpty ? host.daemon.display_name : name, origin: origin,
+        let sameOrigin = previous?.origin == origin
+        let storedKey = try previous.flatMap { try connections.key(id: $0.id) }
+        if !sameOrigin, key == nil, storedKey != nil {
+            throw BrazierError.response("Enter the API key again when changing the host address.")
+        }
+        let credential = key ?? (sameOrigin ? storedKey : nil)
+        let client = BrazierClient(origin: origin, apiKey: credential, certificateSha256: pin)
+        let host = try await client.info(expectedIdentity: identity ?? previous?.instanceID)
+        let entry = ConnectionProfile(id: previous?.id ?? UUID().uuidString,
+                                      name: name.isEmpty ? host.daemon.display_name : name, origin: origin,
                                       certificateSha256: pin, instanceID: host.daemon.instance_id)
         if let key, !key.isEmpty { try connections.saveKey(key, id: entry.id) }
-        try connections.write(Array(profiles.dropFirst()) + [entry])
-        profiles.append(entry)
+        var updated = profiles
+        if let index = updated.firstIndex(where: { $0.id == entry.id }) { updated[index] = entry }
+        else { updated.append(entry) }
+        try connections.write(Array(updated.dropFirst()))
+        profiles = updated
         await connect(to: entry)
     }
 
@@ -113,6 +130,14 @@ final class AppStore {
             profiles = remaining
             connections.deleteKey(id: entry.id)
         } catch { report(error) }
+    }
+
+    func openModelPicker() {
+        surface = .chat
+        Task { @MainActor in
+            await Task.yield()
+            modelPickerRevision += 1
+        }
     }
 
     func refresh() async {
@@ -134,16 +159,20 @@ final class AppStore {
 
     func refreshModels() async {
         guard let client else { return }
+        let profileID = profile.id
         do {
-            models = try await client.models().filter {
+            let updated = try await client.models().filter {
                 $0.capabilities?.output_modalities.contains("text") ?? true
             }
+            guard profileID == profile.id else { return }
+            models = updated
             if !models.contains(where: { $0.id == model }) { model = models.first?.id ?? "" }
         } catch { report(error) }
     }
 
     func refreshDownloads() async {
-        guard let client, let updated = try? await client.downloads() else { return }
+        let profileID = profile.id
+        guard let client, let updated = try? await client.downloads(), profileID == profile.id else { return }
         let installed = updated.contains { job in
             job.status == "completed" && !downloads.contains { $0.id == job.id && $0.status == "completed" }
         }
@@ -156,6 +185,8 @@ final class AppStore {
         leaf = nil
         messages = []
         selection = nil
+        selectedConversation = nil
+        selecting = false
         draft = ""
         attachments = []
         let hashes = unsavedBlobs
@@ -164,6 +195,7 @@ final class AppStore {
             Task { for hash in hashes { try? await client.discardBlob(hash) } }
         }
         editing = nil
+        draftBeforeEdit = nil
     }
 
     func newChat(privateMode: Bool = false) {
@@ -191,7 +223,10 @@ final class AppStore {
         if conversation.id != selection { clearChat() }
         surface = .chat
         selection = conversation.id
+        selectedConversation = conversation
+        selecting = true
         let revision = selectionRevision
+        defer { if revision == selectionRevision { selecting = false } }
         do {
             let found = try await client.messages(in: conversation.id)
             guard selection == conversation.id, revision == selectionRevision else { return }
@@ -206,6 +241,7 @@ final class AppStore {
         do {
             try await client?.rename(conversation.id, title: title)
             await reloadConversations()
+            if selection == conversation.id { selectedConversation = conversations.first { $0.id == conversation.id } ?? selectedConversation }
         } catch { report(error) }
     }
 
@@ -222,6 +258,18 @@ final class AppStore {
         leaf = MessageGraph(messages).latestDescendant(of: message.id)
     }
 
+    func startEdit(_ message: Message) {
+        if editing == nil { draftBeforeEdit = draft }
+        editing = message
+        draft = message.content.text
+    }
+
+    func cancelEdit() {
+        editing = nil
+        draft = draftBeforeEdit ?? ""
+        draftBeforeEdit = nil
+    }
+
     func attach(_ url: URL) async {
         guard !busy, let client else { return }
         let revision = selectionRevision
@@ -234,14 +282,25 @@ final class AppStore {
                 guard size <= 20 * 1024 * 1024 else { throw BrazierError.response("Choose an attachment smaller than 20 MB.") }
                 return (try Data(contentsOf: url), url.lastPathComponent)
             }.value
-            let blob = try await client.upload(bytes, name: name, mimeType: mime)
-            guard revision == selectionRevision else {
-                if blob.created == true { try? await client.discardBlob(blob.sha256) }
-                return
-            }
-            if !attachments.contains(where: { $0.id == blob.id }) { attachments.append(blob) }
-            if blob.created == true { unsavedBlobs.insert(blob.sha256) }
+            try await attach(bytes, name: name, mime: mime, client: client, revision: revision)
         } catch { report(error) }
+    }
+
+    func pasteImage(_ bytes: Data) async {
+        guard !busy, let client else { return }
+        do { try await attach(bytes, name: "Clipboard.png", mime: "image/png", client: client, revision: selectionRevision) }
+        catch { report(error) }
+    }
+
+    private func attach(_ bytes: Data, name: String, mime: String, client: BrazierClient, revision: Int) async throws {
+        guard bytes.count <= 20 * 1024 * 1024 else { throw BrazierError.response("Choose an attachment smaller than 20 MB.") }
+        let blob = try await client.upload(bytes, name: name, mimeType: mime)
+        guard revision == selectionRevision else {
+            if blob.created == true { try? await client.discardBlob(blob.sha256) }
+            return
+        }
+        if !attachments.contains(where: { $0.id == blob.id }) { attachments.append(blob) }
+        if blob.created == true { unsavedBlobs.insert(blob.sha256) }
     }
 
     func detach(_ blob: Blob) {
@@ -253,21 +312,23 @@ final class AppStore {
 
     func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !busy, !model.isEmpty, client != nil, !text.isEmpty || !attachments.isEmpty else { return }
+        guard !busy, !selecting, !connecting, !model.isEmpty, client != nil,
+              !text.isEmpty || !attachments.isEmpty || editing?.attachments.isEmpty == false else { return }
         let files = attachments
         let edited = editing
         let parts = (text.isEmpty ? [] : [JSONValue.object(["type": .string("text"), "text": .string(text)])])
-            + (files.isEmpty ? (edited?.content.elements.filter { $0["type"]?.string != "text" } ?? []) : files.map(\.part))
+            + (edited?.content.elements.filter { $0["type"]?.string != "text" } ?? []) + files.map(\.part)
         let node = Message(parent: edited == nil ? leaf : edited?.parent_id, role: "user",
                            content: parts.isEmpty || (parts.count == 1 && parts.first?["type"]?.string == "text") ? .string(text) : .array(parts))
         draft = ""
         attachments = []
         editing = nil
+        draftBeforeEdit = nil
         beginReply(to: node, persistPrompt: true)
     }
 
     func regenerate(_ message: Message) {
-        guard let parent = MessageGraph(messages).path(to: message.parent_id).last(where: { $0.role == "user" }) else { return }
+        guard let parent = message.role == "user" ? message : MessageGraph(messages).prompt(for: message) else { return }
         beginReply(to: parent, persistPrompt: false)
     }
 
@@ -294,7 +355,9 @@ final class AppStore {
                     if !incognito {
                         if selection == nil {
                             let title = String(prompt.content.text.prefix(72)).trimmingCharacters(in: .whitespacesAndNewlines)
-                            selection = try await client.createConversation(title: title.isEmpty ? "New conversation" : title).id
+                            let created = try await client.createConversation(title: title.isEmpty ? "New conversation" : title)
+                            selection = created.id
+                            selectedConversation = created
                         }
                         if let selection { user = try await client.append(prompt, to: selection) }
                         for attachment in prompt.attachments {

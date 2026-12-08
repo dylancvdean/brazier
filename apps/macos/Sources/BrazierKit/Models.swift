@@ -86,10 +86,14 @@ public struct Message: Codable, Identifiable, Equatable, Sendable {
 public struct MessageGraph: Sendable {
     public let messages: [Message]
     private let byID: [String: Message]
+    private let children: [String: [Message]]
 
     public init(_ messages: [Message]) {
         self.messages = messages
         byID = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        children = Dictionary(grouping: messages.filter { $0.parent_id != nil && $0.status != "superseded" }) {
+            $0.parent_id ?? ""
+        }
     }
 
     public func path(to id: String?) -> [Message] {
@@ -104,13 +108,44 @@ public struct MessageGraph: Sendable {
     }
 
     public func siblings(of message: Message) -> [Message] {
-        messages.filter {
-            $0.parent_id == message.parent_id && $0.role == message.role && $0.status != "superseded"
+        if let parent = message.parent_id { return children[parent] ?? [] }
+        return messages.filter {
+            $0.parent_id == nil && $0.role == message.role && $0.status != "superseded"
         }
     }
 
+    public func turnRoot(of message: Message) -> Message {
+        guard message.role != "user" else { return message }
+        var current = message
+        var visited: Set<String> = [message.id]
+        while let id = current.parent_id, let parent = byID[id], visited.insert(id).inserted {
+            if parent.role == "user", !isHostMediaContext(parent) { break }
+            current = parent
+        }
+        return current
+    }
+
+    public func isHostMediaContext(_ message: Message) -> Bool {
+        guard message.role == "user", let previous = message.parent_id, byID[previous]?.role == "tool",
+              message.content.elements.contains(where: { $0["type"] == .string("brazier_blob") }),
+              let first = message.content.elements.first, first["type"] == .string("text"),
+              let raw = first["text"]?.string else { return false }
+        let marker = "[Automatic note from Brazier, not written by the user] "
+        let notice = raw.hasPrefix(marker) ? String(raw.dropFirst(marker.count)) : raw
+        return ["The requested media was generated", "The requested document pages were rendered",
+                "Screenshot after the computer action"].contains { notice.hasPrefix($0) }
+    }
+
+    public func prompt(for message: Message) -> Message? {
+        guard let id = turnRoot(of: message).parent_id, let parent = byID[id], parent.role == "user" else { return nil }
+        return parent
+    }
+
     public func latestDescendant(of id: String) -> String {
-        messages.last { path(to: $0.id).contains { $0.id == id } && $0.status != "superseded" }?.id ?? id
+        var current = id
+        var visited: Set<String> = [id]
+        while let next = children[current]?.last, visited.insert(next.id).inserted { current = next.id }
+        return current
     }
 }
 

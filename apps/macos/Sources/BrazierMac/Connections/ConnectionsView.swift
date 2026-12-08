@@ -13,6 +13,8 @@ struct ConnectionsView: View {
     @State private var invite: PairingInvite?
     @State private var working = false
     @State private var error: String?
+    @State private var editing: ConnectionProfile?
+    @State private var tab = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -33,6 +35,14 @@ struct ConnectionsView: View {
                         perform { await store.connect(to: profile); error = store.issue }
                     }
                     if profile.origin != nil {
+                        Button("Edit") {
+                            editing = profile
+                            name = profile.name
+                            address = profile.origin?.absoluteString ?? ""
+                            pin = profile.certificateSha256 ?? ""
+                            key = ""
+                            tab = 0
+                        }
                         Button("Forget", role: .destructive) {
                             perform { await store.removeRemote(profile); error = store.issue }
                         }
@@ -40,25 +50,24 @@ struct ConnectionsView: View {
                 }
             }
             Divider()
-            TabView {
+            TabView(selection: $tab) {
                 Form {
                     TextField("Name", text: $name, prompt: Text("Host’s name"))
                     TextField("HTTPS origin", text: $address, prompt: Text("https://host.example:7614"))
-                    SecureField("API key", text: $key)
+                    SecureField("API key", text: $key, prompt: editing == nil ? nil : Text("Leave blank to keep the stored key"))
                     TextField("Certificate SHA-256", text: $pin, prompt: Text("Optional for a self-signed certificate"))
-                    Button("Verify and Save") {
+                    Button(editing == nil ? "Verify and Save" : "Save Changes") {
                         perform {
-                            let fingerprint = pin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                            guard fingerprint.isEmpty || fingerprint.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil
-                            else { throw BrazierError.response("Enter a 64-character SHA-256 certificate fingerprint.") }
                             try await store.saveRemote(name: name, address: address, key: key.isEmpty ? nil : key,
-                                                       pin: fingerprint.isEmpty ? nil : fingerprint)
-                            key = ""
+                                                       pin: ConnectionProfile.certificatePin(pin), replacing: editing)
+                            resetProfileForm()
                         }
                     }
                     .disabled(address.isEmpty)
+                    if editing != nil { Button("Cancel Edit", action: resetProfileForm) }
                 }
                 .tabItem { Label("Add Host", systemImage: "plus") }
+                .tag(0)
                 Form {
                     if let preview, let invite {
                         Text(preview.daemon.display_name).font(.headline)
@@ -99,6 +108,7 @@ struct ConnectionsView: View {
                     }
                 }
                 .tabItem { Label("Pair", systemImage: "link") }
+                .tag(1)
             }
             .formStyle(.grouped)
             .frame(height: 240)
@@ -108,6 +118,14 @@ struct ConnectionsView: View {
         .disabled(working || store.busy)
         .padding(20)
         .frame(width: 530)
+    }
+
+    private func resetProfileForm() {
+        editing = nil
+        name = ""
+        address = ""
+        pin = ""
+        key = ""
     }
 
     private func perform(_ action: @escaping () async throws -> Void) {

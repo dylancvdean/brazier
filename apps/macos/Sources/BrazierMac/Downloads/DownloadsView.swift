@@ -66,14 +66,25 @@ struct DownloadsView: View {
                 Spacer()
                 Text(job.status.capitalized).foregroundStyle(.secondary)
             }
-            if let progress = job.progress { ProgressView(value: progress) }
+            if let progress = job.progress {
+                ProgressView(value: progress)
+                if let written = job.bytes_downloaded, let total = job.total_bytes {
+                    Text("\(ByteCountFormatter.string(fromByteCount: written, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if let error = job.error { Text(error).font(.caption).foregroundStyle(.orange) }
             HStack {
                 Spacer()
-                if ["queued", "running", "downloading"].contains(job.status) {
+                if ["pending", "queued", "running", "downloading"].contains(job.status) {
                     action("Pause", .pause, job)
                     action("Cancel", .cancel, job)
                 } else {
+                    if job.status == "completed",
+                       let model = store.models.first(where: { $0.id.split(separator: "/").last?.split(separator: ":").last == Substring(job.filename) }) {
+                        Button("Use Model") { store.model = model.id; store.surface = .chat; dismiss() }
+                            .disabled(store.busy)
+                    }
                     if ["paused", "failed", "cancelled"].contains(job.status) { action("Resume", .resume, job) }
                     action("Dismiss", .dismiss, job)
                 }

@@ -26,6 +26,54 @@ final class BrazierKitTests: XCTestCase {
         XCTAssertEqual(graph.latestDescendant(of: "old"), "follow")
     }
 
+    func testTurnRootAndTipFollowTheLatestDirectChildRatherThanAnOlderSubtree() {
+        func node(_ id: String, _ parent: String?, _ role: String) -> Message {
+            Message(id: id, parent: parent, role: role, content: .string(id))
+        }
+        let nodes = [node("prompt", nil, "user"), node("call", "prompt", "assistant"),
+                     node("tool", "call", "tool"), node("answer", "tool", "assistant"),
+                     node("retry", "prompt", "assistant"), node("older-followup", "answer", "user")]
+        let graph = MessageGraph(nodes)
+        XCTAssertEqual(graph.turnRoot(of: nodes[3]).id, "call")
+        XCTAssertEqual(graph.prompt(for: nodes[3])?.id, "prompt")
+        XCTAssertEqual(graph.siblings(of: graph.turnRoot(of: nodes[3])).map(\.id), ["call", "retry"])
+        XCTAssertEqual(graph.latestDescendant(of: "prompt"), "retry")
+        XCTAssertEqual(graph.latestDescendant(of: "call"), "older-followup")
+    }
+
+    func testServerEventsHandleBOMAndMixedLineEndingsWithoutDispatchingTruncatedData() {
+        var parser = ServerEvents()
+        let wire = "\u{FEFF}data: α\r\ndata: 🐈\r\n\r\n: heartbeat\rdata:[DONE]\r\rdata: truncated"
+        XCTAssertEqual(wire.utf8.compactMap { parser.consume($0) }, ["α\n🐈", "[DONE]"])
+    }
+
+    func testHostMediaNoteIsPartOfTheAssistantBranch() {
+        let prompt = Message(id: "prompt", parent: nil, role: "user", content: .string("Render a page"))
+        let call = Message(id: "call", parent: prompt.id, role: "assistant", content: .string(""))
+        let result = Message(id: "result", parent: call.id, role: "tool", content: .string("Done"))
+        let note = Message(id: "note", parent: result.id, role: "user", content: .array([
+            .object(["type": .string("text"), "text": .string("The requested document pages were rendered.")]),
+            .object(["type": .string("brazier_blob"), "brazier_blob": .object(["sha256": .string("image")])])
+        ]))
+        let answer = Message(id: "answer", parent: note.id, role: "assistant", content: .string("Here’s the page."))
+        let graph = MessageGraph([prompt, call, result, note, answer])
+        XCTAssertTrue(graph.isHostMediaContext(note))
+        XCTAssertEqual(graph.turnRoot(of: answer).id, call.id)
+        XCTAssertEqual(graph.prompt(for: answer)?.id, prompt.id)
+    }
+
+    func testCertificatePinBindsExactLeafToTheConfiguredHTTPSHostAndPort() throws {
+        let leaf = Data("abc".utf8)
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let pin = try XCTUnwrap(ConnectionProfile.certificatePin(" \(hash.uppercased())\n"))
+        let trust = ConnectionTrust(origin: try ConnectionProfile.remoteOrigin("https://[::1]:7614"), fingerprint: pin)
+        XCTAssertTrue(trust.matches(host: "::1", port: 7614, leafDER: leaf, fingerprint: pin))
+        XCTAssertFalse(trust.matches(host: "host.test", port: 7614, leafDER: leaf, fingerprint: pin))
+        XCTAssertFalse(trust.matches(host: "::1", port: 443, leafDER: leaf, fingerprint: pin))
+        XCTAssertFalse(trust.matches(host: "::1", port: 7614, leafDER: Data(), fingerprint: pin))
+        XCTAssertThrowsError(try ConnectionProfile.certificatePin(String(repeating: "g", count: 64)))
+    }
+
     func testProfilesRequireAnExplicitHTTPSOrigin() throws {
         XCTAssertEqual(try ConnectionProfile.remoteOrigin(" https://host.test:7614/ ").absoluteString, "https://host.test:7614")
         for rejected in ["http://host.test", "https://a@host.test", "https://host.test/api", "https://host.test/?q=1"] {

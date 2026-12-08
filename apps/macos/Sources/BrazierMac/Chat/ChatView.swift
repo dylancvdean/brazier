@@ -7,6 +7,7 @@ struct ChatView: View {
     @Bindable var store: AppStore
     let openDownloads: () -> Void
     @State private var importing = false
+    @State private var choosingModel = false
     @FocusState private var composerFocused: Bool
 
     var body: some View {
@@ -42,6 +43,13 @@ struct ChatView: View {
             case .failure(let error): store.report(error)
             }
         }
+        .dropDestination(for: URL.self) { urls, _ in
+            let files = urls.filter(\.isFileURL)
+            guard !files.isEmpty, !store.busy, store.client != nil else { return false }
+            Task { for file in files { await store.attach(file) } }
+            return true
+        }
+        .onChange(of: store.modelPickerRevision) { if !store.busy && !store.models.isEmpty { choosingModel = true } }
     }
 
     private var emptyChat: some View {
@@ -63,20 +71,24 @@ struct ChatView: View {
     }
 
     private var transcript: some View {
-        ScrollViewReader { proxy in
+        let graph = MessageGraph(store.messages)
+        let path = store.path
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
-                    ForEach(store.path.filter { ["user", "assistant"].contains($0.role) }) { item in
-                        message(item)
+                    ForEach(path.filter { ["assistant", "user"].contains($0.role) }) { item in
+                        if graph.isHostMediaContext(item) {
+                            attachmentViews(item)
+                        } else {
+                            message(item, graph: graph, canRetry: path.last?.id == item.id)
+                        }
                     }
                     if store.busy {
                         VStack(alignment: .leading, spacing: 9) {
                             Label("Brazier", systemImage: "sparkle")
                                 .font(.headline).foregroundStyle(Color.accentColor)
                             if !store.reasoning.isEmpty {
-                                DisclosureGroup("Reasoning") {
-                                    MessageContentView(text: store.reasoning)
-                                }
+                                ReasoningView(text: store.reasoning, streaming: true)
                                 .foregroundStyle(.secondary)
                             }
                             if !store.partial.isEmpty {
@@ -100,15 +112,16 @@ struct ChatView: View {
         }
     }
 
-    private func message(_ item: Message) -> some View {
-        let siblings = MessageGraph(store.messages).siblings(of: item)
-        let index = siblings.firstIndex(where: { $0.id == item.id }) ?? 0
+    private func message(_ item: Message, graph: MessageGraph, canRetry: Bool) -> some View {
+        let root = graph.turnRoot(of: item)
+        let siblings = graph.siblings(of: root)
+        let index = siblings.firstIndex(where: { $0.id == root.id })
         return VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Label(item.role == "user" ? "You" : "Brazier", systemImage: item.role == "user" ? "person.crop.circle" : "sparkle")
                     .font(.headline)
                 Spacer()
-                if siblings.count > 1 {
+                if let index, siblings.count > 1 {
                     Button { store.follow(siblings[index - 1]) } label: { Image(systemName: "chevron.left") }
                         .disabled(index == 0 || store.busy)
                         .help("Previous branch")
@@ -124,12 +137,16 @@ struct ChatView: View {
                 .help("Copy")
                 if item.role == "user" {
                     Button {
-                        store.editing = item
-                        store.draft = item.content.text
+                        store.startEdit(item)
                         composerFocused = true
                     } label: { Image(systemName: "pencil") }
                     .disabled(store.busy)
                     .help("Edit as a new branch")
+                    if canRetry {
+                        Button { store.regenerate(item) } label: { Image(systemName: "arrow.clockwise") }
+                            .disabled(store.busy || store.model.isEmpty)
+                            .help("Ask again")
+                    }
                 } else {
                     Button { store.regenerate(item) } label: { Image(systemName: "arrow.clockwise") }
                         .disabled(store.busy || store.model.isEmpty)
@@ -138,19 +155,23 @@ struct ChatView: View {
             }
             .buttonStyle(.borderless)
             if let reasoning = item.reasoning, !reasoning.isEmpty {
-                DisclosureGroup("Reasoning") { MessageContentView(text: reasoning) }
+                ReasoningView(text: reasoning)
                     .foregroundStyle(.secondary)
             }
             MessageContentView(text: item.content.text)
-            ForEach(Array(item.attachments.enumerated()), id: \.offset) { _, file in
-                if let hash = file["sha256"]?.string, let client = store.client {
-                    AttachmentView(hash: hash, name: file["name"]?.string ?? hash,
-                                   image: file["mime_type"]?.string?.hasPrefix("image/") == true, client: client)
-                }
-            }
+            attachmentViews(item)
         }
         .padding(item.role == "user" ? 14 : 0)
         .background(item.role == "user" ? Color.secondary.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func attachmentViews(_ item: Message) -> some View {
+        ForEach(Array(item.attachments.enumerated()), id: \.offset) { _, file in
+            if let hash = file["sha256"]?.string, let client = store.client {
+                AttachmentView(hash: hash, name: file["name"]?.string ?? hash,
+                               image: file["mime_type"]?.string?.hasPrefix("image/") == true, client: client)
+            }
+        }
     }
 
     private var composer: some View {
@@ -159,7 +180,7 @@ struct ChatView: View {
                 HStack {
                     Label("Editing as a new branch", systemImage: "pencil")
                     Spacer()
-                    Button("Cancel Edit") { store.editing = nil; store.draft = "" }
+                    Button("Cancel Edit", action: store.cancelEdit)
                 }.font(.callout)
             }
             if !store.attachments.isEmpty {
@@ -182,21 +203,39 @@ struct ChatView: View {
                     .scrollContentBackground(.hidden)
                     .focused($composerFocused)
                     .frame(minHeight: 53, maxHeight: 98)
+                    .onKeyPress(keys: [.return]) { press in
+                        guard press.modifiers.isEmpty else { return .ignored }
+                        store.send()
+                        return .handled
+                    }
                 if store.draft.isEmpty {
                     Text("Message Brazier…").foregroundStyle(.tertiary)
                         .padding(.leading, 5).padding(.top, 2).allowsHitTesting(false)
                 }
             }
             HStack(spacing: 12) {
-                Button { importing = true } label: { Image(systemName: "paperclip") }
-                    .help("Attach files").disabled(store.busy || store.client == nil)
+                Menu {
+                    Button("Choose Files…") { importing = true }
+                    Button("Paste Image") {
+                        guard let image = NSImage(pasteboard: .general),
+                              let tiff = image.tiffRepresentation,
+                              let bytes = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { return }
+                        Task { await store.pasteImage(bytes) }
+                    }
+                } label: { Image(systemName: "paperclip") }
+                .menuIndicator(.hidden)
+                .help("Attach files").disabled(store.busy || store.client == nil)
                 if store.models.isEmpty {
                     Button("No Model Selected", action: openDownloads)
                 } else {
-                    Picker("Model", selection: $store.model) {
-                        ForEach(store.models) { model in Text(model.id).tag(model.id) }
+                    Button {
+                        choosingModel.toggle()
+                    } label: {
+                        Label(store.model, systemImage: "chevron.up.chevron.down").lineLimit(1)
                     }
-                    .labelsHidden()
+                    .popover(isPresented: $choosingModel) {
+                        ChatModelPicker(store: store) { choosingModel = false }
+                    }
                     .frame(maxWidth: 280)
                     .disabled(store.busy)
                 }
@@ -213,8 +252,9 @@ struct ChatView: View {
                     Button("Send", systemImage: "arrow.up", action: store.send)
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(store.client == nil || store.model.isEmpty ||
-                                  (store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.attachments.isEmpty))
+                        .disabled(store.client == nil || store.connecting || store.selecting || store.model.isEmpty ||
+                                  (store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                                   store.attachments.isEmpty && store.editing?.attachments.isEmpty != false))
                 }
             }
         }
@@ -223,6 +263,53 @@ struct ChatView: View {
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary))
         .frame(maxWidth: 740)
         .padding(.horizontal, 22).padding(.bottom, 18).padding(.top, 8)
+    }
+}
+
+private struct ChatModelPicker: View {
+    let store: AppStore
+    let dismiss: () -> Void
+    @State private var query = ""
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            TextField("Search models", text: $query).textFieldStyle(.roundedBorder)
+            List(store.models.filter { query.isEmpty || $0.id.localizedCaseInsensitiveContains(query) ||
+                $0.engine?.localizedCaseInsensitiveContains(query) == true }) { model in
+                Button {
+                    store.model = model.id
+                    dismiss()
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(model.id)
+                            if let engine = model.engine { Text(engine).font(.caption).foregroundStyle(.secondary) }
+                        }
+                        Spacer()
+                        if store.model == model.id { Image(systemName: "checkmark") }
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }.listStyle(.plain)
+        }.padding(12).frame(width: 390, height: 250)
+    }
+}
+
+private struct ReasoningView: View {
+    let text: String
+    var streaming = false
+    @State private var expanded: Bool?
+
+    var body: some View {
+        DisclosureGroup(isExpanded: Binding(get: { expanded ?? streaming }, set: { expanded = $0 })) {
+            MessageContentView(text: text)
+        } label: {
+            VStack(alignment: .leading) {
+                Text(streaming ? "Thinking…" : "Reasoning")
+                if !(expanded ?? streaming) {
+                    Text(text).lineLimit(1).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 }
 

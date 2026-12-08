@@ -43,6 +43,14 @@ public struct ConnectionProfile: Codable, Identifiable, Equatable, Sendable {
         guard let url = parts.url else { throw BrazierError.invalidOrigin }
         return url
     }
+
+    public static func certificatePin(_ input: String) throws -> String? {
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !value.isEmpty else { return nil }
+        guard value.utf8.count == 64, value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+        else { throw BrazierError.response("Enter a 64-character SHA-256 certificate fingerprint.") }
+        return value
+    }
 }
 
 public struct PairingInvite: Decodable, Sendable {
@@ -102,15 +110,22 @@ final class ConnectionTrust: NSObject, URLSessionTaskDelegate, @unchecked Sendab
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        guard origin.scheme == "https", challenge.protectionSpace.host.lowercased() == origin.host?.lowercased(),
-              challenge.protectionSpace.port == (origin.port ?? 443),
-              let trust = challenge.protectionSpace.serverTrust,
+        guard let trust = challenge.protectionSpace.serverTrust,
               let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first,
-              Self.fingerprint(SecCertificateCopyData(leaf) as Data) == fingerprint else {
+              matches(host: challenge.protectionSpace.host, port: challenge.protectionSpace.port,
+                      leafDER: SecCertificateCopyData(leaf) as Data, fingerprint: fingerprint) else {
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
         }
         completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+
+    func matches(host: String, port: Int, leafDER: Data, fingerprint: String) -> Bool {
+        func normalized(_ host: String) -> String {
+            host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        }
+        return origin.scheme == "https" && origin.host.map(normalized) == normalized(host)
+            && port == (origin.port ?? 443) && Self.fingerprint(leafDER) == fingerprint.lowercased()
     }
 
     static func fingerprint(_ der: Data) -> String {

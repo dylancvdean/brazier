@@ -64,6 +64,14 @@ struct WorkspaceCommands: Commands {
                 .disabled(store == nil)
         }
         CommandMenu("Workspace") {
+            Button("Find Conversations") { store?.searchRevision += 1 }.keyboardShortcut("f")
+            Button("Toggle Sidebar") { store?.sidebarRevision += 1 }.keyboardShortcut("b")
+            Button("Choose Model…") {
+                store?.openModelPicker()
+            }.keyboardShortcut("m", modifiers: [.command, .shift])
+            Button("Toggle Incognito") {
+                if let store { store.newChat(privateMode: !store.incognito) }
+            }.keyboardShortcut("i", modifiers: [.command, .shift])
             Button("Command Palette…") { showingPalette = true }.keyboardShortcut("k")
             Button("Connections…") { showingConnections = true }.keyboardShortcut(",", modifiers: .command)
             Button("Downloads…") { showingDownloads = true }.keyboardShortcut("j")

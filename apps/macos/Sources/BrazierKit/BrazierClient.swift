@@ -90,6 +90,15 @@ public struct BrazierClient: Sendable {
         try await data("/api/v1/conversations/\(id)", method: "DELETE")
     }
 
+    public func exportConversation(_ id: String) async throws -> Data {
+        try await data("/api/v1/conversations/\(id)/export")
+    }
+
+    public func importConversation(_ bundle: Data) async throws -> Conversation {
+        let payload = try JSONDecoder().decode(JSONValue.self, from: bundle)
+        return try await request("/api/v1/conversations/import", method: "POST", body: payload)
+    }
+
     public func messages(in conversation: String) async throws -> [Message] {
         let response: List<Message> = try await request("/api/v1/conversations/\(conversation)/messages")
         return response.data
@@ -122,6 +131,45 @@ public struct BrazierClient: Sendable {
         try await data("/api/v1/models/download/queue", method: "POST", body: .object([
             "repo_id": .string(repo), "filename": .string(file), "revision": .string("main"), "engine": .string("llama.cpp")
         ]))
+    }
+
+    public struct ChatRecommendation: Decodable, Sendable {
+        public let id: String
+        public let label: String
+        public let summary: String?
+        public let bytes: UInt64?
+        public let unresolved: String?
+        let repo_id: String
+        let files: [String]?
+        let companion_files: [String]?
+        let runtime_build: JSONValue?
+
+        public var canInstall: Bool { unresolved == nil && files?.isEmpty == false }
+    }
+
+    public func recommendChatModel() async throws -> ChatRecommendation? {
+        struct Categories: Decodable { let text: ChatRecommendation? }
+        struct Recommendations: Decodable { let categories: Categories }
+        let response: Recommendations = try await request("/api/v1/recommendations")
+        return response.categories.text
+    }
+
+    public func installChatModel(_ recommendation: ChatRecommendation) async throws {
+        guard recommendation.canInstall, let files = recommendation.files else { return }
+        var body: [String: JSONValue] = [
+            "recommendation_id": .string(recommendation.id),
+            "categories": .array([.string("text")]),
+            "required_bytes": .number(Double(recommendation.bytes ?? 0)),
+            "works": .array((files + (recommendation.companion_files ?? [])).map { file in
+                .object(["kind": .string("gguf"), "repo_id": .string(recommendation.repo_id),
+                         "filename": .string(file), "revision": .string("main"), "engine": .string("llama.cpp")])
+            })
+        ]
+        if case .object(var build) = recommendation.runtime_build {
+            build["name"] = build.removeValue(forKey: "label")
+            body["build"] = .object(build)
+        }
+        try await data("/api/v1/recommendations/setups", method: "POST", body: .object(body))
     }
 
     public func upload(_ bytes: Data, name: String, mimeType: String) async throws -> Blob {
@@ -210,14 +258,9 @@ public struct BrazierClient: Sendable {
                         try check(response, payload)
                     }
                     var parser = ServerEvents()
-                    var line: [UInt8] = []
                     let decoder = JSONDecoder()
                     for try await byte in bytes {
-                        if byte != 10 { line.append(byte); continue }
-                        if line.last == 13 { line.removeLast() }
-                        let frame = parser.consume(String(decoding: line, as: UTF8.self))
-                        line.removeAll(keepingCapacity: true)
-                        guard let frame else { continue }
+                        guard let frame = parser.consume(byte), !frame.isEmpty else { continue }
                         if frame == "[DONE]" { stream.finish(); return }
                         let chunk = try decoder.decode(Chunk.self, from: Data(frame.utf8))
                         if let error = chunk.error { throw BrazierError.response(error.message) }
