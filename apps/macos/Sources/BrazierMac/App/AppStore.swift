@@ -1,4 +1,5 @@
 import BrazierKit
+import Combine
 import Foundation
 import Observation
 import UniformTypeIdentifiers
@@ -23,6 +24,7 @@ enum Surface: String, CaseIterable, Identifiable {
 @MainActor @Observable
 final class AppStore {
     var surface: Surface = .chat
+    let workspaceWillClose = PassthroughSubject<Void, Never>()
     var query = ""
     var sidebarRevision = 0
     var searchRevision = 0

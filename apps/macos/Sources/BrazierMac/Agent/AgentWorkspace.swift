@@ -62,16 +62,19 @@ private struct AgentWorkspaceContent: View {
     private var activeActivity: AgentRunActivity? { run.flatMap { activity[$0.key] } }
 
     var body: some View {
-        HSplitView {
-            sidebar.frame(minWidth: 150, idealWidth: 185, maxWidth: 260)
-            VStack(spacing: 0) {
-                header
-                Divider()
-                transcript
-                Divider()
-                composer
+        GeometryReader { geometry in
+            if geometry.size.width >= 690 {
+                HSplitView {
+                    sidebar.frame(minWidth: 165, idealWidth: 185, maxWidth: 260)
+                    detail.frame(minWidth: 420, maxWidth: .infinity)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    compactSessions
+                    Divider()
+                    detail
+                }
             }
-            .frame(minWidth: 380, maxWidth: .infinity)
         }
         .task {
             await refreshSessions()
@@ -116,15 +119,49 @@ private struct AgentWorkspaceContent: View {
         let revision: Int
     }
 
+    private var detail: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            transcript
+            Divider()
+            composer
+        }
+    }
+
+    private var compactSessions: some View {
+        HStack {
+            newSession
+            Menu("Sessions") {
+                if sessions.isEmpty { Text("No sessions") }
+                ForEach(sessions) { session in
+                    Button {
+                        select(session)
+                    } label: {
+                        if selected?.id == session.id {
+                            Label(session.title, systemImage: "checkmark")
+                        } else {
+                            Text(session.title)
+                        }
+                    }
+                }
+            }
+            .fixedSize()
+            .disabled(updating)
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+
+    private var newSession: some View {
+        Button("New Agent Session", systemImage: "square.and.pencil") { select(nil) }
+            .disabled(updating)
+    }
+
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Button {
-                select(nil)
-            } label: {
-                Label("New Agent Session", systemImage: "square.and.pencil")
-            }
-            .padding([.top, .horizontal], 10)
-            .disabled(updating)
+            newSession.padding([.top, .horizontal], 10)
             List {
                 Section("Sessions") {
                     ForEach(sessions) { session in
@@ -194,12 +231,15 @@ private struct AgentWorkspaceContent: View {
                     }
                     .fixedSize()
                 }
-                HStack {
-                    TextField("Workspace path on \(store.profile.name) (optional)", text: $workspace)
-                    if store.profile.id == ConnectionProfile.local.id {
-                        Button("Choose…") { chooseWorkspace = true }
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        workspacePath.frame(minWidth: 230)
+                        workspaceActions
                     }
-                    Toggle("Git worktree", isOn: $worktree).fixedSize().disabled(workspace.isEmpty)
+                    VStack(alignment: .leading) {
+                        workspacePath
+                        workspaceActions
+                    }
                 }
             }
             HStack {
@@ -231,11 +271,26 @@ private struct AgentWorkspaceContent: View {
                 Picker("Inference", selection: $inferenceConnection) {
                     Text("Use session model host").tag("")
                     ForEach(inferenceConnections) { Text($0.label).tag($0.id) }
-                }.fixedSize().disabled(blocked || updating)
+                }.disabled(blocked || updating)
                 Text("Tools and approvals stay on \(store.profile.name).").font(.caption).foregroundStyle(.secondary)
             }
         }
         .padding(14)
+    }
+
+    private var workspacePath: some View {
+        TextField("Workspace path on \(store.profile.name) (optional)", text: $workspace)
+            .help("Workspace path on \(store.profile.name) (optional)")
+    }
+
+    private var workspaceActions: some View {
+        HStack {
+            if store.profile.id == ConnectionProfile.local.id {
+                Button("Choose…") { chooseWorkspace = true }
+            }
+            Toggle("Git worktree", isOn: $worktree).disabled(workspace.isEmpty)
+        }
+        .fixedSize()
     }
 
     @State private var showTools = false
@@ -277,7 +332,8 @@ private struct AgentWorkspaceContent: View {
                         VStack(alignment: .leading) {
                             Text(name)
                             if let description = entry["description"]?.string {
-                                Text(description).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                Text(description).font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                     }

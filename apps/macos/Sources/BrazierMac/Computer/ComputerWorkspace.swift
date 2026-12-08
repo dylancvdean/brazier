@@ -58,23 +58,25 @@ private struct ComputerWorkspaceContent: View {
     }
 
     var body: some View {
-        HSplitView {
-            sidebar.frame(minWidth: 150, idealWidth: 177, maxWidth: 235)
-            VStack(spacing: 0) {
-                header
-                Divider()
-                if activeTarget == .desktop && !desktopReady { permissionBanner }
-                viewport
-                Divider()
-                history
-                Divider()
-                composer
-            }.frame(minWidth: 420, maxWidth: .infinity)
+        GeometryReader { geometry in
+            if geometry.size.width >= 690 {
+                HSplitView {
+                    sidebar.frame(minWidth: 190, idealWidth: 205, maxWidth: 235)
+                    detail.frame(minWidth: 440, maxWidth: .infinity)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    compactSessions
+                    Divider()
+                    detail
+                }
+            }
         }
         .task { await reload() }
         .task(id: selected?.id) { await loadHistory(selected?.id) }
         .task(id: PreviewIdentity(session: selected?.id, idle: !busy)) { await livePreview() }
         .onDisappear { interrupt() }
+        .onReceive(store.workspaceWillClose) { interrupt() }
         .confirmationDialog("Allow this session to control this Mac?", isPresented: $showConsent,
                             titleVisibility: .visible) {
             Button("Allow Desktop Control") { consent?(); consent = nil }
@@ -92,10 +94,52 @@ private struct ComputerWorkspaceContent: View {
         let idle: Bool
     }
 
+    private var detail: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            if activeTarget == .desktop && !desktopReady { permissionBanner }
+            viewport
+            Divider()
+            history
+            Divider()
+            composer
+        }
+    }
+
+    private var compactSessions: some View {
+        HStack {
+            newSession
+            Menu("Sessions") {
+                if sessions.isEmpty { Text("No sessions") }
+                ForEach(sessions) { session in
+                    Button {
+                        select(session)
+                    } label: {
+                        if selected?.id == session.id {
+                            Label(session.title, systemImage: "checkmark")
+                        } else {
+                            Text(session.title)
+                        }
+                    }
+                }
+            }
+            .fixedSize()
+            .disabled(busy)
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private var newSession: some View {
+        Button("New Computer Session", systemImage: "square.and.pencil") { select(nil) }
+            .disabled(busy)
+    }
+
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Button("New Computer Session", systemImage: "square.and.pencil") { select(nil) }
-                .padding([.top, .horizontal], 10).disabled(busy)
+            newSession.padding([.top, .horizontal], 10)
             List {
                 Section("Sessions") {
                     ForEach(sessions) { session in
@@ -557,6 +601,7 @@ private struct ComputerWorkspaceContent: View {
     }
 
     private func interrupt() {
+        turn?.cancel()
         if busy { stop() }
     }
 
