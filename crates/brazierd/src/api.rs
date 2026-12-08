@@ -12347,7 +12347,22 @@ mod tests {
 
     #[tokio::test]
     async fn split_agent_run_sends_the_session_model_to_inference_but_reads_files_locally() {
+        exercise_split_agent_run(0).await;
+    }
+
+    #[tokio::test]
+    async fn split_agent_run_compacts_and_retries_after_an_inference_overflow() {
+        exercise_split_agent_run(1).await;
+    }
+
+    #[tokio::test]
+    async fn split_agent_run_fails_if_the_retried_request_still_overflows() {
+        exercise_split_agent_run(2).await;
+    }
+
+    async fn exercise_split_agent_run(overflow_rounds: usize) {
         use crate::agent_types::AppendAgentMessage;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
@@ -12355,12 +12370,23 @@ mod tests {
         let state = test_state(dir.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let generation_attempts = Arc::new(AtomicUsize::new(0));
+        let upstream_attempts = generation_attempts.clone();
         let mock = tokio::spawn(async move {
             let app = Router::new().route(
                 "/v1/chat/completions",
-                post(|Json(request): Json<Value>| async move {
+                post(move |Json(request): Json<Value>| {
+                    let upstream_attempts = upstream_attempts.clone();
+                    async move {
                     assert_eq!(request["model"], "gguf:upstream");
-                    let delta = if let Some(tool) = request["messages"]
+                    let chunk = if request["max_tokens"] == 600 {
+                        json!({"choices":[{"index":0,"delta":{"content":"Earlier conversation"},"finish_reason":"stop"}]})
+                    } else if upstream_attempts.fetch_add(1, Ordering::Relaxed) < overflow_rounds {
+                        json!({
+                            "choices":[{"index":0,"delta":{},"finish_reason":"error"}],
+                            "error":{"message":"Maximum context length exceeded"}
+                        })
+                    } else if let Some(tool) = request["messages"]
                         .as_array()
                         .unwrap()
                         .iter()
@@ -12372,24 +12398,18 @@ mod tests {
                                 .unwrap()
                                 .contains("Execution host only")
                         );
-                        json!({"content":"Read locally"})
+                        json!({"choices":[{"index":0,"delta":{"content":"Read locally"},"finish_reason":"stop"}]})
                     } else {
-                        json!({"tool_calls":[{
+                        json!({"choices":[{"index":0,"finish_reason":"tool_calls","delta":{"tool_calls":[{
                             "index":0,"id":"read-local","type":"function",
                             "function":{"name":"read","arguments":"{\"path\":\"here.txt\"}"}
-                        }]})
+                        }]}}]})
                     };
-                    let reason = if delta.get("tool_calls").is_some() {
-                        "tool_calls"
-                    } else {
-                        "stop"
-                    };
-                    let chunk =
-                        json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
                     (
                         [(header::CONTENT_TYPE, "text/event-stream")],
-                        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                        format!("data: {{\"prompt_progress\":{{\"total\":100,\"processed\":100}}}}\n\ndata: {chunk}\n\ndata: [DONE]\n\n"),
                     )
+                    }
                 }),
             );
             axum::serve(listener, app).await.unwrap();
@@ -12473,9 +12493,30 @@ mod tests {
         .await
         .unwrap();
         let events = std::str::from_utf8(&events).unwrap();
-        assert!(events.contains("event: tool-completed"), "{events}");
-        assert!(events.contains("event: run-completed"), "{events}");
-        assert!(!events.contains("event: compacted"), "{events}");
+        assert_eq!(
+            generation_attempts.load(Ordering::Relaxed),
+            if overflow_rounds == 2 {
+                2
+            } else {
+                overflow_rounds + 2
+            }
+        );
+        assert_eq!(
+            events.matches("event: compacted").count(),
+            usize::from(overflow_rounds > 0),
+            "{events}"
+        );
+        if overflow_rounds < 2 {
+            assert!(events.contains("event: tool-completed"), "{events}");
+            assert!(events.contains("event: run-completed"), "{events}");
+        } else {
+            assert!(events.contains("event: run-failed"), "{events}");
+            assert!(
+                events.contains("Maximum context length exceeded"),
+                "{events}"
+            );
+            assert!(!events.contains("event: run-completed"), "{events}");
+        }
         assert_eq!(
             state.db.agent_session(id).await.unwrap().model,
             "gguf:upstream"

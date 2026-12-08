@@ -1080,17 +1080,17 @@ impl Runner<'_> {
             while let Some(item) = tokens.recv().await {
                 let item = match item {
                     Ok(item) => item,
-                    Err(error)
+                    Err(error) if compaction::context_overflow(&error.to_string()) => {
                         if !overflow_retried
                             && self.live_text.is_empty()
                             && self.live_reasoning.is_empty()
-                            && compaction::context_overflow(&error.to_string()) =>
-                    {
-                        drop(tokens);
-                        overflow_retried = true;
-                        already_compacted = true;
-                        if self.compact(&transcript, true, false).await? {
-                            continue 'turn;
+                        {
+                            drop(tokens);
+                            overflow_retried = true;
+                            already_compacted = true;
+                            if self.compact(&transcript, true, false).await? {
+                                continue 'turn;
+                            }
                         }
                         return Err(ApiError::engine_failure(error));
                     }
