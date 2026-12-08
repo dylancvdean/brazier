@@ -53,6 +53,8 @@ export type HostIdentity = {
   name: string
   role: 'admin' | 'member'
   agent_allowed: boolean
+  /** Absent on a host from before the setting existed. */
+  remote_computer_use?: boolean
 }
 
 /**
@@ -75,6 +77,37 @@ export function remoteIdentityNote(
   return user.role === 'admin'
     ? `You are the owner of ${profile.name}.`
     : `You are ${user.name} on ${profile.name}. Your chats, memories and files there are private to you; models and settings are shared.`
+}
+
+/**
+ * The two machines Computer mode can act on while a remote serves the model.
+ * Acting on the remote needs its owner to allow remote computer use for you.
+ */
+export function computerExecutionChoices(
+  profile: ActiveConnectionProfile,
+  user: HostIdentity | undefined,
+  localAvailable: boolean,
+  /** Connected with the host's own key rather than as a paired device. */
+  owner = false
+): AgentExecutionChoice[] {
+  if (profile.kind !== 'remote') return []
+  return [
+    {
+      mode: 'host',
+      label: profile.name,
+      detail: `Controls a browser or the screen on ${profile.hostLabel}.`,
+      disabledReason:
+        !owner && user?.remote_computer_use === false
+          ? `Remote computer use is off for you on ${profile.name}. Its owner can turn it on under Users.`
+          : null
+    },
+    {
+      mode: 'local',
+      label: 'This computer',
+      detail: `Controls a browser or the screen here. ${profile.name} only serves the model.`,
+      disabledReason: localAvailable ? null : 'Computer use isn’t available on Windows yet.'
+    }
+  ]
 }
 
 export type AgentExecutionChoice = {

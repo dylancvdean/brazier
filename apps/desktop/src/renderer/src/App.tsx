@@ -204,6 +204,7 @@ import {
 import type { Attachment, ContentPart, Conversation, Message, Role } from './types'
 import { ConnectionProfileContext, LOCAL_CONNECTION_PROFILE } from './connectionProfile'
 import { LocationPills } from './components/LocationPills'
+import { onComputerExecutionChanged } from './computerExecution'
 import {
   DaemonOfflineError,
   daemonAvailability,
@@ -808,6 +809,9 @@ export function App(): React.JSX.Element {
   const interruptNextSubmitRef = useRef(false)
   const composerFormRef = useRef<HTMLFormElement>(null)
   const [computerComposer, setComputerComposer] = useState<AgentComposerControls | null>(null)
+  // Computer sessions belong to one machine, so moving Computer mode starts it afresh.
+  const [computerExecution, setComputerExecution] = useState(0)
+  useEffect(() => onComputerExecutionChanged(() => setComputerExecution((count) => count + 1)), [])
   const [agentSidebar, setAgentSidebar] = useState<AgentSidebarControls | null>(null)
   const [computerSidebar, setComputerSidebar] = useState<ComputerSidebarControls | null>(null)
   const profileId = connectionProfile?.id ?? initialProfileId
@@ -3778,9 +3782,11 @@ export function App(): React.JSX.Element {
             daemonStatus={daemonStatus}
             problem={connectionProblem}
             agentMode={appMode === 'agent'}
+            computerMode={appMode === 'computer'}
             busy={busy || coordinatorWorking || Boolean(shellComposer?.running)}
         discards={incognito && messages.length > 0 ? 'the incognito chat' : null}
             scopes={daemonClient?.scopes}
+            owner={daemonClient?.owner}
             user={daemonUser}
             onReconnect={() => void reconnectDaemon()}
             onManage={() => openManage('connections')}
@@ -4001,6 +4007,7 @@ export function App(): React.JSX.Element {
         {appMode === 'computer' ? (
           <ErrorBoundary label="Computer Use workspace" resetKey={profileId}>
           <ComputerMode
+            key={computerExecution}
             modelId={computerModel}
             models={computerModels}
             onComposerChange={setComputerComposer}

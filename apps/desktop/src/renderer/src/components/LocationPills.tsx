@@ -1,4 +1,14 @@
-import { Bot, Check, ChevronDown, Cpu, LoaderCircle, RefreshCw, Server, Settings2 } from 'lucide-react'
+import {
+  Bot,
+  Check,
+  ChevronDown,
+  Cpu,
+  LoaderCircle,
+  Monitor,
+  RefreshCw,
+  Server,
+  Settings2
+} from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   connectionProfileStatus,
@@ -9,6 +19,7 @@ import {
 } from '../api'
 import {
   agentExecutionChoices,
+  computerExecutionChoices,
   connectionStatusAdvice,
   connectionStatusLabel,
   remoteIdentityNote,
@@ -17,6 +28,12 @@ import {
   type HostIdentity,
   type ProbeState
 } from '../connectionLocation'
+import {
+  computerExecutionMode,
+  localComputerAvailable,
+  onComputerExecutionChanged,
+  setComputerExecutionMode
+} from '../computerExecution'
 import { inferenceLocationLabel, type ActiveConnectionProfile } from '../connectionProfile'
 
 type Props = {
@@ -25,6 +42,10 @@ type Props = {
   /** Why the selected daemon is unavailable, when the app knows. */
   problem: string | null
   agentMode: boolean
+  /** Computer mode is showing; on a remote it gets its own device pill. */
+  computerMode?: boolean
+  /** This app holds the host's own key; the host does not limit its computer use. */
+  owner?: boolean
   /** A response is streaming; moving it mid-turn would discard it. */
   busy: boolean
   /** Unsaved work a switch would throw away, e.g. "the incognito chat". */
@@ -68,13 +89,19 @@ function useDismiss(open: boolean, close: () => void): React.RefObject<HTMLDivEl
  */
 export function LocationPills(props: Props): React.JSX.Element {
   const { profile, daemonStatus, onError } = props
-  const [open, setOpen] = useState<'inference' | 'agent' | null>(null)
+  const [open, setOpen] = useState<'inference' | 'agent' | 'computer' | null>(null)
   const [profiles, setProfiles] = useState<ConnectionProfile[]>([])
   const [probes, setProbes] = useState<Record<string, ProbeState>>({})
   const [switching, setSwitching] = useState<string | null>(null)
   const close = useCallback(() => setOpen(null), [])
   const inferenceRef = useDismiss(open === 'inference', close)
   const agentRef = useDismiss(open === 'agent', close)
+  const computerRef = useDismiss(open === 'computer', close)
+  const [computerMode, setComputerMode] = useState(() => computerExecutionMode(profile))
+  useEffect(() => {
+    setComputerMode(computerExecutionMode(profile))
+    return onComputerExecutionChanged(() => setComputerMode(computerExecutionMode(profile)))
+  }, [profile])
 
   useEffect(() => {
     if (open !== 'inference') return
@@ -134,10 +161,21 @@ export function LocationPills(props: Props): React.JSX.Element {
     }
   }
 
+  function chooseComputer(mode: 'host' | 'local'): void {
+    setComputerExecutionMode(profile, mode)
+    close()
+  }
+
   const label = inferenceLocationLabel(profile)
   const remote = profile.kind === 'remote'
   const agentMode = remote && profile.agentOnThisComputer ? 'local' : 'host'
   const choices = agentExecutionChoices(profile, props.scopes, props.user)
+  const computerChoices = computerExecutionChoices(
+    profile,
+    props.user,
+    localComputerAvailable(window.brazier.platform),
+    props.owner
+  )
   const userLabel = remoteUserLabel(profile, props.user)
   const identityNote = remoteIdentityNote(profile, props.user)
   const busyReason = props.busy
@@ -305,6 +343,63 @@ export function LocationPills(props: Props): React.JSX.Element {
               <p className="location-menu-note">
                 Agent sessions stay on the machine that ran them. Switching starts from that
                 machine's own session list.
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+      {props.computerMode && remote && (
+        <div className="location-pill-anchor" ref={computerRef}>
+          <button
+            type="button"
+            className="location-pill agent"
+            aria-haspopup="menu"
+            aria-expanded={open === 'computer'}
+            title={
+              computerMode === 'local'
+                ? `Computer use controls this computer; ${profile.name} serves the model`
+                : `Computer use controls ${profile.name}`
+            }
+            onClick={() => setOpen(open === 'computer' ? null : 'computer')}
+          >
+            <Monitor size={13} />
+            <span className="location-pill-label">
+              Computer: {computerMode === 'local' ? 'This computer' : profile.name}
+            </span>
+            <ChevronDown size={12} />
+          </button>
+          {open === 'computer' && (
+            <div className="location-menu align-end" role="menu" aria-label="Which computer is controlled">
+              <div className="popover-title">Computer use controls</div>
+              {computerChoices.map((choice) => {
+                const selected = choice.mode === computerMode
+                const reason = selected ? null : (choice.disabledReason ?? busyReason)
+                return (
+                  <button
+                    key={choice.mode}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    className={`location-menu-item${selected ? ' selected' : ''}`}
+                    disabled={switching != null || Boolean(reason)}
+                    title={reason ?? undefined}
+                    onClick={() => (selected ? close() : chooseComputer(choice.mode))}
+                  >
+                    {choice.mode === 'local' ? <Cpu size={15} /> : <Server size={15} />}
+                    <span className="location-menu-item-text">
+                      <strong>{choice.label}</strong>
+                      <span>{choice.disabledReason ?? choice.detail}</span>
+                    </span>
+                    {switching === `computer:${choice.mode}` ? (
+                      <LoaderCircle className="spin" size={14} />
+                    ) : selected ? (
+                      <Check size={14} />
+                    ) : null}
+                  </button>
+                )
+              })}
+              <p className="location-menu-note">
+                Computer sessions stay on the machine that ran them.
               </p>
             </div>
           )}

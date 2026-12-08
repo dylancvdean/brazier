@@ -4,6 +4,8 @@ import {
   connection,
   rememberConnectionProfile,
   rememberedConnectionProfileId,
+  computerDaemonAddress,
+  computerRequest,
   request
 } from './daemonClient'
 import { MODEL_STREAM_STALL_MS, readSseData } from './sse'
@@ -287,7 +289,7 @@ export type OsPermissionStatus = {
 }
 
 export async function requestComputerPermissions(): Promise<OsPermissionStatus> {
-  return request('/api/v1/computer/permissions', { method: 'POST' })
+  return computerRequest('/api/v1/computer/permissions', { method: 'POST' })
 }
 
 export type ComputerUsePreference = {
@@ -297,13 +299,13 @@ export type ComputerUsePreference = {
 }
 
 export function fetchComputerUsePreference(): Promise<ComputerUsePreference> {
-  return request('/api/v1/preferences/computer')
+  return computerRequest('/api/v1/preferences/computer')
 }
 
 export function saveComputerUsePreference(
   preference: ComputerUsePreference
 ): Promise<ComputerUsePreference> {
-  return request('/api/v1/preferences/computer', {
+  return computerRequest('/api/v1/preferences/computer', {
     method: 'PUT',
     body: JSON.stringify(preference)
   })
@@ -496,11 +498,11 @@ export type FaraParseResult = {
 }
 
 export async function fetchComputerPermissions(): Promise<OsPermissionStatus> {
-  return request('/api/v1/computer/permissions')
+  return computerRequest('/api/v1/computer/permissions')
 }
 
 export async function listComputerSessions(): Promise<ComputerSession[]> {
-  const payload = await request<{ sessions: ComputerSession[] }>('/api/v1/computer/sessions')
+  const payload = await computerRequest<{ sessions: ComputerSession[] }>('/api/v1/computer/sessions')
   return payload.sessions ?? []
 }
 
@@ -513,7 +515,7 @@ export async function createComputerSession(body: {
 }): Promise<ComputerSession> {
   const elevated =
     body.permission_mode === 'skip-permissions' || body.permission_mode === 'allow-all'
-  return request('/api/v1/computer/sessions', {
+  return computerRequest('/api/v1/computer/sessions', {
     method: 'POST',
     body: JSON.stringify({
       ...body,
@@ -523,7 +525,7 @@ export async function createComputerSession(body: {
 }
 
 export async function fetchComputerSession(id: string): Promise<ComputerSession> {
-  return request(`/api/v1/computer/sessions/${encodeURIComponent(id)}`)
+  return computerRequest(`/api/v1/computer/sessions/${encodeURIComponent(id)}`)
 }
 
 /** Change the permission mode of a live session. Elevated modes are confirmed. */
@@ -533,7 +535,7 @@ export async function updateComputerSession(
 ): Promise<ComputerSession> {
   const elevated =
     permission_mode === 'skip-permissions' || permission_mode === 'allow-all'
-  return request(`/api/v1/computer/sessions/${encodeURIComponent(id)}`, {
+  return computerRequest(`/api/v1/computer/sessions/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: JSON.stringify({
       permission_mode,
@@ -543,11 +545,11 @@ export async function updateComputerSession(
 }
 
 export async function deleteComputerSession(id: string): Promise<void> {
-  await request(`/api/v1/computer/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  await computerRequest(`/api/v1/computer/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
 export async function listComputerSteps(sessionId: string): Promise<ComputerStep[]> {
-  const payload = await request<{ steps: ComputerStep[] }>(
+  const payload = await computerRequest<{ steps: ComputerStep[] }>(
     `/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/steps`
   )
   return payload.steps ?? []
@@ -563,36 +565,42 @@ export async function appendComputerStep(
     result?: ComputerActionResult | null
   }
 ): Promise<ComputerStep> {
-  return request(`/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/steps`, {
+  return computerRequest(`/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/steps`, {
     method: 'POST',
     body: JSON.stringify(body)
   })
 }
 
 export async function computerScreenshot(sessionId: string): Promise<ComputerActionResult> {
-  return request(`/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/screenshot`, {
+  return computerRequest(`/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/screenshot`, {
     method: 'POST'
   })
 }
 
 /** Live viewport capture that never writes a step into the trajectory. */
 export async function computerPreview(sessionId: string): Promise<ComputerActionResult> {
-  return request(`/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/preview`, {
+  return computerRequest(`/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/preview`, {
     method: 'POST'
   })
 }
 
-export async function stopComputerSession(sessionId: string): Promise<void> {
-  await request(`/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/stop`, {
-    method: 'POST'
-  })
+export async function stopComputerSession(
+  sessionId: string,
+  /** The daemon that owns the session, when Computer mode may have moved since. */
+  address?: Promise<string>
+): Promise<void> {
+  await computerRequest(
+    `/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/stop`,
+    { method: 'POST' },
+    address
+  )
 }
 
 export async function setComputerSafetyAuthority(
   sessionId: string,
   active: boolean
 ): Promise<void> {
-  await request(
+  await computerRequest(
     `/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/safety-authority`,
     {
       method: 'POST',
@@ -608,7 +616,7 @@ export async function computerExec(body: {
   /** Override the broker's settle delay; the renderer sends a short one for direct user input. */
   settle_delay_ms?: number
 }): Promise<ComputerActionResult> {
-  return request('/api/v1/computer/exec', {
+  return computerRequest('/api/v1/computer/exec', {
     method: 'POST',
     body: JSON.stringify(body)
   })
@@ -624,10 +632,9 @@ export async function streamComputerPreview(
   onFrame: (data: string) => void,
   signal?: AbortSignal
 ): Promise<void> {
-  const daemon = await connection()
   const headers = new Headers({ accept: 'text/event-stream' })
   const response = await daemonFetch(
-    `${daemon.address}/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/stream`,
+    `${await computerDaemonAddress()}/api/v1/computer/sessions/${encodeURIComponent(sessionId)}/stream`,
     { headers, signal }
   )
   if (!response.ok || !response.body) {
@@ -643,7 +650,7 @@ export async function decideComputerApproval(
   approve: boolean,
   expectedExecutionLocation?: ExecutionLocation
 ): Promise<{ result: ComputerActionResult | null }> {
-  return request(`/api/v1/computer/approvals/${encodeURIComponent(approvalId)}`, {
+  return computerRequest(`/api/v1/computer/approvals/${encodeURIComponent(approvalId)}`, {
     method: 'POST',
     body: JSON.stringify({
       approve,
@@ -653,7 +660,7 @@ export async function decideComputerApproval(
 }
 
 export async function parseFaraOutput(text: string): Promise<FaraParseResult> {
-  return request('/api/v1/computer/parse-fara', {
+  return computerRequest('/api/v1/computer/parse-fara', {
     method: 'POST',
     body: JSON.stringify({ text })
   })

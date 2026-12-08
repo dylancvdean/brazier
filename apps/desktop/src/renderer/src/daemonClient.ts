@@ -1,3 +1,4 @@
+import { computerExecutionMode } from './computerExecution'
 import { daemonAvailability, daemonFetch, daemonVerificationPending, setDaemonAvailability } from './daemonAvailability'
 
 type Connection = Awaited<ReturnType<typeof window.brazier.getConnection>>
@@ -92,6 +93,25 @@ export async function agentRequest<T>(path: string, init?: RequestInit): Promise
  */
 export async function localComputerRequest<T>(path: string, init?: RequestInit): Promise<T> {
   return requestAt(await window.brazier.computer.localAddress(), path, init)
+}
+
+/**
+ * Base URL of the daemon Computer mode acts on: the selected daemon, or this
+ * computer's when a remote profile keeps computer use here.
+ */
+export async function computerDaemonAddress(): Promise<string> {
+  const daemon = await connection()
+  if (computerExecutionMode(daemon.profile) !== 'local') return daemon.address
+  return window.brazier.computer.localAddress()
+}
+
+/** `request`, addressed to the daemon Computer mode acts on. */
+export async function computerRequest<T>(
+  path: string,
+  init?: RequestInit,
+  address: Promise<string> = computerDaemonAddress()
+): Promise<T> {
+  return requestAt(await address, path, init)
 }
 
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
