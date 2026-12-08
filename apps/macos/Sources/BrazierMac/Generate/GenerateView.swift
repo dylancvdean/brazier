@@ -1,0 +1,449 @@
+import AppKit
+import AVKit
+import BrazierKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct GenerateView: View {
+    let client: BrazierClient
+    let downloads: () -> Void
+
+    @State private var modality = GenerationModality.image
+    @State private var models: [Model] = []
+    @State private var model = ""
+    @State private var catalog: [GenerationBundle] = []
+    @State private var profiles: [String: GenerationDefaults] = [:]
+    @State private var runtime: JSONValue?
+    @State private var hardware: JSONValue?
+    @State private var history: [GenerationEntry] = []
+    @State private var selected: String?
+    @State private var gallery: [Output] = []
+    @State private var prompt = ""
+    @State private var negative = ""
+    @State private var values = GenerationParameters()
+    @State private var activity: GenerationActivity?
+    @State private var submitting = false
+    @State private var stopping = false
+    @State private var deleting: GenerationEntry?
+    @State private var error: String?
+    @State private var loading = true
+    @State private var input: [Input: [Blob]] = [:]
+    @State private var soundtracks: [String: Blob] = [:]
+
+    private struct Output: Identifiable {
+        let id: String
+        let blob: Blob
+        let metadata: JSONValue
+    }
+
+    private enum Input: String, Hashable {
+        case first = "First frame", last = "Last frame", images = "Reference images",
+             videos = "Reference videos", audio = "Reference audio"
+
+        var type: UTType { self == .audio ? .audio : self == .videos ? .movie : .image }
+        var limit: Int { self == .first || self == .last ? 1 : 3 }
+    }
+
+    private var available: [Model] {
+        models.filter { $0.id.hasPrefix("sdcpp-\(modality.rawValue):") }
+    }
+    private var active: GenerationActivity.Job? { activity?.active }
+    private var preferred: String? { runtime?["default_\(modality.rawValue)_gen_model"]?.string }
+    private var bundle: GenerationBundle? { catalog.first { $0.model_id == model } }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("Generate").font(.largeTitle.bold())
+                    Text("Create images and videos with stable-diffusion.cpp on this host.")
+                        .foregroundStyle(.secondary)
+                    Picker("Media", selection: $modality) {
+                        ForEach(GenerationModality.allCases) { Text($0.rawValue.capitalized).tag($0) }
+                    }
+                    .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 260)
+                    .disabled(submitting)
+                    if let active { generationActivity(active) }
+                    else if activity?.waiting_for_other_user == true {
+                        Label("Waiting for another user’s job on this host.", systemImage: "person.2")
+                    }
+                    if let error {
+                        Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                            .textSelection(.enabled)
+                    }
+                    if loading {
+                        ProgressView("Loading models…")
+                    } else if available.isEmpty {
+                        ContentUnavailableView {
+                            Label("No \(modality.rawValue) models", systemImage: "square.and.arrow.down")
+                        } description: {
+                            Text("Install a compatible model on this host to start generating.")
+                        } actions: {
+                            Button("Open Downloads", action: downloads)
+                            Button("Refresh") { Task { await load() } }
+                        }
+                    } else {
+                        form
+                    }
+                    ForEach(gallery) { output in
+                        GroupBox {
+                            GeneratedMedia(client: client, blob: output.blob)
+                        } label: {
+                            HStack {
+                                Label(metadataLabel(output.metadata), systemImage: "sparkles")
+                                Spacer()
+                                Button("Save…", systemImage: "square.and.arrow.down") {
+                                    Task { await save(output.blob) }
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: 780, alignment: .leading)
+                .padding(24)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .onChange(of: modality) {
+            reset(clearPrompts: false)
+            chooseModel()
+            applyDefaults()
+        }
+        .onChange(of: model) { applyDefaults() }
+        .task { await load() }
+        .task {
+            while !Task.isCancelled {
+                let previous = active?.id
+                if let update = try? await client.generationActivity() {
+                    activity = update
+                    if previous != nil && previous != update.active?.id { await loadHistory() }
+                }
+                do { try await Task.sleep(for: .seconds(1)) } catch { break }
+            }
+        }
+        .confirmationDialog("Remove this item from generation history?", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), titleVisibility: .visible, presenting: deleting) { entry in
+            Button("Remove from History", role: .destructive) { Task { await remove(entry) } }
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Generation History").font(.headline)
+                Spacer()
+                Button("New generation", systemImage: "plus") { reset() }
+                    .labelStyle(.iconOnly).disabled(submitting)
+            }.padding([.top, .horizontal], 12)
+            List(history.filter { $0.modality == modality }) { entry in
+                Button {
+                    selected = entry.id
+                    prompt = entry.prompt
+                    negative = entry.negativePrompt
+                    gallery = [.init(id: entry.id, blob: entry.blob, metadata: entry.metadata)]
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(entry.prompt.isEmpty ? "Untitled generation" : entry.prompt).lineLimit(2)
+                        Text(Date(timeIntervalSince1970: entry.created_at), style: .relative)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(submitting)
+                .listRowBackground(selected == entry.id ? Color.accentColor.opacity(0.15) : Color.clear)
+                .contextMenu {
+                    Button("Save…") { Task { await save(entry.blob) } }
+                    Button("Remove from History…", role: .destructive) { deleting = entry }
+                }
+            }.listStyle(.sidebar)
+        }.frame(width: 185)
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("Model", selection: $model) {
+                ForEach(available) { Text($0.id).tag($0.id) }
+            }
+            Text("Prompt").font(.headline)
+            TextEditor(text: $prompt).font(.body)
+                .frame(minHeight: 75).padding(4)
+                .background(.background, in: RoundedRectangle(cornerRadius: 5))
+                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary) }
+                .accessibilityLabel("Prompt")
+            TextField("Negative prompt (optional)", text: $negative)
+            conditioning
+            HStack {
+                Text("Resolution").font(.subheadline)
+                let resolutions = modality == .image
+                    ? [(512, 512), (768, 768), (1024, 1024), (1024, 768), (768, 1024), (1280, 720)]
+                    : [(512, 512), (640, 360), (832, 480), (480, 832), (1280, 720)]
+                ForEach(resolutions.indices, id: \.self) { index in
+                    let preset = resolutions[index]
+                    Button("\(preset.0)×\(preset.1)") { values.width = preset.0; values.height = preset.1 }
+                        .tint(values.width == preset.0 && values.height == preset.1 ? .accentColor : .secondary)
+                }
+            }.controlSize(.small)
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                GridRow {
+                    number("Width", $values.width)
+                    number("Height", $values.height)
+                    number("Steps", $values.steps)
+                }
+                GridRow {
+                    VStack(alignment: .leading) {
+                        Text("CFG scale")
+                        TextField("CFG scale", value: $values.cfg, format: .number)
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Guidance")
+                        TextField("Model default", text: $values.guidance)
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Seed")
+                        HStack {
+                            TextField("Random", text: $values.seed)
+                                .onChange(of: values.seed) { if values.seed.isEmpty { values.seedLocked = false } }
+                            Button(values.seedLocked ? "Unlock Seed" : "Lock Seed",
+                                   systemImage: values.seedLocked ? "lock.fill" : "lock.open") {
+                                if values.seedLocked { values.seed = ""; values.seedLocked = false }
+                                else {
+                                    if values.seed.isEmpty {
+                                        values.seed = seedLabel(gallery.first?.metadata["seed"]) ?? Self.randomSeed()
+                                    }
+                                    values.seedLocked = true
+                                }
+                            }.labelStyle(.iconOnly)
+                            Button("New Random Seed", systemImage: "dice") {
+                                values.seed = Self.randomSeed()
+                                values.seedLocked = true
+                            }.labelStyle(.iconOnly)
+                        }
+                    }
+                }
+                if modality == .video {
+                    GridRow { number("Frames", $values.frames); number("FPS", $values.fps) }
+                }
+            }.font(.subheadline)
+            HStack {
+                Button("Generate \(modality.rawValue.capitalized)", systemImage: "sparkles") {
+                    Task { await generate() }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isEmpty)
+                if submitting && active == nil { ProgressView().controlSize(.small) }
+            }
+        }
+        .disabled(submitting)
+    }
+
+    private func number(_ label: String, _ value: Binding<Int>) -> some View {
+        VStack(alignment: .leading) {
+            Text(label)
+            TextField(label, value: value, format: .number.grouping(.never))
+        }
+    }
+
+    @ViewBuilder private var conditioning: some View {
+        if modality == .video {
+            switch bundle?.conditioning {
+            case "init_image": attachment(.first)
+            case "first_last_frame": attachment(.first); attachment(.last)
+            case "references": attachment(.images); attachment(.videos); attachment(.audio)
+            default: EmptyView()
+            }
+        }
+    }
+
+    private func attachment(_ kind: Input) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Button(kind.rawValue, systemImage: "paperclip") {
+                Task {
+                    if let file = await pick(type: kind.type) {
+                        if kind.limit == 1 { input[kind] = [file] }
+                        else if !(input[kind] ?? []).contains(where: { $0.id == file.id }) {
+                            input[kind, default: []].append(file)
+                        }
+                    }
+                }
+            }.disabled(kind.limit > 1 && (input[kind]?.count ?? 0) >= kind.limit)
+            ForEach(input[kind] ?? []) { file in
+                HStack {
+                    Text(file.name).lineLimit(1)
+                    if kind == .videos {
+                        Button(soundtracks[file.id]?.name ?? "Add Soundtrack…") {
+                            Task { if let audio = await pick(type: .audio) { soundtracks[file.id] = audio } }
+                        }
+                        if soundtracks[file.id] != nil {
+                            Button("Remove soundtrack", systemImage: "speaker.slash") {
+                                soundtracks[file.id] = nil
+                            }.labelStyle(.iconOnly)
+                        }
+                    }
+                    Button("Remove \(file.name)", systemImage: "xmark") {
+                        input[kind]?.removeAll { $0.id == file.id }
+                        soundtracks[file.id] = nil
+                    }.labelStyle(.iconOnly)
+                }.font(.caption)
+            }
+        }
+    }
+
+    private func generationActivity(_ job: GenerationActivity.Job) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("\(job.origin == "model" ? "The model is generating" : "Generating") a\(job.modality == .image ? "n image" : " video")")
+                        .font(.headline)
+                    Spacer()
+                    Button(stopping ? "Stopping…" : "Stop", systemImage: "stop.fill") {
+                        Task {
+                            stopping = true
+                            defer { stopping = false }
+                            do { try await client.cancelGeneration() }
+                            catch { self.error = error.localizedDescription }
+                        }
+                    }.disabled(stopping)
+                }
+                let progress = min(Double(job.current_step), Double(job.total_steps))
+                ProgressView(value: progress, total: Double(max(1, job.total_steps)))
+                Text("\(job.current_step > 0 ? "Step \(job.current_step) of \(job.total_steps)" : "Preparing · \(job.total_steps) steps") · \(job.elapsed_secs)s elapsed · timeout \(job.timeout_secs)s")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(job.prompt).textSelection(.enabled)
+                if let negative = job.negative_prompt, !negative.isEmpty { Text("Avoiding: \(negative)") }
+                Text(job.model_id).font(.caption).foregroundStyle(.secondary)
+                if let hash = job.init_image_blob {
+                    GeneratedMedia(client: client, hash: hash).frame(maxHeight: 100)
+                }
+            }
+        }
+    }
+
+    private func chooseModel() {
+        if available.contains(where: { $0.id == model }) { return }
+        model = available.first(where: { $0.id == preferred })?.id ?? available.first?.id ?? ""
+    }
+
+    private func applyDefaults() {
+        input = [:]
+        soundtracks = [:]
+        let integrated = hardware?["amd_apu"] == .bool(true) || hardware?["intel_igpu"] == .bool(true)
+        let target = runtime?["target"]?.string == "auto" ? hardware?["recommended_target"]?.string : runtime?["target"]?.string
+        values.apply(profile: profiles[model], catalog: bundle?.defaults, modality: modality,
+                     integratedVulkan: integrated && (target == "vulkan" || target == "sycl"))
+    }
+
+    private func load() async {
+        async let list = client.models()
+        async let defaults = try? client.generationCatalog()
+        async let configured = try? client.generationProfiles()
+        async let settings: JSONValue? = try? client.request("/api/v1/runtime/settings")
+        async let device: JSONValue? = try? client.request("/api/v1/hardware")
+        do { models = try await list } catch { self.error = error.localizedDescription }
+        (catalog, profiles, runtime, hardware) = (await defaults ?? [], await configured ?? [:], await settings, await device)
+        chooseModel()
+        applyDefaults()
+        loading = false
+        await loadHistory(showError: true)
+    }
+
+    private func loadHistory(showError: Bool = false) async {
+        do { history = try await client.generationHistory() }
+        catch { if showError { self.error = error.localizedDescription } }
+    }
+
+    private func reset(clearPrompts: Bool = true) {
+        selected = nil
+        gallery = []
+        input = [:]
+        soundtracks = [:]
+        if clearPrompts { prompt = ""; negative = "" }
+    }
+
+    private func remove(_ entry: GenerationEntry) async {
+        do {
+            try await client.deleteGeneration(entry.id)
+            if selected == entry.id { reset() }
+            await loadHistory()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func generate() async {
+        guard !submitting else { return }
+        submitting = true
+        error = nil
+        defer { submitting = false }
+        var conditioning: [String: JSONValue] = [:]
+        if let blob = input[.first]?.first { conditioning["init_image_blob"] = .string(blob.id) }
+        if let blob = input[.last]?.first { conditioning["end_image_blob"] = .string(blob.id) }
+        for (kind, key) in [(Input.images, "ref_image_blobs"), (.videos, "ref_video_blobs"), (.audio, "ref_audio_blobs")] {
+            if let files = input[kind], !files.isEmpty { conditioning[key] = .array(files.map { .string($0.id) }) }
+        }
+        if !soundtracks.isEmpty {
+            let videos = input[.videos] ?? []
+            let ordered = videos.compactMap { soundtracks[$0.id] }
+            guard zip(videos, ordered).allSatisfy({ soundtracks[$0.0.id]?.id == $0.1.id }) else {
+                error = "Attach soundtracks in video order, starting at the first reference."
+                return
+            }
+            conditioning["ref_video_audio_blobs"] = .array(ordered.map { .string($0.id) })
+        }
+        do {
+            let body = try values.body(modality: modality, model: model, prompt: prompt, negative: negative,
+                                       conditioning: conditioning)
+            let output = try await client.generate(modality, body: body)
+            selected = output.history_id
+            gallery.insert(.init(id: output.history_id ?? UUID().uuidString, blob: output.blob, metadata: output.metadata), at: 0)
+            await loadHistory()
+        } catch {
+            if !error.localizedDescription.localizedCaseInsensitiveContains("generation cancelled") {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func pick(type: UTType) async -> Blob? {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [type]
+        guard await panel.begin() == .OK, let url = panel.url else { return nil }
+        let expectedModel = model
+        let expectedModality = modality
+        do {
+            let bytes = try await Task.detached { try Data(contentsOf: url) }.value
+            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+            let blob = try await client.upload(bytes, name: url.lastPathComponent, mimeType: mime)
+            return expectedModel == model && expectedModality == modality ? blob : nil
+        } catch {
+            self.error = error.localizedDescription
+            return nil
+        }
+    }
+
+    private func save(_ blob: Blob) async {
+        let panel = NSSavePanel()
+        let type = UTType(mimeType: blob.mime_type)
+        panel.allowedContentTypes = type.map { [$0] } ?? []
+        panel.nameFieldStringValue = blob.original_name ?? "generated.\(type?.preferredFilenameExtension ?? "data")"
+        guard await panel.begin() == .OK, let url = panel.url else { return }
+        do {
+            let bytes = try await client.blob(blob.id)
+            try await Task.detached { try bytes.write(to: url, options: .atomic) }.value
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private static func randomSeed() -> String { String(Int.random(in: 0..<Int(Int32.max))) }
+
+    private func seedLabel(_ value: JSONValue?) -> String? {
+        if case .number(let number) = value, let integer = Int64(exactly: number) { return String(integer) }
+        return value?.string
+    }
+
+    private func metadataLabel(_ meta: JSONValue) -> String {
+        let dimensions = (seedLabel(meta["width"]) ?? "") + "×" + (seedLabel(meta["height"]) ?? "")
+        return [dimensions == "×" ? "Generated media" : dimensions,
+                seedLabel(meta["steps"]).map { "\($0) steps" },
+                seedLabel(meta["seed"]).map { "Seed \($0)" }].compactMap { $0 }.joined(separator: " · ")
+    }
+}

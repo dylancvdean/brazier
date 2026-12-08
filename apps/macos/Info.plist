@@ -26,6 +26,8 @@
   <string>Copyright © Brazier contributors</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Brazier can connect to model hosts on your local network.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Brazier captures your microphone during a Voice session.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>

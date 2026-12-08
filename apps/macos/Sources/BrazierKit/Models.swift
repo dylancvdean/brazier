@@ -45,6 +45,8 @@ public struct Conversation: Codable, Identifiable, Sendable {
     public let id: String
     public let title: String
     public let updated_at: String
+    public let agent_session_id: String?
+    public let summary: String?
 }
 
 public struct Message: Codable, Identifiable, Equatable, Sendable {
@@ -57,9 +59,12 @@ public struct Message: Codable, Identifiable, Equatable, Sendable {
     public let tool_calls: [JSONValue]?
     public let tool_call_id: String?
     public let status: String?
+    public let source: String?
+    public let correlation_id: String?
 
     public init(id: String = UUID().uuidString, parent: String?, role: String, content: JSONValue,
-                model: String? = nil, reasoning: String? = nil) {
+                model: String? = nil, reasoning: String? = nil,
+                source: String? = nil, correlationID: String? = nil, status: String? = nil) {
         self.id = id
         parent_id = parent
         self.role = role
@@ -68,7 +73,9 @@ public struct Message: Codable, Identifiable, Equatable, Sendable {
         metadata = reasoning.map { ["reasoning_content": .string($0)] }
         tool_calls = nil
         tool_call_id = nil
-        status = nil
+        self.status = status
+        self.source = source
+        correlation_id = correlationID
     }
 
     public var reasoning: String? { metadata?["reasoning_content"]?.string }
