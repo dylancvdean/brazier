@@ -58,9 +58,10 @@ struct ConnectionsView: View {
                     TextField("Certificate SHA-256", text: $pin, prompt: Text("Optional for a self-signed certificate"))
                     Button(editing == nil ? "Verify and Save" : "Save Changes") {
                         perform {
-                            try await store.saveRemote(name: name, address: address, key: key.isEmpty ? nil : key,
-                                                       pin: ConnectionProfile.certificatePin(pin), replacing: editing)
-                            resetProfileForm()
+                            if try await store.saveRemote(name: name, address: address, key: key.isEmpty ? nil : key,
+                                                          pin: ConnectionProfile.certificatePin(pin), replacing: editing) {
+                                resetProfileForm()
+                            }
                         }
                     }
                     .disabled(address.isEmpty)
@@ -82,8 +83,9 @@ struct ConnectionsView: View {
                                     let client = BrazierClient(origin: origin, certificateSha256: invite.certificateSha256)
                                     let identity = preview.daemon.instance_id
                                     let credential = try await client.claim(invite, expectedIdentity: identity)
-                                    try await store.saveRemote(name: preview.daemon.display_name, address: invite.origin,
-                                                               key: credential, pin: invite.certificateSha256, identity: identity)
+                                    guard try await store.saveRemote(name: preview.daemon.display_name, address: invite.origin,
+                                                                      key: credential, pin: invite.certificateSha256, identity: identity)
+                                    else { return }
                                     self.preview = nil
                                     self.invite = nil
                                     invitation = ""
@@ -118,6 +120,14 @@ struct ConnectionsView: View {
         .disabled(working || store.busy)
         .padding(20)
         .frame(width: 530)
+        .interactiveDismissDisabled(working)
+        .alert("Discard this incognito chat?", isPresented: Bindable(store).confirmingConnectionDiscard) {
+            Button("Keep Chat", role: .cancel) { store.resolveConnectionDiscard(false) }
+            Button("Discard and Connect", role: .destructive) { store.resolveConnectionDiscard(true) }
+        } message: {
+            Text("Switching the connection will clear your unsaved incognito messages and attachments.")
+        }
+        .onDisappear { store.resolveConnectionDiscard(false) }
     }
 
     private func resetProfileForm() {

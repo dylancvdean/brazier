@@ -37,6 +37,7 @@ final class AppStore {
     var attachments: [Blob] = []
     var incognito = false
     var confirmingDiscard = false
+    var confirmingConnectionDiscard = false
     var editing: Message?
     var partial = ""
     var reasoning = ""
@@ -56,6 +57,7 @@ final class AppStore {
     @ObservationIgnored private var selectionRevision = 0
     @ObservationIgnored private var unsavedBlobs: Set<String> = []
     @ObservationIgnored private var draftBeforeEdit: String?
+    @ObservationIgnored private var connectionDiscardDecision: CheckedContinuation<Bool, Never>?
 
     init(daemon: LocalDaemon) {
         self.daemon = daemon
@@ -85,24 +87,51 @@ final class AppStore {
                 connected = try await daemon.connection()
             }
             let host = try await connected.info(expectedIdentity: next.instanceID)
-            let changed = next.id != profile.id || next.origin != profile.origin ||
-                host.daemon.instance_id != info?.daemon.instance_id || host.boot_id != info?.boot_id ||
-                host.user?.id != info?.user?.id
-            if changed {
-                clearChat()
-                conversations = []
-            }
-            issue = nil
-            info = host
-            client = connected
-            profile = next
-            UserDefaults.standard.set(next.id, forKey: "selectedProfile")
-            await refresh()
+            let changed = connectionChanged(to: next, host: host)
+            guard await confirmConnectionChange(if: changed) else { return }
+            await activate(next, host: host, client: connected, changed: changed)
         } catch { report(error) }
     }
 
+    private func connectionChanged(to next: ConnectionProfile, host: DaemonInfo) -> Bool {
+        next.id != profile.id || next.origin != profile.origin ||
+            host.daemon.instance_id != info?.daemon.instance_id || host.boot_id != info?.boot_id ||
+            host.user?.id != info?.user?.id
+    }
+
+    private func confirmConnectionChange(if changed: Bool) async -> Bool {
+        guard changed, incognito, !messages.isEmpty || !draft.isEmpty || !attachments.isEmpty else { return true }
+        return await withCheckedContinuation { decision in
+            connectionDiscardDecision = decision
+            confirmingConnectionDiscard = true
+        }
+    }
+
+    func resolveConnectionDiscard(_ discard: Bool) {
+        let decision = connectionDiscardDecision
+        connectionDiscardDecision = nil
+        confirmingConnectionDiscard = false
+        decision?.resume(returning: discard)
+    }
+
+    private func activate(_ next: ConnectionProfile, host: DaemonInfo, client: BrazierClient, changed: Bool) async {
+        if changed {
+            clearChat()
+            conversations = []
+        }
+        issue = nil
+        info = host
+        self.client = client
+        profile = next
+        UserDefaults.standard.set(next.id, forKey: "selectedProfile")
+        await refresh()
+    }
+
     func saveRemote(name: String, address: String, key: String?, pin: String?, identity: String? = nil,
-                    replacing previous: ConnectionProfile? = nil) async throws {
+                    replacing previous: ConnectionProfile? = nil) async throws -> Bool {
+        guard !busy, !connecting else { return false }
+        connecting = true
+        defer { connecting = false }
         let origin = try ConnectionProfile.remoteOrigin(address)
         let sameOrigin = previous?.origin == origin
         let storedKey = try previous.flatMap { try connections.key(id: $0.id) }
@@ -115,13 +144,16 @@ final class AppStore {
         let entry = ConnectionProfile(id: previous?.id ?? UUID().uuidString,
                                       name: name.isEmpty ? host.daemon.display_name : name, origin: origin,
                                       certificateSha256: pin, instanceID: host.daemon.instance_id)
+        let changed = connectionChanged(to: entry, host: host)
+        guard await confirmConnectionChange(if: changed) else { return false }
         if let key, !key.isEmpty { try connections.saveKey(key, id: entry.id) }
         var updated = profiles
         if let index = updated.firstIndex(where: { $0.id == entry.id }) { updated[index] = entry }
         else { updated.append(entry) }
         try connections.write(Array(updated.dropFirst()))
         profiles = updated
-        await connect(to: entry)
+        await activate(entry, host: host, client: client, changed: changed)
+        return true
     }
 
     func removeRemote(_ entry: ConnectionProfile) async {
