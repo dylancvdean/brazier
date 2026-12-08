@@ -4,6 +4,38 @@ use crate::model_settings::TextProfile;
 
 pub(crate) const TOOL: &str = "spawn_subagent";
 
+pub(crate) fn route_model(run_model: &str, parent_model: &str, child_model: &str) -> String {
+    if child_model == parent_model {
+        return run_model.to_owned();
+    }
+    if !brazier_runtime::remote::is_remote_model(child_model)
+        && let Some((connection, _)) = brazier_runtime::remote::parse_model_id(run_model)
+    {
+        return brazier_runtime::remote::model_id(&connection, child_model);
+    }
+    child_model.to_owned()
+}
+
+#[test]
+fn child_models_keep_an_explicit_remote_connection() {
+    assert_eq!(
+        route_model("remote:a/base", "base", "base"),
+        "remote:a/base"
+    );
+    assert_eq!(
+        route_model("remote:a/base", "base", "other"),
+        "remote:a/other"
+    );
+    assert_eq!(
+        route_model("remote:a/base", "base", "remote:b/other"),
+        "remote:b/other"
+    );
+    assert_eq!(
+        route_model("remote:a/remote:b/base", "remote:b/base", "remote:b/base"),
+        "remote:a/remote:b/base"
+    );
+}
+
 pub(crate) struct Batch<'a> {
     pub prompts: Vec<&'a str>,
     pub model: &'a str,

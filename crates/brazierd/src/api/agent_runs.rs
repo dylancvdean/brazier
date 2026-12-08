@@ -1220,13 +1220,7 @@ impl Runner<'_> {
         }
         let profile = model_settings::load(&self.state.data_dir);
         let batch = subagent::batch(&call.arguments, profile.text(&parent.model), &parent.model);
-        let model = if let Some((connection, _)) = remote::parse_model_id(&self.run.model)
-            && batch.model != self.run.model
-        {
-            remote::model_id(&connection, batch.model)
-        } else {
-            batch.model.to_owned()
-        };
+        let model = subagent::route_model(&self.run.model, &parent.model, batch.model);
         if batch.prompts.is_empty() || batch.model.len() > 512 {
             return self
                 .tool_failure(
