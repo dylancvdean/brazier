@@ -192,6 +192,10 @@ cursor. Events and runs live as long as their session. The existing desktop
 worker still uses the lower-level broker endpoints until it switches to this
 API; do not run both runtimes on the same session.
 
-All clients sharing a writable agent database must connect to the same daemon
-process. Running a second daemon against the same data directory is unsupported:
-startup recovery would treat the first daemon's active runs as interrupted.
+With the data-directory lock and discovery from [PR #117](https://github.com/dylancvdean/brazier/pull/117),
+`brazierd` enforces one daemon per data directory. It holds an exclusive lock
+for its lifetime; a competing daemon exits with status 73 before opening the
+database. A second desktop app using the same directory discovers, verifies,
+and connects to the running `--desktop` daemon instead of starting its own.
+Older daemons without the lock do not participate; quit them before sharing a
+data directory between apps.
