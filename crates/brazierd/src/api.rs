@@ -12174,6 +12174,15 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_agent_run_waits_for_a_decision_and_replays_events() {
+        exercise_daemon_agent_approval(false).await;
+    }
+
+    #[tokio::test]
+    async fn daemon_shutdown_releases_a_run_waiting_for_approval() {
+        exercise_daemon_agent_approval(true).await;
+    }
+
+    async fn exercise_daemon_agent_approval(shutdown: bool) {
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
         let state = test_state(dir.path()).await;
@@ -12212,7 +12221,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let app = router(state);
+        let app = router(state.clone());
         let (status, session) = json_request(
             &app,
             "POST",
@@ -12257,6 +12266,33 @@ mod tests {
         let approval = held["approvalId"].as_str().unwrap();
         let (_, pending) = get_request(&app, &format!("/api/v1/agent/approvals/{approval}")).await;
         assert!(!workspace.path().join("hello.txt").exists());
+        if shutdown {
+            let (_, collected) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(state.agent_runs.shutdown(), async {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("{run}/events"))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    response.into_body().collect().await.unwrap().to_bytes()
+                })
+            })
+            .await
+            .unwrap();
+            let sse = std::str::from_utf8(&collected).unwrap();
+            assert!(sse.contains("event: run-cancelled"), "{sse}");
+            let (_, expired) =
+                get_request(&app, &format!("/api/v1/agent/approvals/{approval}")).await;
+            assert_eq!(expired["status"], "expired");
+            assert!(!workspace.path().join("hello.txt").exists());
+            mock.abort();
+            return;
+        }
         let (status, response) = json_request(
             &app,
             "POST",

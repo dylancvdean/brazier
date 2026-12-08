@@ -1,6 +1,12 @@
 use brazier_storage::agent_run_store::{AgentRunRecord, RunUpdate};
 use futures::future::join_all;
-use std::{collections::VecDeque, sync::Mutex as SummaryMutex};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Mutex as SummaryMutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::sync::{Mutex, Notify, Semaphore, watch};
 
 use super::*;
@@ -19,6 +25,8 @@ use crate::{
 pub struct AgentRuns {
     pub(super) active: Mutex<HashMap<String, ActiveRun>>,
     changed: Notify,
+    stopping: AtomicBool,
+    close_streams: AtomicBool,
 }
 
 pub(super) struct ActiveRun {
@@ -27,6 +35,37 @@ pub(super) struct ActiveRun {
 }
 
 impl AgentRuns {
+    pub async fn shutdown(&self) {
+        {
+            let active = self.active.lock().await;
+            self.stopping.store(true, Ordering::Release);
+            for run in active.values() {
+                run.cancel.send_replace(true);
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if self.active.lock().await.is_empty() {
+                    break;
+                }
+                changed.await;
+            }
+        })
+        .await;
+        self.close_streams.store(true, Ordering::Release);
+        self.changed.notify_waiters();
+    }
+
+    fn require_running(&self) -> ApiResult<()> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(ApiError::conflict("The agent daemon is shutting down."));
+        }
+        Ok(())
+    }
+
     pub(super) fn signal_cancel(active: &HashMap<String, ActiveRun>, session_id: &str) -> bool {
         if let Some(run) = active.get(session_id) {
             run.cancel.send_replace(true);
@@ -147,6 +186,7 @@ async fn start(
         ));
     }
     let mut active = state.agent_runs.active.lock().await;
+    state.agent_runs.require_running()?;
     let mut payload = json!({ "role": "user", "text": input.text });
     if !input.images.is_empty() {
         payload["images"] = json!(input.images);
@@ -210,6 +250,7 @@ async fn compact(
         .and_then(|input| input.inference_connection.as_deref());
     let model = inference_model(&state, &session, connection)?;
     let mut active = state.agent_runs.active.lock().await;
+    state.agent_runs.require_running()?;
     let run = state
         .db
         .create_agent_run(
@@ -317,7 +358,7 @@ async fn events(
                 }
             };
             if rows.is_empty() {
-                if !run.is_live() {
+                if !run.is_live() || state.agent_runs.close_streams.load(Ordering::Acquire) {
                     break;
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(1), changed).await;
@@ -375,6 +416,7 @@ async fn resume(
 ) -> ApiResult<(StatusCode, Json<AgentRunRecord>)> {
     require_inference(&auth)?;
     let mut active = state.agent_runs.active.lock().await;
+    state.agent_runs.require_running()?;
     let run = authorized_run(&state, &auth, &session_id, &run_id).await?;
     let session = authorized_agent_session(&state, &auth, &session_id).await?;
     if is_subagent_session(session.runtime_metadata.as_ref()) {
@@ -520,6 +562,7 @@ fn launch(
             tracing::error!(message = %error.message, %session_id, "failed to finish an agent run");
         }
         active.remove(&session_id);
+        state.agent_runs.changed.notify_waiters();
     });
     tokio::spawn(worker);
     cancel
@@ -1349,6 +1392,7 @@ impl Runner<'_> {
             .map_err(ApiError::internal)?;
         let child_run = {
             let mut active = self.state.agent_runs.active.lock().await;
+            self.state.agent_runs.require_running()?;
             let run = self
                 .state
                 .db
