@@ -48,6 +48,31 @@ set. That flag is an unsafe escape hatch: a bearer sent over ordinary HTTP can
 be read and replayed by anyone able to observe the connection. Do not expose
 that listener to the public internet.
 
+## Sharing a data directory between local apps
+
+Only one current `brazierd` process may own a data directory at a time. Its
+OS-backed `daemon.lock` is held for the process lifetime, including for
+`--service`; the file itself can remain after exit, and must not be removed
+while any daemon may be running. A competing daemon exits with status 73
+before opening the database. Quit any pre-lock Brazier versions before first
+using the two desktop apps together: old daemons do not participate in the lock.
+
+With `--desktop`, brazierd also publishes `<data-dir>/desktop-ready.json`.
+It contains an owner-only loopback address, per-launch credentials, boot ID and
+management API version. These are distinct from configured network API keys.
+Launchers verify the boot ID through `/health` before authenticating, so a
+descriptor left by a crash cannot silently point at a different daemon. The
+running daemon wins regardless of the bundled version as long as the
+management API major matches. On an incompatible major, quit the app that
+started the daemon, then reconnect to launch the bundled version. The
+`--service` descriptor remains credential-free; a service without desktop
+discovery must be used through a separately configured connection.
+
+The launching app alone supervises (and may stop) its daemon. Quitting a
+second, connected app does not stop it. If the launching app closes or
+restarts the daemon, the other app can reconnect. Listener changes must be
+made in the launching app rather than silently restarting an adopted daemon.
+
 ## Owner and paired clients
 
 Service mode creates an owner-only bootstrap key at
