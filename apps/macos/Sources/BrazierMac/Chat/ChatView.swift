@@ -265,10 +265,9 @@ struct ChatView: View {
                 if store.models.isEmpty {
                     Button("No Model Selected", action: openDownloads)
                 } else {
-                    Button {
-                        choosingModel.toggle()
-                    } label: {
-                        Label(store.model, systemImage: "chevron.up.chevron.down").lineLimit(1)
+                    ViewThatFits(in: .horizontal) {
+                        modelPickerButton(store.model).fixedSize()
+                        modelPickerButton("Choose Model…")
                     }
                     .popover(isPresented: $choosingModel) {
                         ChatModelPicker(store: store) { choosingModel = false }
@@ -300,6 +299,13 @@ struct ChatView: View {
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary))
         .frame(maxWidth: 740)
         .padding(.horizontal, 22).padding(.bottom, 18).padding(.top, 8)
+    }
+
+    private func modelPickerButton(_ title: String) -> some View {
+        Button(title, systemImage: "chevron.up.chevron.down") { choosingModel.toggle() }
+            .help(store.model)
+            .accessibilityLabel("Choose Model")
+            .accessibilityValue(store.model)
     }
 }
 
