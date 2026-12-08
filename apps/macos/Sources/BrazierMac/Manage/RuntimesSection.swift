@@ -11,7 +11,6 @@ struct RuntimesSection: View {
     @State private var installing: [String: ProgressEvent] = [:]
     @State private var plan = BuildPlan(engine: "llama.cpp")
     @State private var trustsSource = false
-    @State private var activateBuilt = true
     @State private var building: ProgressEvent?
     @State private var buildID: String?
     @State private var buildWarning: String?
@@ -72,7 +71,7 @@ struct RuntimesSection: View {
                 }
                 Text("Builds run locally. A fork runs untrusted native code: only build sources you trust.")
                     .font(.caption).foregroundStyle(.secondary)
-                Toggle("Activate when build finishes", isOn: $activateBuilt)
+                Text("The new runtime becomes active when the build finishes.").font(.caption).foregroundStyle(.secondary)
                 if let buildWarning { WarningBox(text: buildWarning) }
                 if let building { ProgressRow(event: building) }
                 HStack {
@@ -156,7 +155,6 @@ struct RuntimesSection: View {
 
     private func build() {
         let current = plan
-        let activate = activateBuilt
         building = ProgressEvent(phase: "Preparing source build")
         buildWarning = nil
         buildID = nil
@@ -164,18 +162,12 @@ struct RuntimesSection: View {
         buildTask = Task {
             defer { buildTask = nil; building = nil }
             do {
-                var binary: String?
                 for try await event in client.build(current) {
                     if event.phase == "warning", let message = event.message { buildWarning = message; continue }
                     if let id = event.result?["build_id"]?.string { buildID = id }
-                    if let path = event.result?["binary"]?.string { binary = path }
                     building = event
                 }
                 try await reload()
-                if activate, let binary, let runtime = runtimes.first(where: { $0.path == binary }) {
-                    try await client.activateRuntime(runtime.id)
-                    try await reload()
-                }
                 activity.notice = "Build finished."
             } catch BrazierError.progress(let message, let diagnostics) {
                 let hint = diagnostics?["hint"]?.string ?? diagnostics?["summary"]?.string
