@@ -13,7 +13,7 @@ pub const DATA_DIR_BUSY_EXIT_CODE: i32 = 73;
 
 pub struct DataDirLock {
     discovery: PathBuf,
-    _lock: File,
+    lock: File,
 }
 
 impl DataDirLock {
@@ -41,7 +41,7 @@ impl DataDirLock {
         }
         Ok(Some(Self {
             discovery,
-            _lock: file,
+            lock: file,
         }))
     }
 
@@ -77,6 +77,7 @@ impl DataDirLock {
 impl Drop for DataDirLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.discovery);
+        let _ = self.lock.unlock();
     }
 }
 
