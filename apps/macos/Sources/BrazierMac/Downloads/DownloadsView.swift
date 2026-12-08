@@ -12,16 +12,25 @@ struct DownloadsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Model Downloads", systemImage: "arrow.down.circle").font(.title2.bold())
+                Label("Downloads & Setup", systemImage: "arrow.down.circle").font(.title2.bold())
                 Spacer()
+                Button("Clear Finished") {
+                    if let client = store.client {
+                        Task {
+                            do { try await client.clearFinishedDownloads(); await store.refreshDownloads() }
+                            catch { issue = error.localizedDescription }
+                        }
+                    }
+                }.disabled(!store.downloads.contains { ["completed", "failed", "cancelled"].contains($0.status) })
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            if store.downloads.isEmpty {
-                ContentUnavailableView("No downloads", systemImage: "tray", description: Text("Model downloads from this host will appear here."))
+            if store.downloads.isEmpty && store.setups.isEmpty {
+                ContentUnavailableView("No activity", systemImage: "tray", description: Text("Downloads, recommendation setups, and runtime builds from this host appear here."))
                     .frame(height: 160)
             } else {
                 ScrollView {
                     VStack(spacing: 12) {
+                        ForEach(store.setups) { setup in setupRow(setup) }
                         ForEach(store.downloads) { job in download(job) }
                     }
                 }
@@ -59,6 +68,29 @@ struct DownloadsView: View {
         .task { await store.refreshDownloads() }
     }
 
+    private func setupRow(_ setup: RecommendationSetup) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(Array(setup.steps.enumerated()), id: \.offset) { _, step in
+                    LabeledContent(step.label, value: step.status.capitalized)
+                }
+                if let error = setup.error { Text(error).font(.caption).foregroundStyle(.orange) }
+                if setup.active {
+                    Button("Cancel Setup", role: .destructive) {
+                        guard let client = store.client else { return }
+                        Task {
+                            do { try await client.cancelSetup(setup.id); await store.refreshDownloads() }
+                            catch { issue = error.localizedDescription }
+                        }
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            Label("\(setup.categories.joined(separator: ", ").capitalized) setup · \(setup.status.capitalized)",
+                  systemImage: "gearshape.2")
+        }
+    }
+
     private func download(_ job: DownloadJob) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -77,14 +109,16 @@ struct DownloadsView: View {
             HStack {
                 Spacer()
                 if ["pending", "queued", "running", "downloading"].contains(job.status) {
-                    action("Pause", .pause, job)
+                    if job.kind != "runtime-build" { action("Pause", .pause, job) }
                     action("Cancel", .cancel, job)
                 } else {
                     if let model = store.models.first(where: { $0.id == job.completedChatModelID }) {
                         Button("Use Model") { store.model = model.id; store.surface = .chat; dismiss() }
                             .disabled(store.busy)
                     }
-                    if ["paused", "failed", "cancelled"].contains(job.status) { action("Resume", .resume, job) }
+                    if job.kind != "runtime-build", ["paused", "failed", "cancelled"].contains(job.status) {
+                        action("Resume", .resume, job)
+                    }
                     if job.status == "paused" {
                         action("Cancel", .cancel, job)
                     } else if ["completed", "failed", "cancelled"].contains(job.status) {
@@ -100,7 +134,11 @@ struct DownloadsView: View {
         Button(title) {
             Task {
                 do {
-                    try await store.client?.updateDownload(job.id, action)
+                    if job.kind == "runtime-build", action == .cancel {
+                        try await store.client?.cancelRuntimeBuild(job.id)
+                    } else {
+                        try await store.client?.updateDownload(job.id, action)
+                    }
                     await store.refreshDownloads()
                 } catch { issue = error.localizedDescription }
             }

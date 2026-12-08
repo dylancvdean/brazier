@@ -43,6 +43,17 @@ tar -xzf "$work/katex.tgz" -C "$math" --strip-components=2 \
   package/dist/katex.min.js package/dist/katex.min.css package/dist/fonts
 tar -xzf "$work/katex.tgz" -C "$math" --strip-components=1 package/LICENSE
 install -m 0644 "$project/math.html" "$math/math.html"
+install -m 0644 "$project/markdown.js" "$math/markdown.js"
+bundle_script() {
+  local package="$1" version="$2" hash="$3" entry="$4" output="$5"
+  curl --fail --location --silent --show-error \
+    --output "$work/$package.tgz" "https://registry.npmjs.org/$package/-/$package-$version.tgz"
+  printf '%s  %s\n' "$hash" "$package.tgz" | (cd "$work" && shasum -a 256 -c -)
+  tar -xOzf "$work/$package.tgz" "package/$entry" > "$math/$output"
+  tar -xOzf "$work/$package.tgz" package/LICENSE > "$math/$package-LICENSE"
+}
+bundle_script marked 18.4.0 884ef2bbccd03318b73667dfdf2fea215bd5b9017f6eaca07ed72f302a815cfd lib/marked.umd.js marked.js
+bundle_script dompurify 3.4.12 4fd255d4cd435ffc74d59b7ffa8b4a92f8e4a7fc84faf1d0f9d298cd7d741616 dist/purify.min.js purify.js
 
 iconset="$output/Brazier.iconset"
 mkdir -p "$iconset"

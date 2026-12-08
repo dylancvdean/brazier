@@ -31,7 +31,7 @@ struct WorkspaceRoot: View {
                 .padding(.top, 12)
                 List {
                     Section("Workspace") {
-                        ForEach(Surface.allCases) { surface in
+                        ForEach(store.enabledSurfaces + [.manage]) { surface in
                             Button { store.surface = surface } label: {
                                 Label(surface.rawValue, systemImage: surface.icon)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -148,7 +148,8 @@ struct WorkspaceRoot: View {
                     .init(title: "Search Conversations", detail: "⌘F") { store.searchRevision += 1 },
                     .init(title: "Toggle Sidebar", detail: "⌘B", action: toggleSidebar),
                     .init(title: "Choose Model…", detail: "⇧⌘M") { store.openModelPicker() },
-                    .init(title: "Connections…", detail: "⌘,") { showingConnections = true },
+                    .init(title: "Manage", detail: "⌘,") { store.surface = .manage },
+                    .init(title: "Connections…", detail: "Host profiles and pairing") { showingConnections = true },
                     .init(title: "Downloads…", detail: "⌘J") { showingDownloads = true },
                     .init(title: "Export Conversation…", detail: "Current Chat") {
                         if let chat = store.selectedConversation { export(chat) }
@@ -237,7 +238,7 @@ private struct CommandPalette: View {
                 store.newChat(privateMode: !store.incognito)
             }
         ]
-        return (actions + extra() + Surface.allCases.map { surface in
+        return (actions + extra() + (store.enabledSurfaces + [.manage]).map { surface in
             Entry(title: surface.rawValue, detail: "Workspace") { store.surface = surface }
         } + store.models.map { model in
             Entry(title: model.id, detail: "Model") { if !store.busy { store.model = model.id; store.surface = .chat } }

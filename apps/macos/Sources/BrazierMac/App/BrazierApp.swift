@@ -97,10 +97,12 @@ struct WorkspaceCommands: Commands {
                 if let store { store.newChat(privateMode: !store.incognito) }
             }.keyboardShortcut("i", modifiers: [.command, .shift])
             Button("Command Palette…") { showingPalette = true }.keyboardShortcut("k")
-            Button("Connections…") { showingConnections = true }.keyboardShortcut(",", modifiers: .command)
+            Button("Manage") { store?.surface = .manage }.keyboardShortcut(",")
+            Button("Connections…") { showingConnections = true }
             Button("Downloads…") { showingDownloads = true }.keyboardShortcut("j")
+            Button("Stop Response") { store?.stop() }.keyboardShortcut(".").disabled(store?.busy != true)
             Divider()
-            ForEach(Array(Surface.allCases.enumerated()), id: \.element) { index, surface in
+            ForEach(Array((store?.enabledSurfaces ?? Surface.shortcutOrder).enumerated()), id: \.element) { index, surface in
                 Button(surface.rawValue) { store?.surface = surface }
                     .keyboardShortcut(KeyEquivalent(Character(String(index + 1))))
             }

@@ -76,18 +76,16 @@ struct ChatView: View {
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
-                    ForEach(path.filter { ["assistant", "user"].contains($0.role) }) { item in
-                        if graph.isHostMediaContext(item) {
-                            attachmentViews(item)
-                        } else {
-                            message(item, graph: graph, canRetry: path.last?.id == item.id)
-                        }
+                    ForEach(ChatDisplayItem.build(path: path, graph: graph)) { item in
+                        message(item, graph: graph, canRetry: path.last?.id == item.id)
                     }
                     if store.busy {
                         VStack(alignment: .leading, spacing: 9) {
                             Label("Brazier", systemImage: "sparkle")
                                 .font(.headline).foregroundStyle(Color.accentColor)
-                            if !store.reasoning.isEmpty {
+                            if !store.trace.isEmpty {
+                                traceView(store.trace + (store.reasoning.isEmpty ? [] : [.reasoning(store.reasoning)]), streaming: true)
+                            } else if !store.reasoning.isEmpty {
                                 ReasoningView(text: store.reasoning, streaming: true)
                                 .foregroundStyle(.secondary)
                             }
@@ -112,7 +110,8 @@ struct ChatView: View {
         }
     }
 
-    private func message(_ item: Message, graph: MessageGraph, canRetry: Bool) -> some View {
+    private func message(_ displayed: ChatDisplayItem, graph: MessageGraph, canRetry: Bool) -> some View {
+        let item = displayed.message
         let root = graph.turnRoot(of: item)
         let siblings = graph.siblings(of: root)
         let index = siblings.firstIndex(where: { $0.id == root.id })
@@ -132,7 +131,7 @@ struct ChatView: View {
                 }
                 Button {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(item.content.text, forType: .string)
+                    NSPasteboard.general.setString(displayed.answer, forType: .string)
                 } label: { Image(systemName: "doc.on.doc") }
                 .help("Copy")
                 if item.role == "user" {
@@ -154,19 +153,56 @@ struct ChatView: View {
                 }
             }
             .buttonStyle(.borderless)
-            if let reasoning = item.reasoning, !reasoning.isEmpty {
+            if displayed.trace.count == 1, case .reasoning(let reasoning) = displayed.trace[0] {
                 ReasoningView(text: reasoning)
                     .foregroundStyle(.secondary)
+            } else if !displayed.trace.isEmpty {
+                traceView(displayed.trace)
             }
-            MessageContentView(text: item.content.text)
-            attachmentViews(item)
+            MessageContentView(text: displayed.answer)
+            if item.role == "user" { attachmentViews(item.attachments) }
         }
         .padding(item.role == "user" ? 14 : 0)
         .background(item.role == "user" ? Color.secondary.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func attachmentViews(_ item: Message) -> some View {
-        ForEach(Array(item.attachments.enumerated()), id: \.offset) { _, file in
+    private func traceView(_ trace: [TraceStep], streaming: Bool = false) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(trace.enumerated()), id: \.offset) { _, step in
+                    switch step {
+                    case .reasoning(let text), .text(let text): MessageContentView(text: text)
+                    case .tool(let call):
+                        DisclosureGroup {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if !call.arguments.isEmpty {
+                                    ScrollView(.horizontal) {
+                                        Text(call.arguments).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                                    }
+                                }
+                                if !call.output.isEmpty { MessageContentView(text: call.output) }
+                                if let client = store.client {
+                                    ForEach(call.media ?? [], id: \.sha256) { file in
+                                        AttachmentView(hash: file.sha256, name: file.name ?? file.sha256,
+                                                       image: file.mime_type.hasPrefix("image/"), client: client)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(call.name, systemImage: call.is_error ? "exclamationmark.triangle" : "wrench.and.screwdriver")
+                        }
+                    case .media(let files): attachmentViews(files)
+                    }
+                }
+            }.padding(.top, 4)
+        } label: {
+            Label(streaming ? "Working…" : "Reasoning and tool activity", systemImage: "list.bullet.rectangle")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func attachmentViews(_ files: [JSONValue]) -> some View {
+        ForEach(Array(files.enumerated()), id: \.offset) { _, file in
             if let hash = file["sha256"]?.string, let client = store.client {
                 AttachmentView(hash: hash, name: file["name"]?.string ?? hash,
                                image: file["mime_type"]?.string?.hasPrefix("image/") == true, client: client)

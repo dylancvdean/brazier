@@ -111,9 +111,13 @@ struct ConnectionsView: View {
                 }
                 .tabItem { Label("Pair", systemImage: "link") }
                 .tag(1)
+                InviteHostView(store: store)
+                    .id(store.profile.id)
+                    .tabItem { Label("Invite Devices", systemImage: "person.badge.plus") }
+                    .tag(2)
             }
             .formStyle(.grouped)
-            .frame(height: 240)
+            .frame(height: tab == 2 ? 415 : 240)
             if working { ProgressView().controlSize(.small) }
             if let error { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
         }

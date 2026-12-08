@@ -53,7 +53,7 @@ public struct ConnectionProfile: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
-public struct PairingInvite: Decodable, Sendable {
+public struct PairingInvite: Codable, Sendable {
     public let version: Int
     public let origin: String
     public let pairingId: String
@@ -62,6 +62,30 @@ public struct PairingInvite: Decodable, Sendable {
     public let scopes: [String]
     public let expiresAt: Int
     public let certificateSha256: String?
+
+    public init(origin: URL, hostName: String, pairing: PairingPreview.Pairing, code: String, pin: String?) {
+        version = 1
+        self.origin = origin.absoluteString
+        self.hostName = hostName
+        pairingId = pairing.id
+        self.code = code
+        scopes = pairing.scopes
+        expiresAt = pairing.expires_at
+        certificateSha256 = pin
+    }
+
+    public func encoded() throws -> String {
+        "brazier-pairing:" + String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
+    }
+
+    public static func shareableOrigin(_ input: String) throws -> URL {
+        let origin = try ConnectionProfile.remoteOrigin(input)
+        let host = origin.host(percentEncoded: false)?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[].")) ?? ""
+        guard !host.isEmpty, host != "localhost", !host.hasSuffix(".localhost"),
+              host != "0.0.0.0", !host.hasPrefix("127."), host != "::", host != "::1", !host.hasPrefix("::ffff:")
+        else { throw BrazierError.response("Enter an HTTPS host address reachable from another device.") }
+        return origin
+    }
 
     public static func parse(_ input: String) throws -> PairingInvite {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -79,14 +103,28 @@ public struct PairingInvite: Decodable, Sendable {
 }
 
 public struct PairingPreview: Decodable, Sendable {
-    public struct Pairing: Decodable, Sendable {
+    public struct Pairing: Decodable, Identifiable, Sendable {
         public let id: String
         public let client_name: String
         public let scopes: [String]
         public let expires_at: Int
+        public let consumed_at: String?
+        public let attempts: Int?
+        public let max_attempts: Int?
+        public var pending: Bool {
+            consumed_at == nil && Date().timeIntervalSince1970 < Double(expires_at) &&
+                (attempts ?? 0) < (max_attempts ?? .max)
+        }
     }
     public let daemon: DaemonInfo.Identity
     public let pairing: Pairing
+}
+
+public struct PairedDevice: Decodable, Identifiable, Sendable {
+    public let id: String
+    public let name: String
+    public let scopes: [String]
+    public let revoked_at: String?
 }
 
 final class ConnectionTrust: NSObject, URLSessionTaskDelegate, @unchecked Sendable {

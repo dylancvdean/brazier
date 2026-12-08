@@ -6,11 +6,11 @@ struct MessageContentView: View {
     let text: String
 
     private enum Block {
-        case markdown(String), code(String, String), math(String)
+        case markdown(String), code(String, String)
     }
 
     private var blocks: [Block] {
-        let pattern = #"```([^\n]*)\n([\s\S]*?)(?:\n?```|$)|\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\((.+?)\\\)|(?<![\\$])\$([^$\n]+?)\$"#
+        let pattern = #"(?m)^ {0,3}```([^\n]*)\n([\s\S]*?)(?:\n?^ {0,3}```[ \t]*$|\z)"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [.markdown(text)] }
         var result: [Block] = []
         var index = text.startIndex
@@ -19,8 +19,6 @@ struct MessageContentView: View {
             if index < whole.lowerBound { result.append(.markdown(String(text[index..<whole.lowerBound]))) }
             if let lang = Range(match.range(at: 1), in: text), let code = Range(match.range(at: 2), in: text) {
                 result.append(.code(String(text[lang]), String(text[code])))
-            } else if let math = (3...6).compactMap({ Range(match.range(at: $0), in: text) }).first {
-                result.append(.math(String(text[math])))
             }
             index = whole.upperBound
         }
@@ -33,25 +31,7 @@ struct MessageContentView: View {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .markdown(let body):
-                    ForEach(Array(body.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
-                        let raw = line.trimmingCharacters(in: .whitespaces)
-                        if raw.hasPrefix("# "), let title = raw.split(separator: " ", maxSplits: 1).last {
-                            markdown(String(title)).font(.title2.weight(.semibold))
-                        } else if raw.hasPrefix("## ") || raw.hasPrefix("### ") {
-                            markdown(String(raw.split(separator: " ", maxSplits: 1).last ?? "")).font(.headline)
-                        } else if raw.hasPrefix("- ") || raw.hasPrefix("* ") {
-                            markdown("• " + raw.dropFirst(2))
-                        } else if raw.hasPrefix("> ") {
-                            HStack(spacing: 8) {
-                                Rectangle().fill(.tertiary).frame(width: 3)
-                                markdown(String(raw.dropFirst(2))).foregroundStyle(.secondary)
-                            }.fixedSize(horizontal: false, vertical: true)
-                        } else if ["---", "***", "___"].contains(raw) {
-                            Divider()
-                        } else if !raw.isEmpty {
-                            markdown(line)
-                        }
-                    }
+                    if !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { MarkdownBlock(source: body) }
                 case .code(let language, let code):
                     VStack(alignment: .leading, spacing: 7) {
                         HStack {
@@ -68,8 +48,6 @@ struct MessageContentView: View {
                         }
                     }
                     .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-                case .math(let formula):
-                    FormulaBlock(formula: formula)
                 }
             }
         }
@@ -78,11 +56,6 @@ struct MessageContentView: View {
             guard ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") else { return .discarded }
             return .systemAction
         })
-    }
-
-    private func markdown(_ value: String) -> Text {
-        Text((try? AttributedString(markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-             ?? AttributedString(value))
     }
 
     private func highlight(_ code: String, language: String) -> AttributedString {
@@ -124,30 +97,32 @@ struct MessageContentView: View {
     }
 }
 
-private struct FormulaBlock: View {
-    let formula: String
-    @State private var height: CGFloat = 36
+private struct MarkdownBlock: View {
+    let source: String
+    @State private var height: CGFloat = 20
 
     var body: some View {
         if let url = Bundle.main.url(forResource: "math", withExtension: "html", subdirectory: "Math") {
-            FormulaView(formula: formula, page: url, height: $height)
+            MarkdownDocument(source: source, page: url, height: $height)
+                .frame(maxWidth: .infinity)
                 .frame(height: height)
-                .accessibilityLabel(formula)
         } else {
-            Text(formula).font(.system(.body, design: .monospaced))
+            Text(source)
         }
     }
 }
 
-private struct FormulaView: NSViewRepresentable {
-    let formula: String
+private struct MarkdownDocument: NSViewRepresentable {
+    let source: String
     let page: URL
     @Binding var height: CGFloat
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     func makeNSView(context: Context) -> WKWebView {
-        let view = WKWebView()
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController.add(context.coordinator, name: "markdownHeight")
+        let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = context.coordinator
         view.underPageBackgroundColor = .clear
         view.setValue(false, forKey: "drawsBackground")
@@ -160,12 +135,16 @@ private struct FormulaView: NSViewRepresentable {
         context.coordinator.update(view)
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
-        var parent: FormulaView
+    static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "markdownHeight")
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+        var parent: MarkdownDocument
         private var loaded = false
         private var rendered: String?
 
-        init(parent: FormulaView) { self.parent = parent }
+        init(parent: MarkdownDocument) { self.parent = parent }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             loaded = true
@@ -174,23 +153,35 @@ private struct FormulaView: NSViewRepresentable {
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            decisionHandler(navigationAction.request.url == parent.page ? .allow : .cancel)
+            if navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url,
+               ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") {
+                NSWorkspace.shared.open(url)
+            }
+            decisionHandler(!loaded && navigationAction.request.url == parent.page ? .allow : .cancel)
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            if let height = message.body as? Double, height.isFinite, height > 0 {
+                parent.height = ceil(height)
+            }
         }
 
         func update(_ view: WKWebView) {
-            let value = parent.formula
+            let value = parent.source
             guard loaded, rendered != value else { return }
             rendered = value
             Task {
                 let result = try? await view.callAsyncJavaScript("""
-                    const target = document.getElementById('math');
-                    if (window.katex) katex.render(formula, target, { trust: false, throwOnError: false });
-                    else target.textContent = formula;
-                    await document.fonts.ready;
-                    return target.getBoundingClientRect().height;
-                    """, arguments: ["formula": value], in: nil, contentWorld: .page)
+                    try {
+                        return await window.renderMarkdown(source);
+                    } catch {
+                        const target = document.getElementById('markdown');
+                        target.textContent = source;
+                        return target.getBoundingClientRect().height;
+                    }
+                    """, arguments: ["source": value], in: nil, contentWorld: .page)
                 if self.rendered == value, let measured = result as? Double {
-                    self.parent.height = max(24, ceil(measured))
+                    self.parent.height = max(2, ceil(measured))
                 }
             }
         }

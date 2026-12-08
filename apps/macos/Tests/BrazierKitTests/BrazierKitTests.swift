@@ -3,6 +3,28 @@ import XCTest
 @testable import BrazierKit
 
 final class BrazierKitTests: XCTestCase {
+    func testTraceGroupsToolOutputAndReasoningBeforeTheFinalAnswer() throws {
+        let wire = #"""
+        [
+          {"id":"u","role":"user","content":"Question"},
+          {"id":"a","parent_id":"u","role":"assistant","content":"Checking","metadata":{"reasoning_content":"Think"},"tool_calls":[{"id":"call","function":{"name":"lookup","arguments":"{}"}}]},
+          {"id":"t","parent_id":"a","role":"tool","tool_call_id":"call","content":"Result"},
+          {"id":"f","parent_id":"t","role":"assistant","content":"Answer","metadata":{"reasoning_content":"Think again"}},
+          {"id":"m","parent_id":"f","role":"assistant","content":[{"type":"brazier_blob","brazier_blob":{"sha256":"image","mime_type":"image/png","call_id":"call"}}],"metadata":{"generated_media_display":true}}
+        ]
+        """#
+        let path = try JSONDecoder().decode([Message].self, from: Data(wire.utf8))
+        let items = ChatDisplayItem.build(path: path, graph: MessageGraph(path))
+        XCTAssertEqual(items.map(\.answer), ["Question", "Answer"])
+        let trace = try XCTUnwrap(items.last).trace
+        XCTAssertEqual(trace.first, .reasoning("Think"))
+        XCTAssertEqual(trace.last, .reasoning(" again"))
+        XCTAssertEqual(trace.count, 4)
+        guard case .tool(let call) = trace[2] else { return XCTFail("Expected tool result") }
+        XCTAssertEqual(call.output, "Result")
+        XCTAssertEqual(call.media?.map(\.sha256), ["image"])
+    }
+
     func testDownloadUsesRepositoryAndFullFilenameAsModelIdentity() throws {
         let payload = #"{"id":"1","kind":"gguf","repo_id":"acme/model","filename":"quant/model.gguf","status":"completed"}"#
         let decoder = JSONDecoder()

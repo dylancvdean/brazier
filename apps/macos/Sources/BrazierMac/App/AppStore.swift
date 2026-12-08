@@ -7,6 +7,7 @@ enum Surface: String, CaseIterable, Identifiable {
     case chat = "Chat", generate = "Generate", voice = "Voice", agent = "Agent", computer = "Computer", manage = "Manage"
 
     var id: Self { self }
+    static let shortcutOrder: [Self] = [.chat, .agent, .generate, .voice, .computer]
     var icon: String {
         switch self {
         case .chat: "bubble.left.and.bubble.right"
@@ -33,6 +34,11 @@ final class AppStore {
     var models: [Model] = []
     var model = UserDefaults.standard.string(forKey: "chatModel") ?? ""
     var downloads: [DownloadJob] = []
+    var setups: [RecommendationSetup] = []
+    var workspaceModes: [String: Bool] = [:]
+    var enabledSurfaces: [Surface] {
+        Surface.shortcutOrder.filter { workspaceModes[$0.rawValue.lowercased()] != false }
+    }
     var draft = ""
     var attachments: [Blob] = []
     var incognito = false
@@ -41,6 +47,7 @@ final class AppStore {
     var editing: Message?
     var partial = ""
     var reasoning = ""
+    var trace: [TraceStep] = []
     var loadingMessage = ""
     var busy = false
     var savingPrompt = false
@@ -124,13 +131,18 @@ final class AppStore {
             conversations = []
             models = []
             downloads = []
+            setups = []
+            workspaceModes = [:]
         }
         issue = nil
         info = host
         self.client = client
         profile = next
         UserDefaults.standard.set(next.id, forKey: "selectedProfile")
+        async let savedModes = try? client.workspaceModes()
+        let revision = connectionRevision
         await refresh()
+        if let modes = await savedModes, revision == connectionRevision { workspaceModes = modes }
     }
 
     func saveRemote(name: String, address: String, key: String?, pin: String?, identity: String? = nil,
@@ -230,8 +242,11 @@ final class AppStore {
         let connection = connectionRevision
         downloadRefreshRevision += 1
         let request = downloadRefreshRevision
+        async let setupList = try? client.recommendationSetups()
         let updated = try? await client.downloads()
+        let currentSetups = await setupList
         guard !Task.isCancelled, connection == connectionRevision, request == downloadRefreshRevision else { return }
+        setups = currentSetups ?? []
         guard let updated else {
             downloads = []
             return
@@ -408,6 +423,7 @@ final class AppStore {
         issue = nil
         partial = ""
         reasoning = ""
+        trace = []
         loadingMessage = "Preparing reply…"
         let selectedModel = model
         UserDefaults.standard.set(selectedModel, forKey: "chatModel")
@@ -417,6 +433,7 @@ final class AppStore {
                 savingPrompt = false
                 partial = ""
                 reasoning = ""
+                trace = []
                 loadingMessage = ""
                 generation = nil
             }
@@ -450,6 +467,10 @@ final class AppStore {
                     switch event {
                     case .text(let token): partial += token
                     case .reasoning(let token): reasoning += token
+                    case .tool(let call):
+                        if !reasoning.isEmpty { trace.append(.reasoning(reasoning)); reasoning = "" }
+                        if !partial.isEmpty { trace.append(.text(partial)); partial = "" }
+                        trace.append(.tool(call))
                     case .status(let status): loadingMessage = status
                     case .saved(let committed): saved = committed
                     }

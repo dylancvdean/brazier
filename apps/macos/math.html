@@ -5,7 +5,22 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; font-src 'self' file:">
 <link rel="stylesheet" href="katex.min.css">
 <script src="katex.min.js"></script>
-<body style="margin:0;background:transparent;overflow:hidden">
-<div id="math" style="padding:5px"></div>
+<script src="marked.js"></script>
+<script src="purify.js"></script>
+<script src="markdown.js" defer></script>
+<style>
+body { margin: 0; font: 13px -apple-system, sans-serif; overflow-x: hidden; background: transparent; }
+#markdown { display: flow-root; overflow-wrap: anywhere; padding: 1px; }
+#markdown > :first-child { margin-top: 0; }
+#markdown > :last-child { margin-bottom: 0; }
+table { border-collapse: collapse; margin: .6em 0; }
+td, th { border: 1px solid GrayText; padding: .3em .55em; }
+th { background: color-mix(in srgb, CanvasText 8%, transparent); }
+blockquote { border-inline-start: 3px solid GrayText; padding-inline-start: .6em; margin-inline-start: 0; }
+code { font-family: ui-monospace, monospace; background: color-mix(in srgb, CanvasText 8%, transparent); }
+.katex-display { overflow-x: auto; }
+</style>
+<body>
+<div id="markdown"></div>
 </body>
 </html>

@@ -201,6 +201,21 @@ public struct Blob: Codable, Identifiable, Sendable {
     }
 }
 
+public struct RecommendationSetup: Decodable, Identifiable, Sendable {
+    public struct Step: Decodable, Sendable {
+        public let label: String
+        public let status: String
+        public let job_id: String?
+    }
+    public let id: String
+    public let recommendation_id: String
+    public let categories: [String]
+    public let status: String
+    public let steps: [Step]
+    public let error: String?
+    public var active: Bool { ["pending", "running", "paused"].contains(status) }
+}
+
 public struct DaemonInfo: Decodable, Sendable {
     public struct User: Decodable, Sendable {
         public let id: String
