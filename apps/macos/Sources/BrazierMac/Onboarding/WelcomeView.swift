@@ -174,11 +174,11 @@ struct WelcomeView: View {
     private func finish(showActivity: Bool = false) {
         if step == 3, selected.contains("computer_use"), store.client != nil {
             perform { client in
-                var modes = try await client.workspaceModes()
-                if modes["computer"] == false {
+                if var modes = try? await client.workspaceModes(), modes["computer"] == false {
                     modes["computer"] = true
-                    try await client.saveWorkspaceModes(modes)
-                    store.workspaceModes = modes
+                    if (try? await client.saveWorkspaceModes(modes)) != nil {
+                        store.workspaceModes = modes
+                    }
                 }
                 close(showActivity: showActivity)
             }
