@@ -86,7 +86,11 @@ struct DownloadsView: View {
                             .disabled(store.busy)
                     }
                     if ["paused", "failed", "cancelled"].contains(job.status) { action("Resume", .resume, job) }
-                    action("Dismiss", .dismiss, job)
+                    if job.status == "paused" {
+                        action("Cancel", .cancel, job)
+                    } else if ["completed", "failed", "cancelled"].contains(job.status) {
+                        action("Dismiss", .dismiss, job)
+                    }
                 }
             }
         }
