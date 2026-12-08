@@ -996,7 +996,9 @@ impl Runner<'_> {
         let mut context = model_settings::load(&self.state.data_dir)
             .text(&self.run.model)
             .and_then(|profile| profile.context_size)
-            .unwrap_or(settings.context_size);
+            .or_else(|| {
+                (!remote::is_remote_model(&self.run.model)).then_some(settings.context_size)
+            });
         let parallel = agent_harness::parallel_tools(&self.run.model);
         'turn: loop {
             self.auth = current_auth(self.state, &self.auth).await?;
@@ -1049,6 +1051,7 @@ impl Runner<'_> {
                 &self.tool_images,
             );
             if !already_compacted
+                && let Some(context) = context
                 && compaction::should_compact(
                     &transcript,
                     prompt["system_prompt"].as_str().map_or(0, str::len)
@@ -1119,7 +1122,7 @@ impl Runner<'_> {
                         context_total,
                     } => {
                         if let Some(size) = context_total.filter(|size| *size > 0) {
-                            context = size;
+                            context = Some(size);
                         }
                         self.emit_event("prefill-progress", json!({ "total":total,"cached":cached,"processed":processed,"elapsedMs":elapsed_ms,"contextTotal":context_total })).await?;
                     }
