@@ -7,10 +7,16 @@ public struct BrazierClient: Sendable {
     private let session: URLSession
 
     public init(origin: URL, apiKey: String? = nil, certificateSha256: String? = nil, localControlKey: String? = nil) {
+        self.init(origin: origin, apiKey: apiKey, certificateSha256: certificateSha256, localControlKey: localControlKey,
+                  protocolClasses: nil)
+    }
+
+    init(origin: URL, apiKey: String?, certificateSha256: String?, localControlKey: String?, protocolClasses: [AnyClass]?) {
         self.origin = origin
         self.apiKey = apiKey
         self.localControlKey = ["127.0.0.1", "[::1]", "::1"].contains(origin.host ?? "") ? localControlKey : nil
         let configuration = URLSessionConfiguration.ephemeral
+        if let protocolClasses { configuration.protocolClasses = protocolClasses }
         configuration.timeoutIntervalForRequest = 90
         configuration.urlCache = nil
         configuration.httpShouldSetCookies = false
@@ -48,6 +54,7 @@ public struct BrazierClient: Sendable {
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let apiKey { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
+        if let localControlKey { request.setValue(localControlKey, forHTTPHeaderField: "X-Brazier-Local-Control") }
         if let body {
             request.httpBody = try JSONEncoder().encode(body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -205,6 +212,9 @@ public struct BrazierClient: Sendable {
         let parts: [BundlePart]?
         let variant: String?
         public let gated: Bool?
+        public let quant: String?
+        public let tight: Bool?
+        public let context_tokens: Int?
 
         struct BundlePart: Decodable, Sendable { let bundle_id: String; let variant: String? }
         var bundles: [BundlePart] { parts ?? bundle_id.map { [.init(bundle_id: $0, variant: nil)] } ?? [] }
@@ -327,6 +337,24 @@ public struct BrazierClient: Sendable {
         public let architecture: String
         public let memory_bytes: Int64?
         public let recommended_target: String
+        public let gpu: String?
+        public let logical_cpus: Int?
+        public let usable_model_memory_bytes: Int64?
+        public let targets: [Target]?
+
+        public struct Target: Decodable, Sendable, Identifiable {
+            public let id: String
+            public let name: String
+            public let available: Bool
+            public let recommended: Bool
+            public let managed_install: Bool
+            public let detail: String
+        }
+
+        /// The platform tag source builds are gated on, e.g. `macos-arm64`.
+        public var platform: String {
+            "\(os)-\(architecture == "aarch64" || architecture == "arm64" ? "arm64" : architecture == "x86_64" ? "x64" : architecture)"
+        }
     }
 
     public struct Toolchain: Decodable, Sendable {
@@ -336,9 +364,17 @@ public struct BrazierClient: Sendable {
             public let label: String
             public let available: Bool
             public let install_hint: String?
+            public let required_for: String?
+        }
+        public struct Platforms: Decodable, Sendable {
+            public let mlx: Bool?
+            public let streaming_asr: Bool?
         }
         public let tools: [Tool]
         public let os: OS
+        public let platforms: Platforms?
+        /// What the host printed while installing prerequisites.
+        public var output: String?
         public var canInstallPrerequisites: Bool { os.family == "macos" && tools.contains { !$0.available } }
     }
 
@@ -346,10 +382,12 @@ public struct BrazierClient: Sendable {
 
     public func toolchain(_ needs: [String: Bool], install: Bool = false) async throws -> Toolchain {
         if install {
-            struct Result: Decodable { let status: Toolchain }
+            struct Result: Decodable { let status: Toolchain; let output: String? }
             let result: Result = try await request("/api/v1/toolchain", method: "POST",
                                                    body: .object(needs.mapValues(JSONValue.bool)))
-            return result.status
+            var status = result.status
+            status.output = result.output
+            return status
         }
         let query = needs.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: "&")
         return try await request("/api/v1/toolchain?\(query)")
@@ -534,12 +572,14 @@ public struct BrazierClient: Sendable {
     }
 
     public func createInvite(origin: URL, pin: String?, host: DaemonInfo.Identity, name: String,
-                             scopes: [String]) async throws -> PairingInvite {
+                             scopes: [String], user: String? = nil) async throws -> PairingInvite {
         try await BrazierClient(origin: origin, certificateSha256: pin).verifyPairingOrigin(expectedIdentity: host.instance_id)
         struct Created: Decodable { let pairing: PairingPreview.Pairing; let code: String }
-        let created: Created = try await request("/api/v1/auth/pairings", method: "POST", body: .object([
+        var body: [String: JSONValue] = [
             "client_name": .string(name), "scopes": .array(scopes.map(JSONValue.string)), "ttl_seconds": .number(300)
-        ]))
+        ]
+        if let user { body["user_id"] = .string(user) }
+        let created: Created = try await request("/api/v1/auth/pairings", method: "POST", body: .object(body))
         return PairingInvite(origin: origin, hostName: host.display_name, pairing: created.pairing, code: created.code, pin: pin)
     }
 
@@ -568,6 +608,39 @@ public struct BrazierClient: Sendable {
         ]))
         guard !result.api_key.isEmpty else { throw BrazierError.response("The host did not provide a pairing credential.") }
         return result.api_key
+    }
+
+    /// Streams a long operation's progress events until it finishes or fails.
+    public func progress(_ path: String, body: JSONValue) -> AsyncThrowingStream<ProgressEvent, Error> {
+        AsyncThrowingStream { stream in
+            let task = Task {
+                do {
+                    let request = try urlRequest(path, method: "POST", body: body, headers: ["Accept": "text/event-stream"])
+                    let (bytes, response) = try await session.bytes(for: request)
+                    if let http = response as? HTTPURLResponse, !(200..<300 ~= http.statusCode) {
+                        var payload = Data()
+                        for try await byte in bytes {
+                            payload.append(byte)
+                            if payload.count >= 65_536 { break }
+                        }
+                        try check(response, payload)
+                    }
+                    var parser = ServerEvents()
+                    for try await byte in bytes {
+                        guard let frame = parser.consume(byte), !frame.isEmpty else { continue }
+                        if frame == "[DONE]" { break }
+                        let event = try JSONDecoder().decode(ProgressEvent.self, from: Data(frame.utf8))
+                        stream.yield(event)
+                        if let error = event.error { throw BrazierError.progress(error, event.result) }
+                        if event.isTerminal { stream.finish(); return }
+                    }
+                    throw BrazierError.response("The operation ended without a completion event.")
+                } catch {
+                    stream.finish(throwing: error)
+                }
+            }
+            stream.onTermination = { _ in task.cancel() }
+        }
     }
 
     public struct HostTurn: Sendable {

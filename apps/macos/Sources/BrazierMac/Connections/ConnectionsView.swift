@@ -4,6 +4,7 @@ import SwiftUI
 struct ConnectionsView: View {
     @Environment(\.dismiss) private var dismiss
     let store: AppStore
+    var embedded = false
     @State private var name = ""
     @State private var address = ""
     @State private var key = ""
@@ -22,7 +23,7 @@ struct ConnectionsView: View {
                 Label("Connections", systemImage: "point.3.connected.trianglepath.dotted")
                     .font(.title2.bold())
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                if !embedded { Button("Done") { dismiss() }.keyboardShortcut(.cancelAction) }
             }
             ForEach(store.profiles) { profile in
                 HStack {
@@ -111,19 +112,22 @@ struct ConnectionsView: View {
                 }
                 .tabItem { Label("Pair", systemImage: "link") }
                 .tag(1)
-                InviteHostView(store: store)
-                    .id(store.profile.id)
-                    .tabItem { Label("Invite Devices", systemImage: "person.badge.plus") }
-                    .tag(2)
+                if !embedded {
+                    InviteHostView(store: store)
+                        .id(store.profile.id)
+                        .tabItem { Label("Invite Devices", systemImage: "person.badge.plus") }
+                        .tag(2)
+                }
             }
             .formStyle(.grouped)
-            .frame(height: tab == 2 ? 415 : 240)
+            .frame(height: tab == 2 ? 470 : 240)
             if working { ProgressView().controlSize(.small) }
             if let error { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
         }
         .disabled(working || store.busy)
         .padding(20)
-        .frame(width: 530)
+        .frame(width: embedded ? nil : 530)
+        .frame(maxWidth: embedded ? 620 : nil, maxHeight: embedded ? .infinity : nil, alignment: .top)
         .interactiveDismissDisabled(working)
         .alert("Discard this incognito chat?", isPresented: Bindable(store).confirmingConnectionDiscard) {
             Button("Keep Chat", role: .cancel) { store.resolveConnectionDiscard(false) }

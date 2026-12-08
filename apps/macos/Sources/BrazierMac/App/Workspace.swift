@@ -124,6 +124,8 @@ struct WorkspaceRoot: View {
                             Button("Reconnect") { Task { await store.connect() } }
                         }
                     }
+                case .manage:
+                    ManageView(store: store)
                 default:
                     ContentUnavailableView(store.surface.rawValue, systemImage: store.surface.icon,
                                            description: Text("This workspace will be available in a future native update."))

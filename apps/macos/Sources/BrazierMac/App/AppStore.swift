@@ -74,6 +74,9 @@ final class AppStore {
         profile = profiles.first { $0.id == UserDefaults.standard.string(forKey: "selectedProfile") } ?? .local
     }
 
+    /// The certificate pin invitations from this Mac's own daemon carry.
+    var localCertificate: String? { profile.origin == nil ? daemon.certificateSha256 : nil }
+
     var path: [Message] { MessageGraph(messages).path(to: leaf) }
     var selectedConversation: Conversation?
     var selecting = false
@@ -233,7 +236,11 @@ final class AppStore {
             }
             guard revision == connectionRevision else { return }
             models = updated
-            if !models.contains(where: { $0.id == model }) { model = models.first?.id ?? "" }
+            if !models.contains(where: { $0.id == model }) {
+                let preferred = try? await client.runtimeSettings()["default_chat_model"]?.string
+                guard revision == connectionRevision, !models.contains(where: { $0.id == model }) else { return }
+                model = models.first { $0.id == preferred }?.id ?? models.first?.id ?? ""
+            }
         } catch { report(error) }
     }
 

@@ -9,6 +9,7 @@ final class LocalDaemon {
         let address: String
         let api_key: String?
         let local_control_key: String?
+        let tls_certificate_sha256: String?
         let boot_id: String
         let pid: Int32
         let version: String
@@ -21,6 +22,8 @@ final class LocalDaemon {
     }
 
     private var owned: Process?
+    /// The data directory's TLS certificate, which pairing invitations pin.
+    private(set) var certificateSha256: String?
     private var pending: Task<BrazierClient, Error>?
 
     static let defaultDirectory = ProcessInfo.processInfo.environment["BRAZIER_DATA_DIR"].map { URL(fileURLWithPath: $0) }
@@ -102,6 +105,7 @@ final class LocalDaemon {
         let client = BrazierClient(origin: url, apiKey: ready.api_key, localControlKey: ready.local_control_key)
         let info = try await client.info()
         guard info.boot_id == ready.boot_id else { return nil }
+        certificateSha256 = ready.tls_certificate_sha256
         return client
     }
 

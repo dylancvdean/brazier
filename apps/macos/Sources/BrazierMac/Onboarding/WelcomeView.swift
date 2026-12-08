@@ -1,202 +1,293 @@
 import BrazierKit
 import SwiftUI
 
+/// The first-launch walkthrough: what to use Brazier for, an optional Hugging Face token,
+/// only the host tools those choices need, then one recommended model per choice.
 struct WelcomeView: View {
+    enum Stage: Int { case features, token, checklist, models }
+
     @Environment(\.dismiss) private var dismiss
     @AppStorage("finishedWelcome") private var finished = false
-    @State private var step = 0
-    @State private var selected: Set<String> = ["text"]
+    @State private var stage = Stage.features
+    @State private var wanted: [String] = ["text"]
+    @State private var computerUse = false
     @State private var customRuntimes = false
     @State private var token = ""
-    @State private var tokenConfigured = false
+    @State private var tokenSource = "none"
     @State private var hardware: BrazierClient.Hardware?
     @State private var toolchain: BrazierClient.Toolchain?
     @State private var recommendations: BrazierClient.Recommendations?
-    @State private var queued: Set<String> = []
-    @State private var working = false
-    @State private var issue: String?
+    @State private var setupOutput: String?
+    @State private var activity = Activity()
     let store: AppStore
     let openConnections: () -> Void
     let openDownloads: () -> Void
 
-    private static let features = [("text", "Chat"), ("agent", "Agent"), ("image", "Image Generation"),
-                                   ("video", "Video Generation"), ("voice", "Voice"), ("computer_use", "Computer Use")]
+    static let features = [("text", "Chat", "Talk with a model running on this machine."),
+                           ("agent", "Agent", "Let a model edit files and run commands in a folder you choose."),
+                           ("image", "Image", "Make images from a prompt."),
+                           ("video", "Video", "Make short clips from a prompt."),
+                           ("voice", "Voice (alpha)", "Speak with a model in real time.")]
+
+    private var computerUseUnavailable: Bool { hardware?.os == "windows" }
     private var needs: [String: Bool] {
-        ["custom_runtimes": customRuntimes, "voice": selected.contains("voice"),
-         "computer_use": selected.contains("computer_use"), "video": selected.contains("video")]
+        ["custom_runtimes": customRuntimes, "voice": wanted.contains("voice"),
+         "computer_use": computerUse, "video": wanted.contains("video")]
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Step \(step + 1) of 4", systemImage: "flame.fill").foregroundStyle(Color.accentColor)
-            Text(["Welcome to Brazier Native", "Hugging Face", "Host Prerequisites", "Recommended Models"][step])
-                .font(.largeTitle.bold())
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    switch step {
-                    case 0:
-                        Text("Choose what you want to set up on this host.")
-                        ForEach(Self.features, id: \.0) { key, label in
-                            Toggle(label, isOn: Binding(get: { selected.contains(key) }, set: {
-                                if $0 { selected.insert(key) } else { selected.remove(key) }
-                            }))
-                        }
-                        Toggle("Custom runtimes (advanced)", isOn: $customRuntimes)
-                    case 1:
-                        Text(tokenConfigured ? "This host already has a token." :
-                                "A token is optional but needed for some models. The host stores it, not this app.")
-                        SecureField("Hugging Face access token", text: $token)
-                        Link("Manage Hugging Face tokens", destination: URL(string: "https://huggingface.co/settings/tokens")!)
-                    case 2:
-                        if let hardware {
-                            LabeledContent("Host", value: "\(hardware.os) · \(hardware.architecture)")
-                            if let bytes = hardware.memory_bytes {
-                                LabeledContent("Memory", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .memory))
-                            }
-                            LabeledContent("Recommended runtime target", value: hardware.recommended_target)
-                        }
-                        if let toolchain {
-                            if toolchain.tools.isEmpty { Label("No additional tools required", systemImage: "checkmark.circle") }
-                            ForEach(toolchain.tools) { tool in
-                                VStack(alignment: .leading) {
-                                    Label(tool.label, systemImage: tool.available ? "checkmark.circle" : "exclamationmark.circle")
-                                    if !tool.available, let hint = tool.install_hint { Text(hint).foregroundStyle(.secondary) }
-                                }
-                            }
-                            if toolchain.canInstallPrerequisites {
-                                Button("Install Host Prerequisites") {
-                                    perform { self.toolchain = try await $0.toolchain(needs, install: true) }
-                                }
-                            }
-                            Button("Check Again") { checkHost() }
-                        }
-                    default:
-                        if let recommendations {
-                            if let tier = recommendations.tier_gb { Text("Recommendations for the \(tier) GB tier").foregroundStyle(.secondary) }
-                            ForEach(Self.features.filter { selected.contains($0.0) }, id: \.0) { key, label in
-                                if key == "voice", let voice = recommendations.voice {
-                                    ForEach(voice.models) { model in
-                                        installRow(label: model.label, key: model.id,
-                                                   detail: model.gated ? "Requires a Hugging Face token and access approval." : nil,
-                                                   available: !model.gated || tokenConfigured) { try await $0.installVoiceModel(model) }
-                                    }
-                                } else if let model = recommendations.categories[key] {
-                                    installRow(label: "\(label): \(model.label)", key: key,
-                                               detail: model.unresolved ?? model.summary,
-                                               available: model.canInstall && (model.gated != true || tokenConfigured)) {
-                                        try await $0.installRecommendation(model, category: key)
-                                    }
-                                } else {
-                                    Text("No \(label) recommendation for this host.").foregroundStyle(.secondary)
-                                }
-                            }
-                        } else if !working {
-                            Button("Retry Recommendations") { loadRecommendations() }
-                        }
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }.frame(height: 245)
-            if working { ProgressView().controlSize(.small) }
-            if let issue { Label(issue, systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
-            Divider()
-            HStack {
-                if step == 0 {
-                    Button("Connect to a Host…") { openConnections() }
-                    Button("Skip Setup") { finish() }
-                } else {
-                    Button("Back") { step -= 1; issue = nil }.disabled(working)
+            HStack(spacing: 10) {
+                Image(systemName: "flame.fill").font(.largeTitle).foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading) {
+                    Text("Step \(stage.rawValue + 1) of 4").font(.caption).foregroundStyle(.secondary)
+                    Text(["Welcome to Brazier", "Connect Hugging Face", "Check this machine", "Recommended for this machine"][stage.rawValue])
+                        .font(.largeTitle.bold())
                 }
-                Spacer()
-                if step == 3, !queued.isEmpty {
-                    Button("View Activity…") { finish(showActivity: true) }
-                }
-                Button(step == 3 ? "Done" : "Continue") { advance() }
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                    .disabled(working || (step == 0 && (selected.isEmpty || store.client == nil)))
             }
+            Text(["What do you want to use it for? You can change this later.",
+                  "Optional. A free token unlocks license-gated models, including the voice model and the best image models.",
+                  "Only the tools your choices need.", "Downloads run in the background."][stage.rawValue])
+                .foregroundStyle(.secondary)
+            Group {
+                switch stage {
+                case .features: features
+                case .token: tokenStage
+                case .checklist: checklist
+                case .models: models
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            ActivityFooter(activity: activity)
+            Divider()
+            footer
         }
         .padding(26)
-        .frame(width: 540)
-        .interactiveDismissDisabled(working)
-    }
-
-    private func installRow(label: String, key: String, detail: String?, available: Bool,
-                            install: @escaping (BrazierClient) async throws -> Void) -> some View {
-        HStack {
-            VStack(alignment: .leading) {
-                Text(label).font(.headline)
-                if let detail { Text(detail).foregroundStyle(.secondary) }
-            }
-            Spacer()
-            Button(queued.contains(key) ? "Queued" : "Install") {
-                perform { client in
-                    try await install(client)
-                    queued.insert(key)
-                    await store.refreshDownloads()
-                }
-            }.disabled(working || !available || queued.contains(key))
+        .frame(width: stage == .models ? 640 : 560, height: 600)
+        .interactiveDismissDisabled(activity.running != nil)
+        .task {
+            guard let client = store.client else { return }
+            tokenSource = (try? await client.huggingFaceTokenSource()) ?? "none"
+            hardware = try? await client.hardware()
         }
     }
 
-    private func advance() {
-        switch step {
-        case 0:
-            step = 1
-            perform { tokenConfigured = try await $0.hasHuggingFaceToken() }
-        case 1:
-            if token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { step = 2; checkHost() }
-            else {
-                perform { client in
-                    try await client.saveHuggingFaceToken(token.trimmingCharacters(in: .whitespacesAndNewlines))
-                    token = ""
-                    tokenConfigured = true
-                    step = 2
-                    try await fetchHost(client)
-                }
-            }
-        case 2:
-            step = 3
-            loadRecommendations()
-        default: finish()
-        }
-    }
-
-    private func checkHost() { perform { try await fetchHost($0) } }
-
-    private func fetchHost(_ client: BrazierClient) async throws {
-        async let system = client.hardware()
-        async let tools = client.toolchain(needs)
-        (hardware, toolchain) = try await (system, tools)
-    }
-
-    private func loadRecommendations() { perform { recommendations = try await $0.recommendations() } }
-
-    private func finish(showActivity: Bool = false) {
-        if step == 3, selected.contains("computer_use"), store.client != nil {
-            perform { client in
-                if var modes = try? await client.workspaceModes(), modes["computer"] == false {
-                    modes["computer"] = true
-                    if (try? await client.saveWorkspaceModes(modes)) != nil {
-                        store.workspaceModes = modes
+    private var features: some View {
+        ScrollView {
+            VStack(spacing: 8) {
+                ForEach(Self.features, id: \.0) { key, label, blurb in
+                    choice(label, blurb, on: wanted.contains(key)) {
+                        if let index = wanted.firstIndex(of: key) { wanted.remove(at: index) } else { wanted.append(key) }
                     }
                 }
-                close(showActivity: showActivity)
+                choice("Computer use (beta)", computerUseUnavailable ? "Not available on Windows yet." : "Let a model operate a browser or desktop.",
+                       on: computerUse) { computerUse.toggle() }
+                    .disabled(computerUseUnavailable)
+                choice("Custom runtimes (advanced)", "Build llama.cpp, MLX, whisper.cpp, or vLLM from source.", on: customRuntimes) {
+                    customRuntimes.toggle()
+                }
             }
-        } else { close(showActivity: showActivity) }
+        }
     }
 
-    private func close(showActivity: Bool) {
+    private func choice(_ title: String, _ blurb: String, on: Bool, toggle: @escaping () -> Void) -> some View {
+        Button(action: toggle) {
+            HStack(spacing: 12) {
+                Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.title3)
+                    .foregroundStyle(on ? Color.accentColor : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.headline)
+                    Text(blurb).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(10)
+            .contentShape(Rectangle())
+            .background(on ? Color.accentColor.opacity(0.1) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(on ? Color.accentColor.opacity(0.5) : Color.secondary.opacity(0.2)))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private var tokenStage: some View {
+        Form {
+            HStack {
+                SecureField("Access token", text: $token, prompt: Text(tokenSource == "environment" ? "Using HF_TOKEN from your environment" :
+                                                                        tokenSource == "stored" ? "Saved. Paste a new one to replace it" : "hf_…"))
+                Button("Save") {
+                    run { client in
+                        try await client.saveHuggingFaceToken(token.trimmingCharacters(in: .whitespacesAndNewlines))
+                        token = ""
+                        tokenSource = try await client.huggingFaceTokenSource()
+                        recommendations = nil
+                    }
+                }.disabled(token.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            Text("Kept on the host and sent only to Hugging Face.").font(.caption).foregroundStyle(.secondary)
+            Link("Get a token", destination: URL(string: "https://huggingface.co/settings/tokens")!)
+            if tokenSource == "stored" { Label("Token saved", systemImage: "checkmark.circle").foregroundStyle(.green) }
+            if tokenSource == "environment" { Label("Using HF_TOKEN from your environment", systemImage: "checkmark.circle").foregroundStyle(.green) }
+            Text("You can change this later in Manage → Download Models.").font(.caption).foregroundStyle(.secondary)
+        }
+        .formStyle(.grouped)
+    }
+
+    private var checklist: some View {
+        Form {
+            Section {
+                ForEach(Self.platformLines(hardware: hardware, toolchain: toolchain), id: \.self) { Text($0) }
+                if let hardware {
+                    Text([hardware.architecture, hardware.gpu, hardware.recommended_target == "auto" ? nil : hardware.recommended_target.uppercased()]
+                        .compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Section {
+                if let toolchain {
+                    let ready = toolchain.tools.filter(\.available).count
+                    Text(toolchain.tools.isEmpty ? "Nothing extra to install." :
+                            ready < toolchain.tools.count ? "\(ready) of \(toolchain.tools.count) found" : "All \(toolchain.tools.count) found")
+                        .font(.headline)
+                    ForEach(toolchain.tools) { tool in
+                        HStack(alignment: .top) {
+                            Image(systemName: tool.available ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                                .foregroundStyle(tool.available ? .green : .orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack { Text(tool.label).bold(); Text(tool.available ? "Found" : "Missing").foregroundStyle(.secondary) }
+                                if let reason = tool.required_for { Text(reason).font(.caption).foregroundStyle(.secondary) }
+                                if !tool.available, let hint = tool.install_hint {
+                                    Text(hint.replacingOccurrences(of: "`", with: "")).font(.caption.monospaced()).textSelection(.enabled)
+                                }
+                            }
+                        }
+                    }
+                } else { ProgressView("Checking…") }
+            } header: {
+                HStack {
+                    Label("Tools", systemImage: "wrench.and.screwdriver")
+                    Spacer()
+                    Button("Recheck") { check() }.controlSize(.small)
+                }
+            }
+            if let setupOutput { Section { Text(setupOutput).font(.caption.monospaced()).textSelection(.enabled) } }
+        }
+        .formStyle(.grouped)
+        .task { check() }
+    }
+
+    @ViewBuilder private var models: some View {
+        if let client = store.client, let recommendations {
+            Form {
+                RecommendationList(store: store, client: client, recommendations: recommendations,
+                                   categories: wanted + (computerUse ? ["computer_use"] : []),
+                                   tokenConfigured: tokenSource != "none", activity: activity)
+                if wanted.contains("voice"), recommendations.voice == nil {
+                    Label("Voice needs a Hugging Face token. Go back to add one.", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
+                }
+                Text("Find more in Manage → Recommended.").font(.caption).foregroundStyle(.secondary)
+            }
+            .formStyle(.grouped)
+        } else if activity.running != nil {
+            ProgressView("Finding models that fit…").frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack {
+                Text("Couldn’t load model recommendations.")
+                Button("Retry", action: loadRecommendations)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder private var footer: some View {
+        HStack {
+            switch stage {
+            case .features:
+                Button("Connect to a Host…") { openConnections() }
+                Button("Skip Setup") { close() }
+            default:
+                Button("Back") { stage = Stage(rawValue: stage.rawValue - 1) ?? .features; activity.issue = nil }
+            }
+            Spacer()
+            switch stage {
+            case .features:
+                Button("Continue") { stage = .token }
+                    .disabled(wanted.isEmpty || store.client == nil)
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            case .token:
+                Button(tokenSource == "none" ? "Skip for Now" : "Continue") { stage = .checklist }
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            case .checklist:
+                if toolchain?.canInstallPrerequisites == true {
+                    Button("Set Up for Me") {
+                        run { client in
+                            let status = try await client.toolchain(needs, install: true)
+                            toolchain = status
+                            setupOutput = status.output.flatMap { $0.isEmpty ? nil : $0 } ??
+                                "Homebrew setup finished. If macOS is still installing Command Line Tools, recheck when it’s done."
+                        }
+                    }
+                }
+                Button("Open Runtimes") { openManage(.runtimes) }
+                Button("Choose Models") { stage = .models; if recommendations == nil { loadRecommendations() } }
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            case .models:
+                if !store.downloads.isEmpty { Button("View Activity…") { complete(showActivity: true) } }
+                Button("Start Using Brazier") { complete() }
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            }
+        }
+        .disabled(activity.running != nil)
+    }
+
+    static func platformLines(hardware: BrazierClient.Hardware?, toolchain: BrazierClient.Toolchain?) -> [String] {
+        let mlx = toolchain?.platforms?.mlx ?? false
+        let streaming = toolchain?.platforms?.streaming_asr ?? true
+        var lines: [String]
+        if mlx { lines = ["Apple Silicon: llama.cpp, MLX, whisper.cpp, streaming speech, and video."] }
+        else if hardware?.os == "macos" { lines = ["Intel Mac: llama.cpp, whisper.cpp, streaming speech, and video. MLX needs Apple Silicon."] }
+        else if hardware?.os == "linux" || toolchain?.os.family == "linux" { lines = ["Linux: llama.cpp, whisper.cpp, streaming speech, and video."] }
+        else if hardware?.os == "windows" || toolchain?.os.family == "windows" {
+            lines = ["Windows: llama.cpp and whisper.cpp. Streaming speech and MLX aren’t available yet."]
+        } else { lines = ["llama.cpp and whisper.cpp everywhere, MLX on Apple Silicon, streaming speech on macOS and Linux."] }
+        if streaming && !mlx && toolchain?.tools.contains(where: { $0.id == "uv" }) == true {
+            lines.append("Python engines need uv on your PATH.")
+        }
+        return lines
+    }
+
+    private func check() {
+        run { client in
+            async let system = try? client.hardware()
+            toolchain = try await client.toolchain(needs)
+            hardware = await system ?? hardware
+        }
+    }
+
+    private func loadRecommendations() { run { recommendations = try await $0.recommendations() } }
+
+    private func complete(showActivity: Bool = false) {
+        run { client in
+            if computerUse, !computerUseUnavailable, var modes = try? await client.workspaceModes(), modes["computer"] != true {
+                modes["computer"] = true
+                if (try? await client.saveWorkspaceModes(modes)) != nil { store.workspaceModes = modes }
+            }
+            try? await client.completeWelcome()
+            close(showActivity: showActivity)
+        }
+    }
+
+    private func openManage(_ section: ManageSection) {
+        UserDefaults.standard.set(section.rawValue, forKey: "manageSection")
+        store.surface = .manage
+        close()
+    }
+
+    private func run(_ action: @escaping @MainActor (BrazierClient) async throws -> Void) {
+        guard let client = store.client else { return }
+        activity { try await action(client) }
+    }
+
+    private func close(showActivity: Bool = false) {
         finished = true
         if showActivity { openDownloads() } else { dismiss() }
-    }
-
-    private func perform(_ action: @escaping (BrazierClient) async throws -> Void) {
-        guard !working, let client = store.client else { return }
-        working = true
-        issue = nil
-        Task {
-            defer { working = false }
-            do { try await action(client) } catch { issue = error.localizedDescription }
-        }
     }
 }
