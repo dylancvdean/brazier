@@ -736,7 +736,14 @@ impl Runner<'_> {
             return Ok(false);
         }
         let mut escalation = review::ineligible(approval).map(str::to_owned);
-        if escalation.is_none() && session.compaction.is_some() {
+        if escalation.is_none()
+            && session.compaction.as_ref().is_some_and(|compaction| {
+                compaction["instructionsCompacted"].as_bool() == Some(true)
+                    || compaction["removedMessages"]
+                        .as_u64()
+                        .is_none_or(|count| count != 0)
+            })
+        {
             escalation = Some("Some user instructions may have been compacted. Please review this action directly.".into());
         }
         if escalation.is_none() {

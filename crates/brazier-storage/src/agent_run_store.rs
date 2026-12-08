@@ -150,10 +150,19 @@ impl Database {
             .fetch_one(&mut *tx)
             .await?;
         state["compactedAt"] = json!(timestamp);
-        if state["removedMessages"]
+        let removed = state["removedMessages"]
             .as_u64()
-            .is_some_and(|count| count > 0)
-        {
+            .is_some_and(|count| count > 0);
+        let previously_removed: bool = sqlx::query_scalar(
+            "SELECT COALESCE(json_extract(compaction_json, '$.instructionsCompacted'), 0)
+                 OR COALESCE(json_extract(compaction_json, '$.removedMessages'), 0) > 0
+             FROM agent_sessions WHERE id = ?",
+        )
+        .bind(&run.session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        state["instructionsCompacted"] = json!(removed || previously_removed);
+        if removed {
             kept.insert(
                 0,
                 json!({"role":"system","text":state["summary"],"timestamp":timestamp}),

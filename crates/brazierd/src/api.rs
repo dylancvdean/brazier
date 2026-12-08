@@ -12641,6 +12641,7 @@ mod tests {
         let events = state.db.agent_run_events(&run.id, 2).await.unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["type"], "compacted");
+        assert_eq!(events[0]["state"]["instructionsCompacted"], true);
         assert_eq!(
             events[0]["keptMessages"],
             json!([messages[0].payload, kept])
@@ -12649,6 +12650,22 @@ mod tests {
             events[0]["state"]["compactedAt"],
             messages[0].payload["timestamp"]
         );
+        state
+            .db
+            .compact_agent_run(
+                &run,
+                json!({
+                    "summary":"No additional messages removed", "removedMessages":0,
+                }),
+                messages
+                    .iter()
+                    .map(|message| message.payload.clone())
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        let session = state.db.agent_session(session_id).await.unwrap();
+        assert_eq!(session.compaction.unwrap()["instructionsCompacted"], true);
     }
 
     #[tokio::test]
