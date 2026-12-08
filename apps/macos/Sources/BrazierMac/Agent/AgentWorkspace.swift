@@ -245,14 +245,8 @@ private struct AgentWorkspaceContent: View {
     }
 
     private var effectiveEnabledTools: Set<String> {
-        var tools = enabledTools ?? toolPreferences?.defaultTools(in: catalog, runtime: toolRuntime) ?? []
-        if selected == nil {
-            for entry in availableTools {
-                guard let name = entry["name"]?.string, let enabled = pendingToolOverrides[name] else { continue }
-                if enabled { tools.insert(name) } else { tools.remove(name) }
-            }
-        }
-        return tools
+        let defaults = enabledTools ?? toolPreferences?.defaultTools(in: catalog, runtime: toolRuntime) ?? []
+        return AgentToolPreferences.applyingOverrides(pendingToolOverrides, to: defaults, offered: availableTools)
     }
 
     private var availableTools: [JSONValue] {
@@ -276,6 +270,7 @@ private struct AgentWorkspaceContent: View {
                                 self.selected = try await client.updateAgentSession(selected.id,
                                     settings: .object(["enabled_tools": .array(next.sorted().map(JSONValue.string))]))
                                 enabledTools = next
+                                pendingToolOverrides = [:]
                             }
                         } else { pendingToolOverrides[name] = enabled }
                     })) {
@@ -548,7 +543,7 @@ private struct AgentWorkspaceContent: View {
     private func send() async throws {
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !blocked else { return }
-        let session: AgentSession
+        var session: AgentSession
         if let selected { session = selected }
         else {
             var settings: [String: JSONValue] = [
@@ -560,14 +555,30 @@ private struct AgentWorkspaceContent: View {
                 settings["workspace_path"] = .string(workspace.trimmingCharacters(in: .whitespacesAndNewlines))
                 settings["confine_to_worktree"] = .bool(worktree)
             }
-            if !pendingToolOverrides.isEmpty {
+            if !pendingToolOverrides.isEmpty, toolPreferences?.power_tools != nil {
                 settings["enabled_tools"] = .array(effectiveEnabledTools.sorted().map(JSONValue.string))
             }
             session = try await client.createAgentSession(.object(settings))
+            if settings["enabled_tools"] != nil {
+                pendingToolOverrides = [:]
+            }
             selected = session
             enabledTools = session.enabled_tools.map(Set.init)
-            pendingToolOverrides = [:]
             sessions.insert(session, at: 0)
+        }
+        if !pendingToolOverrides.isEmpty {
+            guard let hostTools = session.enabled_tools else {
+                throw BrazierError.response("The host did not report the session’s enabled tools.")
+            }
+            let tools = effectiveEnabledTools
+            if tools != Set(hostTools) {
+                session = try await client.updateAgentSession(session.id,
+                    settings: .object(["enabled_tools": .array(tools.sorted().map(JSONValue.string))]))
+                selected = session
+                enabledTools = session.enabled_tools.map(Set.init)
+                if let index = sessions.firstIndex(where: { $0.id == session.id }) { sessions[index] = session }
+            }
+            pendingToolOverrides = [:]
         }
         let key = AgentRunKey(session: session.id, run: UUID().uuidString)
         do {

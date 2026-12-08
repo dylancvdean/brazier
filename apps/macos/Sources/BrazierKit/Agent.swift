@@ -20,6 +20,16 @@ public struct AgentToolPreferences: Decodable, Sendable {
             return Self.isAvailable(tool, runtime: runtime) ? name : nil
         })
     }
+
+    public static func applyingOverrides(_ overrides: [String: Bool], to defaults: Set<String>,
+                                         offered: [JSONValue]) -> Set<String> {
+        var tools = defaults
+        for entry in offered {
+            guard let name = entry["name"]?.string, let enabled = overrides[name] else { continue }
+            if enabled { tools.insert(name) } else { tools.remove(name) }
+        }
+        return tools
+    }
 }
 
 public struct AgentSession: Decodable, Identifiable, Sendable {

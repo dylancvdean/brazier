@@ -3,6 +3,12 @@ import XCTest
 @testable import BrazierKit
 
 final class AgentComputerTests: XCTestCase {
+    func testAgentToolOverridesPreserveUnchangedHostDefaults() {
+        let offered = ["read", "optional", "web_search"].map { JSONValue.object(["name": .string($0)]) }
+        XCTAssertEqual(AgentToolPreferences.applyingOverrides(["read": false, "optional": true, "unavailable": true],
+            to: ["read", "web_search"], offered: offered), ["optional", "web_search"])
+    }
+
     func testComputerToolModelCanReplyWithJSONWithoutTriggeringRepair() {
         XCTAssertFalse(ComputerActionArguments.shouldRepairMissingAction(
             hasToolCalls: false, expectsJSONAction: false, reply: #"{"answer":"Done"}"#))
