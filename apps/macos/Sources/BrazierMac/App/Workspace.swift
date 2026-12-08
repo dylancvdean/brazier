@@ -126,9 +126,6 @@ struct WorkspaceRoot: View {
                     }
                 case .manage:
                     ManageView(store: store)
-                default:
-                    ContentUnavailableView(store.surface.rawValue, systemImage: store.surface.icon,
-                                           description: Text("This workspace will be available in a future native update."))
                 }
             }
             .navigationTitle(store.surface == .chat
@@ -290,9 +287,9 @@ private struct CommandPalette: View {
                         ForEach(Array(entries.enumerated()), id: \.offset) { index, entry in
                             Button { run(entry) } label: {
                                 HStack {
-                                    Text(entry.title).lineLimit(1)
+                                    Text(entry.title).fixedSize(horizontal: false, vertical: true)
                                     Spacer()
-                                    Text(entry.detail).foregroundStyle(.secondary)
+                                    Text(entry.detail).foregroundStyle(.secondary).fixedSize()
                                 }
                                 .padding(6).contentShape(Rectangle())
                                 .background(index == selected ? Color.accentColor.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 5))
