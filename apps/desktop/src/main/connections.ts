@@ -199,6 +199,7 @@ export type ConnectionProfileStatus =
 export type DaemonInfo = {
   product: 'brazier'
   version: string
+  boot_id?: string
   management_api: {
     major: number
     minor: number
@@ -242,12 +243,15 @@ type StoredConnectionProfiles = {
   profiles: RemoteConnectionProfile[]
 }
 
+type LocalDaemonHandle = {
+  address: string
+  api_key: string | null
+  local_control_key?: string | null
+  boot_id?: string
+}
+
 export type ConnectionProfileManagerDependencies = {
-  startLocal: () => Promise<{
-    address: string
-    api_key: string | null
-    local_control_key?: string | null
-  }>
+  startLocal: () => Promise<LocalDaemonHandle>
   stopLocal: () => void | Promise<void>
   ensureLocalDaemon?: () => Promise<DaemonConnection>
   fetch?: typeof fetch
@@ -1090,11 +1094,7 @@ export function viewConnectionProfile(profile: ConnectionProfile): ConnectionPro
  */
 export class ConnectionProfileManager {
   private activeConnection?: Promise<DaemonConnection>
-  private localConnection?: Promise<{
-    address: string
-    api_key: string | null
-    local_control_key?: string | null
-  }>
+  private localConnection?: Promise<LocalDaemonHandle>
   private resolvedLocalAddress?: string
   private resolvedLocalControlKey?: string
   private resolvedLocalApiKey?: string | null
@@ -1584,6 +1584,9 @@ export class ConnectionProfileManager {
           fetch: this.dependencies.fetch,
           timeoutMs: this.dependencies.handshakeTimeoutMs
         })
+        if (raw.boot_id && daemon.boot_id !== raw.boot_id) {
+          throw new Error('The shared Local daemon restarted. Rediscovering the current daemon is required.')
+        }
         return {
           address,
           api_key: raw.api_key,
@@ -1668,11 +1671,7 @@ export class ConnectionProfileManager {
     return ready.profile.id === saved.id ? { ...ready, profile: summarizeConnectionProfile(saved) } : ready
   }
 
-  private async resolveLocal(): Promise<{
-    address: string
-    api_key: string | null
-    local_control_key?: string | null
-  }> {
+  private async resolveLocal(): Promise<LocalDaemonHandle> {
     this.assertRunning()
     if (!this.localConnection) {
       this.localStarted = true

@@ -11,6 +11,7 @@ export type LocalDaemonConnection = {
   address: string
   api_key: string | null
   local_control_key: string | null
+  boot_id?: string
   pid?: number
   tls_certificate_sha256?: string | null
 }

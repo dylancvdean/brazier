@@ -6,6 +6,8 @@ use std::{
 
 use anyhow::Context as _;
 use serde::Serialize;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
 use crate::service::{ReadyDescriptor, publish_private_json};
 
@@ -19,13 +21,18 @@ pub struct DataDirLock {
 impl DataDirLock {
     pub fn try_acquire(data_dir: &Path) -> anyhow::Result<Option<Self>> {
         let path = data_dir.join("daemon.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options
             .open(&path)
             .with_context(|| format!("open lock at {}", path.display()))?;
+        #[cfg(unix)]
+        if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("restrict permissions on {}", path.display()))?;
+        }
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Ok(None),
@@ -84,6 +91,24 @@ impl Drop for DataDirLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_is_private_for_new_and_existing_files() {
+        for existing in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("daemon.lock");
+            if existing {
+                fs::write(&path, b"").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let _lock = DataDirLock::try_acquire(dir.path()).unwrap().unwrap();
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
 
     #[test]
     fn only_the_lock_holder_can_replace_or_clear_discovery() {
