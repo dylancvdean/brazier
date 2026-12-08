@@ -9,6 +9,14 @@ final class GenerationVoiceTests: XCTestCase {
         XCTAssertNil(try decode(Model.self, #"{"id":"gguf:model"}"#).conditioning)
     }
 
+    func testVideoReferenceLimitsMatchHost() {
+        XCTAssertTrue(GenerationReferenceLimits.allows(images: 9, videos: 1, audio: 2))
+        XCTAssertFalse(GenerationReferenceLimits.allows(images: 10, videos: 0, audio: 0))
+        XCTAssertFalse(GenerationReferenceLimits.allows(images: 0, videos: 4, audio: 0))
+        XCTAssertFalse(GenerationReferenceLimits.allows(images: 0, videos: 2, audio: 4))
+        XCTAssertFalse(GenerationReferenceLimits.allows(images: 9, videos: 2, audio: 2))
+    }
+
     func testGenerationProfileOverridesCuratedAndIntegratedDefaults() throws {
         let profile = try decode(GenerationDefaults.self, #"{"kind":"video","height":448,"seed":42}"#)
         let catalog = try decode(GenerationDefaults.self, #"{"width":832,"height":480,"cfg_scale":1,"video_frames":49,"steps":4,"fps":24}"#)

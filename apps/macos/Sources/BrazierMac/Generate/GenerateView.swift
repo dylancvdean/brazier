@@ -41,7 +41,7 @@ struct GenerateView: View {
              videos = "Reference videos", audio = "Reference audio"
 
         var type: UTType { self == .audio ? .audio : self == .videos ? .movie : .image }
-        var limit: Int { self == .first || self == .last ? 1 : 3 }
+        var isFrame: Bool { self == .first || self == .last }
     }
 
     private var available: [Model] {
@@ -263,25 +263,41 @@ struct GenerateView: View {
         }
     }
 
+    private func canAddReference(_ kind: Input, replacingSoundtrackFor video: String? = nil) -> Bool {
+        if kind.isFrame { return true }
+        let replacesSoundtrack = video.flatMap { soundtracks[$0] } != nil
+        return GenerationReferenceLimits.allows(
+            images: (input[.images]?.count ?? 0) + (kind == .images ? 1 : 0),
+            videos: (input[.videos]?.count ?? 0) + (kind == .videos ? 1 : 0),
+            audio: (input[.audio]?.count ?? 0) + soundtracks.count + (kind == .audio && !replacesSoundtrack ? 1 : 0)
+        )
+    }
+
     private func attachment(_ kind: Input) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Button(kind.rawValue, systemImage: "paperclip") {
                 Task {
-                    if let file = await pick(type: kind.type) {
-                        if kind.limit == 1 { input[kind] = [file] }
+                    if let file = await pick(type: kind.type), canAddReference(kind) {
+                        if kind.isFrame { input[kind] = [file] }
                         else if !(input[kind] ?? []).contains(where: { $0.id == file.id }) {
                             input[kind, default: []].append(file)
                         }
                     }
                 }
-            }.disabled(kind.limit > 1 && (input[kind]?.count ?? 0) >= kind.limit)
+            }.disabled(!canAddReference(kind))
             ForEach(input[kind] ?? []) { file in
                 HStack {
                     Text(file.name).lineLimit(1)
                     if kind == .videos {
                         Button(soundtracks[file.id]?.name ?? "Add Soundtrack…") {
-                            Task { if let audio = await pick(type: .audio) { soundtracks[file.id] = audio } }
-                        }
+                            Task {
+                                if let audio = await pick(type: .audio),
+                                   input[.videos]?.contains(where: { $0.id == file.id }) == true,
+                                   canAddReference(.audio, replacingSoundtrackFor: file.id) {
+                                    soundtracks[file.id] = audio
+                                }
+                            }
+                        }.disabled(!canAddReference(.audio, replacingSoundtrackFor: file.id))
                         if soundtracks[file.id] != nil {
                             Button("Remove soundtrack", systemImage: "speaker.slash") {
                                 soundtracks[file.id] = nil

@@ -5,6 +5,12 @@ public enum GenerationModality: String, Codable, CaseIterable, Identifiable, Sen
     public var id: Self { self }
 }
 
+public enum GenerationReferenceLimits {
+    public static func allows(images: Int, videos: Int, audio: Int) -> Bool {
+        images <= 9 && videos <= 3 && audio <= 3 && images + videos + audio <= 12
+    }
+}
+
 public struct GenerationDefaults: Decodable, Sendable {
     public let width, height, steps, video_frames, fps: Int?
     public let cfg_scale, guidance: Double?
