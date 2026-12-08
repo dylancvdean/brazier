@@ -3,6 +3,17 @@ import XCTest
 @testable import BrazierKit
 
 final class AgentComputerTests: XCTestCase {
+    func testAgentCapabilitiesProvideDefaultsWithoutManagementPreferences() throws {
+        let capabilities = try JSONDecoder().decode(AgentToolPreferences.self,
+            from: Data(#"{"default_runtime_id":"powerful"}"#.utf8))
+        let catalog: [JSONValue] = [
+            .object(["name": .string("read"), "simple_tool": .bool(true)]),
+            .object(["name": .string("web_search"), "power_tool": .bool(true)])
+        ]
+        XCTAssertEqual(capabilities.default_runtime_id, "powerful")
+        XCTAssertEqual(capabilities.defaultTools(in: catalog, runtime: capabilities.default_runtime_id), ["read"])
+    }
+
     func testComputerActionsRejectMissingOrIncorrectArgumentTypes() throws {
         func valid(_ json: String) throws -> Bool {
             ComputerActionArguments.areValid(try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8)))

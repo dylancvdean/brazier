@@ -31,6 +31,13 @@ public struct BrazierClient: Sendable {
         return data
     }
 
+    func requestIfPermitted<Response: Decodable>(_ path: String) async throws -> Response? {
+        let (body, response) = try await session.data(for: urlRequest(path, method: "GET", body: nil))
+        if (response as? HTTPURLResponse)?.statusCode == 403 { return nil }
+        try check(response, body)
+        return try JSONDecoder().decode(Response.self, from: body)
+    }
+
     private func urlRequest(_ path: String, method: String, body: JSONValue?,
                             headers: [String: String] = [:]) throws -> URLRequest {
         guard path.hasPrefix("/"), !path.hasPrefix("//"),
