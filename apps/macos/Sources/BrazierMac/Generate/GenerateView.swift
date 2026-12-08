@@ -67,7 +67,13 @@ struct GenerateView: View {
                     .disabled(submitting)
                     if let active { generationActivity(active) }
                     else if activity?.waiting_for_other_user == true {
-                        Label("Waiting for another user’s job on this host.", systemImage: "person.2")
+                        HStack {
+                            Label("Waiting for another user’s job on this host.", systemImage: "person.2")
+                            if submitting {
+                                Spacer()
+                                stopGenerationButton
+                            }
+                        }
                     }
                     if let error {
                         Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
@@ -291,6 +297,17 @@ struct GenerateView: View {
         }
     }
 
+    private var stopGenerationButton: some View {
+        Button(stopping ? "Stopping…" : "Stop", systemImage: "stop.fill") {
+            Task {
+                stopping = true
+                defer { stopping = false }
+                do { try await client.cancelGeneration() }
+                catch { self.error = error.localizedDescription }
+            }
+        }.disabled(stopping)
+    }
+
     private func generationActivity(_ job: GenerationActivity.Job) -> some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
@@ -298,14 +315,7 @@ struct GenerateView: View {
                     Text("\(job.origin == "model" ? "The model is generating" : "Generating") a\(job.modality == .image ? "n image" : " video")")
                         .font(.headline)
                     Spacer()
-                    Button(stopping ? "Stopping…" : "Stop", systemImage: "stop.fill") {
-                        Task {
-                            stopping = true
-                            defer { stopping = false }
-                            do { try await client.cancelGeneration() }
-                            catch { self.error = error.localizedDescription }
-                        }
-                    }.disabled(stopping)
+                    stopGenerationButton
                 }
                 let progress = min(Double(job.current_step), Double(job.total_steps))
                 ProgressView(value: progress, total: Double(max(1, job.total_steps)))
