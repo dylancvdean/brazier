@@ -1,0 +1,88 @@
+import AppKit
+import Sparkle
+import SwiftUI
+
+@MainActor
+final class DesktopDelegate: NSObject, NSApplicationDelegate {
+    let daemon = LocalDaemon()
+
+    func applicationWillTerminate(_ notification: Notification) {
+        daemon.shutdown()
+    }
+}
+
+@main
+struct BrazierApp: App {
+    @NSApplicationDelegateAdaptor(DesktopDelegate.self) private var delegate
+    @State private var showingPalette = false
+    @State private var showingWelcome = false
+    @State private var showingConnections = false
+    @State private var showingDownloads = false
+    @AppStorage("finishedWelcome") private var finishedWelcome = false
+
+    private let updater: SPUStandardUpdaterController? = {
+        guard let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
+              !key.isEmpty else { return nil }
+        return SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    }()
+
+    var body: some Scene {
+        Window("Brazier Native", id: "main") {
+            WorkspaceRoot(daemon: delegate.daemon, showingPalette: $showingPalette, showingWelcome: $showingWelcome,
+                          showingConnections: $showingConnections, showingDownloads: $showingDownloads)
+                .frame(minWidth: 820, minHeight: 560)
+                .onAppear { if !finishedWelcome { showingWelcome = true } }
+        }
+        .defaultSize(width: 1080, height: 720)
+        .commands {
+            WorkspaceCommands(showingPalette: $showingPalette, showingWelcome: $showingWelcome,
+                              showingConnections: $showingConnections, showingDownloads: $showingDownloads, updater: updater)
+        }
+    }
+}
+
+struct WorkspaceCommands: Commands {
+    @FocusedValue(\.workspace) private var store
+    @Binding var showingPalette: Bool
+    @Binding var showingWelcome: Bool
+    @Binding var showingConnections: Bool
+    @Binding var showingDownloads: Bool
+    let updater: SPUStandardUpdaterController?
+
+    var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            if let updater {
+                Button("Check for Updates…") { updater.checkForUpdates(nil) }
+            }
+        }
+        CommandGroup(replacing: .newItem) {
+            Button("New Chat") { store?.newChat() }
+                .keyboardShortcut("n")
+                .disabled(store == nil)
+            Button("New Incognito Chat") { store?.newChat(privateMode: true) }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(store == nil)
+        }
+        CommandMenu("Workspace") {
+            Button("Command Palette…") { showingPalette = true }.keyboardShortcut("k")
+            Button("Connections…") { showingConnections = true }.keyboardShortcut(",", modifiers: .command)
+            Button("Downloads…") { showingDownloads = true }.keyboardShortcut("j")
+            Divider()
+            ForEach(Array(Surface.allCases.enumerated()), id: \.element) { index, surface in
+                Button(surface.rawValue) { store?.surface = surface }
+                    .keyboardShortcut(KeyEquivalent(Character(String(index + 1))))
+            }
+        }
+        CommandGroup(replacing: .help) {
+            Button("Welcome to Brazier Native") { showingWelcome = true }
+        }
+    }
+}
+
+private struct WorkspaceFocus: FocusedValueKey { typealias Value = AppStore }
+extension FocusedValues {
+    var workspace: AppStore? {
+        get { self[WorkspaceFocus.self] }
+        set { self[WorkspaceFocus.self] = newValue }
+    }
+}

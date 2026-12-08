@@ -1,0 +1,122 @@
+import BrazierKit
+import SwiftUI
+
+struct ConnectionsView: View {
+    @Environment(\.dismiss) private var dismiss
+    let store: AppStore
+    @State private var name = ""
+    @State private var address = ""
+    @State private var key = ""
+    @State private var pin = ""
+    @State private var invitation = ""
+    @State private var preview: PairingPreview?
+    @State private var invite: PairingInvite?
+    @State private var working = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Connections", systemImage: "point.3.connected.trianglepath.dotted")
+                    .font(.title2.bold())
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            ForEach(store.profiles) { profile in
+                HStack {
+                    Label(profile.name, systemImage: profile.origin == nil ? "desktopcomputer" : "network")
+                    if profile.id == store.profile.id {
+                        Text(store.info?.version ?? "Not connected").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(profile.id == store.profile.id ? "Reconnect" : "Connect") {
+                        perform { await store.connect(to: profile); error = store.issue }
+                    }
+                    if profile.origin != nil {
+                        Button("Forget", role: .destructive) {
+                            perform { await store.removeRemote(profile); error = store.issue }
+                        }
+                    }
+                }
+            }
+            Divider()
+            TabView {
+                Form {
+                    TextField("Name", text: $name, prompt: Text("Host’s name"))
+                    TextField("HTTPS origin", text: $address, prompt: Text("https://host.example:7614"))
+                    SecureField("API key", text: $key)
+                    TextField("Certificate SHA-256", text: $pin, prompt: Text("Optional for a self-signed certificate"))
+                    Button("Verify and Save") {
+                        perform {
+                            let fingerprint = pin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            guard fingerprint.isEmpty || fingerprint.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil
+                            else { throw BrazierError.response("Enter a 64-character SHA-256 certificate fingerprint.") }
+                            try await store.saveRemote(name: name, address: address, key: key.isEmpty ? nil : key,
+                                                       pin: fingerprint.isEmpty ? nil : fingerprint)
+                            key = ""
+                        }
+                    }
+                    .disabled(address.isEmpty)
+                }
+                .tabItem { Label("Add Host", systemImage: "plus") }
+                Form {
+                    if let preview, let invite {
+                        Text(preview.daemon.display_name).font(.headline)
+                        LabeledContent("Address", value: invite.origin)
+                        LabeledContent("Device", value: preview.pairing.client_name)
+                        LabeledContent("Permissions", value: preview.pairing.scopes.joined(separator: ", "))
+                        HStack {
+                            Button("Back") { self.preview = nil; self.invite = nil }
+                            Button("Pair with Host") {
+                                perform {
+                                    let origin = try ConnectionProfile.remoteOrigin(invite.origin)
+                                    let client = BrazierClient(origin: origin, certificateSha256: invite.certificateSha256)
+                                    let identity = preview.daemon.instance_id
+                                    let credential = try await client.claim(invite, expectedIdentity: identity)
+                                    try await store.saveRemote(name: preview.daemon.display_name, address: invite.origin,
+                                                               key: credential, pin: invite.certificateSha256, identity: identity)
+                                    self.preview = nil
+                                    self.invite = nil
+                                    invitation = ""
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    } else {
+                        Text("Paste a pairing invitation from a Brazier host. Review its identity and permissions before pairing.")
+                            .foregroundStyle(.secondary)
+                        SecureField("Pairing invitation", text: $invitation)
+                        Button("Review Invitation") {
+                            perform {
+                                let parsed = try PairingInvite.parse(invitation)
+                                let origin = try ConnectionProfile.remoteOrigin(parsed.origin)
+                                let client = BrazierClient(origin: origin, certificateSha256: parsed.certificateSha256)
+                                preview = try await client.preview(parsed)
+                                invite = parsed
+                            }
+                        }
+                        .disabled(invitation.isEmpty)
+                    }
+                }
+                .tabItem { Label("Pair", systemImage: "link") }
+            }
+            .formStyle(.grouped)
+            .frame(height: 240)
+            if working { ProgressView().controlSize(.small) }
+            if let error { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
+        }
+        .disabled(working || store.busy)
+        .padding(20)
+        .frame(width: 530)
+    }
+
+    private func perform(_ action: @escaping () async throws -> Void) {
+        working = true
+        error = nil
+        Task {
+            defer { working = false }
+            do { try await action() }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+}

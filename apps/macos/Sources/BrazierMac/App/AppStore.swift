@@ -1,0 +1,344 @@
+import BrazierKit
+import Foundation
+import Observation
+import UniformTypeIdentifiers
+
+enum Surface: String, CaseIterable, Identifiable {
+    case chat = "Chat", generate = "Generate", voice = "Voice", agent = "Agent", computer = "Computer", manage = "Manage"
+
+    var id: Self { self }
+    var icon: String {
+        switch self {
+        case .chat: "bubble.left.and.bubble.right"
+        case .generate: "sparkles"
+        case .voice: "waveform"
+        case .agent: "cpu"
+        case .computer: "desktopcomputer"
+        case .manage: "slider.horizontal.3"
+        }
+    }
+}
+
+@MainActor @Observable
+final class AppStore {
+    var surface: Surface = .chat
+    var query = ""
+    var conversations: [Conversation] = []
+    var selection: String?
+    var messages: [Message] = []
+    var leaf: String?
+    var models: [Model] = []
+    var model = UserDefaults.standard.string(forKey: "chatModel") ?? ""
+    var downloads: [DownloadJob] = []
+    var draft = ""
+    var attachments: [Blob] = []
+    var incognito = false
+    var confirmingDiscard = false
+    var editing: Message?
+    var partial = ""
+    var reasoning = ""
+    var loadingMessage = ""
+    var busy = false
+    var connecting = false
+    var issue: String?
+    var profiles = [ConnectionProfile.local]
+    var profile = ConnectionProfile.local
+    var info: DaemonInfo?
+    var client: BrazierClient?
+
+    @ObservationIgnored private let daemon: LocalDaemon
+    @ObservationIgnored private let connections = ConnectionStore()
+    @ObservationIgnored private var generation: Task<Void, Never>?
+    @ObservationIgnored private var selectionRevision = 0
+    @ObservationIgnored private var unsavedBlobs: Set<String> = []
+
+    init(daemon: LocalDaemon) {
+        self.daemon = daemon
+        profiles += connections.saved()
+        profile = profiles.first { $0.id == UserDefaults.standard.string(forKey: "selectedProfile") } ?? .local
+    }
+
+    var path: [Message] { MessageGraph(messages).path(to: leaf) }
+
+    func report(_ error: Error) {
+        if !(error is CancellationError) { issue = error.localizedDescription }
+    }
+
+    func connect(to next: ConnectionProfile? = nil) async {
+        guard !busy, !connecting else { return }
+        connecting = true
+        defer { connecting = false }
+        let next = next ?? profile
+        do {
+            let connected: BrazierClient
+            if let origin = next.origin {
+                connected = BrazierClient(origin: origin, apiKey: try connections.key(id: next.id),
+                                          certificateSha256: next.certificateSha256)
+            } else {
+                connected = try await daemon.connection()
+            }
+            let host = try await connected.info(expectedIdentity: next.instanceID)
+            let changed = next.id != profile.id || host.boot_id != info?.boot_id
+            if changed { clearChat() }
+            issue = nil
+            info = host
+            client = connected
+            profile = next
+            UserDefaults.standard.set(next.id, forKey: "selectedProfile")
+            await refresh()
+        } catch { report(error) }
+    }
+
+    func saveRemote(name: String, address: String, key: String?, pin: String?, identity: String? = nil) async throws {
+        let origin = try ConnectionProfile.remoteOrigin(address)
+        let client = BrazierClient(origin: origin, apiKey: key, certificateSha256: pin)
+        let host = try await client.info(expectedIdentity: identity)
+        let entry = ConnectionProfile(name: name.isEmpty ? host.daemon.display_name : name, origin: origin,
+                                      certificateSha256: pin, instanceID: host.daemon.instance_id)
+        if let key, !key.isEmpty { try connections.saveKey(key, id: entry.id) }
+        try connections.write(Array(profiles.dropFirst()) + [entry])
+        profiles.append(entry)
+        await connect(to: entry)
+    }
+
+    func removeRemote(_ entry: ConnectionProfile) async {
+        guard entry.origin != nil else { return }
+        if entry.id == profile.id {
+            await connect(to: .local)
+            if entry.id == profile.id { return }
+        }
+        do {
+            let remaining = profiles.filter { $0.id != entry.id }
+            try connections.write(Array(remaining.dropFirst()))
+            profiles = remaining
+            connections.deleteKey(id: entry.id)
+        } catch { report(error) }
+    }
+
+    func refresh() async {
+        await reloadConversations()
+        await refreshModels()
+        await refreshDownloads()
+    }
+
+    func reloadConversations() async {
+        guard let client else { return }
+        let requested = query
+        let profileID = profile.id
+        do {
+            let found = try await client.conversations(matching: requested)
+            guard !Task.isCancelled, query == requested, profile.id == profileID else { return }
+            conversations = found
+        } catch { report(error) }
+    }
+
+    func refreshModels() async {
+        guard let client else { return }
+        do {
+            models = try await client.models().filter {
+                $0.capabilities?.output_modalities.contains("text") ?? true
+            }
+            if !models.contains(where: { $0.id == model }) { model = models.first?.id ?? "" }
+        } catch { report(error) }
+    }
+
+    func refreshDownloads() async {
+        guard let client, let updated = try? await client.downloads() else { return }
+        let installed = updated.contains { job in
+            job.status == "completed" && !downloads.contains { $0.id == job.id && $0.status == "completed" }
+        }
+        downloads = updated
+        if installed { await refreshModels() }
+    }
+
+    private func clearChat() {
+        selectionRevision += 1
+        leaf = nil
+        messages = []
+        selection = nil
+        draft = ""
+        attachments = []
+        let hashes = unsavedBlobs
+        unsavedBlobs = []
+        if let client {
+            Task { for hash in hashes { try? await client.discardBlob(hash) } }
+        }
+        editing = nil
+    }
+
+    func newChat(privateMode: Bool = false) {
+        guard !busy else { return }
+        if incognito, (!messages.isEmpty || !draft.isEmpty || !attachments.isEmpty), !privateMode {
+            confirmingDiscard = true
+            return
+        }
+        clearChat()
+        incognito = privateMode
+        surface = .chat
+    }
+
+    func discardPrivateChat() {
+        incognito = false
+        newChat()
+    }
+
+    func select(_ conversation: Conversation) async {
+        guard !busy, let client else { return }
+        if incognito {
+            newChat()
+            if incognito { return }
+        }
+        if conversation.id != selection { clearChat() }
+        surface = .chat
+        selection = conversation.id
+        let revision = selectionRevision
+        do {
+            let found = try await client.messages(in: conversation.id)
+            guard selection == conversation.id, revision == selectionRevision else { return }
+            messages = found
+            if leaf == nil || !found.contains(where: { $0.id == leaf }) {
+                leaf = found.last { $0.status != "superseded" }?.id
+            }
+        } catch { report(error) }
+    }
+
+    func rename(_ conversation: Conversation, to title: String) async {
+        do {
+            try await client?.rename(conversation.id, title: title)
+            await reloadConversations()
+        } catch { report(error) }
+    }
+
+    func delete(_ conversation: Conversation) async {
+        do {
+            try await client?.deleteConversation(conversation.id)
+            if selection == conversation.id { newChat() }
+            await reloadConversations()
+        } catch { report(error) }
+    }
+
+    func follow(_ message: Message) {
+        guard !busy else { return }
+        leaf = MessageGraph(messages).latestDescendant(of: message.id)
+    }
+
+    func attach(_ url: URL) async {
+        guard !busy, let client else { return }
+        let revision = selectionRevision
+        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        do {
+            let (bytes, name) = try await Task.detached {
+                let accessing = url.startAccessingSecurityScopedResource()
+                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size <= 20 * 1024 * 1024 else { throw BrazierError.response("Choose an attachment smaller than 20 MB.") }
+                return (try Data(contentsOf: url), url.lastPathComponent)
+            }.value
+            let blob = try await client.upload(bytes, name: name, mimeType: mime)
+            guard revision == selectionRevision else {
+                if blob.created == true { try? await client.discardBlob(blob.sha256) }
+                return
+            }
+            if !attachments.contains(where: { $0.id == blob.id }) { attachments.append(blob) }
+            if blob.created == true { unsavedBlobs.insert(blob.sha256) }
+        } catch { report(error) }
+    }
+
+    func detach(_ blob: Blob) {
+        attachments.removeAll { $0.id == blob.id }
+        guard !messages.contains(where: { $0.attachments.contains { $0["sha256"]?.string == blob.sha256 } }),
+              unsavedBlobs.remove(blob.sha256) != nil, let client else { return }
+        Task { try? await client.discardBlob(blob.sha256) }
+    }
+
+    func send() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !busy, !model.isEmpty, client != nil, !text.isEmpty || !attachments.isEmpty else { return }
+        let files = attachments
+        let edited = editing
+        let parts = (text.isEmpty ? [] : [JSONValue.object(["type": .string("text"), "text": .string(text)])])
+            + (files.isEmpty ? (edited?.content.elements.filter { $0["type"]?.string != "text" } ?? []) : files.map(\.part))
+        let node = Message(parent: edited == nil ? leaf : edited?.parent_id, role: "user",
+                           content: parts.isEmpty || (parts.count == 1 && parts.first?["type"]?.string == "text") ? .string(text) : .array(parts))
+        draft = ""
+        attachments = []
+        editing = nil
+        beginReply(to: node, persistPrompt: true)
+    }
+
+    func regenerate(_ message: Message) {
+        guard let parent = MessageGraph(messages).path(to: message.parent_id).last(where: { $0.role == "user" }) else { return }
+        beginReply(to: parent, persistPrompt: false)
+    }
+
+    private func beginReply(to prompt: Message, persistPrompt: Bool) {
+        guard !busy, let client, !model.isEmpty else { return }
+        busy = true
+        issue = nil
+        partial = ""
+        reasoning = ""
+        loadingMessage = "Preparing reply…"
+        let selectedModel = model
+        UserDefaults.standard.set(selectedModel, forKey: "chatModel")
+        generation = Task {
+            defer {
+                busy = false
+                partial = ""
+                reasoning = ""
+                loadingMessage = ""
+                generation = nil
+            }
+            do {
+                var user = prompt
+                if persistPrompt {
+                    if !incognito {
+                        if selection == nil {
+                            let title = String(prompt.content.text.prefix(72)).trimmingCharacters(in: .whitespacesAndNewlines)
+                            selection = try await client.createConversation(title: title.isEmpty ? "New conversation" : title).id
+                        }
+                        if let selection { user = try await client.append(prompt, to: selection) }
+                        for attachment in prompt.attachments {
+                            if let hash = attachment["sha256"]?.string { unsavedBlobs.remove(hash) }
+                        }
+                    }
+                    messages.append(user)
+                }
+                leaf = user.id
+                let turn = selection.map { BrazierClient.HostTurn(conversation: $0, parent: user.id) }
+                var saved: [Message]?
+                for try await event in client.chat(path, model: selectedModel, turn: turn) {
+                    switch event {
+                    case .text(let token): partial += token
+                    case .reasoning(let token): reasoning += token
+                    case .status(let status): loadingMessage = status
+                    case .saved(let committed): saved = committed
+                    }
+                }
+                if let saved {
+                    let committed = Set(saved.map(\.id))
+                    messages.removeAll { committed.contains($0.id) }
+                    messages += saved
+                    leaf = saved.last?.id ?? user.id
+                } else if let selection {
+                    messages = try await client.messages(in: selection)
+                    leaf = MessageGraph(messages).latestDescendant(of: user.id)
+                } else if !partial.isEmpty || !reasoning.isEmpty {
+                    let reply = Message(parent: user.id, role: "assistant", content: .string(partial),
+                                        model: selectedModel, reasoning: reasoning.isEmpty ? nil : reasoning)
+                    messages.append(reply)
+                    leaf = reply.id
+                }
+                await reloadConversations()
+            } catch { report(error) }
+        }
+    }
+
+    func stop() {
+        if let selection, let client {
+            Task {
+                do { try await client.cancelTurn(in: selection) }
+                catch { report(error) }
+            }
+        } else { generation?.cancel() }
+    }
+}

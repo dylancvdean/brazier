@@ -1,0 +1,96 @@
+import BrazierKit
+import SwiftUI
+
+struct DownloadsView: View {
+    @Environment(\.dismiss) private var dismiss
+    let store: AppStore
+    @State private var repository = ""
+    @State private var filename = ""
+    @State private var issue: String?
+    @State private var queueing = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Model Downloads", systemImage: "arrow.down.circle").font(.title2.bold())
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            if store.downloads.isEmpty {
+                ContentUnavailableView("No downloads", systemImage: "tray", description: Text("Model downloads from this host will appear here."))
+                    .frame(height: 160)
+            } else {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        ForEach(store.downloads) { job in download(job) }
+                    }
+                }
+                .frame(minHeight: 100, maxHeight: 300)
+            }
+            Divider()
+            Text("Download a GGUF model from Hugging Face").font(.headline)
+            TextField("Repository (owner/name)", text: $repository)
+            TextField("GGUF filename", text: $filename)
+            HStack {
+                Spacer()
+                if queueing { ProgressView().controlSize(.small) }
+                Button("Queue Download") {
+                    guard let client = store.client else { return }
+                    queueing = true
+                    issue = nil
+                    Task {
+                        defer { queueing = false }
+                        do {
+                            try await client.queueDownload(repo: repository.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                           file: filename.trimmingCharacters(in: .whitespacesAndNewlines))
+                            repository = ""
+                            filename = ""
+                            await store.refreshDownloads()
+                        } catch { issue = error.localizedDescription }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(queueing || store.client == nil || repository.isEmpty || !filename.lowercased().hasSuffix(".gguf"))
+            }
+            if let issue { Label(issue, systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
+        }
+        .padding(20)
+        .frame(width: 475)
+        .task { await store.refreshDownloads() }
+    }
+
+    private func download(_ job: DownloadJob) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(job.label ?? job.filename).font(.headline).lineLimit(1)
+                Spacer()
+                Text(job.status.capitalized).foregroundStyle(.secondary)
+            }
+            if let progress = job.progress { ProgressView(value: progress) }
+            if let error = job.error { Text(error).font(.caption).foregroundStyle(.orange) }
+            HStack {
+                Spacer()
+                if ["queued", "running", "downloading"].contains(job.status) {
+                    action("Pause", .pause, job)
+                    action("Cancel", .cancel, job)
+                } else {
+                    if ["paused", "failed", "cancelled"].contains(job.status) { action("Resume", .resume, job) }
+                    action("Dismiss", .dismiss, job)
+                }
+            }
+        }
+        .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func action(_ title: String, _ action: BrazierClient.DownloadAction, _ job: DownloadJob) -> some View {
+        Button(title) {
+            Task {
+                do {
+                    try await store.client?.updateDownload(job.id, action)
+                    await store.refreshDownloads()
+                } catch { issue = error.localizedDescription }
+            }
+        }
+        .controlSize(.small)
+    }
+}
