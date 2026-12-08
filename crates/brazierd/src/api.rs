@@ -12347,6 +12347,8 @@ mod tests {
 
     #[tokio::test]
     async fn split_agent_run_sends_the_session_model_to_inference_but_reads_files_locally() {
+        use crate::agent_types::AppendAgentMessage;
+
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
         std::fs::write(workspace.path().join("here.txt"), "Execution host only").unwrap();
@@ -12420,6 +12422,18 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{session}");
         let id = session["id"].as_str().unwrap();
         let runs = format!("/api/v1/agent/sessions/{id}/runs");
+        let local_context = state.runtime.settings().await.context_size as usize;
+        let history = (0..9)
+            .map(|_| AppendAgentMessage {
+                role: "user".into(),
+                payload: json!({"role":"user","text":"a".repeat(local_context.div_ceil(2))}),
+            })
+            .collect::<Vec<_>>();
+        state
+            .db
+            .append_agent_messages(id, &history, false)
+            .await
+            .unwrap();
         assert_eq!(
             json_request(
                 &app,
@@ -12461,6 +12475,7 @@ mod tests {
         let events = std::str::from_utf8(&events).unwrap();
         assert!(events.contains("event: tool-completed"), "{events}");
         assert!(events.contains("event: run-completed"), "{events}");
+        assert!(!events.contains("event: compacted"), "{events}");
         assert_eq!(
             state.db.agent_session(id).await.unwrap().model,
             "gguf:upstream"
