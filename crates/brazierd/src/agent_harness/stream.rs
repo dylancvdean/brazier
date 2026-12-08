@@ -1,4 +1,5 @@
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use crate::{llama::AccumulatedToolCall, tool_registry::parse_json_arguments};
 
@@ -309,7 +310,7 @@ pub(crate) fn extract(mut remaining: &str, enabled: &[&str]) -> (String, Vec<Acc
             remaining = tail;
             for (name, args) in items {
                 calls.push(AccumulatedToolCall {
-                    id: format!("call_text_{}", calls.len() + 1),
+                    id: format!("call_text_{}", Uuid::new_v4().simple()),
                     name,
                     arguments: args.to_string(),
                 });
@@ -469,6 +470,14 @@ mod tests {
             structured.push("<think>literal</think>"),
             [("text", "<think>literal</think>".into())]
         );
+    }
+
+    #[test]
+    fn text_tool_calls_get_distinct_ids_in_separate_rounds() {
+        let snippet = r#"<tool_call>{"name":"read","arguments":{"path":"a"}}</tool_call>"#;
+        let (_, first) = extract(snippet, &["read"]);
+        let (_, second) = extract(snippet, &["read"]);
+        assert_ne!(first[0].id, second[0].id);
     }
 
     #[test]
