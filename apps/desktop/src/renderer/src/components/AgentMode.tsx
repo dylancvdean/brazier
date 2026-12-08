@@ -356,6 +356,14 @@ function shouldShowMessage(message: AgentMessage): boolean {
   return true
 }
 
+function transcriptTime(timestamp: string): number {
+  const utc = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?$/.test(timestamp)
+    ? timestamp.replace(' ', 'T') + 'Z'
+    : timestamp
+  const time = Date.parse(utc)
+  return Number.isNaN(time) ? Infinity : time
+}
+
 /**
  * Merge committed messages and tool-call timeline entries into a single
  * timestamp-ordered list, so tool calls appear between the messages they
@@ -366,7 +374,7 @@ function shouldShowMessage(message: AgentMessage): boolean {
  * keep messages before tools, then fall back to original index so the order
  * stays stable.
  */
-function buildTranscriptRows(messages: AgentMessage[], timeline: TimelineEntry[]): TranscriptRow[] {
+export function buildTranscriptRows(messages: AgentMessage[], timeline: TimelineEntry[]): TranscriptRow[] {
   const rows: TranscriptRow[] = []
   for (const [index, message] of messages.entries()) {
     if (!shouldShowMessage(message)) continue
@@ -378,8 +386,8 @@ function buildTranscriptRows(messages: AgentMessage[], timeline: TimelineEntry[]
   rows.sort((a, b) => {
     const ta = a.kind === 'message' ? a.message.timestamp : a.entry.timestamp
     const tb = b.kind === 'message' ? b.message.timestamp : b.entry.timestamp
-    const byTime = ta.localeCompare(tb)
-    if (byTime !== 0) return byTime
+    const byTime = transcriptTime(ta) - transcriptTime(tb)
+    if (byTime) return byTime
     // Same instant: show the assistant/user text that introduced a tool before
     // the tool row itself.
     if (a.kind !== b.kind) return a.kind === 'message' ? -1 : 1
