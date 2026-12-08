@@ -12652,6 +12652,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_recovers_a_legacy_worker_session_without_a_run_record() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({"model":"gguf:test"}),
+        )
+        .await;
+        let id = session["id"].as_str().unwrap();
+        state
+            .db
+            .update_agent_session(
+                id,
+                crate::agent_types::UpdateAgentSession {
+                    last_run_status: Some("running".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        state.db.recover_agent_runs().await.unwrap();
+        assert_eq!(
+            state.db.agent_session(id).await.unwrap().last_run_status,
+            "interrupted"
+        );
+        assert!(state.db.list_agent_runs(id).await.unwrap().is_empty());
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v1/agent/sessions/{id}/compact"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
     async fn daemon_agent_run_recovery_only_resumes_safe_checkpoints() {
         use crate::agent_types::AppendAgentMessage;
         use brazier_storage::agent_run_store::RunUpdate;

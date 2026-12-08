@@ -418,6 +418,13 @@ impl Database {
             )
             .await?;
         }
+        sqlx::query(
+            "UPDATE agent_sessions SET last_run_status = 'interrupted', updated_at = datetime('now')
+             WHERE last_run_status IN ('running', 'awaiting-approval')
+             AND NOT EXISTS (SELECT 1 FROM agent_runs WHERE session_id = agent_sessions.id)",
+        )
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
