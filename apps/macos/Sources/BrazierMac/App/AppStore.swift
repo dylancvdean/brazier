@@ -96,9 +96,10 @@ final class AppStore {
     }
 
     private func connectionChanged(to next: ConnectionProfile, host: DaemonInfo) -> Bool {
-        next.id != profile.id || next.origin != profile.origin ||
-            host.daemon.instance_id != info?.daemon.instance_id || host.boot_id != info?.boot_id ||
-            host.user?.id != info?.user?.id
+        if next.id != profile.id || next.origin != profile.origin { return true }
+        guard let info else { return false }
+        return host.daemon.instance_id != info.daemon.instance_id || host.boot_id != info.boot_id ||
+            host.user?.id != info.user?.id
     }
 
     private func confirmConnectionChange(if changed: Bool) async -> Bool {
