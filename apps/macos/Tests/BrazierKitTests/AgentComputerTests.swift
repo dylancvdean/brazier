@@ -3,6 +3,12 @@ import XCTest
 @testable import BrazierKit
 
 final class AgentComputerTests: XCTestCase {
+    func testManualBrowserInteractionIsBlockedWhileBusyOrStopped() {
+        XCTAssertTrue(ComputerPause.allowsBrowserInteraction(nil, busy: false, stopped: false))
+        XCTAssertFalse(ComputerPause.allowsBrowserInteraction(nil, busy: true, stopped: false))
+        XCTAssertFalse(ComputerPause.allowsBrowserInteraction(nil, busy: false, stopped: true))
+    }
+
     func testAgentSimpleModeOffersCoreOptInMCPAndGrandfatheredToolsOnly() {
         let advanced = JSONValue.object(["name": .string("advanced")])
         XCTAssertFalse(AgentToolPreferences.isAvailable(advanced, runtime: "simple"))

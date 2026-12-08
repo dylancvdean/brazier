@@ -38,6 +38,8 @@ private struct ComputerWorkspaceContent: View {
     @State private var hasDesktopLease = false
     @State private var browserAddress = ""
     @State private var manualApproval: String?
+    @State private var stoppedSessions: Set<String> = []
+    @State private var stopping = false
 
     private var activeTarget: ComputerTarget { selected?.target ?? target }
     private var visionModels: [Model] { store.models.filter { $0.capabilities?.input_modalities?.contains("image") != false } }
@@ -45,7 +47,11 @@ private struct ComputerWorkspaceContent: View {
         visionModels.first(where: { $0.id == store.model })?.id ?? visionModels.first?.id ?? ""
     }
     private var effectiveModel: String { selected?.model_id ?? (model.isEmpty ? defaultVisionModel : model) }
-    private var busy: Bool { operationID != nil }
+    private var busy: Bool { operationID != nil || stopping }
+    private var canInteractWithBrowser: Bool {
+        guard let selected, selected.target == .browser else { return false }
+        return ComputerPause.allowsBrowserInteraction(pause, busy: busy, stopped: stoppedSessions.contains(selected.id))
+    }
     private var desktopReady: Bool {
         client.hasLocalControl && permissions?.screen_capture == "granted" && permissions?.input_injection == "granted"
     }
@@ -180,7 +186,7 @@ private struct ComputerWorkspaceContent: View {
                     TextField("https://", text: $browserAddress).onSubmit(navigate)
                     Button("Go", action: navigate)
                 }
-                .disabled(busy || pause != nil).padding(.horizontal, 12).padding(.top, 6)
+                .disabled(!canInteractWithBrowser).padding(.horizontal, 12).padding(.top, 6)
             }
             if let preview {
                 GeometryReader { proxy in
@@ -190,7 +196,7 @@ private struct ComputerWorkspaceContent: View {
                         .resizable().frame(width: width, height: height)
                         .accessibilityLabel("Computer viewport")
                         .gesture(SpatialTapGesture().onEnded { tap in
-                            guard activeTarget == .browser, let selected, !busy, pause == nil, width > 0, height > 0 else { return }
+                            guard canInteractWithBrowser, let selected, width > 0, height > 0 else { return }
                             manual(selected, action: .object([
                                 "type": .string("left_click"), "x": .number(tap.location.x / width * 1000),
                                 "y": .number(tap.location.y / height * 1000)
@@ -377,6 +383,7 @@ private struct ComputerWorkspaceContent: View {
                 try await acquireAuthority(session)
                 try await client.appendComputerStep(session.id, role: "user", content: prompt)
                 try Task.checkCancellation()
+                stoppedSessions.remove(session.id)
                 draft = ""
                 pause = nil
                 let initial = try await client.computerScreenshot(session.id)
@@ -455,7 +462,7 @@ private struct ComputerWorkspaceContent: View {
         switch result.status {
         case "needs_approval": pause = .approval(result, action: action); return true
         case "waiting_for_user": pause = .question(result.message ?? "The model asked for input."); return true
-        case "finished", "refused": return true
+        case "finished": return true
         case "ok": return false
         default: throw BrazierError.response(result.message ?? "The computer action failed.")
         }
@@ -487,7 +494,7 @@ private struct ComputerWorkspaceContent: View {
     }
 
     private func navigate() {
-        guard let selected, !busy, pause == nil else { return }
+        guard canInteractWithBrowser, let selected else { return }
         let value = browserAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         let address = value.contains("://") ? value : "https://\(value)"
         guard let url = URL(string: address), ["http", "https"].contains(url.scheme), url.host != nil else {
@@ -498,13 +505,19 @@ private struct ComputerWorkspaceContent: View {
     }
 
     private func stop() {
-        guard let selected else { return }
+        guard let selected, !stopping else { return }
+        stopping = true
+        stoppedSessions.insert(selected.id)
         turn?.cancel()
         pause = nil
         manualApproval = nil
         Task {
+            defer { stopping = false }
             if hasDesktopLease { await DesktopAuthority.shared.end(emergency: true) }
-            do { try await client.stopComputerSession(selected.id) }
+            do {
+                try await client.stopComputerSession(selected.id)
+                try await sync(selected.id)
+            }
             catch { issue = error.localizedDescription }
         }
     }
