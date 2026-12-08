@@ -22,6 +22,7 @@ quick-xml = "0.37"
 regex.workspace = true
 reqwest.workspace = true
 rquickjs = "0.12"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

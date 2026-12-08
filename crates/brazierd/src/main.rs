@@ -219,6 +219,7 @@ async fn main() -> anyhow::Result<()> {
         .and_then(|value| value["action_settle_delay_ms"].as_u64())
         .unwrap_or(brazierd::computer_exec::DEFAULT_ACTION_SETTLE_DELAY_MS);
     computer_broker.set_action_settle_delay_ms(action_settle_delay_ms);
+    db.recover_agent_runs().await?;
     let state = AppState {
         db,
         runtime: Arc::clone(&runtime),
@@ -232,6 +233,7 @@ async fn main() -> anyhow::Result<()> {
         download_queue,
         runtimes_cache: Arc::new(Mutex::new(None)),
         agent_broker: Arc::new(brazierd::agent_exec::AgentBroker::new()),
+        agent_runs: Arc::default(),
         computer_broker: Arc::new(computer_broker),
         gpu_queue: Arc::default(),
     };
@@ -315,6 +317,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     tracing::info!(%address, data_dir = %data_dir.display(), "brazier daemon ready");
+    let agent_runs = state.agent_runs.clone();
     axum::serve(
         axum::serve::ListenerExt::tap_io(listener, |_| {}),
         api::router_with_origins(state, allowed_origins)
@@ -322,6 +325,7 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_graceful_shutdown(shutdown_signal(
         runtime,
+        agent_runs,
         hf_access_shutdown,
         hf_access_checker,
     ))
@@ -331,6 +335,7 @@ async fn main() -> anyhow::Result<()> {
 
 async fn shutdown_signal(
     runtime: Arc<Runtime>,
+    agent_runs: Arc<api::AgentRuns>,
     hf_access_shutdown: Arc<tokio::sync::Notify>,
     hf_access_checker: tokio::task::JoinHandle<()>,
 ) {
@@ -359,6 +364,7 @@ async fn shutdown_signal(
     {
         tracing::warn!(%error, "HF access checker task panicked during shutdown");
     }
+    agent_runs.shutdown().await;
     runtime.shutdown().await;
 }
 
