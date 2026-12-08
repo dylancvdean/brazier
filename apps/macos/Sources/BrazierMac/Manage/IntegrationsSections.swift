@@ -10,6 +10,7 @@ struct MCPSection: View {
     @State private var name = ""
     @State private var command = ""
     @State private var args = ""
+    @State private var originalArgs: [String] = []
     @State private var enabled = true
 
     var body: some View {
@@ -56,7 +57,7 @@ struct MCPSection: View {
                     Button(editing == nil ? "Add" : "Save") {
                         activity {
                             try await client.saveMCPServer(id: id.trimmingCharacters(in: .whitespaces), name: name.isEmpty ? id : name,
-                                                           command: command, args: Self.split(args), enabled: enabled, replacing: editing)
+                                                           command: command, args: editedArgs, enabled: enabled, replacing: editing)
                             reset()
                             try await reload()
                         }
@@ -77,10 +78,16 @@ struct MCPSection: View {
         name = server.name
         command = server.command
         args = server.args.joined(separator: " ")
+        originalArgs = server.args
         enabled = server.enabled
     }
 
-    private func reset() { editing = nil; id = ""; name = ""; command = ""; args = ""; enabled = true }
+    private func reset() { editing = nil; id = ""; name = ""; command = ""; args = ""; originalArgs = []; enabled = true }
+
+    /// Untouched arguments keep their original tokens, including any with spaces.
+    private var editedArgs: [String] {
+        editing != nil && args == originalArgs.joined(separator: " ") ? originalArgs : Self.split(args)
+    }
 
     private func reload() async throws { servers = try await client.mcpServers() }
 
