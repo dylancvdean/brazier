@@ -55,6 +55,9 @@ use crate::{
 
 type ApiResult<T> = Result<T, ApiError>;
 
+mod agent_runs;
+pub use agent_runs::AgentRuns;
+
 /// A direct download still needs a durable job row: the HTTP response is only
 /// how the current screen receives progress, while the download tray is what
 /// lets the work remain visible after that screen goes away.
@@ -561,6 +564,7 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/agent/sessions/{id}/prompt",
             get(agent_system_prompt),
         )
+        .merge(agent_runs::routes())
         .route("/api/v1/agent/exec", post(agent_exec_tool))
         .route("/api/v1/agent/exec/stream", post(agent_exec_tool_stream))
         .route(
@@ -9481,10 +9485,30 @@ const QUEUED_MESSAGE: &str = "Waiting for another user's request to finish on th
 async fn queued_stream(
     state: &AppState,
     user_id: &str,
+    request: ChatCompletionRequest,
+) -> ApiResult<mpsc::Receiver<anyhow::Result<StreamEvent>>> {
+    queued_model_stream(state, user_id, request, false).await
+}
+
+async fn queued_model_stream(
+    state: &AppState,
+    user_id: &str,
     mut request: ChatCompletionRequest,
+    agent_broker_owns_tools: bool,
 ) -> ApiResult<mpsc::Receiver<anyhow::Result<StreamEvent>>> {
     let (tx, rx) = mpsc::channel(64);
     let (state, user_id) = (state.clone(), user_id.to_owned());
+    async fn generate(
+        state: &AppState,
+        request: &ChatCompletionRequest,
+        agent_broker_owns_tools: bool,
+    ) -> anyhow::Result<mpsc::Receiver<anyhow::Result<StreamEvent>>> {
+        if agent_broker_owns_tools {
+            state.runtime.generate_agent_stream(request).await
+        } else {
+            state.runtime.generate_stream(request).await
+        }
+    }
     let forward = |mut source: mpsc::Receiver<anyhow::Result<StreamEvent>>,
                    permit: crate::fair_queue::Permit,
                    tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
@@ -9514,9 +9538,7 @@ async fn queued_stream(
     };
     match state.gpu_queue.try_enter(&user_id) {
         Ok(permit) => {
-            let source = state
-                .runtime
-                .generate_stream(&request)
+            let source = generate(&state, &request, agent_broker_owns_tools)
                 .await
                 .map_err(ApiError::from_anyhow)?;
             tokio::spawn(forward(source, permit, tx, state, user_id));
@@ -9539,7 +9561,7 @@ async fn queued_stream(
                     }
                 };
                 recheck_memory_turn(&state, &user_id, &mut request).await;
-                match state.runtime.generate_stream(&request).await {
+                match generate(&state, &request, agent_broker_owns_tools).await {
                     Ok(source) => forward(source, permit, tx, state, user_id).await,
                     Err(error) => {
                         let _ = tx.send(Err(error)).await;
@@ -10533,7 +10555,13 @@ async fn delete_agent_session(
     Path(id): Path<String>,
     Query(query): Query<DeleteAgentSessionQuery>,
 ) -> ApiResult<Json<Value>> {
+    let active = state.agent_runs.active.lock().await;
     let session = authorized_agent_session(&state, &auth, &id).await?;
+    if active.contains_key(&id) {
+        return Err(ApiError::conflict(
+            "Cancel the active run before deleting its session.",
+        ));
+    }
     // Subagents share their parent's worktree metadata for workspace visibility;
     // the parent owns the worktree lifecycle, never the child.
     let owned_worktree = if is_subagent_session(session.runtime_metadata.as_ref()) {
@@ -10595,7 +10623,10 @@ async fn apply_agent_worktree(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let session = authorized_agent_session(&state, &auth, &id).await?;
-    if session.last_run_status == "running" {
+    if matches!(
+        session.last_run_status.as_str(),
+        "running" | "awaiting-approval"
+    ) {
         return Err(ApiError::bad_request(
             "stop the agent before applying its worktree changes",
         ));
@@ -10649,6 +10680,12 @@ async fn append_agent_messages(
 ) -> ApiResult<Json<Value>> {
     // Confirm the session exists before writing rows against it.
     authorized_agent_session(&state, &auth, &id).await?;
+    let active = state.agent_runs.active.lock().await;
+    if active.contains_key(&id) {
+        return Err(ApiError::conflict(
+            "The daemon run is writing the session transcript.",
+        ));
+    }
     let messages = state
         .db
         .append_agent_messages(&id, &request.messages, request.replace)
@@ -10694,6 +10731,12 @@ async fn cancel_agent_run(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let session = authorized_agent_session(&state, &auth, &id).await?;
+    let active = state.agent_runs.active.lock().await;
+    if AgentRuns::signal_cancel(&active, &id) {
+        return Ok(Json(
+            json!({ "terminated_processes": 0, "expired_approvals": 0 }),
+        ));
+    }
     let mut terminated = state.agent_broker.terminate_session_processes(&id).await;
     let mut expired = state
         .db
@@ -11009,25 +11052,7 @@ async fn agent_exec_tool(
     Extension(auth): Extension<AuthContext>,
     Json(request): Json<crate::agent_types::ToolExecRequest>,
 ) -> ApiResult<Json<crate::agent_types::ToolExecResponse>> {
-    let session = authorized_agent_session(&state, &auth, &request.session_id).await?;
-    if let Some(enabled) = &session.enabled_tools
-        && !crate::agent_policy::selection_enables(enabled, &request.tool)
-    {
-        return Err(ApiError::bad_request(format!(
-            "tool `{}` is not enabled for this session",
-            request.tool
-        )));
-    }
-    if crate::agent_policy::is_mcp_tool_name(&request.tool)
-        && !agent_tool_names(&state.data_dir).contains(&request.tool)
-    {
-        return Err(ApiError::bad_request(format!(
-            "MCP tool `{}` is not enabled or advertised",
-            request.tool
-        )));
-    }
-    require_agent_computer_use(&auth, &request.tool)?;
-    require_agent_blobs(&state, &auth, &request.arguments).await?;
+    let session = authorize_agent_tool(&state, &auth, &request).await?;
     let context = crate::agent_exec::BrokerContext {
         broker: state.agent_broker.as_ref(),
         db: &state.db,
@@ -11041,17 +11066,12 @@ async fn agent_exec_tool(
     Ok(Json(response))
 }
 
-/// Stream foreground tool output while preserving the normal final response.
-///
-/// Each SSE `output` event contains one display chunk. The terminal `result`
-/// event contains the same response `/exec` would return, including persisted
-/// execution and artifact identifiers.
-async fn agent_exec_tool_stream(
-    State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
-    Json(request): Json<crate::agent_types::ToolExecRequest>,
-) -> ApiResult<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>> {
-    let session = authorized_agent_session(&state, &auth, &request.session_id).await?;
+async fn authorize_agent_tool(
+    state: &AppState,
+    auth: &AuthContext,
+    request: &crate::agent_types::ToolExecRequest,
+) -> ApiResult<crate::agent_types::AgentSessionRecord> {
+    let session = authorized_agent_session(state, auth, &request.session_id).await?;
     if let Some(enabled) = &session.enabled_tools
         && !crate::agent_policy::selection_enables(enabled, &request.tool)
     {
@@ -11068,8 +11088,22 @@ async fn agent_exec_tool_stream(
             request.tool
         )));
     }
-    require_agent_computer_use(&auth, &request.tool)?;
-    require_agent_blobs(&state, &auth, &request.arguments).await?;
+    require_agent_computer_use(auth, &request.tool)?;
+    require_agent_blobs(state, auth, &request.arguments).await?;
+    Ok(session)
+}
+
+/// Stream foreground tool output while preserving the normal final response.
+///
+/// Each SSE `output` event contains one display chunk. The terminal `result`
+/// event contains the same response `/exec` would return, including persisted
+/// execution and artifact identifiers.
+async fn agent_exec_tool_stream(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<crate::agent_types::ToolExecRequest>,
+) -> ApiResult<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>> {
+    let session = authorize_agent_tool(&state, &auth, &request).await?;
 
     let events = stream! {
         let context = crate::agent_exec::BrokerContext {
@@ -11335,7 +11369,10 @@ async fn set_worktree_confinement(
     discard_unapplied: bool,
 ) -> ApiResult<crate::agent_types::AgentSessionRecord> {
     let existing = crate::agent_worktree::worktree_from_metadata(session.runtime_metadata.as_ref());
-    if session.last_run_status == "running" {
+    if matches!(
+        session.last_run_status.as_str(),
+        "running" | "awaiting-approval"
+    ) {
         return Err(ApiError::bad_request(
             "stop the agent before changing worktree confinement",
         ));
@@ -11966,6 +12003,7 @@ mod tests {
             download_queue,
             runtimes_cache: Arc::new(Mutex::new(None)),
             agent_broker: Arc::new(crate::agent_exec::AgentBroker::new()),
+            agent_runs: Arc::default(),
             computer_broker: Arc::new(
                 crate::computer_exec::ComputerBroker::open_at(
                     data_dir.join("computer_sessions.json"),
@@ -12063,6 +12101,226 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn daemon_agent_run_waits_for_a_decision_and_replays_events() {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inference = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(request): Json<Value>| async move {
+                let delta = if request["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool") {
+                    assert_eq!(request["messages"].as_array().unwrap().last().unwrap()["content"], "The user denied this action.");
+                    json!({"content":"The file was not written."})
+                } else {
+                    assert!(request["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "write"));
+                    json!({"tool_calls":[{
+                        "index":0,"id":"call-write","type":"function",
+                        "function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"hi\"}"}
+                    }]})
+                };
+                let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
+                let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+                ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+            }),
+        );
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "test".into(),
+                label: "Test".into(),
+                base_url: format!("http://{address}/v1"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+            },
+        )
+        .await
+        .unwrap();
+        let app = router(state);
+        let (status, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "workspace_path": workspace.path().display().to_string(),
+                "model": remote::model_id("test", "dummy"),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let session_id = session["id"].as_str().unwrap();
+        let runs = format!("/api/v1/agent/sessions/{session_id}/runs");
+        let run = format!("{runs}/client-run");
+        let (status, started) = json_request(
+            &app,
+            "POST",
+            &runs,
+            json!({"runId":"client-run","text":"Write a file"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let held = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (status, current) = get_request(&app, &run).await;
+                assert_eq!(status, StatusCode::OK, "{current}");
+                assert_ne!(current["status"], "failed", "{current}");
+                if current["status"] == "awaiting-approval" {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            json_request(&app, "POST", &runs, json!({"text":"Another prompt"}))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        let approval = held["approvalId"].as_str().unwrap();
+        let (_, pending) = get_request(&app, &format!("/api/v1/agent/approvals/{approval}")).await;
+        assert!(!workspace.path().join("hello.txt").exists());
+        let (status, response) = json_request(
+            &app,
+            "POST",
+            &format!("{run}/approvals/{approval}"),
+            json!({
+                "decision":"deny", "scope":"once",
+                "expected_execution_location":pending["execution_location"],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let sse = tokio::time::timeout(Duration::from_secs(5), async {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{run}/events?after=9"))
+                        .header("Last-Event-ID", "2")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            String::from_utf8(
+                response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(!sse.contains("event: run-started"), "{sse}");
+        assert!(sse.contains("id: 3\n"), "{sse}");
+        for kind in [
+            "approval-required",
+            "approval-resolved",
+            "tool-failed",
+            "text-delta",
+            "run-completed",
+        ] {
+            assert!(sse.contains(&format!("event: {kind}")), "{sse}");
+        }
+        assert!(!workspace.path().join("hello.txt").exists());
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_agent_run_recovery_only_resumes_safe_checkpoints() {
+        use crate::agent_types::AppendAgentMessage;
+        use brazier_storage::agent_run_store::RunUpdate;
+
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({"model":"gguf:test"}),
+        )
+        .await;
+        let session_id = session["id"].as_str().unwrap();
+        let input = AppendAgentMessage {
+            role: "user".into(),
+            payload: json!({"role":"user","text":"Hi"}),
+        };
+        let run = state
+            .db
+            .create_agent_run(session_id, ADMIN, "run-test", &input)
+            .await
+            .unwrap()
+            .unwrap();
+        state.db.recover_agent_runs().await.unwrap();
+        let interrupted = state
+            .db
+            .agent_run(session_id, &run.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(interrupted.status, "interrupted");
+        assert!(interrupted.can_resume);
+        let resumed = state
+            .db
+            .resume_agent_run(&interrupted)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.status, "running");
+        let events = state.db.agent_run_events(&run.id, 2).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| (
+                    event["sequence"].as_i64().unwrap(),
+                    event["type"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [(3, "run-interrupted"), (4, "run-resumed")]
+        );
+        assert_eq!(state.db.agent_messages(session_id).await.unwrap().len(), 1);
+
+        state
+            .db
+            .append_agent_run_event(
+                &run,
+                "message-committed",
+                json!({}),
+                None,
+                RunUpdate::ToolsPending,
+            )
+            .await
+            .unwrap();
+        state.db.recover_agent_runs().await.unwrap();
+        let uri = format!("/api/v1/agent/sessions/{session_id}/runs/{}", run.id);
+        let (_, interrupted) = get_request(&app, &uri).await;
+        assert_eq!(interrupted["canResume"], false);
+        assert_eq!(
+            json_request(&app, "POST", &format!("{uri}/resume"), Value::Null)
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            json_request(&app, "POST", &format!("{uri}/cancel"), Value::Null)
+                .await
+                .1["status"],
+            "cancelled"
+        );
     }
 
     #[tokio::test]

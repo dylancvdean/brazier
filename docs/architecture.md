@@ -290,6 +290,13 @@ renderer (sandboxed)  →  main  →  agent worker (utilityProcess)
                               policy / sandbox / models
 ```
 
+Native clients can instead use the daemon-hosted
+[Agent runs API](agent-api.md). That path keeps model calls, tool dispatch,
+transcripts, and the run event journal in the daemon. Its SQLite journal lets
+clients reconnect without owning the run lifetime. The daemon wraps tools with
+the same execution broker and approval policy used by the current desktop
+worker. The diagram above describes the existing Electron client.
+
 Agent runtimes are selected by `runtime_id`. Two modes share the built-in native
 harness (`default simple`):
 

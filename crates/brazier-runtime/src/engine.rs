@@ -2802,6 +2802,21 @@ impl Runtime {
         self: &Arc<Self>,
         request: &ChatCompletionRequest,
     ) -> anyhow::Result<tokio::sync::mpsc::Receiver<anyhow::Result<StreamEvent>>> {
+        self.generate_stream_with_agent_broker(request, false).await
+    }
+
+    pub async fn generate_agent_stream(
+        self: &Arc<Self>,
+        request: &ChatCompletionRequest,
+    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<anyhow::Result<StreamEvent>>> {
+        self.generate_stream_with_agent_broker(request, true).await
+    }
+
+    async fn generate_stream_with_agent_broker(
+        self: &Arc<Self>,
+        request: &ChatCompletionRequest,
+        agent_broker_owns_tools: bool,
+    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<anyhow::Result<StreamEvent>>> {
         let runtime = Arc::clone(self);
         let request = request.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -2846,6 +2861,7 @@ impl Runtime {
                 profile,
                 tools_active,
                 local_generation,
+                agent_broker_owns_tools,
                 images,
                 documents,
                 known_blobs,
@@ -3436,6 +3452,7 @@ async fn stream_tool_rounds(
     profile: Option<crate::model_settings::TextProfile>,
     tools_active: bool,
     local_generation: bool,
+    agent_broker_owns_tools: bool,
     images: Vec<tool_registry::ConversationImage>,
     documents: Vec<tool_registry::ConversationDocument>,
     known_blobs: Vec<String>,
@@ -3559,7 +3576,7 @@ async fn stream_tool_rounds(
                     first_token_at.get_or_insert_with(Instant::now);
                 }
                 round_text.push_str(&content);
-                if !tools_active {
+                if !tools_active || agent_broker_owns_tools {
                     stream_content = Some(true);
                     if tx.send(Ok(StreamEvent::Content(content))).await.is_err() {
                         return Ok(());
@@ -3629,6 +3646,11 @@ async fn stream_tool_rounds(
             {
                 return Ok(());
             }
+            send_generation_end(tx, prompt_tokens, completion_tokens, first_token_at).await;
+            return Ok(());
+        }
+        if agent_broker_owns_tools {
+            let _ = tx.send(Ok(StreamEvent::ClientToolCalls(calls))).await;
             send_generation_end(tx, prompt_tokens, completion_tokens, first_token_at).await;
             return Ok(());
         }

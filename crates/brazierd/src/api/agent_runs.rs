@@ -1,0 +1,836 @@
+use brazier_storage::agent_run_store::{AgentRunRecord, RunUpdate};
+use tokio::sync::{Mutex, Notify, watch};
+
+use super::*;
+use crate::{
+    agent_harness::{self, LoopDecision, LoopGuard, RunSummary},
+    agent_types::{
+        AgentEnvironment, AgentSessionRecord, AppendAgentMessage, ApprovalDecisionRequest,
+        ApprovalStatus, ToolExecRequest, ToolExecResponse, ToolExecStatus,
+    },
+    client_auth::ClientScope,
+};
+
+#[derive(Default)]
+pub struct AgentRuns {
+    pub(super) active: Mutex<HashMap<String, ActiveRun>>,
+    changed: Notify,
+}
+
+pub(super) struct ActiveRun {
+    id: String,
+    cancel: watch::Sender<bool>,
+}
+
+impl AgentRuns {
+    pub(super) fn signal_cancel(active: &HashMap<String, ActiveRun>, session_id: &str) -> bool {
+        if let Some(run) = active.get(session_id) {
+            run.cancel.send_replace(true);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+const RUNS: &str = "/api/v1/agent/sessions/{session_id}/runs";
+const RUN: &str = "/api/v1/agent/sessions/{session_id}/runs/{run_id}";
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            RUNS,
+            get(list)
+                .post(start)
+                .layer(DefaultBodyLimit::max(20 * 1024 * 1024)),
+        )
+        .route(RUN, get(read))
+        .route(&format!("{RUN}/events"), get(events))
+        .route(&format!("{RUN}/cancel"), post(cancel))
+        .route(&format!("{RUN}/resume"), post(resume))
+        .route(&format!("{RUN}/approvals/{{approval_id}}"), post(decide))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StartRun {
+    run_id: Option<String>,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    images: Vec<String>,
+}
+
+fn require_inference(auth: &AuthContext) -> ApiResult<()> {
+    if !auth.has_scope(ClientScope::Inference) {
+        return Err(ApiError::forbidden(
+            "Starting and resuming runs requires the inference scope.",
+        ));
+    }
+    Ok(())
+}
+
+async fn start(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(session_id): Path<String>,
+    Json(input): Json<StartRun>,
+) -> ApiResult<(StatusCode, Json<AgentRunRecord>)> {
+    require_inference(&auth)?;
+    authorized_agent_session(&state, &auth, &session_id).await?;
+    let id = input.run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ApiError::bad_request(
+            "runId must be 1–128 letters, digits, hyphens or underscores",
+        ));
+    }
+    if input.text.trim().is_empty() && input.images.is_empty() {
+        return Err(ApiError::bad_request("Supply text or at least one image."));
+    }
+    if input.images.len() > 8
+        || input.images.iter().any(|url| {
+            !url.split_once(',').is_some_and(|(kind, data)| {
+                matches!(
+                    kind,
+                    "data:image/png;base64"
+                        | "data:image/jpeg;base64"
+                        | "data:image/webp;base64"
+                        | "data:image/gif;base64"
+                ) && !data.is_empty()
+            })
+        })
+    {
+        return Err(ApiError::bad_request(
+            "Supply at most eight base64-encoded image data URLs.",
+        ));
+    }
+    let mut active = state.agent_runs.active.lock().await;
+    let mut payload = json!({ "role": "user", "text": input.text });
+    if !input.images.is_empty() {
+        payload["images"] = json!(input.images);
+    }
+    let message = AppendAgentMessage {
+        role: "user".into(),
+        payload,
+    };
+    let run = state
+        .db
+        .create_agent_run(&session_id, &auth.user_id, &id, &message)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "The run ID is already in use or the session already has an active run.",
+            )
+        })?;
+    launch(&state, auth, &mut active, run.clone(), false);
+    Ok((StatusCode::ACCEPTED, Json(run)))
+}
+
+async fn list(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    authorized_agent_session(&state, &auth, &session_id).await?;
+    let data = state
+        .db
+        .list_agent_runs(&session_id)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({ "data": data })))
+}
+
+async fn authorized_run(
+    state: &AppState,
+    auth: &AuthContext,
+    session_id: &str,
+    run_id: &str,
+) -> ApiResult<AgentRunRecord> {
+    authorized_agent_session(state, auth, session_id).await?;
+    state
+        .db
+        .agent_run(session_id, run_id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Agent run does not exist."))
+}
+
+async fn read(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path((session_id, run_id)): Path<(String, String)>,
+) -> ApiResult<Json<AgentRunRecord>> {
+    authorized_run(&state, &auth, &session_id, &run_id)
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+struct Cursor {
+    after: Option<i64>,
+}
+
+async fn events(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path((session_id, run_id)): Path<(String, String)>,
+    Query(query): Query<Cursor>,
+    headers: HeaderMap,
+) -> ApiResult<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>> {
+    authorized_run(&state, &auth, &session_id, &run_id).await?;
+    let mut after = match headers.get("last-event-id") {
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| ApiError::bad_request("Last-Event-ID must be an integer."))?,
+        None => query.after.unwrap_or_default(),
+    };
+    if after < 0 {
+        return Err(ApiError::bad_request(
+            "The event cursor cannot be negative.",
+        ));
+    }
+    let stream = stream! {
+        loop {
+            let changed = state.agent_runs.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if current_auth(&state, &auth).await.is_err() {
+                break;
+            }
+            // Read the status before the batch: once terminal, the transaction
+            // which wrote the status also made the terminal event visible.
+            let Ok(Some(run)) = state.db.agent_run(&session_id, &run_id).await else { break };
+            let rows = match state.db.agent_run_events(&run_id, after).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    tracing::error!(%error, %run_id, "failed to replay agent events");
+                    break;
+                }
+            };
+            if rows.is_empty() {
+                if !run.is_live() {
+                    break;
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(1), changed).await;
+                continue;
+            }
+            for row in rows {
+                let kind = row["type"].as_str().expect("durable event type");
+                after = row["sequence"].as_i64().expect("durable event sequence");
+                yield Ok(Event::default().id(after.to_string()).event(kind).data(row.to_string()));
+            }
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn cancel(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path((session_id, run_id)): Path<(String, String)>,
+) -> ApiResult<(StatusCode, Json<AgentRunRecord>)> {
+    let active = state.agent_runs.active.lock().await;
+    let run = authorized_run(&state, &auth, &session_id, &run_id).await?;
+    if let Some(current) = active
+        .get(&session_id)
+        .filter(|current| current.id == run_id)
+    {
+        current.cancel.send_replace(true);
+        return Ok((StatusCode::ACCEPTED, Json(run)));
+    }
+    if run.status == "interrupted" {
+        state
+            .db
+            .append_agent_run_event(
+                &run,
+                "run-cancelled",
+                json!({}),
+                None,
+                RunUpdate::Terminal {
+                    status: "cancelled",
+                    error: None,
+                },
+            )
+            .await
+            .map_err(ApiError::internal)?;
+        state.agent_runs.changed.notify_waiters();
+    }
+    let run = authorized_run(&state, &auth, &session_id, &run_id).await?;
+    Ok((StatusCode::OK, Json(run)))
+}
+
+async fn resume(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path((session_id, run_id)): Path<(String, String)>,
+) -> ApiResult<(StatusCode, Json<AgentRunRecord>)> {
+    require_inference(&auth)?;
+    let mut active = state.agent_runs.active.lock().await;
+    let run = authorized_run(&state, &auth, &session_id, &run_id).await?;
+    let run = state
+        .db
+        .resume_agent_run(&run)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::conflict("Run is not interrupted at a resumable checkpoint."))?;
+    launch(&state, auth, &mut active, run.clone(), true);
+    Ok((StatusCode::ACCEPTED, Json(run)))
+}
+
+async fn decide(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path((session_id, run_id, approval_id)): Path<(String, String, String)>,
+    Json(decision): Json<ApprovalDecisionRequest>,
+) -> ApiResult<Json<crate::agent_types::AgentApproval>> {
+    let active = state.agent_runs.active.lock().await;
+    let run = authorized_run(&state, &auth, &session_id, &run_id).await?;
+    if run.approval_id.as_deref() != Some(&approval_id) {
+        return Err(ApiError::not_found("Run is not holding this approval."));
+    }
+    if active
+        .get(&session_id)
+        .is_none_or(|current| current.id != run_id || *current.cancel.borrow())
+    {
+        return Err(ApiError::conflict("The run is stopping."));
+    }
+    if decision.expected_execution_location.is_none() {
+        return Err(ApiError::bad_request(
+            "Include the execution_location shown in the held approval.",
+        ));
+    }
+    decide_agent_approval(
+        State(state.clone()),
+        Extension(auth),
+        Path(approval_id),
+        Json(decision),
+    )
+    .await
+}
+
+fn launch(
+    state: &AppState,
+    auth: AuthContext,
+    active: &mut HashMap<String, ActiveRun>,
+    run: AgentRunRecord,
+    resumed: bool,
+) {
+    let state = state.clone();
+    let (cancel, mut cancellation) = watch::channel(false);
+    active.insert(
+        run.session_id.clone(),
+        ActiveRun {
+            id: run.id.clone(),
+            cancel,
+        },
+    );
+    state.agent_runs.changed.notify_waiters();
+    tokio::spawn(async move {
+        let mut runner = Runner {
+            state: &state,
+            auth,
+            run,
+            summary: RunSummary::default(),
+            live_text: String::new(),
+            live_reasoning: String::new(),
+        };
+        let session_id = runner.run.session_id.clone();
+        let execution = tokio::select! {
+            biased;
+            _ = cancellation.wait_for(|cancel| *cancel) => None,
+            result = runner.run(resumed) => Some(result),
+        };
+        let (status, kind, error, fields, mut message) = match execution {
+            Some(Ok(message)) => (
+                "completed",
+                "run-completed",
+                None,
+                json!({ "summary": std::mem::take(&mut runner.summary).finish() }),
+                message,
+            ),
+            Some(Err(error)) => {
+                let error = error.message;
+                (
+                    "failed",
+                    "run-failed",
+                    Some(error.clone()),
+                    json!({ "error": error }),
+                    None,
+                )
+            }
+            None => ("cancelled", "run-cancelled", None, json!({}), None),
+        };
+        if status != "completed" {
+            message = runner.take_partial_message(
+                error
+                    .as_deref()
+                    .unwrap_or("Stopped before the reply finished."),
+            );
+            state
+                .agent_broker
+                .terminate_session_processes(&session_id)
+                .await;
+            if let Err(error) = state.db.expire_pending_approvals(Some(&session_id)).await {
+                tracing::error!(%error, %session_id, "failed to expire agent approvals");
+            }
+            state.agent_broker.notify_approvals();
+        }
+        let mut active = state.agent_runs.active.lock().await;
+        if let Err(error) = runner
+            .emit(
+                kind,
+                fields,
+                message.as_ref(),
+                RunUpdate::Terminal {
+                    status,
+                    error: error.as_deref(),
+                },
+            )
+            .await
+        {
+            tracing::error!(message = %error.message, %session_id, "failed to finish an agent run");
+        }
+        active.remove(&session_id);
+    });
+}
+
+async fn current_auth(state: &AppState, auth: &AuthContext) -> ApiResult<AuthContext> {
+    let Some(id) = &auth.client_id else {
+        return Ok(auth.clone());
+    };
+    let client = state
+        .db
+        .api_client(id)
+        .await
+        .map_err(ApiError::internal)?
+        .filter(|client| client.revoked_at.is_none())
+        .ok_or_else(|| ApiError::forbidden("The device is no longer authorized."))?;
+    let user = state
+        .db
+        .get_user(&auth.user_id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::forbidden("The user no longer exists."))?;
+    let auth = AuthContext::paired(client, &user);
+    if !auth.has_scope(ClientScope::Agent) {
+        return Err(ApiError::forbidden(
+            "The device no longer has Agent access.",
+        ));
+    }
+    Ok(auth)
+}
+
+struct Runner<'a> {
+    state: &'a AppState,
+    auth: AuthContext,
+    run: AgentRunRecord,
+    summary: RunSummary,
+    live_text: String,
+    live_reasoning: String,
+}
+
+#[derive(serde::Serialize)]
+struct Call {
+    id: String,
+    name: String,
+    arguments: Value,
+    #[serde(skip_serializing)]
+    invalid: bool,
+}
+
+impl From<llama::AccumulatedToolCall> for Call {
+    fn from(call: llama::AccumulatedToolCall) -> Self {
+        let arguments = tool_registry::parse_json_arguments(&call.arguments)
+            .ok()
+            .filter(Value::is_object);
+        Self {
+            id: call.id,
+            name: crate::harmony::logical_tool_name(&call.name).to_owned(),
+            invalid: arguments.is_none(),
+            arguments: arguments.unwrap_or_else(|| json!({})),
+        }
+    }
+}
+
+impl Runner<'_> {
+    fn take_partial_message(&mut self, error: &str) -> Option<AppendAgentMessage> {
+        if self.live_text.trim().is_empty() {
+            return None;
+        }
+        let mut payload = json!({
+            "role": "assistant",
+            "text": std::mem::take(&mut self.live_text),
+            "error": error,
+        });
+        if !self.live_reasoning.trim().is_empty() {
+            payload["reasoning"] = json!(std::mem::take(&mut self.live_reasoning));
+        }
+        Some(AppendAgentMessage {
+            role: "assistant".into(),
+            payload,
+        })
+    }
+
+    async fn emit(
+        &mut self,
+        kind: &str,
+        fields: Value,
+        message: Option<&AppendAgentMessage>,
+        update: RunUpdate<'_>,
+    ) -> ApiResult<()> {
+        self.summary.observe(kind, &fields);
+        self.state
+            .db
+            .append_agent_run_event(&self.run, kind, fields, message, update)
+            .await
+            .map_err(ApiError::internal)?;
+        self.state.agent_runs.changed.notify_waiters();
+        Ok(())
+    }
+
+    async fn emit_event(&mut self, kind: &str, fields: Value) -> ApiResult<()> {
+        self.emit(kind, fields, None, RunUpdate::Event).await
+    }
+
+    async fn commit(&mut self, role: &str, payload: Value, update: RunUpdate<'_>) -> ApiResult<()> {
+        self.emit(
+            "message-committed",
+            json!({}),
+            Some(&AppendAgentMessage {
+                role: role.into(),
+                payload,
+            }),
+            update,
+        )
+        .await
+    }
+
+    async fn run(&mut self, resumed: bool) -> ApiResult<Option<AppendAgentMessage>> {
+        if resumed {
+            let mut after = 0;
+            loop {
+                let events = self
+                    .state
+                    .db
+                    .agent_run_events(&self.run.id, after)
+                    .await
+                    .map_err(ApiError::internal)?;
+                if events.is_empty() {
+                    break;
+                }
+                for event in events {
+                    after = event["sequence"].as_i64().expect("durable event sequence");
+                    self.summary
+                        .observe(event["type"].as_str().expect("durable event type"), &event);
+                }
+            }
+        }
+        let session_id = self.run.session_id.clone();
+        let settings = self.state.runtime.settings().await;
+        let mut guard = LoopGuard::default();
+        let mut rounds = 0;
+        loop {
+            self.auth = current_auth(self.state, &self.auth).await?;
+            require_inference(&self.auth)?;
+            let Json(prompt) = agent_system_prompt(
+                State(self.state.clone()),
+                Extension(self.auth.clone()),
+                Path(session_id.clone()),
+            )
+            .await?;
+            let catalog = agent_tool_definitions(&self.state.data_dir);
+            let prepared_tools = catalog["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|tool| {
+                    prompt["tools"]
+                        .as_array()
+                        .is_some_and(|enabled| enabled.contains(&tool["name"]))
+                })
+                .filter(|tool| tool["name"] != "spawn_subagent")
+                .filter(|tool| {
+                    self.auth.computer_use || tool["name"] != crate::agent_computer::TOOL_NAME
+                })
+                .collect::<Vec<_>>();
+            let exhausted = settings
+                .max_tool_rounds
+                .is_some_and(|limit| rounds >= limit);
+            let definitions: Vec<_> = if exhausted {
+                Vec::new()
+            } else {
+                prepared_tools.iter().map(|tool| json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool["name"], "description": tool["description"], "parameters": tool["input_schema"],
+                    }
+                })).collect()
+            };
+            let transcript = self
+                .state
+                .db
+                .agent_messages(&session_id)
+                .await
+                .map_err(ApiError::internal)?;
+            let messages = agent_harness::request_messages(
+                &prompt["system_prompt"],
+                transcript.into_iter().map(|entry| entry.payload),
+                settings.drop_reasoning_between_turns,
+            );
+            require_request_blobs(self.state, &self.auth, &messages).await?;
+            let request: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": self.run.model, "messages": messages, "stream": true, "brazier_mode": "agent",
+                "llama_slot": 0, "tools": (!definitions.is_empty()).then_some(definitions),
+            })).map_err(ApiError::internal)?;
+            let mut tokens =
+                queued_model_stream(self.state, &self.auth.user_id, request, true).await?;
+            let mut calls = Vec::new();
+            let mut ended = false;
+            while let Some(item) = tokens.recv().await {
+                match item.map_err(ApiError::from_anyhow)? {
+                    StreamEvent::Content(delta) => {
+                        self.emit_event("text-delta", json!({"channel":"text", "delta":delta})).await?;
+                        self.live_text.push_str(&delta);
+                    }
+                    StreamEvent::Reasoning(delta) => {
+                        self.emit_event("text-delta", json!({"channel":"reasoning", "delta":delta})).await?;
+                        self.live_reasoning.push_str(&delta);
+                    }
+                    StreamEvent::ClientToolCalls(turn_calls) => calls = turn_calls.into_iter().map(Call::from).collect(),
+                    StreamEvent::Load { phase, message } => self.emit_event("model-loading", json!({ "phase": phase, "message": message })).await?,
+                    StreamEvent::PrefillProgress { total, cached, processed, elapsed_ms, context_total } => self.emit_event(
+                        "prefill-progress", json!({ "total":total,"cached":cached,"processed":processed,"elapsedMs":elapsed_ms,"contextTotal":context_total }),
+                    ).await?,
+                    StreamEvent::End => { ended = true; break; }
+                    _ => {}
+                }
+            }
+            if !ended {
+                return Err(ApiError::engine_failure(
+                    "The model stream closed before completing the turn.",
+                ));
+            }
+            if exhausted {
+                calls.clear();
+            }
+            let mut assistant =
+                json!({ "role":"assistant","text":std::mem::take(&mut self.live_text) });
+            let reasoning = std::mem::take(&mut self.live_reasoning);
+            if !reasoning.is_empty() {
+                assistant["reasoning"] = json!(reasoning);
+            }
+            if calls.is_empty() {
+                return Ok(Some(AppendAgentMessage {
+                    role: "assistant".into(),
+                    payload: assistant,
+                }));
+            }
+            assistant["toolCalls"] = json!(calls);
+            self.commit("assistant", assistant, RunUpdate::ToolsPending)
+                .await?;
+            rounds += 1;
+            let mut halt = false;
+            for call in calls {
+                let (output, error) = match guard.before(&call.name, &call.arguments) {
+                    _ if halt => ("Tool skipped after repeated calls.".to_owned(), true),
+                    LoopDecision::Skip => ("[harness notice: Repeated identical call blocked. Change strategy or explain the blocker.]".to_owned(), true),
+                    LoopDecision::Halt => {
+                        halt = true;
+                        ("[harness notice: Stopped after the model repeated a blocked tool call.]".to_owned(), true)
+                    }
+                    LoopDecision::Allow => {
+                        let (output, error) = self.tool(&call, &prepared_tools).await?;
+                        (guard.after(&call.name, &call.arguments, error, &output), error)
+                    }
+                };
+                self.commit("tool", json!({
+                    "role": "tool", "tool": call.name, "toolCallId": call.id, "output": output, "isError": error,
+                }), RunUpdate::Event).await?;
+            }
+            if halt {
+                return Ok(None);
+            }
+            self.emit("run-checkpoint", json!({}), None, RunUpdate::Checkpoint)
+                .await?;
+        }
+    }
+
+    async fn tool(&mut self, call: &Call, catalog: &[&Value]) -> ApiResult<(String, bool)> {
+        let Some(definition) = catalog.iter().find(|entry| entry["name"] == call.name) else {
+            return Ok((
+                format!("Tool `{}` was not offered for this turn.", call.name),
+                true,
+            ));
+        };
+        if call.invalid {
+            return Ok(("Tool arguments must be a valid JSON object.".into(), true));
+        }
+        let auth = current_auth(self.state, &self.auth).await?;
+        let environment = if definition["default_environment"] == "host" {
+            AgentEnvironment::Host
+        } else {
+            AgentEnvironment::Sandbox
+        };
+        let mut request = ToolExecRequest {
+            session_id: self.run.session_id.clone(),
+            run_id: Some(self.run.id.clone()),
+            tool_call_id: Some(call.id.clone()),
+            tool: call.name.clone(),
+            arguments: call.arguments.clone(),
+            environment: Some(environment),
+            reason: None,
+            approval_id: None,
+        };
+        let mut fields = json!({ "toolCallId":call.id, "tool":call.name, "args":call.arguments, "environment":environment });
+        let mut proposed = fields.clone();
+        proposed["risk"] = definition["risk"].clone();
+        self.emit_event("tool-call-proposed", proposed).await?;
+        let session = match authorize_agent_tool(self.state, &auth, &request).await {
+            Ok(session) => session,
+            Err(error) => return self.tool_failure(fields, error.message, true).await,
+        };
+        let mut response = self.exec_tool(&session, &request, &mut fields).await;
+        if let Ok(held) = &response
+            && let Some(approval) = &held.approval
+        {
+            let id = approval.id.clone();
+            self.emit(
+                "approval-required",
+                json!({ "toolCallId":call.id, "approval":approval }),
+                None,
+                RunUpdate::AwaitingApproval(&id),
+            )
+            .await?;
+            let decided = loop {
+                let auth = current_auth(self.state, &self.auth).await?;
+                let Json(decided) = get_agent_approval(
+                    State(self.state.clone()),
+                    Extension(auth),
+                    Path(id.clone()),
+                    Query(ApprovalWaitQuery {
+                        wait_ms: Some(1000),
+                    }),
+                )
+                .await?;
+                if decided.status != ApprovalStatus::Pending {
+                    break decided;
+                }
+            };
+            let source = if matches!(
+                decided.status,
+                ApprovalStatus::Approved | ApprovalStatus::Denied
+            ) {
+                "user"
+            } else {
+                "system"
+            };
+            self.emit(
+                "approval-resolved", json!({ "toolCallId":call.id, "approvalId":id, "status":decided.status, "decidedBy":source }),
+                None, RunUpdate::ApprovalResolved,
+            ).await?;
+            if decided.status != ApprovalStatus::Approved {
+                let error = if decided.status == ApprovalStatus::Denied {
+                    "The user denied this action."
+                } else {
+                    "The approval is no longer available."
+                };
+                return self.tool_failure(fields, error.to_owned(), true).await;
+            }
+            request.approval_id = Some(id);
+            let auth = current_auth(self.state, &self.auth).await?;
+            let session = match authorize_agent_tool(self.state, &auth, &request).await {
+                Ok(session) => session,
+                Err(error) => return self.tool_failure(fields, error.message, true).await,
+            };
+            response = self.exec_tool(&session, &request, &mut fields).await;
+        }
+        match response {
+            Ok(response) if response.status == ToolExecStatus::Completed && !response.is_error => {
+                self.emit_event("tool-completed", json!({
+                    "toolCallId":call.id, "tool":call.name,"environment":response.environment,"sandbox":response.sandbox,
+                    "output":response.output,"truncated":response.truncated,"artifactId":response.artifact_id,
+                    "exitCode":response.exit_code,"changedPaths":response.changed_paths,
+                    "durationMs":response.duration_ms,"executionId":response.execution_id,
+                })).await?;
+                Ok((response.output, false))
+            }
+            Ok(response) => {
+                fields["durationMs"] = json!(response.duration_ms);
+                let denied = matches!(
+                    response.status,
+                    ToolExecStatus::Denied | ToolExecStatus::ApprovalRequired
+                );
+                self.tool_failure(
+                    fields,
+                    response.denied_reason.unwrap_or(response.output),
+                    denied,
+                )
+                .await
+            }
+            Err(error) => self.tool_failure(fields, error.message, false).await,
+        }
+    }
+
+    async fn tool_failure(
+        &mut self,
+        mut fields: Value,
+        error: String,
+        denied: bool,
+    ) -> ApiResult<(String, bool)> {
+        fields["error"] = json!(error);
+        fields["denied"] = json!(denied);
+        if fields["durationMs"].is_null() {
+            fields["durationMs"] = json!(0);
+        }
+        if fields["sandbox"].is_null() {
+            fields["sandbox"] = json!(self.state.agent_broker.backend().describe_host(None));
+        }
+        self.emit_event("tool-failed", fields).await?;
+        Ok((error, true))
+    }
+
+    async fn exec_tool(
+        &mut self,
+        session: &AgentSessionRecord,
+        request: &ToolExecRequest,
+        fields: &mut Value,
+    ) -> ApiResult<ToolExecResponse> {
+        fields["sandbox"] = json!(self.state.agent_broker.backend().describe_host(None));
+        self.emit_event("tool-started", fields.clone()).await?;
+        let context = crate::agent_exec::BrokerContext {
+            broker: &self.state.agent_broker,
+            db: &self.state.db,
+            data_dir: &self.state.data_dir,
+            session,
+            computer: Some(&self.state.computer_broker),
+        };
+        let (sender, mut output) = mpsc::unbounded_channel();
+        let execution = crate::agent_exec::execute_streaming(&context, request, sender);
+        tokio::pin!(execution);
+        let response = loop {
+            tokio::select! {
+                biased;
+                Some(chunk) = output.recv() => {
+                    self.emit_event("tool-output", json!({"toolCallId":request.tool_call_id,"tool":request.tool,"chunk":chunk})).await?;
+                }
+                result = &mut execution => {
+                    while let Ok(chunk) = output.try_recv() {
+                        self.emit_event("tool-output", json!({"toolCallId":request.tool_call_id,"tool":request.tool,"chunk":chunk})).await?;
+                    }
+                    break result.map_err(ApiError::from_anyhow)?;
+                }
+            }
+        };
+        fields["sandbox"] = json!(response.sandbox);
+        fields["environment"] = json!(response.environment);
+        Ok(response)
+    }
+}

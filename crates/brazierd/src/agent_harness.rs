@@ -1,0 +1,369 @@
+use std::collections::{HashMap, HashSet};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::types::OpenAiMessage;
+
+#[derive(Default)]
+pub(crate) struct LoopGuard {
+    outcomes: HashMap<(String, bool, u64), u32>,
+    latest: HashMap<String, u32>,
+    error_streak: Option<((String, bool, u64), u32)>,
+    blocked: HashSet<String>,
+}
+
+pub(crate) enum LoopDecision {
+    Allow,
+    Skip,
+    Halt,
+}
+
+impl LoopGuard {
+    pub fn before(&mut self, tool: &str, arguments: &Value) -> LoopDecision {
+        let key = format!("{tool}:{arguments}");
+        if self.blocked.contains(&key) {
+            return LoopDecision::Halt;
+        }
+        if self.latest.get(&key).is_some_and(|count| *count >= 4)
+            || self
+                .error_streak
+                .as_ref()
+                .is_some_and(|(outcome, count)| outcome.0 == key && *count >= 3)
+        {
+            self.blocked.insert(key);
+            return LoopDecision::Skip;
+        }
+        LoopDecision::Allow
+    }
+
+    pub fn after(&mut self, tool: &str, arguments: &Value, error: bool, output: &str) -> String {
+        let key = format!("{tool}:{arguments}");
+        let digest = output.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+        let outcome = (key.clone(), error, digest);
+        let count = self.outcomes.entry(outcome.clone()).or_default();
+        *count += 1;
+        self.latest.insert(key, *count);
+        self.error_streak = if !error {
+            None
+        } else {
+            let streak = self
+                .error_streak
+                .take()
+                .filter(|(prior, _)| prior == &outcome)
+                .map_or(1, |(_, count)| count + 1);
+            Some((outcome, streak))
+        };
+        if *count < 3 {
+            output.to_owned()
+        } else {
+            format!(
+                "{output}\n\n[harness notice: `{tool}` has returned the same {} {count} times. Do not repeat this call.]",
+                if error { "error" } else { "result" },
+            )
+        }
+    }
+}
+
+pub(crate) fn request_messages(
+    system: &Value,
+    transcript: impl IntoIterator<Item = Value>,
+    drop_reasoning: bool,
+) -> Vec<OpenAiMessage> {
+    let transcript: Vec<_> = transcript.into_iter().collect();
+    let last_user = transcript.iter().rposition(|msg| msg["role"] == "user");
+    let mut messages = vec![message("system", system.clone())];
+    let mut outstanding: Vec<(String, String)> = Vec::new();
+    for (index, entry) in transcript.into_iter().enumerate() {
+        let role = entry["role"].as_str().unwrap_or_default();
+        if role != "tool" {
+            settle_outstanding(&mut messages, &mut outstanding);
+        }
+        match role {
+            "user" => {
+                let text = entry["text"].as_str().unwrap_or_default();
+                if Some(index) == last_user
+                    && let Some(images) = entry["images"]
+                        .as_array()
+                        .filter(|images| !images.is_empty())
+                {
+                    let mut parts = vec![json!({ "type": "text", "text": text })];
+                    parts.extend(
+                        images
+                            .iter()
+                            .map(|url| json!({ "type": "image_url", "image_url": { "url": url } })),
+                    );
+                    messages.push(message("user", json!(parts)));
+                } else {
+                    push_user_text(&mut messages, text);
+                }
+            }
+            "system" => push_user_text(
+                &mut messages,
+                &format!("[context] {}", entry["text"].as_str().unwrap_or_default()),
+            ),
+            "assistant" => {
+                let mut assistant = message("assistant", entry["text"].clone());
+                if let Some(calls) = entry["toolCalls"]
+                    .as_array()
+                    .filter(|calls| !calls.is_empty())
+                {
+                    assistant.tool_calls = Some(json!(calls.iter().filter_map(|call| {
+                        let id = call["id"].as_str()?;
+                        let name = call["name"].as_str()?;
+                        outstanding.push((id.to_owned(), name.to_owned()));
+                        Some(json!({
+                            "id": id, "type": "function",
+                            "function": { "name": name, "arguments": call["arguments"].to_string() }
+                        }))
+                    }).collect::<Vec<_>>()));
+                }
+                if !drop_reasoning
+                    || last_user.is_none_or(|last| index > last)
+                    || assistant.tool_calls.is_some()
+                {
+                    assistant.reasoning_content = entry["reasoning"].as_str().map(str::to_owned);
+                }
+                messages.push(assistant);
+            }
+            "tool" => {
+                let id = entry["toolCallId"].as_str().unwrap_or_default();
+                if let Some(position) = outstanding.iter().position(|(call_id, _)| call_id == id) {
+                    outstanding.remove(position);
+                    let mut tool = message("tool", entry["output"].clone());
+                    tool.tool_call_id = Some(id.to_owned());
+                    messages.push(tool);
+                } else {
+                    settle_outstanding(&mut messages, &mut outstanding);
+                    push_user_text(
+                        &mut messages,
+                        &format!(
+                            "[context] Earlier {} result: {}",
+                            entry["tool"].as_str().unwrap_or("tool"),
+                            entry["output"].as_str().unwrap_or_default(),
+                        ),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    settle_outstanding(&mut messages, &mut outstanding);
+    messages
+}
+
+fn message(role: &str, content: Value) -> OpenAiMessage {
+    OpenAiMessage {
+        role: role.into(),
+        content,
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+    }
+}
+
+fn push_user_text(messages: &mut Vec<OpenAiMessage>, text: &str) {
+    if let Some(previous) = messages.last_mut()
+        && previous.role == "user"
+        && let Some(prior) = previous.content.as_str()
+    {
+        previous.content = json!(format!("{prior}\n\n{text}"));
+    } else {
+        messages.push(message("user", json!(text)));
+    }
+}
+
+fn settle_outstanding(messages: &mut Vec<OpenAiMessage>, outstanding: &mut Vec<(String, String)>) {
+    for (id, tool) in outstanding.drain(..) {
+        let mut entry = message(
+            "tool",
+            json!(format!(
+                "[Interrupted: {tool} did not return a result. Check the workspace before taking any further action.]"
+            )),
+        );
+        entry.tool_call_id = Some(id);
+        messages.push(entry);
+    }
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunSummary {
+    files_changed: Vec<String>,
+    commands_run: Vec<String>,
+    tool_calls: usize,
+    failures: Vec<String>,
+    host_actions: Vec<String>,
+    approvals_requested: usize,
+    text: String,
+}
+
+impl RunSummary {
+    pub fn observe(&mut self, kind: &str, event: &Value) {
+        let tool = event["tool"].as_str().unwrap_or_default();
+        match kind {
+            "tool-call-proposed" => self.tool_calls += 1,
+            "approval-required" => self.approvals_requested += 1,
+            "tool-started" if matches!(tool, "bash" | "shell_run" | "shell_start") => {
+                if let Some(command) = event["args"]["command"].as_str()
+                    && !command.is_empty()
+                    && !self.commands_run.iter().any(|prior| prior == command)
+                {
+                    self.commands_run.push(command.to_owned());
+                }
+            }
+            "tool-completed" => {
+                for path in event["changedPaths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if !self.files_changed.iter().any(|prior| prior == path) {
+                        self.files_changed.push(path.to_owned());
+                    }
+                }
+                if event["environment"] == "host" {
+                    self.host_actions.push(format!("{tool} (host)"));
+                }
+            }
+            "tool-failed" => {
+                let error = if event["denied"] == true {
+                    "refused"
+                } else {
+                    event["error"].as_str().unwrap_or("failed")
+                };
+                let line = error
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or_default();
+                self.failures.push(format!(
+                    "{tool}: {}",
+                    line.chars().take(200).collect::<String>()
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn finish(mut self) -> Self {
+        let mut parts = Vec::new();
+        if !self.files_changed.is_empty() {
+            parts.push(format!(
+                "Changed {} file(s): {}{}",
+                self.files_changed.len(),
+                self.files_changed
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if self.files_changed.len() > 8 {
+                    ", …"
+                } else {
+                    ""
+                }
+            ));
+        }
+        if !self.commands_run.is_empty() {
+            parts.push(format!("Ran {} command(s)", self.commands_run.len()));
+        }
+        if !self.host_actions.is_empty() {
+            parts.push(format!(
+                "{} action(s) ran outside the sandbox",
+                self.host_actions.len()
+            ));
+        }
+        if !self.failures.is_empty() {
+            parts.push(format!(
+                "{} failure(s): {}",
+                self.failures.len(),
+                self.failures
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        self.text = parts.join(" · ");
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loop_guard_warns_then_blocks_and_halts() {
+        for (error, allowed) in [(false, 4), (true, 3)] {
+            let mut guard = LoopGuard::default();
+            let args = json!({"z": [1, 2], "a": "x"});
+            for count in 1..=allowed {
+                assert!(matches!(guard.before("read", &args), LoopDecision::Allow));
+                let output = guard.after("read", &args, error, "same");
+                assert_eq!(output.contains("harness notice"), count >= 3);
+            }
+            assert!(matches!(
+                guard.before("read", &json!({"a": "x", "z": [1, 2]})),
+                LoopDecision::Skip
+            ));
+            assert!(matches!(guard.before("read", &args), LoopDecision::Halt));
+            assert!(matches!(
+                guard.before("read", &json!({"a": "y"})),
+                LoopDecision::Allow
+            ));
+        }
+    }
+
+    #[test]
+    fn restore_repairs_an_incomplete_tool_round_without_executing_it() {
+        let messages = request_messages(
+            &json!("system"),
+            [
+                json!({"role":"user", "text":"first"}),
+                json!({"role":"assistant", "text":"", "toolCalls":[{"id":"call", "name":"read", "arguments":{}}]}),
+                json!({"role":"user", "text":"second"}),
+                json!({"role":"user", "text":"third"}),
+            ],
+            false,
+        );
+        assert_eq!(messages[3].role, "tool");
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("call"));
+        assert!(
+            messages[3]
+                .content
+                .as_str()
+                .unwrap()
+                .contains("Interrupted")
+        );
+        assert_eq!(messages[4].content, "second\n\nthird");
+    }
+
+    #[test]
+    fn summary_uses_observed_actions_and_deduplicates_paths_and_commands() {
+        let mut summary = RunSummary::default();
+        for _ in 0..2 {
+            summary.observe(
+                "tool-started",
+                &json!({"tool":"shell_run","args":{"command":"ls"}}),
+            );
+            summary.observe(
+                "tool-completed",
+                &json!({"tool":"write","changedPaths":["a"],"environment":"host"}),
+            );
+        }
+        summary.observe(
+            "tool-failed",
+            &json!({"tool":"read","denied":true,"error":"not allowed"}),
+        );
+        assert_eq!(summary.commands_run, ["ls"]);
+        assert_eq!(summary.files_changed, ["a"]);
+        assert_eq!(summary.host_actions, ["write (host)", "write (host)"]);
+        assert_eq!(summary.failures, ["read: refused"]);
+    }
+}

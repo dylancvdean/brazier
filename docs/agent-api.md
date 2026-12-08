@@ -1,0 +1,148 @@
+# Agent runs API (v1)
+
+The daemon-hosted runtime currently supports structured tool calls and manual
+approvals. It does not yet replace Electron's worker: inline tool-call
+dialects, compaction, model review of approvals, subagents, and Electron's
+split tool/inference host mode are not supported by this API yet.
+
+A run asks the model configured on an existing agent session to answer a new
+prompt. The daemon runs the model loop and executes tools through its existing
+policy broker. Disconnecting from a run does **not** stop it.
+
+## Authentication and host selection
+
+Use `Authorization: Bearer <api key>` on every request, including SSE. Paired
+devices need the **Agent** scope; starting or resuming also requires
+**Inference**. Sessions and runs are private to the authenticated user on the
+selected daemon. A user's paired devices share that user's sessions. Session
+IDs from another user return `404`, not a discoverable ownership error.
+
+Send requests to the daemon that owns the workspace and session. This daemon
+also picks the model. It supports its own models and remote model connections
+that are already configured there (`remote:<connection>/<model>`). The run API
+does not accept an inference URL, token, or execution host in the request.
+
+## Routes
+
+Create a session first with `POST /api/v1/agent/sessions`. For example:
+`{"model":"gguf:my-model","title":"Example","workspace_path":"/path/on/daemon"}`.
+The response includes its `id`. In the table, `R` =
+`/api/v1/agent/sessions/{session_id}/runs`; `U` = `R/{run_id}`. These are
+literal path parameters, not request fields.
+
+| Method and path | Request | Response |
+| --- | --- | --- |
+| `POST R` | `{"text":"Explain this project","runId":"optional-client-id","images":[]}` | `202`, run object |
+| `GET R` | — | `200`, `{"data":[run,...]}`, newest first |
+| `GET U` | — | `200`, run object |
+| `GET U/events?after=0` | Optional `Last-Event-ID` header overrides `after` | `200`, `text/event-stream` |
+| `POST U/approvals/{approval_id}` | Decision, below | `200`, existing daemon approval object |
+| `POST U/cancel` | No body | `202` if cancellation is signaled, otherwise `200`; both return a run object |
+| `POST U/resume` | No body | `202`, same run ID and sequence space; `409` if not resumable |
+
+`runId` is optional and may contain 1–128 ASCII letters, digits, hyphens and
+underscores. Pick one before sending if you need to look up the result of a
+start whose response was lost. A duplicate ID or an active/interrupted run in
+the same session yields `409`, without appending another user message.
+`images` can contain up to eight base64 data URLs (PNG, JPEG, WebP or GIF),
+subject to a 20 MiB request limit and the model's own image support.
+
+Run object:
+
+```json
+{
+  "id": "client-run",
+  "sessionId": "session-id",
+  "model": "gguf:my-model",
+  "status": "awaiting-approval",
+  "canResume": false,
+  "approvalId": "approval-id",
+  "error": null,
+  "createdAt": "2026-01-01T12:00:00.000Z",
+  "updatedAt": "2026-01-01T12:00:01.000Z"
+}
+```
+
+`approvalId` and `error` are nullable. Route errors use the daemon's standard
+`{"error":{"message":"..."}}` envelope; malformed JSON and invalid request
+framing can also receive a framework rejection.
+
+### Decisions
+
+Use the ID and exact `approval.execution_location` from an `approval-required`
+event. Show the location and the action summary to the user before approving.
+For example:
+
+```json
+{
+  "decision": "deny",
+  "scope": "once",
+  "expected_execution_location": {
+    "kind": "daemon",
+    "daemon_instance_id": "value-from-event",
+    "daemon_display_name": "value-from-event",
+    "platform": "macos",
+    "arch": "aarch64"
+  }
+}
+```
+
+Copy the full location object from the event rather than rebuilding it from
+this example. `decision` is `approve` or `deny`. `scope` is `once`, or
+`session` when the approval explicitly permits it (`allow_session_scope`).
+An optional `note` is a string. Approval is not tool completion; continue
+reading events for the result. The daemon rechecks the approved arguments and
+its policy before execution.
+
+## Stream and state
+
+The SSE `event` field equals JSON `type`. Each event has `sessionId`, `runId`,
+`timestamp` (UTC), and `sequence` (integer starting at 1, equal to SSE `id`).
+For example:
+
+```text
+id: 3
+event: text-delta
+data: {"type":"text-delta","sessionId":"session-id","runId":"client-run","timestamp":"2026-01-01T12:00:00.123Z","sequence":3,"channel":"text","delta":"Hello"}
+```
+
+| Event | Extra fields |
+| --- | --- |
+| `run-started`, `run-resumed`, `run-checkpoint`, `run-cancelled` | None |
+| `run-interrupted` | `canResume` |
+| `model-loading` | `phase`, `message` |
+| `prefill-progress` | `total`, `cached`, `processed`, `elapsedMs`, `contextTotal` (nullable) |
+| `text-delta` | `channel` (`text` or `reasoning`), `delta` |
+| `message-committed` | `message`; persisted transcript entry (`role`, `timestamp`, and role-dependent fields) |
+| `tool-call-proposed` | `toolCallId`, `tool`, `args`, `environment`, `risk` |
+| `tool-started` | `toolCallId`, `tool`, `args`, `environment`, `sandbox` |
+| `tool-output` | `toolCallId`, `tool`, `chunk` |
+| `approval-required` | `toolCallId`, `approval` (broker approval object) |
+| `approval-resolved` | `toolCallId`, `approvalId`, `status`, `decidedBy` |
+| `tool-completed` | `toolCallId`, `tool`, `environment`, `sandbox`, `output`, `truncated`, `changedPaths`, `durationMs`; optional or null `artifactId`, `exitCode`, `executionId` |
+| `tool-failed` | `toolCallId`, `tool`, `environment`, `sandbox`, `error`, `denied`, `durationMs` |
+| `run-completed` | `summary` (observed tool calls, changed files, command and approval counts, host actions and failures) |
+| `run-failed` | `error` |
+
+Track the highest sequence actually applied, not merely received, and send it
+as `Last-Event-ID` on reconnect. The server replays events strictly after that
+sequence before following the live run. Ignore SSE keepalive comments. Treat a
+committed message as canonical; streamed text is provisional. The stream
+closes after replay once the run is no longer running or awaiting approval.
+If it ends without an outcome, fetch the run and reconnect if it is still live.
+
+Normal transitions are `running ↔ awaiting-approval` and then
+`completed`, `failed` or `cancelled`. After a daemon restart a previously
+live run is `interrupted` and held approvals expire. Explicit Resume is
+allowed only at a committed checkpoint, before the next model turn. It does not
+append the original prompt again or replay prior tools. An interrupted tool
+batch might have changed the workspace before exiting; the daemon refuses to
+resume it. Cancel that run and inspect the workspace before starting new work.
+On `run-interrupted` or `run-resumed`, discard provisional deltas not followed
+by a committed message.
+
+Within v1, clients should use the run/sequence pair for identity, tolerate
+additive fields and skip unknown event types while still advancing their
+cursor. Events and runs live as long as their session. The existing desktop
+worker still uses the lower-level broker endpoints until it switches to this
+API; do not run both runtimes on the same session.
