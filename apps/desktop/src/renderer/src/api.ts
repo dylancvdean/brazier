@@ -1,13 +1,12 @@
 import type { ContentPart, Conversation, HubModel, Memory, Message, Role } from './types'
-import { daemonFetch } from './daemonAvailability'
+import { assertDaemonMutationAllowed, daemonFetch } from './daemonAvailability'
 import {
   connection,
   rememberConnectionProfile,
   rememberedConnectionProfileId,
   computerDaemonAddress,
   computerRequest,
-  request,
-  requestAt
+  request
 } from './daemonClient'
 import { MODEL_STREAM_STALL_MS, readSseData } from './sse'
 
@@ -3728,10 +3727,7 @@ export async function saveSupportBundle(): Promise<string | null> {
   return window.brazier.saveFile('brazier-support.zip', bytes)
 }
 
-export async function uploadAttachmentBlob(
-  file: File,
-  draft?: { id: string; address: string }
-): Promise<StoredBlob> {
+export async function uploadAttachmentBlob(file: File): Promise<StoredBlob> {
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader()
     reader.onerror = () => reject(reader.error ?? new Error('Could not read attachment.'))
@@ -3739,36 +3735,29 @@ export async function uploadAttachmentBlob(
     reader.readAsDataURL(file)
   })
   const dataBase64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl
-  const init: RequestInit = {
+  return request<StoredBlob>('/api/v1/blobs', {
     method: 'POST',
     body: JSON.stringify({
       mime_type: file.type || 'application/octet-stream',
       data_base64: dataBase64,
-      filename: file.name,
-      draft_id: draft?.id
+      filename: file.name
     })
-  }
-  return draft
-    ? requestAt<StoredBlob>(draft.address, '/api/v1/blobs', init)
-    : request<StoredBlob>('/api/v1/blobs', init)
+  })
 }
 
 export async function uploadGenerationReference(file: File): Promise<{
   blob: StoredBlob
   release: () => Promise<void>
 }> {
-  const { address } = await connection()
-  const id = crypto.randomUUID()
-  const release = () => requestAt<void>(address, `/api/v1/blobs/drafts/${id}`, {
-    method: 'DELETE',
-    keepalive: true
+  const { address, profile } = await connection()
+  const bytes = await file.arrayBuffer()
+  assertDaemonMutationAllowed({ method: 'POST' })
+  const { id, blob } = await window.brazier.uploadGenerationReference({ id: profile.id, address }, {
+    name: file.name,
+    mimeType: file.type,
+    bytes
   })
-  try {
-    return { blob: await uploadAttachmentBlob(file, { address, id }), release }
-  } catch (error) {
-    void release().catch(() => {})
-    throw error
-  }
+  return { blob, release: () => window.brazier.releaseGenerationReference(id) }
 }
 
 export function recordRun(

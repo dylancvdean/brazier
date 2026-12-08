@@ -7,6 +7,7 @@ import type {
   PairingPreview,
   VerifiedPairingOrigin
 } from '../../main/connections'
+import type { GenerationReferenceFile, ReferenceBlob } from '../../main/generationReferences'
 
 /** Vite emits the asset and resolves the import to its URL. */
 declare module '*?url' {
@@ -138,6 +139,11 @@ declare global {
       tailscalePairingOrigin(): Promise<string | null>
       selectConnectionProfile(id: string): Promise<BrazierConnectionProfileSummary>
       deleteConnectionProfile(id: string): Promise<boolean>
+      uploadGenerationReference(
+        expected: { id: string; address: string },
+        file: GenerationReferenceFile
+      ): Promise<{ id: string; blob: ReferenceBlob }>
+      releaseGenerationReference(id: string): Promise<void>
       onConnectionProfileChanged(
         listener: (profile: BrazierConnectionProfileSummary) => void
       ): () => void
