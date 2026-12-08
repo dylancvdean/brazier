@@ -328,6 +328,28 @@ async fn serve(
         brazierd::service::write_ready_descriptor(&ready_path, &address_url)?;
         tracing::info!(ready_file = %ready_path.display(), "wrote service readiness descriptor");
     }
+    let app = api::router_with_origins(state.clone(), allowed_origins);
+    let mut tls_certificate_sha256 = tls_certificate_sha256;
+    if args.desktop && !args.no_auth {
+        // Pairing opens HTTPS for other devices on demand, whichever app
+        // launched this daemon, so neither app has to restart it.
+        let primary = tls_certificate_sha256
+            .clone()
+            .map(|sha256| (address.port(), sha256));
+        let controller =
+            brazierd::remote_access::install(brazierd::remote_access::RemoteAccess::new(
+                data_dir.clone(),
+                app.clone(),
+                primary,
+                Some(data_lock.publisher(
+                    &desktop_address,
+                    desktop_api_key.as_deref(),
+                    local_control_key.as_deref(),
+                )),
+            ));
+        controller.restore(&state.db).await;
+        tls_certificate_sha256 = controller.certificate().await;
+    }
     if args.desktop {
         data_lock.publish(
             &desktop_address,
@@ -364,8 +386,7 @@ async fn serve(
     let agent_runs = state.agent_runs.clone();
     axum::serve(
         axum::serve::ListenerExt::tap_io(listener, |_| {}),
-        api::router_with_origins(state, allowed_origins)
-            .into_make_service_with_connect_info::<SocketAddr>(),
+        app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal(
         runtime,
