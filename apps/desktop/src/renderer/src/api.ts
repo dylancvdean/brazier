@@ -1,5 +1,5 @@
 import type { ContentPart, Conversation, HubModel, Memory, Message, Role } from './types'
-import { daemonFetch } from './daemonAvailability'
+import { assertDaemonMutationAllowed, daemonFetch } from './daemonAvailability'
 import {
   connection,
   rememberConnectionProfile,
@@ -3750,10 +3750,12 @@ export async function uploadGenerationReference(file: File): Promise<{
   release: () => Promise<void>
 }> {
   const { address, profile } = await connection()
+  const bytes = await file.arrayBuffer()
+  assertDaemonMutationAllowed({ method: 'POST' })
   const { id, blob } = await window.brazier.uploadGenerationReference({ id: profile.id, address }, {
     name: file.name,
     mimeType: file.type,
-    bytes: await file.arrayBuffer()
+    bytes
   })
   return { blob, release: () => window.brazier.releaseGenerationReference(id) }
 }
