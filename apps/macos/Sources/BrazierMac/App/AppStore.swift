@@ -236,7 +236,11 @@ final class AppStore {
             }
             guard revision == connectionRevision else { return }
             models = updated
-            if !models.contains(where: { $0.id == model }) { model = models.first?.id ?? "" }
+            if !models.contains(where: { $0.id == model }) {
+                let preferred = try? await client.runtimeSettings()["default_chat_model"]?.string
+                guard revision == connectionRevision, !models.contains(where: { $0.id == model }) else { return }
+                model = models.first { $0.id == preferred }?.id ?? models.first?.id ?? ""
+            }
         } catch { report(error) }
     }
 
