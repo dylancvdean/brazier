@@ -1165,16 +1165,15 @@ impl Runner<'_> {
                     }
                     results.extend(join_all(batch).await);
                 }
-                for (call, result) in wave.iter().zip(results) {
+                for ((call, notice), result) in checks.into_iter().zip(results) {
                     let (output, error) = match result? {
-                        Ok(started) => {
-                            let (output, error) = self.finish_tool(call, started).await?;
-                            (
-                                guard.after(&call.name, &call.arguments, error, &output),
-                                error,
-                            )
-                        }
+                        Ok(started) => self.finish_tool(call, started).await?,
                         Err(result) => result,
+                    };
+                    let output = if notice.is_none() {
+                        guard.after(&call.name, &call.arguments, error, &output)
+                    } else {
+                        output
                     };
                     self.commit_tool(call, &output, error).await?;
                 }
