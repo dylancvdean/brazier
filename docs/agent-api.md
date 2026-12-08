@@ -23,6 +23,12 @@ Send requests to the daemon that owns the workspace and session. This daemon
 also picks the model. It supports its own models and remote model connections
 that are already configured there (`remote:<connection>/<model>`). The run API
 does not accept an inference URL, token, or execution host in the request.
+To trust a remote certificate by fingerprint (including a paired daemon's
+self-signed certificate), set `certificate_sha256` on the execution
+daemon's saved `/api/v1/remote/connections` entry. Use 64 hexadecimal
+characters for the SHA-256 of the leaf certificate's DER encoding. Pinned
+connections require HTTPS and reject a different certificate before making an
+HTTP request. Omission retains an existing pin; an empty string clears it.
 
 ## Routes
 

@@ -2534,6 +2534,8 @@ struct RemoteConnectionRequest {
     enabled: bool,
     #[serde(default)]
     llama_cpp_compatible: bool,
+    #[serde(default)]
+    certificate_sha256: Option<String>,
 }
 
 fn default_enabled() -> bool {
@@ -2561,6 +2563,7 @@ async fn save_remote_connection(
             api_key: request.api_key,
             enabled: request.enabled,
             llama_cpp_compatible: request.llama_cpp_compatible,
+            certificate_sha256: request.certificate_sha256,
         },
     )
     .await
@@ -12104,6 +12107,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_agent_inference_checks_the_certificate_before_sending_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let cert = crate::tls::load_or_create(dir.path()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener =
+            crate::tls::DaemonListener::new(listener, Some(cert.acceptor), false).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded = calls.clone();
+        let inference = Router::new().route("/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"test-model"}]}))
+        })).route("/v1/chat/completions", post(move || {
+            let recorded = recorded.clone();
+            async move {
+                recorded.fetch_add(1, Ordering::Relaxed);
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Pinned\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+            }
+        }));
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        for (pin, success) in [(cert.sha256, true), ("00".repeat(32), false)] {
+            let connection = remote::StoredConnection {
+                id: "pinned".into(),
+                label: "Pinned".into(),
+                base_url: format!("https://{address}"),
+                api_key: Some("fixture".into()),
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: Some(pin),
+            };
+            assert_eq!(
+                remote::fetch_model_names(&state.http, &connection)
+                    .await
+                    .is_ok(),
+                success
+            );
+            remote::upsert(&state.data_dir, connection).await.unwrap();
+            let request = serde_json::from_value(json!({
+                "model": "remote:pinned/test-model",
+                "messages": [{"role":"user","content":"Hi"}],
+                "stream": true,
+            }))
+            .unwrap();
+            let mut tokens = state.runtime.generate_agent_stream(&request).await.unwrap();
+            let mut saw_content = false;
+            let mut saw_error = false;
+            while let Some(event) = tokens.recv().await {
+                match event {
+                    Ok(StreamEvent::Content(content)) => saw_content |= content == "Pinned",
+                    Err(_) => saw_error = true,
+                    _ => {}
+                }
+            }
+            assert_eq!(saw_content, success);
+            assert_ne!(saw_error, success);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        mock.abort();
+    }
+
+    #[tokio::test]
     async fn daemon_agent_run_waits_for_a_decision_and_replays_events() {
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
@@ -12138,6 +12207,7 @@ mod tests {
                 api_key: None,
                 enabled: true,
                 llama_cpp_compatible: false,
+                certificate_sha256: None,
             },
         )
         .await
