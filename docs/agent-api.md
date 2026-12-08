@@ -3,9 +3,8 @@
 The daemon-hosted runtime supports structured tool calls, text-encoded tool
 calls (Qwen/Hermes, XML, Harmony, Mistral, and known-tool fenced JSON), and
 manual approvals and model review. It separates inline reasoning from visible
-text when a model does not provide a reasoning channel. It does not yet
-replace Electron's worker: Electron's client-selected split tool/inference
-profile is not supported by this API yet.
+text when a model does not provide a reasoning channel. Electron still uses
+its existing worker until it is switched to this API.
 
 A run asks the model configured on an existing agent session to answer a new
 prompt. The daemon runs the model loop and executes tools through its existing
@@ -23,6 +22,12 @@ Send requests to the daemon that owns the workspace and session. This daemon
 also picks the model. It supports its own models and remote model connections
 that are already configured there (`remote:<connection>/<model>`). The run API
 does not accept an inference URL, token, or execution host in the request.
+To use a separate inference host without changing the stored session model,
+set `inferenceConnection` when starting a run. Its value is the ID of an
+enabled connection already saved on the execution daemon, and the session's
+model ID is sent to that inference host unchanged. Tools, transcripts,
+approvals, and SSE stay on the execution daemon. The run records the resolved
+`remote:<connection>/<model>` ID and uses it on resume.
 To trust a remote certificate by fingerprint (including a paired daemon's
 self-signed certificate), set `certificate_sha256` on the execution
 daemon's saved `/api/v1/remote/connections` entry. Use 64 hexadecimal

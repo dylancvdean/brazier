@@ -213,15 +213,17 @@ impl Database {
         user_id: &str,
         run_id: &str,
         message: &AppendAgentMessage,
+        model_override: Option<&str>,
     ) -> anyhow::Result<Option<AgentRunRecord>> {
         let mut tx = self.pool.begin().await?;
         let mut run: Option<AgentRunRecord> = sqlx::query_as(
             "INSERT INTO agent_runs(id, session_id, model, status)
-             SELECT ?, id, model, 'running' FROM agent_sessions
+             SELECT ?, id, COALESCE(?, model), 'running' FROM agent_sessions
              WHERE id = ? AND user_id = ? AND last_run_status NOT IN ('running', 'awaiting-approval')
              ON CONFLICT DO NOTHING RETURNING *",
         )
         .bind(run_id)
+        .bind(model_override)
         .bind(session_id)
         .bind(user_id)
         .fetch_optional(&mut *tx)

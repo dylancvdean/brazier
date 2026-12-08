@@ -71,6 +71,7 @@ pub(super) fn routes() -> Router<AppState> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StartRun {
     run_id: Option<String>,
+    inference_connection: Option<String>,
     #[serde(default)]
     text: String,
     #[serde(default)]
@@ -99,6 +100,18 @@ async fn start(
             "A delegated session can only be started by its parent run.",
         ));
     }
+    let model_override = input
+        .inference_connection
+        .as_deref()
+        .map(|id| {
+            let connection = remote::find(&state.data_dir, id)
+                .filter(|connection| connection.enabled)
+                .ok_or_else(|| {
+                    ApiError::bad_request("Select an enabled saved inference connection.")
+                })?;
+            Ok(remote::model_id(&connection.id, &session.model))
+        })
+        .transpose()?;
     let id = input.run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     if id.is_empty()
         || id.len() > 128
@@ -141,7 +154,13 @@ async fn start(
     };
     let run = state
         .db
-        .create_agent_run(&session_id, &auth.user_id, &id, &message)
+        .create_agent_run(
+            &session_id,
+            &auth.user_id,
+            &id,
+            &message,
+            model_override.as_deref(),
+        )
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(|| {
@@ -1110,6 +1129,13 @@ impl Runner<'_> {
         }
         let profile = model_settings::load(&self.state.data_dir);
         let batch = subagent::batch(&call.arguments, profile.text(&parent.model), &parent.model);
+        let model = if let Some((connection, _)) = remote::parse_model_id(&self.run.model)
+            && batch.model != self.run.model
+        {
+            remote::model_id(&connection, batch.model)
+        } else {
+            batch.model.to_owned()
+        };
         if batch.prompts.is_empty() || batch.model.len() > 512 {
             return self
                 .tool_failure(
@@ -1140,7 +1166,7 @@ impl Runner<'_> {
         let tools = subagent::child_tools(names);
         let mut tasks = Vec::new();
         for prompt in &batch.prompts {
-            tasks.push(self.run_subagent(auth, parent, call, prompt, batch.model, &tools));
+            tasks.push(self.run_subagent(auth, parent, call, prompt, &model, &tools));
         }
         let results = join_all(tasks).await;
         let mut output = Vec::new();
@@ -1242,6 +1268,7 @@ impl Runner<'_> {
                         role: "user".into(),
                         payload: json!({"role":"user","text":prompt}),
                     },
+                    None,
                 )
                 .await
                 .map_err(ApiError::internal)?
