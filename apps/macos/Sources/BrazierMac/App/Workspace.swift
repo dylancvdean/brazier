@@ -97,6 +97,8 @@ struct WorkspaceRoot: View {
             Group {
                 if store.surface == .chat {
                     ChatView(store: store) { showingDownloads = true }
+                } else if store.surface == .manage {
+                    ManageView(store: store)
                 } else {
                     ContentUnavailableView(store.surface.rawValue, systemImage: store.surface.icon,
                                            description: Text("This workspace will be available in a future native update."))

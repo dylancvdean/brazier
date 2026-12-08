@@ -1,0 +1,165 @@
+import AppKit
+import BrazierKit
+import SwiftUI
+
+enum ManageSection: String, CaseIterable, Identifiable {
+    case library = "Model Library", recommended = "Recommended", discover = "Download Models",
+         runtimes = "Runtimes", engine = "Engine Settings",
+         modes = "Workspace Modes", websearch = "Web Search", knowledge = "Knowledge", mcp = "MCP Servers",
+         remote = "Remote Servers", pairing = "Pairing", users = "Users & Devices",
+         connections = "Connections"
+
+    var id: Self { self }
+
+    var icon: String {
+        switch self {
+        case .library: "books.vertical"
+        case .recommended: "star"
+        case .discover: "arrow.down.circle"
+        case .runtimes: "shippingbox"
+        case .engine: "gearshape.2"
+        case .modes: "square.grid.2x2"
+        case .websearch: "globe"
+        case .knowledge: "book.closed"
+        case .mcp: "puzzlepiece.extension"
+        case .remote: "cloud"
+        case .pairing: "qrcode"
+        case .users: "person.2"
+        case .connections: "point.3.connected.trianglepath.dotted"
+        }
+    }
+
+    static let groups: [(String, [ManageSection])] = [
+        ("Models & Engine", [.library, .recommended, .discover, .runtimes, .engine]),
+        ("Workspace", [.modes]),
+        ("Integrations & API", [.websearch, .knowledge, .mcp, .remote]),
+        ("Access", [.pairing, .users, .connections])
+    ]
+}
+
+struct ManageView: View {
+    let store: AppStore
+    @AppStorage("manageSection") private var section: ManageSection = .library
+
+    var body: some View {
+        HStack(spacing: 0) {
+            List(selection: Binding(get: { section }, set: { if let next = $0 { section = next } })) {
+                ForEach(ManageSection.groups, id: \.0) { title, sections in
+                    Section(title) {
+                        ForEach(sections) { item in Label(item.rawValue, systemImage: item.icon).tag(item) }
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .frame(width: 210)
+            Divider()
+            Group {
+                if let client = store.client {
+                    detail(client).id("\(store.profile.id)-\(section.rawValue)")
+                } else {
+                    ContentUnavailableView("Not Connected", systemImage: "bolt.horizontal.circle",
+                                           description: Text(store.issue ?? "Connect to a Brazier host to manage it."))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder private func detail(_ client: BrazierClient) -> some View {
+        switch section {
+        case .library: LibrarySection(store: store, client: client)
+        case .recommended: RecommendedSection(store: store, client: client)
+        case .discover: DiscoverSection(store: store, client: client)
+        case .runtimes: RuntimesSection(store: store, client: client)
+        case .engine: EngineSettingsSection(store: store, client: client)
+        case .modes: WorkspaceModesSection(store: store, client: client)
+        case .websearch: WebSearchSection(client: client)
+        case .knowledge: KnowledgeSection(client: client)
+        case .mcp: MCPSection(client: client)
+        case .remote: RemoteServersSection(store: store, client: client)
+        case .pairing: InviteHostView(store: store)
+        case .users: UsersSection(store: store, client: client)
+        case .connections: ConnectionsView(store: store, embedded: true)
+        }
+    }
+}
+
+/// Runs one host action at a time and keeps its error for the section to show.
+@MainActor @Observable
+final class Activity {
+    var running: String?
+    var issue: String?
+    var notice: String?
+
+    func callAsFunction(_ label: String = "working", _ action: @escaping @MainActor () async throws -> Void) {
+        guard running == nil else { return }
+        running = label
+        issue = nil
+        notice = nil
+        Task { @MainActor in
+            defer { running = nil }
+            do { try await action() } catch is CancellationError {} catch { issue = error.localizedDescription }
+        }
+    }
+
+    func isRunning(_ label: String) -> Bool { running == label }
+}
+
+struct ActivityFooter: View {
+    let activity: Activity
+
+    var body: some View {
+        if let issue = activity.issue {
+            Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled)
+        }
+        if let notice = activity.notice {
+            Label(notice, systemImage: "checkmark.circle").foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct SectionHeader: View {
+    let title: String
+    let summary: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.title2.bold())
+            Text(summary).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct ProgressRow: View {
+    let event: ProgressEvent
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let fraction = event.fraction { ProgressView(value: fraction) } else { ProgressView().controlSize(.small) }
+            Text(event.message ?? event.phase.replacingOccurrences(of: "_", with: " ").capitalized)
+                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+        }
+    }
+}
+
+struct WarningBox: View {
+    let text: String
+    var body: some View {
+        Label { Text(text) } icon: { Image(systemName: "exclamationmark.shield").foregroundStyle(.orange) }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+func bytes(_ value: Int64?) -> String {
+    value.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "Unknown size"
+}
+
+@MainActor func choosePath(directories: Bool = false, files: Bool = true, types: [String] = []) -> String? {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = directories
+    panel.canChooseFiles = files
+    panel.allowsMultipleSelection = false
+    if !types.isEmpty { panel.allowedContentTypes = types.compactMap { .init(filenameExtension: $0) } }
+    return panel.runModal() == .OK ? panel.url?.path : nil
+}

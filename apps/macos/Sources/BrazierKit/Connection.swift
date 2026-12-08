@@ -4,6 +4,8 @@ import Security
 
 public enum BrazierError: LocalizedError {
     case response(String), invalidOrigin, incompatible(String), wrongIdentity, incompleteStream
+    /// A long operation failed; the payload carries build diagnostics when there are any.
+    case progress(String, JSONValue?)
 
     public var errorDescription: String? {
         switch self {
@@ -12,6 +14,7 @@ public enum BrazierError: LocalizedError {
         case .incompatible(let version): return "Brazier \(version) uses an incompatible management API. Update the host, or quit the app that started the local daemon and retry."
         case .wrongIdentity: return "The host identity changed. Check the address and pair again."
         case .incompleteStream: return "The chat stream ended before the host finished its reply."
+        case .progress(let message, _): return message
         }
     }
 }

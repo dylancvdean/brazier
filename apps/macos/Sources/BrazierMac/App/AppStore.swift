@@ -74,6 +74,9 @@ final class AppStore {
         profile = profiles.first { $0.id == UserDefaults.standard.string(forKey: "selectedProfile") } ?? .local
     }
 
+    /// The certificate pin invitations from this Mac's own daemon carry.
+    var localCertificate: String? { profile.origin == nil ? daemon.certificateSha256 : nil }
+
     var path: [Message] { MessageGraph(messages).path(to: leaf) }
     var selectedConversation: Conversation?
     var selecting = false
