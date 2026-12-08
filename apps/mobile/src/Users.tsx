@@ -9,7 +9,7 @@ import { Action, barTextScale, Busy, ErrorText, errorText, IconButton, useStyles
 export type UsersClient = {
   users(): Promise<{ data: ManagedUser[]; agent_access_warning?: string }>;
   createUser(name: string): Promise<ManagedUser>;
-  updateUser(id: string, change: { name?: string; agent_allowed?: boolean }): Promise<ManagedUser>;
+  updateUser(id: string, change: { name?: string; agent_allowed?: boolean; remote_computer_use?: boolean }): Promise<ManagedUser>;
   removeUser(id: string): Promise<void>;
   createPairing(userId: string, clientName: string, scopes: PairingScope[]): Promise<CreatedPairing & { warnings: PairingWarning[] }>;
   cancelPairing(id: string): Promise<void>;
@@ -199,9 +199,16 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
           <Text style={styles.body}>{user.name}{user.role === 'admin' ? '  ·  Owner (you)' : ''}</Text>
           <Text style={styles.listMeta}>{devices(user.device_count)}</Text>
           {user.role === 'admin' ? null : <View style={[styles.row, { alignItems: 'center', justifyContent: 'space-between' }]}>
-            <Text style={[styles.listMeta, { flex: 1 }]}>Agent and Computer Use</Text>
+            <Text style={[styles.listMeta, { flex: 1 }]}>Agent</Text>
             <Switch accessibilityLabel={`Agent for ${user.name}`} value={user.agent_allowed} disabled={busy}
               onValueChange={(allowed) => allowAgent(user, allowed)} trackColor={{ true: palette.accent }} />
+          </View>}
+          {user.remote_computer_use === undefined ? null : <View style={[styles.row, { alignItems: 'center', justifyContent: 'space-between' }]}>
+            <Text style={[styles.listMeta, { flex: 1 }]}>Remote computer use</Text>
+            <Switch accessibilityLabel={`Remote computer use for ${user.name}`} value={user.remote_computer_use === true}
+              disabled={busy || (user.role !== 'admin' && !user.agent_allowed && !user.remote_computer_use)}
+              onValueChange={(allowed) => { if (client) change(() => client.updateUser(user.id, { remote_computer_use: allowed })); }}
+              trackColor={{ true: palette.accent }} />
           </View>}
           <View style={styles.row}>
             {invite ? <Action label="Invite a device" quiet disabled={busy || !!inviting?.created}

@@ -86,7 +86,7 @@ export function HostUsers(props: {
 
       {props.loading ? (
         <div className="manage-placeholder"><LoaderCircle className="spin" size={16} /> Loading people…</div>
-      ) : members.length > 0 ? (
+      ) : props.users.length > 0 ? (
         <div className="runtime-list">
           {props.users.map((user) => {
             const devices = user.device_count ?? 0
@@ -141,9 +141,31 @@ export function HostUsers(props: {
                           } else setPending({ kind: 'agent', id: user.id })
                         }}
                       />
-                      <span>Allow Agent and Computer Use</span>
+                      <span>Allow Agent</span>
                     </label>
                   ) : null}
+                  {/* Hosts from before this setting leave it out and would ignore a change. */}
+                  {user.remote_computer_use === undefined ? null : (
+                  <label className="settings-toggle">
+                    <input
+                      type="checkbox"
+                      checked={user.remote_computer_use}
+                      disabled={working != null || (!admin && !user.agent_allowed && !user.remote_computer_use)}
+                      onChange={(event) =>
+                        void run(`computer:${user.id}`, () =>
+                          updateDaemonUser(user.id, { remote_computer_use: event.target.checked })
+                        )
+                      }
+                    />
+                    <span>
+                      Allow remote computer use
+                      <small>
+                        {admin ? 'Your' : 'Their'} paired devices can control this computer’s screen
+                        and browser.{!admin && !user.agent_allowed ? ' Needs Agent.' : ''}
+                      </small>
+                    </span>
+                  </label>
+                  )}
                   {!admin && user.agent_allowed && confirming !== 'agent' ? (
                     <p className="runtime-update-note" role="note">{agentWarning}</p>
                   ) : null}

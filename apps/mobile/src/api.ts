@@ -20,7 +20,7 @@ export type Preview = {
 };
 export type Host = { displayName: string; scopes: PairingScope[]; user?: HostUser };
 /** A user as the host's owner manages them. */
-export type ManagedUser = HostUser & { device_count: number };
+export type ManagedUser = HostUser & { device_count: number; remote_computer_use?: boolean };
 /** The caller's place in the host's GPU queue. Says nothing about who the other user is. */
 export type QueueStatus = {
   running: number; queued: number; busy_with_other_user: boolean; waiting_for_other_user: boolean; users_ahead: number;
@@ -346,7 +346,7 @@ export function daemonClient(fetch: Request, credential: Credential) {
     /** The owner's view of the host's users. Needs the owner's device and management access. */
     users: () => json<{ data: ManagedUser[]; agent_access_warning?: string }>('/api/v1/auth/users'),
     createUser: (name: string) => json<ManagedUser>('/api/v1/auth/users', post({ name })),
-    updateUser: (id: string, change: { name?: string; agent_allowed?: boolean }) =>
+    updateUser: (id: string, change: { name?: string; agent_allowed?: boolean; remote_computer_use?: boolean }) =>
       json<ManagedUser>(`/api/v1/auth/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(change) }),
     /** Starts a five-minute, one-time invitation for a device that will belong to `userId`. */
     async createPairing(userId: string, clientName: string, scopes: PairingScope[]): Promise<{

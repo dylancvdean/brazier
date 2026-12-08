@@ -1178,6 +1178,20 @@ impl Database {
                 .await?;
             tx.commit().await?;
         }
+        if version < 19 {
+            let mut tx = self.pool.begin().await?;
+            // Computer Use from a paired device is off for every user until
+            // the admin allows it.
+            sqlx::query(
+                "ALTER TABLE users ADD COLUMN remote_computer_use INTEGER NOT NULL DEFAULT 0",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT OR IGNORE INTO schema_migrations(version) VALUES (19)")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
 
         Ok(())
     }

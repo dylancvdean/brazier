@@ -122,6 +122,8 @@ export type HostUser = {
   name: string
   role: 'admin' | 'member'
   agent_allowed: boolean
+  /** Whether this user's paired devices may use Computer Use on the host. */
+  remote_computer_use: boolean
 }
 
 export type HostWarning = { code: string; message: string }
@@ -136,7 +138,8 @@ export function hostUser(value: unknown): HostUser | undefined {
     id: candidate.id,
     name: candidate.name.trim().slice(0, 120) || 'Unnamed user',
     role: candidate.role === 'admin' ? 'admin' : 'member',
-    agent_allowed: candidate.agent_allowed === true
+    agent_allowed: candidate.agent_allowed === true,
+    remote_computer_use: candidate.remote_computer_use === true
   }
 }
 

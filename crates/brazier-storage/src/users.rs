@@ -44,6 +44,10 @@ pub struct User {
     /// Computer Use run as the host's operating-system account, so this is
     /// off for a new member until the admin turns it on.
     pub agent_allowed: bool,
+    /// Whether this user's paired devices may drive this host's screen and
+    /// browser through Computer Use. Off for everyone, the admin included,
+    /// until the admin turns it on.
+    pub remote_computer_use: bool,
     pub created_at: String,
 }
 
@@ -59,6 +63,7 @@ struct UserRow {
     name: String,
     role: String,
     agent_allowed: i64,
+    remote_computer_use: i64,
     created_at: String,
 }
 
@@ -73,6 +78,7 @@ impl From<UserRow> for User {
                 UserRole::Member
             },
             agent_allowed: row.agent_allowed != 0,
+            remote_computer_use: row.remote_computer_use != 0,
             created_at: row.created_at,
         }
     }
@@ -111,7 +117,7 @@ fn valid_user_name(name: &str) -> anyhow::Result<String> {
     Ok(name.to_owned())
 }
 
-const USER_COLUMNS: &str = "id, name, role, agent_allowed, created_at";
+const USER_COLUMNS: &str = "id, name, role, agent_allowed, remote_computer_use, created_at";
 
 impl Database {
     pub async fn list_users(&self) -> anyhow::Result<Vec<User>> {
@@ -202,6 +208,17 @@ impl Database {
                 .execute(&self.pool)
                 .await?;
         }
+        self.get_user(id).await?.ok_or(UserNotFound.into())
+    }
+
+    /// Allow or stop Computer Use on this host from a user's paired devices.
+    pub async fn set_remote_computer_use(&self, id: &str, allowed: bool) -> anyhow::Result<User> {
+        let changed = sqlx::query("UPDATE users SET remote_computer_use = ? WHERE id = ?")
+            .bind(i64::from(allowed))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        anyhow::ensure!(changed.rows_affected() > 0, UserNotFound);
         self.get_user(id).await?.ok_or(UserNotFound.into())
     }
 
