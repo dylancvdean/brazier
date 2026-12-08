@@ -224,6 +224,11 @@ what is left is mostly the difference between working and trustworthy.
 
 ## Engine workshop
 
+- **Third-party engines** are planned in
+  [engine-extensions.md](engine-extensions.md): manifest-described engine
+  packages, an `ext:{engine}/{model}` namespace, a signed community index, and
+  a Brazier Engine Protocol for engines that aren't OpenAI-shaped. Work starts
+  after the native macOS app.
 - **Toolchain detection** now looks where user-scoped installs actually go —
   `~/.local/bin`, `~/.cargo/bin`, Homebrew, Linuxbrew, Flatpak exports, Windows
   Apps — instead of only the `PATH` a windowed application inherits, which on
