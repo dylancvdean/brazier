@@ -44,12 +44,19 @@ describe('Electron agent daemon bridge', () => {
       expect(headers.get('Last-Event-ID')).toBe('1')
       return new Response(event('run-started', 1) +
         event('text-delta', 2, { delta: 'Hello', channel: 'text' }) +
-        event('run-completed', 3, { summary: { text: 'Done' } }))
+        event('run-completed', 3, {
+          summary: { text: 'Done' },
+          message: { role: 'assistant', text: 'Hello', timestamp: '2026-12-01T00:00:00Z' }
+        }))
     }
     const { agent, messages } = connect(http)
     await agent.invoke({ type: 'run', sessionId, input: { runId, text: 'Hello' } })
     expect(messages.map((message) => message.type === 'event' && message.event.type))
-      .toEqual(['run-started', 'text-delta', 'run-completed'])
+      .toEqual(['run-started', 'text-delta', 'message-committed', 'run-completed'])
+    expect(messages[2]?.event).toMatchObject({
+      runId,
+      message: { role: 'assistant', text: 'Hello', timestamp: '2026-12-01T00:00:00Z' }
+    })
     expect(attempts).toBe(2)
   })
 

@@ -8,12 +8,14 @@ import {
   type WorkerConnection,
   type WorkerMessage
 } from '../agent/core/protocol'
-import type { AgentCompactionState, AgentEvent, AgentSubagentStartedEvent } from '../agent/core/types'
+import type { AgentCompactionState, AgentEvent, AgentMessage, AgentSubagentStartedEvent } from '../agent/core/types'
 import { routedFetch } from '../agent/certificateFetch'
 import { readSseData } from '../renderer/src/sse'
 
 type Run = { id: string; status: string }
-type StreamEvent = AgentEvent | {
+type StreamEvent = AgentEvent | (Extract<AgentEvent, { type: 'run-completed' }> & {
+  message?: AgentMessage
+}) | {
   type: 'run-interrupted' | 'run-resumed' | 'run-checkpoint'
   runId: string
   sessionId: string
@@ -210,6 +212,13 @@ export class AgentSupervisor {
             this.emit(event)
             break
           case 'run-completed':
+            if (mode !== 'compact') {
+              if ('message' in event && event.message) {
+                this.emit({ ...event, type: 'message-committed', message: event.message })
+              }
+              this.emit(event)
+            }
+            return true
           case 'run-cancelled':
             if (mode !== 'compact') this.emit(event)
             return true
