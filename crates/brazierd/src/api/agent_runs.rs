@@ -446,14 +446,22 @@ struct Call {
     invalid: bool,
 }
 
-impl From<llama::AccumulatedToolCall> for Call {
-    fn from(call: llama::AccumulatedToolCall) -> Self {
-        let arguments = tool_registry::parse_json_arguments(&call.arguments)
-            .ok()
-            .filter(Value::is_object);
+impl Call {
+    fn prepare(call: llama::AccumulatedToolCall, enabled: &[&str], catalog: &[&Value]) -> Self {
+        let name = agent_harness::stream::logical_name(&call.name, enabled);
+        let arguments = catalog
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .and_then(|tool| {
+                agent_harness::stream::repair_arguments(
+                    &name,
+                    &call.arguments,
+                    &tool["input_schema"],
+                )
+            });
         Self {
             id: call.id,
-            name: crate::harmony::logical_tool_name(&call.name).to_owned(),
+            name,
             invalid: arguments.is_none(),
             arguments: arguments.unwrap_or_else(|| json!({})),
         }
@@ -461,6 +469,20 @@ impl From<llama::AccumulatedToolCall> for Call {
 }
 
 impl Runner<'_> {
+    async fn emit_delta(&mut self, channel: &str, delta: &str) -> ApiResult<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        self.emit_event("text-delta", json!({"channel":channel, "delta":delta}))
+            .await?;
+        if channel == "reasoning" {
+            self.live_reasoning.push_str(delta);
+        } else {
+            self.live_text.push_str(delta);
+        }
+        Ok(())
+    }
+
     fn take_partial_message(&mut self, error: &str) -> Option<AppendAgentMessage> {
         if self.live_text.trim().is_empty() {
             return None;
@@ -592,19 +614,21 @@ impl Runner<'_> {
             })).map_err(ApiError::internal)?;
             let mut tokens =
                 queued_model_stream(self.state, &self.auth.user_id, request, true).await?;
+            let mut splitter = agent_harness::stream::Splitter::default();
             let mut calls = Vec::new();
             let mut ended = false;
             while let Some(item) = tokens.recv().await {
                 match item.map_err(ApiError::from_anyhow)? {
                     StreamEvent::Content(delta) => {
-                        self.emit_event("text-delta", json!({"channel":"text", "delta":delta})).await?;
-                        self.live_text.push_str(&delta);
+                        for (channel, delta) in splitter.push(&delta) {
+                            self.emit_delta(channel, &delta).await?;
+                        }
                     }
                     StreamEvent::Reasoning(delta) => {
-                        self.emit_event("text-delta", json!({"channel":"reasoning", "delta":delta})).await?;
-                        self.live_reasoning.push_str(&delta);
+                        splitter.backend_reasoning();
+                        self.emit_delta("reasoning", &delta).await?;
                     }
-                    StreamEvent::ClientToolCalls(turn_calls) => calls = turn_calls.into_iter().map(Call::from).collect(),
+                    StreamEvent::ClientToolCalls(turn_calls) => calls = turn_calls,
                     StreamEvent::Load { phase, message } => self.emit_event("model-loading", json!({ "phase": phase, "message": message })).await?,
                     StreamEvent::PrefillProgress { total, cached, processed, elapsed_ms, context_total } => self.emit_event(
                         "prefill-progress", json!({ "total":total,"cached":cached,"processed":processed,"elapsedMs":elapsed_ms,"contextTotal":context_total }),
@@ -618,9 +642,41 @@ impl Runner<'_> {
                     "The model stream closed before completing the turn.",
                 ));
             }
+            let (remainder, held) = splitter.finish();
+            if let Some((channel, delta)) = remainder {
+                self.emit_delta(channel, &delta).await?;
+            }
+            let enabled: Vec<_> = if exhausted {
+                Vec::new()
+            } else {
+                prepared_tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect()
+            };
+            if calls.is_empty() && !enabled.is_empty() {
+                if held.is_empty() {
+                    let (text, extracted) =
+                        agent_harness::stream::extract(&self.live_text, &enabled);
+                    if !extracted.is_empty() {
+                        self.live_text = text;
+                        calls = extracted;
+                    }
+                } else {
+                    let (text, extracted) = agent_harness::stream::extract(&held, &enabled);
+                    self.emit_delta("text", &text).await?;
+                    calls = extracted;
+                }
+            } else if calls.is_empty() {
+                self.emit_delta("text", &held).await?;
+            }
             if exhausted {
                 calls.clear();
             }
+            let calls: Vec<_> = calls
+                .into_iter()
+                .map(|call| Call::prepare(call, &enabled, &prepared_tools))
+                .collect();
             let mut assistant =
                 json!({ "role":"assistant","text":std::mem::take(&mut self.live_text) });
             let reasoning = std::mem::take(&mut self.live_reasoning);

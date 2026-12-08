@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 
 use crate::types::OpenAiMessage;
 
+pub(crate) mod stream;
+
 #[derive(Default)]
 pub(crate) struct LoopGuard {
     outcomes: HashMap<(String, bool, u64), u32>,

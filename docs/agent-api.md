@@ -1,8 +1,10 @@
 # Agent runs API (v1)
 
-The daemon-hosted runtime currently supports structured tool calls and manual
-approvals. It does not yet replace Electron's worker: inline tool-call
-dialects, compaction, model review of approvals, subagents, and Electron's
+The daemon-hosted runtime supports structured tool calls, text-encoded tool
+calls (Qwen/Hermes, XML, Harmony, Mistral, and known-tool fenced JSON), and
+manual approvals. It separates inline reasoning from visible text when a
+model does not provide a reasoning channel. It does not yet replace Electron's
+worker: compaction, model review of approvals, subagents, and Electron's
 split tool/inference host mode are not supported by this API yet.
 
 A run asks the model configured on an existing agent session to answer a new
@@ -146,3 +148,7 @@ additive fields and skip unknown event types while still advancing their
 cursor. Events and runs live as long as their session. The existing desktop
 worker still uses the lower-level broker endpoints until it switches to this
 API; do not run both runtimes on the same session.
+
+All clients sharing a writable agent database must connect to the same daemon
+process. Running a second daemon against the same data directory is unsupported:
+startup recovery would treat the first daemon's active runs as interrupted.
