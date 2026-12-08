@@ -129,6 +129,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   const [view, setView] = useState<AgentView>(emptyView);
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([]);
   const [active, setActive] = useState<AgentSessionSummary | null>(null);
+  const [runningElsewhere, setRunningElsewhere] = useState(false);
   const [draft, setDraft] = useState<Draft>({ model: '', workspace: '', mode: 'ask', tools: null });
   const [models, setModels] = useState<Model[]>([]);
   const [catalog, setCatalog] = useState<AgentTool[]>([]);
@@ -147,7 +148,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
     if (sessionId === activeId.current) setView((current) => applyEvent(current, event));
   }), [credential]);
   useEffect(() => () => controller.dispose(), [controller]);
-  /** Sessions whose local run failed before it could finish. */
+  /** Sessions whose local run did not finish. */
   const cutShort = useRef(new Set<string>());
 
   const model = active?.model ?? draft.model;
@@ -192,9 +193,10 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
     }
   }
 
-  const select = (session: AgentSessionSummary | null) => {
+  const select = (session: AgentSessionSummary | null, elsewhere = false) => {
     activeId.current = session?.id ?? null;
     setActive(session);
+    setRunningElsewhere(elsewhere);
   };
   const replace = (session: AgentSessionSummary) => {
     setActive(session);
@@ -234,9 +236,11 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
     follower.follow();
     setShowDrawer(false);
     await attempt('Loading task…', async () => {
-      const detail = await api.session(session.id);
+      const { detail, runningElsewhere: elsewhere, interrupted } = await api.openSession(
+        session.id, () => controller.isRunning(session.id));
+      if (interrupted) cutShort.current.add(session.id);
       setSessions((current) => current.map((entry) => entry.id === session.id ? detail.session : entry));
-      select(detail.session);
+      select(detail.session, elsewhere);
       setView(viewFromDetail(detail));
     });
   }
@@ -302,6 +306,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   };
 
   function submit() {
+    if (runningElsewhere) return;
     const prompt = text.trim();
     if (!prompt) return;
     if (!model) return setError('Choose a model before starting a task.');
@@ -314,11 +319,11 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
 
   // A run that failed or was stopped does not carry on with the queue: it goes back to the composer.
   useEffect(() => {
-    if (locked || !queued.length) return;
+    if (locked || runningElsewhere || !queued.length) return;
     if (view.error || error) return unsend();
     setQueue(queued.slice(1));
     void send(queued[0]);
-  }, [locked, queued]);
+  }, [locked, runningElsewhere, queued]);
 
   async function send(prompt: string) {
     follower.follow();
@@ -397,18 +402,18 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
   }
 
   // A run that failed, or was cut short by the app closing, is carried on from where it stopped.
-  const unfinished = !!active && !view.running && !busy && !queued.length &&
+  const unfinished = !!active && !view.running && !runningElsewhere && !busy && !queued.length &&
     (!!view.error || active.last_run_status === 'failed' || runWasInterrupted(active.last_run_status) || cutShort.current.has(active.id));
   const rows = useMemo(() => transcriptRows(view), [view.messages, view.timeline]);
   const modes = permissionModesFor(capabilities);
   const folders = [...new Set(sessions.flatMap((session) => session.workspace_path ? [session.workspace_path] : []))];
-  const status = busy || view.progress || (view.running
-    ? view.approvals.length ? 'Waiting for your approval…' : 'Working…' : '');
+  const status = busy || view.progress || (runningElsewhere ? 'Running elsewhere. Reopen this task to refresh.'
+    : view.running ? view.approvals.length ? 'Waiting for your approval…' : 'Working…' : '');
   const blank = rows.length === 0 && !view.running && !queued.length;
   const modelName = (id: string) => models.find((entry) => entry.id === id)?.name ?? id;
   const chip = (label: string, hint: string, target: NonNullable<typeof sheet>) =>
-    <Pressable accessibilityRole="button" accessibilityLabel={hint} disabled={locked}
-      hitSlop={6} style={[styles.chip, locked && styles.disabled]} onPress={() => { setFolder(workspace); setSheet(target); }}>
+    <Pressable accessibilityRole="button" accessibilityLabel={hint} disabled={locked || runningElsewhere}
+      hitSlop={6} style={[styles.chip, (locked || runningElsewhere) && styles.disabled]} onPress={() => { setFolder(workspace); setSheet(target); }}>
       <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{label} ▾</Text>
     </Pressable>;
 
@@ -473,7 +478,7 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
       {view.running ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send} onPress={() => void stop()}>
         <Text style={styles.sendText}>■</Text></Pressable> : null}
       {!view.running || text.trim() ? <Pressable accessibilityRole="button" accessibilityLabel={locked ? 'Queue task' : 'Send'} hitSlop={6}
-        disabled={!text.trim()} style={[styles.send, !text.trim() && styles.disabled]} onPress={submit}>
+        disabled={runningElsewhere || !text.trim()} style={[styles.send, (runningElsewhere || !text.trim()) && styles.disabled]} onPress={submit}>
         <Text style={styles.sendText}>↑</Text></Pressable> : null}
     </View>
 
@@ -561,6 +566,8 @@ export function Agent({ credential, hostName, onUnauthorized, onOpenChat, onOpen
                 <Text numberOfLines={1} style={styles.listText}>{session.title}</Text>
                 <Text numberOfLines={1} style={styles.listMeta}>
                   {session.workspace_path ? folderName(session.workspace_path) : 'No folder'} · {session.id === active?.id && !view.running && view.summary ? 'Completed'
+                    : session.id === active?.id && runningElsewhere ? 'Running elsewhere'
+                    : cutShort.current.has(session.id) ? 'Interrupted'
                     : runStatusLabel(session.last_run_status)}</Text>
               </View>
               <IconButton glyph="✕" label={`Delete ${session.title}`} disabled={locked} onPress={() => removeSession(session)} />

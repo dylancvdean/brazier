@@ -61,6 +61,7 @@ export class AgentController {
     this.running.add(sessionId);
     return this.command({ type: 'run', sessionId, input: { text } }).finally(() => this.running.delete(sessionId));
   };
+  isRunning = (sessionId: string) => this.running.has(sessionId);
   /** Reload the session from the host, e.g. after its workspace changed. */
   open = (sessionId: string) => this.command({ type: 'open-session', sessionId });
   cancel = (sessionId: string) => this.command({ type: 'cancel', sessionId });

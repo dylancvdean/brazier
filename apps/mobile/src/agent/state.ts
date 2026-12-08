@@ -130,6 +130,10 @@ export function runWasInterrupted(status: string): boolean {
   return status === 'interrupted';
 }
 
+export function runIsActive(status: string): boolean {
+  return status === 'running' || status === 'awaiting-approval';
+}
+
 /** What the "Continue" button sends after a run that did not finish. */
 export const CONTINUE_PROMPT = 'Continue from where you stopped.';
 
