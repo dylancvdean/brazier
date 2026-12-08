@@ -38,6 +38,7 @@ private struct ComputerWorkspaceContent: View {
     @State private var hasDesktopLease = false
     @State private var browserAddress = ""
     @State private var manualApproval: String?
+    @State private var questionBeforeManualApproval: ComputerPause?
     @State private var stoppedSessions: Set<String> = []
     @State private var stopping = false
 
@@ -333,6 +334,7 @@ private struct ComputerWorkspaceContent: View {
         preview = nil
         pause = nil
         manualApproval = nil
+        questionBeforeManualApproval = nil
         issue = nil
         draft = ""
         browserAddress = ""
@@ -475,8 +477,9 @@ private struct ComputerWorkspaceContent: View {
                 if approve { try await acquireAuthority(selected) }
                 let resume = manualApproval != pending.approval_id
                 let result = try await client.decideComputerApproval(pending, approve: approve)
-                pause = nil
+                pause = questionBeforeManualApproval
                 manualApproval = nil
+                questionBeforeManualApproval = nil
                 try await sync(selected.id)
                 if approve, let result, try !apply(result, action: nil), resume { try await modelLoop(selected) }
             }
@@ -488,7 +491,10 @@ private struct ComputerWorkspaceContent: View {
         launch {
             let result = try await client.executeComputerAction(selected.id, action: action)
             try await sync(selected.id)
-            if result.status == "needs_approval" { manualApproval = result.approval_id }
+            if result.status == "needs_approval" {
+                manualApproval = result.approval_id
+                questionBeforeManualApproval = pause
+            }
             _ = try apply(result, action: action)
         }
     }
@@ -511,6 +517,7 @@ private struct ComputerWorkspaceContent: View {
         turn?.cancel()
         pause = nil
         manualApproval = nil
+        questionBeforeManualApproval = nil
         Task {
             defer { stopping = false }
             if hasDesktopLease { await DesktopAuthority.shared.end(emergency: true) }

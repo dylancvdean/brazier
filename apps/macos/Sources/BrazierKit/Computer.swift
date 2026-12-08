@@ -49,7 +49,8 @@ public enum ComputerPause: Sendable {
     case question(String)
 
     public static func allowsBrowserInteraction(_ pause: Self?, busy: Bool, stopped: Bool) -> Bool {
-        !busy && !stopped && pause == nil
+        if case .approval = pause { return false }
+        return !busy && !stopped
     }
 
     public static func restore(from steps: [ComputerStep]) -> Self? {

@@ -3,6 +3,12 @@ import XCTest
 @testable import BrazierKit
 
 final class AgentComputerTests: XCTestCase {
+    func testManualBrowserInteractionIsAllowedDuringAQuestionButNotAnApproval() throws {
+        XCTAssertTrue(ComputerPause.allowsBrowserInteraction(.question("Can you sign in?"), busy: false, stopped: false))
+        let pending = try JSONDecoder().decode(ComputerResult.self, from: Data(#"{"status":"needs_approval"}"#.utf8))
+        XCTAssertFalse(ComputerPause.allowsBrowserInteraction(.approval(pending, action: nil), busy: false, stopped: false))
+    }
+
     func testManualBrowserInteractionIsBlockedWhileBusyOrStopped() {
         XCTAssertTrue(ComputerPause.allowsBrowserInteraction(nil, busy: false, stopped: false))
         XCTAssertFalse(ComputerPause.allowsBrowserInteraction(nil, busy: true, stopped: false))
