@@ -223,6 +223,20 @@ the selection again. Manifest validation rejects dangling references,
 unsafe paths and entries with no valid selection. Clients render the recipe's
 labels and bounds generically so new component types need no client changes.
 
+Recipe authors can supply ordered recommended presets. Each names a catalog
+model, its component choices and launch defaults, plus optional minimum
+host RAM, dedicated GPU memory or unified memory in GiB. Evaluate against
+the inference host. Never add unified memory to itself as RAM and VRAM.
+Preselect the first eligible preset whose thresholds match. Show the
+author's recommendation and let users choose another compatible option.
+When no rule matches or memory is unknown, present the catalog for manual
+selection. Keep hard platform constraints and available disk checks separate.
+
+A recipe can name a selected file or directory and bind it to a launch
+argument. Optional components contribute their whole argv group only when
+selected. This lets an SSD engine receive the exact checkpoint path and
+offload flags, and an MLX engine receive its model directory.
+
 The daemon resolves the selection into an immutable download plan. Show
 selected files, bytes available locally, bytes to fetch and gated-repository
 access requirements before starting. Use the daemon's Hugging Face connection
@@ -395,6 +409,27 @@ daemon.
   shared library stay. The `ext:` ids that pointed at it disappear from the
   model list, and conversations keep their history.
 
+### Install in Brazier
+
+Publish an HTTPS recipe page on the store's domain that works in a normal
+browser and shows supported models, platforms, and how to get Brazier.
+Its **Install in Brazier** button opens the desktop app using the public URI
+form `brazier://install/engine/publisher.name`. Register the handler in
+the shipped macOS, Windows and Linux packages and handle links on both cold
+start and while running. Where Electron and Native coexist, either selected
+handler must resolve the same recipe through the shared daemon.
+
+Resolve the publisher-qualified id through the signed index. Accept exactly
+this route and a valid id. Reject unknown routes, additional arguments and
+unlisted ids. The app displays the normal install plan for the target host
+and waits for approval. Reopening an installed recipe takes the user directly
+to its options in Downloads. The website remains usable when there is no
+handler or the browser declines to open it.
+
+OS association is local and users can change handlers. Before publishing
+the scheme, check the IANA registry and pursue provisional registration
+under RFC 7595. The HTTPS recipe page is the canonical shareable address.
+
 ### Community index
 
 The index is a separate repository (working name `dylancvdean/brazier-engines`).
@@ -522,10 +557,10 @@ that omit operation metadata. Cover extension ids in each relevant picker.
 | Phase | Scope | Done when |
 |---|---|---|
 | 0. Registry seam | Register existing built-in dispatch behind a registry and preserve existing model ids | Existing callers and tests pass. Built-ins can migrate individually |
-| 1. End-to-end proof | One external chat server and one model-specific transcription CLI with a packaged BEP wrapper. Implement the necessary install, operation metadata, Voice and chat picker, supervision and smoke-test paths | Install the recipe on a clean host, select its model and components in Downloads, then chat or transcribe without entering paths or flags. Repeat with the same checkpoint present and transfer zero model bytes. Test a required quant, optional companions, and resume after interruption. Unsupported hosts get a reason before download. Cancellation stops the CLI. A failed upgrade preserves the working install |
+| 1. Two LLM recipes | Qualify one mixture-of-experts LLM that streams expert weights from SSD and one Qwen checkpoint served by a model-tuned MLX engine on Apple silicon. Pin the engine revision, model selection, startup options and test hardware for each. | For each recipe, install on a clean supported host, select the memory-recommended preset in Downloads, stream a chat response, cancel, restart and chat offline. Verify actual SSD expert reads on a cold run for the first recipe and the intended Qwen-specific MLX path for the second. Exercise optional components, interrupted download, reuse with zero model bytes transferred, and failed-upgrade recovery across the pair. |
 | 2. Product surface | Generalize install variants, model matching, settings and Manage in Electron and Native. Migrate operation selectors across clients. Ship real conformance for the first two operations | Independent recipes for one upstream engine coexist. A model pin selects an eligible recipe. Authors can reproduce qualification results |
-| 3. Index | Signed index, submission review, Browse, qualification display and updates | Listed compatible recipes install with one confirmation. Tampered artifacts are refused. A real qualification report identifies the tested configuration |
-| 4. Remaining operations | Complete BEP SDKs, HTTP image/audio adapters, embeddings, image, video, speech and streaming transcription contracts and authoring guides | Each enabled operation passes a real model test through its normal consumer, including cancellation and the expected output type |
+| 3. Index | Signed index, submission review, Browse, Install in Brazier links, qualification display and updates | Listed compatible recipes install with one confirmation. Tampered artifacts are refused. A real qualification report identifies the tested configuration. Test the install button on cold start, with Brazier running, already installed, and with no handler |
+| 4. Remaining operations | Complete BEP SDKs, HTTP image/audio adapters, embeddings, image, video, speech, transcription and streaming transcription contracts and authoring guides | Each enabled operation passes a real model test through its normal consumer, including cancellation and the expected output type |
 | 5. Built-ins | Move suitable built-ins and settings to manifests incrementally | Existing tools, model ids, saved settings and workflows continue to work |
 
 ## Not planned
