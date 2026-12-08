@@ -786,6 +786,7 @@ export function App(): React.JSX.Element {
     readGenerateHistory(initialProfileId)
   )
   const [activeGenerateHistoryId, setActiveGenerateHistoryId] = useState<string | null>(null)
+  const [generateDraftVersion, setGenerateDraftVersion] = useState(0)
   const [persona, setPersona] = useState('You are a helpful assistant.')
   const personaEdited = useRef(false)
   // Chat memory: what the model may recall and write, and how dreaming runs.
@@ -2444,6 +2445,7 @@ export function App(): React.JSX.Element {
     }
     if (appMode === 'generate') {
       setActiveGenerateHistoryId(null)
+      setGenerateDraftVersion((version) => version + 1)
       return
     }
     void newConversation()
@@ -3474,6 +3476,7 @@ export function App(): React.JSX.Element {
             entries={generateHistory}
             activeId={activeGenerateHistoryId}
             onSelect={(id) => {
+              if (id === null) setGenerateDraftVersion((version) => version + 1)
               const entry = id ? generateHistory.find((item) => item.id === id) : undefined
               if (entry) setGenerateModality(entry.modality)
               setActiveGenerateHistoryId(id)
@@ -3916,6 +3919,7 @@ export function App(): React.JSX.Element {
         <div hidden={appMode !== 'generate'}>
           <ErrorBoundary label="Generate workspace" resetKey={profileId}>
           <GenerateMode
+            key={profileId}
             models={generateModels}
             modality={generateModality}
             onModalityChange={setGenerateModality}
@@ -3927,6 +3931,7 @@ export function App(): React.JSX.Element {
             onError={setError}
             history={generateHistory}
             activeHistoryId={activeGenerateHistoryId}
+            draftVersion={generateDraftVersion}
             onGenerated={(entry) => {
               // A generation that finishes after a switch to another profile
               // belongs to the profile it was started in.

@@ -284,6 +284,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         .route("/api/v1/daemon/info", get(daemon_info))
         .route("/api/v1/daemon/name", axum::routing::put(rename_daemon))
         .route(
+            "/api/v1/daemon/remote-access",
+            get(remote_access_status).put(set_remote_access),
+        )
+        .route(
             "/api/v1/auth/pairings",
             get(list_pairing_requests).post(create_pairing_request),
         )
@@ -353,6 +357,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             post(upload_blob).layer(DefaultBodyLimit::max(70 * 1024 * 1024)),
         )
         .route("/api/v1/blobs/{sha256}", get(get_blob).delete(delete_blob))
+        .route(
+            "/api/v1/blobs/drafts/{draft_id}",
+            delete(delete_draft_blobs),
+        )
         .route("/api/v1/queue", get(queue_status))
         .route(
             "/api/v1/huggingface/token",
@@ -873,7 +881,7 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
     {
         return Some(AuthRequirement::Scoped(Inference));
     }
-    if path == "/api/v1/daemon/name" {
+    if matches!(path, "/api/v1/daemon/name" | "/api/v1/daemon/remote-access") {
         return Some(AuthRequirement::Scoped(Management));
     }
     if path.starts_with("/api/v1/agent") || path.starts_with("/api/v1/computer") {
@@ -1535,6 +1543,7 @@ async fn delete_user(
             tracing::warn!(%error, "could not remove a removed user's agent worktree");
         }
     }
+    let deleting_blobs = BLOB_REFERENCES.write().await;
     let removed = state.db.delete_user(&id).await.map_err(user_change_error)?;
     // Their queued generations never start; one that is running stops, and
     // what it would have saved is dropped when it ends.
@@ -1561,6 +1570,7 @@ async fn delete_user(
     for sha256 in &blobs {
         remove_unheld_blob(&state, sha256).await;
     }
+    drop(deleting_blobs);
     // Long tool output the sessions kept as files; their records are gone.
     let artifacts = state.data_dir.join("agent").join("artifacts");
     for path in removed.artifact_paths {
@@ -1577,6 +1587,49 @@ async fn delete_user(
 /// assumes a daemon speaks its management API. Keep this independent from the
 /// much larger capabilities response: compatibility must be checkable even
 /// while model discovery is slow or a remote engine is unavailable.
+#[derive(Debug, Deserialize)]
+struct SetRemoteAccess {
+    enabled: bool,
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+/// Whether other devices can reach this daemon for pairing.
+async fn remote_access_status(Extension(auth): Extension<AuthContext>) -> ApiResult<Json<Value>> {
+    if !auth.owner {
+        return Err(ApiError::forbidden(
+            "only the host can change remote access",
+        ));
+    }
+    let status = match crate::remote_access::controller() {
+        Some(controller) => json!(controller.status().await),
+        None => json!({ "enabled": false, "listening": false, "port": null,
+                        "tls_certificate_sha256": null, "managed_by_launcher": true }),
+    };
+    Ok(Json(status))
+}
+
+/// Opens or closes the HTTPS listener for other devices without a restart.
+async fn set_remote_access(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    client: ClientAddr,
+    headers: HeaderMap,
+    Json(body): Json<SetRemoteAccess>,
+) -> ApiResult<Json<Value>> {
+    require_local_control(&state, &auth, &headers, client_is_loopback(&client))?;
+    let controller = crate::remote_access::controller().ok_or_else(|| {
+        ApiError::conflict("this daemon's network listener is managed by how it was launched")
+    })?;
+    let status = if body.enabled {
+        controller.enable(body.port).await
+    } else {
+        controller.disable().await
+    }
+    .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    Ok(Json(json!(status)))
+}
+
 async fn daemon_info(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -1802,6 +1855,7 @@ async fn import_conversation(
     Extension(auth): Extension<AuthContext>,
     Json(export): Json<ConversationExport>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    let _referencing = BLOB_REFERENCES.read().await;
     let conversation = auth
         .store(&state)
         .import_conversation(&state.data_dir, export)
@@ -2250,6 +2304,19 @@ struct UploadBlobRequest {
     data_base64: String,
     #[serde(default)]
     filename: Option<String>,
+    draft_id: Option<String>,
+}
+
+fn validate_draft_id(id: &str) -> ApiResult<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return Err(ApiError::bad_request("invalid draft id"));
+    }
+    Ok(())
 }
 
 /// Uploads in progress, by content, from before their file is written until
@@ -2292,7 +2359,12 @@ async fn upload_blob(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(request.data_base64.trim())
         .map_err(|error| ApiError::bad_request(format!("invalid base64 payload: {error}")))?;
-    let _referencing = BLOB_REFERENCES.read().await;
+    let (_referencing, _leasing) = if let Some(draft) = request.draft_id.as_deref() {
+        validate_draft_id(draft)?;
+        (None, Some(BLOB_REFERENCES.write().await))
+    } else {
+        (Some(BLOB_REFERENCES.read().await), None)
+    };
     let store = auth.store(&state);
     // Whether this upload made the file the caller's. A client that made it
     // for something it then discards, such as an incognito chat, may give it
@@ -2325,6 +2397,13 @@ async fn upload_blob(
     )
     .await
     .map_err(ApiError::bad_request)?;
+    if let Some(draft) = request.draft_id.as_deref() {
+        store
+            .lease_blob(&stored, draft, unclaimed)
+            .await
+            .map_err(ApiError::internal)?;
+        return Ok((StatusCode::CREATED, Json(json!(stored))));
+    }
     store
         .grant_blob(&stored.sha256)
         .await
@@ -2341,6 +2420,34 @@ async fn upload_blob(
     let mut body = json!(stored);
     body["created"] = json!(created);
     Ok((StatusCode::CREATED, Json(body)))
+}
+
+#[derive(Deserialize)]
+struct DraftBlobQuery {
+    sha256: Option<String>,
+}
+
+async fn delete_draft_blobs(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(draft): Path<String>,
+    Query(query): Query<DraftBlobQuery>,
+) -> ApiResult<StatusCode> {
+    validate_draft_id(&draft)?;
+    if let Some(sha256) = query.sha256.as_deref() {
+        blob_store::validate_sha256(sha256).map_err(ApiError::bad_request)?;
+    }
+    let sha256 = query.sha256.map(|hash| hash.to_ascii_lowercase());
+    let _deleting = BLOB_REFERENCES.write().await;
+    let orphaned = auth
+        .store(&state)
+        .release_draft_blobs(&draft, sha256.as_deref())
+        .await
+        .map_err(ApiError::internal)?;
+    for hash in orphaned {
+        remove_unheld_blob(&state, &hash).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Give up the caller's hold on an uploaded file they did not keep: none of
@@ -2398,6 +2505,7 @@ async fn get_blob(
     Extension(auth): Extension<AuthContext>,
     Path(sha256): Path<String>,
 ) -> ApiResult<Response> {
+    let _reading = BLOB_REFERENCES.read().await;
     require_blob(&state, &auth, &sha256).await?;
     let (bytes, mime_type) = blob_store::read_blob(&state.data_dir, &sha256)
         .await
@@ -6310,9 +6418,7 @@ async fn generate_image_job(
     auth: AuthContext,
     request: GenerateImageApiRequest,
 ) -> ApiResult<Json<Value>> {
-    if let Some(blob) = &request.init_image_blob {
-        require_blob(&state, &auth, blob).await?;
-    }
+    let inputs = generation_inputs(&state, &auth, request.init_image_blob.iter().collect()).await?;
     // Behind another user's work this waits its turn; `GET /api/v1/queue` says so.
     let _turn = generation_turn(&state, &auth).await?;
     let settings = state.runtime.settings().await;
@@ -6322,8 +6428,13 @@ async fn generate_image_job(
         .ok_or_else(|| ApiError::bad_request("model_id or default_image_gen_model is required"))?;
     let init_image = if let Some(blob) = &request.init_image_blob {
         Some(
-            blob_store::blob_path(&state.data_dir, blob)
-                .map_err(|e| ApiError::bad_request(e.to_string()))?,
+            blob_store::blob_path(
+                inputs
+                    .as_ref()
+                    .map_or(state.data_dir.as_path(), tempfile::TempDir::path),
+                blob,
+            )
+            .map_err(|e| ApiError::bad_request(e.to_string()))?,
         )
     } else {
         None
@@ -6566,6 +6677,44 @@ async fn generation_turn(
     Ok(turn)
 }
 
+async fn generation_inputs(
+    state: &AppState,
+    auth: &AuthContext,
+    hashes: Vec<&String>,
+) -> ApiResult<Option<tempfile::TempDir>> {
+    if hashes.is_empty() {
+        return Ok(None);
+    }
+    let root = state.data_dir.join("tmp");
+    tokio::fs::create_dir_all(&root)
+        .await
+        .map_err(ApiError::internal)?;
+    let inputs = tempfile::Builder::new()
+        .prefix("generation-inputs-")
+        .tempdir_in(root)
+        .map_err(ApiError::internal)?;
+    let _reading = BLOB_REFERENCES.read().await;
+    for hash in hashes {
+        let source = blob_store::blob_path(&state.data_dir, hash).map_err(ApiError::bad_request)?;
+        let dest = blob_store::blob_path(inputs.path(), hash).map_err(ApiError::bad_request)?;
+        if dest.is_file() {
+            continue;
+        }
+        require_blob(state, auth, hash).await?;
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(ApiError::internal)?;
+        }
+        if tokio::fs::hard_link(&source, &dest).await.is_err() {
+            tokio::fs::copy(&source, &dest)
+                .await
+                .map_err(ApiError::internal)?;
+        }
+    }
+    Ok(Some(inputs))
+}
+
 async fn generate_video(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -6579,24 +6728,6 @@ async fn generate_video_job(
     auth: AuthContext,
     request: GenerateVideoApiRequest,
 ) -> ApiResult<Json<Value>> {
-    for blob in request
-        .init_image_blob
-        .iter()
-        .chain(&request.end_image_blob)
-        .chain(&request.ref_image_blobs)
-        .chain(&request.ref_video_blobs)
-        .chain(&request.ref_video_audio_blobs)
-        .chain(&request.ref_audio_blobs)
-    {
-        require_blob(&state, &auth, blob).await?;
-    }
-    let _turn = generation_turn(&state, &auth).await?;
-    let settings = state.runtime.settings().await;
-    let model_id = request
-        .model_id
-        .or(settings.default_video_gen_model.clone())
-        .ok_or_else(|| ApiError::bad_request("model_id or default_video_gen_model is required"))?;
-
     // Ref2VA accepts at most 9 reference images, 3 videos, 3 audio clips, and
     // 12 files in total. Enforce here so a malformed request fails before
     // sd-cli spends minutes loading a 40 GB checkpoint.
@@ -6628,9 +6759,33 @@ async fn generate_video_job(
         "MiniMax-H3 Ref2VA accepts at most 12 reference files in total",
     )?;
 
+    let inputs = generation_inputs(
+        &state,
+        &auth,
+        request
+            .init_image_blob
+            .iter()
+            .chain(&request.end_image_blob)
+            .chain(&request.ref_image_blobs)
+            .chain(&request.ref_video_blobs)
+            .chain(&request.ref_video_audio_blobs)
+            .chain(&request.ref_audio_blobs)
+            .collect(),
+    )
+    .await?;
+    let input_root = inputs
+        .as_ref()
+        .map_or(state.data_dir.as_path(), tempfile::TempDir::path);
+    let _turn = generation_turn(&state, &auth).await?;
+    let settings = state.runtime.settings().await;
+    let model_id = request
+        .model_id
+        .or(settings.default_video_gen_model.clone())
+        .ok_or_else(|| ApiError::bad_request("model_id or default_video_gen_model is required"))?;
+
     let init_image = if let Some(blob) = &request.init_image_blob {
         Some(
-            blob_store::blob_path(&state.data_dir, blob)
+            blob_store::blob_path(input_root, blob)
                 .map_err(|e| ApiError::bad_request(e.to_string()))?,
         )
     } else {
@@ -6638,7 +6793,7 @@ async fn generate_video_job(
     };
     let end_image = if let Some(blob) = &request.end_image_blob {
         Some(
-            blob_store::blob_path(&state.data_dir, blob)
+            blob_store::blob_path(input_root, blob)
                 .map_err(|e| ApiError::bad_request(e.to_string()))?,
         )
     } else {
@@ -6648,7 +6803,7 @@ async fn generate_video_job(
         let mut paths = Vec::with_capacity(request.ref_image_blobs.len());
         for blob in &request.ref_image_blobs {
             paths.push(
-                blob_store::blob_path(&state.data_dir, blob)
+                blob_store::blob_path(input_root, blob)
                     .map_err(|e| ApiError::bad_request(e.to_string()))?,
             );
         }
@@ -6658,7 +6813,7 @@ async fn generate_video_job(
         let mut paths = Vec::with_capacity(request.ref_audio_blobs.len());
         for blob in &request.ref_audio_blobs {
             paths.push(
-                media::materialize_wav_from_blob(&state.data_dir, blob, "audio/wav")
+                media::materialize_wav_from_blob(input_root, blob, "audio/wav")
                     .await
                     .map_err(|e| ApiError::bad_request(e.to_string()))?,
             );
@@ -6669,7 +6824,7 @@ async fn generate_video_job(
         let mut paths = Vec::with_capacity(request.ref_video_audio_blobs.len());
         for blob in &request.ref_video_audio_blobs {
             paths.push(
-                media::materialize_wav_from_blob(&state.data_dir, blob, "audio/wav")
+                media::materialize_wav_from_blob(input_root, blob, "audio/wav")
                     .await
                     .map_err(|e| ApiError::bad_request(e.to_string()))?,
             );
@@ -6684,7 +6839,7 @@ async fn generate_video_job(
     let mut ref_frame_dirs = Vec::new();
     let mut ref_videos = Vec::new();
     for blob in &request.ref_video_blobs {
-        let input = blob_store::blob_path(&state.data_dir, blob)
+        let input = blob_store::blob_path(input_root, blob)
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let frame_dir = state
             .data_dir
@@ -12197,6 +12352,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_local_desktop_can_open_remote_access() {
+        let dir = tempdir().unwrap();
+        let app = router(test_state(dir.path()).await);
+        for peer in [[127, 0, 0, 1], [192, 168, 1, 20]] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/api/v1/daemon/remote-access")
+                        .header("content-type", "application/json")
+                        .extension(ConnectInfo(SocketAddr::from((peer, 42_000))))
+                        .body(Body::from(r#"{"enabled":true}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let (status, _) = json_request(
+            &app,
+            "PUT",
+            "/api/v1/daemon/remote-access",
+            json!({ "enabled": true }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "no controller outside a desktop launch"
+        );
+    }
+
+    #[tokio::test]
     async fn remote_agent_inference_checks_the_certificate_before_sending_requests() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -13046,6 +13235,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn releasing_one_draft_preserves_another_and_an_admitted_generation() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let auth = AuthContext::owner("owner");
+        let app = router(state.clone());
+        let upload = |draft: &str| {
+            json_request(
+                &app,
+                "POST",
+                "/api/v1/blobs",
+                json!({
+                    "mime_type": "image/png",
+                    "data_base64": "aGVsbG8=",
+                    "draft_id": draft
+                }),
+            )
+        };
+        let (status, first) = upload("first").await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, second) = upload("second").await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(first, second);
+        let hash = first["sha256"].as_str().unwrap().to_owned();
+        let path = blob_store::blob_path(dir.path(), &hash).unwrap();
+        let first_path = format!("/api/v1/blobs/drafts/first?sha256={hash}");
+        let second_path = "/api/v1/blobs/drafts/second";
+        let release = |path| json_request(&app, "DELETE", path, Value::Null);
+        assert_eq!(release(&first_path).await.0, StatusCode::NO_CONTENT);
+        assert!(path.is_file());
+        let inputs = generation_inputs(&state, &auth, vec![&hash])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!auth.store(&state).holds_blob(&hash).await.unwrap());
+        assert_eq!(release(second_path).await.0, StatusCode::NO_CONTENT);
+        assert!(!path.exists());
+        let staged = blob_store::blob_path(inputs.path(), &hash).unwrap();
+        assert_eq!(tokio::fs::read(staged).await.unwrap(), b"hello");
+        assert_eq!(release(second_path).await.0, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
     async fn deleting_an_upload_gives_up_only_the_callers_hold_on_it() {
         use base64::Engine as _;
         let dir = tempdir().unwrap();
@@ -13078,6 +13309,7 @@ mod tests {
                         mime_type: "text/plain".to_owned(),
                         data_base64: base64::engine::general_purpose::STANDARD.encode(text),
                         filename: Some("notes.txt".to_owned()),
+                        draft_id: None,
                     }),
                 )
                 .await
@@ -13210,6 +13442,64 @@ mod tests {
             updated["content"][0]["brazier_blob"]["sha256"],
             stored.sha256
         );
+    }
+
+    #[tokio::test]
+    async fn importing_a_draft_attachment_keeps_it_and_requires_the_file() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let (status, blob) = json_request(
+            &app,
+            "POST",
+            "/api/v1/blobs",
+            json!({
+                "mime_type": "image/png",
+                "data_base64": "aGVsbG8=",
+                "draft_id": "reference"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let hash = blob["sha256"].as_str().unwrap();
+        let path = blob_store::blob_path(dir.path(), hash).unwrap();
+        let conversation = state
+            .db
+            .user(ADMIN)
+            .create_conversation("Photo")
+            .await
+            .unwrap();
+        let export = json!({
+            "schema_version": 2,
+            "exported_at": conversation.created_at,
+            "conversation": conversation,
+            "messages": [{
+                "id": "original-message",
+                "conversation_id": conversation.id,
+                "role": "user",
+                "created_at": conversation.created_at,
+                "content": [{
+                    "type": "brazier_blob",
+                    "brazier_blob": { "sha256": hash, "mime_type": "image/png" }
+                }]
+            }]
+        });
+        let import = || json_request(&app, "POST", "/api/v1/conversations/import", export.clone());
+        let (status, body) = import().await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, _) = json_request(
+            &app,
+            "DELETE",
+            "/api/v1/blobs/drafts/reference",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"hello");
+
+        tokio::fs::remove_file(&path).await.unwrap();
+        let (status, body) = import().await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@ mod agent_harness;
 pub mod api;
 pub mod fair_queue;
 pub mod local_daemon;
+pub mod remote_access;
 pub mod service;
 pub mod support;
 pub mod tls;

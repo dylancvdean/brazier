@@ -1201,6 +1201,28 @@ impl Database {
             tx.commit().await?;
         }
 
+        if version < 20 {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS attachment_draft_leases (
+                    user_id TEXT NOT NULL,
+                    draft_id TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    preserve INTEGER NOT NULL,
+                    PRIMARY KEY (user_id, draft_id, sha256)
+                 )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("CREATE INDEX IF NOT EXISTS attachment_draft_leases_sha ON attachment_draft_leases(sha256)")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT OR IGNORE INTO schema_migrations(version) VALUES (20)")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+
         Ok(())
     }
 
@@ -1727,8 +1749,17 @@ impl Database {
             self.grant_blob(user_id, &stored.sha256).await?;
         }
         for message in &export.messages {
-            self.claim_blobs(user_id, &blob_store::blob_refs_in_content(&message.content))
-                .await?;
+            let hashes = blob_store::blob_refs_in_content(&message.content);
+            for sha256 in &hashes {
+                let path = blob_store::blob_path(data_dir, sha256)?;
+                anyhow::ensure!(
+                    tokio::fs::metadata(path)
+                        .await
+                        .is_ok_and(|meta| meta.is_file()),
+                    "blob not found: {sha256}"
+                );
+            }
+            self.claim_blobs(user_id, &hashes).await?;
         }
         let title = export.conversation.title.trim();
         let title = if title.is_empty() {

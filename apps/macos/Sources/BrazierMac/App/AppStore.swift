@@ -411,12 +411,30 @@ final class AppStore {
         beginReply(to: node, persistPrompt: true)
     }
 
+    @discardableResult
+    func sendVoice(_ transcript: String) -> Bool {
+        guard !busy, !selecting, !connecting, !model.isEmpty, client != nil, !transcript.isEmpty else { return false }
+        let node = Message(parent: leaf, role: "user", content: .string(transcript),
+                           source: "user_voice", correlationID: UUID().uuidString.lowercased(), status: "final")
+        beginReply(to: node, persistPrompt: true, preserveDraft: true)
+        return true
+    }
+
+    func updateVoiceAgentMessage(_ message: Message, conversation: String, using client: BrazierClient) async throws -> Message {
+        let saved = try await client.append(message, to: conversation)
+        if selection == conversation {
+            messages.append(saved)
+            if leaf == message.parent_id { leaf = saved.id }
+        }
+        return saved
+    }
+
     func regenerate(_ message: Message) {
         guard let parent = message.role == "user" ? message : MessageGraph(messages).prompt(for: message) else { return }
         beginReply(to: parent, persistPrompt: false)
     }
 
-    private func beginReply(to prompt: Message, persistPrompt: Bool) {
+    private func beginReply(to prompt: Message, persistPrompt: Bool, preserveDraft: Bool = false) {
         guard !busy, let client, !model.isEmpty else { return }
         busy = true
         savingPrompt = persistPrompt
@@ -453,11 +471,13 @@ final class AppStore {
                         }
                     }
                     messages.append(user)
-                    draft = ""
-                    let submitted = Set(prompt.attachments.compactMap { $0["sha256"]?.string })
-                    attachments.removeAll { submitted.contains($0.sha256) }
-                    editing = nil
-                    draftBeforeEdit = nil
+                    if !preserveDraft {
+                        draft = ""
+                        let submitted = Set(prompt.attachments.compactMap { $0["sha256"]?.string })
+                        attachments.removeAll { submitted.contains($0.sha256) }
+                        editing = nil
+                        draftBeforeEdit = nil
+                    }
                     savingPrompt = false
                 }
                 leaf = user.id

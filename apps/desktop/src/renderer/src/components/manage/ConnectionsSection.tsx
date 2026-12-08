@@ -246,6 +246,8 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
         setPairings(entries)
         if (!entries.some((entry) => entry.id === id && isPendingDaemonPairing(entry))) {
           setCreatedPairing((invite) => invite?.pairingId === id ? null : invite)
+          // A claimed invite adds a paired client, which this poll doesn't list.
+          void reloadTrust()
         }
       }).catch(() => undefined)
     }, 2_000)
@@ -253,7 +255,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
       active = false
       window.clearInterval(timer)
     }
-  }, [createdPairing])
+  }, [createdPairing, reloadTrust])
 
   function edit(profile: Extract<ConnectionProfile, { kind: 'remote' }>): void {
     setDraft({

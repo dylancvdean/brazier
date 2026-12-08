@@ -139,6 +139,14 @@ from `/v1/chat/completions` modalities:
   newest 500) and its response carries the entry's `history_id`.
   `GET /api/v1/generate/history` lists the entries for any client and
   `DELETE /api/v1/generate/history/{id}` removes one, leaving the blob.
+- To lease temporary conditioning media, include an optional `draft_id` in
+  `POST /api/v1/blobs` (1–128 ASCII letters, digits, hyphens or underscores).
+  The response still includes the content digest used in generation requests.
+  `DELETE /api/v1/blobs/drafts/{draft_id}` releases that user's draft, or just
+  one reference if `?sha256={digest}` is supplied. Both return `204`, including
+  repeated releases. Other drafts and durable references retain their files;
+  an admitted generation keeps its inputs even after a release. Upload and
+  delete requests without a draft retain their existing behavior.
 
 Unsupported modalities fail in `brazierd` before inference.
 
