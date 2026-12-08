@@ -7,6 +7,8 @@ repository.workspace = true
 description = "Local model discovery, installation, execution, and tool orchestration for Brazier"
 
 [dependencies]
+ring = "0.17"
+tempfile = "3.20"
 anyhow.workspace = true
 async-trait.workspace = true
 base64 = "0.22"
@@ -45,4 +47,6 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 axum.workspace = true
-tempfile = "3.20"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

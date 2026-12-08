@@ -1,0 +1,65 @@
+{
+  "manifest_version": 1,
+  "id": "fixture.chat",
+  "publisher": "fixture",
+  "display_name": "Fixture",
+  "version": "1",
+  "platforms": [
+    {
+      "os": "macos",
+      "arch": "aarch64"
+    },
+    {
+      "os": "macos",
+      "arch": "x86_64"
+    },
+    {
+      "os": "linux",
+      "arch": "aarch64"
+    },
+    {
+      "os": "linux",
+      "arch": "x86_64"
+    },
+    {
+      "os": "windows",
+      "arch": "aarch64"
+    },
+    {
+      "os": "windows",
+      "arch": "x86_64"
+    }
+  ],
+  "kinds": [
+    "chat",
+    "embeddings"
+  ],
+  "install": {
+    "method": "external"
+  },
+  "launch": {
+    "argv": [
+      "{executable}",
+      "{port}"
+    ],
+    "health": {
+      "path": "/health",
+      "ready_timeout_secs": 15
+    }
+  },
+  "protocol": {
+    "type": "openai-chat",
+    "model_alias": "fixture"
+  },
+  "capabilities": {
+    "input_modalities": [
+      "text"
+    ],
+    "output_modalities": [
+      "text"
+    ],
+    "streaming": true,
+    "tools": false,
+    "reasoning": false
+  }
+}

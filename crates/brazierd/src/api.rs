@@ -56,6 +56,7 @@ use crate::{
 type ApiResult<T> = Result<T, ApiError>;
 
 mod agent_runs;
+mod extensions;
 pub use agent_runs::AgentRuns;
 
 /// A direct download still needs a durable job row: the HTTP response is only
@@ -407,6 +408,31 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         )
         .route("/api/v1/engines/build-plan", post(build_plan))
         .route("/api/v1/engines", get(engine_status))
+        .route("/api/v1/engines/recipes", get(extensions::recipes))
+        .route("/api/v1/engines/{id}", delete(extensions::remove))
+        .route(
+            "/api/v1/engines/{id}/settings",
+            get(extensions::get_settings).put(extensions::set_settings),
+        )
+        .route("/api/v1/engines/{id}/upgrade", post(extensions::upgrade))
+        .route("/api/v1/engines/{id}/rollback", post(extensions::rollback))
+        .route(
+            "/api/v1/engines/install-plan",
+            post(extensions::plan_install),
+        )
+        .route("/api/v1/engines/install", post(extensions::install))
+        .route(
+            "/api/v1/engines/{id}/models/catalog",
+            get(extensions::catalog),
+        )
+        .route(
+            "/api/v1/engines/{id}/models/download-plan",
+            post(extensions::download_plan),
+        )
+        .route(
+            "/api/v1/engines/{id}/models/download",
+            post(extensions::download),
+        )
         .route(
             "/api/v1/runtime/settings",
             get(runtime_settings).put(update_runtime_settings),
@@ -722,6 +748,7 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         .route("/api/v1/models/prepare", post(prepare_model))
         .route("/api/v1/models/loaded", delete(unload_model))
         .route("/v1/models", get(list_models))
+        .route("/v1/embeddings", post(extensions::embed))
         // Computer Use can include several full desktop screenshots in one
         // trajectory. Axum's 2 MiB default rejects those before the runtime
         // ever sees them, despite the image-history limit being valid.
@@ -2824,14 +2851,19 @@ async fn engine_status(
     State(state): State<AppState>,
     Query(query): Query<EngineStatusQuery>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(
-        state
-            .runtime
-            .engine_status(crate::engine::EngineStatusOptions {
-                probe: query.probe.unwrap_or(false),
-            })
-            .await,
-    ))
+    let mut status = state
+        .runtime
+        .engine_status(crate::engine::EngineStatusOptions {
+            probe: query.probe.unwrap_or(false),
+        })
+        .await;
+    let dir = state.data_dir;
+    let packages = tokio::task::spawn_blocking(move || brazier_runtime::extensions::list(&dir))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    status["extensions"] = json!(packages);
+    Ok(Json(status))
 }
 
 #[derive(Debug, Deserialize)]
@@ -8227,6 +8259,7 @@ async fn list_models(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                 "id": model.id,
                 "object": "model",
                 "owned_by": format!("brazier:{}", model.engine),
+                "operations":model.operations,
                 "engine": model.engine,
                 "capabilities": model.capabilities,
                 "size_bytes": model.size_bytes,
@@ -12299,6 +12332,248 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, parsed)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_chat_install_review_stream_upgrade_and_remove() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../brazier-runtime/tests/fixtures/chat-engine");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(fixtures.join("engine.json")).unwrap()).unwrap();
+        let mut request = json!({"manifest":manifest,"executable":fixtures.join("serve.py"),"models":[{"model_ref":"demo","path":dir.path()}]});
+        let plan = json_request(
+            &app,
+            "POST",
+            "/api/v1/engines/install-plan",
+            request.clone(),
+        )
+        .await;
+        assert_eq!(plan.0, StatusCode::OK, "{}", plan.1);
+        let hash = &plan.1["plan_hash"];
+        let mut changed = request.clone();
+        changed["manifest"]["version"] = json!("2");
+        assert_ne!(
+            json_request(
+                &app,
+                "POST",
+                "/api/v1/engines/install",
+                json!({"request":changed,"plan_hash":hash})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            json_request(
+                &app,
+                "POST",
+                "/api/v1/engines/install",
+                json!({"request":request,"plan_hash":hash})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (_, models) = json_request(&app, "GET", "/v1/models", Value::Null).await;
+        let id = "ext:fixture.chat/demo";
+        assert!(
+            models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == id && m["operations"] == json!(["chat", "embeddings"]))
+        );
+        let (status, embeddings) = json_request(
+            &app,
+            "POST",
+            "/v1/embeddings",
+            json!({"model":id,"input":["one","two"],"dimensions":2}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{embeddings}");
+        assert_eq!(embeddings["model"], id);
+        assert_eq!(embeddings["data"][1]["embedding"], json!([0.25, 0.75]));
+        let chat = json!({"model":id,"messages":[{"role":"user","content":"hello"}]});
+        let (status, reply) =
+            json_request(&app, "POST", "/v1/chat/completions", chat.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["choices"][0]["message"]["content"], "fixture reply");
+        let mut stream = chat.clone();
+        stream["stream"] = json!(true);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(stream.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let frames = String::from_utf8(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            frames.contains("fixture reply") && frames.contains("[DONE]"),
+            "{frames}"
+        );
+        state.runtime.unload_chat_model().await;
+        request["manifest"]["version"] = json!("2");
+        let (_, plan) = json_request(
+            &app,
+            "POST",
+            "/api/v1/engines/install-plan",
+            request.clone(),
+        )
+        .await;
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/engines/fixture.chat/upgrade",
+            json!({"request":request,"plan_hash":plan["plan_hash"],"model_ref":"demo"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, previous) = json_request(
+            &app,
+            "POST",
+            "/api/v1/engines/fixture.chat/rollback",
+            json!({}),
+        )
+        .await;
+        assert_eq!(previous["request"]["manifest"]["version"], "1");
+        assert_eq!(
+            json_request(&app, "DELETE", "/api/v1/engines/fixture.chat", Value::Null)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert!(
+            state
+                .runtime
+                .models()
+                .await
+                .unwrap()
+                .iter()
+                .all(|m| m.id != id)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_binary_install_upgrade_and_rollback_survive_source_removal() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../brazier-runtime/tests/fixtures/chat-engine");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(fixtures.join("local-engine.json")).unwrap())
+                .unwrap();
+        let source = dir.path().join("source worker");
+        let worker = std::fs::read_to_string(fixtures.join("serve.py")).unwrap();
+        std::fs::write(&source, &worker).unwrap();
+        let mut request = json!({"manifest":manifest,"executable":source,"models":[{"model_ref":"demo","path":dir.path()}]});
+        let plan_route = "/api/v1/engines/install-plan";
+        let (status, plan) = json_request(&app, "POST", plan_route, request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let confirmation = json!({"request":request,"plan_hash":plan["plan_hash"]});
+        let install_route = "/api/v1/engines/install";
+        std::fs::write(&source, "changed").unwrap();
+        assert_ne!(
+            json_request(&app, "POST", install_route, confirmation.clone())
+                .await
+                .0,
+            StatusCode::OK
+        );
+        std::fs::write(&source, &worker).unwrap();
+        let (status, result) = json_request(&app, "POST", install_route, confirmation).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        std::fs::remove_file(&source).unwrap();
+        let chat = json!({"model":"ext:fixture.local-chat/demo","messages":[{"role":"user","content":"hello"}]});
+        let check_reply = |expected: &'static str| {
+            let app = app.clone();
+            let chat = chat.clone();
+            async move {
+                let (status, reply) =
+                    json_request(&app, "POST", "/v1/chat/completions", chat).await;
+                assert_eq!(status, StatusCode::OK, "{reply}");
+                assert_eq!(reply["choices"][0]["message"]["content"], expected);
+            }
+        };
+        check_reply("fixture reply").await;
+        state.runtime.unload_chat_model().await;
+        let upgrade = "/api/v1/engines/fixture.local-chat/upgrade";
+        for (candidate, succeeds) in [
+            ("#!/bin/sh\nexit 1\n".to_owned(), false),
+            (worker.replace("fixture reply", "second version"), true),
+        ] {
+            std::fs::write(&source, candidate).unwrap();
+            let digest = brazier_runtime::extensions::file_hash(&source).unwrap();
+            request["manifest"]["version"] = json!("2");
+            for platform in request["manifest"]["platforms"].as_array_mut().unwrap() {
+                platform["executable_sha256"] = json!(digest);
+            }
+            let (status, plan) = json_request(&app, "POST", plan_route, request.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{plan}");
+            let (status, body) = json_request(
+                &app,
+                "POST",
+                upgrade,
+                json!({"request":request,"plan_hash":plan["plan_hash"],"model_ref":"demo"}),
+            )
+            .await;
+            assert_eq!(status == StatusCode::OK, succeeds, "{body}");
+            let binaries = dir.path().join("engines/local-binaries/fixture.local-chat");
+            assert_eq!(
+                std::fs::read_dir(binaries).unwrap().count(),
+                if succeeds { 2 } else { 1 }
+            );
+            std::fs::remove_file(&source).unwrap();
+            check_reply(if succeeds {
+                "second version"
+            } else {
+                "fixture reply"
+            })
+            .await;
+            state.runtime.unload_chat_model().await;
+        }
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/engines/fixture.local-chat/rollback",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        check_reply("fixture reply").await;
+        state.runtime.unload_chat_model().await;
+        let (status, body) = json_request(
+            &app,
+            "DELETE",
+            "/api/v1/engines/fixture.local-chat",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            !dir.path()
+                .join("engines/local-binaries/fixture.local-chat")
+                .exists()
+        );
     }
 
     #[tokio::test]

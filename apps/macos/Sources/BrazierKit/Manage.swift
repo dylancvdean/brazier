@@ -74,6 +74,7 @@ public struct LocalModel: Decodable, Identifiable, Sendable, Equatable {
         public let computer_use: Bool?
     }
     public let id: String
+    public let operations: [String]?
     public let owned_by: String?
     public let engine: String?
     public let size_bytes: Int64?
@@ -90,6 +91,14 @@ public struct LocalModel: Decodable, Identifiable, Sendable, Equatable {
     }
 
     public var kind: ModelKind {
+        if let operations {
+            if operations.contains("video") { return .video }
+            if operations.contains("image") { return .image }
+            if operations.contains("realtime-voice") { return .voice }
+            if operations.contains("transcription") || operations.contains("streaming-transcription") { return .transcription }
+            if operations.contains("chat") { return .text }
+            if operations.contains("embeddings") { return .embeddings }
+        }
         let outputs = capabilities?.output_modalities ?? []
         if outputs.contains("video") { return .video }
         if outputs.contains("image") { return .image }
@@ -114,7 +123,7 @@ public struct LocalModel: Decodable, Identifiable, Sendable, Equatable {
 }
 
 public enum ModelKind: String, Codable, CaseIterable, Sendable {
-    case text, image, video, transcription, voice
+    case text, image, video, transcription, voice, embeddings
 }
 
 public struct HubModel: Decodable, Identifiable, Sendable, Equatable {
@@ -422,6 +431,7 @@ public struct ModelSettingField: Identifiable, Sendable, Equatable {
 
     public static func groups(for kind: ModelKind) -> [(title: String, fields: [ModelSettingField])] {
         switch kind {
+        case .embeddings: return []
         case .text: return [
             ("Prompt", [
                 .init("system_prompt", "System prompt", .longText),

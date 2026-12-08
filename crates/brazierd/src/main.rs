@@ -20,6 +20,8 @@ use uuid::Uuid;
     about = "Brazier local model and conversation daemon"
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
     host: IpAddr,
     /// TCP port. Service mode defaults to 7614; the desktop-oriented default
@@ -67,6 +69,88 @@ struct Args {
     /// server are always allowed; a wildcard is not accepted.
     #[arg(long = "allowed-origin", env = "BRAZIER_ALLOWED_ORIGINS")]
     allowed_origins: Vec<String>,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum Command {
+    /// Validate or exercise a local engine package.
+    Engine {
+        #[command(subcommand)]
+        action: EngineCommand,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum EngineCommand {
+    /// Validate engine.json without launching or installing anything.
+    Validate { directory: PathBuf },
+    /// Load local weights in a throwaway registration and run a chat prompt.
+    Run {
+        directory: PathBuf,
+        #[arg(long)]
+        executable: PathBuf,
+        #[arg(long)]
+        engine_dir: Option<PathBuf>,
+        #[arg(long)]
+        native_executable: Option<PathBuf>,
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        model_ref: String,
+        #[arg(long, default_value = "Hello")]
+        prompt: String,
+    },
+}
+
+fn engine_command(action: EngineCommand) -> anyhow::Result<()> {
+    use brazier_runtime::extensions::{self, InstallRequest, LocalModel, Manifest};
+    use brazierd::engine::Engine;
+    let directory = match &action {
+        EngineCommand::Validate { directory } | EngineCommand::Run { directory, .. } => directory,
+    };
+    let manifest: Manifest = serde_json::from_slice(
+        &std::fs::read(directory.join("engine.json")).context("read engine.json")?,
+    )
+    .context("decode engine.json")?;
+    manifest.validate()?;
+    let EngineCommand::Run {
+        executable,
+        engine_dir,
+        native_executable,
+        model,
+        model_ref,
+        prompt,
+        ..
+    } = action
+    else {
+        println!("{} {} is valid", manifest.id, manifest.version);
+        return Ok(());
+    };
+    let data = tempfile::tempdir()?;
+    let request = InstallRequest {
+        manifest,
+        executable: std::path::absolute(executable)?,
+        native_executable: native_executable.map(std::path::absolute).transpose()?,
+        assets: Default::default(),
+        engine_dir: engine_dir.map(std::path::absolute).transpose()?,
+        models: vec![LocalModel {
+            model_ref,
+            path: model.canonicalize()?,
+        }],
+    };
+    let plan = extensions::plan(data.path(), request.clone())?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let package = extensions::confirm(data.path().into(), request, plan.plan_hash).await?;
+        let id = package.descriptor(&package.request.models[0]).id;
+        let runtime = Runtime::new(data.path().into(), reqwest::Client::new());
+        let request = serde_json::from_value(
+            serde_json::json!({"model":id,"messages":[{"role":"user","content":prompt}]}),
+        )?;
+        let result = runtime.generate(&request).await;
+        runtime.shutdown().await;
+        println!("{}", result?.text);
+        Ok(())
+    })
 }
 
 fn default_data_dir() -> PathBuf {
@@ -149,7 +233,10 @@ fn main() -> anyhow::Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if let Some(Command::Engine { action }) = args.command.take() {
+        return engine_command(action);
+    }
     validate_remote_transport(&args)?;
 
     // Parsed before anything is opened: a typo in an origin should fail at the

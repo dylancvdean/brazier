@@ -930,6 +930,7 @@ fn collect_manifests(
                 match load_manifest(&path) {
                     Ok(manifest) if manifest.modality == modality => {
                         models.push(ModelDescriptor {
+                            operations: vec![modality.as_str().into()],
                             id: model_id(modality, &key),
                             name: key,
                             engine: ENGINE.to_owned(),

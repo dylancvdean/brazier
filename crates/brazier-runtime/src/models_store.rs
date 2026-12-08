@@ -1402,6 +1402,7 @@ pub fn list_mlx_models(data_dir: &Path) -> anyhow::Result<Vec<ModelDescriptor>> 
             let id = mlx_model_id(kind, &repo_id)
                 .unwrap_or_else(|_| format!("{}:{repo_id}", engine_prefix(kind)));
             models.push(ModelDescriptor {
+                operations: vec!["chat".into()],
                 id,
                 name: repo_id.clone(),
                 engine: kind.engine_id().to_owned(),
@@ -1516,6 +1517,7 @@ fn collect_external_library(
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| id.clone());
                 models.push(ModelDescriptor {
+                    operations: vec!["chat".into()],
                     id,
                     name: name.clone(),
                     engine: kind.engine_id().to_owned(),
@@ -1559,6 +1561,7 @@ fn collect_external_library(
             .and_then(|payload| payload.split_once(':').map(|(_, path)| path.to_owned()))
             .unwrap_or_else(|| name.clone());
         models.push(ModelDescriptor {
+            operations: vec!["chat".into()],
             id,
             name,
             engine: "llama.cpp".to_owned(),
@@ -1609,6 +1612,7 @@ fn collect_gguf(root: &Path, dir: &Path, models: &mut Vec<ModelDescriptor>) -> a
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| id.clone());
         models.push(ModelDescriptor {
+            operations: vec!["chat".into()],
             id,
             name,
             engine: "llama.cpp".to_owned(),
@@ -2648,6 +2652,7 @@ mod tests {
 
     fn descriptor(id: &str, name: &str, size: u64) -> ModelDescriptor {
         ModelDescriptor {
+            operations: vec!["chat".into()],
             id: id.to_owned(),
             name: name.to_owned(),
             engine: "llama.cpp".to_owned(),

@@ -1,0 +1,149 @@
+{
+  "manifest_version": 1,
+  "id": "brazier.strata",
+  "publisher": "brazier",
+  "display_name": "Strata",
+  "version": "0.1.0",
+  "homepage": "https://github.com/ozabramov/strata",
+  "platforms": [
+    {
+      "os": "macos",
+      "arch": "aarch64",
+      "accelerators": [
+        "metal"
+      ]
+    },
+    {
+      "os": "linux",
+      "arch": "x86_64",
+      "accelerators": [
+        "cuda"
+      ]
+    }
+  ],
+  "kinds": [
+    "chat"
+  ],
+  "install": {
+    "method": "external",
+    "requires_checkout": true,
+    "source_revision": "9f7d977d220e9fdf2ec53cf2620cdadac1cfb24e",
+    "assets": {
+      "serve.py": "ef957f9b52686f6ccb88d577ded6c5511155f7c85d97e8b710b5618b65d1cbfc"
+    }
+  },
+  "protocol": {
+    "type": "openai-chat",
+    "model_alias": "qwen3.8-flash-next"
+  },
+  "launch": {
+    "argv": [
+      "{executable}",
+      "{package_dir}/serve.py",
+      "--native",
+      "{native_executable}",
+      "--model",
+      "{model_path}",
+      "--work",
+      "{work_dir}",
+      "--port",
+      "{port}",
+      "--context",
+      "{context_size}"
+    ],
+    "health": {
+      "path": "/v1/models",
+      "ready_timeout_secs": 900
+    }
+  },
+  "capabilities": {
+    "input_modalities": [
+      "text"
+    ],
+    "output_modalities": [
+      "text"
+    ],
+    "streaming": true,
+    "reasoning": false,
+    "tools": false
+  },
+  "models": {
+    "catalog": [
+      {
+        "id": "qwen38-flash-next",
+        "label": "Qwen3.8-Flash-Next",
+        "entrypoint": "base",
+        "sources": {
+          "base": {
+            "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+            "revision": "ed59f92082b1e93c0e96d60a8b11aab089b52f09",
+            "artifacts": {
+              "Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf": {
+                "sha256": "69820c02ec7d0b45ef2ebb19d6620299db749fe2aded7f39f93c6b88b199b720",
+                "size": 37623740192
+              },
+              "Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf": {
+                "sha256": "316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113",
+                "size": 28800138432
+              },
+              "IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf": {
+                "sha256": "4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3",
+                "size": 54817524224
+              },
+              "IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf": {
+                "sha256": "316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113",
+                "size": 28800138432
+              }
+            }
+          }
+        },
+        "groups": [
+          {
+            "id": "quant",
+            "label": "Weights",
+            "min": 1,
+            "max": 1,
+            "options": [
+              {
+                "id": "q2-0",
+                "label": "Q2_0",
+                "files": [
+                  "base:Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf",
+                  "base:Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf"
+                ]
+              },
+              {
+                "id": "iq3-s",
+                "label": "IQ3_S",
+                "files": [
+                  "base:IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+                  "base:IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf"
+                ]
+              }
+            ]
+          }
+        ],
+        "presets": [
+          {
+            "label": "IQ3_S",
+            "min_unified_gib": 96,
+            "choices": {
+              "quant": [
+                "iq3-s"
+              ]
+            }
+          },
+          {
+            "label": "Q2_0 \u00b7 SSD expert streaming",
+            "min_ram_gib": 16,
+            "choices": {
+              "quant": [
+                "q2-0"
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

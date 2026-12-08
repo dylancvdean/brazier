@@ -157,6 +157,7 @@ public struct MessageGraph: Sendable {
 }
 
 public struct Model: Codable, Identifiable, Sendable {
+    public let operations: [String]?
     public let id: String
     public let engine: String?
     public let capabilities: Capabilities?

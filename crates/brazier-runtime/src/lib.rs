@@ -8,6 +8,8 @@ pub mod documents;
 pub mod download;
 pub mod download_queue;
 pub mod engine;
+mod engine_registry;
+pub mod extensions;
 pub mod fork_hints;
 pub mod github_releases;
 pub mod hardware;

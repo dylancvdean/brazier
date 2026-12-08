@@ -7,6 +7,7 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::{
+    engine_registry::{RuntimeSlot, runtime_slot},
     fork_hints::{self, ModelLoadError},
     hardware,
     llama::{self, LlamaServer},
@@ -191,6 +192,7 @@ enum ActiveBackend {
     Llama(String),
     Mlx,
     Vllm,
+    Extension(String),
     /// A server someone else is running. Nothing is started or loaded here —
     /// the model is already up, or the request fails and says so.
     Remote {
@@ -287,6 +289,7 @@ pub struct Runtime {
     llama: Mutex<LlamaState>,
     mlx: Mutex<MlxState>,
     vllm: Mutex<VllmState>,
+    extension: Mutex<Option<crate::extensions::Server>>,
     whisper: Mutex<WhisperState>,
     streaming_asr: Mutex<StreamingAsrState>,
     sdcpp: Mutex<SdCppState>,
@@ -380,6 +383,7 @@ impl Runtime {
                 server: None,
                 generation: 0,
             }),
+            extension: Mutex::new(None),
             vllm: Mutex::new(VllmState {
                 python: settings.vllm_python.as_ref().map(PathBuf::from),
                 server: None,
@@ -439,7 +443,8 @@ impl Runtime {
     }
 
     pub async fn cached_models(&self) -> anyhow::Result<Vec<ModelDescriptor>> {
-        if let Some(models) = self.models_cache.lock().await.clone() {
+        let mut cache = self.models_cache.lock().await;
+        if let Some(models) = cache.clone() {
             return Ok(models);
         }
         let settings = self.settings.lock().await.clone();
@@ -450,7 +455,16 @@ impl Runtime {
             .collect();
         let data_dir = self.data_dir.clone();
         let mut models = tokio::task::spawn_blocking(move || {
-            models_store::list_local_models(&data_dir, &extra_paths)
+            let mut models = models_store::list_local_models(&data_dir, &extra_paths)?;
+            for package in crate::extensions::list(&data_dir)? {
+                models.extend(
+                    package
+                        .models(&data_dir)?
+                        .iter()
+                        .map(|m| package.descriptor(m)),
+                );
+            }
+            anyhow::Ok(models)
         })
         .await??;
         // Remote listings are network calls, so they ride the same cache as the
@@ -471,6 +485,7 @@ impl Runtime {
                 continue;
             };
             models.push(ModelDescriptor {
+                operations: vec!["chat".into()],
                 id,
                 name: model,
                 engine: vllm::ENGINE.to_owned(),
@@ -491,7 +506,7 @@ impl Runtime {
                 library_label: None,
             });
         }
-        *self.models_cache.lock().await = Some(models.clone());
+        *cache = Some(models.clone());
         Ok(models)
     }
 
@@ -657,7 +672,7 @@ impl Runtime {
     /// GPU-addressable without a CPU-offload mode. Remote servers intentionally
     /// remain unknown because their placement is outside Brazier's control.
     pub async fn loaded_model_residency(&self, model_id: &str) -> ModelResidency {
-        if model_id.starts_with("gguf:") || model_id.starts_with("gguf-ext:") {
+        if runtimes::engine_for_model_id(model_id) == Some(runtimes::ENGINE) {
             let guard = self.llama.lock().await;
             return match guard.server.as_ref() {
                 Some(server) => {
@@ -797,6 +812,20 @@ impl Runtime {
             };
         }
 
+        if model_id.starts_with("ext:") {
+            return ModelResidency {
+                placement: ModelResidencyPlacement::Unavailable,
+                backend: "extension",
+                description: "The extension engine manages model placement.".into(),
+                cpu_kv_bytes: None,
+                gpu_bytes: None,
+                cpu_bytes: None,
+                gpu_kv_bytes: None,
+                gpu_capacity_bytes: None,
+                aggregate_context_tokens: None,
+                parallel_slots: None,
+            };
+        }
         ModelResidency {
             placement: ModelResidencyPlacement::Unavailable,
             backend: "remote",
@@ -1328,7 +1357,16 @@ impl Runtime {
 
     /// Stop the server if it is serving the given model (used before deletion).
     pub async fn release_model(&self, model_id: &str) {
-        if model_id.starts_with("gguf:") || model_id.starts_with("gguf-ext:") {
+        if model_id.starts_with("ext:") {
+            let mut slot = self.extension.lock().await;
+            if slot.as_ref().is_some_and(|s| s.model_id == model_id)
+                && let Some(mut server) = slot.take()
+            {
+                server.stop().await;
+            }
+            return;
+        }
+        if runtimes::engine_for_model_id(model_id) == Some(runtimes::ENGINE) {
             let extra = self.extra_library_paths().await;
             if let Ok(model_path) =
                 models_store::path_for_model_id(&self.data_dir, model_id, &extra)
@@ -1352,10 +1390,7 @@ impl Runtime {
             }
             return;
         }
-        if (model_id.starts_with("mlx:")
-            || model_id.starts_with("mlx-vlm:")
-            || model_id.starts_with("mlx-ext:")
-            || model_id.starts_with("mlx-vlm-ext:"))
+        if MlxKind::from_model_id(model_id).is_some()
             && let Ok(model_ref) = models_store::mlx_server_model_ref(
                 &self.data_dir,
                 model_id,
@@ -1553,16 +1588,17 @@ impl Runtime {
         if entry.target.as_deref() == Some(RuntimeTarget::Rocm.as_str()) {
             self.verify_rocm_target(&path)?;
         }
-        match entry.engine.as_str() {
-            runtimes::ENGINE => self.activate_binary(path).await,
-            "mlx-lm" => self.activate_python(MlxKind::Lm, path).await,
-            "mlx-vlm" => self.activate_python(MlxKind::Vlm, path).await,
-            vllm::ENGINE => self.activate_vllm(path).await,
-            crate::whisper::ENGINE | crate::whisperkit::ENGINE => self.activate_whisper(path).await,
-            "streaming-asr" => self.activate_streaming_asr(path).await,
-            crate::sdcpp::ENGINE => self.activate_sdcpp(path).await,
-            voice::ENGINE | voice::ENGINE_MLX => self.activate_voice(path).await,
-            other => anyhow::bail!("`{other}` runtimes cannot be activated"),
+        let slot = runtime_slot(&entry.engine)
+            .ok_or_else(|| anyhow::anyhow!("`{}` runtimes cannot be activated", entry.engine))?;
+        match slot {
+            RuntimeSlot::Llama => self.activate_binary(path).await,
+            RuntimeSlot::MlxLm => self.activate_python(MlxKind::Lm, path).await,
+            RuntimeSlot::MlxVlm => self.activate_python(MlxKind::Vlm, path).await,
+            RuntimeSlot::Vllm => self.activate_vllm(path).await,
+            RuntimeSlot::Whisper => self.activate_whisper(path).await,
+            RuntimeSlot::StreamingAsr => self.activate_streaming_asr(path).await,
+            RuntimeSlot::SdCpp => self.activate_sdcpp(path).await,
+            RuntimeSlot::Voice => self.activate_voice(path).await,
         }
     }
 
@@ -1587,67 +1623,67 @@ impl Runtime {
         entry: &runtimes::RuntimeEntry,
     ) -> anyhow::Result<()> {
         let mut settings = self.settings.lock().await;
-        match entry.engine.as_str() {
-            runtimes::ENGINE => settings.binary_override = None,
-            "mlx-lm" => settings.mlx_lm_python = None,
-            "mlx-vlm" => settings.mlx_vlm_python = None,
-            vllm::ENGINE => settings.vllm_python = None,
-            crate::whisper::ENGINE | crate::whisperkit::ENGINE => settings.whisper_binary = None,
-            "streaming-asr" => settings.streaming_asr_python = None,
-            crate::sdcpp::ENGINE => settings.sdcpp_binary = None,
-            voice::ENGINE | voice::ENGINE_MLX => settings.voice_python = None,
-            other => anyhow::bail!("`{other}` runtimes cannot be deactivated"),
+        let slot = runtime_slot(&entry.engine)
+            .ok_or_else(|| anyhow::anyhow!("`{}` runtimes cannot be deactivated", entry.engine))?;
+        match slot {
+            RuntimeSlot::Llama => settings.binary_override = None,
+            RuntimeSlot::MlxLm => settings.mlx_lm_python = None,
+            RuntimeSlot::MlxVlm => settings.mlx_vlm_python = None,
+            RuntimeSlot::Vllm => settings.vllm_python = None,
+            RuntimeSlot::Whisper => settings.whisper_binary = None,
+            RuntimeSlot::StreamingAsr => settings.streaming_asr_python = None,
+            RuntimeSlot::SdCpp => settings.sdcpp_binary = None,
+            RuntimeSlot::Voice => settings.voice_python = None,
         }
         runtime_settings::save(&self.data_dir, &settings).await?;
         drop(settings);
-        match entry.engine.as_str() {
-            runtimes::ENGINE => {
+        match slot {
+            RuntimeSlot::Llama => {
                 let mut state = self.llama.lock().await;
                 if let Some(mut server) = state.server.take() {
                     let _ = server.stop().await;
                 }
                 state.binary = None;
             }
-            "mlx-lm" => {
+            RuntimeSlot::MlxLm => {
                 let mut state = self.mlx.lock().await;
                 if let Some(mut server) = state.server.take() {
                     let _ = server.stop().await;
                 }
                 state.lm_python = None;
             }
-            "mlx-vlm" => {
+            RuntimeSlot::MlxVlm => {
                 let mut state = self.mlx.lock().await;
                 if let Some(mut server) = state.server.take() {
                     let _ = server.stop().await;
                 }
                 state.vlm_python = None;
             }
-            vllm::ENGINE => {
+            RuntimeSlot::Vllm => {
                 let mut state = self.vllm.lock().await;
                 if let Some(mut server) = state.server.take() {
                     let _ = server.stop().await;
                 }
                 state.python = None;
             }
-            crate::whisper::ENGINE | crate::whisperkit::ENGINE => {
+            RuntimeSlot::Whisper => {
                 self.whisper.lock().await.binary = None;
             }
-            "streaming-asr" => {
+            RuntimeSlot::StreamingAsr => {
                 let mut state = self.streaming_asr.lock().await;
                 state.worker = None;
                 state.python = None;
             }
-            crate::sdcpp::ENGINE => {
+            RuntimeSlot::SdCpp => {
                 self.sdcpp.lock().await.binary = None;
             }
-            voice::ENGINE | voice::ENGINE_MLX => {
+            RuntimeSlot::Voice => {
                 let mut state = self.voice.lock().await;
                 if let Some(mut server) = state.server.take() {
                     let _ = server.stop().await;
                 }
                 state.python = None;
             }
-            _ => {}
         }
         Ok(())
     }
@@ -2245,15 +2281,103 @@ impl Runtime {
         Ok(())
     }
 
+    /// Serialize registry changes with model startup. A resident engine can be
+    /// unloaded using the normal chat unload operation before switching versions.
+    pub async fn while_extension_idle<T>(
+        &self,
+        id: &str,
+        change: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        crate::extensions::validate_id(id)?;
+        let mut slot = self.extension.lock().await;
+        let prefix = format!("ext:{id}/");
+        anyhow::ensure!(
+            !slot
+                .as_mut()
+                .is_some_and(|s| s.model_id.starts_with(&prefix) && s.running()),
+            "unload this engine before changing it"
+        );
+        change.await
+    }
+
+    pub async fn embeddings(
+        &self,
+        req: &crate::extensions::embeddings::Request,
+    ) -> anyhow::Result<serde_json::Value> {
+        req.batch_size()?;
+        let (package, _) = crate::extensions::resolve(&self.data_dir, &req.model)?;
+        anyhow::ensure!(
+            package
+                .request
+                .manifest
+                .kinds
+                .iter()
+                .any(|k| k == "embeddings"),
+            "the selected recipe does not serve embeddings"
+        );
+        let backend = ActiveBackend::Extension(req.model.clone());
+        if !self.settings.lock().await.jit_loading
+            && !self.model_is_resident(&backend, &req.model, &[]).await
+        {
+            anyhow::bail!("JIT loading is disabled and the embedding model is not resident");
+        }
+        let profiles = crate::model_settings::load(&self.data_dir);
+        self.ensure_extension(&req.model, profiles.text(&req.model))
+            .await?;
+        let endpoint = self.backend_endpoint(&backend).await?;
+        crate::extensions::embeddings::generate(
+            &endpoint.http,
+            &endpoint.base_url,
+            &endpoint.model_alias,
+            req,
+        )
+        .await
+    }
+
+    async fn ensure_extension(
+        &self,
+        model_id: &str,
+        profile: Option<&crate::model_settings::TextProfile>,
+    ) -> anyhow::Result<()> {
+        let settings = self.settings.lock().await.clone();
+        let mut slot = self.extension.lock().await;
+        let (package, model) = crate::extensions::resolve(&self.data_dir, model_id)?;
+        let values =
+            crate::extensions::settings::load(&self.data_dir, &package.request.manifest.id)?;
+        let key = crate::extensions::Server::launch_key(&settings, profile, &values)?;
+        if slot
+            .as_mut()
+            .is_some_and(|s| s.model_id == model_id && s.launch_key == key && s.running())
+        {
+            return Ok(());
+        }
+        if let Some(mut old) = slot.take() {
+            old.stop().await;
+        }
+        *slot = Some(
+            crate::extensions::Server::start(&self.data_dir, &package, &model, &settings, profile)
+                .await?,
+        );
+        Ok(())
+    }
+
     fn resolve_model(
         &self,
         model: &str,
         extra_library_paths: &[PathBuf],
     ) -> anyhow::Result<(ActiveBackend, String)> {
+        if model.starts_with("ext:") {
+            let (package, _) = crate::extensions::resolve(&self.data_dir, model)?;
+            anyhow::ensure!(
+                package.request.manifest.kinds.iter().any(|k| k == "chat"),
+                "the selected recipe does not serve chat"
+            );
+            return Ok((ActiveBackend::Extension(model.to_owned()), model.to_owned()));
+        }
         if model.is_empty() {
             anyhow::bail!("a model id is required; download a model and select it first");
         }
-        if model.starts_with("gguf:") || model.starts_with("gguf-ext:") {
+        if runtimes::engine_for_model_id(model) == Some(runtimes::ENGINE) {
             let model_path =
                 models_store::path_for_model_id(&self.data_dir, model, extra_library_paths)?;
             anyhow::ensure!(model_path.is_file(), "model file not found for {model}");
@@ -2362,6 +2486,11 @@ impl Runtime {
             );
         }
         match &backend {
+            ActiveBackend::Extension(id) => {
+                emit(&load_tx, "server", "Starting extension engine…").await;
+                self.ensure_extension(id, effective_profile.as_ref())
+                    .await?;
+            }
             // Nothing to start: the server is someone else's, already running or
             // not, and the request will say which.
             ActiveBackend::Remote { base_url, .. } => {
@@ -2509,6 +2638,12 @@ impl Runtime {
         extra: &[PathBuf],
     ) -> bool {
         match backend {
+            ActiveBackend::Extension(id) => self
+                .extension
+                .lock()
+                .await
+                .as_mut()
+                .is_some_and(|s| s.model_id == *id && s.running()),
             ActiveBackend::Remote { .. } => true,
             ActiveBackend::Llama(path) => {
                 self.llama
@@ -2637,6 +2772,20 @@ impl Runtime {
     /// Where to send the request, and what to authenticate with.
     async fn backend_endpoint(&self, backend: &ActiveBackend) -> anyhow::Result<Endpoint> {
         match backend {
+            ActiveBackend::Extension(id) => {
+                let state = self.extension.lock().await;
+                let server = state
+                    .as_ref()
+                    .filter(|s| s.model_id == *id)
+                    .ok_or_else(|| anyhow::anyhow!("extension model unloaded"))?;
+                Ok(Endpoint {
+                    base_url: server.base_url.clone(),
+                    api_key: None,
+                    model_alias: server.model_ref.clone(),
+                    dialect: llama::SamplerDialect::OpenAi,
+                    http: server.client.clone(),
+                })
+            }
             ActiveBackend::Llama(_) => {
                 let guard = self.llama.lock().await;
                 let Some(server) = guard.server.as_ref() else {
@@ -2737,6 +2886,12 @@ impl Runtime {
         load_tx: &LoadNotifier,
     ) -> anyhow::Result<Endpoint> {
         let alive = match backend {
+            ActiveBackend::Extension(id) => self
+                .extension
+                .lock()
+                .await
+                .as_mut()
+                .is_some_and(|s| s.model_id == *id && s.running()),
             ActiveBackend::Remote { .. } => true,
             ActiveBackend::Llama(_) => self
                 .llama
@@ -2798,6 +2953,7 @@ impl Runtime {
                     )
                     .await?;
                 }
+                ActiveBackend::Extension(id) => self.ensure_extension(id, profile).await?,
                 ActiveBackend::Remote { .. } => {}
             }
         }
@@ -2927,6 +3083,9 @@ impl Runtime {
     /// Stop the resident local chat model without shutting down the daemon or
     /// any media/voice runtimes.
     pub async fn unload_chat_model(&self) {
+        if let Some(mut server) = self.extension.lock().await.take() {
+            server.stop().await;
+        }
         let llama_server = {
             let mut guard = self.llama.lock().await;
             guard.generation = guard.generation.wrapping_add(1);

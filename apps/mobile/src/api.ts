@@ -75,6 +75,7 @@ export type DownloadJob = {
   total_bytes: number | null; error: string | null; label: string | null;
 };
 export type Model = {
+  operations?: string[];
   id: string; name?: string; engine?: string; owned_by?: string; capabilities?: { output_modalities: string[]; input_modalities?: string[]; audio_input?: string | null };
   /** What an installed video model can be given besides the prompt. Hosts before this field leave it out. */
   conditioning?: 'text' | 'init_image' | 'first_last_frame' | 'references' | null;
@@ -268,6 +269,7 @@ export async function claimInvite(fetch: Request, input: InviteInput, preview: P
 }
 
 function isChatModel(model: Model): boolean {
+  if (model.operations) return model.operations.includes('chat');
   const engine = model.engine || model.owned_by?.replace(/^brazier:/, '') || '';
   return !['whisper.cpp', 'streaming-asr', 'stable-diffusion.cpp', 'personaplex'].includes(engine) &&
     !['sdcpp-image:', 'sdcpp-video:', 'personaplex:', 'whisper:', 'streaming-asr:']

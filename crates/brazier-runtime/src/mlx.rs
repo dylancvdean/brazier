@@ -49,12 +49,10 @@ impl MlxKind {
     }
 
     pub fn from_model_id(model_id: &str) -> Option<Self> {
-        if model_id.starts_with("mlx-vlm-ext:") || model_id.starts_with("mlx-vlm:") {
-            Some(Self::Vlm)
-        } else if model_id.starts_with("mlx-ext:") || model_id.starts_with("mlx:") {
-            Some(Self::Lm)
-        } else {
-            None
+        match crate::runtimes::engine_for_model_id(model_id) {
+            Some("mlx-lm") => Some(Self::Lm),
+            Some("mlx-vlm") => Some(Self::Vlm),
+            _ => None,
         }
     }
 }

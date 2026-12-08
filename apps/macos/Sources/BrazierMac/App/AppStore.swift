@@ -232,7 +232,7 @@ final class AppStore {
         let revision = connectionRevision
         do {
             let updated = try await client.models().filter {
-                $0.capabilities?.output_modalities.contains("text") ?? true
+                $0.operations?.contains("chat") ?? $0.capabilities?.output_modalities.contains("text") ?? true
             }
             guard revision == connectionRevision else { return }
             models = updated

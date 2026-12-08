@@ -650,6 +650,7 @@ fn collect_whisper(
         let id = model_id_for_path(root, &path)?;
         let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         models.push(crate::types::ModelDescriptor {
+            operations: vec!["transcription".into()],
             id,
             name: name.to_owned(),
             engine: ENGINE.to_owned(),

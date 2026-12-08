@@ -19,6 +19,7 @@ struct RuntimesSection: View {
 
     var body: some View {
         Form {
+            ExtensionEngines(client: client, downloads: false)
             Section {
                 SectionHeader(title: "Runtimes", summary: "Engines that run models on this host. Install a prebuilt release, or build one from source.")
             }

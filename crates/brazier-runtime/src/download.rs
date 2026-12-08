@@ -561,7 +561,7 @@ fn content_length_total(
     })
 }
 
-async fn hash_file(path: &Path) -> anyhow::Result<String> {
+pub(crate) async fn hash_file(path: &Path) -> anyhow::Result<String> {
     use tokio::io::AsyncReadExt;
     let mut file = tokio::fs::File::open(path)
         .await
@@ -716,6 +716,46 @@ async fn download_file_to_with_opts(
     request: FileDownload<'_>,
     progress: &mut ProgressCallback,
 ) -> anyhow::Result<u64> {
+    let partial = partial_path(request.data_dir, request.repo_id, request.filename);
+    download_file_to_partial(request, progress, partial).await
+}
+
+pub(crate) async fn download_recipe_file(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    file: &crate::extensions::catalog::File,
+    destination: &Path,
+    db: &Database,
+    job: &str,
+    cancel: &Arc<StopFlag>,
+) -> anyhow::Result<u64> {
+    let partial = downloads_dir(data_dir).join(format!("catalog-{}.partial", file.artifact.sha256));
+    download_file_to_partial(
+        FileDownload {
+            client,
+            data_dir,
+            repo_id: &file.repo,
+            revision: &file.revision,
+            filename: &file.path,
+            source_url: None,
+            destination,
+            job: Some((db, job)),
+            cancel: Some(cancel),
+            expected_size: Some(file.artifact.size),
+            expected_sha256: Some(&file.artifact.sha256),
+            snapshot: None,
+        },
+        &mut noop_progress(),
+        partial,
+    )
+    .await
+}
+
+async fn download_file_to_partial(
+    request: FileDownload<'_>,
+    progress: &mut ProgressCallback,
+    partial: PathBuf,
+) -> anyhow::Result<u64> {
     let FileDownload {
         client,
         data_dir,
@@ -767,7 +807,6 @@ async fn download_file_to_with_opts(
         .await
         .context("create downloads directory")?;
 
-    let partial = partial_path(data_dir, repo_id, filename);
     let existing = if partial.is_file() {
         tokio::fs::metadata(&partial).await?.len()
     } else {

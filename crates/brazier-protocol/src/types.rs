@@ -224,6 +224,8 @@ impl Default for ModelCapabilities {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelDescriptor {
+    #[serde(default)]
+    pub operations: Vec<String>,
     pub id: String,
     pub name: String,
     pub engine: String,

@@ -1,0 +1,61 @@
+{
+  "manifest_version": 1,
+  "id": "fixture.local-chat",
+  "publisher": "fixture",
+  "display_name": "Local install fixture",
+  "version": "1",
+  "platforms": [
+    {
+      "os": "macos",
+      "arch": "aarch64",
+      "executable_sha256": "ece9a037d1d887b7882c422050c3972a61e6b38c3e95070a04ca15e7a08431b2"
+    },
+    {
+      "os": "macos",
+      "arch": "x86_64",
+      "executable_sha256": "ece9a037d1d887b7882c422050c3972a61e6b38c3e95070a04ca15e7a08431b2"
+    },
+    {
+      "os": "linux",
+      "arch": "aarch64",
+      "executable_sha256": "ece9a037d1d887b7882c422050c3972a61e6b38c3e95070a04ca15e7a08431b2"
+    },
+    {
+      "os": "linux",
+      "arch": "x86_64",
+      "executable_sha256": "ece9a037d1d887b7882c422050c3972a61e6b38c3e95070a04ca15e7a08431b2"
+    }
+  ],
+  "kinds": [
+    "chat",
+    "embeddings"
+  ],
+  "install": {
+    "method": "local-binary"
+  },
+  "launch": {
+    "argv": [
+      "{executable}",
+      "{port}"
+    ],
+    "health": {
+      "path": "/health",
+      "ready_timeout_secs": 15
+    }
+  },
+  "protocol": {
+    "type": "openai-chat",
+    "model_alias": "fixture"
+  },
+  "capabilities": {
+    "input_modalities": [
+      "text"
+    ],
+    "output_modalities": [
+      "text"
+    ],
+    "streaming": true,
+    "tools": false,
+    "reasoning": false
+  }
+}

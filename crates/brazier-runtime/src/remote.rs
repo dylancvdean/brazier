@@ -421,6 +421,7 @@ pub async fn list_models(http: &reqwest::Client, data_dir: &Path) -> Vec<ModelDe
                         caps.computer_use = true;
                     }
                     models.push(ModelDescriptor {
+                        operations: vec!["chat".into()],
                         id: model_id(&connection.id, &name),
                         name: format!("{} · {name}", connection.label),
                         engine: ENGINE.to_owned(),

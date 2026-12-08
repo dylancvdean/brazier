@@ -156,6 +156,7 @@ pub fn list_models(data_dir: &Path) -> anyhow::Result<Vec<ModelDescriptor>> {
             let id = model_id_for_repo(&repo_id)?;
             let size = dir_size(&model_dir.path()).unwrap_or(0);
             models.push(ModelDescriptor {
+                operations: vec!["realtime-voice".into()],
                 id,
                 name: repo_id,
                 engine: ENGINE.to_owned(),

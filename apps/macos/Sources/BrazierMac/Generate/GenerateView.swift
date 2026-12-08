@@ -53,7 +53,7 @@ struct GenerateView: View {
     }
 
     private var available: [Model] {
-        models.filter { $0.id.hasPrefix("sdcpp-\(modality.rawValue):") }
+        models.filter { $0.operations?.contains(modality.rawValue) ?? $0.id.hasPrefix("sdcpp-\(modality.rawValue):") }
     }
     private var active: GenerationActivity.Job? { activity?.active }
     private var preferred: String? { runtime?["default_\(modality.rawValue)_gen_model"]?.string }

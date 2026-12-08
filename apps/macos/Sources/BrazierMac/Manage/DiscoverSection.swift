@@ -23,6 +23,7 @@ struct DiscoverSection: View {
 
     var body: some View {
         Form {
+            ExtensionEngines(client: client, downloads: true)
             Section {
                 SectionHeader(title: "Download Models", summary: engine.help)
                 Picker("Model type", selection: $engine) {

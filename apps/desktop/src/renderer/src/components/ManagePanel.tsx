@@ -1,3 +1,4 @@
+import { ExtensionEngines } from "./ExtensionEngines"
 import {
   BookOpen,
   Bot,
@@ -677,8 +678,8 @@ export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
             {props.section === 'recommended' && (
               <RecommendedSection {...props} onError={setError} />
             )}
-            {props.section === 'discover' && <DiscoverSection {...props} onError={setError} />}
-            {props.section === 'runtimes' && <RuntimesSection {...props} onError={setError} />}
+            {props.section === 'discover' && <><ExtensionEngines downloads /><DiscoverSection {...props} onError={setError} /></>}
+            {props.section === 'runtimes' && <><ExtensionEngines /><RuntimesSection {...props} onError={setError} /></>}
             {props.section === 'websearch' && <WebSearchSection {...props} onError={setError} />}
             {props.section === 'knowledge' && <KnowledgeSection onError={setError} />}
             {props.section === 'mcp' && <McpSection {...props} onError={setError} />}

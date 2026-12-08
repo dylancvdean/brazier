@@ -672,6 +672,7 @@ export type ProjectorFile = {
 }
 
 export type LocalModel = {
+  operations?: string[]
   id: string
   object: string
   owned_by: string

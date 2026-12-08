@@ -735,27 +735,7 @@ pub fn find(
 
 /// Engine a model id is served by, from its prefix.
 pub fn engine_for_model_id(model_id: &str) -> Option<&'static str> {
-    if model_id.starts_with("gguf:") || model_id.starts_with("gguf-ext:") {
-        Some(ENGINE)
-    } else if model_id.starts_with("mlx-vlm:") || model_id.starts_with("mlx-vlm-ext:") {
-        Some("mlx-vlm")
-    } else if model_id.starts_with("mlx:") || model_id.starts_with("mlx-ext:") {
-        Some("mlx-lm")
-    } else if model_id.starts_with("vllm:") {
-        Some("vllm")
-    } else if model_id.starts_with("whisper:") {
-        Some(crate::whisper::ENGINE)
-    } else if model_id.starts_with("whisperkit:") {
-        Some(crate::whisperkit::ENGINE)
-    } else if model_id.starts_with("streaming-asr:") {
-        Some("streaming-asr")
-    } else if model_id.starts_with("sdcpp-image:") || model_id.starts_with("sdcpp-video:") {
-        Some(crate::sdcpp::ENGINE)
-    } else if model_id.starts_with("personaplex:") {
-        Some(crate::voice::ENGINE)
-    } else {
-        None
-    }
+    crate::engine_registry::builtin_for_model(model_id)
 }
 
 /// Engines that can stand in for each other when the preferred one is gone.

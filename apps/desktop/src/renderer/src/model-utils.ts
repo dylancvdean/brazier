@@ -60,6 +60,7 @@ export function engineBadgeClass(engine: string): string {
 }
 
 export function isChatModel(model: LocalModel | undefined): boolean {
+  if (model?.operations) return model.operations.includes('chat')
   const engine = modelEngine(model)
   return (
     engine !== 'whisper.cpp' &&
@@ -92,14 +93,17 @@ export function seededChatModel(
 }
 
 export function isImageGenModel(model: LocalModel | undefined): boolean {
+  if (model?.operations) return model.operations.includes('image')
   return Boolean(model?.id.startsWith('sdcpp-image:'))
 }
 
 export function isVideoGenModel(model: LocalModel | undefined): boolean {
+  if (model?.operations) return model.operations.includes('video')
   return Boolean(model?.id.startsWith('sdcpp-video:'))
 }
 
 export function isVoiceModel(model: LocalModel | undefined): boolean {
+  if (model?.operations) return model.operations.includes('realtime-voice')
   return Boolean(model?.id.startsWith('personaplex:'))
 }
 

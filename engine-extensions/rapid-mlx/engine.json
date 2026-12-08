@@ -1,0 +1,291 @@
+{
+  "manifest_version": 1,
+  "id": "brazier.rapid-mlx",
+  "publisher": "brazier",
+  "display_name": "Rapid-MLX",
+  "version": "1.1.5",
+  "homepage": "https://github.com/raullenchai/Rapid-MLX",
+  "license": "Apache-2.0",
+  "platforms": [
+    {
+      "os": "macos",
+      "arch": "aarch64",
+      "accelerators": [
+        "metal"
+      ]
+    }
+  ],
+  "kinds": [
+    "chat"
+  ],
+  "install": {
+    "method": "external",
+    "source_revision": "6a2578b6b7daa064c02051699fa9df634b3e9f32"
+  },
+  "protocol": {
+    "type": "openai-chat",
+    "model_alias": "default"
+  },
+  "launch": {
+    "argv": [
+      "{executable}",
+      "serve",
+      "{model_path}",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "{port}"
+    ],
+    "env": {
+      "HF_HUB_OFFLINE": "1"
+    },
+    "health": {
+      "path": "/health/ready",
+      "ready_timeout_secs": 900
+    }
+  },
+  "capabilities": {
+    "input_modalities": [
+      "text"
+    ],
+    "output_modalities": [
+      "text"
+    ],
+    "streaming": true,
+    "reasoning": false,
+    "tools": false
+  },
+  "models": {
+    "catalog": [
+      {
+        "id": "qwen4-35b-a3b",
+        "label": "Qwen4-35B-A3B \u00b7 native MTP",
+        "entrypoint": "base",
+        "sources": {
+          "base": {
+            "repo": "rapid-mlx/Qwen4-35B-A3B-4bit-MTP",
+            "revision": "78bde02ce951cb2336663e10c2ab14ad0f5ee903",
+            "artifacts": {
+              "chat_template.jinja": {
+                "size": 11897,
+                "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+              },
+              "config.json": {
+                "size": 5922,
+                "sha256": "c89b82d2aefa5dad00a285ae6bd899a870baa72bea30d196529776462489525a"
+              },
+              "generation_config.json": {
+                "size": 201,
+                "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+              },
+              "merges.txt": {
+                "size": 3600846,
+                "sha256": "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd"
+              },
+              "model-00001-of-00007.safetensors": {
+                "size": 4840536296,
+                "sha256": "5e92b2bce2d6d16b1109e88368a5a9719742e28a30ff00ebe3d8fa8715ffaa46"
+              },
+              "model-00002-of-00007.safetensors": {
+                "size": 5040107375,
+                "sha256": "6394247eb54b945dd0d29cd29fc77a26573575d419c73c8b8075d63b89e89cbd"
+              },
+              "model-00003-of-00007.safetensors": {
+                "size": 5309039490,
+                "sha256": "677267e5808516df50aacf7ea9b388156901aac6b70c77a781708c6fe4c421bd"
+              },
+              "model-00004-of-00007.safetensors": {
+                "size": 5269865294,
+                "sha256": "cab1e494c925968c31be7502034576f4046c26e71fc23ee6f59a40063317c229"
+              },
+              "model-00005-of-00007.safetensors": {
+                "size": 5266925558,
+                "sha256": "cce33105d02b5ce64e8d4d45ddda0e90c760be25c1c683255510d903691ba8c2"
+              },
+              "model-00006-of-00007.safetensors": {
+                "size": 5249237216,
+                "sha256": "b5d7e2e6108abaa40c663dda2b61ea10a34e82e9e82387db1c611dddbe5213cd"
+              },
+              "model-00007-of-00007.safetensors": {
+                "size": 286064946,
+                "sha256": "e67148039afee90972be78f4b73f0adcdbfc5d78d30561e8c5d018380d0ce8f9"
+              },
+              "model-mtp.safetensors": {
+                "size": 483300051,
+                "sha256": "9ad5fe9dfdabb898063b42a5076bfc6a0ca4cb4552fb1c7e4d067c151a01d22b"
+              },
+              "model.safetensors.index.json": {
+                "size": 217792,
+                "sha256": "365fa736a77e728e80e9c266e49cbeaecca8d0c8f05c5f8dc8bac30a2ad479f3"
+              },
+              "tokenizer.json": {
+                "size": 13305274,
+                "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+              },
+              "tokenizer_config.json": {
+                "size": 8645,
+                "sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+              },
+              "vocab.json": {
+                "size": 6970804,
+                "sha256": "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
+              }
+            }
+          }
+        },
+        "files": [
+          "base:chat_template.jinja",
+          "base:config.json",
+          "base:generation_config.json",
+          "base:merges.txt",
+          "base:model.safetensors.index.json",
+          "base:tokenizer.json",
+          "base:tokenizer_config.json",
+          "base:vocab.json"
+        ],
+        "groups": [
+          {
+            "id": "quant",
+            "label": "Weights",
+            "min": 1,
+            "max": 1,
+            "options": [
+              {
+                "id": "4bit",
+                "label": "4-bit",
+                "files": [
+                  "base:model-00001-of-00007.safetensors",
+                  "base:model-00002-of-00007.safetensors",
+                  "base:model-00003-of-00007.safetensors",
+                  "base:model-00004-of-00007.safetensors",
+                  "base:model-00005-of-00007.safetensors",
+                  "base:model-00006-of-00007.safetensors",
+                  "base:model-00007-of-00007.safetensors",
+                  "base:model-mtp.safetensors"
+                ]
+              }
+            ]
+          }
+        ],
+        "presets": [
+          {
+            "label": "Qwen4-35B-A3B \u00b7 native MTP 4-bit",
+            "min_unified_gib": 48,
+            "choices": {
+              "quant": [
+                "4bit"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "qwen3-06b",
+        "label": "Qwen3-0.6B",
+        "entrypoint": "base",
+        "sources": {
+          "base": {
+            "repo": "mlx-community/Qwen3-0.6B-4bit",
+            "revision": "73e3e38d981303bc594367cd910ea6eb48349da8",
+            "artifacts": {
+              "added_tokens.json": {
+                "size": 707,
+                "sha256": "c0284b582e14987fbd3d5a2cb2bd139084371ed9acbae488829a1c900833c680"
+              },
+              "config.json": {
+                "size": 937,
+                "sha256": "15d3ac26c043ae477273ed5802ee0f0b33bb14f18c9d3dd70910c02d906e3f1f"
+              },
+              "merges.txt": {
+                "size": 1671853,
+                "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+              },
+              "model.safetensors": {
+                "size": 335450584,
+                "sha256": "392e8d466d56100ada00eb82031fb854297fc9e389b7d303eba3af114e87bce2"
+              },
+              "model.safetensors.index.json": {
+                "size": 49731,
+                "sha256": "7b294141456f6904936db03c00bca50fb5f6198f652fe8483f9cd2a1018accfb"
+              },
+              "special_tokens_map.json": {
+                "size": 613,
+                "sha256": "76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd"
+              },
+              "tokenizer.json": {
+                "size": 11422654,
+                "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+              },
+              "tokenizer_config.json": {
+                "size": 9706,
+                "sha256": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"
+              },
+              "vocab.json": {
+                "size": 2776833,
+                "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+              }
+            }
+          }
+        },
+        "files": [
+          "base:added_tokens.json",
+          "base:config.json",
+          "base:merges.txt",
+          "base:model.safetensors.index.json",
+          "base:special_tokens_map.json",
+          "base:tokenizer.json",
+          "base:tokenizer_config.json",
+          "base:vocab.json"
+        ],
+        "groups": [
+          {
+            "id": "quant",
+            "label": "Weights",
+            "min": 1,
+            "max": 1,
+            "options": [
+              {
+                "id": "4bit",
+                "label": "4-bit",
+                "files": [
+                  "base:model.safetensors"
+                ]
+              }
+            ]
+          }
+        ],
+        "presets": [
+          {
+            "label": "Qwen3-0.6B 4-bit",
+            "min_unified_gib": 8,
+            "choices": {
+              "quant": [
+                "4bit"
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "settings": {
+    "engine": {
+      "type": "object",
+      "properties": {
+        "ssd_offload": {
+          "title": "Keep embedding tables on SSD",
+          "description": "Rapid-MLX Qwen4 SSD mode for supported Mac configurations.",
+          "type": "boolean",
+          "default": false,
+          "arg": [
+            "--ssd-offload"
+          ]
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "properties": {}
+    }
+  }
+}

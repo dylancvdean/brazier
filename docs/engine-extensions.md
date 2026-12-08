@@ -1,20 +1,30 @@
 # Third-party engines
 
-Status: plan. Building it starts after the native macOS app lands.
+The built-in registry and external OpenAI chat and embeddings adapters are implemented. Manage
+can register Strata and Rapid-MLX, select pinned catalog weights and stream chat
+through the daemon. External installs use existing executables on the host. The local-binary installer
+copies digest-pinned executables into managed storage and supports offline rollback.
+The signed index reader is available for release builds. The default catalog
+contains the bundled recipes until a feed and release key are provisioned.
+The 16 GiB M1 smoke run used Rapid-MLX with Qwen3-0.6B and verified chat after
+restart with zero model bytes to fetch. Qualification for the Qwen4 MTP path
+and Strata SSD expert reads is pending on the larger hosts. See the
+[authoring and qualification guide](engines.md) for the implemented interface.
 
 Model-specific, heavily tuned inference engines appear faster than Brazier can
 ship them. This plan lets anyone package an engine so that `brazierd` can
 install, launch, supervise, and route to it like a built-in. Brazier does not
 have to ship or review the engine's code.
 
-## Where engines live today
+## Built-in runtime baseline
 
-Each engine is wired into the runtime by hand:
+Built-ins have dedicated implementations in the runtime:
 
-- `runtimes::engine_for_model_id` maps model-id prefixes (`gguf:`, `mlx:`,
+- `engine_registry.rs` maps model-id prefixes (`gguf:`, `mlx:`,
   `vllm:`, `whisper:`, `sdcpp-image:`, …) to engine ids.
 - `Runtime` in `engine.rs` activates, deactivates, and resets engines through
-  `match` arms on those ids, about fifty engine-specific branches in total.
+  engine-specific state. Inventory activation and deactivation resolve the
+  registered runtime slot. Inference and residency still use dedicated backends.
 - `RuntimeSettings` has a field for each engine (`vllm_python`, `mlx_lm_python`,
   `whisper_binary`, `streaming_asr_python`, …), and each one needs its own UI in
   every client.
@@ -562,6 +572,29 @@ that omit operation metadata. Cover extension ids in each relevant picker.
 | 3. Index | Signed index, submission review, Browse, Install in Brazier links, qualification display and updates | Listed compatible recipes install with one confirmation. Tampered artifacts are refused. A real qualification report identifies the tested configuration. Test the install button on cold start, with Brazier running, already installed, and with no handler |
 | 4. Remaining operations | Complete BEP SDKs, HTTP image/audio adapters, embeddings, image, video, speech, transcription and streaming transcription contracts and authoring guides | Each enabled operation passes a real model test through its normal consumer, including cancellation and the expected output type |
 | 5. Built-ins | Move suitable built-ins and settings to manifests incrementally | Existing tools, model ids, saved settings and workflows continue to work |
+
+### Implementation sequence for the first two recipes
+
+Deliver phase 1 through the normal Downloads and chat flows. Both recipes
+exercise the same chat operation. A second operation in phase 2 needs its own
+request and result contract and a real consumer test.
+
+| Change | Integration point | Acceptance check |
+|---|---|---|
+| Built-in registry | Keep the public `runtimes::engine_for_model_id` entry point. Look up the inventory slot separately from the model namespace so WhisperKit and PersonaPlex MLX keep their existing activation behavior. | Existing bindings resolve, including external library ids. Unknown engines cannot activate a slot. Remote models still resolve through their connection. |
+| Manifest and install plan | Add versioned manifest types and validation to the runtime. Use the same validator in the CLI and daemon. Resolve a local recipe on the inference host, using the existing build-plan machinery for source steps. | A fixture produces a reviewable plan. Changing an artifact, variant, launch argument or requested credential invalidates approval. If another install changes the current version after review, the stale plan requires fresh approval. |
+| Model selection and download | Add the installed recipe catalog and plan endpoints, then a recipe job in `download_queue.rs`. Persist the resolved selection before fetching. Expose a model descriptor once the complete bundle verifies. | Restart during a multi-file download, finish it, and select another quant sharing a component. Assert the exact files and transferred bytes for each job. |
+| Chat adapter | Resolve an installed `ext:` id in `Runtime::resolve_model`. Pass its verified bundle and effective settings to a supervised process and feed the existing chat stream and residency paths. | Drive a deterministic worker through the public chat endpoint. Exercise load, streamed content, cancellation, process exit, restart and idle unload. Unknown recipe ids fail before spawn. |
+| Client path | In Electron and native macOS, render the selected recipe's options, reviewed download plan and descriptor-backed chat choice. | On an empty library, install a local recipe, choose a preset, download, select the resulting model and chat. Connect an older client and exercise an existing built-in model. |
+| Hardware qualification | Record the upstream executable and weights, immutable revisions, launch arguments, host and measured results for each candidate. Use the phase 1 criteria above on its declared host. | Attach a reproducible report per recipe. Keep either recipe pending if its specialized execution path cannot be observed. |
+
+Select candidate engines before committing to a wire adapter. For each, record
+how to invoke the pinned executable outside Brazier, how to establish readiness,
+how to stop a request and what evidence identifies the specialized code path.
+Use an existing compatible chat endpoint where available. If a candidate needs
+a wrapper, include it in the reviewed install and run the same lifecycle tests
+against the wrapper and its child process. The pinned recipes are [Strata](../engine-extensions/strata/engine.json) and
+[Rapid-MLX](../engine-extensions/rapid-mlx/engine.json).
 
 ## Not planned
 

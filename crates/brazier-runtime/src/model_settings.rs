@@ -104,6 +104,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TextProfile {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub engine_options: BTreeMap<String, crate::extensions::settings::Values>,
     // --- llama-server launch ---
     pub context_size: Option<u32>,
     pub batch_size: Option<u32>,
@@ -774,6 +776,22 @@ pub async fn set_profile(
 ) -> anyhow::Result<ModelSettingsStore> {
     anyhow::ensure!(!model_id.is_empty(), "a model id is required");
     profile.validate(model_id)?;
+    if let Some(text) = profile.as_text()
+        && !text.engine_options.is_empty()
+    {
+        let (package, _) = crate::extensions::resolve(data_dir, model_id)?;
+        let id = &package.request.manifest.id;
+        anyhow::ensure!(
+            text.engine_options.len() == 1 && text.engine_options.contains_key(id),
+            "model options must belong to the selected engine"
+        );
+        package
+            .request
+            .manifest
+            .settings
+            .model
+            .values(&text.engine_options[id])?;
+    }
     let mut store = load(data_dir);
     if profile.is_empty() {
         store.models.remove(model_id);
