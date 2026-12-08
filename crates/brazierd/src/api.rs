@@ -4155,8 +4155,10 @@ struct McpServerUpsert {
     command: String,
     #[serde(default)]
     args: Vec<String>,
+    /// Omitted on update keeps the saved variables; the server list never
+    /// returns their values for a client to send back.
     #[serde(default)]
-    env: std::collections::HashMap<String, String>,
+    env: Option<std::collections::HashMap<String, String>>,
     #[serde(default = "default_true")]
     enabled: bool,
 }
@@ -4185,7 +4187,7 @@ async fn create_mcp_server(
         name: request.name,
         command: request.command,
         args: request.args,
-        env: request.env,
+        env: request.env.unwrap_or_default(),
         enabled: request.enabled,
         tools: Vec::new(),
     });
@@ -4210,7 +4212,9 @@ async fn update_mcp_server(
     server.name = request.name;
     server.command = request.command;
     server.args = request.args;
-    server.env = request.env;
+    if let Some(env) = request.env {
+        server.env = env;
+    }
     server.enabled = request.enabled;
     mcp::save(&state.data_dir, &config)
         .await
@@ -12295,6 +12299,56 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn editing_an_mcp_server_without_env_keeps_its_saved_variables() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let server = |env: Option<Value>| {
+            let mut body = json!({
+                "id": "demo",
+                "name": "Demo",
+                "command": "demo-server",
+                "enabled": false,
+            });
+            if let Some(env) = env {
+                body["env"] = env;
+            }
+            body
+        };
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            "/api/v1/mcp/servers",
+            server(Some(json!({ "TOKEN": "secret" }))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = json_request(&app, "PUT", "/api/v1/mcp/servers/demo", server(None)).await;
+        assert_eq!(status, StatusCode::OK);
+        let saved = mcp::load(dir.path());
+        assert_eq!(
+            saved
+                .find("demo")
+                .unwrap()
+                .env
+                .get("TOKEN")
+                .map(String::as_str),
+            Some("secret")
+        );
+
+        let (status, _) = json_request(
+            &app,
+            "PUT",
+            "/api/v1/mcp/servers/demo",
+            server(Some(json!({}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(mcp::load(dir.path()).find("demo").unwrap().env.is_empty());
     }
 
     #[tokio::test]
