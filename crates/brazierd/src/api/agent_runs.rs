@@ -1,4 +1,6 @@
 use brazier_storage::agent_run_store::{AgentRunRecord, RunUpdate};
+use futures::future::join_all;
+use std::sync::Mutex as SummaryMutex;
 use tokio::sync::{Mutex, Notify, watch};
 
 use super::*;
@@ -339,7 +341,7 @@ fn launch(
             state: &state,
             auth,
             run,
-            summary: RunSummary::default(),
+            summary: SummaryMutex::default(),
             live_text: String::new(),
             live_reasoning: String::new(),
         };
@@ -354,7 +356,7 @@ fn launch(
                 "completed",
                 "run-completed",
                 None,
-                json!({ "summary": std::mem::take(&mut runner.summary).finish() }),
+                json!({ "summary": std::mem::take(runner.summary.get_mut().expect("run summary lock")).finish() }),
                 message,
             ),
             Some(Err(error)) => {
@@ -433,7 +435,7 @@ struct Runner<'a> {
     state: &'a AppState,
     auth: AuthContext,
     run: AgentRunRecord,
-    summary: RunSummary,
+    summary: SummaryMutex<RunSummary>,
     live_text: String,
     live_reasoning: String,
 }
@@ -445,6 +447,20 @@ struct Call {
     arguments: Value,
     #[serde(skip_serializing)]
     invalid: bool,
+}
+
+struct StartedTool {
+    request: ToolExecRequest,
+    response: ApiResult<ToolExecResponse>,
+    fields: Value,
+}
+
+fn concurrent_tool(call: &Call, catalog: &[&Value]) -> bool {
+    catalog.iter().any(|entry| {
+        entry["name"] == call.name
+            && entry["default_environment"] != "host"
+            && matches!(entry["risk"].as_str(), Some("safe" | "read"))
+    })
 }
 
 impl Call {
@@ -585,7 +601,9 @@ impl Runner<'_> {
                 .filter(|message| message.role == "user")
                 .filter_map(|message| message.payload["text"].as_str())
                 .collect();
-            if let Some(input) = review::input(&instructions, approval, None) {
+            if let Some(input) =
+                review::input(&instructions, approval, call.arguments["reason"].as_str())
+            {
                 self.review_event(
                     call,
                     approval,
@@ -706,13 +724,16 @@ impl Runner<'_> {
     }
 
     async fn emit(
-        &mut self,
+        &self,
         kind: &str,
         fields: Value,
         message: Option<&AppendAgentMessage>,
         update: RunUpdate<'_>,
     ) -> ApiResult<()> {
-        self.summary.observe(kind, &fields);
+        self.summary
+            .lock()
+            .expect("run summary lock")
+            .observe(kind, &fields);
         self.state
             .db
             .append_agent_run_event(&self.run, kind, fields, message, update)
@@ -722,7 +743,7 @@ impl Runner<'_> {
         Ok(())
     }
 
-    async fn emit_event(&mut self, kind: &str, fields: Value) -> ApiResult<()> {
+    async fn emit_event(&self, kind: &str, fields: Value) -> ApiResult<()> {
         self.emit(kind, fields, None, RunUpdate::Event).await
     }
 
@@ -755,6 +776,8 @@ impl Runner<'_> {
                 for event in events {
                     after = event["sequence"].as_i64().expect("durable event sequence");
                     self.summary
+                        .get_mut()
+                        .expect("run summary lock")
                         .observe(event["type"].as_str().expect("durable event type"), &event);
                 }
             }
@@ -769,6 +792,7 @@ impl Runner<'_> {
             .text(&self.run.model)
             .and_then(|profile| profile.context_size)
             .unwrap_or(8192);
+        let parallel = agent_harness::parallel_tools(&self.run.model);
         'turn: loop {
             self.auth = current_auth(self.state, &self.auth).await?;
             require_inference(&self.auth)?;
@@ -956,22 +980,49 @@ impl Runner<'_> {
                 .await?;
             rounds += 1;
             let mut halt = false;
-            for call in calls {
-                let (output, error) = match guard.before(&call.name, &call.arguments) {
-                    _ if halt => ("Tool skipped after repeated calls.".to_owned(), true),
-                    LoopDecision::Skip => ("[harness notice: Repeated identical call blocked. Change strategy or explain the blocker.]".to_owned(), true),
-                    LoopDecision::Halt => {
-                        halt = true;
-                        ("[harness notice: Stopped after the model repeated a blocked tool call.]".to_owned(), true)
+            let executable = if parallel { calls.len() } else { 1 };
+            for wave in agent_harness::tool_waves(&calls[..executable], |call| {
+                concurrent_tool(call, &prepared_tools)
+            }) {
+                let checks = wave.iter().map(|call| {
+                    let notice = if halt {
+                        Some("Tool skipped after repeated calls.")
+                    } else {
+                        match guard.before(&call.name, &call.arguments) {
+                            LoopDecision::Skip => Some("[harness notice: Repeated identical call blocked. Change strategy or explain the blocker.]"),
+                            LoopDecision::Halt => {
+                                halt = true;
+                                Some("[harness notice: Stopped after the model repeated a blocked tool call.]")
+                            }
+                            LoopDecision::Allow => None,
+                        }
+                    };
+                    (call, notice)
+                }).collect::<Vec<_>>();
+                let mut results = Vec::with_capacity(wave.len());
+                for group in checks.chunks(4) {
+                    let mut batch = Vec::with_capacity(group.len());
+                    for &(call, notice) in group {
+                        batch.push(self.start_tool(call, &prepared_tools, notice));
                     }
-                    LoopDecision::Allow => {
-                        let (output, error) = self.tool(&call, &prepared_tools).await?;
-                        (guard.after(&call.name, &call.arguments, error, &output), error)
-                    }
-                };
-                self.commit("tool", json!({
-                    "role": "tool", "tool": call.name, "toolCallId": call.id, "output": output, "isError": error,
-                }), RunUpdate::Event).await?;
+                    results.extend(join_all(batch).await);
+                }
+                for (call, result) in wave.iter().zip(results) {
+                    let (output, error) = match result? {
+                        Ok(started) => {
+                            let (output, error) = self.finish_tool(call, started).await?;
+                            (
+                                guard.after(&call.name, &call.arguments, error, &output),
+                                error,
+                            )
+                        }
+                        Err(result) => result,
+                    };
+                    self.commit_tool(call, &output, error).await?;
+                }
+            }
+            for call in &calls[executable..] {
+                self.commit_tool(call, "This model is limited to one tool per turn. Reissue the call in the next turn if it is still needed.", true).await?;
             }
             if halt {
                 return Ok(None);
@@ -983,15 +1034,37 @@ impl Runner<'_> {
         }
     }
 
-    async fn tool(&mut self, call: &Call, catalog: &[&Value]) -> ApiResult<(String, bool)> {
+    async fn commit_tool(&mut self, call: &Call, output: &str, error: bool) -> ApiResult<()> {
+        self.commit(
+            "tool",
+            json!({
+                "role":"tool","tool":call.name,"toolCallId":call.id,"output":output,"isError":error,
+            }),
+            RunUpdate::Event,
+        )
+        .await
+    }
+
+    async fn start_tool(
+        &self,
+        call: &Call,
+        catalog: &[&Value],
+        notice: Option<&str>,
+    ) -> ApiResult<Result<StartedTool, (String, bool)>> {
+        if let Some(notice) = notice {
+            return Ok(Err((notice.to_owned(), true)));
+        }
         let Some(definition) = catalog.iter().find(|entry| entry["name"] == call.name) else {
-            return Ok((
+            return Ok(Err((
                 format!("Tool `{}` was not offered for this turn.", call.name),
                 true,
-            ));
+            )));
         };
         if call.invalid {
-            return Ok(("Tool arguments must be a valid JSON object.".into(), true));
+            return Ok(Err((
+                "Tool arguments must be a valid JSON object.".into(),
+                true,
+            )));
         }
         let auth = current_auth(self.state, &self.auth).await?;
         let environment = if definition["default_environment"] == "host" {
@@ -999,25 +1072,46 @@ impl Runner<'_> {
         } else {
             AgentEnvironment::Sandbox
         };
-        let mut request = ToolExecRequest {
+        let request = ToolExecRequest {
             session_id: self.run.session_id.clone(),
             run_id: Some(self.run.id.clone()),
             tool_call_id: Some(call.id.clone()),
             tool: call.name.clone(),
             arguments: call.arguments.clone(),
             environment: Some(environment),
-            reason: None,
+            reason: call.arguments["reason"].as_str().map(str::to_owned),
             approval_id: None,
         };
         let mut fields = json!({ "toolCallId":call.id, "tool":call.name, "args":call.arguments, "environment":environment });
         let mut proposed = fields.clone();
         proposed["risk"] = definition["risk"].clone();
         self.emit_event("tool-call-proposed", proposed).await?;
-        let session = match authorize_agent_tool(self.state, &auth, &request).await {
-            Ok(session) => session,
-            Err(error) => return self.tool_failure(fields, error.message, true).await,
+        let response = match authorize_agent_tool(self.state, &auth, &request).await {
+            Ok(session) => self.exec_tool(&session, &request, &mut fields).await,
+            Err(error) => {
+                return self
+                    .tool_failure(fields, error.message, true)
+                    .await
+                    .map(Err);
+            }
         };
-        let mut response = self.exec_tool(&session, &request, &mut fields).await;
+        Ok(Ok(StartedTool {
+            request,
+            response,
+            fields,
+        }))
+    }
+
+    async fn finish_tool(
+        &mut self,
+        call: &Call,
+        started: StartedTool,
+    ) -> ApiResult<(String, bool)> {
+        let StartedTool {
+            mut request,
+            mut response,
+            mut fields,
+        } = started;
         if let Ok(held) = &response
             && let Some(approval) = &held.approval
         {
@@ -1105,7 +1199,7 @@ impl Runner<'_> {
     }
 
     async fn tool_failure(
-        &mut self,
+        &self,
         mut fields: Value,
         error: String,
         denied: bool,
@@ -1123,7 +1217,7 @@ impl Runner<'_> {
     }
 
     async fn exec_tool(
-        &mut self,
+        &self,
         session: &AgentSessionRecord,
         request: &ToolExecRequest,
         fields: &mut Value,

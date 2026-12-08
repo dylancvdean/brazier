@@ -9,6 +9,87 @@ pub(crate) mod compaction;
 pub(crate) mod review;
 pub(crate) mod stream;
 
+pub(crate) fn parallel_tools(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    [
+        "gpt-oss",
+        "gpt_oss",
+        "gptoss",
+        "qwen3",
+        "qwen2.5",
+        "qwq",
+        "devstral",
+        "glm-4",
+        "kimi",
+        "deepseek-v3",
+        "deepseek-r1",
+        "mistral-large",
+        "mistral-small",
+        "ministral",
+        "codestral",
+        "gemma-3",
+        "gemma-4",
+        "gemma4",
+        "bonsai",
+        "llama-3.1",
+        "llama-3.3",
+        "llama-4",
+        "minimax",
+        "nemotron",
+        "phi-4",
+        "smollm3",
+        "claude-",
+        "gpt-4",
+        "gpt-5",
+        "o1",
+        "o3",
+        "o4",
+        "gemini-",
+        "grok-",
+    ]
+    .into_iter()
+    .any(|family| model.contains(family))
+}
+
+pub(crate) fn tool_waves<T>(mut calls: &[T], concurrent: impl Fn(&T) -> bool) -> Vec<&[T]> {
+    let mut waves = Vec::new();
+    while !calls.is_empty() {
+        let end = calls
+            .iter()
+            .take_while(|call| concurrent(call))
+            .count()
+            .max(1);
+        let (wave, remaining) = calls.split_at(end);
+        waves.push(wave);
+        calls = remaining;
+    }
+    waves
+}
+
+#[cfg(test)]
+#[test]
+fn parallel_tools_are_bounded_by_model_capability_and_effect_barriers() {
+    assert!(parallel_tools("remote/lab/Qwen3-32b"));
+    assert!(!parallel_tools("gguf:tiny-llama"));
+    let calls = ["read", "safe", "write", "read", "unknown", "read", "read"];
+    let waves = tool_waves(&calls, |call| matches!(*call, "safe" | "read"));
+    assert_eq!(
+        waves,
+        [
+            &calls[0..2],
+            &calls[2..3],
+            &calls[3..4],
+            &calls[4..5],
+            &calls[5..7]
+        ]
+    );
+    assert!(
+        tool_waves(&calls, |_| false)
+            .iter()
+            .all(|wave| wave.len() == 1)
+    );
+}
+
 #[derive(Default)]
 pub(crate) struct LoopGuard {
     outcomes: HashMap<(String, bool, u64), u32>,

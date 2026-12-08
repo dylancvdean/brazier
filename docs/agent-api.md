@@ -104,6 +104,11 @@ unclear or failed review all fall back to a human decision.
 
 ## Stream and state
 
+Models known to handle multiple calls can run consecutive safe/read tools
+concurrently. Other actions run one at a time. Tool messages are committed in
+model call order, and any held actions are presented one at a time. Models
+without that capability execute at most one call per turn.
+
 The SSE `event` field equals JSON `type`. Each event has `sessionId`, `runId`,
 `timestamp` (UTC), and `sequence` (integer starting at 1, equal to SSE `id`).
 For example:
