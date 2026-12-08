@@ -19,7 +19,7 @@ import {
   generateVideo,
   listSdcppBundles,
   saveBlobToDisk,
-  uploadAttachmentBlob,
+  uploadGenerationReference,
   type DiffusionProfile,
   type GenerateBlobResult,
   type HardwareInfo,
@@ -38,6 +38,7 @@ import type { GenerateHistoryEntry } from './GenerateHistorySidebar'
 import type { ManageSection } from './ManagePanel'
 import { useBlobUrls } from '../useBlobUrls'
 import { errorText } from '../errorText'
+import { GenerationDraft } from './generationDraft'
 
 type Modality = 'image' | 'video'
 
@@ -56,6 +57,7 @@ type Props = {
   onError: (message: string | null) => void
   history: GenerateHistoryEntry[]
   activeHistoryId: string | null
+  draftVersion: number
   /** Returns false when the result belongs to a profile no longer on screen. */
   onGenerated: (entry: GenerateHistoryEntry) => boolean
 }
@@ -217,11 +219,10 @@ export function GenerateMode(props: Props): React.JSX.Element {
   const [refAudios, setRefAudios] = useState<StoredBlob[]>([])
   const [uploadingCount, setUploadingCount] = useState(0)
   const uploading = uploadingCount > 0
-  const selectedRef = useRef(props.modelId)
-  selectedRef.current = props.modelId
   const seedLockedRef = useRef(seedLocked)
   seedLockedRef.current = seedLocked
   const lastGeneratedHistoryIdRef = useRef<string | null>(null)
+  const draftRef = useRef<GenerationDraft<StoredBlob> | null>(null)
 
   const { urls, failed } = useBlobUrls(results.map((result) => result.blob.sha256))
 
@@ -261,28 +262,52 @@ export function GenerateMode(props: Props): React.JSX.Element {
   const resolutionPresets =
     modality === 'video' ? VIDEO_RESOLUTION_PRESETS : IMAGE_RESOLUTION_PRESETS
 
-  // Conditioning inputs belong to the previous model; clear them on change.
-  useEffect(() => {
+  function clearReferences(): void {
+    draftRef.current?.discard()
+    draftRef.current = new GenerationDraft()
     setInitImage(null)
     setEndImage(null)
     setRefImages([])
     setRefVideos([])
     setRefAudios([])
-  }, [selected])
+  }
+
+  useEffect(() => {
+    clearReferences()
+    const discard = (): void => draftRef.current?.discard()
+    window.addEventListener('pagehide', discard)
+    return () => {
+      window.removeEventListener('pagehide', discard)
+      discard()
+    }
+  }, [selected, modality, props.draftVersion])
+
+  useEffect(() => {
+    if (!uploading) {
+      draftRef.current?.retain([
+        ...(initImage ? [initImage] : []),
+        ...(endImage ? [endImage] : []),
+        ...refImages,
+        ...refVideos.flatMap(({ blob, soundtrack }) => soundtrack ? [blob, soundtrack] : [blob]),
+        ...refAudios
+      ])
+    }
+  }, [initImage, endImage, refImages, refVideos, refAudios, uploading])
 
   async function uploadFile(
     file: File,
     onUploaded: (blob: StoredBlob) => void
   ): Promise<void> {
-    const modelAtStart = selectedRef.current
+    const draft = draftRef.current
+    if (!draft) return
     setUploadingCount((count) => count + 1)
     try {
-      const uploaded = await uploadAttachmentBlob(file)
-      if (selectedRef.current === modelAtStart) {
-        onUploaded(uploaded)
+      const uploaded = await uploadGenerationReference(file)
+      if (draft.attach(uploaded)) {
+        onUploaded(uploaded.blob)
       }
     } catch (cause) {
-      if (selectedRef.current === modelAtStart) {
+      if (draftRef.current === draft) {
         props.onError(errorText(cause))
       }
     } finally {
@@ -325,14 +350,13 @@ export function GenerateMode(props: Props): React.JSX.Element {
   }
 
   function attachSoundtrack(entry: { blob: StoredBlob; soundtrack: StoredBlob | null }): void {
-    const targetSha = entry.blob.sha256
     pickFiles(refAudioInput.current, ['audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/flac'], (files) => {
       const first = files[0]
       if (!first) return
       void uploadFile(first, (blob) => {
         setRefVideos((latest) =>
           latest.map((candidate) =>
-            candidate.blob.sha256 === targetSha ? { ...candidate, soundtrack: blob } : candidate
+            candidate.blob === entry.blob ? { ...candidate, soundtrack: blob } : candidate
           )
         )
       })
@@ -352,6 +376,7 @@ export function GenerateMode(props: Props): React.JSX.Element {
     }
     const entry = props.history.find((candidate) => candidate.id === props.activeHistoryId)
     if (!entry) return
+    clearReferences()
     setPrompt(entry.prompt)
     setNegative(entry.negativePrompt)
     setResults([entry.result])

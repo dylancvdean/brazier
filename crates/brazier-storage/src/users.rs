@@ -241,7 +241,8 @@ impl Database {
         .fetch_all(&mut *tx)
         .await?;
         let owned_blobs: Vec<String> =
-            sqlx::query_scalar("SELECT sha256 FROM attachment_owners WHERE user_id = ?")
+            sqlx::query_scalar("SELECT sha256 FROM attachment_owners WHERE user_id = ?1
+                UNION SELECT sha256 FROM attachment_draft_leases WHERE user_id = ?1 AND preserve = 0")
                 .bind(id)
                 .fetch_all(&mut *tx)
                 .await?;
@@ -255,6 +256,7 @@ impl Database {
             "DELETE FROM agent_sessions WHERE user_id = ?",
             "DELETE FROM agent_workspaces WHERE user_id = ?",
             "DELETE FROM attachment_owners WHERE user_id = ?",
+            "DELETE FROM attachment_draft_leases WHERE user_id = ?",
             "DELETE FROM user_preferences WHERE user_id = ?",
             "DELETE FROM users WHERE id = ?",
         ] {
@@ -264,6 +266,7 @@ impl Database {
         for sha256 in owned_blobs {
             let still_used: i64 = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM attachment_owners WHERE sha256 = ?1) \
+                    OR EXISTS(SELECT 1 FROM attachment_draft_leases WHERE sha256 = ?1) \
                     OR EXISTS(SELECT 1 FROM message_attachments WHERE sha256 = ?1)",
             )
             .bind(&sha256)
@@ -290,6 +293,7 @@ impl Database {
         let sha256 = &sha256.to_ascii_lowercase();
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM attachment_owners WHERE sha256 = ?1) \
+                OR EXISTS(SELECT 1 FROM attachment_draft_leases WHERE sha256 = ?1) \
                 OR EXISTS(SELECT 1 FROM message_attachments WHERE sha256 = ?1)",
         )
         .bind(sha256)
@@ -319,6 +323,15 @@ impl Database {
     /// tool's output, known only to the turn that produced it) becomes the
     /// first user's to name it. A blob another user holds is refused.
     pub(crate) async fn claim_blob(&self, user_id: &str, sha256: &str) -> anyhow::Result<bool> {
+        self.access_blob(user_id, sha256, true).await
+    }
+
+    async fn access_blob(
+        &self,
+        user_id: &str,
+        sha256: &str,
+        permanent: bool,
+    ) -> anyhow::Result<bool> {
         blob_store::validate_sha256(sha256)?;
         let sha256 = &sha256.to_ascii_lowercase();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -330,7 +343,17 @@ impl Database {
         if owners.iter().any(|owner| owner == user_id) {
             return Ok(true);
         }
-        if !owners.is_empty() {
+        let leases: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT user_id FROM attachment_draft_leases WHERE sha256 = ?",
+        )
+        .bind(sha256)
+        .fetch_all(&mut *tx)
+        .await?;
+        if leases.iter().any(|owner| owner == user_id) {
+            if !permanent {
+                return Ok(true);
+            }
+        } else if !owners.is_empty() || !leases.is_empty() {
             return Ok(false);
         }
         sqlx::query("INSERT INTO attachment_owners(user_id, sha256) VALUES(?, ?)")
@@ -381,6 +404,7 @@ impl Database {
             .await?;
         let still_used: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM attachment_owners WHERE sha256 = ?1) \
+                OR EXISTS(SELECT 1 FROM attachment_draft_leases WHERE sha256 = ?1) \
                 OR EXISTS(SELECT 1 FROM message_attachments WHERE sha256 = ?1)",
         )
         .bind(sha256)
@@ -636,9 +660,80 @@ impl UserStore<'_> {
         self.db.holds_blob(self.user_id, sha256).await
     }
 
+    pub async fn lease_blob(
+        &self,
+        blob: &blob_store::StoredBlob,
+        draft: &str,
+        preserve: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.db.get_user(self.user_id).await?.is_some(),
+            UserNotFound
+        );
+        let sha256 = &blob.sha256;
+        self.db
+            .upsert_attachment(
+                sha256,
+                &blob.mime_type,
+                blob.size_bytes as i64,
+                blob.original_name.as_deref(),
+            )
+            .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO attachment_draft_leases(user_id, draft_id, sha256, preserve)
+             SELECT ?1, ?2, ?3, ?4 OR EXISTS(
+                SELECT 1 FROM attachment_draft_leases WHERE sha256 = ?3 AND preserve = 1)",
+        )
+        .bind(self.user_id)
+        .bind(draft)
+        .bind(sha256)
+        .bind(preserve)
+        .execute(&self.db.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn release_draft_blobs(
+        &self,
+        draft: &str,
+        sha256: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut tx = self.db.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let deleted: Vec<(String, bool)> = sqlx::query_as(
+            "DELETE FROM attachment_draft_leases
+             WHERE user_id = ?1 AND draft_id = ?2 AND (?3 IS NULL OR sha256 = ?3)
+             RETURNING sha256, preserve",
+        )
+        .bind(self.user_id)
+        .bind(draft)
+        .bind(sha256)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut orphaned = Vec::new();
+        for (sha256, preserve) in deleted {
+            if !preserve
+                && sqlx::query(
+                    "DELETE FROM attachments WHERE sha256 = ?1
+                 AND NOT EXISTS(SELECT 1 FROM attachment_owners WHERE sha256 = ?1)
+                 AND NOT EXISTS(SELECT 1 FROM attachment_draft_leases WHERE sha256 = ?1)
+                 AND NOT EXISTS(SELECT 1 FROM message_attachments WHERE sha256 = ?1)",
+                )
+                .bind(&sha256)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                    != 0
+            {
+                orphaned.push(sha256);
+            }
+        }
+        tx.commit().await?;
+        Ok(orphaned)
+    }
+
     /// See [`Database::claim_blob`].
     pub async fn may_use_blob(&self, sha256: &str) -> anyhow::Result<bool> {
-        self.db.claim_blob(self.user_id, sha256).await
+        self.db.access_blob(self.user_id, sha256, false).await
     }
 
     pub async fn list_memories(&self) -> anyhow::Result<Vec<Memory>> {
