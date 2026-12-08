@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::types::OpenAiMessage;
+use crate::{agent_types::ToolImage, types::OpenAiMessage};
 
 pub(crate) mod compaction;
 pub(crate) mod review;
@@ -157,15 +157,18 @@ pub(crate) fn request_messages(
     system: &Value,
     transcript: impl IntoIterator<Item = Value>,
     drop_reasoning: bool,
+    tool_images: &HashMap<String, Vec<ToolImage>>,
 ) -> Vec<OpenAiMessage> {
     let transcript: Vec<_> = transcript.into_iter().collect();
     let last_user = transcript.iter().rposition(|msg| msg["role"] == "user");
     let mut messages = vec![message("system", system.clone())];
     let mut outstanding: Vec<(String, String)> = Vec::new();
+    let mut deferred_images = Vec::new();
     for (index, entry) in transcript.into_iter().enumerate() {
         let role = entry["role"].as_str().unwrap_or_default();
         if role != "tool" {
             settle_outstanding(&mut messages, &mut outstanding);
+            messages.append(&mut deferred_images);
         }
         match role {
             "user" => {
@@ -221,8 +224,23 @@ pub(crate) fn request_messages(
                     let mut tool = message("tool", entry["output"].clone());
                     tool.tool_call_id = Some(id.to_owned());
                     messages.push(tool);
+                    if let Some(images) = tool_images.get(id).filter(|images| !images.is_empty()) {
+                        let name = entry["tool"].as_str().unwrap_or("tool");
+                        let mut parts = vec![json!({
+                            "type": "text", "text": format!("[Tool image output from {name}]")
+                        })];
+                        parts.extend(images.iter().map(|image| {
+                            json!({
+                                "type":"image_url", "image_url":{
+                                    "url":format!("data:{};base64,{}", image.mime_type, image.data)
+                                }
+                            })
+                        }));
+                        deferred_images.push(message("user", json!(parts)));
+                    }
                 } else {
                     settle_outstanding(&mut messages, &mut outstanding);
+                    messages.append(&mut deferred_images);
                     push_user_text(
                         &mut messages,
                         &format!(
@@ -237,6 +255,7 @@ pub(crate) fn request_messages(
         }
     }
     settle_outstanding(&mut messages, &mut outstanding);
+    messages.append(&mut deferred_images);
     messages
 }
 
@@ -421,6 +440,7 @@ mod tests {
                 json!({"role":"user", "text":"third"}),
             ],
             false,
+            &HashMap::new(),
         );
         assert_eq!(messages[3].role, "tool");
         assert_eq!(messages[3].tool_call_id.as_deref(), Some("call"));
@@ -432,6 +452,50 @@ mod tests {
                 .contains("Interrupted")
         );
         assert_eq!(messages[4].content, "second\n\nthird");
+    }
+
+    #[test]
+    fn tool_images_follow_the_entire_tool_block() {
+        let images = HashMap::from([
+            (
+                "shot".to_string(),
+                vec![ToolImage {
+                    mime_type: "image/png".into(),
+                    data: "AAAA".into(),
+                }],
+            ),
+            (
+                "page".to_string(),
+                vec![ToolImage {
+                    mime_type: "image/jpeg".into(),
+                    data: "BBBB".into(),
+                }],
+            ),
+        ]);
+        let messages = request_messages(
+            &json!("system"),
+            [
+                json!({"role":"assistant","text":"","toolCalls":[
+                    {"id":"shot","name":"computer_use","arguments":{}},
+                    {"id":"page","name":"doc_read","arguments":{}}
+                ]}),
+                json!({"role":"tool","tool":"computer_use","toolCallId":"shot","output":"Screenshot"}),
+                json!({"role":"tool","tool":"doc_read","toolCallId":"page","output":"Page"}),
+            ],
+            false,
+            &images,
+        );
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("shot"));
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("page"));
+        assert_eq!(messages[4].role, "user");
+        assert_eq!(
+            messages[4].content[1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+        assert_eq!(
+            messages[5].content[1]["image_url"]["url"],
+            "data:image/jpeg;base64,BBBB"
+        );
     }
 
     #[test]

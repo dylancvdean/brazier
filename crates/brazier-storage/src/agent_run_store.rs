@@ -212,7 +212,7 @@ impl Database {
         session_id: &str,
         user_id: &str,
         run_id: &str,
-        message: &AppendAgentMessage,
+        message: Option<&AppendAgentMessage>,
         model_override: Option<&str>,
     ) -> anyhow::Result<Option<AgentRunRecord>> {
         let mut tx = self.pool.begin().await?;
@@ -231,15 +231,17 @@ impl Database {
         if let Some(run) = &mut run {
             update_session_status(&mut tx, session_id, "running").await?;
             append_event(&mut tx, run_id, session_id, "run-started", json!({}), None).await?;
-            append_event(
-                &mut tx,
-                run_id,
-                session_id,
-                "message-committed",
-                json!({}),
-                Some(message),
-            )
-            .await?;
+            if let Some(message) = message {
+                append_event(
+                    &mut tx,
+                    run_id,
+                    session_id,
+                    "message-committed",
+                    json!({}),
+                    Some(message),
+                )
+                .await?;
+            }
             run.updated_at = sqlx::query_scalar("SELECT updated_at FROM agent_runs WHERE id = ?")
                 .bind(run_id)
                 .fetch_one(&mut *tx)

@@ -46,6 +46,7 @@ literal path parameters, not request fields.
 | Method and path | Request | Response |
 | --- | --- | --- |
 | `POST R` | `{"text":"Explain this project","runId":"optional-client-id","images":[]}` | `202`, run object |
+| `POST /api/v1/agent/sessions/{session_id}/compact` | Optional `{"inferenceConnection":"saved-id"}` | `202`, compaction run object; `409` if the session is busy |
 | `GET R` | — | `200`, `{"data":[run,...]}`, newest first |
 | `GET U` | — | `200`, run object |
 | `GET U/events?after=0` | Optional `Last-Event-ID` header overrides `after` | `200`, `text/event-stream` |
@@ -59,6 +60,14 @@ start whose response was lost. A duplicate ID or an active/interrupted run in
 the same session yields `409`, without appending another user message.
 `images` can contain up to eight base64 data URLs (PNG, JPEG, WebP or GIF),
 subject to a 20 MiB request limit and the model's own image support.
+Manual compaction requires Agent and Inference scopes. Follow the returned
+run's SSE stream for `compacted` and its terminal event. It does not add a
+user prompt or assistant reply, and is not resumable.
+
+Tool-returned images are sent to the model after the complete tool-result
+block. Computer Use retains the last three screenshots in the active run.
+These images are not added to the durable transcript or SSE stream and are
+not replayed after interruption.
 
 Run object:
 

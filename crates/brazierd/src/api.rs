@@ -12537,6 +12537,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_compaction_is_a_run_without_an_extra_user_or_assistant_message() {
+        use crate::agent_types::AppendAgentMessage;
+
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let app = router(state.clone());
+        let (_, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({"model":"gguf:test"}),
+        )
+        .await;
+        let id = session["id"].as_str().unwrap();
+        for index in 0..9 {
+            state
+                .db
+                .append_agent_messages(
+                    id,
+                    &[AppendAgentMessage {
+                        role: "user".into(),
+                        payload: json!({"role":"user","text":format!("message {index}")}),
+                    }],
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+        let (status, run) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v1/agent/sessions/{id}/compact"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+        let run_id = run["id"].as_str().unwrap();
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/agent/sessions/{id}/runs/{run_id}/events"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            response.into_body().collect().await.unwrap().to_bytes()
+        })
+        .await
+        .unwrap();
+        let events = std::str::from_utf8(&events).unwrap();
+        assert!(events.contains("event: compacted"), "{events}");
+        assert!(events.contains("event: run-completed"), "{events}");
+        assert!(!events.contains("event: message-committed"), "{events}");
+        let messages = state.db.agent_messages(id).await.unwrap();
+        assert_eq!(messages.len(), 7);
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[6].payload["text"], "message 8");
+    }
+
+    #[tokio::test]
     async fn compaction_replaces_the_transcript_and_journals_the_same_payload() {
         use crate::agent_types::AppendAgentMessage;
 
@@ -12557,10 +12619,10 @@ mod tests {
                 session_id,
                 ADMIN,
                 "compact-test",
-                &AppendAgentMessage {
+                Some(&AppendAgentMessage {
                     role: "user".into(),
                     payload: json!({"role":"user","text":"Old"}),
-                },
+                }),
                 None,
             )
             .await
@@ -12610,7 +12672,7 @@ mod tests {
         };
         let run = state
             .db
-            .create_agent_run(session_id, ADMIN, "run-test", &input, None)
+            .create_agent_run(session_id, ADMIN, "run-test", Some(&input), None)
             .await
             .unwrap()
             .unwrap();

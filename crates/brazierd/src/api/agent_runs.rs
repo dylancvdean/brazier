@@ -1,6 +1,6 @@
 use brazier_storage::agent_run_store::{AgentRunRecord, RunUpdate};
 use futures::future::join_all;
-use std::sync::Mutex as SummaryMutex;
+use std::{collections::VecDeque, sync::Mutex as SummaryMutex};
 use tokio::sync::{Mutex, Notify, Semaphore, watch};
 
 use super::*;
@@ -9,7 +9,8 @@ use crate::{
     agent_types::{
         AgentApproval, AgentEnvironment, AgentPermissionMode, AgentSessionRecord,
         AppendAgentMessage, ApprovalDecisionRequest, ApprovalScope, ApprovalStatus,
-        CreateAgentSession, ToolExecRequest, ToolExecResponse, ToolExecStatus, UpdateAgentSession,
+        CreateAgentSession, ToolExecRequest, ToolExecResponse, ToolExecStatus, ToolImage,
+        UpdateAgentSession,
     },
     client_auth::ClientScope,
 };
@@ -61,6 +62,7 @@ pub(super) fn routes() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(20 * 1024 * 1024)),
         )
         .route(RUN, get(read))
+        .route("/api/v1/agent/sessions/{session_id}/compact", post(compact))
         .route(&format!("{RUN}/events"), get(events))
         .route(&format!("{RUN}/cancel"), post(cancel))
         .route(&format!("{RUN}/resume"), post(resume))
@@ -78,10 +80,22 @@ struct StartRun {
     images: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CompactSession {
+    inference_connection: Option<String>,
+}
+
+enum RunMode {
+    Start,
+    Resume,
+    Compact,
+}
+
 fn require_inference(auth: &AuthContext) -> ApiResult<()> {
     if !auth.has_scope(ClientScope::Inference) {
         return Err(ApiError::forbidden(
-            "Starting and resuming runs requires the inference scope.",
+            "Starting, resuming, and compacting runs requires the inference scope.",
         ));
     }
     Ok(())
@@ -100,18 +114,7 @@ async fn start(
             "A delegated session can only be started by its parent run.",
         ));
     }
-    let model_override = input
-        .inference_connection
-        .as_deref()
-        .map(|id| {
-            let connection = remote::find(&state.data_dir, id)
-                .filter(|connection| connection.enabled)
-                .ok_or_else(|| {
-                    ApiError::bad_request("Select an enabled saved inference connection.")
-                })?;
-            Ok(remote::model_id(&connection.id, &session.model))
-        })
-        .transpose()?;
+    let model_override = inference_model(&state, &session, input.inference_connection.as_deref())?;
     let id = input.run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     if id.is_empty()
         || id.len() > 128
@@ -158,7 +161,7 @@ async fn start(
             &session_id,
             &auth.user_id,
             &id,
-            &message,
+            Some(&message),
             model_override.as_deref(),
         )
         .await
@@ -168,7 +171,65 @@ async fn start(
                 "The run ID is already in use or the session already has an active run.",
             )
         })?;
-    launch(&state, auth, &mut active, run.clone(), false, None);
+    launch(&state, auth, &mut active, run.clone(), RunMode::Start, None);
+    Ok((StatusCode::ACCEPTED, Json(run)))
+}
+
+fn inference_model(
+    state: &AppState,
+    session: &AgentSessionRecord,
+    connection: Option<&str>,
+) -> ApiResult<Option<String>> {
+    connection
+        .map(|id| {
+            let connection = remote::find(&state.data_dir, id)
+                .filter(|connection| connection.enabled)
+                .ok_or_else(|| {
+                    ApiError::bad_request("Select an enabled saved inference connection.")
+                })?;
+            Ok(remote::model_id(&connection.id, &session.model))
+        })
+        .transpose()
+}
+
+async fn compact(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(session_id): Path<String>,
+    input: Option<Json<CompactSession>>,
+) -> ApiResult<(StatusCode, Json<AgentRunRecord>)> {
+    require_inference(&auth)?;
+    let session = authorized_agent_session(&state, &auth, &session_id).await?;
+    if is_subagent_session(session.runtime_metadata.as_ref()) {
+        return Err(ApiError::conflict(
+            "A delegated session cannot be compacted independently.",
+        ));
+    }
+    let connection = input
+        .as_ref()
+        .and_then(|input| input.inference_connection.as_deref());
+    let model = inference_model(&state, &session, connection)?;
+    let mut active = state.agent_runs.active.lock().await;
+    let run = state
+        .db
+        .create_agent_run(
+            &session_id,
+            &auth.user_id,
+            &Uuid::new_v4().to_string(),
+            None,
+            model.as_deref(),
+        )
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::conflict("The session already has an active run."))?;
+    launch(
+        &state,
+        auth,
+        &mut active,
+        run.clone(),
+        RunMode::Compact,
+        None,
+    );
     Ok((StatusCode::ACCEPTED, Json(run)))
 }
 
@@ -327,7 +388,14 @@ async fn resume(
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::conflict("Run is not interrupted at a resumable checkpoint."))?;
-    launch(&state, auth, &mut active, run.clone(), true, None);
+    launch(
+        &state,
+        auth,
+        &mut active,
+        run.clone(),
+        RunMode::Resume,
+        None,
+    );
     Ok((StatusCode::ACCEPTED, Json(run)))
 }
 
@@ -367,7 +435,7 @@ fn launch(
     auth: AuthContext,
     active: &mut HashMap<String, ActiveRun>,
     run: AgentRunRecord,
-    resumed: bool,
+    mode: RunMode,
     delegation: Option<Delegation>,
 ) -> watch::Sender<bool> {
     let state = state.clone();
@@ -392,12 +460,14 @@ fn launch(
             live_reasoning: String::new(),
             delegation,
             subagent_slots: Semaphore::new(limit),
+            tool_images: HashMap::new(),
+            computer_shots: VecDeque::new(),
         };
         let session_id = runner.run.session_id.clone();
         let execution = tokio::select! {
             biased;
             _ = cancellation.wait_for(|cancel| *cancel) => None,
-            result = runner.run(resumed) => Some(result),
+            result = runner.execute(mode) => Some(result),
         };
         let (status, kind, error, fields, mut message) = match execution {
             Some(Ok(message)) => (
@@ -490,6 +560,8 @@ struct Runner<'a> {
     live_reasoning: String,
     delegation: Option<Delegation>,
     subagent_slots: Semaphore,
+    tool_images: HashMap<String, Vec<ToolImage>>,
+    computer_shots: VecDeque<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -539,6 +611,24 @@ impl Call {
 }
 
 impl Runner<'_> {
+    async fn execute(&mut self, mode: RunMode) -> ApiResult<Option<AppendAgentMessage>> {
+        match mode {
+            RunMode::Start => self.run(false).await,
+            RunMode::Resume => self.run(true).await,
+            RunMode::Compact => {
+                self.auth = current_auth(self.state, &self.auth).await?;
+                require_inference(&self.auth)?;
+                let transcript = self
+                    .state
+                    .db
+                    .agent_messages(&self.run.session_id)
+                    .await
+                    .map_err(ApiError::internal)?;
+                self.compact(&transcript, false, true).await?;
+                Ok(None)
+            }
+        }
+    }
     async fn model_text(
         &self,
         system: &str,
@@ -575,6 +665,7 @@ impl Runner<'_> {
         &self,
         transcript: &[crate::agent_types::AgentMessageRecord],
         clip_tail: bool,
+        manual: bool,
     ) -> ApiResult<bool> {
         let ledger = self
             .state
@@ -583,7 +674,7 @@ impl Runner<'_> {
             .await
             .map_err(ApiError::internal)?;
         let plan = compaction::plan(transcript, &ledger, clip_tail);
-        if plan.removed == 0 && !plan.clipped {
+        if plan.removed == 0 && !plan.clipped && !manual {
             return Ok(false);
         }
         let narrative = if plan.removed > 0 {
@@ -905,6 +996,7 @@ impl Runner<'_> {
                 &prompt["system_prompt"],
                 transcript.iter().map(|entry| entry.payload.clone()),
                 settings.drop_reasoning_between_turns,
+                &self.tool_images,
             );
             if !already_compacted
                 && compaction::should_compact(
@@ -918,7 +1010,7 @@ impl Runner<'_> {
                 )
             {
                 already_compacted = true;
-                if self.compact(&transcript, false).await? {
+                if self.compact(&transcript, false, false).await? {
                     continue;
                 }
             }
@@ -944,7 +1036,7 @@ impl Runner<'_> {
                         drop(tokens);
                         overflow_retried = true;
                         already_compacted = true;
-                        if self.compact(&transcript, true).await? {
+                        if self.compact(&transcript, true, false).await? {
                             continue 'turn;
                         }
                         return Err(ApiError::engine_failure(error));
@@ -1264,10 +1356,10 @@ impl Runner<'_> {
                     &child.id,
                     &auth.user_id,
                     &Uuid::new_v4().to_string(),
-                    &AppendAgentMessage {
+                    Some(&AppendAgentMessage {
                         role: "user".into(),
                         payload: json!({"role":"user","text":prompt}),
-                    },
+                    }),
                     None,
                 )
                 .await
@@ -1278,7 +1370,7 @@ impl Runner<'_> {
                 auth,
                 &mut active,
                 run.clone(),
-                false,
+                RunMode::Start,
                 Some(Delegation {
                     parent: parent.id.clone(),
                     task: prompt.into(),
@@ -1481,6 +1573,17 @@ impl Runner<'_> {
         }
         match response {
             Ok(response) if response.status == ToolExecStatus::Completed && !response.is_error => {
+                if !response.images.is_empty() {
+                    self.tool_images.insert(call.id.clone(), response.images);
+                    if call.name == crate::agent_computer::TOOL_NAME {
+                        self.computer_shots.push_back(call.id.clone());
+                        if self.computer_shots.len() > 3
+                            && let Some(old) = self.computer_shots.pop_front()
+                        {
+                            self.tool_images.remove(&old);
+                        }
+                    }
+                }
                 self.emit_event("tool-completed", json!({
                     "toolCallId":call.id, "tool":call.name,"environment":response.environment,"sandbox":response.sandbox,
                     "output":response.output,"truncated":response.truncated,"artifactId":response.artifact_id,
