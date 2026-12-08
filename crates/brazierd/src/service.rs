@@ -278,6 +278,22 @@ pub struct ManagementApiVersion {
     pub minor: u8,
 }
 
+impl ManagementApiVersion {
+    pub const CURRENT: Self = Self { major: 1, minor: 1 };
+}
+
+impl<'a> ReadyDescriptor<'a> {
+    pub fn new(address: &'a str) -> Self {
+        Self {
+            address,
+            pid: std::process::id(),
+            product: "brazier",
+            version: env!("CARGO_PKG_VERSION"),
+            management_api: ManagementApiVersion::CURRENT,
+        }
+    }
+}
+
 pub fn api_key_path(data_dir: &Path) -> PathBuf {
     data_dir.join(KEY_FILE)
 }
@@ -384,18 +400,14 @@ fn ensure_private(path: &Path) -> anyhow::Result<()> {
 /// Atomically publish the endpoint only after the listener has bound. It has
 /// no bearer credential, but remains owner-only operational metadata.
 pub fn write_ready_descriptor(path: &Path, address: &str) -> anyhow::Result<()> {
-    let descriptor = ReadyDescriptor {
-        address,
-        pid: std::process::id(),
-        product: "brazier",
-        version: env!("CARGO_PKG_VERSION"),
-        management_api: ManagementApiVersion { major: 1, minor: 0 },
-    };
-    let bytes =
-        serde_json::to_vec_pretty(&descriptor).context("encode service ready descriptor")?;
+    publish_private_json(path, &ReadyDescriptor::new(address))
+}
+
+pub(crate) fn publish_private_json(path: &Path, descriptor: &impl Serialize) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec_pretty(descriptor).context("encode readiness descriptor")?;
     let parent = path
         .parent()
-        .context("service ready descriptor path has no parent")?;
+        .context("readiness descriptor path has no parent")?;
     fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let temporary = parent.join(format!(".ready-{}.tmp", Uuid::new_v4()));
     write_new_private(&temporary, &bytes)?;

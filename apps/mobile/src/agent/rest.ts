@@ -1,7 +1,7 @@
 /** Agent routes of a paired host. Every one of them needs the key's `agent` scope. */
 import { DaemonError, UnreachableError, type Credential } from '../api.ts';
 import {
-  agentErrorText, type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionDetail,
+  agentErrorText, runIsActive, type AgentApproval, type AgentCapabilities, type AgentPermissionMode, type AgentSessionDetail,
   type AgentSessionSummary, type AgentTool,
 } from './state.ts';
 
@@ -32,6 +32,18 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
       agentErrorText(payload?.error?.message ?? `The host returned HTTP ${response.status}.`), response.status);
   }
 
+  const sessionPath = (id: string) => `/api/v1/agent/sessions/${encodeURIComponent(id)}`;
+  const session = (id: string) => call<AgentSessionDetail>(sessionPath(id));
+  async function hasLiveRun(id: string): Promise<boolean> {
+    try {
+      const { data } = await call<{ data: { status: string }[] }>(sessionPath(id) + '/runs');
+      return data.some((run) => runIsActive(run.status));
+    } catch (error) {
+      if (error instanceof DaemonError && (error.status === 404 || error.status === 405)) return false;
+      throw error;
+    }
+  }
+
   return {
     capabilities: () => call<AgentCapabilities>('/api/v1/agent/capabilities'),
     // Computer use is not offered from a phone.
@@ -39,7 +51,25 @@ export function agentApi(fetch: AgentFetch, credential: Credential) {
       .data.filter((tool) => tool.opt_in !== true),
     /** Only the sessions this device started: the host hides everyone else's from a paired key. */
     sessions: async () => (await call<{ data: AgentSessionSummary[] }>('/api/v1/agent/sessions')).data,
-    session: (id: string) => call<AgentSessionDetail>(`/api/v1/agent/sessions/${encodeURIComponent(id)}`),
+    session,
+    async openSession(id: string, isRunningHere: () => boolean) {
+      let detail = await session(id);
+      if (await hasLiveRun(id)) return { detail, runningElsewhere: true, interrupted: false };
+      if (runIsActive(detail.session.last_run_status) && !isRunningHere()) {
+        try {
+          await call(sessionPath(id) + '/cancel?legacy_only=true', 'POST', {});
+        } catch (error) {
+          if (error instanceof DaemonError && error.status === 409) {
+            detail = await session(id);
+            return { detail, runningElsewhere: await hasLiveRun(id), interrupted: false };
+          }
+          throw error;
+        }
+        detail = await session(id);
+        return { detail, runningElsewhere: false, interrupted: true };
+      }
+      return { detail, runningElsewhere: false, interrupted: false };
+    },
     /**
      * Never sends `confirm_elevated_permissions` or asks for host auto-approval: those need proof
      * from the host's own desktop, which a paired device cannot give.

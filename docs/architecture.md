@@ -274,7 +274,7 @@ adapter supplies them:
 Voice-session renewal (duration, context size, a runtime restart) replaces the
 PersonaPlex process at a safe conversational boundary and re-seeds it from the
 bounded summary. The conversation and the agent session are untouched, and the
-agent run lives in the worker process, so voice failing or restarting never
+agent run lives in the daemon, so voice failing or restarting never
 loses the task.
 
 See [voice-agent-integration.md](voice-agent-integration.md) for the component
@@ -284,19 +284,19 @@ map and the mismatches this design had to resolve.
 
 Agent mode is a workspace mode beside Chat, Voice, and Generate, not a separate
 application. It reuses model selection, engines, persistence, and the daemon
-API. Four processes are involved:
+API:
 
 ```text
-renderer (sandboxed)  →  main  →  agent worker (utilityProcess)
-                                      │
-                                      ▼
-                                native adapter
-                              (broker tools)
-                                      │
-                                      ▼
-                                   brazierd
-                              policy / sandbox / models
+renderer (sandboxed)  →  Electron main  →  brazierd
+                          HTTP and SSE     policy / sandbox / models
 ```
+
+Electron main and native clients use the daemon-hosted
+[Agent runs API](agent-api.md). Model calls, tool dispatch, transcripts, and
+the SQLite event journal live in the daemon, so a client can reconnect
+without owning the run lifetime. For split execution and inference, Electron
+saves the selected inference connection on the execution daemon and supplies
+its ID on each run, without exposing credentials to the renderer.
 
 Agent runtimes are selected by `runtime_id`. Two modes share the built-in native
 harness (`default simple`):
@@ -308,26 +308,19 @@ harness (`default simple`):
   project checks, web search, web fetch, LSP diagnostics) toggled under
   Manage → Agent.
 
-- **Native harness** (`apps/desktop/src/agent/native/`) — Brazier's zero-SDK
+- **Native harness** (`crates/brazierd/src/agent_harness/`) — Brazier's
   orchestration loop: single-pass OpenAI SSE streaming, inline `<think>` and
   multi-dialect `<tool_call>`/XML/Harmony parsing, loop detection, proactive and
   overflow-triggered context compaction, wave-scheduled parallel reads with
-  serialized writes, cancellation, and subagent slot coordination. Shared tool
-  definitions, argument repair, execution, and persistence live under
-  `apps/desktop/src/agent/core/`.
+  serialized writes, cancellation, and subagent slot coordination.
 
 The daemon decides each session's tool set at creation from its mode: `simple`
 gets the base catalog, `powerful` adds the power tools the operator enabled. An
 explicit per-session tool list wins but must respect the mode — `simple`
 sessions refuse power tools.
 
-A boundary test fails the build if framework imports escape their adapter
-directories. The worker selects an adapter per session from
-`session.runtime_id`.
-
-The worker holds no host privileges: its only route to the machine is
-`POST /api/v1/agent/exec` on the daemon, and the daemon decides.
-Tool schemas and the agent system prompt are served by the daemon too
+The execution broker decides which host privileges the run can use.
+The daemon also serves tool schemas and the agent system prompt
 (`/api/v1/agent/tools`, `/api/v1/agent/sessions/{id}/prompt`), so the contract an
 agent model sees always matches the executor and the policy behind it. Sessions
 persist transcripts through the daemon for UI continuity and may register
@@ -339,7 +332,7 @@ header opens the prompt editor. The editable value is a template composed from
 named shortcuts such as `{workspace}`, `{system_info}`, and `{tools}`. The editor
 lists each shortcut below the template and lets users inspect its current,
 read-only expansion. The daemon resolves shortcuts from live session state when
-the worker opens a task; unknown shortcuts remain literal. With no override the
+the daemon runs a task; unknown shortcuts remain literal. With no override the
 editor displays the complete default template—not a blank extension field.
 Resetting removes the override and restores that template. Worktree tasks use
 their source repository as the settings key. Execution permissions remain
@@ -348,8 +341,8 @@ enforced by the daemon policy broker independently of prompt text.
 Agent mode also exposes the shared grouped tool picker. Its selection is stored
 on the agent session and supplied both to the runtime's tool catalog and the
 prompt template's `{tools}` expansion. Pre-task selections are written when the
-session is created; changing an existing idle task rebuilds its worker session
-so the catalog and prompt cannot drift apart. The daemon rejects tool names that
+session is created; changing an existing idle task updates the next run's
+catalog and prompt. The daemon rejects tool names that
 are not in its current built-in and MCP catalog.
 
 ### Policy and approvals
@@ -365,7 +358,7 @@ exists. The result is allow, ask, or refuse:
 - `skip-permissions` — sandboxed work is auto-approved; host actions still need
   their own separate opt-in.
 
-**Approve for me** is a per-task setting. When it is on, the worker asks the
+**Approve for me** is a per-task setting. When it is on, the daemon asks the
 same model already running the task to review each sandboxed, non-destructive
 approval against the user's instructions before showing a prompt. The reviewer
 sees those instructions and the proposed action, and it can only allow the
@@ -374,7 +367,7 @@ review cannot confirm stay with the user. The timeline says when a check is in
 progress and records when the model allowed one.
 
 An approval is a daemon-side record bound to one session, tool, and argument
-hash. The worker cannot fabricate or reuse one: a grant issued for different
+hash. The model cannot fabricate or reuse one: a grant issued for different
 arguments, already spent, expired, or belonging to another session is refused.
 Destructive and host actions never accept a session-wide grant. Credential paths
 (`~/.ssh`, `~/.aws`, keychains, `~/.git-credentials`, and Brazier's own data

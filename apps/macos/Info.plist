@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDisplayName</key>
+  <string>Brazier Native</string>
+  <key>CFBundleExecutable</key>
+  <string>BrazierMac</string>
+  <key>CFBundleIconFile</key>
+  <string>Brazier</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.brazier.macos</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Brazier Native</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.0.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSHumanReadableCopyright</key>
+  <string>Copyright © Brazier contributors</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Brazier can connect to model hosts on your local network.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Brazier captures your microphone during a Voice session.</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+</dict>
+</plist>

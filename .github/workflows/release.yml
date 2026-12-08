@@ -44,10 +44,11 @@ jobs:
           case "$tag" in v*) ;; *) echo "Release tags must start with v" >&2; exit 1;; esac
           root_version="$(node -p 'require("./package.json").version')"
           desktop_version="$(node -p 'require("./apps/desktop/package.json").version')"
+          native_version="$(cat apps/macos/version.txt)"
           expected_root="v$root_version"
           expected_desktop="v$desktop_version"
-          if [ "$tag" != "$expected_root" ] || [ "$tag" != "$expected_desktop" ]; then
-            echo "Tag/version mismatch: tag=$tag, root=$expected_root, desktop=$expected_desktop" >&2
+          if [ "$tag" != "$expected_root" ] || [ "$tag" != "$expected_desktop" ] || [ "$tag" != "v$native_version" ]; then
+            echo "Tag/version mismatch: tag=$tag, root=$expected_root, desktop=$expected_desktop, native=v$native_version" >&2
             exit 1
           fi
           echo "build_windows=$BUILD_WINDOWS" >> "$GITHUB_OUTPUT"
@@ -164,6 +165,43 @@ jobs:
         with:
           name: macos-package-smoke
           path: ${{ runner.temp }}/qualification-results/macos-arm64-dmg.json
+          if-no-files-found: error
+
+  native-macos:
+    needs: [validate, verify]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: native-macos-release
+      - name: Build the bundled daemon for macOS 14+
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+        run: cargo build --release --locked -p brazierd
+      - name: Sign and notarize Brazier Native
+        env:
+          CSC_LINK: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          NATIVE_BUILD_NUMBER: ${{ github.run_number }}
+          SPARKLE_PUBLIC_KEY: ${{ vars.MACOS_NATIVE_SPARKLE_PUBLIC_KEY }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.MACOS_NATIVE_SPARKLE_PRIVATE_KEY }}
+        run: bash apps/macos/scripts/release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-macos-release
+          path: |
+            apps/macos/dist/BrazierNative-macOS-arm64.dmg
+            apps/macos/dist/BrazierNative-*-arm64.zip
+            apps/macos/dist/BrazierNative-appcast.xml
           if-no-files-found: error
 
   appimage:
@@ -297,12 +335,13 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [validate, macos, appimage, windows]
+    needs: [validate, macos, native-macos, appimage, windows]
     if: >-
       ${{
         always() &&
         needs.validate.result == 'success' &&
         needs.macos.result == 'success' &&
+        needs.native-macos.result == 'success' &&
         needs.appimage.result == 'success'
       }}
     runs-on: ubuntu-22.04

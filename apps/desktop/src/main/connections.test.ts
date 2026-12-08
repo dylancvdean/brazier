@@ -1045,6 +1045,28 @@ describe('connection profile lifecycle and switching', () => {
     expect(startLocal).toHaveBeenCalledTimes(2)
   })
 
+  it('rediscovers the local control key when a keyless shared daemon restarts on the same port', async () => {
+    const address = 'http://127.0.0.1:7614'
+    const store = new ConnectionProfileStore(temporarySettingsPath())
+    let boot = 'first-boot'
+    const startLocal = vi.fn(async () => ({ address, api_key: null, local_control_key: `control-${boot}`, boot_id: boot }))
+    const manager = new ConnectionProfileManager(store, {
+      startLocal,
+      stopLocal: vi.fn(),
+      fetch: vi.fn(async () => Response.json({ ...daemonInfo(), boot_id: boot })) as typeof fetch
+    })
+
+    const controlURL = `${address}/api/v1/computer/exec`
+    await expect(manager.rendererLocalControlKeyForUrl(controlURL)).resolves.toBe('control-first-boot')
+    await manager.reconnect()
+    expect(startLocal).toHaveBeenCalledTimes(1)
+
+    boot = 'second-boot'
+    await expect(manager.reconnect()).resolves.toMatchObject({ address, daemon: { boot_id: boot } })
+    await expect(manager.rendererLocalControlKeyForUrl(controlURL)).resolves.toBe('control-second-boot')
+    expect(startLocal).toHaveBeenCalledTimes(2)
+  })
+
   it('never commits a stale profile switch out of order when concurrent switches overlap', async () => {
     const store = new ConnectionProfileStore(temporarySettingsPath())
     const slow = store.upsert({ name: 'Slow Remote', baseUrl: 'https://slow.example' })
