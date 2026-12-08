@@ -160,7 +160,7 @@ The fields:
   - For HTTP the daemon selects a port and requires the entry point to bind to loopback.
 - **`protocol`**: see [Protocols](#protocols).
 - **`models.match`**: rules that let the engine claim models in the shared
-  model library or the Hugging Face catalog. A rule matches on file globs and
+  model library. Downloads offers only entries in the installed recipe catalog. A rule matches on file globs and
   on `config.json` keys such as `architectures`, `model_type`, or
   `quantization_config.quant_method`. A rule can also say `"format": "exl3"`. For a tuned executable that only
   supports particular weights, allow an exact repository id and revision or
@@ -174,6 +174,73 @@ The fields:
   credentials, and its environment is scrubbed of anything Brazier itself
   holds.
 - **`settings`**: see [Settings](#settings).
+
+### Recipe-owned model downloads
+
+Installing a recipe adds its display name to the engine list in Downloads,
+even on a machine with no local weights. Selecting it opens the recipe's
+model and component choices in place of the Hugging Face search bar. With
+one model, show its choices immediately. With several, show a model selector
+first. Installing the engine and downloading a model are separate actions.
+
+The recipe author defines every offered model, source, file, label, and
+allowed combination in `models.catalog`. Each entry has a stable model id.
+Named sources identify Hugging Face repositories at immutable commits. Common
+files are always included. Each group specifies how many options the user
+may select, and selecting an option includes **all** its files. Separate
+groups let a user choose a quant and independently add a drafter or projector.
+File sets can span repositories. For example, this catalog entry uses
+illustrative sources and revisions:
+
+```json
+{
+  "id": "vision-3b",
+  "label": "Vision 3B",
+  "sources": {
+    "base": { "repo": "example/vision-3b-gguf", "revision": "1111111111111111111111111111111111111111" },
+    "draft": { "repo": "example/vision-3b-drafter", "revision": "2222222222222222222222222222222222222222" }
+  },
+  "files": ["base:tokenizer.json"],
+  "groups": [
+    { "id": "quant", "label": "Weights", "min": 1, "max": 1, "options": [
+      { "id": "q4", "label": "Q4", "files": ["base:model-Q4.gguf"] },
+      { "id": "q8", "label": "Q8 (two shards)", "files": ["base:q8/part-1.gguf", "base:q8/part-2.gguf"] }
+    ] },
+    { "id": "drafter", "label": "Speculative decoding", "min": 0, "max": 1, "options": [
+      { "id": "small", "label": "Small drafter", "files": ["draft:drafter.gguf"] }
+    ] },
+    { "id": "projector", "label": "Vision", "min": 0, "max": 1, "options": [
+      { "id": "fp16", "label": "FP16 projector", "files": ["base:mmproj-f16.gguf"] }
+    ] }
+  ]
+}
+```
+
+File references use `source:relative/path`. An option may declare
+`requires` and `conflicts_with` lists of qualified `group.option` ids in
+the same entry. Clients explain unmet constraints and the daemon validates
+the selection again. Manifest validation rejects dangling references,
+unsafe paths and entries with no valid selection. Clients render the recipe's
+labels and bounds generically so new component types need no client changes.
+
+The daemon resolves the selection into an immutable download plan. Show
+selected files, bytes available locally, bytes to fetch and gated-repository
+access requirements before starting. Use the daemon's Hugging Face connection
+for gated downloads. Extend the persistent download queue with a recipe model
+job that records the resolved revisions, file paths, expected digests and
+destination layout. Resume that same plan after interruption, reuse verified
+shared artifacts across recipes, and publish the selected bundle only after
+every selected file verifies. An unchecked option contributes no files.
+
+Expose the bundle as a local directory at `{model_path}`, with files under
+their source alias and original relative path. Give wrappers a daemon-written
+selection descriptor via `{model_selection_path}` with model id, selected
+group/option ids and resolved local paths. Persist the selection with the
+installed model so launch, retry and rollback use the same files. Derive the
+model ref for catalog installs from the catalog id and a digest of the
+resolved selection so different quants and component combinations can coexist.
+Probe capabilities for that selection, including vision with a projector.
+Removing a recipe keeps downloaded model artifacts in the shared library.
 
 ### Model ids and routing
 
@@ -386,6 +453,10 @@ These management API additions are all additive under `/api/v1`:
 - `POST /engines/{id}/upgrade`, `/rollback`, `DELETE /engines/{id}`.
 - `GET/PUT /engines/{id}/settings` with the schema included.
 - `GET /engines/{id}/logs`.
+- `GET /engines/{id}/models/catalog` returns model choices for the installed
+  recipe version. `POST /engines/{id}/models/download-plan` resolves a
+  selection. `POST /engines/{id}/models/download` accepts the reviewed plan
+  hash and returns a download queue job id.
 
 **Electron and Native Manage**: an Engines section lists installed engines,
 with their trust badge, health, and logs, and has a Browse view of the index.
@@ -451,7 +522,7 @@ that omit operation metadata. Cover extension ids in each relevant picker.
 | Phase | Scope | Done when |
 |---|---|---|
 | 0. Registry seam | Register existing built-in dispatch behind a registry and preserve existing model ids | Existing callers and tests pass. Built-ins can migrate individually |
-| 1. End-to-end proof | One external chat server and one model-specific transcription CLI with a packaged BEP wrapper. Implement the necessary install, operation metadata, Voice and chat picker, supervision and smoke-test paths | On clean supported hosts, select a model, approve a recipe, then chat or transcribe in the existing UI without entering paths or flags. Unsupported hosts get a reason before download. Cancellation stops the CLI. A failed upgrade preserves the working install |
+| 1. End-to-end proof | One external chat server and one model-specific transcription CLI with a packaged BEP wrapper. Implement the necessary install, operation metadata, Voice and chat picker, supervision and smoke-test paths | Install the recipe on a clean host, select its model and components in Downloads, then chat or transcribe without entering paths or flags. Repeat with the same checkpoint present and transfer zero model bytes. Test a required quant, optional companions, and resume after interruption. Unsupported hosts get a reason before download. Cancellation stops the CLI. A failed upgrade preserves the working install |
 | 2. Product surface | Generalize install variants, model matching, settings and Manage in Electron and Native. Migrate operation selectors across clients. Ship real conformance for the first two operations | Independent recipes for one upstream engine coexist. A model pin selects an eligible recipe. Authors can reproduce qualification results |
 | 3. Index | Signed index, submission review, Browse, qualification display and updates | Listed compatible recipes install with one confirmation. Tampered artifacts are refused. A real qualification report identifies the tested configuration |
 | 4. Remaining operations | Complete BEP SDKs, HTTP image/audio adapters, embeddings, image, video, speech and streaming transcription contracts and authoring guides | Each enabled operation passes a real model test through its normal consumer, including cancellation and the expected output type |
