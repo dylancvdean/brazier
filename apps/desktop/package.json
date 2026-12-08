@@ -8,13 +8,11 @@
   "description": "Brazier desktop application",
   "main": "./out/main/index.js",
   "scripts": {
-    "dev": "pnpm run build:agent && electron-vite dev",
-    "dev:welcome": "pnpm run build:agent && BRAZIER_FORCE_WELCOME=1 electron-vite dev",
-    "dev:x11": "pnpm run build:agent && ELECTRON_OZONE_PLATFORM_HINT=x11 electron-vite dev",
-    "build": "pnpm run build:agent && electron-vite build",
-    "build:agent": "node scripts/build-agent-worker.mjs",
+    "dev": "electron-vite dev",
+    "dev:welcome": "BRAZIER_FORCE_WELCOME=1 electron-vite dev",
+    "dev:x11": "ELECTRON_OZONE_PLATFORM_HINT=x11 electron-vite dev",
+    "build": "electron-vite build",
     "licenses": "node ../../scripts/third-party-licenses.mjs desktop ../../target/THIRD_PARTY_LICENSES.txt",
-    "watch:agent": "node scripts/build-agent-worker.mjs --watch",
     "check": "tsc --noEmit",
     "test": "vitest run && node --test scripts/wrap-linux-launcher.node-test.mjs",
     "package": "pnpm run build && electron-builder --dir"
@@ -56,9 +54,6 @@
     "files": [
       "out/**/*",
       "package.json"
-    ],
-    "asarUnpack": [
-      "out/agent/**"
     ],
     "extraResources": [
       {

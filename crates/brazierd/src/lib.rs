@@ -1,3 +1,4 @@
+mod agent_harness;
 pub mod api;
 pub mod fair_queue;
 pub mod local_daemon;
@@ -57,6 +58,7 @@ pub struct AppState {
     /// Policy, sandbox, and execution for Agent mode. The agent runtime reaches
     /// the host only through this broker.
     pub agent_broker: Arc<agent_exec::AgentBroker>,
+    pub agent_runs: Arc<api::AgentRuns>,
     /// Computer Use observe–act broker (browser/desktop drivers + approvals).
     pub computer_broker: Arc<computer_exec::ComputerBroker>,
     /// Whose requests the GPU is serving, and who is waiting for a turn.

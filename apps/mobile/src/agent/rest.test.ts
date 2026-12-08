@@ -45,6 +45,37 @@ test('unwraps lists and sends no body on reads and deletes', async () => {
   assert.deepEqual(calls.map(({ init }) => [init.method, init.body]), [['GET', undefined], ['DELETE', undefined]]);
 });
 
+test('opening a live daemon task only reads it', async () => {
+  for (const status of ['running', 'awaiting-approval']) {
+    const calls: Call[] = [];
+    const detail = { session: { last_run_status: status } };
+    const fetch: AgentFetch = (url, init) => host(200, url.endsWith('/runs')
+      ? { data: [{ status: 'completed' }, { status }] } : detail, calls)(url, init);
+    assert.deepEqual(await agentApi(fetch, credential).openSession('s', () => false), {
+      detail, runningElsewhere: true, interrupted: false,
+    });
+    assert.deepEqual(calls.map(({ url, init }) => [new URL(url).pathname, init.method]), [
+      ['/api/v1/agent/sessions/s', 'GET'], ['/api/v1/agent/sessions/s/runs', 'GET'],
+    ]);
+  }
+});
+
+test('opening a stale mobile task cleans up the legacy run and offers Continue', async () => {
+  const calls: Call[] = [];
+  const detail = { session: { last_run_status: 'cancelled' } };
+  const fetch: AgentFetch = (url, init) => {
+    if (calls.length === 0) return host(200, { session: { last_run_status: 'running' } }, calls)(url, init);
+    if (url.endsWith('/runs')) return host(200, { data: [{ status: 'completed' }] }, calls)(url, init);
+    if (init.method === 'POST') return host(200, {}, calls)(url, init);
+    return host(200, detail, calls)(url, init);
+  };
+  assert.deepEqual(await agentApi(fetch, credential).openSession('s', () => false), {
+    detail, runningElsewhere: false, interrupted: true,
+  });
+  assert.deepEqual(calls.map(({ init }) => init.method), ['GET', 'GET', 'POST', 'GET']);
+  assert.match(calls[2]!.url, /\/cancel\?legacy_only=true$/);
+});
+
 test('says what to do when the host refuses a folder, and keeps other refusals verbatim', async () => {
   const refused = agentApi(host(403, { error: { message: 'the owner must authorize this workspace before a paired client can use it' } }), credential);
   await assert.rejects(refused.setWorkspace('s', '/w'), (error: DaemonError) =>

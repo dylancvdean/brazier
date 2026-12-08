@@ -837,6 +837,7 @@ pub struct PromptProgress {
 pub enum ChunkParse {
     Skip,
     Chunk(StreamChunk),
+    Error(String),
     Done,
 }
 
@@ -852,6 +853,14 @@ pub fn parse_stream_chunk(data: &str) -> ChunkParse {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
         return ChunkParse::Skip;
     };
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        let message = error["message"].as_str().or_else(|| error.as_str());
+        return ChunkParse::Error(match (message, error["code"].as_str()) {
+            (Some(message), Some(code)) => format!("{code}: {message}"),
+            (Some(message), None) => message.to_owned(),
+            (None, _) => error.to_string(),
+        });
+    }
     let prompt_progress = value
         .get("prompt_progress")
         .and_then(serde_json::Value::as_object)
@@ -916,6 +925,9 @@ pub fn parse_stream_chunk(data: &str) -> ChunkParse {
         .and_then(|choice| choice.get("finish_reason"))
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned);
+    if finish_reason.as_deref() == Some("error") {
+        return ChunkParse::Error("Upstream model reported a generation error".into());
+    }
     let usage = value
         .get("usage")
         .and_then(serde_json::Value::as_object)
@@ -2812,6 +2824,10 @@ async fn emit_sse_frame(
     let data = data_lines.join("\n");
     match parse_stream_chunk(data.trim()) {
         ChunkParse::Done => SseFrameOutcome::Done,
+        ChunkParse::Error(message) => {
+            let _ = tx.send(Err(anyhow::anyhow!(message))).await;
+            SseFrameOutcome::Done
+        }
         ChunkParse::Chunk(decoded) => {
             if decoded.finish_reason.is_some() {
                 *saw_finish_reason = true;
