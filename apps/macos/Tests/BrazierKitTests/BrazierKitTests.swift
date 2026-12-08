@@ -3,6 +3,15 @@ import XCTest
 @testable import BrazierKit
 
 final class BrazierKitTests: XCTestCase {
+    func testDownloadUsesRepositoryAndFullFilenameAsModelIdentity() throws {
+        let payload = #"{"id":"1","kind":"gguf","repo_id":"acme/model","filename":"quant/model.gguf","status":"completed"}"#
+        let decoder = JSONDecoder()
+        let job = try decoder.decode(DownloadJob.self, from: Data(payload.utf8))
+        XCTAssertEqual(job.completedChatModelID, "gguf:acme/model/quant/model.gguf")
+        let paused = try decoder.decode(DownloadJob.self, from: Data(payload.replacingOccurrences(of: "completed", with: "paused").utf8))
+        XCTAssertNil(paused.completedChatModelID)
+    }
+
     func testServerEventsCollectMultilineDataAndIgnoreComments() {
         var parser = ServerEvents()
         XCTAssertNil(parser.consume(": heartbeat"))

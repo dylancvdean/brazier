@@ -165,9 +165,21 @@ public struct DownloadJob: Codable, Identifiable, Sendable {
     public let repo_id: String
     public let filename: String
     public let status: String
+    public let kind: String?
     public let bytes_downloaded: Int64?
     public let total_bytes: Int64?
     public let error: String?
+
+    public var completedChatModelID: String? {
+        guard status == "completed" else { return nil }
+        switch kind {
+        case "gguf", nil:
+            guard filename.lowercased().hasSuffix(".gguf") else { return nil }
+            return "gguf:\(repo_id)/\(filename)"
+        case "mlx": return "mlx:\(repo_id)"
+        default: return nil
+        }
+    }
 
     public var progress: Double? {
         guard let total_bytes, total_bytes > 0, let bytes_downloaded else { return nil }

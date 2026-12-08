@@ -80,8 +80,7 @@ struct DownloadsView: View {
                     action("Pause", .pause, job)
                     action("Cancel", .cancel, job)
                 } else {
-                    if job.status == "completed",
-                       let model = store.models.first(where: { $0.id.split(separator: "/").last?.split(separator: ":").last == Substring(job.filename) }) {
+                    if let model = store.models.first(where: { $0.id == job.completedChatModelID }) {
                         Button("Use Model") { store.model = model.id; store.surface = .chat; dismiss() }
                             .disabled(store.busy)
                     }
