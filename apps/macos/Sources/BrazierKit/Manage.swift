@@ -294,10 +294,13 @@ public struct ManagedEngineStatus: Decodable, Sendable, Equatable {
         public let installed_version: String?
         public let latest_version: String?
         public let update_available: Bool
+        public let managed_supported: Bool?
         public var id: String { target }
     }
     public let latest_version: String?
     public let latest_pending: Bool?
+    public let managed_supported: Bool?
+    public let note: String?
     public let targets: [Target]
 }
 

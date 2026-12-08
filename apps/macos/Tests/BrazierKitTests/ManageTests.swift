@@ -224,4 +224,12 @@ final class ManageTests: XCTestCase {
         XCTAssertEqual(MockDaemon.requests.map { $0.url?.path }, ["/api/v1/models/sdcpp/assemble", "/api/v1/models/sdcpp/install/queue"])
         XCTAssertEqual(MockDaemon.requests.last.flatMap(MockDaemon.body), .object(["bundle": .object(["id": .string("custom-flux")])]))
     }
+
+    func testManagedStatusDecodesUnsupportedPrebuilts() throws {
+        let json = #"{"latest_version":null,"latest_pending":false,"managed_supported":false,"note":"Build from source on macOS.","targets":[{"target":"cpu","installed":false,"installed_version":null,"latest_version":null,"update_available":false,"managed_supported":false}]}"#
+        let status = try JSONDecoder().decode(ManagedEngineStatus.self, from: Data(json.utf8))
+        XCTAssertEqual(status.managed_supported, false)
+        XCTAssertEqual(status.targets.first?.managed_supported, false)
+        XCTAssertEqual(status.note, "Build from source on macOS.")
+    }
 }

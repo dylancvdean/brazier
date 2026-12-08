@@ -120,7 +120,9 @@ struct RuntimesSection: View {
                 if status?.latest_pending == true { Text("Checking for releases…").font(.caption).foregroundStyle(.secondary) }
                 else if let latest = status?.latest_version { Text("Latest \(latest)").font(.caption).foregroundStyle(.secondary) }
             }
-            if status == nil { Text("Prebuilt releases are not available for this host.").font(.caption).foregroundStyle(.secondary) }
+            if status == nil || status?.managed_supported == false {
+                Text(status?.note ?? "Prebuilt releases are not available for this host.").font(.caption).foregroundStyle(.secondary)
+            }
             ForEach(targets) { target in
                 let state = status?.targets.first { $0.target == target.id }
                 let key = "\(engine.rawValue)/\(target.id)"
@@ -133,7 +135,7 @@ struct RuntimesSection: View {
                         Text(state?.installed_version ?? "Installed").font(.caption).foregroundStyle(.secondary)
                         if state?.update_available == true { Button("Update") { ensure(engine, target: target.id, force: true) } }
                         else { Button("Reinstall") { ensure(engine, target: target.id, force: true) }.controlSize(.small) }
-                    } else if status != nil {
+                    } else if status != nil, status?.managed_supported != false, state?.managed_supported != false {
                         Button("Install") { ensure(engine, target: target.id) }
                     }
                 }
