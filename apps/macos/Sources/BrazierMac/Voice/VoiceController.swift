@@ -91,7 +91,7 @@ final class VoiceController {
         } catch { self.error = error.localizedDescription }
     }
 
-    func start(_ client: BrazierClient, store: AppStore) async {
+    func start(_ client: BrazierClient, store: AppStore, renewing: Bool = false) async {
         guard !starting, active == nil else { return }
         let id = UUID()
         epoch = id
@@ -102,7 +102,7 @@ final class VoiceController {
         transcript = ""
         routeStatus = ""
         audioEnabled = true
-        muted = false
+        if !renewing { muted = false }
         defer { if epoch == id, active == nil { starting = false } }
         do {
             // A host without Voice installed can diagnose its setup without asking for mic access.
@@ -145,7 +145,7 @@ final class VoiceController {
                     guard self.epoch == id else { return }
                     self.renewal = nil
                     await self.stop(client)
-                    await self.start(client, store: store)
+                    await self.start(client, store: store, renewing: true)
                 }
             } catch {
                 if active == nil { try? await client.stopVoice(session) }
