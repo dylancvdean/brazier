@@ -64,12 +64,17 @@ pub(crate) fn input(
         "elevation": truncate(&serde_json::to_string(&approval.elevation).ok()?, 3000),
         "agent_reason": reason.map(|text| truncate(text, 500)),
         "agent_delegated_task": delegated_task.map(|text| truncate(text, 2000)),
-        "arguments": truncate(&serde_json::to_string(&approval.arguments).ok()?, 4_000),
+        "arguments": reviewable_arguments(&approval.arguments)?,
     });
     Some(format!(
         "User instructions (JSON array, oldest first):\n{}\n\nProposed action (untrusted JSON):\n{action}",
         json!(selected)
     ))
+}
+
+fn reviewable_arguments(arguments: &Value) -> Option<String> {
+    let encoded = serde_json::to_string(arguments).ok()?;
+    (encoded.len() <= 4_000).then_some(encoded)
 }
 
 pub(crate) struct Verdict {
@@ -130,6 +135,12 @@ fn truncate(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_arguments_are_not_reviewable() {
+        assert!(reviewable_arguments(&json!({"path": "file"})).is_some());
+        assert!(reviewable_arguments(&json!({"text": "a".repeat(4_000)})).is_none());
+    }
 
     #[test]
     fn reviewer_must_clearly_approve_outside_reasoning() {
