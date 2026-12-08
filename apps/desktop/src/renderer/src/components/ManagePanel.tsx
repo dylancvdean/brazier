@@ -149,6 +149,7 @@ import {
   type AgentToolCatalogEntry
 } from '../agentApi'
 import { RecommendedModels } from './RecommendedModels'
+import { InfoTip } from './InfoTip'
 import { InlineCode } from './InlineCode'
 import { CapabilityIcons, capabilityFlags, hubCapabilityFlags } from './CapabilityIcons'
 import {
@@ -726,6 +727,20 @@ const MODE_DESCRIPTIONS: Record<
   }
 }
 
+/** What "Request desktop access" does on the host's own platform. */
+function desktopAccessHint(permissions: OsPermissionStatus | null): string | null {
+  if (!permissions) return null
+  if (permissions.platform === 'windows') return 'Not available on Windows yet.'
+  if (permissions.platform === 'macos') {
+    return 'Asks for Screen Recording and Accessibility. Esc stops Computer Use.'
+  }
+  if (permissions.display_server === 'wayland') {
+    return 'Asks for Screen Share and Remote Desktop. Ctrl+Shift+Esc stops Computer Use.'
+  }
+  if (permissions.display_server === 'x11') return 'Esc stops Computer Use.'
+  return null
+}
+
 function permissionStateLabel(state: OsPermissionStatus['screen_capture']): string {
   switch (state) {
     case 'granted':
@@ -787,9 +802,10 @@ function InputGuardSetup(props: { onError: (message: string | null) => void }): 
   return (
     <div>
       <p className="model-help">
-        The desktop portal is preferred. This small privileged watcher is used only when the
-        compositor cannot activate the global shortcut. It runs only during Computer Use,
-        recognizes Ctrl+Shift+Esc, and never reports individual keys.
+        Used only when the compositor cannot register the stop shortcut.
+        <InfoTip>
+          Runs only during Computer Use, recognizes Ctrl+Shift+Esc, and never reports other keys.
+        </InfoTip>
       </p>
       <dl className="customization-permissions">
         <div>
@@ -969,11 +985,7 @@ function ChatSection(props: SectionProps): React.JSX.Element {
       </header>
 
       <div className="settings-group">
-        <div className="section-label">Default chat model</div>
-        <p className="model-help">
-          Picked when no model is selected. Chat and agent share one model, so
-          this seeds both; the model itself loads on the first message.
-        </p>
+        <div className="section-label">Default chat model<InfoTip>Used in chat and agent when no model is selected. It loads on the first message.</InfoTip></div>
         <div className="settings-grid">
           <label>
             <span>Default chat model</span>
@@ -994,13 +1006,7 @@ function ChatSection(props: SectionProps): React.JSX.Element {
       </div>
 
       <div className="settings-group">
-        <div className="section-label">Chat memory</div>
-        <p className="model-help">
-          When on, relevant memories are injected into each chat turn and the
-          model can save and recall them with <code>save_memory</code> and{' '}
-          <code>recall_memory</code>. Incognito conversations never read or
-          write memories.
-        </p>
+        <div className="section-label">Chat memory<InfoTip>Relevant memories are added to each chat turn, and the model can save and recall them. Incognito conversations never read or write memories.</InfoTip></div>
         <label className="settings-toggle">
           <input
             type="checkbox"
@@ -1046,13 +1052,8 @@ function ChatSection(props: SectionProps): React.JSX.Element {
       </div>
 
       <div className="settings-group">
-        <div className="section-label">Dreaming</div>
-        <p className="model-help">
-          While the app is idle, the model reviews recent conversations and the
-          memory store — merging duplicates, pruning stale facts, and adding
-          what the conversations revealed. Auto runs it silently; ask prompts
-          first; off never runs it.
-        </p>
+        <div className="section-label">Dreaming<InfoTip>The model reviews recent conversations, then merges, prunes and adds memories. Auto runs without asking; Ask prompts first.</InfoTip></div>
+        <p className="model-help">Tidies memory while the app is idle.</p>
         <div className="toggle-list">
           {(
             [
@@ -1099,10 +1100,7 @@ function ChatSection(props: SectionProps): React.JSX.Element {
         <details className="dream-prompt-editor">
           <summary>Dreaming prompt</summary>
           <p className="model-help">
-            The system prompt each dreaming pass sends the model. The default asks
-            it to merge, prune, and add memories from recent conversations, and
-            lets it reply with a no-op when nothing needs to change. Customize it
-            to change what dreaming looks for or requires of the model.
+            The system prompt for each dreaming pass.
           </p>
           <textarea
             className="dream-prompt-textarea"
@@ -1159,10 +1157,7 @@ function ChatSection(props: SectionProps): React.JSX.Element {
             onChange={(event) => setFilter(event.target.value)}
           />
         </div>
-        <p className="model-help">
-          Everything the model has saved. Edit or delete any of it; pinned
-          memories are protected from dreaming's pruning.
-        </p>
+        <p className="model-help">Pinned memories are never pruned by dreaming.</p>
         {loadingMemories ? (
           <div className="manage-placeholder">Loading memories…</div>
         ) : visibleMemories.length === 0 ? (
@@ -1332,12 +1327,7 @@ function GenerateSection(props: SectionProps): React.JSX.Element {
       </header>
 
       <div className="settings-group">
-        <div className="section-label">Default models</div>
-        <p className="model-help">
-          Picked when no model is selected, and what the chat `generate_image` /
-          `generate_video` tools run with. Choose <em>None</em> to leave the tab empty until a
-          model is picked.
-        </p>
+        <div className="section-label">Default models<InfoTip>Used when no model is selected, and by the image and video tools in chat.</InfoTip></div>
         <div className="settings-grid">
           <label>
             <span>Default image model</span>
@@ -1394,9 +1384,8 @@ function GenerateSection(props: SectionProps): React.JSX.Element {
           </label>
         </div>
         <p className="model-help">
-          0 lets Brazier work it out from the frames and steps asked for, which suits most
-          machines. Raise it if a slow, CPU-only host is being cut off while still rendering;
-          a running job can always be stopped by hand.
+          0 picks a limit from the frames and steps requested. Raise it if a slow host is cut off
+          mid-render.
         </p>
       </div>
     </section>
@@ -1440,11 +1429,7 @@ function VoiceSection(props: SectionProps): React.JSX.Element {
       </header>
 
       <div className="settings-group">
-        <div className="section-label">Default model &amp; persona</div>
-        <p className="model-help">
-          The model is picked when none is selected, and is also what a voice session starts
-          with when the top bar has nothing chosen.
-        </p>
+        <div className="section-label">Default model &amp; persona<InfoTip>Used when no model is selected.</InfoTip></div>
         <div className="settings-grid">
           <label>
             <span>Default voice model</span>
@@ -1628,7 +1613,7 @@ function CustomizationSection(props: SectionProps): React.JSX.Element {
                     }
                     title={
                       key === 'computer' && window.brazier.platform === 'win32'
-                        ? 'Computer Use is unavailable on Windows in this beta.'
+                        ? 'Not available on Windows yet.'
                         : undefined
                     }
                     onChange={(event) => void toggleMode(key, event.target.checked)}
@@ -1665,11 +1650,7 @@ function CustomizationSection(props: SectionProps): React.JSX.Element {
       </div>
 
       <div className="settings-group">
-        <div className="section-label">App updates</div>
-        <p className="model-help">
-          Updates come from signed GitHub releases and ask before installing unless auto-download
-          is on.
-        </p>
+        <div className="section-label">App updates<InfoTip>Updates come from signed GitHub releases.</InfoTip></div>
         <div className="toggle-list">
           <label>
             <div>
@@ -1718,10 +1699,6 @@ function CustomizationSection(props: SectionProps): React.JSX.Element {
 
       <div className="settings-group">
         <div className="section-label">Computer Use</div>
-        <p className="model-help">
-          Desktop permissions, action settle delay, screenshot history budget, and model stacks live
-          in Computer Use settings.
-        </p>
         <div className="runtime-actions" style={{ marginTop: 10 }}>
           <button
             type="button"
@@ -1764,10 +1741,7 @@ function SupportSection(props: SectionProps): React.JSX.Element {
 
       <div className="settings-group">
         <div className="section-label">File an issue</div>
-        <p className="model-help">
-          Found a bug or want a feature? Open an issue on GitHub and attach the
-          support bundle below when the report is about something going wrong.
-        </p>
+        <p className="model-help">Attach the support bundle below when reporting a problem.</p>
         <div className="runtime-actions">
           <a
             className="primary-action support-link"
@@ -1782,12 +1756,8 @@ function SupportSection(props: SectionProps): React.JSX.Element {
       </div>
 
       <div className="settings-group">
-        <div className="section-label">Redacted support bundle</div>
-        <p className="model-help">
-          Includes engine, runtime, hardware, and toolchain information. Conversations, prompts,
-          responses, attachments, credentials, and logs are not included. User-home and Brazier
-          data-directory prefixes, URL credentials, and secret-bearing fields are removed.
-        </p>
+        <div className="section-label">Redacted support bundle<InfoTip>Conversations, prompts, responses, attachments, credentials and logs are left out. Home and data-directory paths, URL credentials and secret fields are removed.</InfoTip></div>
+        <p className="model-help">Engine, runtime, hardware and toolchain details only.</p>
         <div className="runtime-actions">
           <button className="primary-action" disabled={saving} onClick={() => void download()}>
             {saving ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />}
@@ -1879,10 +1849,7 @@ function RecommendedSection(props: SectionProps): React.JSX.Element {
               />
               <span>
                 Don&apos;t tell me when a recommendation changes
-                <small>
-                  Brazier otherwise mentions it on startup when a category you set up here has a
-                  newer suggestion.
-                </small>
+                <small>Otherwise Brazier mentions newer suggestions on startup.</small>
               </span>
             </label>
           </div>
@@ -2033,7 +2000,7 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
       ])
       await downloadJobsStore.refresh()
       setNotice(
-        `${bundle.label} is in the download queue. Brazier has also prepared its vision projector, inference runtime, and Computer Use workspace mode.`
+        `${bundle.label} is downloading, and Computer Use mode is on.`
       )
     } catch (cause) {
       props.onError(errorText(cause))
@@ -2056,9 +2023,7 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
     <section>
       <header className="manage-heading">
         <h2>Computer use</h2>
-        <p>
-          Permissions, timing, and screenshot history. Any vision-capable chat model can drive it.
-        </p>
+        <p>Permissions and timing. Any chat model that can see images can drive it.</p>
       </header>
 
       <div className="settings-group">
@@ -2127,14 +2092,12 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
       </div>
 
       <div className="settings-group">
-        <div className="section-label">Execution &amp; permissions</div>
-        <p className="model-help">
-          Desktop capture, input injection, the always-visible safety overlay, and the global
-          emergency shortcut are required for desktop targets. Browser target does not need these OS
-          grants.
-        </p>
+        <div className="section-label">Execution &amp; permissions<InfoTip>Controlling the desktop needs screen capture, input control, the safety overlay and the stop shortcut. The built-in browser needs none of these.</InfoTip></div>
         <label className="model-field" style={{ maxWidth: 360, marginBottom: 16 }}>
-          <span>Action settle delay (milliseconds)</span>
+          <span>
+            Action settle delay (ms)
+            <InfoTip>How long to wait after an action before the next screenshot.</InfoTip>
+          </span>
           <input
             type="number"
             min={0}
@@ -2155,13 +2118,16 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
               }
             }}
           />
-          <small>
-            Wait after an input action before capturing the next screenshot. Explicit wait actions
-            are not delayed again.
-          </small>
+          
         </label>
         <label className="model-field" style={{ maxWidth: 360, marginBottom: 16 }}>
-          <span>Screenshots kept in history</span>
+          <span>
+            Screenshots kept in history
+            <InfoTip>
+              How many recent screenshots the model sees on each step. Each costs about 1,500
+              tokens; Fara is trained with 3.
+            </InfoTip>
+          </span>
           <input
             type="number"
             min={1}
@@ -2182,10 +2148,7 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
               }
             }}
           />
-          <small>
-            How many recent screenshots the model can see on each step. Each costs roughly 1500
-            tokens of context; Fara is trained with 3.
-          </small>
+          
         </label>
         {permissions ? (
           <dl className="customization-permissions">
@@ -2218,11 +2181,11 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
             ) : null}
           </dl>
         ) : (
-          <p className="model-help">Could not read OS permission status from the host. Reopen this section to try again.</p>
+          <p className="model-help">Could not read permission status. Reopen this section to retry.</p>
         )}
-        {window.brazier.platform === 'linux' ? (
+        {window.brazier.platform === 'linux' && permissions?.display_server === 'wayland' ? (
           <div style={{ marginTop: 14 }}>
-            <div className="section-label">Wayland emergency fallback</div>
+            <div className="section-label">Stop shortcut fallback</div>
             <InputGuardSetup onError={props.onError} />
           </div>
         ) : null}
@@ -2235,19 +2198,15 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
             {requestingComputerPermissions ? <LoaderCircle className="spin" size={14} /> : null}
             {requestingComputerPermissions ? 'Waiting for OS approval…' : 'Request desktop access'}
           </button>
-          <span className="model-help">
-            On Wayland this requests Screen Share, Remote Desktop, and Ctrl+Shift+Esc. X11 and macOS
-            use Esc. Computer Use stays disabled unless a safety guard is verified.
-          </span>
+          <span className="model-help">{desktopAccessHint(permissions)}</span>
         </div>
       </div>
 
       <div className="settings-group">
-        <div className="section-label">Fara1.5 models</div>
+        <div className="section-label">Fara1.5 models<InfoTip>Q4_K_M GGUF conversions of Microsoft&apos;s MIT-licensed Fara1.5.</InfoTip></div>
         <p className="model-help">
-          These are balanced Q4_K_M GGUF conversions of Microsoft&apos;s MIT-licensed Fara1.5
-          releases. The 4B model is the recommended starting point; larger variants improve
-          multi-step reliability but need substantially more memory and compute.
+          Start with the 4B model. Larger ones are more reliable on multi-step tasks but need much
+          more memory.
         </p>
         <div className="runtime-offer-list computer-model-offers">
           {MANAGED_FARA_BUNDLES.map((bundle) => {
@@ -2358,12 +2317,9 @@ function ComputerUseSection(props: SectionProps): React.JSX.Element {
       </div>
 
       <div className="settings-group">
-        <div className="section-label">What Brazier manages</div>
+        <div className="section-label">Browser</div>
         <p className="model-help">
-          Downloads are resumable and remain visible in the global activity tray. The matching
-          projector is loaded automatically when the model starts, and the runtime uses the
-          hardware target selected under Runtimes. Browser tasks use an installed Chromium-family
-          browser in a fresh dedicated profile; desktop control remains opt-in.
+          Browser tasks run in an installed Chromium-family browser with a fresh profile.
         </p>
       </div>
     </section>
@@ -2754,8 +2710,7 @@ function LibrarySection(props: SectionProps): React.JSX.Element {
       <div className="settings-group">
         <div className="section-label">Other model folders · {daemonPathLabel(connectionProfile)}</div>
         <p className="model-help">
-          Add directories that already contain GGUF or MLX weights. Brazier scans them alongside
-          downloads on {hostPhrase(connectionProfile)}.
+          Folders that already hold GGUF or MLX weights.
         </p>
         {configuredPaths.length > 0 && (
           <div className="library-path-list">
@@ -2852,8 +2807,7 @@ function LibrarySection(props: SectionProps): React.JSX.Element {
               ))}
             </div>
             <p className="model-help">
-              Use Choose folder for any other directory. Remove added folders in Engine
-              configuration → Model library folders.
+              Remove added folders in Engine configuration.
             </p>
           </div>
         )}
@@ -3687,9 +3641,8 @@ function DiscoverSection(props: SectionProps): React.JSX.Element {
         <div className="settings-group">
           <div className="section-label">Waiting for access</div>
           <p className="model-help">
-            You asked to install gated models whose terms are accepted on Hugging Face, not in
-            Brazier. Each is re-checked while this page is open — once access is granted, come back
-            here and install.
+            Accept each model&apos;s terms on Hugging Face. Access is re-checked while this page is
+            open; install once it is granted.
           </p>
           <div className="access-request-list">
             {accessRequests.map((request) => (
@@ -3850,8 +3803,8 @@ function DiscoverSection(props: SectionProps): React.JSX.Element {
         <div className="bundle-assemble">
           <div className="section-label">Add any model from Hugging Face</div>
           <p className="manage-subtext">
-            Brazier reads the checkpoint's header to work out its architecture, then fills in the
-            VAE and text encoders sd-cli will need. Review the file list before installing.
+            Brazier adds the VAE and text encoders the checkpoint needs. Review the file list before
+            installing.
           </p>
           <form className="build-form" onSubmit={(event) => void assembleBundle(event)}>
             <label>
@@ -5233,7 +5186,7 @@ function RuntimesSection(props: SectionProps): React.JSX.Element {
               const installedVersion = status?.installed_version
               const latestVersion = status?.latest_version
               const versionLine = [
-                'Official CLI prebuilts on Linux/Windows. macOS releases are XCFramework-only — build from source there.',
+                props.hardware?.os === 'macos' ? 'No prebuilt for macOS. Build from source below.' : null,
                 runtimeArch ? `Built for ${runtimeArch}` : null,
                 installed && installedVersion ? `Installed · ${installedVersion}` : null,
                 updateAvailable && latestVersion ? `Latest · ${latestVersion}` : null,
@@ -5386,16 +5339,16 @@ function RuntimesSection(props: SectionProps): React.JSX.Element {
                   </strong>
                   <span>
                     {engine === 'streaming-asr'
-                      ? 'Build an isolated Python environment with Transformers for Nemotron streaming ASR. Requires uv.'
+                      ? 'Nemotron streaming speech recognition. Needs uv.'
                       : engine === 'personaplex'
-                        ? 'Build PersonaPlex / Moshi (Linux CUDA) for realtime Voice mode. Requires uv.'
+                        ? 'Realtime Voice mode with CUDA. Needs uv.'
                         : engine === 'personaplex-mlx'
-                          ? 'Build PersonaPlex-MLX for realtime Voice mode on Apple Silicon. Requires uv and HF access to nvidia/personaplex-7b-v1.'
+                          ? 'Realtime Voice mode. Needs uv and Hugging Face access to nvidia/personaplex-7b-v1.'
                           : engine === 'whisperkit'
-                            ? 'Build WhisperKit (Argmax) for on-device CoreML ASR on Apple Silicon. Requires Xcode/Swift. Models download on first use.'
+                            ? 'CoreML speech recognition. Needs Xcode or Swift. Models download on first use.'
                             : engine === 'stable-diffusion.cpp'
                               ? 'Build sd-cli from source or a trusted fork.'
-                              : 'Build a local Python environment with uv. Required for MLX models on Apple Silicon.'}
+                              : 'Runs MLX models. Needs uv.'}
                   </span>
                 </div>
                 <button
@@ -5412,8 +5365,8 @@ function RuntimesSection(props: SectionProps): React.JSX.Element {
         </div>
         {runtimeTab === 'language' && managedTargets.some((target) => !target.available) && (
           <p className="model-help">
-            Grayed-out options need hardware or drivers that were not detected on this machine. You
-            can still build llama.cpp for them from source below.
+            Grayed-out options need hardware or drivers not found on this machine. You can still
+            build llama.cpp for them below.
           </p>
         )}
       </div>
@@ -5580,8 +5533,7 @@ function RuntimesSection(props: SectionProps): React.JSX.Element {
         </div>
         {updatesChecked && tabInstalledRuntimes.some((runtime) => runtime.kind === 'source') && (
           <p className="model-help">
-            Update checks compare each source build against the current upstream ref via git.
-            Builds made before commit tracking show the latest upstream commit and offer a rebuild.
+            Source builds are compared with their upstream ref.
           </p>
         )}
       </div>
@@ -5683,20 +5635,20 @@ function RuntimesSection(props: SectionProps): React.JSX.Element {
             </div>
             <p className="model-help">
               {isStreamingAsrBuild
-                ? 'Installs a bundled Transformers worker and its current upstream dependencies with uv (no Git checkout). Then download a Nemotron ASR Streaming model from Download models.'
+                ? 'Installed with uv. Afterwards, download a Nemotron ASR Streaming model from Download models.'
                 : isSwiftBuild
-                  ? 'WhisperKit builds require Xcode or the Swift toolchain. CoreML models download on first transcription (or install via `brew install whisperkit-cli`).'
+                  ? 'Needs Xcode or the Swift toolchain. Models download on first transcription.'
                   : isPythonBuild
-                    ? 'MLX builds create an isolated Python environment with uv. Install uv (`brew install uv`) before starting the build.'
+                    ? 'Needs uv (`brew install uv`).'
                     : isWhisperBuild
-                      ? 'whisper.cpp builds produce the whisper-cli binary used to transcribe audio and video soundtracks before chat.'
+                      ? 'Builds whisper-cli, which transcribes audio and video attachments.'
                       : buildEngine === 'stable-diffusion.cpp'
-                        ? 'stable-diffusion.cpp follows its upstream default branch unless you specify a branch, tag, or commit.'
+                        ? 'Builds the upstream default branch unless a branch, tag or commit is given.'
                       : props.hardware?.os === 'macos'
-                        ? 'macOS builds use Xcode Command Line Tools. Metal is the recommended GPU target.'
+                        ? 'Needs Xcode Command Line Tools. Metal is the recommended GPU target.'
                         : props.hardware?.os === 'windows'
-                          ? 'Windows builds need Git, CMake, and Visual Studio 2022 Build Tools with the C++ workload.'
-                          : 'Linux builds need git, cmake, and a distro C++ toolchain. GPU targets also need the matching SDK or driver stack.'}
+                          ? 'Needs Git, CMake, and Visual Studio 2022 Build Tools with the C++ workload.'
+                          : 'Needs git, cmake and a C++ toolchain. GPU targets also need the matching SDK or drivers.'}
             </p>
             {!isPythonBuild && !isSwiftBuild && (
               <label className="slider-row">
@@ -5723,8 +5675,7 @@ function RuntimesSection(props: SectionProps): React.JSX.Element {
               </div>
             )}
             <p className="model-help">
-              Builds run locally with git and cmake into an isolated prefix. Non-upstream forks
-              execute untrusted native code — only build sources you trust.
+              Builds run locally. A fork runs untrusted native code: only build sources you trust.
             </p>
             <label className="settings-toggle">
               <input
@@ -5830,18 +5781,14 @@ function EngineSection(props: SectionProps): React.JSX.Element {
     <section>
       <header className="manage-heading">
         <h2>Engine configuration</h2>
-        <p>
-          llama-server launch flags. Changes take effect on the next generation. Sampling lives in
-          the menu next to the model picker.
-        </p>
+        <p>llama-server launch flags. Changes apply on the next generation.</p>
       </header>
       <div className="settings-group">
         <div className="section-label">
           Model library folders · {daemonPathLabel(connectionProfile)}
         </div>
         <p className="model-help">
-          Extra directories scanned for GGUF models. Removing a folder hides those models in Brazier
-          but does not delete files on disk.
+          Removing a folder hides its models. Files stay on disk.
         </p>
         {draft.extra_model_library_paths.length === 0 ? (
           <div className="manage-placeholder">
@@ -5873,11 +5820,7 @@ function EngineSection(props: SectionProps): React.JSX.Element {
         )}
       </div>
       <div className="settings-group">
-        <div className="section-label">Generated media in chat</div>
-        <p className="model-help">
-          After a chat tool generates something, show it back to the model when the model can see
-          images. It can then check its own output against what was asked for.
-        </p>
+        <div className="section-label">Generated media in chat<InfoTip>When a chat tool generates an image, a model that can see images gets it back and can check it against the request.</InfoTip></div>
         <label className="settings-toggle">
           <input
             type="checkbox"
@@ -5909,12 +5852,7 @@ function EngineSection(props: SectionProps): React.JSX.Element {
         </label>
       </div>
       <div className="settings-group">
-        <div className="section-label">Generation memory</div>
-        <p className="model-help">
-          Image and video models load their own weights. On shared-memory machines they can exceed
-          RAM alongside a resident chat model. Auto evicts the chat model only when it will not fit,
-          then reloads it when generation finishes.
-        </p>
+        <div className="section-label">Generation memory<InfoTip>Image and video models load their own weights, which may not fit beside a loaded chat model. Auto unloads the chat model only when needed and reloads it afterwards.</InfoTip></div>
         <div className="settings-grid">
           <label>
             <span>When generating media</span>
@@ -6127,17 +6065,13 @@ function WebSearchSection(props: SectionProps): React.JSX.Element {
     <section>
       <header className="manage-heading">
         <h2>Web search</h2>
-        <p>
-          The engine behind web search in chat and agent. DuckDuckGo needs no key; Brave needs an
-          API key but doesn’t rate-limit.
-        </p>
+        <p>The search engine used by chat and agent.</p>
       </header>
       <div className="settings-group">
         <div className="section-label">Backend</div>
         <p className="model-help">
-          DuckDuckGo is keyless and works for most queries, but it sometimes serves a bot-check
-          challenge to honest clients. Brave (1000 free searches/month, then $5 per extra 1000)
-          has no such limit — if DuckDuckGo starts failing, add a Brave key and switch.
+          DuckDuckGo needs no key but sometimes blocks automated queries. Brave needs a key (1,000
+          free searches a month).
         </p>
         <div className="settings-grid">
           <label>
@@ -6344,9 +6278,8 @@ function ServerSection(props: SectionProps): React.JSX.Element {
         </header>
         <div className="settings-group">
           <p className="model-help">
-            <strong>{connectionProfile.name}</strong> is remote. Configure its listener, TLS, and API
-            keys on {connectionProfile.hostLabel}; this client will not change that host&apos;s service
-            exposure settings.
+            <strong>{connectionProfile.name}</strong> is remote. Change its listener, TLS and API
+            keys on {connectionProfile.hostLabel}.
           </p>
         </div>
       </section>
@@ -6371,11 +6304,11 @@ function ServerSection(props: SectionProps): React.JSX.Element {
         <div className="section-label">Network access</div>
         <label className="settings-toggle">
           <input type="checkbox" checked={settings.enabled} onChange={(event) => setSettings({ ...settings, enabled: event.target.checked })} />
-          <span>Enable network server<small>Off keeps Brazier private to this desktop app. On serves the OpenAI-compatible API on the configured port.</small></span>
+          <span>Enable network server<small>Serves the OpenAI-compatible API on the port below.</small></span>
         </label>
         <label className="settings-toggle">
           <input type="checkbox" checked={settings.localhostOnly} disabled={!settings.enabled} onChange={(event) => setSettings({ ...settings, localhostOnly: event.target.checked, allowInsecureRemote: false, apiKeyEnabled: event.target.checked ? settings.apiKeyEnabled : true })} />
-          <span>Listen on localhost only<small>On accepts connections only from this machine (127.0.0.1) — nothing else on your network can reach the server. Off listens on every local network interface.</small></span>
+          <span>Listen on localhost only<small>Only this machine can connect. Off listens on every network interface.</small></span>
         </label>
         {settings.pairedRemoteAccess && (!settings.enabled || settings.localhostOnly) ? (
           <p className="model-help">
@@ -6395,9 +6328,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
             <span>
               Also allow plaintext HTTP from other devices
               <small>
-                Other devices use this computer&apos;s HTTPS certificate, which pairing invites pin.
-                Turn this on only for clients that cannot use HTTPS: API keys are not encrypted over
-                plaintext. Anonymous non-loopback access is never allowed.
+                Only for clients that cannot use HTTPS. API keys are sent unencrypted.
               </small>
             </span>
           </label>
@@ -6438,7 +6369,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
         <div className="section-label">Authentication</div>
         <label className="settings-toggle">
           <input type="checkbox" checked={settings.apiKeyEnabled} disabled={!settings.enabled || !settings.localhostOnly} onChange={(event) => setSettings({ ...settings, apiKeyEnabled: event.target.checked })} />
-          <span>Require API key<small>Every named key below is accepted. Keys are stored securely and shown in full only once, right after you create them.</small></span>
+          <span>Require API key<small>Keys are shown in full only once, when created.</small></span>
         </label>
         {settings.keys.length > 0 && (
           <div className="server-key-list">
@@ -6481,7 +6412,7 @@ function ServerSection(props: SectionProps): React.JSX.Element {
         <div className="section-label">Model loading</div>
         <label className="settings-toggle">
           <input type="checkbox" checked={settings.jitLoading} onChange={(event) => setSettings({ ...settings, jitLoading: event.target.checked })} />
-          <span>Enable JIT model loading<small>Allow API requests to start the selected local model when it is not already resident.</small></span>
+          <span>Enable JIT model loading<small>API requests can load the selected model when it is not loaded.</small></span>
         </label>
       </div>
       {notice && <p className="model-help">{notice}</p>}
@@ -6611,10 +6542,7 @@ function RemoteSection(props: SectionProps): React.JSX.Element {
     <section>
       <header className="manage-heading">
         <h2>Remote servers</h2>
-        <p>
-          Use models from an OpenAI-compatible server you already run, like vLLM or llama-server.
-          They appear in the model picker alongside local ones.
-        </p>
+        <p>Add models from an OpenAI-compatible server such as vLLM or llama-server.</p>
       </header>
 
       {loading ? (
@@ -6755,8 +6683,8 @@ function RemoteSection(props: SectionProps): React.JSX.Element {
               <span>llama.cpp server (send KV cache slot hints)</span>
             </label>
             <p className="model-help">
-              Requests leave this machine. A server reached over plain HTTP carries your
-              conversation in the clear, which is fine on a network you trust and not otherwise.
+              Requests leave this machine. Over plain HTTP the conversation is unencrypted; use it
+              only on a network you trust.
             </p>
             <button className="primary-action" type="submit" disabled={saving}>
               {saving ? <LoaderCircle className="spin" size={14} /> : 'Add server'}
@@ -6874,10 +6802,7 @@ function AgentSection(props: SectionProps): React.JSX.Element {
     <section>
       <header className="manage-heading">
         <h2>Agent</h2>
-        <p>
-          Simple uses the standard sandboxed tools. Powerful adds the extra tools you enable below.
-          Both keep approvals and sandboxing.
-        </p>
+        <p>Simple has the standard tools. Powerful adds the ones enabled below.</p>
       </header>
 
       {loading ? (
@@ -6914,8 +6839,8 @@ function AgentSection(props: SectionProps): React.JSX.Element {
                       <strong>{runtime.name}</strong>
                       <small>
                         {runtime.id === 'simple'
-                          ? 'A low bloat harness for lightweight work or low-context models'
-                          : 'A feature-rich harness for more in depth work'}
+                          ? 'Lightweight, for small tasks or models with little context'
+                          : 'More tools, for longer and more involved work'}
                       </small>
                       {unavailable && runtime.unavailable_reason && (
                         <small>{runtime.unavailable_reason}</small>
@@ -6931,17 +6856,15 @@ function AgentSection(props: SectionProps): React.JSX.Element {
           <div className="settings-group">
             <div className="section-label">Powerful mode tools</div>
             <p className="model-help">
-              These extra tools are only exposed to Powerful mode sessions. They default to on;
-              toggle the ones you want new Powerful tasks to start with. Each task can still trim
-              its own set in the Agent header&apos;s Tools menu.
+              Defaults for new Powerful tasks. Each task can change its own set in the Tools menu.
             </p>
             {selected !== 'powerful' && (
               <p className="model-help">
-                Powerful mode is not the default yet. Switch the mode above to use these tools.
+                Switch to Powerful mode above to use these tools.
               </p>
             )}
             {powerToolsCatalog.length === 0 ? (
-              <p className="model-help">No power tools yet — they land in a later build.</p>
+              <p className="model-help">No extra tools in this build.</p>
             ) : (
               <div className="power-tools-list">
                 {powerToolsCatalog.map((tool) => {
@@ -6971,9 +6894,8 @@ function AgentSection(props: SectionProps): React.JSX.Element {
           <div className="settings-group">
             <div className="section-label">Trust boundary</div>
             <p className="model-help">
-              The agent worker reaches the machine only through <code>POST /api/v1/agent/exec</code>.
-              The host applies Seatbelt or Bubblewrap when available, binds approvals to tool
-              arguments, and can refuse host escape in sandbox-only mode.
+              Agent tools run through the host, which sandboxes them when it can and ties each
+              approval to the exact tool arguments.
             </p>
           </div>
         </>
