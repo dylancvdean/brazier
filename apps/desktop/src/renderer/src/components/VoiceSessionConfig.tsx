@@ -458,8 +458,10 @@ export function VoiceSessionConfig(props: Props): React.JSX.Element {
         {runtimes.length === 0 ? (
           <>
             <p className="voice-notice">
-              None built yet. Use PersonaPlex MLX on Apple Silicon (needs a Hugging Face token and the
-              nvidia/personaplex-7b-v1 license), or PersonaPlex / Moshi on Linux with CUDA.
+              None built yet.
+              {window.brazier.platform === 'darwin'
+                ? ' PersonaPlex MLX needs a Hugging Face token and the nvidia/personaplex-7b-v1 license.'
+                : ' PersonaPlex needs Linux with CUDA.'}
             </p>
             {props.onOpenManage ? (
               <div className="mode-empty-actions compact">

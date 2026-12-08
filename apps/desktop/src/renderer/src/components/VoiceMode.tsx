@@ -276,9 +276,8 @@ export function VoiceMode(props: Props): React.JSX.Element {
     <p className="voice-danger">
       <AlertTriangle size={14} />
       <span>
-        Voice control of agents is very experimental. Held actions need a spoken yes, but with
-        permissions skipped the agent acts on whatever it thought it heard. Don’t point it at
-        anything you care about.
+        Experimental. Held actions need a spoken yes; with permissions skipped, the agent acts on
+        whatever it heard.
       </span>
     </p>
   )
