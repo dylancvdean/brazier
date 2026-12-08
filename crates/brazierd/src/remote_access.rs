@@ -165,11 +165,18 @@ impl RemoteAccess {
         if self.primary.is_some() {
             return Ok(self.status().await);
         }
-        let port = port.unwrap_or_else(|| load(&self.data_dir).port);
+        let saved = load(&self.data_dir);
+        let mut open = self.open.lock().await;
+        // Paired devices and open invites already point at the saved port, so a
+        // requested port only applies the first time the listener is enabled.
+        let port = match open.as_ref() {
+            Some(current) => current.port,
+            None if saved.enabled => saved.port,
+            None => port.unwrap_or(saved.port),
+        };
         anyhow::ensure!(port != 0, "choose a port between 1 and 65535");
         {
-            let mut open = self.open.lock().await;
-            if open.as_ref().is_none_or(|current| current.port != port) {
+            if open.is_none() {
                 let listener = tokio::net::TcpListener::bind(SocketAddr::new(
                     Ipv4Addr::UNSPECIFIED.into(),
                     port,
@@ -207,16 +214,14 @@ impl RemoteAccess {
                 },
             )?;
         }
+        drop(open);
         self.republish().await;
         Ok(self.status().await)
     }
 
     pub async fn disable(&self) -> anyhow::Result<Status> {
-        if self.primary.is_none() {
-            if let Some(open) = self.open.lock().await.take() {
-                open.task.abort();
-            }
-            let saved = load(&self.data_dir);
+        let saved = load(&self.data_dir);
+        if saved.enabled {
             save(
                 &self.data_dir,
                 Saved {
@@ -224,6 +229,11 @@ impl RemoteAccess {
                     ..saved
                 },
             )?;
+        }
+        if self.primary.is_none() {
+            if let Some(open) = self.open.lock().await.take() {
+                open.task.abort();
+            }
             self.republish().await;
         }
         Ok(self.status().await)
@@ -232,10 +242,11 @@ impl RemoteAccess {
     /// Reopen the saved listener at launch, or forget it once nothing needs it.
     pub async fn restore(&self, db: &Database) {
         let saved = load(&self.data_dir);
-        if !saved.enabled || self.primary.is_some() {
+        if !saved.enabled {
             return;
         }
         match still_needed(db).await {
+            Ok(true) if self.primary.is_some() => {}
             Ok(true) => {
                 if let Err(error) = self.enable(Some(saved.port)).await {
                     tracing::warn!(error = %format!("{error:#}"), "could not reopen the pairing listener; paired devices reconnect after it opens");
@@ -306,6 +317,15 @@ mod tests {
         tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
+        let again = controller
+            .enable(Some(port.wrapping_add(1).max(1)))
+            .await
+            .unwrap();
+        assert_eq!(
+            again.port,
+            Some(port),
+            "devices keep the port they paired on"
+        );
         let closed = controller.disable().await.unwrap();
         assert!(!closed.enabled && !closed.listening);
         assert_eq!(closed.tls_certificate_sha256, None);
