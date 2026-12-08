@@ -15,7 +15,6 @@ import {
   X
 } from 'lucide-react'
 import { createBottomFollower } from '../stickToBottom'
-import { AgentWorkerBanner } from './AgentWorkerBanner'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 
 import type {
@@ -28,9 +27,8 @@ import type {
   SandboxDescription,
   ToolExecutionRecord
 } from '../../../agent/core/types'
-import type { WorkerMessage } from '../../../agent/core/protocol'
+import type { WorkerMessage } from '../../../agent/daemonProtocol'
 import {
-  agentRunWasInterrupted,
   applyAgentWorktree,
   createAgentSession,
   decideAgentApproval,
@@ -43,7 +41,6 @@ import {
   fetchAgentWorktreeStatus,
   fetchAgentWorkspacePrompt,
   listAgentSessions,
-  markAgentRunInterrupted,
   sandboxBadge,
   saveAgentWorkspacePrompt,
   updateAgentSession,
@@ -359,6 +356,14 @@ function shouldShowMessage(message: AgentMessage): boolean {
   return true
 }
 
+function transcriptTime(timestamp: string): number {
+  const utc = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?$/.test(timestamp)
+    ? timestamp.replace(' ', 'T') + 'Z'
+    : timestamp
+  const time = Date.parse(utc)
+  return Number.isNaN(time) ? Infinity : time
+}
+
 /**
  * Merge committed messages and tool-call timeline entries into a single
  * timestamp-ordered list, so tool calls appear between the messages they
@@ -369,7 +374,7 @@ function shouldShowMessage(message: AgentMessage): boolean {
  * keep messages before tools, then fall back to original index so the order
  * stays stable.
  */
-function buildTranscriptRows(messages: AgentMessage[], timeline: TimelineEntry[]): TranscriptRow[] {
+export function buildTranscriptRows(messages: AgentMessage[], timeline: TimelineEntry[]): TranscriptRow[] {
   const rows: TranscriptRow[] = []
   for (const [index, message] of messages.entries()) {
     if (!shouldShowMessage(message)) continue
@@ -381,8 +386,8 @@ function buildTranscriptRows(messages: AgentMessage[], timeline: TimelineEntry[]
   rows.sort((a, b) => {
     const ta = a.kind === 'message' ? a.message.timestamp : a.entry.timestamp
     const tb = b.kind === 'message' ? b.message.timestamp : b.entry.timestamp
-    const byTime = ta.localeCompare(tb)
-    if (byTime !== 0) return byTime
+    const byTime = transcriptTime(ta) - transcriptTime(tb)
+    if (byTime) return byTime
     // Same instant: show the assistant/user text that introduced a tool before
     // the tool row itself.
     if (a.kind !== b.kind) return a.kind === 'message' ? -1 : 1
@@ -923,7 +928,7 @@ export function AgentMode(props: Props): React.JSX.Element {
     scrollAnchor.current?.scrollIntoView({ behavior: streaming || reasoning ? 'auto' : 'smooth' })
   }, [follower, transcriptRows.length, streaming, reasoning])
 
-  /** Reduce one worker event into the view. */
+  /** Reduce one daemon event into the view. */
   const applyEvent = useCallback((event: AgentEvent) => {
     switch (event.type) {
       case 'run-started': {
@@ -1209,7 +1214,12 @@ export function AgentMode(props: Props): React.JSX.Element {
           // Tool-only turns have nothing to show: the timeline row covers them.
           if (!shouldShowMessage(event.message)) return
         }
-        setMessages((current) => [...current, event.message])
+        setMessages((current) => current.some((message) =>
+          message.role === event.message.role && message.timestamp === event.message.timestamp &&
+          (message.role === 'tool' && event.message.role === 'tool'
+            ? message.toolCallId === event.message.toolCallId
+            : JSON.stringify(message) === JSON.stringify(event.message))
+        ) ? current : [...current, event.message])
         return
       }
       case 'run-completed': {
@@ -1243,9 +1253,9 @@ export function AgentMode(props: Props): React.JSX.Element {
       case 'compacted': {
         lastPromptTotalRef.current = null
         const kept = (event as { keptMessages?: AgentMessage[] }).keptMessages
-        setMessages((current) => [
+        setMessages((current) => kept ?? [
           { role: 'system', text: event.state.summary, timestamp: event.state.compactedAt },
-          ...(Array.isArray(kept) ? kept : current.slice(-6))
+          ...current.slice(-6)
         ])
         return
       }
@@ -1261,12 +1271,9 @@ export function AgentMode(props: Props): React.JSX.Element {
         applyEvent(message.event)
         return
       }
-      if (message.type === 'log' && message.level === 'error') {
-        onError(`Agent worker: ${message.message}`)
-      }
     })
     return unsubscribe
-  }, [applyEvent, onError])
+  }, [applyEvent])
 
   const loadGenRef = useRef(0)
   const submittingRef = useRef(false)
@@ -1324,12 +1331,11 @@ export function AgentMode(props: Props): React.JSX.Element {
         } catch {
           // Ignore quota / privacy mode failures.
         }
-        // Prefer the daemon's created_at for sorting so messages and tool
-        // executions share one clock format after restore.
+        // Keep the timestamp used by the event journal when replaying a live run.
         setMessages(
           detail.messages.map((record) => {
             const payload = record.payload
-            return { ...payload, timestamp: record.created_at ?? payload.timestamp }
+            return { ...payload, timestamp: payload.timestamp ?? record.created_at }
           })
         )
         setTimeline(timelineFromRecords(detail.tool_executions))
@@ -1354,16 +1360,7 @@ export function AgentMode(props: Props): React.JSX.Element {
         } else {
           setWorkspaceIsGit(false)
         }
-        // Leaving this view must not cancel the worker. Restore running so Stop
-        // is available after a remount; openSession skips rehydrate mid-run.
-        // A run this app is not carrying out was cut off by a quit, crash or
-        // update; showing it as running would leave a spinner that never ends.
-        const worker = await window.brazier.agent.status().catch(() => null)
-        const interrupted = agentRunWasInterrupted(detail.session, worker)
-        setRunning(detail.session.last_run_status === 'running' && !interrupted)
-        if (interrupted) {
-          void markAgentRunInterrupted(id).catch(() => undefined)
-        }
+        setRunning(['running', 'awaiting-approval'].includes(detail.session.last_run_status ?? ''))
         await window.brazier.agent.openSession(id)
       } catch (cause) {
         onError(errorText(cause))
@@ -1373,7 +1370,7 @@ export function AgentMode(props: Props): React.JSX.Element {
   )
 
   // After remount (chat → agent), reselect the last task so its history is on
-  // screen and rehydrated into the worker before the next prompt.
+  // screen and reconnect to any active daemon run.
   useEffect(() => {
     if (sessionIdRef.current) return
     let cancelled = false
@@ -2013,7 +2010,6 @@ export function AgentMode(props: Props): React.JSX.Element {
 
   return (
     <div className="agent-mode">
-      <AgentWorkerBanner onError={onError} />
       <header className="agent-header">
         <button
           className="agent-workspace"

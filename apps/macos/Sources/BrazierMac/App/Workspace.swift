@@ -104,6 +104,26 @@ struct WorkspaceRoot: View {
                 case .computer:
                     ComputerWorkspace(store: store)
                         .id(store.profile.id)
+                case .generate, .voice:
+                    if let client = store.client {
+                        if store.surface == .generate {
+                            GenerateView(client: client) { showingDownloads = true }
+                                .id(store.profile.id)
+                        } else {
+                            VoiceView(store: store, client: client) { showingDownloads = true }
+                                .id(store.profile.id)
+                        }
+                    } else if store.connecting {
+                        ProgressView("Connecting to Brazier…")
+                    } else {
+                        ContentUnavailableView {
+                            Label("No Host Connected", systemImage: "network.slash")
+                        } description: {
+                            Text(store.issue ?? "Connect to a Brazier host to continue.")
+                        } actions: {
+                            Button("Reconnect") { Task { await store.connect() } }
+                        }
+                    }
                 default:
                     ContentUnavailableView(store.surface.rawValue, systemImage: store.surface.icon,
                                            description: Text("This workspace will be available in a future native update."))

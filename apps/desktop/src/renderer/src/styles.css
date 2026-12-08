@@ -8836,32 +8836,6 @@ label.span-2 {
   white-space: pre-wrap;
 }
 
-.agent-worker-banner {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 8px 12px 0;
-  padding: 8px 12px;
-  border: 1px solid #4a4636;
-  border-radius: 8px;
-  color: #d8c68a;
-  font-size: 13px;
-}
-
-.agent-worker-banner.stopped {
-  border-color: #5a3033;
-  color: #e79a9a;
-}
-
-.agent-worker-banner button {
-  margin-left: auto;
-  padding: 2px 10px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-}
 
 /* A delete button armed by its first click; the second click confirms. */
 .confirm-armed,

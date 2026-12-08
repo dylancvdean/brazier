@@ -1,6 +1,5 @@
 /**
- * Runs the desktop's agent core inside the app. The core is the same code the desktop runs in a
- * utility process; here it runs on the JS thread and talks to the paired host with the app's
+ * Runs the agent core on the app's JS thread and talks to the paired host with the app's
  * streaming, certificate-pinned `fetch`.
  */
 import type { WorkerCommandInput, WorkerMessage } from '../../../desktop/src/agent/core/protocol';
@@ -62,7 +61,6 @@ export class AgentController {
     this.running.add(sessionId);
     return this.command({ type: 'run', sessionId, input: { text } }).finally(() => this.running.delete(sessionId));
   };
-  /** Whether this app is running the session now. A session the host calls running that is not was cut short. */
   isRunning = (sessionId: string) => this.running.has(sessionId);
   /** Reload the session from the host, e.g. after its workspace changed. */
   open = (sessionId: string) => this.command({ type: 'open-session', sessionId });

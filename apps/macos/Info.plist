@@ -28,6 +28,8 @@
   <string>Brazier can connect to model hosts on your local network.</string>
   <key>NSAppleEventsUsageDescription</key>
   <string>Brazier uses System Events to perform approved desktop actions.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Brazier captures your microphone during a Voice session.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>

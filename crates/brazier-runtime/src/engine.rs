@@ -196,6 +196,7 @@ enum ActiveBackend {
     Remote {
         base_url: String,
         api_key: Option<String>,
+        certificate_sha256: Option<String>,
         /// The name the remote knows this model by, which is not our model id.
         model: String,
         llama_cpp_compatible: bool,
@@ -244,7 +245,7 @@ struct Endpoint {
     /// Which sampler names this server understands. Someone else's server gets
     /// the standard fields alone.
     dialect: llama::SamplerDialect,
-    remote: bool,
+    http: reqwest::Client,
 }
 
 /// What a locally launched server calls whichever model it has loaded.
@@ -2275,6 +2276,7 @@ impl Runtime {
                 ActiveBackend::Remote {
                     base_url: connection.base_url,
                     api_key: connection.api_key,
+                    certificate_sha256: connection.certificate_sha256,
                     model: remote_model,
                     llama_cpp_compatible: connection.llama_cpp_compatible,
                 },
@@ -2645,7 +2647,7 @@ impl Runtime {
                     api_key: None,
                     model_alias: LOCAL_MODEL_ALIAS.to_owned(),
                     dialect: llama::SamplerDialect::LlamaCpp,
-                    remote: false,
+                    http: self.http.clone(),
                 })
             }
             ActiveBackend::Mlx => {
@@ -2658,7 +2660,7 @@ impl Runtime {
                     api_key: None,
                     model_alias: server.model_ref.clone(),
                     dialect: llama::SamplerDialect::Mlx,
-                    remote: false,
+                    http: self.http.clone(),
                 })
             }
             ActiveBackend::Vllm => {
@@ -2672,12 +2674,13 @@ impl Runtime {
                     api_key: None,
                     model_alias: server.model_ref.clone(),
                     dialect: llama::SamplerDialect::OpenAi,
-                    remote: false,
+                    http: self.http.clone(),
                 })
             }
             ActiveBackend::Remote {
                 base_url,
                 api_key,
+                certificate_sha256,
                 model,
                 llama_cpp_compatible,
             } => Ok(Endpoint {
@@ -2689,7 +2692,10 @@ impl Runtime {
                 } else {
                     llama::SamplerDialect::OpenAi
                 },
-                remote: true,
+                http: match certificate_sha256 {
+                    Some(pin) => remote::client(Some(pin))?,
+                    None => self.remote_http.clone(),
+                },
             }),
         }
     }
@@ -2802,6 +2808,21 @@ impl Runtime {
         self: &Arc<Self>,
         request: &ChatCompletionRequest,
     ) -> anyhow::Result<tokio::sync::mpsc::Receiver<anyhow::Result<StreamEvent>>> {
+        self.generate_stream_with_agent_broker(request, false).await
+    }
+
+    pub async fn generate_agent_stream(
+        self: &Arc<Self>,
+        request: &ChatCompletionRequest,
+    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<anyhow::Result<StreamEvent>>> {
+        self.generate_stream_with_agent_broker(request, true).await
+    }
+
+    async fn generate_stream_with_agent_broker(
+        self: &Arc<Self>,
+        request: &ChatCompletionRequest,
+        agent_broker_owns_tools: bool,
+    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<anyhow::Result<StreamEvent>>> {
         let runtime = Arc::clone(self);
         let request = request.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -2846,6 +2867,7 @@ impl Runtime {
                 profile,
                 tools_active,
                 local_generation,
+                agent_broker_owns_tools,
                 images,
                 documents,
                 known_blobs,
@@ -3011,11 +3033,7 @@ impl Engine for Runtime {
                 object.remove("tools");
             }
             let response = match llama::chat_once(
-                if endpoint.remote {
-                    &self.remote_http
-                } else {
-                    &self.http
-                },
+                &endpoint.http,
                 &endpoint.base_url,
                 endpoint.api_key.as_deref(),
                 &body,
@@ -3436,6 +3454,7 @@ async fn stream_tool_rounds(
     profile: Option<crate::model_settings::TextProfile>,
     tools_active: bool,
     local_generation: bool,
+    agent_broker_owns_tools: bool,
     images: Vec<tool_registry::ConversationImage>,
     documents: Vec<tool_registry::ConversationDocument>,
     known_blobs: Vec<String>,
@@ -3456,12 +3475,10 @@ async fn stream_tool_rounds(
     let mut first_token_at: Option<Instant> = None;
     // The fraction shown to the user must use the context the server actually
     // launched with, not merely the model's native maximum.
-    let context_total = Some(
-        profile
-            .as_ref()
-            .and_then(|profile| profile.context_size)
-            .unwrap_or(settings.context_size),
-    );
+    let context_total = profile
+        .as_ref()
+        .and_then(|profile| profile.context_size)
+        .or(local_generation.then_some(settings.context_size));
     let load_tx = Some(tx.clone());
     let client_tools = tool_registry::client_tool_names(&request);
     let mut spent_rounds = 0;
@@ -3490,11 +3507,7 @@ async fn stream_tool_rounds(
             body["stream_options"] = serde_json::json!({ "include_usage": true });
         }
         let mut chunks = match llama::open_chat_stream(
-            if endpoint.remote {
-                &runtime.remote_http
-            } else {
-                &runtime.http
-            },
+            &endpoint.http,
             &endpoint.base_url,
             endpoint.api_key.as_deref(),
             &body,
@@ -3559,7 +3572,7 @@ async fn stream_tool_rounds(
                     first_token_at.get_or_insert_with(Instant::now);
                 }
                 round_text.push_str(&content);
-                if !tools_active {
+                if !tools_active || agent_broker_owns_tools {
                     stream_content = Some(true);
                     if tx.send(Ok(StreamEvent::Content(content))).await.is_err() {
                         return Ok(());
@@ -3629,6 +3642,11 @@ async fn stream_tool_rounds(
             {
                 return Ok(());
             }
+            send_generation_end(tx, prompt_tokens, completion_tokens, first_token_at).await;
+            return Ok(());
+        }
+        if agent_broker_owns_tools {
+            let _ = tx.send(Ok(StreamEvent::ClientToolCalls(calls))).await;
             send_generation_end(tx, prompt_tokens, completion_tokens, first_token_at).await;
             return Ok(());
         }
@@ -4098,6 +4116,7 @@ mod tests {
                 api_key: Some("sk-test".into()),
                 enabled: true,
                 llama_cpp_compatible: false,
+                certificate_sha256: None,
             },
         )
         .await
@@ -4126,6 +4145,7 @@ mod tests {
                 api_key: None,
                 enabled: true,
                 llama_cpp_compatible: true,
+                certificate_sha256: None,
             },
         )
         .await
@@ -4158,6 +4178,7 @@ mod tests {
                 api_key: None,
                 enabled: false,
                 llama_cpp_compatible: false,
+                certificate_sha256: None,
             },
         )
         .await

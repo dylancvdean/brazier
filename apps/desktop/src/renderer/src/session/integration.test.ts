@@ -10,7 +10,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentEvent } from '../../../agent/core/types'
-import type { WorkerMessage } from '../../../agent/core/protocol'
+import type { WorkerMessage } from '../../../agent/daemonProtocol'
 import type { Message } from '../types'
 import { setDaemonAvailability } from '../daemonAvailability'
 
