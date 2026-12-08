@@ -51,7 +51,8 @@ for service in "$version_dir"/XPCServices/*.xpc; do
 done
 sign "$sparkle"
 sign "$app/Contents/MacOS/brazierd"
-sign "$app"
+codesign --force --sign "$identity" --keychain "$keychain" --timestamp --options runtime \
+  --entitlements "$project/Microphone.entitlements" "$app"
 codesign --verify --deep --strict "$app"
 
 notarize() {
