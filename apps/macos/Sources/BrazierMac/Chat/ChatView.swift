@@ -180,7 +180,7 @@ struct ChatView: View {
                 HStack {
                     Label("Editing as a new branch", systemImage: "pencil")
                     Spacer()
-                    Button("Cancel Edit", action: store.cancelEdit)
+                    Button("Cancel Edit", action: store.cancelEdit).disabled(store.savingPrompt)
                 }.font(.callout)
             }
             if !store.attachments.isEmpty {
@@ -190,7 +190,7 @@ struct ChatView: View {
                             HStack {
                                 Label(file.name, systemImage: "doc")
                                 Button { store.detach(file) } label: { Image(systemName: "xmark") }
-                                    .buttonStyle(.plain).help("Remove attachment")
+                                    .buttonStyle(.plain).help("Remove attachment").disabled(store.savingPrompt)
                             }
                             .padding(6).background(.quaternary, in: Capsule())
                         }
@@ -199,6 +199,7 @@ struct ChatView: View {
             }
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $store.draft)
+                    .disabled(store.savingPrompt)
                     .font(.body)
                     .scrollContentBackground(.hidden)
                     .focused($composerFocused)

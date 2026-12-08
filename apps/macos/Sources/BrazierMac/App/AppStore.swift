@@ -42,6 +42,7 @@ final class AppStore {
     var reasoning = ""
     var loadingMessage = ""
     var busy = false
+    var savingPrompt = false
     var connecting = false
     var issue: String?
     var profiles = [ConnectionProfile.local]
@@ -304,6 +305,7 @@ final class AppStore {
     }
 
     func detach(_ blob: Blob) {
+        guard !savingPrompt else { return }
         attachments.removeAll { $0.id == blob.id }
         guard !messages.contains(where: { $0.attachments.contains { $0["sha256"]?.string == blob.sha256 } }),
               unsavedBlobs.remove(blob.sha256) != nil, let client else { return }
@@ -320,10 +322,6 @@ final class AppStore {
             + (edited?.content.elements.filter { $0["type"]?.string != "text" } ?? []) + files.map(\.part)
         let node = Message(parent: edited == nil ? leaf : edited?.parent_id, role: "user",
                            content: parts.isEmpty || (parts.count == 1 && parts.first?["type"]?.string == "text") ? .string(text) : .array(parts))
-        draft = ""
-        attachments = []
-        editing = nil
-        draftBeforeEdit = nil
         beginReply(to: node, persistPrompt: true)
     }
 
@@ -335,6 +333,7 @@ final class AppStore {
     private func beginReply(to prompt: Message, persistPrompt: Bool) {
         guard !busy, let client, !model.isEmpty else { return }
         busy = true
+        savingPrompt = persistPrompt
         issue = nil
         partial = ""
         reasoning = ""
@@ -344,6 +343,7 @@ final class AppStore {
         generation = Task {
             defer {
                 busy = false
+                savingPrompt = false
                 partial = ""
                 reasoning = ""
                 loadingMessage = ""
@@ -365,6 +365,12 @@ final class AppStore {
                         }
                     }
                     messages.append(user)
+                    draft = ""
+                    let submitted = Set(prompt.attachments.compactMap { $0["sha256"]?.string })
+                    attachments.removeAll { submitted.contains($0.sha256) }
+                    editing = nil
+                    draftBeforeEdit = nil
+                    savingPrompt = false
                 }
                 leaf = user.id
                 let turn = selection.map { BrazierClient.HostTurn(conversation: $0, parent: user.id) }
