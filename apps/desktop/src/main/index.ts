@@ -11,6 +11,7 @@ import { AgentSupervisor, registerAgentIpc } from './agent'
 import { createRendererRecovery } from './rendererRecovery'
 import { terminateChildAndWait } from './childLifecycle'
 import { DesktopLifecycle } from './desktopLifecycle'
+import { GenerationReferences, type GenerationReferenceFile } from './generationReferences'
 import { DATA_DIR_BUSY_EXIT_CODE, discoverLocalDaemon, type LocalDaemonConnection } from './localDaemon'
 import {
   ConnectionProfileManager,
@@ -847,6 +848,7 @@ const agent = new AgentSupervisor()
 let checkForUpdates: (() => Promise<UpdateCheckResult>) | undefined
 let mainWindow: BrowserWindow | undefined
 const desktopLifecycle = new DesktopLifecycle()
+const generationReferences = new GenerationReferences()
 
 function repositoryRoot(): string {
   const candidates = [
@@ -1530,6 +1532,8 @@ async function createWindow(): Promise<void> {
     }
   })
   mainWindow = window
+  const owner = window.webContents.id
+  window.webContents.once('destroyed', () => { void generationReferences.releaseOwner(owner) })
   window.once('closed', () => {
     if (mainWindow === window) mainWindow = undefined
   })
@@ -1718,7 +1722,11 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
   }
   const profiles = new ConnectionProfileManager(
     openConnectionProfileStore(),
-    { startLocal: startDaemon, stopLocal: stopLocalDaemonAndWait }
+    {
+      startLocal: startDaemon,
+      stopLocal: stopLocalDaemonAndWait,
+      discardGenerationReferences: () => generationReferences.discardAll()
+    }
   )
   connectionProfiles = profiles
   installRendererConnectionGuard(profiles)
@@ -1774,6 +1782,17 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
     const { api_key: _secret, ...connection } = await profiles.connection()
     return { ...connection, ...(await agentRouting(agentProblem)) }
   })
+  handleTrusted(
+    'brazier:generation-reference:upload',
+    (event, expected: { id: string; address: string }, file: GenerationReferenceFile) =>
+      generationReferences.upload(event.sender.id, async () => {
+        const ready = await profiles.connection()
+        if (event.sender.isDestroyed()) throw new Error('The reference draft was discarded.')
+        return ready
+      }, expected, file)
+  )
+  handleTrusted('brazier:generation-reference:release', (event, id: string) =>
+    generationReferences.release(event.sender.id, id))
   handleTrusted('brazier:agent-execution:set', async (_event, mode: AgentExecutionMode) => {
     if (mode !== 'local' && mode !== 'host') throw new Error('Unknown agent execution location.')
     const before = profiles.agentExecution()

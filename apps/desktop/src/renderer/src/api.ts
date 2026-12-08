@@ -1,5 +1,5 @@
 import type { ContentPart, Conversation, HubModel, Memory, Message, Role } from './types'
-import { daemonFetch } from './daemonAvailability'
+import { assertDaemonMutationAllowed, daemonFetch } from './daemonAvailability'
 import {
   connection,
   rememberConnectionProfile,
@@ -3735,7 +3735,7 @@ export async function uploadAttachmentBlob(file: File): Promise<StoredBlob> {
     reader.readAsDataURL(file)
   })
   const dataBase64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl
-  const stored = await request<StoredBlob>('/api/v1/blobs', {
+  return request<StoredBlob>('/api/v1/blobs', {
     method: 'POST',
     body: JSON.stringify({
       mime_type: file.type || 'application/octet-stream',
@@ -3743,7 +3743,21 @@ export async function uploadAttachmentBlob(file: File): Promise<StoredBlob> {
       filename: file.name
     })
   })
-  return stored
+}
+
+export async function uploadGenerationReference(file: File): Promise<{
+  blob: StoredBlob
+  release: () => Promise<void>
+}> {
+  const { address, profile } = await connection()
+  const bytes = await file.arrayBuffer()
+  assertDaemonMutationAllowed({ method: 'POST' })
+  const { id, blob } = await window.brazier.uploadGenerationReference({ id: profile.id, address }, {
+    name: file.name,
+    mimeType: file.type,
+    bytes
+  })
+  return { blob, release: () => window.brazier.releaseGenerationReference(id) }
 }
 
 export function recordRun(

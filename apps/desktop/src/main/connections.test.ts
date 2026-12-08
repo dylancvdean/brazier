@@ -23,6 +23,7 @@ import {
   normalizePairingDaemonBaseUrl,
   verifyPairingOrigin
 } from './connections'
+import { GenerationReferences } from './generationReferences'
 
 const temporaryDirectories: string[] = []
 
@@ -1106,6 +1107,102 @@ describe('connection profile lifecycle and switching', () => {
     expect((await manager.connection()).address).toBe('https://fast.example')
     expect(manager.allowsRendererNetworkUrl('https://fast.example/health')).toBe(true)
     expect(manager.allowsRendererNetworkUrl('https://slow.example/health')).toBe(false)
+  })
+})
+
+describe('generation reference teardown', () => {
+  function setup(fetchDaemon = okFetch()) {
+    const store = new ConnectionProfileStore(temporarySettingsPath())
+    const remote = store.upsert({ name: 'Lab', baseUrl: 'https://lab.example', apiKey: 'lab-key' })
+    const post = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({
+      sha256: 'ref', mime_type: 'image/png', size_bytes: 1
+    }))
+    const remove = vi.fn(async (_url: string, _init?: RequestInit) => new Response(null, { status: 204 }))
+    const transport = vi.fn(() => (async (input, init) =>
+      init?.method === 'POST' ? post(String(input), init) : remove(String(input), init)) as typeof fetch)
+    const references = new GenerationReferences(transport)
+    const stopLocal = vi.fn()
+    const manager = new ConnectionProfileManager(store, {
+      startLocal: vi.fn(async () => ({ address: 'http://127.0.0.1:7614', api_key: 'local-key' })),
+      stopLocal,
+      fetch: fetchDaemon,
+      discardGenerationReferences: () => references.discardAll()
+    })
+    const upload = () => references.upload(1, () => manager.connection(), {
+      id: 'local', address: 'http://127.0.0.1:7614'
+    }, { name: 'reference.png', mimeType: 'image/png', bytes: new ArrayBuffer(1) })
+    return { manager, store, remote, upload, post, remove, stopLocal }
+  }
+
+  it('releases the draft with the old host and credential before using the new host', async () => {
+    const { manager, remote, upload, post, remove } = setup()
+    const { id } = await upload()
+    expect(JSON.parse(String(post.mock.calls[0][1]?.body)).draft_id).toBe(id)
+    let finishDelete!: () => void
+    remove.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { finishDelete = resolve })
+      return new Response(null, { status: 204 })
+    })
+    const switched = vi.fn()
+    const switching = manager.select(remote.id).then(switched)
+    await vi.waitFor(() => expect(remove).toHaveBeenCalledOnce())
+    const connected = vi.fn()
+    const connecting = manager.connection().then(connected)
+    expect(remove.mock.calls[0][0]).toBe(`http://127.0.0.1:7614/api/v1/blobs/drafts/${id}`)
+    expect(new Headers(remove.mock.calls[0][1]?.headers).get('authorization')).toBe('Bearer local-key')
+    await Promise.resolve()
+    expect(switched).not.toHaveBeenCalled()
+    expect(connected).not.toHaveBeenCalled()
+    finishDelete()
+    await Promise.all([switching, connecting])
+    expect(connected).toHaveBeenCalledWith(expect.objectContaining({ address: 'https://lab.example' }))
+  })
+
+  it('releases the draft before stopping the owned daemon on quit', async () => {
+    const { manager, upload, remove, stopLocal } = setup()
+    await upload()
+    await manager.shutdown()
+    expect(remove).toHaveBeenCalledOnce()
+    expect(stopLocal).toHaveBeenCalledOnce()
+    expect(remove.mock.invocationCallOrder[0]).toBeLessThan(stopLocal.mock.invocationCallOrder[0])
+  })
+
+  it('keeps the old draft if validation or saving the new host fails', async () => {
+    const good = okFetch()
+    let rejectCandidate = true
+    const { manager, store, remote, upload, remove } = setup(async (input, init) => {
+      if (rejectCandidate && String(input).startsWith('https://lab.example')) {
+        return new Response(null, { status: 401 })
+      }
+      return good(input, init)
+    })
+    const { id } = await upload()
+    await expect(manager.select(remote.id)).rejects.toThrow('rejected this API key')
+    rejectCandidate = false
+    const save = vi.spyOn(store, 'select').mockImplementationOnce(() => { throw new Error('disk full') })
+    await expect(manager.select(remote.id)).rejects.toThrow('disk full')
+    save.mockRestore()
+    expect(remove).not.toHaveBeenCalled()
+    expect((await manager.connection()).profile.id).toBe('local')
+    await manager.select(remote.id)
+    expect(remove.mock.calls[0][0]).toBe(`http://127.0.0.1:7614/api/v1/blobs/drafts/${id}`)
+  })
+
+  it('waits for an in-flight upload before releasing its lease', async () => {
+    const { manager, remote, upload, post, remove } = setup()
+    let finishUpload!: () => void
+    post.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { finishUpload = resolve })
+      return Response.json({ sha256: 'ref', mime_type: 'image/png', size_bytes: 1 })
+    })
+    const uploading = expect(upload()).rejects.toThrow('discarded')
+    await vi.waitFor(() => expect(post).toHaveBeenCalledOnce())
+    const switching = manager.select(remote.id)
+    await vi.waitFor(() => expect(manager.current().id).toBe(remote.id))
+    expect(remove).not.toHaveBeenCalled()
+    finishUpload()
+    await Promise.all([switching, uploading])
+    expect(remove).toHaveBeenCalledOnce()
   })
 })
 

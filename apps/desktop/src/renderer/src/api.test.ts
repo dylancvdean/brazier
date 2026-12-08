@@ -11,9 +11,10 @@ import {
   reasoningAfterTranscriptBoundary,
   streamCompletion,
   TurnInProgressError,
-  transcribeAudioIncrementally
+  transcribeAudioIncrementally,
+  uploadGenerationReference
 } from './api'
-import { setDaemonAvailability } from './daemonAvailability'
+import { DaemonOfflineError, setDaemonAvailability } from './daemonAvailability'
 import type { Message } from './types'
 
 function message(overrides: Partial<Message>): Message {
@@ -255,6 +256,44 @@ describe('stream completion boundaries', () => {
     const progress = vi.fn()
     await expect(downloadModel('owner/repo', 'test.gguf', progress)).resolves.toMatchObject({ path: '/models/test.gguf' })
     expect(progress).toHaveBeenCalledOnce()
+  })
+})
+
+describe('uploadGenerationReference', () => {
+  afterEach(() => {
+    invalidateConnectionCache()
+    setDaemonAvailability('checking')
+    vi.unstubAllGlobals()
+  })
+
+  it('checks mutation availability after reading the file and before invoking main', async () => {
+    const upload = vi.fn().mockResolvedValue({
+      id: 'lease',
+      blob: { sha256: 'reference', mime_type: 'image/png', size_bytes: 1 }
+    })
+    vi.stubGlobal('window', {
+      brazier: {
+        getConnection: vi.fn().mockResolvedValue({
+          address: 'http://localhost:9999',
+          profile: { id: 'local' }
+        }),
+        uploadGenerationReference: upload
+      }
+    })
+    invalidateConnectionCache()
+    setDaemonAvailability('healthy')
+    const file = new File([new Uint8Array([1])], 'ref.png', { type: 'image/png' })
+    vi.spyOn(file, 'arrayBuffer').mockImplementationOnce(async () => {
+      setDaemonAvailability('offline')
+      return new ArrayBuffer(1)
+    })
+
+    await expect(uploadGenerationReference(file)).rejects.toBeInstanceOf(DaemonOfflineError)
+    expect(upload).not.toHaveBeenCalled()
+
+    setDaemonAvailability('healthy')
+    await expect(uploadGenerationReference(file)).resolves.toMatchObject({ blob: { sha256: 'reference' } })
+    expect(upload).toHaveBeenCalledOnce()
   })
 })
 

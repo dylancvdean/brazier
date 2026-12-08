@@ -21,6 +21,7 @@ import type {
   RemoteConnectionProfileInput,
   VerifiedPairingOrigin
 } from '../main/connections'
+import type { GenerationReferenceFile, ReferenceBlob } from '../main/generationReferences'
 
 export type BrazierAgentExecution = AgentExecutionState
 
@@ -193,6 +194,13 @@ contextBridge.exposeInMainWorld('brazier', {
     invoke('brazier:connection-profiles:select', id),
   deleteConnectionProfile: (id: string): Promise<boolean> =>
     invoke('brazier:connection-profiles:delete', id),
+  uploadGenerationReference: (
+    expected: { id: string; address: string },
+    file: GenerationReferenceFile
+  ): Promise<{ id: string; blob: ReferenceBlob }> =>
+    invoke('brazier:generation-reference:upload', expected, file),
+  releaseGenerationReference: (id: string): Promise<void> =>
+    invoke('brazier:generation-reference:release', id),
   renameConnectionProfile: (id: string, name: string): Promise<BrazierRemoteConnectionProfile> =>
     invoke('brazier:connection-profiles:rename', id, name),
   connectionProfileStatus: (id: string): Promise<ConnectionProfileStatus> =>

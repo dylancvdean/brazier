@@ -83,6 +83,38 @@
             "steps": 4,
             "cfg_scale": 1.0
           }
+        },
+        {
+          "id": "flux-dev",
+          "label": "FLUX.1 dev",
+          "when": {
+            "name_patterns": [
+              "flux.1-dev",
+              "flux1-dev",
+              "flux1_dev"
+            ]
+          },
+          "requires": [
+            {
+              "flag": "vae",
+              "role": "VAE",
+              "repo_id": "black-forest-labs/FLUX.1-dev",
+              "path": "ae.safetensors",
+              "gated": true
+            },
+            {
+              "flag": "clip_l",
+              "role": "Text encoder (CLIP-L)",
+              "repo_id": "comfyanonymous/flux_text_encoders",
+              "path": "clip_l.safetensors"
+            },
+            {
+              "flag": "t5xxl",
+              "role": "Text encoder (T5-XXL)",
+              "repo_id": "comfyanonymous/flux_text_encoders",
+              "path": "t5xxl_fp16.safetensors"
+            }
+          ]
         }
       ],
       "supports_init_image": true
