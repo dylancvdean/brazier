@@ -149,10 +149,11 @@ public struct BrazierClient: Sendable {
         let runtime_build: JSONValue?
         let bundle_id: String?
         let parts: [BundlePart]?
+        let variant: String?
         public let gated: Bool?
 
-        struct BundlePart: Decodable, Sendable { let bundle_id: String }
-        var bundles: [String] { parts?.map(\.bundle_id) ?? bundle_id.map { [$0] } ?? [] }
+        struct BundlePart: Decodable, Sendable { let bundle_id: String; let variant: String? }
+        var bundles: [BundlePart] { parts ?? bundle_id.map { [.init(bundle_id: $0, variant: nil)] } ?? [] }
         public var canInstall: Bool { unresolved == nil && (files?.isEmpty == false || !bundles.isEmpty) }
     }
 
@@ -180,8 +181,18 @@ public struct BrazierClient: Sendable {
     public func installRecommendation(_ recommendation: ChatRecommendation, category: String) async throws {
         guard recommendation.canInstall else { return }
         if !recommendation.bundles.isEmpty {
-            for id in recommendation.bundles {
-                try await data("/api/v1/models/sdcpp/install/queue", method: "POST", body: .object(["id": .string(id)]))
+            let needsCatalog = recommendation.bundles.contains { $0.variant != nil || recommendation.variant != nil }
+            let catalog: List<JSONValue>? = needsCatalog ? try await request("/api/v1/models/sdcpp/catalog") : nil
+            for part in recommendation.bundles {
+                let id = part.bundle_id
+                var body: JSONValue = .object(["id": .string(id)])
+                if let variant = part.variant ?? recommendation.variant {
+                    guard let bundle = catalog?.data.first(where: { $0["id"]?.string == id }) else {
+                        throw BrazierError.response("Recommended bundle \(id) is unavailable.")
+                    }
+                    body = .object(["bundle": try Self.resolveBundleVariant(variant, in: bundle)])
+                }
+                try await data("/api/v1/models/sdcpp/install/queue", method: "POST", body: body)
             }
             return
         }
@@ -200,6 +211,37 @@ public struct BrazierClient: Sendable {
             body["build"] = .object(build)
         }
         try await data("/api/v1/recommendations/setups", method: "POST", body: .object(body))
+    }
+
+    static func resolveBundleVariant(_ label: String, in bundle: JSONValue) throws -> JSONValue {
+        guard case .object(var fields) = bundle, let id = fields["id"]?.string,
+              let key = fields["key"]?.string, let components = fields["components"] else {
+            throw BrazierError.response("The host returned an invalid model bundle.")
+        }
+        var picked: [String] = []
+        var matched = false
+        fields["components"] = .array(components.elements.map { component in
+            guard case .object(var values) = component,
+                  let variant = component["variants"]?.elements.first(where: { $0["label"]?.string == label }),
+                  let path = variant["path"]?.string else { return component }
+            matched = true
+            if variant["in_place"] != .bool(true) { picked.append(label) }
+            values["path"] = .string(path)
+            if let repository = variant["repo_id"]?.string, !repository.isEmpty { values["repo_id"] = .string(repository) }
+            for field in ["flag", "approx_bytes"] {
+                if let value = variant[field], value != .null { values[field] = value }
+            }
+            return .object(values)
+        })
+        guard matched else { throw BrazierError.response("Recommended variant \(label) is unavailable for \(id).") }
+        if !picked.isEmpty {
+            let slug = picked.joined(separator: "-").lowercased()
+                .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            fields["id"] = .string("\(id)-\(slug)")
+            fields["key"] = .string("\(key)-\(slug)")
+        }
+        return .object(fields)
     }
 
     public func installVoiceModel(_ model: Recommendations.Voice.Model) async throws {

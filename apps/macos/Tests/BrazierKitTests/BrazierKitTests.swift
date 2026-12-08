@@ -3,6 +3,23 @@ import XCTest
 @testable import BrazierKit
 
 final class BrazierKitTests: XCTestCase {
+    func testRecommendedBundleVariantOverridesCatalogDefault() throws {
+        let wire = #"""
+        {"id":"image","key":"image","components":[
+          {"repo_id":"default/model","path":"Q4.gguf","variants":[{"label":"Q3","repo_id":"smaller/model","path":"Q3.gguf","approx_bytes":30}]},
+          {"repo_id":"default/model","path":"vae.safetensors"}]}
+        """#
+        let bundle = try JSONDecoder().decode(JSONValue.self, from: Data(wire.utf8))
+        let resolved = try BrazierClient.resolveBundleVariant("Q3", in: bundle)
+        XCTAssertEqual(resolved["id"], .string("image-q3"))
+        XCTAssertEqual(resolved["key"], .string("image-q3"))
+        let components = try XCTUnwrap(resolved["components"]?.elements)
+        XCTAssertEqual(components.first?["path"], .string("Q3.gguf"))
+        XCTAssertEqual(components.first?["repo_id"], .string("smaller/model"))
+        XCTAssertEqual(components.last?["path"], .string("vae.safetensors"))
+        XCTAssertThrowsError(try BrazierClient.resolveBundleVariant("Q2", in: bundle))
+    }
+
     func testTraceGroupsToolOutputAndReasoningBeforeTheFinalAnswer() throws {
         let wire = #"""
         [
