@@ -57,7 +57,8 @@ import {
 import { prefillProgressLabel, type LocalModel, type PrefillProgress } from '../api'
 import { AGENT_SLASH_SUGGESTIONS } from '../composerCompletions'
 import { useDialogOverlay } from '../hooks/useDialogOverlay'
-import { modelDisplayName } from '../model-utils'
+import { isComputerUseModel, modelDisplayName } from '../model-utils'
+import { agentComputerWithoutAsking } from '../agentComputerUse'
 import { InlineCode } from './InlineCode'
 import { Markdown } from './Markdown'
 import { ReasoningDisclosure } from './ReasoningDisclosure'
@@ -542,6 +543,7 @@ function ApprovalCard({
 }): React.JSX.Element {
   const [note, setNote] = useState('')
   const elevation = approval.elevation
+  const computer = approval.tool === 'computer_use'
   const host = approval.environment === 'host' || elevation.requested_host_execution
   const paths = elevation.requested_filesystem_paths ?? []
   const location = approval.execution_location
@@ -631,9 +633,13 @@ function ApprovalCard({
             className="agent-approve-session"
             disabled={busy}
             onClick={() => onDecide(approval, 'approve', 'session')}
-            title={`Allow ${approval.scope_key} for the rest of this session`}
+            title={
+              computer
+                ? 'Allow every computer use action for the rest of this task'
+                : `Allow ${approval.scope_key} for the rest of this session`
+            }
           >
-            Allow for session
+            {computer ? 'Allow for this session' : 'Allow for session'}
           </button>
         )}
         <button
@@ -642,7 +648,7 @@ function ApprovalCard({
           disabled={busy}
           onClick={() => onDecide(approval, 'approve', 'once')}
         >
-          <Check size={14} /> Allow once
+          <Check size={14} /> {computer ? 'Allow this action' : 'Allow once'}
         </button>
       </div>
     </div>
@@ -844,24 +850,33 @@ export function AgentMode(props: Props): React.JSX.Element {
    * tools, plus whatever an older session already has enabled. A daemon from
    * before the core was marked hides only the power tools.
    */
+  const modelSeesImages = useMemo(
+    () => isComputerUseModel(props.models.find((candidate) => candidate.id === props.modelId)),
+    [props.models, props.modelId]
+  )
   const visibleTools = useMemo(() => {
-    if (powerfulMode) return tools
-    if (!tools.some((tool) => tool.simple_tool === true)) {
-      return tools.filter((tool) => tool.power_tool !== true)
+    const offered = tools.filter((tool) => tool.needs_vision !== true || modelSeesImages)
+    if (powerfulMode) return offered
+    if (!offered.some((tool) => tool.simple_tool === true)) {
+      return offered.filter((tool) => tool.power_tool !== true)
     }
-    return tools.filter(
+    return offered.filter(
       (tool) =>
         tool.simple_tool === true ||
+        tool.opt_in === true ||
         tool.name.startsWith('mcp/') ||
         (session?.enabled_tools?.includes(tool.name) ?? false)
     )
-  }, [tools, powerfulMode, session?.enabled_tools])
+  }, [tools, powerfulMode, session?.enabled_tools, modelSeesImages])
   const availableToolNames = useMemo(() => visibleTools.map((tool) => tool.name), [visibleTools])
   const enabledToolNames = useMemo(() => {
-    const selected = session?.enabled_tools ?? pendingEnabledTools ?? availableToolNames
+    const selected =
+      session?.enabled_tools ??
+      pendingEnabledTools ??
+      visibleTools.filter((tool) => tool.opt_in !== true).map((tool) => tool.name)
     const available = new Set(availableToolNames)
     return selected.filter((name) => available.has(name))
-  }, [session?.enabled_tools, pendingEnabledTools, availableToolNames])
+  }, [session?.enabled_tools, pendingEnabledTools, availableToolNames, visibleTools])
   const modelLabel = useMemo(() => {
     const model = props.models.find((candidate) => candidate.id === props.modelId)
     return props.modelId ? modelDisplayName(props.modelId, model).title : 'No model selected'
@@ -1026,6 +1041,17 @@ export function AgentMode(props: Props): React.JSX.Element {
         return
       }
       case 'approval-required': {
+        if (event.approval.tool === 'computer_use' && agentComputerWithoutAsking()) {
+          // "Allow without asking": answer for the user, this action only.
+          void decideAgentApproval(
+            event.approval.id,
+            'approve',
+            'once',
+            undefined,
+            event.approval.execution_location
+          ).catch((cause: unknown) => onError(errorText(cause)))
+          return
+        }
         setApprovals((current) =>
           current.some((entry) => entry.id === event.approval.id)
             ? current
@@ -1858,7 +1884,11 @@ export function AgentMode(props: Props): React.JSX.Element {
     // the task-per-worktree flow of mature coding-agent tools.
     setPendingWorkspace(nextWorkspace ?? null)
     setWorkspaceIsGit(nextWorkspaceIsGit)
-    setPendingEnabledTools(nextEnabledTools ? [...nextEnabledTools] : null)
+    // Computer use is turned on per task, so a new task starts without it.
+    const optIn = new Set(tools.filter((tool) => tool.opt_in === true).map((tool) => tool.name))
+    setPendingEnabledTools(
+      nextEnabledTools ? nextEnabledTools.filter((name) => !optIn.has(name)) : null
+    )
     setPendingPermissionMode(nextPermissionMode)
     setPendingConfineToWorktree(preferredWorktree(nextWorkspace, nextWorkspaceIsGit))
     setQueuedTurns([])

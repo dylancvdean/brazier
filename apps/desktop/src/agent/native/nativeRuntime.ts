@@ -848,6 +848,7 @@ export class NativeAgentSession implements AgentSession {
     const maxTurnsPerRun = this.maxTurnsPerRun ?? answerTurn
     const loopGuard = new LoopGuard(maxTurnsPerRun !== undefined ? { maxTurnsPerRun } : undefined)
     const toolImagesByCallId = new Map<string, ToolImage[]>()
+    const computerShotIds: string[] = []
     let nudge: string | undefined
     let emptyTurnNudged = false
 
@@ -1183,6 +1184,14 @@ export class NativeAgentSession implements AgentSession {
             }
             if (outcome.images.length > 0) {
               toolImagesByCallId.set(call.id, outcome.images)
+              // Each computer_use result is a full screenshot; the model keeps the latest three.
+              if (call.resolvedName === 'computer_use') {
+                computerShotIds.push(call.id)
+                while (computerShotIds.length > 3) {
+                  const old = computerShotIds.shift()
+                  if (old) toolImagesByCallId.delete(old)
+                }
+              }
             }
             const guardedOutput = loopGuard.afterCall(
               call.resolvedName,

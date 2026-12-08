@@ -1,5 +1,6 @@
 //! Agent policy, isolation, worktree, and execution components.
 
+pub mod agent_computer;
 #[cfg(feature = "execution")]
 pub mod agent_exec;
 pub mod agent_policy;

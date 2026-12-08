@@ -310,7 +310,9 @@ export class AgentWorkerCore {
     const tools = enabled
       ? this.tools.filter((tool) => enabled.includes(tool.name))
       : this.tools.filter(
-          (tool) => tool.powerTool !== true || remote.session.runtime_id === 'powerful'
+          (tool) =>
+            tool.optIn !== true &&
+            (tool.powerTool !== true || remote.session.runtime_id === 'powerful')
         )
     const [profile, defaults] = await Promise.all([
       unlessForbidden(broker.textProfile(remote.session.model), null),

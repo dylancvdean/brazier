@@ -128,6 +128,10 @@ export type AgentToolCatalogEntry = {
   power_tool?: boolean
   /** The pi-shaped core, plus `request_permission`: all Simple mode offers. */
   simple_tool?: boolean
+  /** Off until the user turns it on for a session, in either mode. */
+  opt_in?: boolean
+  /** Returns images, so it is offered only to a model with image input. */
+  needs_vision?: boolean
 }
 
 export async function fetchAgentCapabilities(): Promise<AgentCapabilities> {

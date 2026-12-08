@@ -6,8 +6,8 @@ pub mod tls;
 pub mod turns;
 
 pub use brazier_agent::{
-    agent_exec, agent_policy, agent_sandbox, agent_tools, agent_worktree, computer_browser,
-    computer_desktop, computer_exec, computer_fara, computer_policy,
+    agent_computer, agent_exec, agent_policy, agent_sandbox, agent_tools, agent_worktree,
+    computer_browser, computer_desktop, computer_exec, computer_fara, computer_policy,
 };
 pub use brazier_formats::{gguf_meta, wav};
 pub use brazier_protocol::{

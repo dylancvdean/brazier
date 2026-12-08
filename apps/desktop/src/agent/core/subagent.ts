@@ -146,7 +146,8 @@ export function resolveSubagentModel(
 
 /** Children inherit the parent's tools except further spawning. */
 export function childEnabledTools(parentTools: string[]): string[] {
-  return parentTools.filter((name) => name !== SPAWN_SUBAGENT_TOOL)
+  // A child has no one to ask, and `computer_use` asks before every action.
+  return parentTools.filter((name) => name !== SPAWN_SUBAGENT_TOOL && name !== 'computer_use')
 }
 
 export function isSubagentSession(
