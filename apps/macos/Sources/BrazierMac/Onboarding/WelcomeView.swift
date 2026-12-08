@@ -172,13 +172,14 @@ struct WelcomeView: View {
     private func loadRecommendations() { perform { recommendations = try await $0.recommendations() } }
 
     private func finish(showActivity: Bool = false) {
-        if step == 3, let client = store.client {
-            let modes = ["chat": selected.contains("text"), "agent": selected.contains("agent"),
-                         "generate": selected.contains("image") || selected.contains("video"),
-                         "voice": selected.contains("voice"), "computer": selected.contains("computer_use")]
-            perform { _ in
-                try await client.saveWorkspaceModes(modes)
-                store.workspaceModes = modes
+        if step == 3, selected.contains("computer_use"), store.client != nil {
+            perform { client in
+                var modes = try await client.workspaceModes()
+                if modes["computer"] == false {
+                    modes["computer"] = true
+                    try await client.saveWorkspaceModes(modes)
+                    store.workspaceModes = modes
+                }
                 close(showActivity: showActivity)
             }
         } else { close(showActivity: showActivity) }
