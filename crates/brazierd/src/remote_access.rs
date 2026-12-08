@@ -1,0 +1,328 @@
+//! Network access for pairing, opened on demand by the local desktop app.
+//!
+//! A desktop daemon normally listens on loopback only. Creating a pairing
+//! invite asks it to also serve the pinned self-signed HTTPS certificate on
+//! the configured port of every interface, without a restart, whichever
+//! desktop app started it. The choice is kept in the data directory, so the
+//! next launch by either app reopens the listener while paired devices or
+//! open invites remain.
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+
+use anyhow::Context as _;
+use serde::{Deserialize, Serialize};
+use tokio::{sync::Mutex, task::JoinHandle};
+
+use crate::{db::Database, local_daemon::DiscoveryPublisher, tls};
+
+pub const DEFAULT_PORT: u16 = 7614;
+const STATE_FILE: &str = "remote-access.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    pub enabled: bool,
+    pub port: u16,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_PORT,
+        }
+    }
+}
+
+fn state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("state").join(STATE_FILE)
+}
+
+pub fn load(data_dir: &Path) -> Saved {
+    std::fs::read(state_path(data_dir))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
+        .filter(|saved| saved.port != 0)
+        .unwrap_or_default()
+}
+
+pub fn save(data_dir: &Path, saved: Saved) -> anyhow::Result<()> {
+    let path = state_path(data_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, serde_json::to_vec_pretty(&saved)?)
+        .with_context(|| format!("write {}", temporary.display()))?;
+    std::fs::rename(&temporary, &path).with_context(|| format!("replace {}", path.display()))
+}
+
+/// Whether any device still needs the listener: an unrevoked client or an
+/// invite that can still be claimed.
+pub async fn still_needed(db: &Database) -> anyhow::Result<bool> {
+    if db
+        .list_api_clients()
+        .await?
+        .iter()
+        .any(|client| client.revoked_at.is_none())
+    {
+        return Ok(true);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    Ok(db.list_pairing_requests().await?.iter().any(|pairing| {
+        pairing.consumed_at.is_none()
+            && pairing.expires_at > now
+            && pairing.attempts < pairing.max_attempts
+    }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Status {
+    /// Saved so later launches reopen the listener.
+    pub enabled: bool,
+    /// Other devices can reach this daemon now.
+    pub listening: bool,
+    pub port: Option<u16>,
+    pub tls_certificate_sha256: Option<String>,
+    /// The launching app opened the network listener itself; change it there.
+    pub managed_by_launcher: bool,
+}
+
+struct Open {
+    port: u16,
+    sha256: String,
+    task: JoinHandle<()>,
+}
+
+pub struct RemoteAccess {
+    data_dir: PathBuf,
+    router: axum::Router,
+    /// The main listener's port and certificate when it already serves other devices.
+    primary: Option<(u16, String)>,
+    discovery: Option<DiscoveryPublisher>,
+    open: Mutex<Option<Open>>,
+}
+
+static CONTROLLER: OnceLock<RemoteAccess> = OnceLock::new();
+
+pub fn install(controller: RemoteAccess) -> &'static RemoteAccess {
+    CONTROLLER.get_or_init(|| controller)
+}
+
+pub fn controller() -> Option<&'static RemoteAccess> {
+    CONTROLLER.get()
+}
+
+impl RemoteAccess {
+    pub fn new(
+        data_dir: PathBuf,
+        router: axum::Router,
+        primary: Option<(u16, String)>,
+        discovery: Option<DiscoveryPublisher>,
+    ) -> Self {
+        Self {
+            data_dir,
+            router,
+            primary,
+            discovery,
+            open: Mutex::new(None),
+        }
+    }
+
+    pub async fn status(&self) -> Status {
+        let saved = load(&self.data_dir);
+        if let Some((port, sha256)) = &self.primary {
+            return Status {
+                enabled: true,
+                listening: true,
+                port: Some(*port),
+                tls_certificate_sha256: Some(sha256.clone()),
+                managed_by_launcher: true,
+            };
+        }
+        let open = self.open.lock().await;
+        Status {
+            enabled: saved.enabled,
+            listening: open.is_some(),
+            port: Some(open.as_ref().map_or(saved.port, |open| open.port)),
+            tls_certificate_sha256: open.as_ref().map(|open| open.sha256.clone()),
+            managed_by_launcher: false,
+        }
+    }
+
+    /// The certificate other devices are currently served, if any.
+    pub async fn certificate(&self) -> Option<String> {
+        self.status().await.tls_certificate_sha256
+    }
+
+    pub async fn enable(&self, port: Option<u16>) -> anyhow::Result<Status> {
+        if self.primary.is_some() {
+            return Ok(self.status().await);
+        }
+        let port = port.unwrap_or_else(|| load(&self.data_dir).port);
+        anyhow::ensure!(port != 0, "choose a port between 1 and 65535");
+        {
+            let mut open = self.open.lock().await;
+            if open.as_ref().is_none_or(|current| current.port != port) {
+                let listener = tokio::net::TcpListener::bind(SocketAddr::new(
+                    Ipv4Addr::UNSPECIFIED.into(),
+                    port,
+                ))
+                .await
+                .with_context(|| format!("port {port} is unavailable for other devices"))?;
+                let certificate = tls::load_or_create(&self.data_dir)?;
+                let listener =
+                    tls::DaemonListener::new(listener, Some(certificate.acceptor), false)?;
+                let router = self.router.clone();
+                let task = tokio::spawn(async move {
+                    if let Err(error) = axum::serve(
+                        axum::serve::ListenerExt::tap_io(listener, |_| {}),
+                        router.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, "pairing listener stopped");
+                    }
+                });
+                if let Some(previous) = open.replace(Open {
+                    port,
+                    sha256: certificate.sha256.clone(),
+                    task,
+                }) {
+                    previous.task.abort();
+                }
+                tracing::info!(port, sha256 = %certificate.sha256, "serving HTTPS to other devices for pairing");
+            }
+            save(
+                &self.data_dir,
+                Saved {
+                    enabled: true,
+                    port,
+                },
+            )?;
+        }
+        self.republish().await;
+        Ok(self.status().await)
+    }
+
+    pub async fn disable(&self) -> anyhow::Result<Status> {
+        if self.primary.is_none() {
+            if let Some(open) = self.open.lock().await.take() {
+                open.task.abort();
+            }
+            let saved = load(&self.data_dir);
+            save(
+                &self.data_dir,
+                Saved {
+                    enabled: false,
+                    ..saved
+                },
+            )?;
+            self.republish().await;
+        }
+        Ok(self.status().await)
+    }
+
+    /// Reopen the saved listener at launch, or forget it once nothing needs it.
+    pub async fn restore(&self, db: &Database) {
+        let saved = load(&self.data_dir);
+        if !saved.enabled || self.primary.is_some() {
+            return;
+        }
+        match still_needed(db).await {
+            Ok(true) => {
+                if let Err(error) = self.enable(Some(saved.port)).await {
+                    tracing::warn!(error = %format!("{error:#}"), "could not reopen the pairing listener; paired devices reconnect after it opens");
+                }
+            }
+            Ok(false) => {
+                if let Err(error) = self.disable().await {
+                    tracing::warn!(%error, "could not forget the unused pairing listener");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not check paired devices"),
+        }
+    }
+
+    async fn republish(&self) {
+        let Some(discovery) = &self.discovery else {
+            return;
+        };
+        let sha256 = self.certificate().await;
+        if let Err(error) = discovery.publish(sha256.as_deref()) {
+            tracing::warn!(%error, "could not update the desktop readiness descriptor");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_choice_round_trips_and_defaults_to_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(dir.path()), Saved::default());
+        save(
+            dir.path(),
+            Saved {
+                enabled: true,
+                port: 9000,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            load(dir.path()),
+            Saved {
+                enabled: true,
+                port: 9000
+            }
+        );
+        std::fs::write(state_path(dir.path()), b"{\"enabled\":true,\"port\":0}").unwrap();
+        assert_eq!(load(dir.path()), Saved::default());
+    }
+
+    #[tokio::test]
+    async fn opens_and_closes_an_https_listener_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let controller = RemoteAccess::new(dir.path().to_owned(), axum::Router::new(), None, None);
+        let status = controller.enable(Some(port)).await.unwrap();
+        assert!(status.enabled && status.listening);
+        assert_eq!(status.port, Some(port));
+        assert_eq!(
+            status.tls_certificate_sha256.as_ref().map(String::len),
+            Some(64)
+        );
+        assert!(load(dir.path()).enabled);
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let closed = controller.disable().await.unwrap();
+        assert!(!closed.enabled && !closed.listening);
+        assert_eq!(closed.tls_certificate_sha256, None);
+        assert!(!load(dir.path()).enabled);
+    }
+
+    #[tokio::test]
+    async fn a_launcher_owned_network_listener_is_reported_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = RemoteAccess::new(
+            dir.path().to_owned(),
+            axum::Router::new(),
+            Some((7614, "ab".repeat(32))),
+            None,
+        );
+        let status = controller.disable().await.unwrap();
+        assert!(status.listening && status.managed_by_launcher);
+        assert_eq!(status.port, Some(7614));
+    }
+}

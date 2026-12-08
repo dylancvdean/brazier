@@ -59,6 +59,35 @@ impl DataDirLock {
         local_control_key: Option<&str>,
         tls_certificate_sha256: Option<&str>,
     ) -> anyhow::Result<()> {
+        self.publisher(address, api_key, local_control_key)
+            .publish(tls_certificate_sha256)
+    }
+
+    /// Republishes this descriptor, e.g. once another listener serves HTTPS.
+    pub fn publisher(
+        &self,
+        address: &str,
+        api_key: Option<&str>,
+        local_control_key: Option<&str>,
+    ) -> DiscoveryPublisher {
+        DiscoveryPublisher {
+            discovery: self.discovery.clone(),
+            address: address.to_owned(),
+            api_key: api_key.map(str::to_owned),
+            local_control_key: local_control_key.map(str::to_owned),
+        }
+    }
+}
+
+pub struct DiscoveryPublisher {
+    discovery: PathBuf,
+    address: String,
+    api_key: Option<String>,
+    local_control_key: Option<String>,
+}
+
+impl DiscoveryPublisher {
+    pub fn publish(&self, tls_certificate_sha256: Option<&str>) -> anyhow::Result<()> {
         #[derive(Serialize)]
         struct DesktopReady<'a> {
             #[serde(flatten)]
@@ -71,10 +100,10 @@ impl DataDirLock {
         publish_private_json(
             &self.discovery,
             &DesktopReady {
-                ready: ReadyDescriptor::new(address),
+                ready: ReadyDescriptor::new(&self.address),
                 boot_id: crate::api::daemon_boot_id(),
-                api_key,
-                local_control_key,
+                api_key: self.api_key.as_deref(),
+                local_control_key: self.local_control_key.as_deref(),
                 tls_certificate_sha256,
             },
         )

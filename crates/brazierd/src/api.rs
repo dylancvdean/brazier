@@ -281,6 +281,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         .route("/api/v1/daemon/info", get(daemon_info))
         .route("/api/v1/daemon/name", axum::routing::put(rename_daemon))
         .route(
+            "/api/v1/daemon/remote-access",
+            get(remote_access_status).put(set_remote_access),
+        )
+        .route(
             "/api/v1/auth/pairings",
             get(list_pairing_requests).post(create_pairing_request),
         )
@@ -869,7 +873,7 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
     {
         return Some(AuthRequirement::Scoped(Inference));
     }
-    if path == "/api/v1/daemon/name" {
+    if matches!(path, "/api/v1/daemon/name" | "/api/v1/daemon/remote-access") {
         return Some(AuthRequirement::Scoped(Management));
     }
     if path.starts_with("/api/v1/agent") || path.starts_with("/api/v1/computer") {
@@ -1573,6 +1577,49 @@ async fn delete_user(
 /// assumes a daemon speaks its management API. Keep this independent from the
 /// much larger capabilities response: compatibility must be checkable even
 /// while model discovery is slow or a remote engine is unavailable.
+#[derive(Debug, Deserialize)]
+struct SetRemoteAccess {
+    enabled: bool,
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+/// Whether other devices can reach this daemon for pairing.
+async fn remote_access_status(Extension(auth): Extension<AuthContext>) -> ApiResult<Json<Value>> {
+    if !auth.owner {
+        return Err(ApiError::forbidden(
+            "only the host can change remote access",
+        ));
+    }
+    let status = match crate::remote_access::controller() {
+        Some(controller) => json!(controller.status().await),
+        None => json!({ "enabled": false, "listening": false, "port": null,
+                        "tls_certificate_sha256": null, "managed_by_launcher": true }),
+    };
+    Ok(Json(status))
+}
+
+/// Opens or closes the HTTPS listener for other devices without a restart.
+async fn set_remote_access(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    client: ClientAddr,
+    headers: HeaderMap,
+    Json(body): Json<SetRemoteAccess>,
+) -> ApiResult<Json<Value>> {
+    require_local_control(&state, &auth, &headers, client_is_loopback(&client))?;
+    let controller = crate::remote_access::controller().ok_or_else(|| {
+        ApiError::conflict("this daemon's network listener is managed by how it was launched")
+    })?;
+    let status = if body.enabled {
+        controller.enable(body.port).await
+    } else {
+        controller.disable().await
+    }
+    .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    Ok(Json(json!(status)))
+}
+
 async fn daemon_info(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -12081,6 +12128,40 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn only_the_local_desktop_can_open_remote_access() {
+        let dir = tempdir().unwrap();
+        let app = router(test_state(dir.path()).await);
+        for peer in [[127, 0, 0, 1], [192, 168, 1, 20]] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/api/v1/daemon/remote-access")
+                        .header("content-type", "application/json")
+                        .extension(ConnectInfo(SocketAddr::from((peer, 42_000))))
+                        .body(Body::from(r#"{"enabled":true}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let (status, _) = json_request(
+            &app,
+            "PUT",
+            "/api/v1/daemon/remote-access",
+            json!({ "enabled": true }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "no controller outside a desktop launch"
+        );
     }
 
     #[tokio::test]

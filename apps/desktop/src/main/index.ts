@@ -906,6 +906,7 @@ function useExistingDaemon(connection: LocalDaemonConnection): LocalDaemonConnec
   borrowedDaemon = true
   localTlsCertificateSha256 = connection.tls_certificate_sha256 ?? undefined
   localDaemonRemote = localTlsCertificateSha256 !== undefined
+  borrowedPairingPort = undefined
   return connection
 }
 
@@ -1091,6 +1092,8 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Local
 let daemonCleanup: Promise<void> = Promise.resolve()
 let localTlsCertificateSha256: string | undefined
 let localDaemonRemote = false
+/** Where a daemon another app launched serves other devices, once known. */
+let borrowedPairingPort: number | undefined
 let borrowedDaemon = false
 
 function trackDaemonCleanup(cleanup: Promise<void>): Promise<void> {
@@ -1773,14 +1776,39 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
     (_event, origin: string, id: string, code: string, certificateSha256?: string) =>
       previewPairing(origin, id, code, { certificateSha256 })
   )
+  const openBorrowedDaemonForPairing = async (ready: DaemonConnection): Promise<void> => {
+    const controlKey = await profiles.rendererLocalControlKeyForUrl(ready.address)
+    const headers = new Headers({ 'content-type': 'application/json' })
+    if (ready.api_key) headers.set('authorization', `Bearer ${ready.api_key}`)
+    if (controlKey) headers.set('x-brazier-local-control', controlKey)
+    const response = await fetch(`${ready.address}/api/v1/daemon/remote-access`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ enabled: true, port: loadServerSettings().port }),
+      signal: AbortSignal.timeout(10_000)
+    })
+    // An older daemon: the advertised origin may still reach it through a proxy.
+    if (response.status === 404 || response.status === 405) return
+    const body = (await response.json().catch(() => ({}))) as {
+      listening?: boolean
+      port?: number | null
+      tls_certificate_sha256?: string | null
+      error?: { message?: string }
+    }
+    if (!response.ok) throw new Error(`Brazier could not listen for other devices: ${body.error?.message ?? response.statusText}`)
+    if (body.listening !== true) throw new Error('Brazier could not listen for other devices.')
+    localDaemonRemote = true
+    localTlsCertificateSha256 = body.tls_certificate_sha256 ?? localTlsCertificateSha256
+    borrowedPairingPort = body.port ?? undefined
+  }
   // Inviting a device opens the local daemon to the network; paired devices
   // keep it open until none remain (checked at launch).
   const openLocalDaemonForPairing = async (): Promise<void> => {
     if (profiles.current().kind !== 'local') return
     await readyConnection()
-    // A borrowed listener cannot be restarted here, but the advertised HTTPS
-    // origin may already reach it through a reverse proxy. Verify that normally.
-    if (borrowedDaemon) return
+    // Another app launched this daemon, so it cannot be restarted here; the
+    // daemon opens HTTPS for other devices itself instead.
+    if (borrowedDaemon) return openBorrowedDaemonForPairing(await readyConnection())
     const previous = loadServerSettings()
     if (previous.pairedRemoteAccess) return
     saveServerSettings({ ...previous, pairedRemoteAccess: true })
@@ -1820,7 +1848,9 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
       // Before the first invite the daemon may be on an ephemeral loopback
       // port; pairing reopens it on the configured one.
       return localPairingOrigin(
-        localDaemonRemote ? ready.address : `http://127.0.0.1:${settings.port}`,
+        borrowedDaemon
+          ? `http://127.0.0.1:${borrowedPairingPort ?? settings.port}`
+          : localDaemonRemote ? ready.address : `http://127.0.0.1:${settings.port}`,
         undefined,
         network
       )
