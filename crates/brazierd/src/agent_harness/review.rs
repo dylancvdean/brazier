@@ -30,6 +30,7 @@ pub(crate) fn input(
     instructions: &[&str],
     approval: &AgentApproval,
     reason: Option<&str>,
+    delegated_task: Option<&str>,
 ) -> Option<String> {
     let instructions: Vec<_> = instructions
         .iter()
@@ -62,6 +63,7 @@ pub(crate) fn input(
         "summary": truncate(&approval.summary, 2000),
         "elevation": truncate(&serde_json::to_string(&approval.elevation).ok()?, 3000),
         "agent_reason": reason.map(|text| truncate(text, 500)),
+        "agent_delegated_task": delegated_task.map(|text| truncate(text, 2000)),
         "arguments": truncate(&serde_json::to_string(&approval.arguments).ok()?, 4_000),
     });
     Some(format!(

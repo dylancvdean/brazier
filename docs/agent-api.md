@@ -4,8 +4,8 @@ The daemon-hosted runtime supports structured tool calls, text-encoded tool
 calls (Qwen/Hermes, XML, Harmony, Mistral, and known-tool fenced JSON), and
 manual approvals and model review. It separates inline reasoning from visible
 text when a model does not provide a reasoning channel. It does not yet
-replace Electron's worker: subagents and Electron's
-split tool/inference host mode are not supported by this API yet.
+replace Electron's worker: Electron's client-selected split tool/inference
+profile is not supported by this API yet.
 
 A run asks the model configured on an existing agent session to answer a new
 prompt. The daemon runs the model loop and executes tools through its existing
@@ -115,6 +115,13 @@ concurrently. Other actions run one at a time. Tool messages are committed in
 model call order, and any held actions are presented one at a time. Models
 without that capability execute at most one call per turn.
 
+When a run delegates work, use the session and run IDs from
+`subagent-started` to subscribe to the child's stream and answer any of
+its approval requests. Its transcript is distinct from the parent's; the
+parent receives the child's final answer as a tool result. Children cannot
+delegate further, be resumed independently, or use computer control.
+Cancelling the parent also requests cancellation of its children.
+
 The SSE `event` field equals JSON `type`. Each event has `sessionId`, `runId`,
 `timestamp` (UTC), and `sequence` (integer starting at 1, equal to SSE `id`).
 For example:
@@ -137,6 +144,8 @@ data: {"type":"text-delta","sessionId":"session-id","runId":"client-run","timest
 | `tool-call-proposed` | `toolCallId`, `tool`, `args`, `environment`, `risk` |
 | `tool-started` | `toolCallId`, `tool`, `args`, `environment`, `sandbox` |
 | `tool-output` | `toolCallId`, `tool`, `chunk` |
+| `subagent-started` | `toolCallId`, `childSessionId`, `childRunId`, `model`, `prompt` |
+| `subagent-completed` | `toolCallId`, `childSessionId`, `childRunId`, `status`, `summary` |
 | `approval-required` | `toolCallId`, `approval` (broker approval object) |
 | `approval-reviewed` | `toolCallId`, `approvalId`, `phase` (`started`, `approved`, `escalated`), optional `reason` |
 | `approval-resolved` | `toolCallId`, `approvalId`, `status`, `decidedBy` (`user`, `model-review`, `system`) |

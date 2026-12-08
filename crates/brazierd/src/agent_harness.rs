@@ -8,6 +8,7 @@ use crate::types::OpenAiMessage;
 pub(crate) mod compaction;
 pub(crate) mod review;
 pub(crate) mod stream;
+pub(crate) mod subagent;
 
 pub(crate) fn parallel_tools(model: &str) -> bool {
     let model = model.to_ascii_lowercase();

@@ -12310,6 +12310,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delegated_agent_run_keeps_its_own_event_stream_and_returns_its_answer() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inference = Router::new().route("/v1/chat/completions", post(|Json(request): Json<Value>| async move {
+            let messages = request["messages"].as_array().unwrap();
+            let delta = if messages.iter().any(|message| message["role"] == "tool") {
+                assert_eq!(messages.last().unwrap()["content"], "Child answer");
+                json!({"content":"Parent answer"})
+            } else if messages.iter().any(|message| message["content"] == "Find one detail") {
+                assert!(request["tools"].as_array().unwrap().iter().all(|tool| tool["function"]["name"] != "spawn_subagent"));
+                json!({"content":"Child answer"})
+            } else {
+                json!({"tool_calls":[{
+                    "index":0,"id":"call-child","type":"function",
+                    "function":{"name":"spawn_subagent","arguments":"{\"prompt\":\"Find one detail\"}"}
+                }]})
+            };
+            let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
+            let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+            ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+        }));
+        let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
+        remote::upsert(
+            &state.data_dir,
+            remote::StoredConnection {
+                id: "test".into(),
+                label: "Test".into(),
+                base_url: format!("http://{address}"),
+                api_key: None,
+                enabled: true,
+                llama_cpp_compatible: false,
+                certificate_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let app = router(state.clone());
+        let (status, session) = json_request(
+            &app,
+            "POST",
+            "/api/v1/agent/sessions",
+            json!({
+                "model":"remote:test/qwen3", "runtime_id":"powerful",
+                "enabled_tools":["spawn_subagent","read"],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let id = session["id"].as_str().unwrap();
+        let runs = format!("/api/v1/agent/sessions/{id}/runs");
+        let (status, result) = json_request(
+            &app,
+            "POST",
+            &runs,
+            json!({
+                "runId":"parent-run","text":"Delegate the detail",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{runs}/parent-run/events"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            response.into_body().collect().await.unwrap().to_bytes()
+        })
+        .await
+        .unwrap();
+        let events = std::str::from_utf8(&events).unwrap();
+        assert!(events.contains("event: subagent-started"), "{events}");
+        assert!(events.contains("event: subagent-completed"), "{events}");
+        assert!(events.contains("Parent answer"), "{events}");
+        assert!(events.contains("event: run-completed"), "{events}");
+        let events = state.db.agent_run_events("parent-run", 0).await.unwrap();
+        let started = events
+            .iter()
+            .find(|value| value["type"] == "subagent-started")
+            .unwrap();
+        let child_session = started["childSessionId"].as_str().unwrap();
+        let child_run = started["childRunId"].as_str().unwrap();
+        assert_eq!(
+            state
+                .db
+                .agent_run(child_session, child_run)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "completed"
+        );
+        assert_ne!(child_run, "parent-run");
+        mock.abort();
+    }
+
+    #[tokio::test]
     async fn compaction_replaces_the_transcript_and_journals_the_same_payload() {
         use crate::agent_types::AppendAgentMessage;
 
