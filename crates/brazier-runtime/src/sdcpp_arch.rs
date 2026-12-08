@@ -650,6 +650,30 @@ mod tests {
     }
 
     #[test]
+    fn flux_dev_takes_its_vae_from_the_dev_repo_and_schnell_from_schnell() {
+        let probe = probe_header(&safetensors_header(&[(
+            "double_blocks.0.img_attn.qkv.weight",
+            vec![9216, 3072],
+        )]));
+        let vae_repo = |repo: &str, path: &str| {
+            assemble(repo, path, &probe, None)
+                .bundle
+                .components
+                .into_iter()
+                .find(|component| component.flag.as_deref() == Some("vae"))
+                .map(|component| component.repo_id)
+        };
+        assert_eq!(
+            vae_repo("city96/FLUX.1-dev-gguf", "flux1-dev-Q4_K_S.gguf").as_deref(),
+            Some("black-forest-labs/FLUX.1-dev")
+        );
+        assert_eq!(
+            vae_repo("city96/FLUX.1-schnell-gguf", "flux1-schnell-Q4_K_S.gguf").as_deref(),
+            Some("black-forest-labs/FLUX.1-schnell")
+        );
+    }
+
+    #[test]
     fn wan_variant_picks_its_vae_from_the_latent_channel_count() {
         let wan21 = probe_header(&safetensors_header(&[
             ("blocks.0.cross_attn.norm_q.weight", vec![1536]),
