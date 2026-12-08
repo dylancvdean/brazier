@@ -770,6 +770,9 @@ pub struct AuthContext {
     pub user_id: String,
     /// The host's owner: may manage users and their devices.
     pub admin: bool,
+    /// Whether this caller may use Computer Use here. A paired device may
+    /// only when the admin allowed it for its user.
+    pub computer_use: bool,
 }
 
 impl AuthContext {
@@ -785,6 +788,7 @@ impl AuthContext {
             owner: true,
             user_id: crate::users::ADMIN_USER_ID.to_owned(),
             admin: true,
+            computer_use: true,
         }
     }
 
@@ -802,6 +806,7 @@ impl AuthContext {
             owner: false,
             user_id: user.id.clone(),
             admin: user.is_admin(),
+            computer_use: user.remote_computer_use,
         }
     }
 
@@ -966,6 +971,18 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         )
             .into_response();
     }
+    if request.uri().path().starts_with("/api/v1/computer") && !context.computer_use {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": {
+                    "code": "remote_computer_use_off",
+                    "message": "Remote computer use is off for your user on this host. Its owner can turn it on under Users."
+                }
+            })),
+        )
+            .into_response();
+    }
     request.extensions_mut().insert(context);
     next.run(request).await
 }
@@ -1013,6 +1030,7 @@ fn user_json(user: &crate::users::User) -> Value {
         "name": user.name,
         "role": user.role,
         "agent_allowed": user.is_admin() || user.agent_allowed,
+        "remote_computer_use": user.remote_computer_use,
     })
 }
 
@@ -1417,10 +1435,12 @@ struct UpdateUserRequest {
     name: Option<String>,
     #[serde(default)]
     agent_allowed: Option<bool>,
+    #[serde(default)]
+    remote_computer_use: Option<bool>,
 }
 
-/// Rename a user, or allow or stop Agent for a member. Stopping it takes the
-/// `agent` scope from that user's devices on their next request.
+/// Rename a user, allow or stop Agent for a member, or allow or stop Computer
+/// Use from a user's paired devices. Either stop applies on the next request.
 async fn update_user(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -1428,11 +1448,18 @@ async fn update_user(
     Json(request): Json<UpdateUserRequest>,
 ) -> ApiResult<Json<Value>> {
     require_admin(&auth)?;
-    let user = state
+    let mut user = state
         .db
         .update_user(&id, request.name.as_deref(), request.agent_allowed)
         .await
         .map_err(user_change_error)?;
+    if let Some(allowed) = request.remote_computer_use {
+        user = state
+            .db
+            .set_remote_computer_use(&id, allowed)
+            .await
+            .map_err(user_change_error)?;
+    }
     Ok(Json(user_response(&user)))
 }
 
@@ -3877,18 +3904,39 @@ async fn computer_stream(
         .subscribe_screencast(&id)
         .await
         .map_err(ApiError::bad_request)?;
+    // A stream outlives the request that opened it, so a paired device's
+    // access is checked again while it runs.
+    let mut recheck = tokio::time::interval(Duration::from_secs(2));
     let events = stream! {
         loop {
-            match frames.recv().await {
-                Ok(data) => yield Ok::<Event, Infallible>(Event::default().data(data)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
+            tokio::select! {
+                frame = frames.recv() => match frame {
+                    Ok(data) => yield Ok::<Event, Infallible>(Event::default().data(data)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                },
+                _ = recheck.tick() => {
+                    if !computer_use_still_allowed(&state, &auth).await {
+                        break;
+                    }
+                }
             }
         }
     };
     Ok(Sse::new(events)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
         .into_response())
+}
+
+/// Whether a caller that was let into Computer Use may still use it.
+async fn computer_use_still_allowed(state: &AppState, auth: &AuthContext) -> bool {
+    if auth.owner {
+        return true;
+    }
+    match state.db.get_user(&auth.user_id).await {
+        Ok(Some(user)) => user.remote_computer_use && (user.is_admin() || user.agent_allowed),
+        _ => false,
+    }
 }
 
 async fn computer_exec_action(
@@ -13605,6 +13653,10 @@ mod tests {
             .remember_agent_workspace(ADMIN, &workspace.path().display().to_string())
             .await
             .unwrap();
+        bootstrap_db
+            .set_remote_computer_use(ADMIN, true)
+            .await
+            .unwrap();
         let client_id = issued.client.id.clone();
         drop(bootstrap_db);
         tokio::fs::write(
@@ -13778,6 +13830,9 @@ mod tests {
             .claim_pairing_request(&second_pairing.request.id, &second_pairing.code)
             .await
             .unwrap();
+        for user in [ADMIN, other.id.as_str()] {
+            state.db.set_remote_computer_use(user, true).await.unwrap();
+        }
         let app = router(state);
 
         let (status, refused) = request_with_api_key(
@@ -14044,6 +14099,7 @@ mod tests {
             .claim_pairing_request(&pairing.request.id, &pairing.code)
             .await
             .unwrap();
+        state.db.set_remote_computer_use(ADMIN, true).await.unwrap();
         let app = router(state);
         let (status, session) = request_with_api_key(
             &app,
