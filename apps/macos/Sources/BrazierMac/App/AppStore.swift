@@ -133,7 +133,8 @@ final class AppStore {
     }
 
     func saveRemote(name: String, address: String, key: String?, pin: String?, identity: String? = nil,
-                    replacing previous: ConnectionProfile? = nil) async throws -> Bool {
+                    replacing previous: ConnectionProfile? = nil,
+                    claiming claim: (() async throws -> String)? = nil) async throws -> Bool {
         guard !busy, !connecting else { return false }
         connecting = true
         defer { connecting = false }
@@ -143,15 +144,25 @@ final class AppStore {
         if !sameOrigin, key == nil, storedKey != nil {
             throw BrazierError.response("Enter the API key again when changing the host address.")
         }
-        let credential = key ?? (sameOrigin ? storedKey : nil)
+        let credential: String?
+        if let claim {
+            guard await confirmConnectionChange(if: true) else { return false }
+            credential = try await claim()
+        } else {
+            credential = key ?? (sameOrigin ? storedKey : nil)
+        }
         let client = BrazierClient(origin: origin, apiKey: credential, certificateSha256: pin)
         let host = try await client.info(expectedIdentity: identity ?? previous?.instanceID)
         let entry = ConnectionProfile(id: previous?.id ?? UUID().uuidString,
                                       name: name.isEmpty ? host.daemon.display_name : name, origin: origin,
                                       certificateSha256: pin, instanceID: host.daemon.instance_id)
         let changed = connectionChanged(to: entry, host: host)
-        guard await confirmConnectionChange(if: changed) else { return false }
-        if let key, !key.isEmpty { try connections.saveKey(key, id: entry.id) }
+        if claim == nil {
+            guard await confirmConnectionChange(if: changed) else { return false }
+        }
+        if let newKey = claim == nil ? key : credential, !newKey.isEmpty {
+            try connections.saveKey(newKey, id: entry.id)
+        }
         var updated = profiles
         if let index = updated.firstIndex(where: { $0.id == entry.id }) { updated[index] = entry }
         else { updated.append(entry) }

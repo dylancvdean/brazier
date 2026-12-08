@@ -82,9 +82,9 @@ struct ConnectionsView: View {
                                     let origin = try ConnectionProfile.remoteOrigin(invite.origin)
                                     let client = BrazierClient(origin: origin, certificateSha256: invite.certificateSha256)
                                     let identity = preview.daemon.instance_id
-                                    let credential = try await client.claim(invite, expectedIdentity: identity)
                                     guard try await store.saveRemote(name: preview.daemon.display_name, address: invite.origin,
-                                                                      key: credential, pin: invite.certificateSha256, identity: identity)
+                                                                      key: nil, pin: invite.certificateSha256, identity: identity,
+                                                                      claiming: { try await client.claim(invite, expectedIdentity: identity) })
                                     else { return }
                                     self.preview = nil
                                     self.invite = nil
