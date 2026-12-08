@@ -3,11 +3,13 @@ import Foundation
 public struct BrazierClient: Sendable {
     private let origin: URL
     private let apiKey: String?
+    private let localControlKey: String?
     private let session: URLSession
 
-    public init(origin: URL, apiKey: String? = nil, certificateSha256: String? = nil) {
+    public init(origin: URL, apiKey: String? = nil, certificateSha256: String? = nil, localControlKey: String? = nil) {
         self.origin = origin
         self.apiKey = apiKey
+        self.localControlKey = ["127.0.0.1", "[::1]", "::1"].contains(origin.host ?? "") ? localControlKey : nil
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 90
         configuration.urlCache = nil
@@ -27,6 +29,13 @@ public struct BrazierClient: Sendable {
         let (data, response) = try await session.data(for: urlRequest(path, method: method, body: body))
         try check(response, data)
         return data
+    }
+
+    func requestIfPermitted<Response: Decodable>(_ path: String) async throws -> Response? {
+        let (body, response) = try await session.data(for: urlRequest(path, method: "GET", body: nil))
+        if (response as? HTTPURLResponse)?.statusCode == 403 { return nil }
+        try check(response, body)
+        return try JSONDecoder().decode(Response.self, from: body)
     }
 
     private func urlRequest(_ path: String, method: String, body: JSONValue?,
@@ -66,6 +75,46 @@ public struct BrazierClient: Sendable {
     }
 
     private struct List<T: Decodable>: Decodable { let data: [T] }
+
+    public var hasLocalControl: Bool { localControlKey != nil }
+
+    func localControl(_ path: String, body: JSONValue? = nil) async throws -> Data {
+        guard let localControlKey else { throw BrazierError.response("This operation must be authorized from the daemon host.") }
+        let request = try urlRequest(path, method: "POST", body: body,
+                                     headers: ["x-brazier-local-control": localControlKey])
+        let (data, response) = try await session.data(for: request)
+        try check(response, data)
+        return data
+    }
+
+    func eventFrames(_ path: String, after: Int? = nil) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { stream in
+            let task = Task {
+                do {
+                    var headers = ["Accept": "text/event-stream"]
+                    if let after { headers["Last-Event-ID"] = String(after) }
+                    let request = try urlRequest(path, method: "GET", body: nil, headers: headers)
+                    let (bytes, response) = try await session.bytes(for: request)
+                    if (response as? HTTPURLResponse).map({ !(200..<300 ~= $0.statusCode) }) ?? true {
+                        var payload = Data()
+                        for try await byte in bytes {
+                            payload.append(byte)
+                            if payload.count >= 65_536 { break }
+                        }
+                        try check(response, payload)
+                    }
+                    var parser = ServerEvents()
+                    for try await byte in bytes {
+                        if let frame = parser.consume(byte), !frame.isEmpty { stream.yield(frame) }
+                    }
+                    stream.finish()
+                } catch {
+                    stream.finish(throwing: error)
+                }
+            }
+            stream.onTermination = { _ in task.cancel() }
+        }
+    }
 
     public func conversations(matching query: String = "") async throws -> [Conversation] {
         var components = URLComponents()
@@ -590,6 +639,47 @@ public struct BrazierClient: Sendable {
                 } catch {
                     stream.finish(throwing: error)
                 }
+            }
+            stream.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    public func computerCompletion(_ messages: [JSONValue], model: String, tool: JSONValue?)
+        -> AsyncThrowingStream<ComputerModelEvent, Error> {
+        AsyncThrowingStream { stream in
+            let task = Task {
+                do {
+                    var body: [String: JSONValue] = ["model": .string(model), "messages": .array(messages), "stream": .bool(true)]
+                    if let tool { body["tools"] = .array([tool]); body["tool_choice"] = .string("auto") }
+                    let request = try urlRequest("/v1/chat/completions", method: "POST", body: .object(body),
+                                                 headers: ["Accept": "text/event-stream", "x-brazier-mode": "computer"])
+                    let (bytes, response) = try await session.bytes(for: request)
+                    if (response as? HTTPURLResponse).map({ !(200..<300 ~= $0.statusCode) }) ?? true {
+                        var payload = Data()
+                        for try await byte in bytes {
+                            payload.append(byte)
+                            if payload.count >= 65_536 { break }
+                        }
+                        try check(response, payload)
+                    }
+                    var parser = ServerEvents()
+                    for try await byte in bytes {
+                        guard let frame = parser.consume(byte), !frame.isEmpty else { continue }
+                        if frame == "[DONE]" { stream.finish(); return }
+                        let value = try JSONDecoder().decode(JSONValue.self, from: Data(frame.utf8))
+                        if let error = value["error"]?["message"]?.string { throw BrazierError.response(error) }
+                        guard let delta = value["choices"]?.elements.first?["delta"] else { continue }
+                        if let text = delta["content"]?.string { stream.yield(.text(text)) }
+                        if let reasoning = delta["reasoning_content"]?.string { stream.yield(.reasoning(reasoning)) }
+                        for call in delta["tool_calls"]?.elements ?? [] {
+                            guard case .number(let index) = call["index"], (0...31).contains(index) else { continue }
+                            let function = call["function"]
+                            stream.yield(.tool(index: Int(index), name: function?["name"]?.string,
+                                               arguments: function?["arguments"]?.string))
+                        }
+                    }
+                    throw BrazierError.incompleteStream
+                } catch { stream.finish(throwing: error) }
             }
             stream.onTermination = { _ in task.cancel() }
         }

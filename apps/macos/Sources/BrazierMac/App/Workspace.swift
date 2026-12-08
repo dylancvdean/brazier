@@ -95,16 +95,25 @@ struct WorkspaceRoot: View {
             .navigationSplitViewColumnWidth(min: 220, ideal: 240, max: 320)
         } detail: {
             Group {
-                if store.surface == .chat {
+                switch store.surface {
+                case .chat:
                     ChatView(store: store) { showingDownloads = true }
-                } else if store.surface == .generate, let client = store.client {
-                    GenerateView(client: client) { showingDownloads = true }
+                case .agent:
+                    AgentWorkspace(store: store)
                         .id(store.profile.id)
-                } else if store.surface == .voice, let client = store.client {
-                    VoiceView(store: store, client: client) { showingDownloads = true }
+                case .computer:
+                    ComputerWorkspace(store: store)
                         .id(store.profile.id)
-                } else if store.surface == .generate || store.surface == .voice {
-                    if store.connecting {
+                case .generate, .voice:
+                    if let client = store.client {
+                        if store.surface == .generate {
+                            GenerateView(client: client) { showingDownloads = true }
+                                .id(store.profile.id)
+                        } else {
+                            VoiceView(store: store, client: client) { showingDownloads = true }
+                                .id(store.profile.id)
+                        }
+                    } else if store.connecting {
                         ProgressView("Connecting to Brazier…")
                     } else {
                         ContentUnavailableView {
@@ -115,7 +124,7 @@ struct WorkspaceRoot: View {
                             Button("Reconnect") { Task { await store.connect() } }
                         }
                     }
-                } else {
+                default:
                     ContentUnavailableView(store.surface.rawValue, systemImage: store.surface.icon,
                                            description: Text("This workspace will be available in a future native update."))
                 }

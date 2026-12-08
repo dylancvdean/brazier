@@ -164,6 +164,8 @@ public struct Model: Codable, Identifiable, Sendable {
 
     public struct Capabilities: Codable, Sendable {
         public let output_modalities: [String]
+        public let input_modalities: [String]?
+        public let tools: Bool?
     }
 }
 
