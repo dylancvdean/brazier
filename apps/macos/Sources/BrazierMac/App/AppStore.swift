@@ -55,6 +55,8 @@ final class AppStore {
     @ObservationIgnored private let connections = ConnectionStore()
     @ObservationIgnored private var generation: Task<Void, Never>?
     @ObservationIgnored private var selectionRevision = 0
+    @ObservationIgnored private var connectionRevision = 0
+    @ObservationIgnored private var downloadRefreshRevision = 0
     @ObservationIgnored private var unsavedBlobs: Set<String> = []
     @ObservationIgnored private var draftBeforeEdit: String?
     @ObservationIgnored private var connectionDiscardDecision: CheckedContinuation<Bool, Never>?
@@ -115,9 +117,12 @@ final class AppStore {
     }
 
     private func activate(_ next: ConnectionProfile, host: DaemonInfo, client: BrazierClient, changed: Bool) async {
+        connectionRevision += 1
         if changed {
             clearChat()
             conversations = []
+            models = []
+            downloads = []
         }
         issue = nil
         info = host
@@ -187,30 +192,38 @@ final class AppStore {
     func reloadConversations() async {
         guard let client else { return }
         let requested = query
-        let profileID = profile.id
+        let revision = connectionRevision
         do {
             let found = try await client.conversations(matching: requested)
-            guard !Task.isCancelled, query == requested, profile.id == profileID else { return }
+            guard !Task.isCancelled, query == requested, revision == connectionRevision else { return }
             conversations = found
         } catch { report(error) }
     }
 
     func refreshModels() async {
         guard let client else { return }
-        let profileID = profile.id
+        let revision = connectionRevision
         do {
             let updated = try await client.models().filter {
                 $0.capabilities?.output_modalities.contains("text") ?? true
             }
-            guard profileID == profile.id else { return }
+            guard revision == connectionRevision else { return }
             models = updated
             if !models.contains(where: { $0.id == model }) { model = models.first?.id ?? "" }
         } catch { report(error) }
     }
 
     func refreshDownloads() async {
-        let profileID = profile.id
-        guard let client, let updated = try? await client.downloads(), profileID == profile.id else { return }
+        guard let client else { return }
+        let connection = connectionRevision
+        downloadRefreshRevision += 1
+        let request = downloadRefreshRevision
+        let updated = try? await client.downloads()
+        guard !Task.isCancelled, connection == connectionRevision, request == downloadRefreshRevision else { return }
+        guard let updated else {
+            downloads = []
+            return
+        }
         let installed = updated.contains { job in
             job.status == "completed" && !downloads.contains { $0.id == job.id && $0.status == "completed" }
         }
