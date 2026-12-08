@@ -1778,10 +1778,9 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
   const openLocalDaemonForPairing = async (): Promise<void> => {
     if (profiles.current().kind !== 'local') return
     await readyConnection()
-    if (borrowedDaemon) {
-      if (localDaemonRemote) return
-      throw new Error('The local daemon was started by the other Brazier app. Enable sharing there or quit it before pairing.')
-    }
+    // A borrowed listener cannot be restarted here, but the advertised HTTPS
+    // origin may already reach it through a reverse proxy. Verify that normally.
+    if (borrowedDaemon) return
     const previous = loadServerSettings()
     if (previous.pairedRemoteAccess) return
     saveServerSettings({ ...previous, pairedRemoteAccess: true })
