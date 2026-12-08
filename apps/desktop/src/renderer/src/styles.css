@@ -1167,6 +1167,7 @@ code {
 
 .recommendation-card {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 18px;
@@ -1176,7 +1177,10 @@ code {
   background: #060606;
 }
 
+/* Keeps a readable width; a wide set of actions moves to its own line
+   below instead of squeezing the text into a narrow column. */
 .recommendation-card-body {
+  flex: 1 1 300px;
   min-width: 0;
 }
 
@@ -1233,9 +1237,10 @@ code {
 .recommendation-card-action,
 .recommendation-actions {
   display: flex;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  max-width: 100%;
   flex-wrap: wrap;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: 7px;
 }
 
@@ -1302,9 +1307,8 @@ code {
     flex-direction: column;
   }
 
-  .recommendation-card-action,
-  .recommendation-actions {
-    justify-content: flex-start;
+  .recommendation-card-body {
+    flex-basis: auto;
   }
 }
 
