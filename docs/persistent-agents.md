@@ -1,6 +1,6 @@
 # Zot — Persistent agents and automations
 
-Status: Phases 1 & 2 implemented (shared daemon scheduler, daemon dreaming, Zot persistent agents, goals, quotas, pause/stop, and unified Automations settings across Electron and native macOS).
+Status: Phases 1 & 2 implemented (shared daemon scheduler, daemon dreaming, Zot persistent agents, dedicated Zots workspace, live host resource launch guards & model selection policy, goals, quotas, pause/stop, and unified Automations settings across Electron and native macOS).
 
 ## Product direction
 

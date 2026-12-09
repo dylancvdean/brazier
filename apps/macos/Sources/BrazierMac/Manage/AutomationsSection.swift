@@ -49,6 +49,7 @@ struct AutomationsSection: View {
     @State private var newJobAgentID = ""
 
     private var chatModels: [LocalModel] { models.filter { $0.kind == .text } }
+    private var localChatModels: [LocalModel] { chatModels.filter { !$0.id.hasPrefix("remote:") } }
 
     var body: some View {
         Form {
@@ -570,6 +571,96 @@ struct AutomationsSection: View {
 
     @ViewBuilder private func limitsAndActivitySections(_ overview: AutomationsOverview) -> some View {
         let s = overview.settings
+        Section("Resources & Model Policy") {
+            if let res = overview.host_resources {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 12) {
+                        if let avail = res.available_memory_bytes, let total = res.total_memory_bytes {
+                            Label("\(formatGiB(avail)) free of \(formatGiB(total))", systemImage: "memorychip")
+                                .font(.caption)
+                        }
+                        if let onAC = res.on_ac_power {
+                            let pct = res.battery_percent.map { " (\($0)%)" } ?? ""
+                            Label(onAC ? "AC Power\(pct)" : "Battery\(pct)",
+                                  systemImage: onAC ? "powerplug.fill" : "battery.50")
+                                .font(.caption)
+                                .foregroundStyle(onAC ? Color.primary : Color.orange)
+                        }
+                        if let load = res.cpu_load_ratio {
+                            Label("CPU \(Int((load * 100).rounded()))%", systemImage: "cpu")
+                                .font(.caption)
+                        }
+                    }
+                    if let loaded = res.loaded_chat_model {
+                        Label("Loaded chat model: \(loaded)", systemImage: "checkmark.circle")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let blocked = res.launch_blocked_reason {
+                        WarningBox(text: blocked)
+                    }
+                }
+            }
+
+            Toggle("Require AC power for background runs", isOn: Binding(
+                get: { s.require_ac_power },
+                set: { on in saveSettings(["require_ac_power": .bool(on)]) }
+            ))
+
+            Picker("Minimum free RAM to launch", selection: Binding(
+                get: { s.min_free_memory_mb ?? 0 },
+                set: { val in saveSettings(["min_free_memory_mb": val == 0 ? .null : .number(Double(val))]) }
+            )) {
+                Text("No minimum").tag(0)
+                Text("2 GiB").tag(2048)
+                Text("4 GiB").tag(4096)
+                Text("8 GiB").tag(8192)
+                Text("16 GiB").tag(16384)
+            }
+
+            Picker("Max background memory budget", selection: Binding(
+                get: { s.max_background_memory_mb ?? 0 },
+                set: { val in saveSettings(["max_background_memory_mb": val == 0 ? .null : .number(Double(val))]) }
+            )) {
+                Text("Use available headroom").tag(0)
+                Text("4 GiB").tag(4096)
+                Text("8 GiB").tag(8192)
+                Text("16 GiB").tag(16384)
+                Text("32 GiB").tag(32768)
+            }
+
+            Picker("Max CPU load to launch", selection: Binding(
+                get: { s.max_cpu_load_percent ?? 0 },
+                set: { val in saveSettings(["max_cpu_load_percent": val == 0 ? .null : .number(Double(val))]) }
+            )) {
+                Text("No limit").tag(0)
+                Text("50%").tag(50)
+                Text("75%").tag(75)
+                Text("90%").tag(90)
+                Text("100%").tag(100)
+            }
+
+            Picker("Model selection policy", selection: Binding(
+                get: { s.model_selection_policy },
+                set: { val in saveSettings(["model_selection_policy": .string(val)]) }
+            )) {
+                Text("Configured model only (defer if tight)").tag("configured_only")
+                Text("Prefer already-loaded local model").tag("prefer_loaded")
+                Text("Auto-fit smaller local model when tight").tag("auto_fit_fallback")
+            }
+
+            if s.model_selection_policy == "auto_fit_fallback" {
+                Picker("Fallback local model", selection: Binding(
+                    get: { s.fallback_model ?? "" },
+                    set: { val in saveSettings(["fallback_model": val.isEmpty ? .null : .string(val)]) }
+                )) {
+                    Text("Automatic (largest fitting local model)").tag("")
+                    ForEach(localChatModels) { Text($0.id).tag($0.id) }
+                }
+                Text("Automatic fallback only chooses local models on this host and never switches to a paid remote provider.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+
         Section("Execution Window & Limits") {
             LabeledContent("Time zone", value: s.timezone)
             Toggle("Defer while interactive chat or voice is busy", isOn: Binding(
@@ -829,6 +920,10 @@ struct AutomationsSection: View {
             let saved = try await client.saveMemoryPreference(next)
             store.memoryPreference = saved
         }
+    }
+
+    private func formatGiB(_ bytes: UInt64) -> String {
+        String(format: "%.1f GiB", Double(bytes) / (1024.0 * 1024.0 * 1024.0))
     }
 
     private func cadenceLabel(_ minutes: Int) -> String {

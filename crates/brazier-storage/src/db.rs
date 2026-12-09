@@ -1232,6 +1232,15 @@ impl Database {
             tx.commit().await?;
         }
 
+        if version < 22 {
+            let mut tx = self.pool.begin().await?;
+            crate::automation_store::migrate_v22(&mut tx).await?;
+            sqlx::query("INSERT OR IGNORE INTO schema_migrations(version) VALUES (22)")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+
         Ok(())
     }
 

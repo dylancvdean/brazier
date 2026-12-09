@@ -326,7 +326,7 @@ export function filterAndRankPaletteItems(
   return scored.map((entry) => entry.item)
 }
 
-type AppMode = 'chat' | 'agent' | 'generate' | 'voice' | 'computer'
+type AppMode = 'chat' | 'zots' | 'agent' | 'generate' | 'voice' | 'computer'
 
 type CommandPaletteProps = {
   open: boolean
@@ -482,6 +482,7 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element | 
 
     const orderedModes: Array<[AppMode, string]> = [
       ['chat', 'Chat'],
+      ['zots', 'Zots'],
       ['agent', 'Agent'],
       ['generate', 'Generate'],
       ['voice', 'Voice'],

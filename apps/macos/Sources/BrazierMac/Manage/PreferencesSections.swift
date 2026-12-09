@@ -10,7 +10,9 @@ struct WorkspaceModesSection: View {
     @State private var models: [LocalModel] = []
     @State private var kinds: [String: ModelKind] = [:]
 
-    static let modes = [("chat", "Chat", "Talk with a local model."), ("agent", "Agent", "Let a model edit files and run commands in a folder you choose."),
+    static let modes = [("chat", "Chat", "Talk with a local model."),
+                        ("zots", "Zots", "Manage your primary Zot and any named persistent agents."),
+                        ("agent", "Agent", "Let a model edit files and run commands in a folder you choose."),
                         ("computer", "Computer", "Let a model operate a browser or desktop (beta)."),
                         ("generate", "Generate", "Make images and short clips."), ("voice", "Voice", "Speak with a model in real time (alpha).")]
 

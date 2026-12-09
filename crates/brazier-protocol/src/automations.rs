@@ -132,6 +132,23 @@ pub struct AutomationSettings {
     pub idle_only: bool,
     /// Hint to defer when the host reports battery power.
     pub require_ac_power: bool,
+    /// Minimum available host RAM (in MiB) required to launch automatic background runs.
+    #[serde(default)]
+    pub min_free_memory_mb: Option<i64>,
+    /// Optional memory ceiling (in MiB) for selecting local models during background runs.
+    #[serde(default)]
+    pub max_background_memory_mb: Option<i64>,
+    /// Optional 1-minute CPU load ceiling (percent of logical cores) for background runs.
+    #[serde(default)]
+    pub max_cpu_load_percent: Option<i64>,
+    /// Resource-aware model selection policy:
+    /// `configured_only`, `prefer_loaded`, or `auto_fit_fallback`.
+    #[serde(default = "default_model_selection_policy")]
+    pub model_selection_policy: String,
+    /// Optional smaller local model used when `model_selection_policy == "auto_fit_fallback"`
+    /// and the configured model exceeds available host memory.
+    #[serde(default)]
+    pub fallback_model: Option<String>,
     /// Maximum simultaneous background runs for this user across all agents/jobs.
     pub max_concurrent_runs: i64,
     /// Per-run wall-clock timeout in seconds.
@@ -163,6 +180,11 @@ impl Default for AutomationSettings {
             window_end_hour: None,
             idle_only: true,
             require_ac_power: false,
+            min_free_memory_mb: None,
+            max_background_memory_mb: None,
+            max_cpu_load_percent: None,
+            model_selection_policy: default_model_selection_policy(),
+            fallback_model: None,
             max_concurrent_runs: 1,
             max_run_seconds: 180,
             max_daily_runs: 24,
@@ -188,6 +210,11 @@ pub struct UpdateAutomationSettings {
     pub window_end_hour: Option<Option<u8>>,
     pub idle_only: Option<bool>,
     pub require_ac_power: Option<bool>,
+    pub min_free_memory_mb: Option<Option<i64>>,
+    pub max_background_memory_mb: Option<Option<i64>>,
+    pub max_cpu_load_percent: Option<Option<i64>>,
+    pub model_selection_policy: Option<String>,
+    pub fallback_model: Option<Option<String>>,
     pub max_concurrent_runs: Option<i64>,
     pub max_run_seconds: Option<i64>,
     pub max_daily_runs: Option<i64>,
@@ -454,12 +481,32 @@ pub struct AutomationUsageToday {
     pub active_runs: i64,
 }
 
+fn default_model_selection_policy() -> String {
+    "configured_only".to_owned()
+}
+
+/// Live host resource snapshot surfaced in Automations overview.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostResources {
+    pub total_memory_bytes: Option<u64>,
+    pub available_memory_bytes: Option<u64>,
+    pub on_ac_power: Option<bool>,
+    pub battery_percent: Option<u8>,
+    pub cpu_load_ratio: Option<f64>,
+    pub logical_cpus: usize,
+    pub loaded_chat_model: Option<String>,
+    pub loaded_chat_model_bytes: Option<u64>,
+    pub launch_blocked_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutomationsOverview {
     pub host_name: String,
     pub host_instance_id: String,
     pub daemon_version: String,
     pub settings: AutomationSettings,
+    #[serde(default)]
+    pub host_resources: Option<HostResources>,
     pub memory_preference: Value,
     pub access: EffectiveAgentAccess,
     pub admin_access: Option<AdminAccessSummary>,

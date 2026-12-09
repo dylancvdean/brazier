@@ -249,6 +249,7 @@ export async function saveWelcomePreference(completed: boolean): Promise<{ compl
 /** Which workspace modes appear in the top-bar mode switch. */
 export type WorkspaceModesPreference = {
   chat: boolean
+  zots: boolean
   agent: boolean
   generate: boolean
   voice: boolean

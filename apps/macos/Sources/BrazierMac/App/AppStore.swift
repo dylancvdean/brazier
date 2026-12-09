@@ -5,13 +5,14 @@ import Observation
 import UniformTypeIdentifiers
 
 enum Surface: String, CaseIterable, Identifiable {
-    case chat = "Chat", generate = "Generate", voice = "Voice", agent = "Agent", computer = "Computer", manage = "Manage"
+    case chat = "Chat", zots = "Zots", generate = "Generate", voice = "Voice", agent = "Agent", computer = "Computer", manage = "Manage"
 
     var id: Self { self }
-    static let shortcutOrder: [Self] = [.chat, .agent, .generate, .voice, .computer]
+    static let shortcutOrder: [Self] = [.chat, .zots, .agent, .generate, .voice, .computer]
     var icon: String {
         switch self {
         case .chat: "bubble.left.and.bubble.right"
+        case .zots: "bolt.circle"
         case .generate: "sparkles"
         case .voice: "waveform"
         case .agent: "cpu"

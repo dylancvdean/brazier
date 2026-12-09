@@ -408,10 +408,16 @@ pub struct ComputerStep {
     pub created_at: String,
 }
 
+fn default_zots_enabled() -> bool {
+    true
+}
+
 /// Which workspace modes appear in the top bar.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceModesPreference {
     pub chat: bool,
+    #[serde(default = "default_zots_enabled")]
+    pub zots: bool,
     pub agent: bool,
     pub generate: bool,
     pub voice: bool,
@@ -422,6 +428,7 @@ impl Default for WorkspaceModesPreference {
     fn default() -> Self {
         Self {
             chat: true,
+            zots: true,
             agent: true,
             generate: true,
             voice: true,
@@ -432,7 +439,13 @@ impl Default for WorkspaceModesPreference {
 
 impl WorkspaceModesPreference {
     pub fn normalize(mut self) -> Self {
-        if !self.chat && !self.agent && !self.generate && !self.voice && !self.computer {
+        if !self.chat
+            && !self.zots
+            && !self.agent
+            && !self.generate
+            && !self.voice
+            && !self.computer
+        {
             self.chat = true;
         }
         self
@@ -442,6 +455,9 @@ impl WorkspaceModesPreference {
         let mut modes = Vec::new();
         if self.chat {
             modes.push("chat");
+        }
+        if self.zots {
+            modes.push("zots");
         }
         if self.agent {
             modes.push("agent");
@@ -467,6 +483,7 @@ mod tests {
     fn workspace_modes_require_at_least_one() {
         let normalized = WorkspaceModesPreference {
             chat: false,
+            zots: false,
             agent: false,
             generate: false,
             voice: false,

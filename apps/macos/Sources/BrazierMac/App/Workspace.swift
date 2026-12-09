@@ -178,6 +178,9 @@ struct WorkspaceRoot: View {
 
     @ViewBuilder private var workspace: some View {
         switch store.surface {
+        case .zots:
+            ZotsWorkspace(store: store, columns: $columns, showingConnections: $showingConnections)
+                .id(store.profile.id)
         case .agent:
             AgentWorkspace(store: store, columns: $columns, showingConnections: $showingConnections)
                 .id(store.profile.id)

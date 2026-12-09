@@ -39,6 +39,20 @@ export type AdminAccessSummary = {
   users: AdminUserAccessRow[]
 }
 
+export type ModelSelectionPolicy = 'configured_only' | 'prefer_loaded' | 'auto_fit_fallback'
+
+export type HostResources = {
+  total_memory_bytes: number | null
+  available_memory_bytes: number | null
+  on_ac_power: boolean | null
+  battery_percent: number | null
+  cpu_load_ratio: number | null
+  logical_cpus: number
+  loaded_chat_model: string | null
+  loaded_chat_model_bytes: number | null
+  launch_blocked_reason: string | null
+}
+
 export type AutomationSettings = {
   enabled: boolean
   paused: boolean
@@ -51,6 +65,11 @@ export type AutomationSettings = {
   window_end_hour: number | null
   idle_only: boolean
   require_ac_power: boolean
+  min_free_memory_mb?: number | null
+  max_background_memory_mb?: number | null
+  max_cpu_load_percent?: number | null
+  model_selection_policy?: ModelSelectionPolicy
+  fallback_model?: string | null
   max_concurrent_runs: number
   max_run_seconds: number
   max_daily_runs: number
@@ -176,6 +195,7 @@ export type AutomationsOverview = {
   host_instance_id: string
   daemon_version: string
   settings: AutomationSettings
+  host_resources?: HostResources | null
   memory_preference: MemoryPreference
   access: EffectiveAgentAccess
   admin_access: AdminAccessSummary | null

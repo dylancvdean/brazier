@@ -20,11 +20,25 @@ final class AutomationsTests: XCTestCase {
             "timezone": "America/Denver", "utc_offset_minutes": -420,
             "window_start_hour": 9, "window_end_hour": 21,
             "idle_only": true, "require_ac_power": false,
+            "min_free_memory_mb": 4096, "max_background_memory_mb": 8192,
+            "max_cpu_load_percent": 80, "model_selection_policy": "auto_fit_fallback",
+            "fallback_model": "qwen-3b",
             "max_concurrent_runs": 1, "max_run_seconds": 180,
             "max_daily_runs": 24, "max_daily_tokens": null,
             "onboarding_completed": true, "memory_revision": 3,
             "dream_source_cursor_ms": 1000, "dream_last_attempt_ms": 1000,
             "dream_last_success_ms": 1000
+          },
+          "host_resources": {
+            "total_memory_bytes": 68719476736,
+            "available_memory_bytes": 25769803776,
+            "on_ac_power": true,
+            "battery_percent": 100,
+            "cpu_load_ratio": 0.25,
+            "logical_cpus": 16,
+            "loaded_chat_model": "qwen-14b",
+            "loaded_chat_model_bytes": 8589934592,
+            "launch_blocked_reason": null
           },
           "memory_preference": {
             "enabled": true, "recall_count": 6, "recall_chars": 2400,
@@ -82,6 +96,10 @@ final class AutomationsTests: XCTestCase {
         XCTAssertEqual(overview.goals.first?.title, "Watch releases")
         XCTAssertEqual(overview.pending_dream?.source_count, 3)
         XCTAssertEqual(overview.dream_history.first?.summaryText, "1 added, 0 updated, 0 removed")
+        XCTAssertEqual(overview.settings.model_selection_policy, "auto_fit_fallback")
+        XCTAssertEqual(overview.settings.fallback_model, "qwen-3b")
+        XCTAssertEqual(overview.host_resources?.loaded_chat_model, "qwen-14b")
+        XCTAssertEqual(overview.host_resources?.on_ac_power, true)
 
         let steered = try await client().steerPersistentGoal("g-1", note: "Focus on Swift")
         XCTAssertEqual(steered.steering_note, "Focus on Swift")

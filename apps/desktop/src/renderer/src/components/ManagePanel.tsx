@@ -718,6 +718,7 @@ type SectionProps = ManagePanelProps & { onError: (message: string | null) => vo
 
 const DEFAULT_WORKSPACE_MODES: WorkspaceModesPreference = {
   chat: true,
+  zots: true,
   agent: true,
   generate: true,
   voice: true,
@@ -729,6 +730,7 @@ const MODE_DESCRIPTIONS: Record<
   { label: string; detail: string }
 > = {
   chat: { label: 'Chat', detail: 'Private conversations with local chat models.' },
+  zots: { label: 'Zots', detail: 'Primary Zot and any named persistent agents allowed on this host.' },
   agent: { label: 'Agent', detail: 'Workspace tasks that edit files and run commands.' },
   generate: { label: 'Generate', detail: 'Image and video generation with sd.cpp models.' },
   voice: { label: 'Voice (alpha)', detail: 'Realtime speech with PersonaPlex voice models.' },

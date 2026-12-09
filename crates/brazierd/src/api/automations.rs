@@ -182,12 +182,14 @@ async fn overview(
         .automation_usage_today(&auth.user_id)
         .await
         .map_err(ApiError::internal)?;
+    let host_resources = worker::probe_host_resources(&state, &settings).await;
 
     Ok(Json(AutomationsOverview {
         host_name: identity.display_name,
         host_instance_id: identity.instance_id,
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         settings,
+        host_resources: Some(host_resources),
         memory_preference,
         access,
         admin_access,

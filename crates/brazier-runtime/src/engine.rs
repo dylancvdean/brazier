@@ -159,12 +159,14 @@ struct MlxState {
     vlm_python: Option<PathBuf>,
     server: Option<MlxServer>,
     generation: u64,
+    last_model_id: Option<String>,
 }
 
 struct VllmState {
     python: Option<PathBuf>,
     server: Option<vllm::Server>,
     generation: u64,
+    last_model_id: Option<String>,
 }
 
 struct WhisperState {
@@ -382,12 +384,14 @@ impl Runtime {
                 vlm_python: settings.mlx_vlm_python.as_ref().map(PathBuf::from),
                 server: None,
                 generation: 0,
+                last_model_id: None,
             }),
             extension: Mutex::new(None),
             vllm: Mutex::new(VllmState {
                 python: settings.vllm_python.as_ref().map(PathBuf::from),
                 server: None,
                 generation: 0,
+                last_model_id: None,
             }),
             whisper: Mutex::new(WhisperState {
                 binary: whisper_binary,
@@ -2226,6 +2230,7 @@ impl Runtime {
             anyhow::bail!("MLX model load was interrupted by an unload or configuration change");
         }
         guard.server = Some(server);
+        guard.last_model_id = Some(model_id.to_owned());
         match kind {
             MlxKind::Lm => guard.lm_python = Some(python),
             MlxKind::Vlm => guard.vlm_python = Some(python),
@@ -2277,6 +2282,7 @@ impl Runtime {
             anyhow::bail!("vLLM model load was interrupted by an unload or configuration change");
         }
         state.server = Some(server);
+        state.last_model_id = Some(format!("vllm:{model_ref}"));
         state.python = Some(python);
         Ok(())
     }
@@ -3082,6 +3088,49 @@ impl Runtime {
 
     /// Stop the resident local chat model without shutting down the daemon or
     /// any media/voice runtimes.
+    /// Returns the currently resident local chat model ID and estimated weight
+    /// footprint in bytes, if a local chat engine process is running.
+    pub async fn loaded_chat_model(&self) -> Option<(String, Option<u64>)> {
+        {
+            let guard = self.llama.lock().await;
+            if let Some(server) = guard.server.as_ref() {
+                let bytes = file_size(&server.model_path);
+                let id = guard
+                    .last_model_id
+                    .clone()
+                    .unwrap_or_else(|| server.model_path.to_string_lossy().into_owned());
+                return Some((id, (bytes > 0).then_some(bytes)));
+            }
+        }
+        {
+            let guard = self.mlx.lock().await;
+            if let Some(server) = guard.server.as_ref() {
+                let path = std::path::Path::new(&server.model_ref);
+                let bytes = if path.exists() {
+                    crate::sdcpp::path_disk_bytes(path)
+                } else {
+                    0
+                };
+                let id = guard
+                    .last_model_id
+                    .clone()
+                    .unwrap_or_else(|| server.model_ref.clone());
+                return Some((id, (bytes > 0).then_some(bytes)));
+            }
+        }
+        {
+            let guard = self.vllm.lock().await;
+            if let Some(server) = guard.server.as_ref() {
+                let id = guard
+                    .last_model_id
+                    .clone()
+                    .unwrap_or_else(|| format!("vllm:{}", server.model_ref));
+                return Some((id, None));
+            }
+        }
+        None
+    }
+
     pub async fn unload_chat_model(&self) {
         if let Some(mut server) = self.extension.lock().await.take() {
             server.stop().await;

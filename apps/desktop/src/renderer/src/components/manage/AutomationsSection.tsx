@@ -113,6 +113,10 @@ export function AutomationsSection(props: Props): React.JSX.Element {
     () => props.models.filter((model) => isChatModel(model)),
     [props.models]
   )
+  const localChatModels = useMemo(
+    () => chatModels.filter((model) => model.engine !== 'remote' && !model.id.startsWith('remote:')),
+    [chatModels]
+  )
 
   const reload = useCallback(async (): Promise<void> => {
     try {
@@ -1083,6 +1087,184 @@ export function AutomationsSection(props: Props): React.JSX.Element {
 
       {tab === 'limits' && (
         <>
+          <div className="settings-group">
+            <div className="section-label">Host resources &amp; model policy</div>
+            {overview.host_resources && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10 }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, fontSize: 12 }}>
+                  {overview.host_resources.available_memory_bytes != null &&
+                    overview.host_resources.total_memory_bytes != null && (
+                      <span>
+                        RAM:{' '}
+                        <strong>
+                          {(overview.host_resources.available_memory_bytes / 1024 ** 3).toFixed(1)}{' '}
+                          GiB
+                        </strong>{' '}
+                        free /{' '}
+                        {(overview.host_resources.total_memory_bytes / 1024 ** 3).toFixed(1)} GiB
+                      </span>
+                    )}
+                  {overview.host_resources.on_ac_power != null && (
+                    <span>
+                      Power:{' '}
+                      <strong>
+                        {overview.host_resources.on_ac_power ? 'AC Power' : 'Battery'}
+                        {overview.host_resources.battery_percent != null
+                          ? ` (${overview.host_resources.battery_percent}%)`
+                          : ''}
+                      </strong>
+                    </span>
+                  )}
+                  {overview.host_resources.cpu_load_ratio != null && (
+                    <span>
+                      CPU load:{' '}
+                      <strong>{Math.round(overview.host_resources.cpu_load_ratio * 100)}%</strong>
+                    </span>
+                  )}
+                  {overview.host_resources.loaded_chat_model && (
+                    <span>
+                      Loaded model: <strong>{overview.host_resources.loaded_chat_model}</strong>
+                    </span>
+                  )}
+                </div>
+                {overview.host_resources.launch_blocked_reason && (
+                  <p className="inline-warning" style={{ margin: 0 }}>
+                    {overview.host_resources.launch_blocked_reason}
+                  </p>
+                )}
+              </div>
+            )}
+            <label className="settings-toggle">
+              <input
+                type="checkbox"
+                checked={settings.require_ac_power}
+                disabled={busy !== null}
+                onChange={(e) =>
+                  void mutate('ac-power', async () => {
+                    await updateAutomationSettings({ require_ac_power: e.target.checked })
+                  })
+                }
+              />
+              <span>
+                Require AC power for background runs
+                <small>Defer scheduled inference automatically when running on battery.</small>
+              </span>
+            </label>
+            <div className="settings-grid" style={{ marginTop: 10 }}>
+              <label>
+                <span>Minimum free RAM to launch</span>
+                <select
+                  value={settings.min_free_memory_mb ?? 0}
+                  disabled={busy !== null}
+                  onChange={(e) => {
+                    const val = Number(e.target.value)
+                    void mutate('min-ram', async () => {
+                      await updateAutomationSettings({
+                        min_free_memory_mb: val === 0 ? null : val
+                      })
+                    })
+                  }}
+                >
+                  <option value={0}>No minimum</option>
+                  <option value={2048}>2 GiB</option>
+                  <option value={4096}>4 GiB</option>
+                  <option value={8192}>8 GiB</option>
+                  <option value={16384}>16 GiB</option>
+                </select>
+              </label>
+              <label>
+                <span>Max background memory budget</span>
+                <select
+                  value={settings.max_background_memory_mb ?? 0}
+                  disabled={busy !== null}
+                  onChange={(e) => {
+                    const val = Number(e.target.value)
+                    void mutate('max-ram', async () => {
+                      await updateAutomationSettings({
+                        max_background_memory_mb: val === 0 ? null : val
+                      })
+                    })
+                  }}
+                >
+                  <option value={0}>Use available headroom</option>
+                  <option value={4096}>4 GiB</option>
+                  <option value={8192}>8 GiB</option>
+                  <option value={16384}>16 GiB</option>
+                  <option value={32768}>32 GiB</option>
+                </select>
+              </label>
+              <label>
+                <span>Max CPU load to launch</span>
+                <select
+                  value={settings.max_cpu_load_percent ?? 0}
+                  disabled={busy !== null}
+                  onChange={(e) => {
+                    const val = Number(e.target.value)
+                    void mutate('max-cpu', async () => {
+                      await updateAutomationSettings({
+                        max_cpu_load_percent: val === 0 ? null : val
+                      })
+                    })
+                  }}
+                >
+                  <option value={0}>No limit</option>
+                  <option value={50}>50%</option>
+                  <option value={75}>75%</option>
+                  <option value={90}>90%</option>
+                  <option value={100}>100%</option>
+                </select>
+              </label>
+              <label>
+                <span>Model selection policy</span>
+                <select
+                  value={settings.model_selection_policy ?? 'configured_only'}
+                  disabled={busy !== null}
+                  onChange={(e) =>
+                    void mutate('model-policy', async () => {
+                      await updateAutomationSettings({
+                        model_selection_policy: e.target.value as
+                          | 'configured_only'
+                          | 'prefer_loaded'
+                          | 'auto_fit_fallback'
+                      })
+                    })
+                  }
+                >
+                  <option value="configured_only">Configured model only (defer if tight)</option>
+                  <option value="prefer_loaded">Prefer already-loaded local model</option>
+                  <option value="auto_fit_fallback">Auto-fit smaller local model when tight</option>
+                </select>
+              </label>
+              {(settings.model_selection_policy ?? 'configured_only') === 'auto_fit_fallback' && (
+                <label className="span-2">
+                  <span>Fallback local model</span>
+                  <select
+                    value={settings.fallback_model ?? ''}
+                    disabled={busy !== null}
+                    onChange={(e) =>
+                      void mutate('fallback-model', async () => {
+                        await updateAutomationSettings({
+                          fallback_model: e.target.value || null
+                        })
+                      })
+                    }
+                  >
+                    <option value="">Automatic (largest fitting local model)</option>
+                    {localChatModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {modelDisplayName(m.id, m).title}
+                      </option>
+                    ))}
+                  </select>
+                  <small className="model-help">
+                    Automatic fallback stays local-only and never silently switches to a remote
+                    provider.
+                  </small>
+                </label>
+              )}
+            </div>
+          </div>
+
           <div className="settings-group">
             <div className="section-label">Execution window &amp; resource limits</div>
             <label className="settings-toggle">

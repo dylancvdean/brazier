@@ -37,6 +37,7 @@ pub mod sdcpp;
 pub mod sdcpp_arch;
 pub mod sdcpp_catalog;
 pub mod streaming_asr;
+pub mod system_resources;
 pub mod tool_registry;
 pub mod toolchain_hints;
 pub mod tools;

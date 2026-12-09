@@ -116,6 +116,7 @@ import { AgentMode, type AgentComposerControls, type AgentSidebarControls } from
 import { AgentSessionSidebar } from './components/AgentSessionSidebar'
 import { ComputerMode, type ComputerSidebarControls } from './components/ComputerMode'
 import { ComputerSessionSidebar } from './components/ComputerSessionSidebar'
+import { ZotsMode, ZotsSidebar, type ZotsSidebarControls } from './components/ZotsMode'
 import { DownloadTray } from './components/DownloadTray'
 import { GenerationActivity } from './components/GenerationActivity'
 import {
@@ -226,10 +227,11 @@ const ENABLED_TOOLS_KEY = 'brazier.enabledTools'
 /** How long the completed-dream notice stays before clearing itself. */
 const DREAM_STATUS_DISMISS_MS = 8_000
 
-type AppMode = 'chat' | 'agent' | 'generate' | 'voice' | 'computer'
+type AppMode = 'chat' | 'zots' | 'agent' | 'generate' | 'voice' | 'computer'
 
 const DEFAULT_WORKSPACE_MODES: WorkspaceModesPreference = {
   chat: true,
+  zots: true,
   agent: true,
   generate: true,
   voice: true,
@@ -767,6 +769,7 @@ export function App(): React.JSX.Element {
     const agent = daemonClient.scopes.includes('agent')
     return {
       chat: preferred.chat && inference,
+      zots: preferred.zots && inference,
       generate: preferred.generate && inference,
       voice: preferred.voice && inference,
       // A remote without the agent scope can still serve the model for an
@@ -815,6 +818,7 @@ export function App(): React.JSX.Element {
   useEffect(() => onComputerExecutionChanged(() => setComputerExecution((count) => count + 1)), [])
   const [agentSidebar, setAgentSidebar] = useState<AgentSidebarControls | null>(null)
   const [computerSidebar, setComputerSidebar] = useState<ComputerSidebarControls | null>(null)
+  const [zotsSidebar, setZotsSidebar] = useState<ZotsSidebarControls | null>(null)
   const profileId = connectionProfile?.id ?? initialProfileId
   const profileIdRef = useRef(profileId)
   profileIdRef.current = profileId
@@ -927,7 +931,7 @@ export function App(): React.JSX.Element {
   }, [])
 
   useEffect(() => {
-    const order: AppMode[] = ['chat', 'agent', 'generate', 'voice', 'computer']
+    const order: AppMode[] = ['chat', 'zots', 'agent', 'generate', 'voice', 'computer']
     if (workspaceModes[appMode]) return
     const fallback = order.find((mode) => workspaceModes[mode])
     if (fallback) setAppMode(fallback)
@@ -2435,6 +2439,10 @@ export function App(): React.JSX.Element {
   )
 
   const triggerNewForActiveMode = useCallback((): void => {
+    if (appMode === 'zots') {
+      zotsSidebar?.startNewAgent()
+      return
+    }
     if (appMode === 'agent') {
       agentSidebar?.newTask()
       return
@@ -2450,7 +2458,7 @@ export function App(): React.JSX.Element {
     }
     void newConversation()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appMode, agentSidebar, computerSidebar, incognito, messages.length])
+  }, [appMode, zotsSidebar, agentSidebar, computerSidebar, incognito, messages.length])
 
   const openActiveModelSettings = useCallback((): void => {
     if (appMode === 'chat' || appMode === 'agent') {
@@ -3459,17 +3467,21 @@ export function App(): React.JSX.Element {
         >
           <Menu size={16} />
           <span>
-            {appMode === 'agent'
-              ? 'Tasks'
-              : appMode === 'generate'
-                ? 'History'
-                : appMode === 'computer'
-                  ? 'Sessions'
-                  : 'Conversations'}
+            {appMode === 'zots'
+              ? 'Zots'
+              : appMode === 'agent'
+                ? 'Tasks'
+                : appMode === 'generate'
+                  ? 'History'
+                  : appMode === 'computer'
+                    ? 'Sessions'
+                    : 'Conversations'}
           </span>
           <ChevronUp className="handle-chevron" size={15} />
         </button>
-        {appMode === 'agent' ? (
+        {appMode === 'zots' ? (
+          <ZotsSidebar controls={zotsSidebar} />
+        ) : appMode === 'agent' ? (
           <AgentSessionSidebar controls={agentSidebar} />
         ) : appMode === 'generate' ? (
           <GenerateHistorySidebar
@@ -3695,6 +3707,7 @@ export function App(): React.JSX.Element {
             {(
               [
                 ['chat', 'Chat'],
+                ['zots', 'Zots'],
                 ['agent', 'Agent'],
                 ['generate', 'Generate'],
                 ['voice', 'Voice'],
@@ -3984,6 +3997,16 @@ export function App(): React.JSX.Element {
               setPersona(next)
             }}
             session={session}
+            onError={setError}
+          />
+          </ErrorBoundary>
+        ) : null}
+        {appMode === 'zots' ? (
+          <ErrorBoundary label="Zots workspace" resetKey={profileId}>
+          <ZotsMode
+            models={effectiveLocalModels}
+            onSidebarChange={setZotsSidebar}
+            onOpenManage={openManage}
             onError={setError}
           />
           </ErrorBoundary>
@@ -4439,7 +4462,7 @@ export function App(): React.JSX.Element {
           <form
             ref={composerFormRef}
             className={composerDragOver ? 'composer drag-over' : 'composer'}
-            hidden={appMode === 'voice' || appMode === 'generate'}
+            hidden={appMode === 'voice' || appMode === 'generate' || appMode === 'zots'}
             onSubmit={(event) => void submit(event)}
           >
             <textarea

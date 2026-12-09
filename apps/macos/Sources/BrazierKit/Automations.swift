@@ -51,6 +51,11 @@ public struct AutomationSettings: Codable, Equatable, Sendable {
     public var window_end_hour: Int?
     public var idle_only: Bool
     public var require_ac_power: Bool
+    public var min_free_memory_mb: Int?
+    public var max_background_memory_mb: Int?
+    public var max_cpu_load_percent: Int?
+    public var model_selection_policy: String
+    public var fallback_model: String?
     public var max_concurrent_runs: Int
     public var max_run_seconds: Int
     public var max_daily_runs: Int
@@ -62,6 +67,57 @@ public struct AutomationSettings: Codable, Equatable, Sendable {
     public var dream_last_success_ms: Int64?
 
     public var isStopped: Bool { stopped_at != nil }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, paused, stopped_at, persistent_agent_enabled, dream_model
+        case timezone, utc_offset_minutes, window_start_hour, window_end_hour
+        case idle_only, require_ac_power, min_free_memory_mb, max_background_memory_mb
+        case max_cpu_load_percent, model_selection_policy, fallback_model
+        case max_concurrent_runs, max_run_seconds, max_daily_runs, max_daily_tokens
+        case onboarding_completed, memory_revision, dream_source_cursor_ms
+        case dream_last_attempt_ms, dream_last_success_ms
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decode(Bool.self, forKey: .enabled)
+        paused = try c.decode(Bool.self, forKey: .paused)
+        stopped_at = try c.decodeIfPresent(String.self, forKey: .stopped_at)
+        persistent_agent_enabled = try c.decode(Bool.self, forKey: .persistent_agent_enabled)
+        dream_model = try c.decodeIfPresent(String.self, forKey: .dream_model)
+        timezone = try c.decode(String.self, forKey: .timezone)
+        utc_offset_minutes = try c.decode(Int.self, forKey: .utc_offset_minutes)
+        window_start_hour = try c.decodeIfPresent(Int.self, forKey: .window_start_hour)
+        window_end_hour = try c.decodeIfPresent(Int.self, forKey: .window_end_hour)
+        idle_only = try c.decode(Bool.self, forKey: .idle_only)
+        require_ac_power = try c.decode(Bool.self, forKey: .require_ac_power)
+        min_free_memory_mb = try c.decodeIfPresent(Int.self, forKey: .min_free_memory_mb)
+        max_background_memory_mb = try c.decodeIfPresent(Int.self, forKey: .max_background_memory_mb)
+        max_cpu_load_percent = try c.decodeIfPresent(Int.self, forKey: .max_cpu_load_percent)
+        model_selection_policy = try c.decodeIfPresent(String.self, forKey: .model_selection_policy) ?? "configured_only"
+        fallback_model = try c.decodeIfPresent(String.self, forKey: .fallback_model)
+        max_concurrent_runs = try c.decode(Int.self, forKey: .max_concurrent_runs)
+        max_run_seconds = try c.decode(Int.self, forKey: .max_run_seconds)
+        max_daily_runs = try c.decode(Int.self, forKey: .max_daily_runs)
+        max_daily_tokens = try c.decodeIfPresent(Int.self, forKey: .max_daily_tokens)
+        onboarding_completed = try c.decode(Bool.self, forKey: .onboarding_completed)
+        memory_revision = try c.decode(Int.self, forKey: .memory_revision)
+        dream_source_cursor_ms = try c.decode(Int64.self, forKey: .dream_source_cursor_ms)
+        dream_last_attempt_ms = try c.decodeIfPresent(Int64.self, forKey: .dream_last_attempt_ms)
+        dream_last_success_ms = try c.decodeIfPresent(Int64.self, forKey: .dream_last_success_ms)
+    }
+}
+
+public struct HostResources: Codable, Equatable, Sendable {
+    public let total_memory_bytes: UInt64?
+    public let available_memory_bytes: UInt64?
+    public let on_ac_power: Bool?
+    public let battery_percent: Int?
+    public let cpu_load_ratio: Double?
+    public let logical_cpus: Int
+    public let loaded_chat_model: String?
+    public let loaded_chat_model_bytes: UInt64?
+    public let launch_blocked_reason: String?
 }
 
 public struct PersistentAgent: Codable, Identifiable, Equatable, Sendable {
@@ -192,6 +248,7 @@ public struct AutomationsOverview: Decodable, Sendable {
     public let host_instance_id: String
     public let daemon_version: String
     public let settings: AutomationSettings
+    public let host_resources: HostResources?
     public let memory_preference: MemoryPreference
     public let access: EffectiveAgentAccess
     public let admin_access: AdminAccessSummary?

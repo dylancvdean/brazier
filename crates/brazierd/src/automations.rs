@@ -10,9 +10,9 @@ use anyhow::{Context, bail, ensure};
 use brazier_protocol::{
     automations::{
         AutomationActivity, AutomationSettings, DEFAULT_DREAM_PROMPT, DreamRunRecord,
-        PersistentAgent, PersistentGoal, ScheduledJob,
+        HostResources, PersistentAgent, PersistentGoal, ScheduledJob,
     },
-    types::{ChatCompletionRequest, Memory, OpenAiMessage},
+    types::{ChatCompletionRequest, Memory, ModelDescriptor, OpenAiMessage},
 };
 use brazier_runtime::engine::StreamEvent;
 use brazier_storage::automation_store::{
@@ -140,6 +140,13 @@ async fn tick_user(state: &AppState, user_id: &str) -> anyhow::Result<()> {
 
     // Foreground chat/voice takes priority over background inference.
     if settings.idle_only && state.gpu_queue.status(user_id).running > 0 {
+        return Ok(());
+    }
+
+    // Live host resource guards (AC power, minimum free RAM, CPU load ceiling).
+    let resources = probe_host_resources(state, &settings).await;
+    if let Some(reason) = resources.launch_blocked_reason.as_deref() {
+        tracing::debug!(%user_id, %reason, "deferring automated work due to host resources");
         return Ok(());
     }
 
@@ -346,35 +353,290 @@ async fn maybe_schedule_dream(
 }
 
 // ---------------------------------------------------------------------------
+// Live host resource admission & resource-aware model selection
+// ---------------------------------------------------------------------------
+
+const MIB: u64 = 1024 * 1024;
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// Probe live host resources (available RAM, AC/battery state, CPU load, and
+/// currently resident local chat model) and evaluate launch guards for `settings`.
+pub async fn probe_host_resources(
+    state: &AppState,
+    settings: &AutomationSettings,
+) -> HostResources {
+    let snap = tokio::task::spawn_blocking(brazier_runtime::system_resources::probe)
+        .await
+        .unwrap_or(brazier_runtime::system_resources::HostResourceSnapshot {
+            total_memory_bytes: None,
+            available_memory_bytes: None,
+            on_ac_power: None,
+            battery_percent: None,
+            cpu_load_ratio: None,
+            logical_cpus: 1,
+        });
+    let loaded = state.runtime.loaded_chat_model().await;
+    let (loaded_chat_model, loaded_chat_model_bytes) = match loaded {
+        Some((id, bytes)) => (Some(id), bytes),
+        None => (None, None),
+    };
+    let mut resources = HostResources {
+        total_memory_bytes: snap.total_memory_bytes,
+        available_memory_bytes: snap.available_memory_bytes,
+        on_ac_power: snap.on_ac_power,
+        battery_percent: snap.battery_percent,
+        cpu_load_ratio: snap.cpu_load_ratio,
+        logical_cpus: snap.logical_cpus,
+        loaded_chat_model,
+        loaded_chat_model_bytes,
+        launch_blocked_reason: None,
+    };
+    resources.launch_blocked_reason = check_host_launch_guard(settings, &resources);
+    resources
+}
+
+/// Evaluates whether automatic background runs should be deferred right now
+/// based on live host power, available RAM, and CPU load.
+pub fn check_host_launch_guard(
+    settings: &AutomationSettings,
+    resources: &HostResources,
+) -> Option<String> {
+    if settings.require_ac_power && resources.on_ac_power == Some(false) {
+        let pct = resources
+            .battery_percent
+            .map(|p| format!(" ({p}%)"))
+            .unwrap_or_default();
+        return Some(format!(
+            "Deferred: host is on battery power{pct} and AC power is required."
+        ));
+    }
+
+    if let Some(min_mb) = settings.min_free_memory_mb
+        && min_mb > 0
+        && let Some(avail) = resources.available_memory_bytes
+    {
+        let required = (min_mb as u64).saturating_mul(MIB);
+        if avail < required {
+            return Some(format!(
+                "Deferred: {:.1} GiB RAM available (minimum {:.1} GiB required).",
+                avail as f64 / GIB,
+                required as f64 / GIB
+            ));
+        }
+    }
+
+    if let Some(max_cpu) = settings.max_cpu_load_percent
+        && max_cpu > 0
+        && let Some(ratio) = resources.cpu_load_ratio
+    {
+        let current_pct = (ratio * 100.0).round() as i64;
+        if current_pct > max_cpu {
+            return Some(format!(
+                "Deferred: CPU load is {current_pct}% (limit {max_cpu}%)."
+            ));
+        }
+    }
+
+    None
+}
+
+fn is_remote_model(model_id: &str, descriptor: Option<&ModelDescriptor>) -> bool {
+    model_id.starts_with("remote:") || descriptor.is_some_and(|d| d.engine == "remote")
+}
+
+/// Conservative RAM estimate for loading a local model: ~1.2× weight size + 512 MiB KV/runtime overhead.
+pub fn estimated_model_ram_bytes(size_bytes: u64) -> u64 {
+    size_bytes
+        .saturating_mul(12)
+        .checked_div(10)
+        .unwrap_or(size_bytes)
+        .saturating_add(512 * MIB)
+}
+
+fn effective_background_budget_bytes(
+    settings: &AutomationSettings,
+    resources: &HostResources,
+) -> Option<u64> {
+    let reserve_bytes = settings
+        .min_free_memory_mb
+        .filter(|&m| m > 0)
+        .map(|m| (m as u64).saturating_mul(MIB))
+        .unwrap_or(1024 * MIB);
+    let from_avail = resources
+        .available_memory_bytes
+        .map(|avail| avail.saturating_sub(reserve_bytes));
+    let from_cap = settings
+        .max_background_memory_mb
+        .filter(|&m| m > 0)
+        .map(|m| (m as u64).saturating_mul(MIB));
+    match (from_avail, from_cap) {
+        (Some(a), Some(c)) => Some(a.min(c)),
+        (Some(a), None) => Some(a),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+/// Pure model-selection decision given the preferred model, resource settings,
+/// live host snapshot, and installed model catalog.
+///
+/// Guarantees:
+/// - Never silently switches from a local model to a remote (potentially paid) provider.
+/// - Reuses an already-loaded local model when `model_selection_policy == "prefer_loaded"`.
+/// - Steps down to `fallback_model` or the largest fitting local chat model when
+///   `model_selection_policy == "auto_fit_fallback"`.
+pub fn select_model_for_resources(
+    preferred_model: &str,
+    settings: &AutomationSettings,
+    resources: &HostResources,
+    installed_models: &[ModelDescriptor],
+) -> Result<String, String> {
+    let find_desc = |id: &str| installed_models.iter().find(|m| m.id == id);
+    let loaded = resources.loaded_chat_model.as_deref();
+    let policy = settings.model_selection_policy.as_str();
+
+    // 1. `prefer_loaded`: reuse an already-resident local chat model to avoid weight churn.
+    if policy == "prefer_loaded"
+        && let Some(loaded_id) = loaded
+    {
+        let desc = find_desc(loaded_id);
+        let is_local_chat = !is_remote_model(loaded_id, desc)
+            && desc.is_none_or(|d| d.operations.iter().any(|op| op == "chat"));
+        if is_local_chat {
+            return Ok(loaded_id.to_owned());
+        }
+    }
+
+    let preferred_desc = find_desc(preferred_model);
+    if is_remote_model(preferred_model, preferred_desc) {
+        // Remote inference does not consume local host RAM.
+        return Ok(preferred_model.to_owned());
+    }
+
+    if loaded == Some(preferred_model) {
+        // Already loaded in memory — zero additional load footprint.
+        return Ok(preferred_model.to_owned());
+    }
+
+    let budget = effective_background_budget_bytes(settings, resources);
+    let preferred_fits = match (preferred_desc.and_then(|d| d.size_bytes), budget) {
+        (Some(size), Some(limit)) => estimated_model_ram_bytes(size) <= limit,
+        _ => true,
+    };
+    if preferred_fits {
+        return Ok(preferred_model.to_owned());
+    }
+
+    let limit = budget.unwrap_or(0);
+    let needed = preferred_desc
+        .and_then(|d| d.size_bytes)
+        .map(estimated_model_ram_bytes)
+        .unwrap_or(0);
+
+    if policy != "auto_fit_fallback" {
+        return Err(format!(
+            "Deferred: '{preferred_model}' needs ~{:.1} GiB RAM, exceeding background budget (~{:.1} GiB).",
+            needed as f64 / GIB,
+            limit as f64 / GIB
+        ));
+    }
+
+    // 2. `auto_fit_fallback`: try explicit local fallback first.
+    if let Some(fallback_id) = settings
+        .fallback_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let fb_desc = find_desc(fallback_id);
+        if !is_remote_model(fallback_id, fb_desc)
+            && fb_desc.is_some_and(|d| d.operations.iter().any(|op| op == "chat"))
+        {
+            let fb_fits = loaded == Some(fallback_id)
+                || fb_desc
+                    .and_then(|d| d.size_bytes)
+                    .is_none_or(|sz| estimated_model_ram_bytes(sz) <= limit);
+            if fb_fits {
+                return Ok(fallback_id.to_owned());
+            }
+        }
+    }
+
+    // 3. Otherwise pick the largest installed local chat model that fits the budget
+    //    (or an already-loaded local chat model if present).
+    if let Some(loaded_id) = loaded {
+        let desc = find_desc(loaded_id);
+        if !is_remote_model(loaded_id, desc)
+            && desc.is_some_and(|d| d.operations.iter().any(|op| op == "chat"))
+        {
+            return Ok(loaded_id.to_owned());
+        }
+    }
+
+    let best_local = installed_models
+        .iter()
+        .filter(|m| {
+            !is_remote_model(&m.id, Some(m))
+                && m.operations.iter().any(|op| op == "chat")
+                && m.size_bytes
+                    .is_some_and(|sz| estimated_model_ram_bytes(sz) <= limit)
+        })
+        .max_by_key(|m| m.size_bytes.unwrap_or(0));
+
+    if let Some(chosen) = best_local {
+        return Ok(chosen.id.clone());
+    }
+
+    Err(format!(
+        "Deferred: no installed local chat model fits within the current memory budget (~{:.1} GiB).",
+        limit as f64 / GIB
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Inference helpers
 // ---------------------------------------------------------------------------
 
 async fn resolve_model_for_user(
     state: &AppState,
+    settings: &AutomationSettings,
     explicit: Option<&str>,
     fallback: Option<&str>,
+    manual: bool,
 ) -> anyhow::Result<String> {
-    if let Some(m) = explicit.map(str::trim).filter(|m| !m.is_empty()) {
-        return Ok(m.to_owned());
+    let models = state.runtime.cached_models().await.unwrap_or_default();
+    let preferred = if let Some(m) = explicit.map(str::trim).filter(|m| !m.is_empty()) {
+        m.to_owned()
+    } else if let Some(m) = fallback.map(str::trim).filter(|m| !m.is_empty()) {
+        m.to_owned()
+    } else {
+        let runtime_settings = state.runtime.settings().await;
+        if let Some(m) = runtime_settings
+            .default_chat_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            m.to_owned()
+        } else {
+            models
+                .iter()
+                .find(|m| m.operations.iter().any(|op| op == "chat"))
+                .map(|m| m.id.clone())
+                .context("No chat model is configured or installed on this host.")?
+        }
+    };
+
+    if manual && settings.model_selection_policy == "configured_only" {
+        return Ok(preferred);
     }
-    if let Some(m) = fallback.map(str::trim).filter(|m| !m.is_empty()) {
-        return Ok(m.to_owned());
+
+    let resources = probe_host_resources(state, settings).await;
+    if !manual && let Some(reason) = resources.launch_blocked_reason {
+        bail!("{reason}");
     }
-    let runtime_settings = state.runtime.settings().await;
-    if let Some(m) = runtime_settings
-        .default_chat_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
-        return Ok(m.to_owned());
-    }
-    let models = state.runtime.cached_models().await?;
-    models
-        .into_iter()
-        .find(|m| m.operations.iter().any(|op| op == "chat"))
-        .map(|m| m.id)
-        .context("No chat model is configured or installed on this host.")
+    select_model_for_resources(&preferred, settings, &resources, &models)
+        .map_err(|reason| anyhow::anyhow!(reason))
 }
 
 struct CompletionOutcome {
@@ -503,7 +765,14 @@ pub async fn run_dream_now(
         "Chat memory is turned off; enable it in Manage → Chat before dreaming."
     );
 
-    let model = resolve_model_for_user(state, settings.dream_model.as_deref(), None).await?;
+    let model = resolve_model_for_user(
+        state,
+        &settings,
+        settings.dream_model.as_deref(),
+        None,
+        force,
+    )
+    .await?;
     let custom_prompt = mem_pref
         .as_ref()
         .and_then(|v| v.get("dream_prompt"))
@@ -768,7 +1037,8 @@ pub async fn run_goal_now(
         agent.name
     );
 
-    let model = resolve_model_for_user(state, agent.model.as_deref(), None).await?;
+    let model =
+        resolve_model_for_user(state, &settings, agent.model.as_deref(), None, manual).await?;
     let title = format!("{}: {}", agent.name, goal.title);
     let activity_id = state
         .db
@@ -974,8 +1244,10 @@ pub async fn run_job_now(
 
     let model = match resolve_model_for_user(
         state,
+        &settings,
         job.model.as_deref(),
         agent.as_ref().and_then(|a| a.model.as_deref()),
+        manual,
     )
     .await
     {
@@ -1717,5 +1989,109 @@ mod tests {
                 .text,
             "Manual correction"
         );
+    }
+
+    #[test]
+    fn resource_launch_guard_and_model_selection_policies() {
+        use brazier_protocol::types::ModelCapabilities;
+
+        let gib = 1024 * 1024 * 1024u64;
+        let mk_model = |id: &str, engine: &str, size_gib: u64| ModelDescriptor {
+            operations: vec!["chat".into()],
+            id: id.into(),
+            name: id.into(),
+            engine: engine.into(),
+            capabilities: ModelCapabilities::default(),
+            size_bytes: Some(size_gib * gib),
+            read_only: false,
+            library_label: None,
+        };
+        let models = vec![
+            mk_model("local-70b", "llama", 40),
+            mk_model("local-14b", "llama", 8),
+            mk_model("local-3b", "llama", 2),
+            mk_model("remote:openai/gpt-4o", "remote", 0),
+        ];
+
+        // Launch guard: battery, low free RAM, high CPU load.
+        let mut settings = AutomationSettings {
+            require_ac_power: true,
+            min_free_memory_mb: Some(4096),
+            max_cpu_load_percent: Some(80),
+            ..Default::default()
+        };
+        let mut res = HostResources {
+            total_memory_bytes: Some(32 * gib),
+            available_memory_bytes: Some(10 * gib),
+            on_ac_power: Some(false),
+            battery_percent: Some(55),
+            cpu_load_ratio: Some(0.25),
+            logical_cpus: 8,
+            loaded_chat_model: None,
+            loaded_chat_model_bytes: None,
+            launch_blocked_reason: None,
+        };
+        assert!(
+            check_host_launch_guard(&settings, &res)
+                .unwrap()
+                .contains("battery")
+        );
+
+        res.on_ac_power = Some(true);
+        res.available_memory_bytes = Some(2 * gib);
+        assert!(
+            check_host_launch_guard(&settings, &res)
+                .unwrap()
+                .contains("RAM available")
+        );
+
+        res.available_memory_bytes = Some(10 * gib);
+        res.cpu_load_ratio = Some(0.95);
+        assert!(
+            check_host_launch_guard(&settings, &res)
+                .unwrap()
+                .contains("CPU load")
+        );
+
+        res.cpu_load_ratio = Some(0.30);
+        assert!(check_host_launch_guard(&settings, &res).is_none());
+
+        // `configured_only` defers when preferred local model exceeds budget (~6 GiB budget: 10 - 4 GiB).
+        settings.model_selection_policy = "configured_only".into();
+        assert!(select_model_for_resources("local-70b", &settings, &res, &models).is_err());
+        // Already loaded model is allowed with zero extra load footprint.
+        res.loaded_chat_model = Some("local-70b".into());
+        assert_eq!(
+            select_model_for_resources("local-70b", &settings, &res, &models).unwrap(),
+            "local-70b"
+        );
+
+        // `prefer_loaded` reuses resident local model instead of churning weights.
+        settings.model_selection_policy = "prefer_loaded".into();
+        res.loaded_chat_model = Some("local-3b".into());
+        assert_eq!(
+            select_model_for_resources("local-14b", &settings, &res, &models).unwrap(),
+            "local-3b"
+        );
+
+        // `auto_fit_fallback` picks the largest fitting local model (never silently switching to remote).
+        res.loaded_chat_model = None;
+        settings.model_selection_policy = "auto_fit_fallback".into();
+        // Available = 10 GiB, reserve = 4 GiB => budget = 6 GiB. local-3b needs ~2.9 GiB (fits); local-14b needs ~10.1 GiB.
+        assert_eq!(
+            select_model_for_resources("local-70b", &settings, &res, &models).unwrap(),
+            "local-3b"
+        );
+
+        // If configured fallback is a remote model, it is ignored (local-only rule) and local-3b is chosen.
+        settings.fallback_model = Some("remote:openai/gpt-4o".into());
+        assert_eq!(
+            select_model_for_resources("local-70b", &settings, &res, &models).unwrap(),
+            "local-3b"
+        );
+
+        // If budget is too small for any local model, defer cleanly instead of using remote.
+        settings.max_background_memory_mb = Some(1024);
+        assert!(select_model_for_resources("local-70b", &settings, &res, &models).is_err());
     }
 }

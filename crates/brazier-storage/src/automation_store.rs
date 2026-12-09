@@ -72,6 +72,11 @@ pub async fn migrate(tx: &mut Transaction<'_, Sqlite>) -> anyhow::Result<()> {
             window_end_hour INTEGER,
             idle_only INTEGER NOT NULL DEFAULT 1,
             require_ac_power INTEGER NOT NULL DEFAULT 0,
+            min_free_memory_mb INTEGER,
+            max_background_memory_mb INTEGER,
+            max_cpu_load_percent INTEGER,
+            model_selection_policy TEXT NOT NULL DEFAULT 'configured_only',
+            fallback_model TEXT,
             max_concurrent_runs INTEGER NOT NULL DEFAULT 1,
             max_run_seconds INTEGER NOT NULL DEFAULT 180,
             max_daily_runs INTEGER NOT NULL DEFAULT 24,
@@ -251,6 +256,37 @@ pub async fn migrate(tx: &mut Transaction<'_, Sqlite>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Migration v22: add resource-aware launch guard and model-selection policy
+/// columns to `automation_settings` for databases upgraded from v21.
+pub(crate) async fn migrate_v22(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> anyhow::Result<()> {
+    let existing: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('automation_settings')")
+            .fetch_all(&mut **tx)
+            .await?;
+    let additions = [
+        ("min_free_memory_mb", "INTEGER"),
+        ("max_background_memory_mb", "INTEGER"),
+        ("max_cpu_load_percent", "INTEGER"),
+        (
+            "model_selection_policy",
+            "TEXT NOT NULL DEFAULT 'configured_only'",
+        ),
+        ("fallback_model", "TEXT"),
+    ];
+    for (col, def) in additions {
+        if !existing.iter().any(|name| name == col) {
+            sqlx::query(&format!(
+                "ALTER TABLE automation_settings ADD COLUMN {col} {def}"
+            ))
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Internal row decoders
 // ---------------------------------------------------------------------------
@@ -283,6 +319,11 @@ struct SettingsRow {
     window_end_hour: Option<i64>,
     idle_only: i64,
     require_ac_power: i64,
+    min_free_memory_mb: Option<i64>,
+    max_background_memory_mb: Option<i64>,
+    max_cpu_load_percent: Option<i64>,
+    model_selection_policy: String,
+    fallback_model: Option<String>,
     max_concurrent_runs: i64,
     max_run_seconds: i64,
     max_daily_runs: i64,
@@ -308,6 +349,15 @@ impl From<SettingsRow> for AutomationSettings {
             window_end_hour: r.window_end_hour.map(|h| h.clamp(0, 23) as u8),
             idle_only: r.idle_only != 0,
             require_ac_power: r.require_ac_power != 0,
+            min_free_memory_mb: r.min_free_memory_mb,
+            max_background_memory_mb: r.max_background_memory_mb,
+            max_cpu_load_percent: r.max_cpu_load_percent,
+            model_selection_policy: match r.model_selection_policy.as_str() {
+                "prefer_loaded" => "prefer_loaded".to_owned(),
+                "auto_fit_fallback" => "auto_fit_fallback".to_owned(),
+                _ => "configured_only".to_owned(),
+            },
+            fallback_model: r.fallback_model,
             max_concurrent_runs: r.max_concurrent_runs.max(1),
             max_run_seconds: r.max_run_seconds.clamp(15, 3600),
             max_daily_runs: r.max_daily_runs.clamp(1, 500),
@@ -978,7 +1028,9 @@ impl Database {
         let row = sqlx::query_as::<_, SettingsRow>(
             "SELECT enabled, paused, stopped_at, persistent_agent_enabled, dream_model,
                     timezone, utc_offset_minutes, window_start_hour, window_end_hour,
-                    idle_only, require_ac_power, max_concurrent_runs, max_run_seconds,
+                    idle_only, require_ac_power, min_free_memory_mb, max_background_memory_mb,
+                    max_cpu_load_percent, model_selection_policy, fallback_model,
+                    max_concurrent_runs, max_run_seconds,
                     max_daily_runs, max_daily_tokens, onboarding_completed, memory_revision,
                     dream_source_cursor_ms, dream_last_attempt_ms, dream_last_success_ms
              FROM automation_settings WHERE user_id = ?",
@@ -1042,6 +1094,31 @@ impl Database {
         if let Some(ac) = patch.require_ac_power {
             current.require_ac_power = ac;
         }
+        if let Some(min_mem) = patch.min_free_memory_mb {
+            current.min_free_memory_mb = min_mem.map(|m| m.clamp(256, 1_048_576));
+        }
+        if let Some(max_mem) = patch.max_background_memory_mb {
+            current.max_background_memory_mb = max_mem.map(|m| m.clamp(512, 1_048_576));
+        }
+        if let Some(max_cpu) = patch.max_cpu_load_percent {
+            current.max_cpu_load_percent = max_cpu.map(|p| p.clamp(10, 400));
+        }
+        if let Some(policy) = patch.model_selection_policy {
+            match policy.as_str() {
+                "configured_only" | "prefer_loaded" | "auto_fit_fallback" => {
+                    current.model_selection_policy = policy;
+                }
+                other => anyhow::bail!(
+                    "Unsupported model_selection_policy '{other}' (expected configured_only, prefer_loaded, or auto_fit_fallback)"
+                ),
+            }
+        }
+        if let Some(fallback) = patch.fallback_model {
+            current.fallback_model = fallback.and_then(|s| {
+                let t = s.trim().to_owned();
+                (!t.is_empty()).then_some(t)
+            });
+        }
         if let Some(conc) = patch.max_concurrent_runs {
             current.max_concurrent_runs = conc.clamp(1, 4);
         }
@@ -1065,7 +1142,9 @@ impl Database {
                enabled = ?, paused = ?, stopped_at = ?, persistent_agent_enabled = ?,
                dream_model = ?, timezone = ?, utc_offset_minutes = ?,
                window_start_hour = ?, window_end_hour = ?, idle_only = ?,
-               require_ac_power = ?, max_concurrent_runs = ?, max_run_seconds = ?,
+               require_ac_power = ?, min_free_memory_mb = ?, max_background_memory_mb = ?,
+               max_cpu_load_percent = ?, model_selection_policy = ?, fallback_model = ?,
+               max_concurrent_runs = ?, max_run_seconds = ?,
                max_daily_runs = ?, max_daily_tokens = ?, onboarding_completed = ?,
                updated_at = datetime('now')
              WHERE user_id = ?",
@@ -1081,6 +1160,11 @@ impl Database {
         .bind(current.window_end_hour.map(i64::from))
         .bind(i64::from(current.idle_only))
         .bind(i64::from(current.require_ac_power))
+        .bind(current.min_free_memory_mb)
+        .bind(current.max_background_memory_mb)
+        .bind(current.max_cpu_load_percent)
+        .bind(&current.model_selection_policy)
+        .bind(&current.fallback_model)
         .bind(current.max_concurrent_runs)
         .bind(current.max_run_seconds)
         .bind(current.max_daily_runs)
