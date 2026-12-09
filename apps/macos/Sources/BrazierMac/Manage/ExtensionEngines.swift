@@ -40,11 +40,16 @@ struct ExtensionEngines: View {
                 let url = try result.get()
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                let candidate = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: url))
-                guard !candidate.engineID.isEmpty, candidate["launch"]?["argv"] != nil else {
+                var candidate = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: url))
+                guard case .object(var manifest) = candidate, !candidate.engineID.isEmpty,
+                      candidate["display_name"]?.string != nil, candidate["install"] != nil,
+                      case .array? = candidate["launch"]?["argv"]
+                else {
                     activity.issue = "Expected an engine manifest."
                     return
                 }
+                if manifest["models"] == nil { manifest["models"] = .object(["catalog": .array([])]) }
+                candidate = .object(manifest)
                 recipes.removeAll { $0.engineID == candidate.engineID }
                 recipes.append(candidate)
                 engine = candidate.engineID
@@ -112,6 +117,7 @@ private struct InstalledRecipe: View {
                     try await client.data(route + "/rollback", method: "POST", body: .object([:]))
                     try await reload()
                     try await loadSettings()
+                    activity.notice = "Previous version restored."
                 }
             }
             Button("Remove Engine", role: .destructive) { confirmRemoval = true }
@@ -263,10 +269,13 @@ private struct RecipeSelection: View {
                 }
             }
             if let plan {
-                let bytes = ByteCountFormatter.string(fromByteCount: Int64(plan["bytes_to_fetch"]?.int ?? 0), countStyle: .file)
-                Text("\(bytes) to download")
+                let local = ByteCountFormatter.string(fromByteCount: Int64(plan["bytes_local"]?.int ?? 0), countStyle: .file)
+                let fetch = ByteCountFormatter.string(fromByteCount: Int64(plan["bytes_to_fetch"]?.int ?? 0), countStyle: .file)
+                Text("\(local) available locally · \(fetch) to download")
                 DisclosureGroup("Selected files") {
-                    Text((plan["bundle"]?["files"]?.elements ?? []).compactMap { $0["path"]?.string }.joined(separator: "\n"))
+                    Text((plan["bundle"]?["files"]?.elements ?? []).compactMap { file in
+                        file["path"]?.string.map { path in file["source"]?.string.map { "\($0)/\(path)" } ?? path }
+                    }.joined(separator: "\n"))
                         .font(.caption.monospaced()).textSelection(.enabled)
                 }
             }
