@@ -59,7 +59,9 @@ final class AppStore {
     var profile = ConnectionProfile.local
     var info: DaemonInfo?
     var client: BrazierClient?
-
+    var hostTools: [HostTool] = []
+    var enabledTools: Set<String> = []
+    var memoryPreference: MemoryPreference?
     @ObservationIgnored private let daemon: LocalDaemon
     @ObservationIgnored private let connections = ConnectionStore()
     @ObservationIgnored private var generation: Task<Void, Never>?
@@ -143,6 +145,9 @@ final class AppStore {
             models = []
             downloads = []
             setups = []
+            hostTools = []
+            enabledTools = []
+            memoryPreference = nil
             workspaceModes = [:]
         }
         issue = nil
@@ -214,7 +219,31 @@ final class AppStore {
         await reloadConversations()
         await refreshModels()
         await refreshDownloads()
+        await refreshTools()
     }
+
+    private var toolsKey: String { "enabledTools.\(profile.id)" }
+
+    func refreshTools() async {
+        guard let client else { return }
+        let revision = connectionRevision
+        let tools = (try? await client.tools()) ?? []
+        let preference = try? await client.memoryPreference()
+        guard revision == connectionRevision else { return }
+        hostTools = tools
+        memoryPreference = preference
+        let saved = Set(UserDefaults.standard.stringArray(forKey: toolsKey) ?? [])
+        enabledTools = saved.intersection(tools.map(\.name))
+    }
+
+    func setTool(_ name: String, enabled: Bool) { setTools([name], enabled: enabled) }
+
+    func setTools(_ names: [String], enabled: Bool) {
+        if enabled { enabledTools.formUnion(names) } else { enabledTools.subtract(names) }
+        UserDefaults.standard.set(Array(enabledTools).sorted(), forKey: toolsKey)
+    }
+
+    var memoryActive: Bool { (memoryPreference?.enabled ?? false) && !incognito }
 
     func reloadConversations() async {
         guard let client else { return }
@@ -490,7 +519,8 @@ final class AppStore {
                 leaf = user.id
                 let turn = selection.map { BrazierClient.HostTurn(conversation: $0, parent: user.id) }
                 var saved: [Message]?
-                for try await event in client.chat(path, model: selectedModel, turn: turn) {
+                for try await event in client.chat(path, model: selectedModel, turn: turn,
+                                                   options: .init(tools: enabledTools.sorted(), memory: memoryActive)) {
                     switch event {
                     case .text(let token): partial += token
                     case .reasoning(let token): reasoning += token

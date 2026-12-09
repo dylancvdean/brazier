@@ -25,16 +25,23 @@ struct WorkspaceSplitView<History: View, Content: View>: View {
                     }
                     .padding(.horizontal, 12).padding(.top, 12)
                 }
-                List {
+                List(selection: Binding(get: {
+                    store.surface == .chat && store.selection != nil
+                        ? "chat:\(store.selection ?? "")" : "surface:\(store.surface.rawValue)"
+                }, set: { value in
+                    guard let value else { return }
+                    if value.hasPrefix("surface:"), let next = Surface(rawValue: String(value.dropFirst(8))) {
+                        store.surface = next
+                    } else if value.hasPrefix("chat:"),
+                              let chat = store.conversations.first(where: { $0.id == String(value.dropFirst(5)) }) {
+                        Task { await store.select(chat) }
+                    }
+                })) {
                     Section("Workspace") {
                         ForEach(store.enabledSurfaces + [.manage]) { surface in
-                            Button { store.surface = surface } label: {
-                                Label(surface.rawValue, systemImage: surface.icon)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.vertical, 4).contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .listRowBackground(store.surface == surface ? Color.accentColor.opacity(0.14) : .clear)
+                            Label(surface.rawValue, systemImage: surface.icon)
+                                .padding(.vertical, 2)
+                                .tag("surface:\(surface.rawValue)")
                         }
                     }
                     history()

@@ -181,18 +181,17 @@ struct WorkspaceRoot: View {
                     .font(.subheadline).foregroundStyle(.secondary)
             }
             ForEach(store.conversations) { conversation in
-                Button { Task { await store.select(conversation) } } label: {
-                    Label(conversation.title, systemImage: "bubble.left")
-                        .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 4).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).disabled(store.busy)
-                .listRowBackground(store.selection == conversation.id ? Color.accentColor.opacity(0.14) : .clear)
-                .contextMenu {
-                    Button("Rename…") { rename = conversation; name = conversation.title }
-                    Button("Export…") { export(conversation) }
-                    Button("Delete…", role: .destructive) { deleting = conversation }
-                }
+                Label(conversation.title, systemImage: "bubble.left")
+                    .lineLimit(1)
+                    .padding(.vertical, 2)
+                    .tag("chat:\(conversation.id)")
+                    .selectionDisabled(store.busy)
+                    .contextMenu {
+                        Button("Rename…") { rename = conversation; name = conversation.title }
+                        Button("Export…") { export(conversation) }
+                        Divider()
+                        Button("Delete…", role: .destructive) { deleting = conversation }
+                    }
             }
         } header: {
             HStack {

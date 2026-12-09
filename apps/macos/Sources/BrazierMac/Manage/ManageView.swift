@@ -5,9 +5,9 @@ import SwiftUI
 enum ManageSection: String, CaseIterable, Identifiable {
     case library = "Model Library", recommended = "Recommended", discover = "Download Models",
          runtimes = "Runtimes", engine = "Engine Settings",
-         modes = "Workspace Modes", websearch = "Web Search", knowledge = "Knowledge", mcp = "MCP Servers",
+         modes = "Workspace Modes", chat = "Chat Memory", websearch = "Web Search", knowledge = "Knowledge", mcp = "MCP Servers",
          remote = "Remote Servers", pairing = "Pairing", users = "Users & Devices",
-         connections = "Connections"
+         connections = "Connections", support = "Support"
 
     var id: Self { self }
 
@@ -19,6 +19,8 @@ enum ManageSection: String, CaseIterable, Identifiable {
         case .runtimes: "shippingbox"
         case .engine: "gearshape.2"
         case .modes: "square.grid.2x2"
+        case .chat: "brain"
+        case .support: "lifepreserver"
         case .websearch: "globe"
         case .knowledge: "book.closed"
         case .mcp: "puzzlepiece.extension"
@@ -31,9 +33,10 @@ enum ManageSection: String, CaseIterable, Identifiable {
 
     static let groups: [(String, [ManageSection])] = [
         ("Models & Engine", [.library, .recommended, .discover, .runtimes, .engine]),
-        ("Workspace", [.modes]),
+        ("Workspace", [.modes, .chat]),
         ("Integrations & API", [.websearch, .knowledge, .mcp, .remote]),
-        ("Access", [.pairing, .users, .connections])
+        ("Access", [.pairing, .users, .connections]),
+        ("App", [.support])
     ]
 }
 
@@ -100,6 +103,8 @@ struct ManageView: View {
         case .runtimes: RuntimesSection(store: store, client: client)
         case .engine: EngineSettingsSection(store: store, client: client)
         case .modes: WorkspaceModesSection(store: store, client: client)
+        case .chat: ChatMemorySection(store: store, client: client)
+        case .support: SupportSection(store: store)
         case .websearch: WebSearchSection(client: client)
         case .knowledge: KnowledgeSection(client: client)
         case .mcp: MCPSection(client: client)

@@ -674,7 +674,15 @@ public struct BrazierClient: Sendable {
         let error: ErrorPayload?
     }
 
-    public func chat(_ messages: [Message], model: String, turn: HostTurn?) -> AsyncThrowingStream<ChatEvent, Error> {
+    /// What a chat turn may use beyond the model itself.
+    public struct ChatOptions: Sendable {
+        public var tools: [String]
+        public var memory: Bool
+        public init(tools: [String] = [], memory: Bool = false) { self.tools = tools; self.memory = memory }
+    }
+
+    public func chat(_ messages: [Message], model: String, turn: HostTurn?,
+                     options: ChatOptions = ChatOptions()) -> AsyncThrowingStream<ChatEvent, Error> {
         AsyncThrowingStream { stream in
             let task = Task {
                 do {
@@ -683,12 +691,24 @@ public struct BrazierClient: Sendable {
                         headers["x-brazier-conversation"] = turn.conversation
                         headers["x-brazier-parent-message"] = turn.parent
                     }
-                    let body: JSONValue = .object([
+                    var fields: [String: JSONValue] = [
                         "model": .string(model), "stream": .bool(true),
                         "messages": .array(messages.filter {
                             $0.status != "superseded" && $0.metadata?["generated_media_display"] != .bool(true)
                         }.map(\.completionMessage))
-                    ])
+                    ]
+                    if !options.tools.isEmpty {
+                        fields["builtin_tools"] = .bool(true)
+                        fields["builtin_tool_names"] = .array(options.tools.map(JSONValue.string))
+                    }
+                    if options.memory, let turn {
+                        fields["brazier_memory"] = .object(["source_conversation_id": .string(turn.conversation),
+                                                           "source_message_id": .string(turn.parent)])
+                    } else if options.memory {
+                        fields["brazier_memory"] = .object([:])
+                    }
+                    if !options.tools.isEmpty || options.memory { fields["tool_choice"] = .string("auto") }
+                    let body: JSONValue = .object(fields)
                     let request = try urlRequest("/v1/chat/completions", method: "POST", body: body, headers: headers)
                     let (bytes, response) = try await session.bytes(for: request)
                     if let http = response as? HTTPURLResponse, !(200..<300 ~= http.statusCode) {

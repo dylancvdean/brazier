@@ -8,6 +8,8 @@ struct ChatView: View {
     let openDownloads: () -> Void
     @State private var importing = false
     @State private var choosingModel = false
+    @State private var choosingTools = false
+    @State private var hovering: String?
     @FocusState private var composerFocused: Bool
 
     var body: some View {
@@ -129,28 +131,31 @@ struct ChatView: View {
                         .disabled(index + 1 >= siblings.count || store.busy)
                         .help("Next branch")
                 }
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(displayed.answer, forType: .string)
-                } label: { Image(systemName: "doc.on.doc") }
-                .help("Copy")
-                if item.role == "user" {
+                HStack(spacing: 8) {
                     Button {
-                        store.startEdit(item)
-                        composerFocused = true
-                    } label: { Image(systemName: "pencil") }
-                    .disabled(store.busy)
-                    .help("Edit as a new branch")
-                    if canRetry {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(displayed.answer, forType: .string)
+                    } label: { Image(systemName: "doc.on.doc") }
+                    .help("Copy")
+                    if item.role == "user" {
+                        Button {
+                            store.startEdit(item)
+                            composerFocused = true
+                        } label: { Image(systemName: "pencil") }
+                        .disabled(store.busy)
+                        .help("Edit as a new branch")
+                        if canRetry {
+                            Button { store.regenerate(item) } label: { Image(systemName: "arrow.clockwise") }
+                                .disabled(store.busy || store.model.isEmpty)
+                                .help("Ask again")
+                        }
+                    } else {
                         Button { store.regenerate(item) } label: { Image(systemName: "arrow.clockwise") }
                             .disabled(store.busy || store.model.isEmpty)
-                            .help("Ask again")
+                            .help("Regenerate as a new branch")
                     }
-                } else {
-                    Button { store.regenerate(item) } label: { Image(systemName: "arrow.clockwise") }
-                        .disabled(store.busy || store.model.isEmpty)
-                        .help("Regenerate as a new branch")
                 }
+                .opacity(hovering == item.id || canRetry ? 1 : 0)
             }
             .buttonStyle(.borderless)
             if displayed.trace.count == 1, case .reasoning(let reasoning) = displayed.trace[0] {
@@ -164,6 +169,10 @@ struct ChatView: View {
         }
         .padding(item.role == "user" ? 14 : 0)
         .background(item.role == "user" ? Color.secondary.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+        .contentShape(Rectangle())
+        .onHover { inside in
+            if inside { hovering = item.id } else if hovering == item.id { hovering = nil }
+        }
     }
 
     private func traceView(_ trace: [TraceStep], streaming: Bool = false) -> some View {
@@ -262,6 +271,16 @@ struct ChatView: View {
                 } label: { Image(systemName: "paperclip") }
                 .menuIndicator(.hidden)
                 .help("Attach files").disabled(store.busy || store.client == nil)
+                if !store.hostTools.isEmpty || store.memoryPreference != nil {
+                    Button { choosingTools.toggle() } label: {
+                        Label(store.enabledTools.isEmpty ? "Tools" : "\(store.enabledTools.count)", systemImage: "wrench.and.screwdriver")
+                            .labelStyle(.titleAndIcon)
+                            .foregroundStyle(store.enabledTools.isEmpty ? Color.secondary : Color.accentColor)
+                    }
+                    .help("Tools and memory")
+                    .popover(isPresented: $choosingTools) { ToolsPopover(store: store) }
+                    .disabled(store.busy)
+                }
                 if store.models.isEmpty {
                     Button("No Model Selected", action: openDownloads)
                 } else {
@@ -306,6 +325,72 @@ struct ChatView: View {
             .help(store.model)
             .accessibilityLabel("Choose Model")
             .accessibilityValue(store.model)
+    }
+}
+
+private struct ToolsPopover: View {
+    let store: AppStore
+
+    private var groups: [(String, [HostTool])] {
+        var order: [String] = []
+        var byGroup: [String: [HostTool]] = [:]
+        for tool in store.hostTools {
+            if byGroup[tool.group] == nil { order.append(tool.group) }
+            byGroup[tool.group, default: []].append(tool)
+        }
+        return order.sorted { ($0 == "Built-in" ? 0 : 1, $0) < ($1 == "Built-in" ? 0 : 1, $1) }.map { ($0, byGroup[$0] ?? []) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Tools").font(.headline)
+                Spacer()
+                let all = store.hostTools.map(\.name)
+                let allOn = !all.isEmpty && all.allSatisfy(store.enabledTools.contains)
+                Button(allOn ? "Turn All Off" : "Turn All On") { store.setTools(all, enabled: !allOn) }
+                    .buttonStyle(.link).disabled(all.isEmpty)
+            }
+            if let preference = store.memoryPreference {
+                Label {
+                    Text(store.incognito ? "Memory is off in incognito chats."
+                         : preference.enabled ? "Memory is on. Change it in Manage → Chat."
+                         : "Memory is off. Turn it on in Manage → Chat.")
+                } icon: { Image(systemName: "brain") }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+            if store.hostTools.isEmpty {
+                Text("This host offers no tools.").foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(groups, id: \.0) { name, tools in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(name).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                ForEach(tools) { tool in
+                                    Toggle(isOn: Binding(get: { store.enabledTools.contains(tool.name) },
+                                                         set: { store.setTool(tool.name, enabled: $0) })) {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            HStack(spacing: 4) {
+                                                Text(tool.displayTitle)
+                                                if tool.network == true {
+                                                    Image(systemName: "globe").font(.caption).foregroundStyle(.secondary)
+                                                        .help("Uses the network")
+                                                }
+                                            }
+                                            if let detail = tool.description, !detail.isEmpty {
+                                                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                            }
+                                        }
+                                    }.toggleStyle(.checkbox)
+                                }
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .padding(14).frame(width: 340, height: min(CGFloat(120 + store.hostTools.count * 38), 420))
     }
 }
 
