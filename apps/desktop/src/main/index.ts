@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import { homedir, hostname, totalmem } from 'node:os'
 import { hostDisplayName } from './hostName'
+import { SharedDesktopConnections } from './sharedConnections'
 import { join, resolve } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, safeStorage, screen, session, shell, type IpcMainInvokeEvent } from 'electron'
 
@@ -974,9 +975,9 @@ async function startDaemon(): Promise<LocalDaemonConnection> {
   }
 }
 
-async function launchDaemon(serverSettings: StoredServerSettings): Promise<LocalDaemonConnection> {
-  await daemonCleanup
-  const directory = dataDirectory()
+function daemonCommand(directory: string): { command: string; args: string[] } {
+  const override = process.env.BRAZIER_DAEMON_PATH
+  if (override) return { command: override, args: ['--data-dir', directory] }
   const installedDaemon = join(__dirname, '../..', process.platform === 'win32' ? 'brazierd.exe' : 'brazierd')
   const useInstalledDaemon = process.env.BRAZIER_INSTALLED === '1' || existsSync(installedDaemon)
   const command = useInstalledDaemon
@@ -984,9 +985,16 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Local
     : app.isPackaged
       ? join(process.resourcesPath, 'bin', process.platform === 'win32' ? 'brazierd.exe' : 'brazierd')
       : 'cargo'
-  const args = (installedApp || useInstalledDaemon)
+  const args = (app.isPackaged || installedApp || useInstalledDaemon)
     ? ['--data-dir', directory]
     : ['run', '-q', '-p', 'brazierd', '--', '--data-dir', directory]
+  return { command, args }
+}
+
+async function launchDaemon(serverSettings: StoredServerSettings): Promise<LocalDaemonConnection> {
+  await daemonCleanup
+  const directory = dataDirectory()
+  const { command, args } = daemonCommand(directory)
   args.push('--desktop')
   let daemonKeysForStdin: string[] = []
   const launch = daemonLaunch(serverSettings)
@@ -1015,7 +1023,7 @@ async function launchDaemon(serverSettings: StoredServerSettings): Promise<Local
   }
   const localHostName = hostDisplayName(hostname())
   const child = spawn(command, args, {
-    cwd: installedApp || useInstalledDaemon ? undefined : repositoryRoot(),
+    cwd: command === 'cargo' ? repositoryRoot() : undefined,
     env: {
       ...process.env,
       ...(COMPUTER_WAYLAND_DISPLAY ? { WAYLAND_DISPLAY: COMPUTER_WAYLAND_DISPLAY } : {}),
@@ -1185,7 +1193,7 @@ function connectionCredentialCodec(): ConnectionCredentialCodec | undefined {
 }
 
 function openConnectionProfileStore(): ConnectionProfileStore {
-  if (!credentialStorageAvailable()) {
+  if (process.platform !== 'darwin' && !credentialStorageAvailable()) {
     report('[connections] Secure credential storage is locked; using Local recovery mode.', 'error')
     return ConnectionProfileStore.localOnly(
       join(app.getPath('userData'), 'connection-profiles-recovery.json'),
@@ -1194,14 +1202,30 @@ function openConnectionProfileStore(): ConnectionProfileStore {
   }
   const codec = connectionCredentialCodec()
   try {
-    return new ConnectionProfileStore(connectionProfilesPath(), randomUUID, codec)
+    if (process.platform !== 'darwin') return new ConnectionProfileStore(connectionProfilesPath(), randomUUID, codec)
+    const { command, args } = daemonCommand(dataDirectory())
+    const shared = new SharedDesktopConnections(dataDirectory(), command, args)
+    let legacy: ConnectionProfileStore | undefined
+    if (!shared.hasImportedLegacy()) {
+      if (!codec) throw new Error('Unlock secure storage to import existing remote credentials.')
+      legacy = new ConnectionProfileStore(connectionProfilesPath(), randomUUID, codec)
+      shared.importLegacy(legacy.list().filter((profile) => profile.kind === 'remote'))
+    }
+    const store = new ConnectionProfileStore(
+      join(app.getPath('userData'), 'connection-selection.json'), randomUUID, codec, false, true, shared
+    )
+    // Keep each app's active selection independent, while sharing all remotes.
+    if (legacy && !existsSync(join(app.getPath('userData'), 'connection-selection.json')) && store.get(legacy.current().id)) {
+      store.select(legacy.current().id)
+    }
+    return store
   } catch {
     // Leave the primary file untouched for recovery. An empty secondary store
     // keeps Local usable without silently accepting an undecryptable key.
     report('[connections] Saved remote credentials could not be opened; using Local recovery mode.', 'error')
     dialog.showErrorBox(
       'Remote credentials unavailable',
-      'Brazier could not decrypt one or more saved remote API keys. The original profiles were left untouched. Local remains available; unlock your system credential store and restart, or pair the remote connection again.'
+      'Brazier could not open saved remote connections. The original profiles were left untouched. Local remains available; unlock your system credential store and restart. Both desktop apps need an up-to-date bundled daemon to share profiles.'
     )
     return ConnectionProfileStore.localOnly(
       join(app.getPath('userData'), 'connection-profiles-recovery.json'),

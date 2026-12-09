@@ -21,10 +21,42 @@ import {
   localPairingOrigin,
   normalizeDaemonBaseUrl,
   normalizePairingDaemonBaseUrl,
-  verifyPairingOrigin
+  verifyPairingOrigin,
+  type RemoteConnectionProfile,
+  type SharedConnectionProfiles
 } from './connections'
 import { GenerationReferences } from './generationReferences'
 import { hostDisplayName } from './hostName'
+
+it('shared remotes stay visible across stores while each app retains its own selection', () => {
+  const profiles = new Map<string, RemoteConnectionProfile>()
+  const shared: SharedConnectionProfiles = {
+    list: () => [...profiles.values()],
+    upsert: (profile) => { profiles.set(profile.id, profile); return profile },
+    delete: (id) => { profiles.delete(id) }
+  }
+  const path = temporarySettingsPath()
+  const first = new ConnectionProfileStore(path, () => 'shared-host', undefined, false, true, shared)
+  const second = new ConnectionProfileStore(temporarySettingsPath(), undefined, undefined, false, true, shared)
+  const saved = first.upsert({ name: 'Studio', baseUrl: 'https://100.64.0.2:7614', apiKey: 'shared-key', certificateSha256: 'a'.repeat(64) })
+  expect(second.get(saved.id)).toEqual(saved)
+  first.select(saved.id)
+  expect(second.current().id).toBe('local')
+  const reopened = new ConnectionProfileStore(path, undefined, undefined, false, true, shared)
+  expect(reopened.current().id).toBe(saved.id)
+  expect(readFileSync(path, 'utf8')).not.toContain('shared-key')
+  second.upsert({ ...saved, name: 'Renamed in native', baseUrl: 'https://100.64.0.3:7614', apiKey: 'new-key' })
+  expect(reopened.get(saved.id)?.name).toBe('Renamed in native')
+  expect(reopened.current().name).toBe('Studio')
+  expect(reopened.current()).toMatchObject({ baseUrl: saved.baseUrl, apiKey: saved.apiKey })
+  expect(() => reopened.select(saved.id, saved)).toThrow('changed while it was being verified')
+  reopened.select(saved.id)
+  expect(reopened.current().name).toBe('Renamed in native')
+  second.delete(saved.id)
+  expect(reopened.get(saved.id)).toBeUndefined()
+  reopened.select('local')
+  expect(reopened.current().id).toBe('local')
+})
 
 const temporaryDirectories: string[] = []
 

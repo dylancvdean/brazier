@@ -50,6 +50,21 @@ that listener to the public internet.
 
 ## Sharing a data directory between local apps
 
+On macOS, Electron and native share saved remote profiles under the local data
+directory in `desktop-connections.json`. Both use the bundled daemon's
+`desktop-connections` helper over private pipes. It locks profile updates and
+stores credentials in the same Keychain service; the JSON file contains only
+metadata and credential references. Certificate pins, host identity, and agent
+execution preferences travel with the profile. Each app keeps its own active
+connection selection. Edits in the other app do not redirect an already-open
+conversation; select the saved host again to apply changes to that app's session.
+
+The first launch imports that app's previous profiles without replacing shared
+edits. Each source is imported once, so opening an older profile store cannot
+bring back a connection that was later forgotten in the other app. Legacy files
+and Keychain entries remain available for recovery. Open Connections again to
+refresh native's displayed list after changes in Electron.
+
 Only one current `brazierd` process may own a data directory at a time. Its
 OS-backed `daemon.lock` is held for the process lifetime, including for
 `--service`; the file itself can remain after exit, and must not be removed

@@ -459,7 +459,8 @@ function defaultStoredProfiles(): StoredConnectionProfiles {
 
 function loadStoredProfiles(
   path: string,
-  credentialCodec?: ConnectionCredentialCodec
+  credentialCodec?: ConnectionCredentialCodec,
+  sharedIds?: Set<string>
 ): { stored: StoredConnectionProfiles; migrateCredentials: boolean } {
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
@@ -477,7 +478,7 @@ function loadStoredProfiles(
     }
     const activeId =
       typeof parsed.activeId === 'string' &&
-      (parsed.activeId === LOCAL_CONNECTION_PROFILE_ID || ids.has(parsed.activeId))
+      (parsed.activeId === LOCAL_CONNECTION_PROFILE_ID || ids.has(parsed.activeId) || sharedIds?.has(parsed.activeId))
         ? parsed.activeId
         : LOCAL_CONNECTION_PROFILE_ID
     return { stored: { version: 1, activeId, profiles }, migrateCredentials }
@@ -523,20 +524,37 @@ function writeStoredProfiles(
   }
 }
 
+export interface SharedConnectionProfiles {
+  list(): RemoteConnectionProfile[]
+  upsert(profile: RemoteConnectionProfile): RemoteConnectionProfile
+  delete(id: string): void
+}
+
+function sameConnectionTarget(first: ConnectionProfile, second: ConnectionProfile): boolean {
+  if (first.kind === 'local' || second.kind === 'local') return first.kind === second.kind
+  return first.id === second.id && first.baseUrl === second.baseUrl && first.apiKey === second.apiKey &&
+    first.certificateSha256 === second.certificateSha256 &&
+    Boolean(first.agentOnThisComputer) === Boolean(second.agentOnThisComputer) &&
+    (!first.daemonInstanceId || !second.daemonInstanceId || first.daemonInstanceId === second.daemonInstanceId)
+}
+
 export class ConnectionProfileStore {
   private stored: StoredConnectionProfiles
+  private selected: ConnectionProfile
 
   constructor(
     private readonly path: string,
     private readonly makeId: () => string = randomUUID,
     private readonly credentialCodec?: ConnectionCredentialCodec,
     startLocalOnly = false,
-    private readonly remoteWritesAllowed = true
+    private readonly remoteWritesAllowed = true,
+    private readonly shared?: SharedConnectionProfiles
   ) {
     const loaded = startLocalOnly
       ? { stored: defaultStoredProfiles(), migrateCredentials: false }
-      : loadStoredProfiles(path, credentialCodec)
+      : loadStoredProfiles(path, credentialCodec, shared ? new Set(shared.list().map((profile) => profile.id)) : undefined)
     this.stored = loaded.stored
+    this.selected = this.get(this.stored.activeId) ?? { ...LOCAL_PROFILE }
     if (loaded.migrateCredentials) this.persist()
   }
 
@@ -554,16 +572,18 @@ export class ConnectionProfileStore {
   }
 
   list(): ConnectionProfile[] {
-    return [{ ...LOCAL_PROFILE }, ...this.stored.profiles.map((profile) => ({ ...profile }))]
+    return [{ ...LOCAL_PROFILE }, ...(this.shared?.list() ?? this.stored.profiles).map((profile) => ({ ...profile }))]
   }
 
   current(): ConnectionProfile {
-    return this.get(this.stored.activeId) ?? { ...LOCAL_PROFILE }
+    // Another app can edit saved profiles without redirecting this app's
+    // current conversation or changing its credentials underneath a live run.
+    return { ...this.selected }
   }
 
   get(id: string): ConnectionProfile | undefined {
     if (id === LOCAL_CONNECTION_PROFILE_ID) return { ...LOCAL_PROFILE }
-    const profile = this.stored.profiles.find((entry) => entry.id === id)
+    const profile = (this.shared?.list() ?? this.stored.profiles).find((entry) => entry.id === id)
     return profile ? { ...profile } : undefined
   }
 
@@ -579,11 +599,17 @@ export class ConnectionProfileStore {
       throw new Error('Remote credentials cannot be saved while secure storage is unavailable.')
     }
     const profile = normalizeRemoteProfile(input, this.makeId)
+    if (this.shared) {
+      const saved = this.shared.upsert(profile)
+      if (this.selected.id === saved.id) this.selected = { ...saved }
+      return { ...saved }
+    }
     const existing = this.stored.profiles.findIndex((entry) => entry.id === profile.id)
     const profiles = [...this.stored.profiles]
     if (existing === -1) profiles.push(profile)
     else profiles[existing] = profile
     this.persist({ ...this.stored, profiles })
+    if (this.selected.id === profile.id) this.selected = profile
     return { ...profile }
   }
 
@@ -591,19 +617,32 @@ export class ConnectionProfileStore {
     if (id === LOCAL_CONNECTION_PROFILE_ID) {
       throw new Error('The reserved Local connection profile cannot be deleted.')
     }
+    if (this.shared) {
+      const found = this.get(id) !== undefined
+      if (!found) return false
+      this.shared.delete(id)
+      if (this.stored.activeId === id) this.persist({ ...this.stored, activeId: LOCAL_CONNECTION_PROFILE_ID })
+      if (this.selected.id === id) this.selected = { ...LOCAL_PROFILE }
+      return true
+    }
     const profiles = this.stored.profiles.filter((profile) => profile.id !== id)
     if (profiles.length === this.stored.profiles.length) return false
     const activeId = this.stored.activeId === id ? LOCAL_CONNECTION_PROFILE_ID : this.stored.activeId
     this.persist({ ...this.stored, profiles, activeId })
+    if (this.selected.id === id) this.selected = { ...LOCAL_PROFILE }
     return true
   }
 
-  select(id: string): ConnectionProfile {
+  select(id: string, expected?: ConnectionProfile): ConnectionProfile {
     const profile = this.get(id)
     if (!profile) throw new Error('Connection profile does not exist.')
+    if (expected && !sameConnectionTarget(expected, profile)) {
+      throw new Error('The saved connection changed while it was being verified. Try again.')
+    }
     if (this.stored.activeId !== id) {
       this.persist({ ...this.stored, activeId: id })
     }
+    this.selected = profile
     return profile
   }
 
@@ -1328,8 +1367,8 @@ export class ConnectionProfileManager {
       return this.connection()
     }
     const ready = this.rememberDaemonIdentity(profile, resolved)
-    const switching = id !== this.store.current().id
-    this.store.select(id)
+    const switching = id !== this.store.current().id || !sameConnectionTarget(profile, this.store.current())
+    this.store.select(id, profile)
     if (switching) return this.activateAfterDraftCleanup(ready)
     if (this.draftCleanup) return this.connection()
     this.activeConnection = Promise.resolve(ready)
@@ -1689,6 +1728,7 @@ export class ConnectionProfileManager {
     const stored = this.store.get(profile.id)
     const daemon = ready.daemon.daemon
     if (stored?.kind !== 'remote' || !daemon) return ready
+    if (!sameConnectionTarget(stored, profile)) return ready
     // Profiles saved before hosts had names of their own all carry the old shared default.
     const follows = stored.followsHostName || stored.name === UNNAMED_HOST
     const name = follows ? followedHostName(daemon.display_name) ?? stored.name : stored.name

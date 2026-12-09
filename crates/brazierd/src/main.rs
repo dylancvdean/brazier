@@ -73,6 +73,8 @@ struct Args {
 
 #[derive(Debug, clap::Subcommand)]
 enum Command {
+    /// Read or update shared desktop profiles over private stdin/stdout pipes.
+    DesktopConnections,
     /// Validate or exercise a local engine package.
     Engine {
         #[command(subcommand)]
@@ -237,8 +239,22 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let mut args = Args::parse();
-    if let Some(Command::Engine { action }) = args.command.take() {
-        return engine_command(action);
+    if let Some(command) = args.command.take() {
+        return match command {
+            Command::Engine { action } => engine_command(action),
+            Command::DesktopConnections => {
+                #[cfg(target_os = "macos")]
+                {
+                    brazierd::desktop_connections::command(
+                        &args.data_dir.unwrap_or_else(default_data_dir),
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    anyhow::bail!("shared desktop connections are available on macOS")
+                }
+            }
+        };
     }
     validate_remote_transport(&args)?;
 

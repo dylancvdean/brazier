@@ -74,6 +74,7 @@ struct ConnectionsView: View {
             Text("Switching the connection will clear your unsaved incognito messages and attachments.")
         }
         .onDisappear { store.resolveConnectionDiscard(false) }
+        .onAppear { store.refreshConnectionProfiles() }
         .sheet(isPresented: $scanning) {
             PairingScanner { code in
                 scanning = false

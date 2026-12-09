@@ -72,7 +72,8 @@ final class AppStore {
 
     init(daemon: LocalDaemon) {
         self.daemon = daemon
-        profiles += connections.saved()
+        do { profiles += try connections.saved() }
+        catch { issue = error.localizedDescription }
         profile = profiles.first { $0.id == UserDefaults.standard.string(forKey: "selectedProfile") } ?? .local
     }
 
@@ -105,6 +106,11 @@ final class AppStore {
             guard await confirmConnectionChange(if: changed) else { return }
             await activate(next, host: host, client: connected, changed: changed)
         } catch { report(error) }
+    }
+
+    func refreshConnectionProfiles() {
+        do { profiles = [.local] + (try connections.saved()) }
+        catch { report(error) }
     }
 
     private func connectionChanged(to next: ConnectionProfile, host: DaemonInfo) -> Bool {
@@ -178,14 +184,8 @@ final class AppStore {
         if claim == nil {
             guard await confirmConnectionChange(if: changed) else { return false }
         }
-        if let newKey = claim == nil ? key : credential, !newKey.isEmpty {
-            try connections.saveKey(newKey, id: entry.id)
-        }
-        var updated = profiles
-        if let index = updated.firstIndex(where: { $0.id == entry.id }) { updated[index] = entry }
-        else { updated.append(entry) }
-        try connections.write(Array(updated.dropFirst()))
-        profiles = updated
+        try connections.save(entry, key: claim == nil ? key : credential)
+        profiles = [.local] + (try connections.saved())
         await activate(entry, host: host, client: client, changed: changed)
         return true
     }
@@ -197,10 +197,8 @@ final class AppStore {
             if entry.id == profile.id { return }
         }
         do {
-            let remaining = profiles.filter { $0.id != entry.id }
-            try connections.write(Array(remaining.dropFirst()))
-            profiles = remaining
-            connections.deleteKey(id: entry.id)
+            try connections.remove(id: entry.id)
+            profiles = [.local] + (try connections.saved())
         } catch { report(error) }
     }
 
