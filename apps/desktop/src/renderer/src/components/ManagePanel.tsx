@@ -1,4 +1,5 @@
 import { ExtensionEngines } from "./ExtensionEngines"
+import { AutomationsSection } from './manage/AutomationsSection'
 import {
   BookOpen,
   Bot,
@@ -7,6 +8,7 @@ import {
   ChevronDown,
   ChevronRight,
   CircleAlert,
+  Clock,
   Copy,
   Cpu,
   Download,
@@ -136,11 +138,9 @@ import {
   type ConnectionProfile,
   listConnectionProfiles,
   selectConnectionProfile,
-  type DreamingMode,
   type MemoryPreference
 } from '../api'
 import type { Memory } from '../types'
-import { DEFAULT_DREAM_PROMPT } from '../memory'
 import {
   fetchAgentCapabilities,
   fetchAgentPreference,
@@ -315,6 +315,7 @@ export type ManageSection =
   | 'recommended'
   | 'discover'
   | 'runtimes'
+  | 'automations'
   | 'chat'
   | 'agent'
   | 'computer'
@@ -367,6 +368,7 @@ const SECTIONS: Array<{ id: ManageSection; label: string; icon: React.JSX.Elemen
   { id: 'recommended', label: 'Recommended', icon: <Sparkles size={15} /> },
   { id: 'discover', label: 'Download models', icon: <Download size={15} /> },
   { id: 'runtimes', label: 'Runtimes', icon: <Cpu size={15} /> },
+  { id: 'automations', label: 'Automations', icon: <Clock size={15} /> },
   { id: 'chat', label: 'Chat', icon: <MessageSquare size={15} /> },
   { id: 'agent', label: 'Agent', icon: <Bot size={15} /> },
   { id: 'computer', label: 'Computer use', icon: <Monitor size={15} /> },
@@ -398,7 +400,7 @@ export const MANAGE_NAV_GROUPS: ManageNavGroup[] = [
   {
     id: 'workspace-modes',
     label: 'Workspace Modes',
-    sections: ['chat', 'agent', 'computer', 'generate', 'voice']
+    sections: ['automations', 'chat', 'agent', 'computer', 'generate', 'voice']
   },
   {
     id: 'integrations-api',
@@ -692,6 +694,14 @@ export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
             {props.section === 'remote' && <RemoteSection {...props} onError={setError} />}
             {props.section === 'engine' && <EngineSection {...props} onError={setError} />}
             {props.section === 'server' && <ServerSection {...props} onError={setError} />}
+            {props.section === 'automations' && (
+              <AutomationsSection
+                models={props.models}
+                onError={setError}
+                onMemoryPreferenceSaved={props.onMemoryPreferenceSaved}
+                onOpenChatSettings={() => props.onSectionChange('chat')}
+              />
+            )}
             {props.section === 'chat' && <ChatSection {...props} onError={setError} />}
             {props.section === 'customization' && (
               <CustomizationSection {...props} onError={setError} />
@@ -865,7 +875,6 @@ function ChatSection(props: SectionProps): React.JSX.Element {
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editText, setEditText] = useState('')
   const [busyId, setBusyId] = useState<string | null>(null)
-  const [dreamPromptDraft, setDreamPromptDraft] = useState<string>('')
 
   const loadMemories = useCallback(async (): Promise<void> => {
     setLoadingMemories(true)
@@ -884,7 +893,6 @@ function ChatSection(props: SectionProps): React.JSX.Element {
       .then((preference) => {
         if (!cancelled) {
           setPreference(preference)
-          setDreamPromptDraft(preference.dream_prompt ?? DEFAULT_DREAM_PROMPT)
         }
       })
       .catch((cause) => {
@@ -920,15 +928,6 @@ function ChatSection(props: SectionProps): React.JSX.Element {
     } finally {
       setSavingPreference(false)
     }
-  }
-
-  async function saveDreamPrompt(): Promise<void> {
-    if (!preference) return
-    const trimmed = dreamPromptDraft.trim()
-    const patch = {
-      dream_prompt: trimmed === '' || trimmed === DEFAULT_DREAM_PROMPT ? null : trimmed
-    }
-    await savePreference(patch)
   }
 
   async function saveDefaultChatModel(modelId: string): Promise<void> {
@@ -1053,96 +1052,19 @@ function ChatSection(props: SectionProps): React.JSX.Element {
       </div>
 
       <div className="settings-group">
-        <div className="section-label">Dreaming<InfoTip>The model reviews recent conversations, then merges, prunes and adds memories. Auto runs without asking; Ask prompts first.</InfoTip></div>
-        <p className="model-help">Tidies memory while the app is idle.</p>
-        <div className="toggle-list">
-          {(
-            [
-              ['off', 'Off', 'Never run dreaming.'],
-              ['auto', 'Auto', 'Run silently while idle after a conversation.'],
-              ['ask', 'Ask', 'Ask before running a dreaming pass.']
-            ] as Array<[DreamingMode, string, string]>
-          ).map(([mode, label, detail]) => (
-            <label key={mode}>
-              <div>
-                <strong>{label}</strong>
-                <span>{detail}</span>
-              </div>
-              <input
-                type="radio"
-                name="dreaming-mode"
-                checked={preference?.dreaming === mode}
-                disabled={!preference || savingPreference}
-                onChange={() => void savePreference({ dreaming: mode })}
-              />
-            </label>
-          ))}
-        </div>
-        <div className="settings-grid">
-          <label>
-            <span>Dream every</span>
-            <span className="dream-interval-field">
-              <input
-                type="number"
-                min={1}
-                max={365}
-                value={preference?.dream_interval_days ?? 7}
-                disabled={!preference || savingPreference}
-                onChange={(event) =>
-                  void savePreference({
-                    dream_interval_days: Math.max(1, Number(event.target.value) || 7)
-                  })
-                }
-              />
-              <small>days</small>
-            </span>
-          </label>
-        </div>
-        <details className="dream-prompt-editor">
-          <summary>Dreaming prompt</summary>
-          <p className="model-help">
-            The system prompt for each dreaming pass.
-          </p>
-          <textarea
-            className="dream-prompt-textarea"
-            value={dreamPromptDraft}
-            disabled={!preference || savingPreference}
-            spellCheck={false}
-            rows={10}
-            aria-label="Dreaming system prompt"
-            onChange={(event) => setDreamPromptDraft(event.target.value)}
-          />
-          <div className="dream-prompt-actions">
-            <button
-              type="button"
-              className="secondary-action"
-              disabled={!preference || savingPreference}
-              onClick={() => {
-                setDreamPromptDraft(DEFAULT_DREAM_PROMPT)
-                void savePreference({ dream_prompt: null })
-              }}
-            >
-              Reset to default
-            </button>
-            <button
-              type="button"
-              className="primary-action"
-              disabled={!preference || savingPreference}
-              onClick={() => void saveDreamPrompt()}
-            >
-              {savingPreference ? <LoaderCircle className="spin" size={13} /> : <Check size={13} />}
-              Save prompt
-            </button>
-          </div>
-        </details>
+        <div className="section-label">Automated consolidation</div>
+        <p className="model-help">
+          Dreaming ({preference?.dreaming ?? 'off'}), Zot persistent agents, scheduled tasks, and
+          background limits live together in Automations.
+        </p>
         <div className="runtime-actions">
           <button
-            className="primary-action"
-            disabled={!props.selectedModel}
-            title={props.selectedModel ? undefined : 'Choose a chat model first; dreaming runs on it'}
-            onClick={() => props.onDreamRequest?.()}
+            type="button"
+            className="secondary-action"
+            onClick={() => props.onSectionChange('automations')}
           >
-            Run dreaming now
+            <Clock size={14} />
+            Manage dreaming in Automations
           </button>
         </div>
       </div>

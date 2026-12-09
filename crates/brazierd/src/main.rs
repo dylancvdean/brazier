@@ -354,6 +354,7 @@ async fn serve(
         .unwrap_or(brazierd::computer_exec::DEFAULT_ACTION_SETTLE_DELAY_MS);
     computer_broker.set_action_settle_delay_ms(action_settle_delay_ms);
     db.recover_agent_runs().await?;
+    db.interrupt_running_automation_tasks().await?;
     let state = AppState {
         db,
         runtime: Arc::clone(&runtime),
@@ -371,6 +372,7 @@ async fn serve(
         agent_runs: Arc::default(),
         computer_broker: Arc::new(computer_broker),
         gpu_queue: Arc::default(),
+        automations: Arc::default(),
     };
     // Gated-model access is watched on a daemon timer (every five minutes, up
     // to twenty-four checks) rather than on the settings page poll, so a grant
@@ -380,6 +382,7 @@ async fn serve(
         brazierd::api::spawn_hf_access_checker(state.clone(), Arc::clone(&hf_access_shutdown));
     // Detached: it holds nothing of its own, so it simply ends with the process.
     brazierd::api::spawn_recommendation_setup_advancer(state.clone());
+    let automations_scheduler = brazierd::automations::spawn_scheduler(state.clone());
 
     let port = args.port.unwrap_or(if args.service {
         brazierd::service::DEFAULT_SERVICE_PORT
@@ -490,6 +493,7 @@ async fn serve(
     }
     tracing::info!(%address, data_dir = %data_dir.display(), "brazier daemon ready");
     let agent_runs = state.agent_runs.clone();
+    let automations = state.automations.clone();
     axum::serve(
         axum::serve::ListenerExt::tap_io(listener, |_| {}),
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -497,6 +501,8 @@ async fn serve(
     .with_graceful_shutdown(shutdown_signal(
         runtime,
         agent_runs,
+        automations,
+        automations_scheduler,
         hf_access_shutdown,
         hf_access_checker,
     ))
@@ -507,6 +513,8 @@ async fn serve(
 async fn shutdown_signal(
     runtime: Arc<Runtime>,
     agent_runs: Arc<api::AgentRuns>,
+    automations: Arc<brazierd::automations::AutomationsRuntime>,
+    automations_scheduler: tokio::task::JoinHandle<()>,
     hf_access_shutdown: Arc<tokio::sync::Notify>,
     hf_access_checker: tokio::task::JoinHandle<()>,
 ) {
@@ -535,6 +543,8 @@ async fn shutdown_signal(
     {
         tracing::warn!(%error, "HF access checker task panicked during shutdown");
     }
+    automations_scheduler.abort();
+    automations.shutdown().await;
     agent_runs.shutdown().await;
     runtime.shutdown().await;
 }

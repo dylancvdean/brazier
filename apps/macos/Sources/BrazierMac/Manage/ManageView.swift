@@ -6,7 +6,7 @@ import Sparkle
 enum ManageSection: String, CaseIterable, Identifiable {
     case library = "Model Library", recommended = "Recommended", discover = "Download Models",
          runtimes = "Runtimes", engine = "Engine Settings",
-         modes = "Workspace Modes", chat = "Chat", agent = "Agent", computer = "Computer Use", generate = "Generate", voice = "Voice", websearch = "Web Search", knowledge = "Knowledge", mcp = "MCP Servers", server = "OpenAI Server",
+         modes = "Workspace Modes", automations = "Automations", chat = "Chat", agent = "Agent", computer = "Computer Use", generate = "Generate", voice = "Voice", websearch = "Web Search", knowledge = "Knowledge", mcp = "MCP Servers", server = "OpenAI Server",
          remote = "Remote Servers", pairing = "Pairing", users = "Users & Devices",
          connections = "Connections", customization = "Customization", support = "Support"
 
@@ -20,6 +20,7 @@ enum ManageSection: String, CaseIterable, Identifiable {
         case .runtimes: "shippingbox"
         case .engine: "gearshape.2"
         case .modes: "square.grid.2x2"
+        case .automations: "clock.arrow.2.circlepath"
         case .chat: "bubble.left.and.text.bubble.right"
         case .agent: "cpu"
         case .computer: "desktopcomputer"
@@ -40,7 +41,7 @@ enum ManageSection: String, CaseIterable, Identifiable {
 
     static let groups: [(String, [ManageSection])] = [
         ("Models & Engine", [.library, .recommended, .discover, .runtimes, .engine]),
-        ("Workspace Modes", [.modes, .chat, .agent, .computer, .generate, .voice]),
+        ("Workspace Modes", [.modes, .automations, .chat, .agent, .computer, .generate, .voice]),
         ("Integrations & API", [.websearch, .knowledge, .mcp, .remote, .server]),
         ("Access", [.pairing, .users, .connections]),
         ("App", [.customization, .support])
@@ -114,7 +115,8 @@ struct ManageView: View {
         case .runtimes: RuntimesSection(store: store, client: client)
         case .engine: EngineSettingsSection(store: store, client: client)
         case .modes: WorkspaceModesSection(store: store, client: client)
-        case .chat: ChatMemorySection(store: store, client: client)
+        case .automations: AutomationsSection(store: store, client: client)
+        case .chat: ChatMemorySection(store: store, client: client) { section = .automations }
         case .agent: AgentSettingsSection(client: client)
         case .computer: ComputerSettingsSection(client: client)
         case .generate: GenerateSettingsSection(client: client)

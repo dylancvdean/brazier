@@ -56,6 +56,7 @@ use crate::{
 type ApiResult<T> = Result<T, ApiError>;
 
 mod agent_runs;
+mod automations;
 mod extensions;
 pub use agent_runs::AgentRuns;
 
@@ -599,6 +600,7 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             get(agent_system_prompt),
         )
         .merge(agent_runs::routes())
+        .merge(automations::routes())
         .route("/api/v1/agent/exec", post(agent_exec_tool))
         .route("/api/v1/agent/exec/stream", post(agent_exec_tool_stream))
         .route(
@@ -892,8 +894,12 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
     if matches!(path, "/api/v1/daemon/info" | "/api/v1/models/prepare") {
         return Some(AuthRequirement::Authenticated);
     }
+    if path == "/api/v1/automations/access" || path.starts_with("/api/v1/automations/access/") {
+        return Some(AuthRequirement::Scoped(Management));
+    }
     if path.starts_with("/v1/")
         || [
+            "/api/v1/automations",
             "/api/v1/capabilities",
             "/api/v1/conversations",
             "/api/v1/memories",
@@ -3525,6 +3531,22 @@ fn memory_dream_prompt(value: Option<&Value>) -> Option<String> {
 /// The caller's memory settings. Memory is each user's own, so this is too:
 /// `/api/v1/memories/settings` serves it to any device that can chat, and
 /// `/api/v1/preferences/memory` stays for clients that manage the host.
+pub(super) fn normalized_memory_preference(stored: Option<&Value>) -> Value {
+    json!({
+        "enabled": memory_enabled(stored),
+        "recall_count": stored
+            .and_then(|value| value["recall_count"].as_i64())
+            .unwrap_or(DEFAULT_MEMORY_RECALL_COUNT),
+        "recall_chars": stored
+            .and_then(|value| value["recall_chars"].as_i64())
+            .unwrap_or(DEFAULT_MEMORY_RECALL_CHARS),
+        "dreaming": memory_dreaming(stored),
+        "dream_interval_days": memory_dream_interval_days(stored),
+        "last_dream_at": memory_last_dream_at(stored),
+        "dream_prompt": memory_dream_prompt(stored),
+    })
+}
+
 async fn memory_preference(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -3534,19 +3556,7 @@ async fn memory_preference(
         .preference(MEMORY_PREFERENCE_KEY)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({
-        "enabled": memory_enabled(stored.as_ref()),
-        "recall_count": stored.as_ref()
-            .and_then(|value| value["recall_count"].as_i64())
-            .unwrap_or(DEFAULT_MEMORY_RECALL_COUNT),
-        "recall_chars": stored.as_ref()
-            .and_then(|value| value["recall_chars"].as_i64())
-            .unwrap_or(DEFAULT_MEMORY_RECALL_CHARS),
-        "dreaming": memory_dreaming(stored.as_ref()),
-        "dream_interval_days": memory_dream_interval_days(stored.as_ref()),
-        "last_dream_at": memory_last_dream_at(stored.as_ref()),
-        "dream_prompt": memory_dream_prompt(stored.as_ref()),
-    })))
+    Ok(Json(normalized_memory_preference(stored.as_ref())))
 }
 
 #[derive(Debug, Deserialize)]
@@ -12254,6 +12264,7 @@ mod tests {
                 .unwrap(),
             ),
             gpu_queue: Arc::default(),
+            automations: Arc::default(),
         }
     }
 

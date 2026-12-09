@@ -1,12 +1,12 @@
-# Persistent agents and scheduled tasks
+# Zot — Persistent agents and automations
 
-Status: proposal. This document plans the work; it does not enable background execution.
+Status: Phases 1 & 2 implemented (shared daemon scheduler, daemon dreaming, Zot persistent agents, goals, quotas, pause/stop, and unified Automations settings across Electron and native macOS).
 
 ## Product direction
 
-Brazier should let a user give an agent an ongoing responsibility, leave, and return on any paired device to see progress, results, and requests for approval. A responsibility might be tracking a research topic, preparing a recurring briefing, or following a project through several steps. It has an outcome, access to selected resources, limits, and a way to decide whether more work is useful.
+Brazier should let a user give an agent — **Zot** (the primary personal agent) or an additional named project agent — an ongoing responsibility, leave, and return on any paired device to see progress, results, and requests for approval. A responsibility might be tracking a research topic, preparing a recurring briefing, or following a project through several steps. It has an outcome, access to selected resources, limits, and a way to decide whether more work is useful.
 
-The same background execution system should run scheduled tasks and dreaming. Scheduled Tasks becomes their shared home in Settings across Electron, native macOS, and mobile. Onboarding explicitly asks which background features to enable.
+The same background execution system runs **Zot**, scheduled tasks, and dreaming. **Settings → Automations** is their shared home across Electron, native macOS, and mobile. Onboarding explicitly asks which background features to enable.
 
 Agent identity is decided: each eligible user can have one primary personal agent and additional named agents for projects or responsibilities. Administrators control who can use persistent agents, who may create additional agents, and how many additional agents each user may have. Multiple goals and temporary worker sessions do not require additional persistent identities.
 

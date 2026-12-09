@@ -631,6 +631,20 @@ final class AppStore {
                 }
             }
             do {
+                // Prefer daemon-owned transactional dreaming; fall back to client-side pass on older hosts.
+                do {
+                    let record = try await client.runDaemonDream()
+                    guard revision == connectionRevision else { return }
+                    markDreamed()
+                    dreamStatus = record.changedCount == 0
+                        ? "Dreaming found nothing to change."
+                        : "Dreaming done: \(record.summaryText)."
+                    if record.changedCount > 0 { memoriesRevision += 1 }
+                    scheduleDreamStatusDismiss()
+                    return
+                } catch BrazierError.response(let message) where message.contains("HTTP 404") {
+                    // Older daemon without /api/v1/automations — fall through to client-side pass.
+                }
                 let recent = try await client.conversations(matching: "")
                 let currentMemories = try await client.memories()
                 let result = try await client.dream(model: dreamModel, memories: currentMemories,

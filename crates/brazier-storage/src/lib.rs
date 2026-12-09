@@ -2,6 +2,7 @@
 
 pub mod agent_run_store;
 pub mod agent_store;
+pub mod automation_store;
 pub mod blob_store;
 pub mod client_auth;
 pub mod db;

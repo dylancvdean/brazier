@@ -1,5 +1,6 @@
 mod agent_harness;
 pub mod api;
+pub mod automations;
 #[cfg(any(target_os = "macos", test))]
 pub mod desktop_connections;
 pub mod fair_queue;
@@ -16,7 +17,8 @@ pub use brazier_agent::{
 };
 pub use brazier_formats::{gguf_meta, wav};
 pub use brazier_protocol::{
-    agent_types, computer_types, execution_location, message_format, progress, types,
+    agent_types, automations as automation_types, computer_types, execution_location,
+    message_format, progress, types,
 };
 pub use brazier_runtime::{
     active_downloads, adapters, build_recipe, builds, download, download_queue, engine, fork_hints,
@@ -26,7 +28,8 @@ pub use brazier_runtime::{
     tool_registry, toolchain_hints, tools, voice, whisper, whisperkit, wikipedia,
 };
 pub use brazier_storage::{
-    agent_store, blob_store, client_auth, db, generation_log, license_store, users,
+    agent_store, automation_store, blob_store, client_auth, db, generation_log, license_store,
+    users,
 };
 
 use std::{path::PathBuf, sync::Arc};
@@ -65,6 +68,8 @@ pub struct AppState {
     pub computer_broker: Arc<computer_exec::ComputerBroker>,
     /// Whose requests the GPU is serving, and who is waiting for a turn.
     pub gpu_queue: Arc<fair_queue::FairQueue>,
+    /// Background scheduler and cancellation registry for Zot, scheduled tasks, and dreaming.
+    pub automations: Arc<automations::AutomationsRuntime>,
 }
 
 impl AppState {

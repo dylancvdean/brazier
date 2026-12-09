@@ -187,6 +187,7 @@ impl Database {
         .execute(&self.pool)
         .await?;
         anyhow::ensure!(inserted.rows_affected() == 1, "user {user_id} not found");
+        let _ = self.bump_memory_revision(user_id).await;
         self.get_memory(&id).await
     }
 
@@ -233,16 +234,34 @@ impl Database {
         .bind(id)
         .execute(&self.pool)
         .await?;
+        if let Ok(Some(owner)) =
+            sqlx::query_scalar::<_, String>("SELECT user_id FROM memories WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+        {
+            let _ = self.bump_memory_revision(&owner).await;
+        }
         self.get_memory(id).await
     }
 
     /// Delete a memory, returning whether a row was actually removed.
     pub(crate) async fn delete_memory(&self, id: &str) -> anyhow::Result<bool> {
+        let owner = sqlx::query_scalar::<_, String>("SELECT user_id FROM memories WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
         let result = sqlx::query("DELETE FROM memories WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
-        Ok(result.rows_affected() > 0)
+        if result.rows_affected() > 0 {
+            if let Some(owner) = owner {
+                let _ = self.bump_memory_revision(&owner).await;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// The most recently updated `limit` memories, for recall when there is no

@@ -120,10 +120,16 @@ export const MANAGE_PALETTE_ENTRIES: readonly ManagePaletteDescriptor[] = [
     ]
   },
   {
+    section: 'automations',
+    title: 'Manage · Automations (Zot & dreaming)',
+    subtitle: 'Zot persistent agents, dreaming schedule, scheduled tasks, and background limits',
+    keywords: ['automations', 'zot', 'persistent', 'agent', 'schedule', 'dreaming', 'dream', 'background', 'cron']
+  },
+  {
     section: 'chat',
     title: 'Manage · Chat & memory',
-    subtitle: 'Default chat model, long-term memory recall, and dreaming schedule',
-    keywords: ['chat', 'memory', 'memories', 'dreaming', 'dream', 'recall', 'pinned']
+    subtitle: 'Default chat model, long-term memory recall, and saved memories',
+    keywords: ['chat', 'memory', 'memories', 'recall', 'pinned']
   },
   {
     section: 'agent',

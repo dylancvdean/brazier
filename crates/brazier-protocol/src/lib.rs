@@ -1,6 +1,7 @@
 //! Wire types and pure payload transformations shared by Brazier components.
 
 pub mod agent_types;
+pub mod automations;
 pub mod computer_types;
 pub mod execution_location;
 pub mod knowledge_packs;
