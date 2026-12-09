@@ -98,12 +98,21 @@ public struct BrazierClient: Sendable {
     }
 
     func eventFrames(_ path: String, after: Int? = nil) -> AsyncThrowingStream<String, Error> {
+        var headers = ["Accept": "text/event-stream"]
+        if let after { headers["Last-Event-ID"] = String(after) }
+        return streamFrames(path, method: "GET", body: nil, headers: headers)
+    }
+
+    func postEventFrames(_ path: String, body: JSONValue) -> AsyncThrowingStream<String, Error> {
+        streamFrames(path, method: "POST", body: body, headers: ["Accept": "text/event-stream"])
+    }
+
+    private func streamFrames(_ path: String, method: String, body: JSONValue?,
+                              headers: [String: String]) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { stream in
             let task = Task {
                 do {
-                    var headers = ["Accept": "text/event-stream"]
-                    if let after { headers["Last-Event-ID"] = String(after) }
-                    let request = try urlRequest(path, method: "GET", body: nil, headers: headers)
+                    let request = try urlRequest(path, method: method, body: body, headers: headers)
                     let (bytes, response) = try await session.bytes(for: request)
                     if (response as? HTTPURLResponse).map({ !(200..<300 ~= $0.statusCode) }) ?? true {
                         var payload = Data()

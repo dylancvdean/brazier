@@ -2,6 +2,22 @@ import BrazierKit
 import SwiftUI
 
 struct MCPSection: View {
+    private struct Recipe: Identifiable {
+        let id: String
+        let name: String
+        let command: String
+        let args: [String]
+        let description: String
+        let setup: String
+    }
+
+    /// Well-known local stdio configurations. Applying a recipe only fills the editable form.
+    private static let recipes: [Recipe] = [
+        Recipe(id: "blender", name: "Blender bridge", command: "blender-mcp-server", args: [],
+               description: "Control an open Blender scene: create objects, edit materials, render, and export.",
+               setup: "Install blender-mcp-server and enable its Blender MCP Bridge add-on; the bridge must be listening locally.")
+    ]
+
     let client: BrazierClient
     @State private var activity = Activity()
     @State private var servers: [MCPServer] = []
@@ -64,6 +80,32 @@ struct MCPSection: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(id.trimmingCharacters(in: .whitespaces).isEmpty || command.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            Section("Recipes") {
+                Text("Applying a recipe only fills the form above; it never installs or runs software on its own.")
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(Self.recipes) { recipe in
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(recipe.name).font(.headline)
+                            Text(recipe.description).font(.caption).foregroundStyle(.secondary)
+                            Text(recipe.setup).font(.caption2).foregroundStyle(.tertiary)
+                        }
+                        Spacer()
+                        let installed = servers.contains { $0.id == recipe.id }
+                        Button(installed ? "Configured" : "Use Recipe") {
+                            editing = nil
+                            id = recipe.id
+                            name = recipe.name
+                            command = recipe.command
+                            args = recipe.args.joined(separator: " ")
+                            originalArgs = recipe.args
+                            enabled = true
+                        }
+                        .disabled(installed)
+                        .controlSize(.small)
+                    }
                 }
             }
             Section { ActivityFooter(activity: activity) }

@@ -1,15 +1,22 @@
 import BrazierKit
 import SwiftUI
 
-/// Sampling, context and reasoning defaults the host applies to every reply.
+/// Sampling, context, reasoning defaults and live residency for the active chat model.
 struct InferencePopover: View {
     let store: AppStore
     let client: BrazierClient
+    let onOpenModelSettings: (() -> Void)?
     @State private var settings: JSONValue = .object([:])
     @State private var loaded = false
     @State private var issue: String?
     @State private var maxTokens = ""
     @State private var toolRounds = ""
+
+    init(store: AppStore, client: BrazierClient, onOpenModelSettings: (() -> Void)? = nil) {
+        self.store = store
+        self.client = client
+        self.onOpenModelSettings = onOpenModelSettings
+    }
 
     private struct Preset { let name: String; let temperature: Double; let topP: Double }
     private static let presets = [
@@ -45,7 +52,24 @@ struct InferencePopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Generation").font(.headline)
+            HStack {
+                Text("Generation").font(.headline)
+                Spacer()
+                if !store.model.isEmpty {
+                    if store.preparingModel {
+                        ProgressView().controlSize(.small)
+                    } else if store.activeResidency != nil {
+                        Button(store.unloadingModel ? "Unloading…" : "Unload") { store.unloadCurrentModel() }
+                            .controlSize(.small)
+                            .disabled(store.busy || store.unloadingModel)
+                    } else {
+                        Button("Load Now") { store.prepareCurrentModel() }
+                            .controlSize(.small)
+                            .disabled(store.busy || store.unloadingModel)
+                    }
+                }
+            }
+            residencyCard
             if !loaded {
                 if let issue { Text(issue).foregroundStyle(.orange) } else { ProgressView().controlSize(.small) }
             } else {
@@ -85,11 +109,17 @@ struct InferencePopover: View {
                                          set: { save("drop_reasoning_between_turns", .bool($0)) }))
                 }
                 .formStyle(.columns)
-                Text("Applies to every reply on \(store.profile.name).").font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Text("Applies to every reply on \(store.profile.name).").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if let onOpenModelSettings, !store.model.isEmpty {
+                        Button("Model Overrides…", action: onOpenModelSettings).buttonStyle(.link).font(.caption)
+                    }
+                }
                 if let issue { Label(issue, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange) }
             }
         }
-        .padding(14).frame(width: 340)
+        .padding(14).frame(width: 360)
         .task {
             do {
                 settings = try await client.runtimeSettings()
@@ -97,6 +127,53 @@ struct InferencePopover: View {
                 toolRounds = number("max_tool_rounds").map { String(Int($0)) } ?? ""
                 loaded = true
             } catch { issue = error.localizedDescription }
+        }
+    }
+
+    @ViewBuilder private var residencyCard: some View {
+        if let status = store.prepareStatus {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+        } else if let residency = store.activeResidency {
+            let summary = residency.summary
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Circle().fill(placementColor(summary.placement)).frame(width: 7, height: 7)
+                    Text(summary.headline).font(.caption.weight(.medium)).lineLimit(2)
+                }
+                if let weights = summary.weightsFraction, let kv = summary.kvFraction {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(.quaternary)
+                            HStack(spacing: 0) {
+                                Rectangle().fill(Color.accentColor).frame(width: geo.size.width * weights)
+                                Rectangle().fill(Color.accentColor.opacity(0.45)).frame(width: geo.size.width * kv)
+                            }
+                            .clipShape(Capsule())
+                        }
+                    }
+                    .frame(height: 5)
+                }
+                if let detail = summary.detail {
+                    Text(detail).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private func placementColor(_ placement: String) -> Color {
+        switch placement {
+        case "gpu": .green
+        case "cpu_offload": .orange
+        default: .secondary
         }
     }
 

@@ -66,9 +66,15 @@ final class AppStore {
     var dreamStatus: String?
     var dreaming = false
     var memoriesRevision = 0
+    var residency: ModelResidency?
+    var loadedModelID: String?
+    var preparingModel = false
+    var prepareStatus: String?
+    var unloadingModel = false
     @ObservationIgnored private let daemon: LocalDaemon
     @ObservationIgnored private let connections = ConnectionStore()
     @ObservationIgnored private var generation: Task<Void, Never>?
+    @ObservationIgnored private var prepareTask: Task<Void, Never>?
     @ObservationIgnored private var dreamTimer: Task<Void, Never>?
     @ObservationIgnored private var dreamTask: Task<Void, Never>?
     @ObservationIgnored private var dreamDismissTask: Task<Void, Never>?
@@ -158,6 +164,12 @@ final class AppStore {
             memoryPreference = nil
             cancelDream()
             lastDreamAtMs = 0
+            prepareTask?.cancel()
+            prepareTask = nil
+            preparingModel = false
+            prepareStatus = nil
+            residency = nil
+            loadedModelID = nil
             workspaceModes = [:]
         }
         issue = nil
@@ -737,6 +749,63 @@ final class AppStore {
             title = title.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
             guard !title.isEmpty, title.count <= 120, let target = conversations.first(where: { $0.id == conversation }) else { return }
             await rename(target, to: String(title.prefix(72)))
+        }
+    }
+
+    var activeResidency: ModelResidency? { loadedModelID == model ? residency : nil }
+
+    func prepareCurrentModel() {
+        guard !busy, !preparingModel, !unloadingModel, let client, !model.isEmpty else { return }
+        let target = model
+        let revision = connectionRevision
+        preparingModel = true
+        prepareStatus = "Loading \(target)…"
+        issue = nil
+        prepareTask?.cancel()
+        prepareTask = Task {
+            defer {
+                if revision == connectionRevision {
+                    preparingModel = false
+                    prepareStatus = nil
+                    prepareTask = nil
+                }
+            }
+            do {
+                let loaded = try await client.prepareModel(target, mode: surface == .agent ? "agent" : "chat") { status in
+                    Task { @MainActor in
+                        guard self.connectionRevision == revision, self.preparingModel else { return }
+                        self.prepareStatus = status
+                    }
+                }
+                guard revision == connectionRevision else { return }
+                loadedModelID = target
+                residency = loaded
+            } catch is CancellationError {
+            } catch {
+                if revision == connectionRevision { report(error) }
+            }
+        }
+    }
+
+    func unloadCurrentModel() {
+        guard !busy, !unloadingModel, let client else { return }
+        prepareTask?.cancel()
+        prepareTask = nil
+        preparingModel = false
+        prepareStatus = nil
+        unloadingModel = true
+        issue = nil
+        let revision = connectionRevision
+        Task {
+            defer { if revision == connectionRevision { unloadingModel = false } }
+            do {
+                try await client.unloadModel()
+                guard revision == connectionRevision else { return }
+                residency = nil
+                loadedModelID = nil
+            } catch {
+                if revision == connectionRevision { report(error) }
+            }
         }
     }
 

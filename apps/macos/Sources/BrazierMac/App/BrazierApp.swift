@@ -119,6 +119,9 @@ struct WorkspaceCommands: Commands {
                 store?.openModelPicker()
             }.keyboardShortcut("m", modifiers: [.command, .shift])
                 .disabled(store == nil)
+            Button("Unload Loaded Model") {
+                store?.unloadCurrentModel()
+            }.disabled(store?.client == nil || store?.busy == true)
             Button("Toggle Incognito") {
                 if let store { store.newChat(privateMode: !store.incognito) }
             }.keyboardShortcut("i", modifiers: [.command, .shift])

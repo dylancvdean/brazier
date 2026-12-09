@@ -170,9 +170,21 @@ public struct Model: Codable, Identifiable, Sendable {
         public let reasoning: Bool?
         public let reasoning_modes: [String]?
         public let max_context_length: Int?
+        public let audio_input: String?
+        public let computer_use: Bool?
 
         /// Whether the model can switch thinking on and off.
         public var canReason: Bool { reasoning == true || reasoning_modes?.isEmpty == false }
+
+        public var capabilityBadges: [String] {
+            var badges: [String] = []
+            if input_modalities?.contains("image") == true { badges.append("vision") }
+            if tools == true { badges.append("tools") }
+            if canReason { badges.append("reasoning") }
+            if audio_input != nil || input_modalities?.contains("audio") == true { badges.append("audio") }
+            if computer_use == true { badges.append("computer use") }
+            return badges
+        }
     }
 }
 

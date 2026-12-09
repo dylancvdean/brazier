@@ -1,7 +1,13 @@
+import AppKit
 import BrazierKit
 import SwiftUI
 
 struct LibrarySection: View {
+    private enum SortOrder: String, CaseIterable, Identifiable {
+        case name = "Name", largest = "Largest", smallest = "Smallest"
+        var id: Self { self }
+    }
+
     let store: AppStore
     let client: BrazierClient
     @State private var activity = Activity()
@@ -12,7 +18,9 @@ struct LibrarySection: View {
     @State private var runtimes: [RuntimeEntry] = []
     @State private var adapters: [Adapter] = []
     @State private var libraryPaths: [String] = []
+    @State private var suggestions: [ModelLibraryPathSuggestion] = []
     @State private var query = ""
+    @State private var sortOrder: SortOrder = .name
     @State private var editing: LocalModel?
     @State private var deleting: LocalModel?
     @State private var adapterKind = "lora"
@@ -21,7 +29,19 @@ struct LibrarySection: View {
         Form {
             Section {
                 SectionHeader(title: "Model Library", summary: "Models installed on \(store.info?.daemon.display_name ?? "this host"). Per-model settings override the engine defaults.")
-                TextField("Filter models", text: $query)
+                HStack {
+                    TextField("Filter models", text: $query)
+                    Picker("Sort", selection: $sortOrder) {
+                        ForEach(SortOrder.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .labelsHidden()
+                    .frame(width: 110)
+                }
+                if !models.isEmpty {
+                    let disk = LocalModel.totalDiskBytes(for: models)
+                    Text("\(models.count) \(models.count == 1 ? "model" : "models") · \(bytes(disk)) on disk")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section("Installed Models") {
                 if models.isEmpty {
@@ -70,6 +90,25 @@ struct LibrarySection: View {
                         saveLibrary(libraryPaths + [path])
                     }
                 }
+                let availableSuggestions = suggestions.filter { $0.exists && !$0.configured && !libraryPaths.contains($0.path) }
+                if !availableSuggestions.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Detected on this host").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        ForEach(availableSuggestions) { suggestion in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(suggestion.label)
+                                    Text("\(suggestion.modelCountSummary) · \(suggestion.path)")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                        .lineLimit(1).truncationMode(.middle)
+                                }
+                                Spacer()
+                                Button("Add") { saveLibrary(libraryPaths + [suggestion.path]) }.controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
+                }
             }
             Section {
                 HStack {
@@ -96,8 +135,22 @@ struct LibrarySection: View {
 
     private var filtered: [LocalModel] {
         let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-        let sorted = models.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
-        return needle.isEmpty ? sorted : sorted.filter { $0.id.lowercased().contains(needle) }
+        let matching = needle.isEmpty ? models : models.filter { model in
+            [model.id, model.displayName, model.engine, model.repo_id, model.library_label]
+                .compactMap { $0 }.joined(separator: " ").lowercased().contains(needle)
+        }
+        return matching.sorted { left, right in
+            switch sortOrder {
+            case .name:
+                return left.displayName.localizedStandardCompare(right.displayName) == .orderedAscending
+            case .largest:
+                if left.footprintBytes != right.footprintBytes { return left.footprintBytes > right.footprintBytes }
+                return left.displayName.localizedStandardCompare(right.displayName) == .orderedAscending
+            case .smallest:
+                if left.footprintBytes != right.footprintBytes { return left.footprintBytes < right.footprintBytes }
+                return left.displayName.localizedStandardCompare(right.displayName) == .orderedAscending
+            }
+        }
     }
 
     @ViewBuilder private func row(_ model: LocalModel) -> some View {
@@ -119,6 +172,18 @@ struct LibrarySection: View {
                         Button("Use in Chat") { store.model = model.id; store.surface = .chat }
                     }
                     Button("Settings…") { editing = model }
+                    Button("Copy Model ID") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(model.id, forType: .string)
+                        activity.notice = "Copied \(model.id)."
+                    }
+                    if store.profile.origin == nil,
+                       let path = model.resolvePath(dataDir: LocalDaemon.defaultDirectory.path, extraLibraryPaths: libraryPaths),
+                       FileManager.default.fileExists(atPath: path) {
+                        Button("Show in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                        }
+                    }
                     if (model.engine ?? "").hasPrefix("llama") || model.id.hasPrefix("gguf:") {
                         Button("Attach Vision Projector…") {
                             guard let path = choosePath(types: ["gguf"]) else { return }
@@ -169,6 +234,7 @@ struct LibrarySection: View {
         async let installed = try? client.runtimes()
         async let files = try? client.adapters()
         async let runtime = client.runtimeSettings()
+        async let folderSuggestions = try? client.libraryPathSuggestions()
         let (loaded, profileSettings) = try await (library, settings)
         models = loaded
         kinds = profileSettings.kinds ?? [:]
@@ -177,6 +243,7 @@ struct LibrarySection: View {
         runtimes = await installed?.data ?? []
         adapters = await files ?? []
         libraryPaths = try await runtime["extra_model_library_paths"]?.elements.compactMap(\.string) ?? []
+        suggestions = await folderSuggestions?.suggestions ?? []
     }
 }
 

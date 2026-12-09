@@ -73,6 +73,9 @@ struct WorkspaceRoot: View {
                     },
                     .init(title: "Run Dreaming Now", detail: "Consolidate chat memories") {
                         store.runDream()
+                    },
+                    .init(title: "Unload Loaded Model", detail: "Free GPU / system memory") {
+                        store.unloadCurrentModel()
                     }
                 ]
             }

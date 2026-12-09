@@ -20,6 +20,10 @@ struct DiscoverSection: View {
     @State private var memory: Int64?
     @State private var platform = ""
     @State private var queued: Set<String> = []
+    @State private var bundles: [SdcppBundle] = []
+    @State private var showAllBundles = false
+    @State private var installingBundles: [String: ProgressEvent] = [:]
+    @State private var consenting: SdcppBundle?
 
     var body: some View {
         Form {
@@ -37,6 +41,9 @@ struct DiscoverSection: View {
                     TextField("Search Hugging Face", text: $query).onSubmit(search)
                     Button("Search", action: search).disabled(query.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
+            }
+            if engine == .diffusion, !bundles.isEmpty {
+                curatedBundlesSection
             }
             if !results.isEmpty {
                 Section("Results") {
@@ -78,10 +85,101 @@ struct DiscoverSection: View {
         .task {
             activity {
                 try await loadAccount()
+                async let catalog = try? client.sdcppBundles()
                 let hardware = try await client.hardware()
                 memory = hardware.usable_model_memory_bytes ?? hardware.memory_bytes
                 platform = hardware.platform
+                bundles = await catalog ?? []
             }
+        }
+        .sheet(item: $consenting) { bundle in
+            BundleConsentSheet(bundle: bundle) {
+                consenting = nil
+                acceptAndInstall(bundle)
+            } onCancel: {
+                consenting = nil
+            }
+        }
+    }
+
+    private var curatedBundlesSection: some View {
+        let visible = showAllBundles ? bundles : bundles.filter { $0.featured != false || $0.installed }
+        return Section("Curated Image & Video Bundles") {
+            Text("Complete bundles with weights, VAE and text encoders pre-matched for stable-diffusion.cpp.")
+                .font(.caption).foregroundStyle(.secondary)
+            ForEach(visible) { bundle in
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(bundle.label).font(.headline)
+                            Text(bundle.modality.capitalized)
+                                .font(.caption2).padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(.quaternary, in: Capsule())
+                            if bundle.installed {
+                                Text("Installed")
+                                    .font(.caption2).padding(.horizontal, 6).padding(.vertical, 1)
+                                    .background(Color.green.opacity(0.18), in: Capsule())
+                            }
+                        }
+                        Text(bundle.summary).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                        Text([bundle.approx_bytes.map { "~\(bytes($0))" }, bundle.license, bundle.gated ? "Gated" : nil]
+                            .compactMap { $0 }.joined(separator: " · "))
+                            .font(.caption2).foregroundStyle(.tertiary)
+                    }
+                    Spacer()
+                    if let progress = installingBundles[bundle.id] {
+                        ProgressRow(event: progress).frame(width: 170)
+                    } else if bundle.installed {
+                        Button("Reinstall") { startBundleInstall(bundle) }.controlSize(.small)
+                            .disabled(bundle.gated && tokenSource == "none")
+                    } else {
+                        Button(bundle.needsConsent ? "Review License…" : "Install") { startBundleInstall(bundle) }
+                            .buttonStyle(.borderedProminent).controlSize(.small)
+                            .disabled(bundle.gated && tokenSource == "none")
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            if bundles.count > visible.count || showAllBundles {
+                Button(showAllBundles ? "Show Featured Only" : "Show All \(bundles.count) Bundles") {
+                    showAllBundles.toggle()
+                }
+                .buttonStyle(.link)
+            }
+        }
+    }
+
+    private func startBundleInstall(_ bundle: SdcppBundle) {
+        if bundle.needsConsent {
+            consenting = bundle
+        } else {
+            installBundle(bundle)
+        }
+    }
+
+    private func acceptAndInstall(_ bundle: SdcppBundle) {
+        Task {
+            do {
+                try await client.acceptSdcppLicense(bundleID: bundle.id)
+                bundles = (try? await client.sdcppBundles()) ?? bundles
+                installBundle(bundle)
+            } catch { activity.issue = error.localizedDescription }
+        }
+    }
+
+    private func installBundle(_ bundle: SdcppBundle) {
+        installingBundles[bundle.id] = ProgressEvent(phase: "starting")
+        activity.issue = nil
+        Task {
+            defer { installingBundles[bundle.id] = nil }
+            do {
+                for try await event in client.installSdcppBundle(id: bundle.id) {
+                    installingBundles[bundle.id] = event
+                }
+                bundles = (try? await client.sdcppBundles()) ?? bundles
+                await store.refreshModels()
+                activity.notice = "Installed \(bundle.label)."
+            } catch { activity.issue = error.localizedDescription }
         }
     }
 
@@ -280,5 +378,40 @@ struct DownloadQueue: View {
                 await store.refreshDownloads()
             }
         }.controlSize(.small)
+    }
+}
+
+private struct BundleConsentSheet: View {
+    let bundle: SdcppBundle
+    let onAccept: () -> Void
+    let onCancel: () -> Void
+    @State private var agreed = false
+
+    private var licenseURL: URL? {
+        (bundle.consent?.url ?? bundle.license_url).flatMap(URL.init(string:))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("License Agreement").font(.title2.bold())
+            Text(bundle.consent?.label ?? bundle.license ?? bundle.label).font(.headline)
+            if let summary = bundle.consent?.summary ?? bundle.license_summary {
+                Text(summary).foregroundStyle(.secondary)
+            }
+            if let licenseURL {
+                Link("Read full license terms", destination: licenseURL)
+            }
+            Toggle("I have read and accept these license terms.", isOn: $agreed)
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
+                Button("Accept and Install", action: onAccept)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!agreed)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
     }
 }

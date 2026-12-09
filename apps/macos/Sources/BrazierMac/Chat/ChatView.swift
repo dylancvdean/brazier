@@ -11,6 +11,7 @@ struct ChatView: View {
     @State private var choosingTools = false
     @State private var tuning = false
     @State private var hovering: String?
+    @State private var editingModel: (model: LocalModel, kind: ModelKind, profile: JSONValue)?
     @FocusState private var composerFocused: Bool
 
     var body: some View {
@@ -53,6 +54,13 @@ struct ChatView: View {
             return true
         }
         .onChange(of: store.modelPickerRevision) { if !store.busy && !store.models.isEmpty { choosingModel = true } }
+        .sheet(isPresented: Binding(get: { editingModel != nil }, set: { if !$0 { editingModel = nil } })) {
+            if let editing = editingModel, let client = store.client {
+                ModelSettingsSheet(client: client, model: editing.model, kind: editing.kind, profile: editing.profile) {
+                    Task { await store.refreshModels() }
+                }
+            }
+        }
     }
 
     private var emptyChat: some View {
@@ -298,7 +306,12 @@ struct ChatView: View {
                 if let client = store.client {
                     Button { tuning.toggle() } label: { Image(systemName: "slider.horizontal.3") }
                         .help("Generation settings")
-                        .popover(isPresented: $tuning) { InferencePopover(store: store, client: client) }
+                        .popover(isPresented: $tuning) {
+                            InferencePopover(store: store, client: client) {
+                                tuning = false
+                                openActiveModelSettings(client: client)
+                            }
+                        }
                 }
                 Spacer()
                 Button {
@@ -327,10 +340,36 @@ struct ChatView: View {
     }
 
     private func modelPickerButton(_ title: String) -> some View {
-        Button(title, systemImage: "chevron.up.chevron.down") { choosingModel.toggle() }
-            .help(store.model)
-            .accessibilityLabel("Choose Model")
-            .accessibilityValue(store.model)
+        Button { choosingModel.toggle() } label: {
+            HStack(spacing: 6) {
+                if store.preparingModel {
+                    ProgressView().controlSize(.mini)
+                } else if let residency = store.activeResidency {
+                    Circle()
+                        .fill(residency.placement == "gpu" ? Color.green : residency.placement == "cpu_offload" ? .orange : .secondary)
+                        .frame(width: 7, height: 7)
+                }
+                Text(title).lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .help(store.activeResidency?.description ?? store.model)
+        .accessibilityLabel("Choose Model")
+        .accessibilityValue(store.model)
+    }
+
+    private func openActiveModelSettings(client: BrazierClient) {
+        let targetID = store.model
+        guard !targetID.isEmpty else { return }
+        Task {
+            do {
+                async let library = client.libraryModels()
+                async let settings = client.modelSettings()
+                let (models, profiles) = try await (library, settings)
+                guard let found = models.first(where: { $0.id == targetID }) else { return }
+                editingModel = (found, profiles.kinds?[found.id] ?? found.kind, profiles.models[found.id] ?? .object([:]))
+            } catch { store.report(error) }
+        }
     }
 }
 
@@ -406,7 +445,7 @@ private struct ChatModelPicker: View {
     @State private var query = ""
 
     var body: some View {
-        VStack(alignment: .leading) {
+        VStack(alignment: .leading, spacing: 8) {
             TextField("Search models", text: $query).textFieldStyle(.roundedBorder)
             List(store.models.filter { query.isEmpty || $0.id.localizedCaseInsensitiveContains(query) ||
                 $0.engine?.localizedCaseInsensitiveContains(query) == true }) { model in
@@ -414,17 +453,51 @@ private struct ChatModelPicker: View {
                     store.model = model.id
                     dismiss()
                 } label: {
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(model.id)
-                            if let engine = model.engine { Text(engine).font(.caption).foregroundStyle(.secondary) }
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.id).lineLimit(1)
+                            HStack(spacing: 6) {
+                                if let engine = model.engine { Text(engine).font(.caption).foregroundStyle(.secondary) }
+                                ForEach(model.capabilities?.capabilityBadges ?? [], id: \.self) { badge in
+                                    Image(systemName: CapabilityBadges.icon(badge))
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                        .help(badge.capitalized)
+                                }
+                            }
                         }
                         Spacer()
+                        if store.loadedModelID == model.id && store.residency != nil {
+                            Circle().fill(store.residency?.placement == "gpu" ? Color.green : .orange)
+                                .frame(width: 6, height: 6)
+                                .help(store.residency?.description ?? "Loaded")
+                        }
                         if store.model == model.id { Image(systemName: "checkmark") }
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }.listStyle(.plain)
-        }.padding(12).frame(width: 390, height: 250)
+            if !store.model.isEmpty {
+                Divider()
+                HStack {
+                    if store.activeResidency != nil {
+                        Button("Unload Model", systemImage: "eject") {
+                            store.unloadCurrentModel()
+                            dismiss()
+                        }
+                        .controlSize(.small)
+                        .disabled(store.busy || store.unloadingModel)
+                    } else {
+                        Button("Load Now", systemImage: "bolt") {
+                            store.prepareCurrentModel()
+                            dismiss()
+                        }
+                        .controlSize(.small)
+                        .disabled(store.busy || store.preparingModel)
+                    }
+                    Spacer()
+                    Text("\(store.models.count) available").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }.padding(12).frame(width: 410, height: 290)
     }
 }
 
