@@ -6,6 +6,9 @@ import UniformTypeIdentifiers
 
 struct GenerateView: View {
     let client: BrazierClient
+    let store: AppStore
+    @Binding var columns: NavigationSplitViewVisibility
+    @Binding var showingConnections: Bool
     let downloads: () -> Void
 
     @State private var modality = GenerationModality.image
@@ -60,9 +63,9 @@ struct GenerateView: View {
     private var bundle: GenerationBundle? { catalog.first { $0.model_id == model } }
 
     var body: some View {
-        HStack(spacing: 0) {
+        WorkspaceSplitView(store: store, columns: $columns, showingConnections: $showingConnections) {
             sidebar
-            Divider()
+        } content: {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     Text("Generate").font(.largeTitle.bold())
@@ -146,14 +149,8 @@ struct GenerateView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Generation History").font(.headline)
-                Spacer()
-                Button("New generation", systemImage: "plus") { reset() }
-                    .labelStyle(.iconOnly).disabled(submitting)
-            }.padding([.top, .horizontal], 12)
-            List(history.filter { $0.modality == modality }) { entry in
+        Section {
+            ForEach(history.filter { $0.modality == modality }) { entry in
                 Button {
                     if selected != entry.id { discardReferences() }
                     selected = entry.id
@@ -173,8 +170,15 @@ struct GenerateView: View {
                     Button("Save…") { Task { await save(entry.blob) } }
                     Button("Remove from History…", role: .destructive) { deleting = entry }
                 }
-            }.listStyle(.sidebar)
-        }.frame(width: 185)
+            }
+        } header: {
+            HStack {
+                Text("Generation History")
+                Spacer()
+                Button("New generation", systemImage: "plus") { reset() }
+                    .labelStyle(.iconOnly).buttonStyle(.plain).disabled(submitting)
+            }
+        }
     }
 
     private var form: some View {

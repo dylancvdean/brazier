@@ -9,7 +9,6 @@ struct WorkspaceRoot: View {
     @Binding var showingWelcome: Bool
     @Binding var showingConnections: Bool
     @Binding var showingDownloads: Bool
-    @FocusState private var focusSearch: Bool
     @State private var rename: Conversation?
     @State private var name = ""
     @State private var deleting: Conversation?
@@ -18,119 +17,7 @@ struct WorkspaceRoot: View {
 
     var body: some View {
         @Bindable var store = store
-        NavigationSplitView(columnVisibility: $columns) {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    TextField("Search conversations", text: $store.query)
-                        .textFieldStyle(.roundedBorder)
-                        .focused($focusSearch)
-                    Button { store.newChat() } label: { Image(systemName: "square.and.pencil") }
-                        .help("New Chat (⌘N)").disabled(store.busy)
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 12)
-                List {
-                    Section("Workspace") {
-                        ForEach(store.enabledSurfaces + [.manage]) { surface in
-                            Button { store.surface = surface } label: {
-                                Label(surface.rawValue, systemImage: surface.icon)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.vertical, 4)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .listRowBackground(store.surface == surface ? Color.accentColor.opacity(0.14) : Color.clear)
-                        }
-                    }
-                    Section {
-                        if store.conversations.isEmpty {
-                            Text(store.query.isEmpty ? "No saved chats yet" : "No matches")
-                                .font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        ForEach(store.conversations) { conversation in
-                            Button {
-                                Task { await store.select(conversation) }
-                            } label: {
-                                Label(conversation.title, systemImage: "bubble.left")
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.vertical, 4)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(store.busy)
-                            .listRowBackground(store.surface == .chat && store.selection == conversation.id
-                                               ? Color.accentColor.opacity(0.14) : Color.clear)
-                            .contextMenu {
-                                Button("Rename…") { rename = conversation; name = conversation.title }
-                                Button("Export…") { export(conversation) }
-                                Button("Delete…", role: .destructive) { deleting = conversation }
-                            }
-                        }
-                    } header: {
-                        HStack {
-                            Text("Conversations")
-                            Spacer()
-                            Button("Import Chat", systemImage: "square.and.arrow.up") { importing = true }
-                                .labelStyle(.iconOnly).buttonStyle(.plain)
-                                .disabled(store.client == nil || store.busy || store.incognito)
-                        }
-                    }
-                }
-                .listStyle(.sidebar)
-                Divider()
-                Button { showingConnections = true } label: {
-                    HStack(spacing: 9) {
-                        Circle().fill(store.info == nil ? Color.secondary : Color.green).frame(width: 7, height: 7)
-                        Text(store.profile.name).lineLimit(1)
-                        Spacer()
-                        Image(systemName: "chevron.up.chevron.down").foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .padding(.bottom, 7)
-            }
-            .navigationSplitViewColumnWidth(min: 220, ideal: 240, max: 320)
-        } detail: {
-            Group {
-                switch store.surface {
-                case .chat:
-                    ChatView(store: store) { showingDownloads = true }
-                case .agent:
-                    AgentWorkspace(store: store)
-                        .id(store.profile.id)
-                case .computer:
-                    ComputerWorkspace(store: store)
-                        .id(store.profile.id)
-                case .generate, .voice:
-                    if let client = store.client {
-                        if store.surface == .generate {
-                            GenerateView(client: client) { showingDownloads = true }
-                                .id(store.profile.id)
-                        } else {
-                            VoiceView(store: store, client: client) { showingDownloads = true }
-                                .id(store.profile.id)
-                        }
-                    } else if store.connecting {
-                        ProgressView("Connecting to Brazier…")
-                    } else {
-                        ContentUnavailableView {
-                            Label("No Host Connected", systemImage: "network.slash")
-                        } description: {
-                            Text(store.issue ?? "Connect to a Brazier host to continue.")
-                        } actions: {
-                            Button("Reconnect") { Task { await store.connect() } }
-                        }
-                    }
-                case .manage:
-                    ManageView(store: store)
-                }
-            }
-            .navigationTitle(store.surface == .chat
-                ? (store.incognito ? "Incognito" : store.selectedConversation?.title ?? "Chat")
-                : store.surface.rawValue)
+        VStack(spacing: 0) { workspace }
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button { showingPalette = true } label: { Image(systemName: "command") }
@@ -142,12 +29,13 @@ struct WorkspaceRoot: View {
                     .help("Downloads (⌘J)")
                 }
             }
-        }
         .focusedSceneValue(\.workspace, store)
+        .onReceive(store.workspaceWillClose) { store.resolveConnectionDiscard(false) }
+        .onDisappear { store.resolveConnectionDiscard(false) }
         .onChange(of: store.sidebarRevision) { toggleSidebar() }
         .onChange(of: store.searchRevision) {
+            store.surface = .chat
             columns = .all
-            focusSearch = true
         }
         .task { await store.connect() }
         .task(id: store.query) {
@@ -193,6 +81,15 @@ struct WorkspaceRoot: View {
             })
         }
         .sheet(isPresented: $showingConnections) { ConnectionsView(store: store) }
+        .alert("Discard this incognito chat?", isPresented: Binding(
+            get: { store.confirmingConnectionDiscard && !showingConnections },
+            set: { store.confirmingConnectionDiscard = $0 }
+        )) {
+            Button("Keep Chat", role: .cancel) { store.resolveConnectionDiscard(false) }
+            Button("Discard and Connect", role: .destructive) { store.resolveConnectionDiscard(true) }
+        } message: {
+            Text("Switching the connection will clear your unsaved incognito messages and attachments.")
+        }
         .sheet(isPresented: $showingDownloads) { DownloadsView(store: store) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
             Task {
@@ -229,6 +126,84 @@ struct WorkspaceRoot: View {
     }
 
     private func toggleSidebar() { columns = columns == .detailOnly ? .all : .detailOnly }
+
+    @ViewBuilder private var workspace: some View {
+        switch store.surface {
+        case .agent:
+            AgentWorkspace(store: store, columns: $columns, showingConnections: $showingConnections)
+                .id(store.profile.id)
+        case .computer:
+            ComputerWorkspace(store: store, columns: $columns, showingConnections: $showingConnections)
+                .id(store.profile.id)
+        case .generate:
+            if let client = store.client {
+                GenerateView(client: client, store: store, columns: $columns, showingConnections: $showingConnections) {
+                    showingDownloads = true
+                }.id(store.profile.id)
+            } else {
+                WorkspaceSplitView(store: store, columns: $columns, showingConnections: $showingConnections) {
+                    EmptyView()
+                } content: { disconnected }
+            }
+        case .chat, .voice, .manage:
+            WorkspaceSplitView(store: store, columns: $columns, showingConnections: $showingConnections) {
+                if store.surface != .manage { conversationHistory }
+            } content: {
+                switch store.surface {
+                case .chat: ChatView(store: store) { showingDownloads = true }
+                case .voice:
+                    if let client = store.client {
+                        VoiceView(store: store, client: client) { showingDownloads = true }.id(store.profile.id)
+                    } else { disconnected }
+                default: ManageView(store: store)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var disconnected: some View {
+        if store.connecting { ProgressView("Connecting to Brazier…") }
+        else {
+            ContentUnavailableView {
+                Label("No Host Connected", systemImage: "network.slash")
+            } description: {
+                Text(store.issue ?? "Connect to a Brazier host to continue.")
+            } actions: {
+                Button("Reconnect") { Task { await store.connect() } }
+            }
+        }
+    }
+
+    private var conversationHistory: some View {
+        Section {
+            if store.conversations.isEmpty {
+                Text(store.query.isEmpty ? "No saved chats yet" : "No matches")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            ForEach(store.conversations) { conversation in
+                Button { Task { await store.select(conversation) } } label: {
+                    Label(conversation.title, systemImage: "bubble.left")
+                        .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 4).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(store.busy)
+                .listRowBackground(store.selection == conversation.id ? Color.accentColor.opacity(0.14) : .clear)
+                .contextMenu {
+                    Button("Rename…") { rename = conversation; name = conversation.title }
+                    Button("Export…") { export(conversation) }
+                    Button("Delete…", role: .destructive) { deleting = conversation }
+                }
+            }
+        } header: {
+            HStack {
+                Text("Conversations")
+                Spacer()
+                Button("Import Chat", systemImage: "square.and.arrow.up") { importing = true }
+                    .labelStyle(.iconOnly).buttonStyle(.plain)
+                    .disabled(store.client == nil || store.busy || store.incognito)
+            }
+        }
+    }
 
     private func export(_ conversation: Conversation) {
         guard let client = store.client else { return }

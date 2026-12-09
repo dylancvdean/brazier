@@ -4,13 +4,19 @@ import UniformTypeIdentifiers
 
 struct AgentWorkspace: View {
     let store: AppStore
+    @Binding var columns: NavigationSplitViewVisibility
+    @Binding var showingConnections: Bool
 
     var body: some View {
         if let client = store.client {
-            AgentWorkspaceContent(client: client, store: store)
+            AgentWorkspaceContent(client: client, store: store, columns: $columns, showingConnections: $showingConnections)
                 .id(store.info?.boot_id)
         } else {
-            ContentUnavailableView("Agent", systemImage: "cpu", description: Text("Connect to a Brazier host to start."))
+            WorkspaceSplitView(store: store, columns: $columns, showingConnections: $showingConnections) {
+                EmptyView()
+            } content: {
+                ContentUnavailableView("Agent", systemImage: "cpu", description: Text("Connect to a Brazier host to start."))
+            }
         }
     }
 }
@@ -18,6 +24,8 @@ struct AgentWorkspace: View {
 private struct AgentWorkspaceContent: View {
     let client: BrazierClient
     let store: AppStore
+    @Binding var columns: NavigationSplitViewVisibility
+    @Binding var showingConnections: Bool
     @State private var sessions: [AgentSession] = []
     @State private var selected: AgentSession?
     @State private var messages: [AgentMessage] = []
@@ -62,20 +70,9 @@ private struct AgentWorkspaceContent: View {
     private var activeActivity: AgentRunActivity? { run.flatMap { activity[$0.key] } }
 
     var body: some View {
-        GeometryReader { geometry in
-            if geometry.size.width >= 690 {
-                HSplitView {
-                    sidebar.frame(minWidth: 165, idealWidth: 185, maxWidth: 260)
-                    detail.frame(minWidth: 420, maxWidth: .infinity)
-                }
-            } else {
-                VStack(spacing: 0) {
-                    compactSessions
-                    Divider()
-                    detail
-                }
-            }
-        }
+        WorkspaceSplitView(store: store, columns: $columns, showingConnections: $showingConnections) {
+            sidebar
+        } content: { detail }
         .task {
             await refreshSessions()
             inferenceConnections = (try? await client.agentInferenceConnections()) ?? []
@@ -129,63 +126,36 @@ private struct AgentWorkspaceContent: View {
         }
     }
 
-    private var compactSessions: some View {
-        HStack {
-            newSession
-            Menu("Sessions") {
-                if sessions.isEmpty { Text("No sessions") }
-                ForEach(sessions) { session in
-                    Button {
-                        select(session)
-                    } label: {
-                        if selected?.id == session.id {
-                            Label(session.title, systemImage: "checkmark")
-                        } else {
-                            Text(session.title)
-                        }
-                    }
-                }
-            }
-            .fixedSize()
-            .disabled(updating)
-            Spacer()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-    }
-
     private var newSession: some View {
         Button("New Agent Session", systemImage: "square.and.pencil") { select(nil) }
             .disabled(updating)
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            newSession.padding([.top, .horizontal], 10)
-            List {
-                Section("Sessions") {
-                    ForEach(sessions) { session in
-                        Button {
-                            select(session)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(session.title).lineLimit(1)
-                                if session.last_run_status != "idle" {
-                                    Text(session.last_run_status.capitalized)
-                                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 3)
-                            .background(selected?.id == session.id ? Color.accentColor.opacity(0.14) : .clear)
-                            .contentShape(Rectangle())
+        Section {
+            ForEach(sessions) { session in
+                Button {
+                    select(session)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(session.title).lineLimit(1)
+                        if session.last_run_status != "idle" {
+                            Text(session.last_run_status.capitalized)
+                                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(updating)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 3).contentShape(Rectangle())
                 }
+                .buttonStyle(.plain).disabled(updating)
+                .listRowBackground(selected?.id == session.id ? Color.accentColor.opacity(0.14) : .clear)
             }
-            .listStyle(.sidebar)
+        } header: {
+            HStack {
+                Text("Agent Sessions")
+                Spacer()
+                newSession.labelStyle(.iconOnly).buttonStyle(.plain)
+            }
         }
     }
 

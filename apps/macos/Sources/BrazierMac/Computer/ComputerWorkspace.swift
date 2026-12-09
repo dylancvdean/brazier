@@ -4,13 +4,20 @@ import SwiftUI
 
 struct ComputerWorkspace: View {
     let store: AppStore
+    @Binding var columns: NavigationSplitViewVisibility
+    @Binding var showingConnections: Bool
 
     var body: some View {
         if let client = store.client {
-            ComputerWorkspaceContent(store: store, client: client).id(store.info?.boot_id)
+            ComputerWorkspaceContent(store: store, client: client, columns: $columns, showingConnections: $showingConnections)
+                .id(store.info?.boot_id)
         } else {
-            ContentUnavailableView("Computer", systemImage: "desktopcomputer",
-                                   description: Text("Connect to a Brazier host to start."))
+            WorkspaceSplitView(store: store, columns: $columns, showingConnections: $showingConnections) {
+                EmptyView()
+            } content: {
+                ContentUnavailableView("Computer", systemImage: "desktopcomputer",
+                                       description: Text("Connect to a Brazier host to start."))
+            }
         }
     }
 }
@@ -18,6 +25,8 @@ struct ComputerWorkspace: View {
 private struct ComputerWorkspaceContent: View {
     let store: AppStore
     let client: BrazierClient
+    @Binding var columns: NavigationSplitViewVisibility
+    @Binding var showingConnections: Bool
     @State private var sessions: [ComputerSession] = []
     @State private var selected: ComputerSession?
     @State private var target = ComputerTarget.browser
@@ -58,20 +67,9 @@ private struct ComputerWorkspaceContent: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            if geometry.size.width >= 690 {
-                HSplitView {
-                    sidebar.frame(minWidth: 190, idealWidth: 205, maxWidth: 235)
-                    detail.frame(minWidth: 440, maxWidth: .infinity)
-                }
-            } else {
-                VStack(spacing: 0) {
-                    compactSessions
-                    Divider()
-                    detail
-                }
-            }
-        }
+        WorkspaceSplitView(store: store, columns: $columns, showingConnections: $showingConnections) {
+            sidebar
+        } content: { detail }
         .task { await reload() }
         .task(id: selected?.id) { await loadHistory(selected?.id) }
         .task(id: PreviewIdentity(session: selected?.id, idle: !busy)) { await livePreview() }
@@ -107,57 +105,32 @@ private struct ComputerWorkspaceContent: View {
         }
     }
 
-    private var compactSessions: some View {
-        HStack {
-            newSession
-            Menu("Sessions") {
-                if sessions.isEmpty { Text("No sessions") }
-                ForEach(sessions) { session in
-                    Button {
-                        select(session)
-                    } label: {
-                        if selected?.id == session.id {
-                            Label(session.title, systemImage: "checkmark")
-                        } else {
-                            Text(session.title)
-                        }
-                    }
-                }
-            }
-            .fixedSize()
-            .disabled(busy)
-            Spacer()
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
     private var newSession: some View {
         Button("New Computer Session", systemImage: "square.and.pencil") { select(nil) }
             .disabled(busy)
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            newSession.padding([.top, .horizontal], 10)
-            List {
-                Section("Sessions") {
-                    ForEach(sessions) { session in
-                        Button { select(session) } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(session.title).lineLimit(1)
-                                Label(session.target == .browser ? "Browser" : "Desktop",
-                                      systemImage: session.target == .browser ? "globe" : "desktopcomputer")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 3)
-                            .background(selected?.id == session.id ? Color.accentColor.opacity(0.14) : .clear)
-                            .contentShape(Rectangle())
-                        }.buttonStyle(.plain).disabled(busy)
+        Section {
+            ForEach(sessions) { session in
+                Button { select(session) } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(session.title).lineLimit(1)
+                        Label(session.target == .browser ? "Browser" : "Desktop",
+                              systemImage: session.target == .browser ? "globe" : "desktopcomputer")
+                            .font(.caption2).foregroundStyle(.secondary)
                     }
-                }
-            }.listStyle(.sidebar)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 3).contentShape(Rectangle())
+                }.buttonStyle(.plain).disabled(busy)
+                    .listRowBackground(selected?.id == session.id ? Color.accentColor.opacity(0.14) : .clear)
+            }
+        } header: {
+            HStack {
+                Text("Computer Sessions")
+                Spacer()
+                newSession.labelStyle(.iconOnly).buttonStyle(.plain)
+            }
         }
     }
 
