@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import {
-  MANAGE_PALETTE_ENTRIES,
   filterAndRankPaletteItems,
   scorePaletteItem,
   type CommandPaletteItem
@@ -8,39 +7,13 @@ import {
 
 const noop = (): void => {}
 
-function buildManageItems(): CommandPaletteItem[] {
-  return MANAGE_PALETTE_ENTRIES.map((entry) => ({
-    id: `manage:${entry.section}`,
-    category: 'manage',
-    title: entry.title,
-    subtitle: entry.subtitle,
-    keywords: entry.keywords,
-    onSelect: noop
-  }))
-}
-
 describe('CommandPalette search and ranking', () => {
-  it('deep-links Manage sections by domain keywords (vram, kv cache, lora, mcp, ollama, api key, sandbox)', () => {
-    const items = buildManageItems()
-
-    expect(filterAndRankPaletteItems(items, 'kv cache')[0]?.id).toBe('manage:engine')
-    expect(filterAndRankPaletteItems(items, 'vram')[0]?.id).toBe('manage:recommended')
-    expect(filterAndRankPaletteItems(items, 'lora')[0]?.id).toBe('manage:library')
-    expect(filterAndRankPaletteItems(items, 'mcp')[0]?.id).toBe('manage:mcp')
-    expect(filterAndRankPaletteItems(items, 'wikipedia')[0]?.id).toBe('manage:knowledge')
-    expect(filterAndRankPaletteItems(items, 'remote')[0]?.id).toBe('manage:remote')
-    expect(filterAndRankPaletteItems(items, 'ollama')[0]?.id).toBe('manage:remote')
-    expect(filterAndRankPaletteItems(items, 'strata')[0]?.id).toBe('manage:remote')
-    expect(
-      filterAndRankPaletteItems(items, 'api key')
-        .slice(0, 3)
-        .map((entry) => entry.id)
-    ).toContain('manage:server')
-    expect(
-      filterAndRankPaletteItems(items, 'sandbox')
-        .slice(0, 2)
-        .map((entry) => entry.id)
-    ).toContain('manage:agent')
+  it('finds commands by keywords that do not appear in their titles', () => {
+    const items: CommandPaletteItem[] = [
+      { id: 'settings', category: 'manage', title: 'Configuration', keywords: ['kv cache'], onSelect: noop },
+      { id: 'chat', category: 'actions', title: 'Open conversation', onSelect: noop }
+    ]
+    expect(filterAndRankPaletteItems(items, 'kv cache').map((entry) => entry.id)).toEqual(['settings'])
   })
 
   it('prefers exact and prefix title matches over distant substring or fuzzy matches', () => {

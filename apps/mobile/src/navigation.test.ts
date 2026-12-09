@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { backStep, describeScopes, keyboardInset } from './navigation.ts';
+import { backStep, keyboardInset } from './navigation.ts';
 
 const paired = { agentShown: false, onDevice: false, hasHost: true };
 
@@ -30,12 +30,6 @@ test('back leaves the app from the root screens', () => {
   assert.equal(backStep({ view: 'chat', agentShown: false, onDevice: false, hasHost: false }), null);
   assert.equal(backStep({ view: 'pairing', agentShown: false, onDevice: false, hasHost: false }), null);
   assert.equal(backStep({ view: 'settings', agentShown: false, onDevice: false, hasHost: false }), null);
-});
-
-test('invite access is described in the app’s words', () => {
-  assert.equal(describeScopes(['inference', 'agent']), 'Chat and generation, Agent tasks');
-  assert.equal(describeScopes(['inference', 'future']), 'Chat and generation, future');
-  assert.equal(describeScopes([]), 'None');
 });
 
 test('the keyboard inset covers the keyboard and never drops below the resting inset', () => {

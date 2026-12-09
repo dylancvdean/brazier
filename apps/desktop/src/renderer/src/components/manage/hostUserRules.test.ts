@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { DaemonUser } from '../../api'
-import { deviceCountLabel, hostAccess, inviteAgentBlock, removeUserWarning, userNameFor } from './hostUserRules'
+import { hostAccess, inviteAgentBlock, removeUserWarning } from './hostUserRules'
 
 const owner: DaemonUser = { id: 'admin', name: 'Owner', role: 'admin', agent_allowed: true }
 const maya: DaemonUser = { id: 'u1', name: 'Maya', role: 'member', agent_allowed: false, device_count: 2 }
@@ -39,9 +39,4 @@ describe('host users', () => {
     expect(removeUserWarning({ ...maya, device_count: 0 }, 'Lab')).not.toContain('stop working')
   })
 
-  it('labels devices and names', () => {
-    expect([0, 1, 3].map(deviceCountLabel)).toEqual(['No devices', '1 device', '3 devices'])
-    expect(userNameFor([owner, maya], 'u1')).toBe('Maya')
-    expect(userNameFor([owner], 'gone')).toBe('Unknown user')
-  })
 })

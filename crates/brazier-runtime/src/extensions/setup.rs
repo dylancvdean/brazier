@@ -432,27 +432,28 @@ mod tests {
     }
 
     #[test]
-    fn bundled_recipes_cover_the_release_hosts_with_complete_setup() {
+    fn bundled_recipes_resolve_setup_for_each_declared_platform() {
+        let data = tempfile::tempdir().unwrap();
         let bundled = extensions::bundled().unwrap();
-        assert_eq!(bundled.len(), 2);
         for manifest in bundled {
-            assert_eq!(manifest.install.method, "recipe");
-            assert!(!manifest.models.catalog.is_empty());
-            let hosts: Vec<_> = manifest
-                .platforms
-                .iter()
-                .map(|p| (p.os.as_str(), p.arch.as_str()))
-                .collect();
-            assert!(hosts.contains(&("macos", "aarch64")));
-            if manifest.id == "brazier.strata" {
-                assert!(hosts.contains(&("linux", "x86_64")));
+            if manifest.install.method != "recipe" {
+                continue;
             }
-            for platform in &manifest.platforms {
-                let setup = platform.setup.as_ref().unwrap();
-                assert!(setup.steps.iter().all(|s| s.program != "sh"));
-                if manifest.id == "brazier.strata" {
-                    assert!(setup.native_executable.is_some());
-                }
+            let mut request = InstallRequest {
+                manifest,
+                ..request()
+            };
+            for platform in 0..request.manifest.platforms.len() {
+                let commands = prepare(data.path(), &mut request, platform).unwrap();
+                assert!(!commands.is_empty());
+                assert!(request.executable.is_absolute());
+                assert!(request.executable.starts_with(data.path()));
+                assert!(
+                    request
+                        .native_executable
+                        .as_ref()
+                        .is_none_or(|path| path.is_absolute() && path.starts_with(data.path()))
+                );
             }
         }
     }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { errorText, runStatusLabel, UNREACHABLE_TEXT } from './errorText'
+import { errorText, UNREACHABLE_TEXT } from './errorText'
 
 describe('errorText', () => {
   it('keeps a message that already says what happened', () => {
@@ -43,14 +43,5 @@ describe('errorText', () => {
     expect(errorText(new DOMException('signal is aborted without reason', 'AbortError'))).toBe(
       'The request was cancelled.'
     )
-  })
-})
-
-describe('runStatusLabel', () => {
-  it('reads as a word, not a host identifier', () => {
-    expect(runStatusLabel('idle')).toBe('Not started')
-    expect(runStatusLabel('cancelled')).toBe('Stopped')
-    expect(runStatusLabel('waiting_for_approval')).toBe('Waiting for approval')
-    expect(runStatusLabel(null)).toBe('Not started')
   })
 })

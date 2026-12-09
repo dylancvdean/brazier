@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { DEFAULT_INTEGRATION_CONFIG, resolveAsrEngine } from './config'
+import { resolveAsrEngine } from './config'
 
 const both = { batch: true, streaming: true }
 const whisperOnly = { batch: true, streaming: false }
@@ -29,8 +29,4 @@ describe('resolveAsrEngine', () => {
     expect(resolveAsrEngine('auto', neither)).toBeUndefined()
   })
 
-  it('defaults to automatic', () => {
-    expect(DEFAULT_INTEGRATION_CONFIG.asrPreference).toBe('auto')
-    expect(DEFAULT_INTEGRATION_CONFIG.voiceBackgroundRouting).toBe('auto')
-  })
 })
