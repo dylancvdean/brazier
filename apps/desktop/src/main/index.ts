@@ -1816,8 +1816,10 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
   })
   handleTrusted(
     'brazier:connection-profiles:preview-pairing',
-    (_event, origin: string, id: string, code: string, certificateSha256?: string) =>
-      previewPairing(origin, id, code, { certificateSha256 })
+    async (_event, origin: string, id: string, code: string, certificateSha256?: string) => ({
+      ...await previewPairing(origin, id, code, { certificateSha256 }),
+      deviceName: hostDisplayName(hostname()) ?? 'Brazier desktop'
+    })
   )
   type RemoteAccessStatus = {
     enabled?: boolean

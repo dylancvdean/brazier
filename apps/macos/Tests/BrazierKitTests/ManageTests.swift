@@ -55,6 +55,12 @@ final class ManageTests: XCTestCase {
                        PairingNetwork.Interface(name: "bridge100", address: "192.168.64.1"),
                        PairingNetwork.Interface(name: "en0", address: "192.168.1.20")]
 
+    func testEngineSetupAllowsLongRunningRequest() async throws {
+        MockDaemon.reset(["POST /api/v1/engines/install": .init(body: "{}")])
+        try await client().data("/api/v1/engines/install", method: "POST", body: .object([:]), timeout: 14_400)
+        XCTAssertEqual(try XCTUnwrap(MockDaemon.requests.last).timeoutInterval, 14_400)
+    }
+
     func testPairingPrefersPhysicalLANThenTailscale() {
         XCTAssertEqual(PairingNetwork.address(from: lan), "192.168.1.20")
         XCTAssertEqual(PairingNetwork.address(from: Array(lan.prefix(2))), "100.101.102.103")
@@ -63,6 +69,30 @@ final class ManageTests: XCTestCase {
         XCTAssertNil(PairingNetwork.origin(host: "10.0.0.5", port: 0))
         XCTAssertTrue(PairingNetwork.privateIPv4("172.20.1.1"))
         XCTAssertFalse(PairingNetwork.privateIPv4("172.32.1.1"))
+    }
+
+    func testTailscaleSelectionDoesNotFallBackToTheLAN() async throws {
+        XCTAssertEqual(PairingNetwork.address(from: lan, route: .tailscale), "100.101.102.103")
+        XCTAssertEqual(PairingNetwork.address(from: lan, route: .lan), "192.168.1.20")
+        XCTAssertNil(PairingNetwork.address(from: [.init(name: "en0", address: "192.168.1.20")], route: .tailscale))
+        MockDaemon.reset(["PUT /api/v1/daemon/remote-access": .init(body: """
+            {"enabled":true,"listening":true,"port":7700,"tls_certificate_sha256":"aa","managed_by_launcher":false}
+            """)])
+        let opened = try await client().openPairingAccess(fallbackPin: nil, interfaces: lan, route: .tailscale)
+        XCTAssertEqual(opened.origin.absoluteString, "https://100.101.102.103:7700")
+        XCTAssertEqual(opened.pin, "aa")
+    }
+
+    func testClaimUsesThisMacsSystemNameWithoutPrompting() async throws {
+        let text = #"brazier-pairing:{"version":1,"origin":"https://host.test","pairingId":"id-1","code":"code","hostName":"Host","scopes":["inference"],"expiresAt":2000000000}"#
+        let invite = try PairingInvite.parse(text)
+        MockDaemon.reset(["POST /api/v1/auth/pairings/id-1/claim": .init(body: #"{"api_key":"paired"}"#)])
+        let key = try await client().claim(invite, expectedIdentity: "host-id")
+        XCTAssertEqual(key, "paired")
+        let body = try XCTUnwrap(MockDaemon.body(try XCTUnwrap(MockDaemon.requests.last)))
+        XCTAssertEqual(body["client_name"], .string(PairingNetwork.deviceName))
+        XCTAssertFalse(PairingNetwork.deviceName.isEmpty)
+        XCTAssertEqual(body["expected_daemon_instance_id"], .string("host-id"))
     }
 
     func testOpeningPairingAccessEnablesTheListenerWithLocalControl() async throws {

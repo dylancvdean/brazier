@@ -14,6 +14,7 @@ struct ConnectionsView: View {
     @State private var key = ""
     @State private var pin = ""
     @State private var invitation = ""
+    @State private var scanning = false
     @State private var preview: PairingPreview?
     @State private var invite: PairingInvite?
     @State private var working = false
@@ -73,6 +74,13 @@ struct ConnectionsView: View {
             Text("Switching the connection will clear your unsaved incognito messages and attachments.")
         }
         .onDisappear { store.resolveConnectionDiscard(false) }
+        .sheet(isPresented: $scanning) {
+            PairingScanner { code in
+                scanning = false
+                invitation = code
+                reviewInvitation(code)
+            }
+        }
     }
 
     @ViewBuilder private var tabs: some View {
@@ -138,7 +146,7 @@ struct ConnectionsView: View {
             if let preview, let invite {
                 Text(preview.daemon.display_name).font(.headline)
                 LabeledContent("Address", value: invite.origin)
-                LabeledContent("Device", value: preview.pairing.client_name)
+                LabeledContent("Device", value: preview.pairing.client_name.isEmpty ? PairingNetwork.deviceName : preview.pairing.client_name)
                 LabeledContent("Permissions", value: preview.pairing.scopes.joined(separator: ", "))
                 HStack {
                     Button("Back") { self.preview = nil; self.invite = nil }
@@ -159,22 +167,28 @@ struct ConnectionsView: View {
                     .buttonStyle(.borderedProminent)
                 }
             } else {
-                Text("Paste a pairing invitation from a Brazier host. Review its identity and permissions before pairing.")
+                Text("Scan or paste a pairing invitation from a Brazier host. Review its identity and permissions before pairing.")
                     .foregroundStyle(.secondary)
+                Button("Scan QR Code", systemImage: "qrcode.viewfinder") { scanning = true }
                 SecureField("Pairing invitation", text: $invitation)
-                Button("Review Invitation") {
-                    perform {
-                        let parsed = try PairingInvite.parse(invitation)
-                        let origin = try ConnectionProfile.remoteOrigin(parsed.origin)
-                        let client = BrazierClient(origin: origin, certificateSha256: parsed.certificateSha256)
-                        preview = try await client.preview(parsed)
-                        invite = parsed
-                    }
-                }
+                Button("Review Invitation") { reviewInvitation(invitation) }
                 .disabled(invitation.isEmpty)
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func reviewInvitation(_ text: String) {
+        perform {
+            let parsed = try PairingInvite.parse(text)
+            guard parsed.expiresAt > Int(Date().timeIntervalSince1970) else {
+                throw BrazierError.response("This invite expired. Ask the host for a fresh invite.")
+            }
+            let origin = try ConnectionProfile.remoteOrigin(parsed.origin)
+            let client = BrazierClient(origin: origin, certificateSha256: parsed.certificateSha256)
+            preview = try await client.preview(parsed)
+            invite = parsed
+        }
     }
 
     private func resetProfileForm() {

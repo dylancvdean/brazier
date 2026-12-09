@@ -9,13 +9,13 @@ type Recipe = {
   id: string
   display_name: string
   version: string
-  install: { method: string; requires_checkout?: boolean }
+  install: { method: string; requires_checkout?: boolean; repository?: string; source_revision?: string }
   launch: { argv: string[] }
   settings?: { engine: { properties: Record<string, Setting> } }
   models: { catalog: Entry[] }
 }
 type Registration = { manifest: Recipe; executable: string; engine_dir?: string; models: { model_ref: string; path: string }[] }
-type InstallPlan = { package: { request: Registration; executable_sha256: string }; plan_hash: string; warning: string }
+type InstallPlan = { package: { request: Registration; executable_sha256: string }; setup: { label: string; program: string; args: string[] }[]; plan_hash: string; warning: string }
 type DownloadPlan = { bundle: { files: { source: string; path: string }[] }; plan_hash: string; bytes_local: number; bytes_to_fetch: number }
 const root = '/api/v1/engines'
 const post = <T,>(url: string, body: unknown) => request<T>(url, { method: 'POST', body: JSON.stringify(body) })
@@ -70,6 +70,7 @@ export function ExtensionEngines({ downloads }: { downloads?: boolean }): React.
 }
 
 function Install({ recipe, done }: { recipe: Recipe; done: () => Promise<void> }): React.JSX.Element {
+  const managed = recipe.install.method === 'recipe'
   const [executable, setExecutable] = useState('')
   const [directory, setDirectory] = useState('')
   const [native, setNative] = useState('')
@@ -83,7 +84,12 @@ function Install({ recipe, done }: { recipe: Recipe; done: () => Promise<void> }
     setBusy(true)
     setError('')
     try {
-      if (plan) {
+      if (managed) {
+        const reviewed = await post<InstallPlan>(root + '/install-plan', { manifest: recipe, models: [] })
+        setPlan(reviewed)
+        await post(root + '/install', { request: reviewed.package.request, plan_hash: reviewed.plan_hash })
+        await done()
+      } else if (plan) {
         await post(root + '/install', { request: plan.package.request, plan_hash: plan.plan_hash })
         await done()
       } else {
@@ -95,15 +101,20 @@ function Install({ recipe, done }: { recipe: Recipe; done: () => Promise<void> }
     } catch (e) { setError(String(e)); setPlan(undefined) } finally { setBusy(false) }
   }
   return <fieldset disabled={busy} onChange={() => setPlan(undefined)}>
+    {managed ? <p>Downloads the pinned engine source and sets up an isolated environment on the inference host. Requires uv and Git; Strata also needs a C++ toolchain and the platform GPU SDK. Model weights are available in Downloads after setup.</p> : <>
     <label>{recipe.install.method === 'local-binary' ? 'Executable to copy from host' : 'Executable on host'} <input value={executable} onChange={(e) => setExecutable(e.target.value)} /></label>
     {needsNative && <label>Native engine binary on host <input value={native} onChange={(e) => setNative(e.target.value)} /></label>}
     {recipe.install.requires_checkout && <label>Pinned checkout on host <input value={directory} onChange={(e) => setDirectory(e.target.value)} /></label>}
     <label>Local model name <input value={model} onChange={(e) => setModel(e.target.value)} /></label>
     <label>Model path or prepared config on host <input value={path} onChange={(e) => setPath(e.target.value)} /></label>
-    {plan && <><p>{plan.warning}</p><details open><summary>Install plan</summary><pre>{JSON.stringify(plan.package, null, 2)}</pre></details></>}
+    </>}
+    {managed && <details><summary>Source and setup</summary><p>{recipe.install.repository} · {recipe.install.source_revision}</p><p>This engine runs with access to your account and network.</p></details>}
+    {plan && (managed
+      ? <p role="status">Setting up the engine. This can take several minutes.</p>
+      : <><p>{plan.warning}</p><details open><summary>Install plan</summary><pre>{JSON.stringify(plan, null, 2)}</pre></details></>)}
     {error && <p role="alert">{error}</p>}
-    <button className="chip-button" disabled={!executable || (needsNative && !native) || Boolean(model) !== Boolean(path) || Boolean(recipe.install.requires_checkout && !directory)} onClick={() => void submit()}>
-      {plan ? 'Confirm installation' : 'Review installation'}
+    <button className="chip-button" disabled={!managed && (!executable || (needsNative && !native) || Boolean(model) !== Boolean(path) || Boolean(recipe.install.requires_checkout && !directory))} onClick={() => void submit()}>
+      {managed ? busy ? 'Downloading and setting up…' : 'Download and set up' : plan ? 'Confirm installation' : 'Review installation'}
     </button>
   </fieldset>
 }

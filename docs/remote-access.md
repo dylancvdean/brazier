@@ -75,6 +75,10 @@ made in the launching app rather than silently restarting an adopted daemon.
 
 ## Owner and paired clients
 
+Both desktop apps can scan pairing QR codes with a webcam or accept a pasted invitation. Scanning opens the same invitation review before a credential is claimed. Camera access is requested when scanning starts, and capture stops when the scan finishes or is cancelled. The native Mac app's invitation form also lets you select Tailscale explicitly; the receiving device must be on the same tailnet.
+
+Device names are optional when creating invitations. An unnamed invitation takes the receiving device's system name automatically on Electron, native macOS and mobile. A name supplied by the host is preserved. The creation API accepts an omitted or blank `client_name`; the claim API accepts the receiving system name as `client_name`. Older clients that omit it receive the fallback label “Brazier device”. Scope grants and user ownership still come from the invitation.
+
 Service mode creates an owner-only bootstrap key at
 `<data-dir>/service/api-key` when deployment tooling does not supply one. Owner
 keys retain full access for compatibility. Remote clients should receive their

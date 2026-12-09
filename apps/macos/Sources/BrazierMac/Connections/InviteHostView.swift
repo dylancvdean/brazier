@@ -12,6 +12,7 @@ struct InviteHostView: View {
     @State private var user = ""
     @State private var users: [HostUser] = []
     @State private var customOrigin = ""
+    @State private var route = PairingNetwork.Route.automatic
     @State private var customPin = ""
     @State private var showsAdvanced = false
     @State private var invites: [PairingPreview.Pairing] = []
@@ -31,7 +32,7 @@ struct InviteHostView: View {
                 SectionHeader(title: "Pair a Device", summary: "Show a one-time QR code or invitation to connect a phone or another computer to this host over HTTPS.")
             }
             Section("Create a One-Time Invitation") {
-                TextField("Device name", text: $deviceName, prompt: Text("e.g. Dylan’s iPhone"))
+                TextField("Device name (optional)", text: $deviceName, prompt: Text("Use the other device’s system name"))
                 ForEach([("inference", "Chat and generation"), ("management", "Manage this host"), ("agent", "Agent and computer use")], id: \.0) { scope, label in
                     Toggle(label, isOn: Binding(get: { scopes.contains(scope) }, set: {
                         if $0 { scopes.insert(scope) } else { scopes.remove(scope) }
@@ -47,6 +48,17 @@ struct InviteHostView: View {
                         ForEach(users.filter { !$0.isAdmin }) { Text($0.name).tag($0.id) }
                     }
                 }
+                if local {
+                    Picker("Network", selection: $route) {
+                        Text("Automatic (local network first)").tag(PairingNetwork.Route.automatic)
+                        Text("Local network").tag(PairingNetwork.Route.lan)
+                        Text("Tailscale").tag(PairingNetwork.Route.tailscale)
+                    }
+                    if route == .tailscale {
+                        Text("The other device must be signed in to the same tailnet. This address also works away from home.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 DisclosureGroup("Advanced", isExpanded: $showsAdvanced) {
                     Text(local ? "Leave blank to use this Mac’s network address. Enter an address only when devices reach this host through a reverse proxy."
                                : "Leave blank to use the address this app connects to.")
@@ -58,7 +70,7 @@ struct InviteHostView: View {
                     Spacer()
                     Button("Create Invitation", action: create)
                         .buttonStyle(.borderedProminent)
-                        .disabled(deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || scopes.isEmpty)
+                        .disabled(scopes.isEmpty)
                 }
             }
             if let lastInvite, invites.contains(where: { $0.id == lastInvite.pairingId && $0.pending }),
@@ -92,7 +104,7 @@ struct InviteHostView: View {
                 ForEach(invites.filter(\.pending)) { invite in
                     HStack {
                         VStack(alignment: .leading) {
-                            Text(invite.client_name)
+                            Text(invite.client_name.isEmpty ? "Unnamed device" : invite.client_name)
                             Text(Date(timeIntervalSince1970: Double(invite.expires_at)), style: .relative)
                                 .font(.caption).foregroundStyle(.secondary)
                         }
@@ -173,7 +185,7 @@ struct InviteHostView: View {
         if let origin = store.profile.origin {
             return (try PairingInvite.shareableOrigin(origin.absoluteString), typedPin ?? store.profile.certificateSha256)
         }
-        let opened = try await client.openPairingAccess(fallbackPin: store.localCertificate)
+        let opened = try await client.openPairingAccess(fallbackPin: store.localCertificate, route: route)
         access = try? await client.remoteAccess()
         return (opened.origin, typedPin ?? opened.pin)
     }

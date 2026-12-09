@@ -183,23 +183,48 @@ private struct RecipeInstall: View {
     @State private var activity = Activity()
 
     private var needsCheckout: Bool { recipe["install"]?["requires_checkout"] == .bool(true) }
+    private var managed: Bool { recipe["install"]?["method"]?.string == "recipe" }
 
     var body: some View {
         Group {
+            if managed {
+                Text("Downloads the pinned engine source and sets up an isolated environment on the inference host. Requires uv and Git; Strata also needs Command Line Tools. Model weights are available in Downloads after setup.")
+                DisclosureGroup("Source and Setup") {
+                    Text(recipe["install"]?["repository"]?.string ?? "")
+                    Text(recipe["install"]?["source_revision"]?.string ?? "").font(.caption.monospaced())
+                    Text("This engine runs with access to your account and network.")
+                }
+            } else {
             TextField(recipe["install"]?["method"]?.string == "local-binary" ? "Executable to copy from host" : "Executable on host", text: $executable)
             if needsNative { TextField("Native engine binary on host", text: $native) }
             if needsCheckout { TextField("Pinned checkout on host", text: $checkout) }
             TextField("Local model name", text: $model)
             TextField("Model path or prepared config on host", text: $path)
+            }
             if let plan {
+                if managed {
+                    Text("Setting up the engine. This can take several minutes.")
+                } else {
                 Text(plan["warning"]?.string ?? "")
                 DisclosureGroup("Install plan") {
-                    Text(plan["package"]?.reviewText ?? "").font(.caption.monospaced()).textSelection(.enabled)
+                    Text(plan.reviewText).font(.caption.monospaced()).textSelection(.enabled)
+                }
                 }
             }
-            Button(plan == nil ? "Review Installation" : "Confirm Installation") {
+            Button(managed ? "Download and Set Up" : plan == nil ? "Review Installation" : "Confirm Installation") {
                 activity {
-                    if let plan, let request = plan["package"]?["request"], let hash = plan["plan_hash"] {
+                    if managed {
+                        let reviewed: JSONValue = try await client.request("/api/v1/engines/install-plan", method: "POST",
+                            body: .object(["manifest": recipe, "models": .array([])]))
+                        plan = reviewed
+                        guard let request = reviewed["package"]?["request"], let hash = reviewed["plan_hash"] else {
+                            throw CocoaError(.coderReadCorrupt)
+                        }
+                        try await client.data("/api/v1/engines/install", method: "POST",
+                            body: .object(["request": request, "plan_hash": hash]), timeout: 14_400)
+                        self.plan = nil
+                        try await reload()
+                    } else if let plan, let request = plan["package"]?["request"], let hash = plan["plan_hash"] {
                         try await client.data("/api/v1/engines/install", method: "POST",
                             body: .object(["request": request, "plan_hash": hash]))
                         self.plan = nil
@@ -213,7 +238,7 @@ private struct RecipeInstall: View {
                     }
                 }
             }
-            .disabled(executable.isEmpty || (needsNative && native.isEmpty) || model.isEmpty != path.isEmpty || (needsCheckout && checkout.isEmpty))
+            .disabled(!managed && (executable.isEmpty || (needsNative && native.isEmpty) || model.isEmpty != path.isEmpty || (needsCheckout && checkout.isEmpty)))
             ActivityFooter(activity: activity)
         }
         .disabled(activity.running != nil)

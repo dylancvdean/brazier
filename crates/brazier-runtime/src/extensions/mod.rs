@@ -6,6 +6,7 @@ pub mod index;
 mod local_binary;
 mod server;
 pub mod settings;
+mod setup;
 pub use server::Server;
 
 use std::{
@@ -58,6 +59,8 @@ pub struct Platform {
     pub accelerators: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<setup::Setup>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -71,6 +74,8 @@ pub struct Install {
     /// When set, launch from an operator-supplied checkout at source_revision.
     #[serde(default)]
     pub requires_checkout: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -176,6 +181,27 @@ impl Manifest {
         }
         self.settings.validate()?;
         for platform in &self.platforms {
+            if self.install.method == "recipe" {
+                let setup = platform
+                    .setup
+                    .as_ref()
+                    .context("recipe requires setup for every platform")?;
+                setup.validate()?;
+                ensure!(
+                    !self
+                        .launch
+                        .argv
+                        .iter()
+                        .any(|a| a.contains("{native_executable}"))
+                        || setup.native_executable.is_some(),
+                    "setup must provide the native executable used by launch"
+                );
+            } else {
+                ensure!(
+                    platform.setup.is_none(),
+                    "setup requires recipe install method"
+                );
+            }
             if self.install.method == "local-binary" {
                 ensure!(
                     platform
@@ -202,9 +228,36 @@ impl Manifest {
             "name and version are required"
         );
         ensure!(
-            matches!(self.install.method.as_str(), "external" | "local-binary"),
-            "expected external or local-binary install method"
+            matches!(
+                self.install.method.as_str(),
+                "external" | "local-binary" | "recipe"
+            ),
+            "expected external, local-binary or recipe install method"
         );
+        if self.install.method == "recipe" {
+            let url = reqwest::Url::parse(
+                self.install
+                    .repository
+                    .as_deref()
+                    .context("recipe requires repository")?,
+            )?;
+            ensure!(
+                url.scheme() == "https"
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none(),
+                "recipe repository must be HTTPS"
+            );
+            ensure!(
+                self.install.source_revision.is_some(),
+                "recipe requires a pinned source revision"
+            );
+        } else {
+            ensure!(
+                self.install.repository.is_none(),
+                "repository requires recipe install method"
+            );
+        }
         ensure!(
             !self.kinds.is_empty()
                 && self
@@ -344,6 +397,7 @@ pub struct LocalModel {
 #[serde(deny_unknown_fields)]
 pub struct InstallRequest {
     pub manifest: Manifest,
+    #[serde(default)]
     pub executable: PathBuf,
     #[serde(default)]
     pub native_executable: Option<PathBuf>,
@@ -407,6 +461,7 @@ pub fn file_hash(path: &Path) -> anyhow::Result<String> {
 #[derive(Debug, Serialize)]
 pub struct Plan {
     pub package: Package,
+    pub setup: Vec<setup::Command>,
     pub warning: &'static str,
     pub plan_hash: String,
 }
@@ -482,7 +537,6 @@ pub fn plan(data_dir: &Path, mut request: InstallRequest) -> anyhow::Result<Plan
             "this recipe id is reserved for its published manifest"
         );
     }
-    let id = &request.manifest.id;
     let host = hardware::detect();
     let platform_index = request
         .manifest
@@ -498,12 +552,19 @@ pub fn plan(data_dir: &Path, mut request: InstallRequest) -> anyhow::Result<Plan
                         .any(|t| t.available && p.accelerators.iter().any(|a| a == t.id.as_str())))
         })
         .context("no compatible engine platform on this host")?;
+    let managed = request.manifest.install.method == "recipe";
+    let setup = if managed {
+        setup::prepare(data_dir, &mut request, platform_index)?
+    } else {
+        Vec::new()
+    };
+    let id = &request.manifest.id;
     ensure!(
         request.executable.is_absolute(),
         "expected absolute executable path"
     );
     // Preserve a virtual environment interpreter's invocation path.
-    if request.manifest.install.requires_checkout {
+    if !managed && request.manifest.install.requires_checkout {
         let directory = request
             .engine_dir
             .as_deref()
@@ -518,7 +579,7 @@ pub fn plan(data_dir: &Path, mut request: InstallRequest) -> anyhow::Result<Plan
                 .context("missing revision")?,
         )?;
     }
-    if let Some(dir) = &request.engine_dir {
+    if !managed && let Some(dir) = &request.engine_dir {
         ensure!(
             dir.is_absolute() && dir.is_dir(),
             "expected an absolute engine checkout directory"
@@ -530,6 +591,7 @@ pub fn plan(data_dir: &Path, mut request: InstallRequest) -> anyhow::Result<Plan
         use std::os::unix::fs::PermissionsExt;
         ensure!(
             request.manifest.install.method == "local-binary"
+                || managed
                 || request.executable.metadata()?.permissions().mode() & 0o111 != 0,
             "file is not executable"
         );
@@ -553,12 +615,13 @@ pub fn plan(data_dir: &Path, mut request: InstallRequest) -> anyhow::Result<Plan
         request.assets.len() == request.manifest.install.assets.len(),
         "unreviewed recipe asset"
     );
-    if request
-        .manifest
-        .launch
-        .argv
-        .iter()
-        .any(|a| a.contains("{native_executable}"))
+    if !managed
+        && request
+            .manifest
+            .launch
+            .argv
+            .iter()
+            .any(|a| a.contains("{native_executable}"))
     {
         ensure!(
             request
@@ -587,7 +650,11 @@ pub fn plan(data_dir: &Path, mut request: InstallRequest) -> anyhow::Result<Plan
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    let executable_sha256 = file_hash(&request.executable)?;
+    let executable_sha256 = if managed {
+        String::new()
+    } else {
+        file_hash(&request.executable)?
+    };
     if let Some(expected) = &request.manifest.platforms[platform_index].executable_sha256 {
         ensure!(
             &executable_sha256 == expected,
@@ -595,11 +662,15 @@ pub fn plan(data_dir: &Path, mut request: InstallRequest) -> anyhow::Result<Plan
         );
     }
     let package = Package {
-        native_sha256: request
-            .native_executable
-            .as_deref()
-            .map(file_hash)
-            .transpose()?,
+        native_sha256: if managed {
+            None
+        } else {
+            request
+                .native_executable
+                .as_deref()
+                .map(file_hash)
+                .transpose()?
+        },
         executable_sha256,
         request,
         platform_index,
@@ -607,6 +678,7 @@ pub fn plan(data_dir: &Path, mut request: InstallRequest) -> anyhow::Result<Plan
     let plan_hash = hex::encode(Sha256::digest(serde_json::to_vec(&(&package, current))?));
     Ok(Plan {
         package,
+        setup,
         plan_hash,
         warning: if matching.is_some() {
             "This recipe executes native code with access to your account and network."
@@ -625,13 +697,14 @@ pub async fn confirm(
 ) -> anyhow::Result<Package> {
     let _guard = WRITER.lock().await;
     let dir = data_dir.clone();
-    let plan = tokio::task::spawn_blocking(move || plan(&dir, request)).await??;
+    let mut plan = tokio::task::spawn_blocking(move || plan(&dir, request)).await??;
     ensure!(
         plan.plan_hash == hash,
         "engine install plan changed; review it again"
     );
     let path = registry_dir(&data_dir).join(format!("{}.json", plan.package.request.manifest.id));
     ensure!(!path.try_exists()?, "engine already installed");
+    setup::stage(&data_dir, &mut plan.package, &plan.setup).await?;
     local_binary::stage(&data_dir, &plan.package).await?;
     persistence::write_json(&path, &plan.package, "installed engine").await?;
     Ok(plan.package)
@@ -699,22 +772,23 @@ pub async fn upgrade(
 ) -> anyhow::Result<Package> {
     let _guard = WRITER.lock().await;
     let dir = data_dir.clone();
-    let reviewed = tokio::task::spawn_blocking(move || plan(&dir, request)).await??;
+    let mut reviewed = tokio::task::spawn_blocking(move || plan(&dir, request)).await??;
     ensure!(
         reviewed.plan_hash == hash,
         "upgrade plan changed; review it again"
     );
-    let id = &reviewed.package.request.manifest.id;
-    let previous = installed(&data_dir, id)?;
+    let id = reviewed.package.request.manifest.id.clone();
+    let previous = installed(&data_dir, &id)?;
     let model = reviewed
         .package
         .models(&data_dir)?
         .into_iter()
         .find(|m| m.model_ref == model_ref)
         .context("select a locally available model for the upgrade smoke test")?;
+    setup::stage(&data_dir, &mut reviewed.package, &reviewed.setup).await?;
     local_binary::stage(&data_dir, &reviewed.package).await?;
     if let Err(error) = smoke(&data_dir, &reviewed.package, &model).await {
-        local_binary::prune(&data_dir, id).await;
+        local_binary::prune(&data_dir, &id).await;
         return Err(error);
     }
     let root = registry_dir(&data_dir);
@@ -730,7 +804,7 @@ pub async fn upgrade(
         "current engine",
     )
     .await?;
-    local_binary::prune(&data_dir, id).await;
+    local_binary::prune(&data_dir, &id).await;
     Ok(reviewed.package)
 }
 
@@ -774,7 +848,8 @@ pub async fn remove(data_dir: &Path, id: &str) -> anyhow::Result<()> {
     }
     settings::remove(data_dir, id).await?;
     tokio::fs::remove_file(root.join(format!("{id}.json"))).await?;
-    local_binary::remove(data_dir, id).await
+    local_binary::remove(data_dir, id).await?;
+    setup::remove(data_dir, id).await
 }
 
 pub fn bundled() -> anyhow::Result<Vec<Manifest>> {

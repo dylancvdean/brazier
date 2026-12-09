@@ -6,7 +6,7 @@ import {
   statSync,
   writeFileSync
 } from 'node:fs'
-import { tmpdir, type NetworkInterfaceInfo } from 'node:os'
+import { hostname, tmpdir, type NetworkInterfaceInfo } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -24,6 +24,7 @@ import {
   verifyPairingOrigin
 } from './connections'
 import { GenerationReferences } from './generationReferences'
+import { hostDisplayName } from './hostName'
 
 const temporaryDirectories: string[] = []
 
@@ -258,10 +259,14 @@ describe('one-time remote pairing', () => {
 
   it('keeps the invite certificate with the paired profile and trusts only it', async () => {
     const pin = 'c'.repeat(64)
-    const fetch_ = vi.fn(async (input: string | URL | Request) =>
-      new Response(JSON.stringify(
+    const fetch_ = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith('/claim')) {
+        expect(JSON.parse(String(init?.body)).client_name).toBe(hostDisplayName(hostname()) ?? 'Brazier desktop')
+      }
+      return new Response(JSON.stringify(
         String(input).endsWith('/claim') ? { client, api_key: 'issued-client-key' } : daemonInfo()
-      ))) as typeof fetch
+      ))
+    }) as typeof fetch
     const path = temporarySettingsPath()
     const store = new ConnectionProfileStore(path)
     const manager = new ConnectionProfileManager(store, {

@@ -2,7 +2,7 @@
 
 The built-in registry and external OpenAI chat and embeddings adapters are implemented. Manage
 can register Strata and Rapid-MLX, select pinned catalog weights and stream chat
-through the daemon. External installs use existing executables on the host. The local-binary installer
+through the daemon. The bundled Strata and Rapid-MLX manifests download pinned sources and set up managed environments from one action on their supported hosts. Strata builds its Metal or CUDA engine locally. External installs can still use existing executables on the host. The local-binary installer
 copies digest-pinned executables into managed storage and supports offline rollback.
 The signed index reader is available for release builds. The default catalog
 contains the bundled recipes until a feed and release key are provisioned.

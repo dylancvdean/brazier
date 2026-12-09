@@ -11,26 +11,117 @@
       "arch": "aarch64",
       "accelerators": [
         "metal"
-      ]
+      ],
+      "setup": {
+        "python": "3.12",
+        "executable": "venv/bin/python",
+        "native_executable": "source/build-metal/strata",
+        "steps": [
+          {
+            "label": "Install pinned Strata runtime and build dependencies",
+            "program": "{uv}",
+            "args": [
+              "pip",
+              "install",
+              "--python",
+              "{python}",
+              "-r",
+              "{source}/requirements.txt",
+              "-r",
+              "{source}/requirements-build.txt"
+            ]
+          },
+          {
+            "label": "Fetch pinned ggml and Metal headers and build Strata",
+            "program": "{python}",
+            "args": [
+              "-c",
+              "import setup; from metal import setup_mac; setup_mac.build_engine(setup.get_llama_cpp())"
+            ]
+          }
+        ]
+      }
     },
     {
       "os": "linux",
       "arch": "x86_64",
       "accelerators": [
         "cuda"
-      ]
+      ],
+      "setup": {
+        "python": "3.12",
+        "executable": "venv/bin/python",
+        "native_executable": "source/build/strata",
+        "steps": [
+          {
+            "label": "Install pinned Strata runtime and build dependencies",
+            "program": "{uv}",
+            "args": [
+              "pip",
+              "install",
+              "--python",
+              "{python}",
+              "-r",
+              "{source}/requirements.txt",
+              "-r",
+              "{source}/requirements-build.txt"
+            ]
+          },
+          {
+            "label": "Fetch pinned ggml source",
+            "program": "{python}",
+            "args": [
+              "-c",
+              "import setup; setup.get_llama_cpp()"
+            ]
+          },
+          {
+            "label": "Configure Strata for the host CUDA GPU",
+            "program": "{venv}/bin/cmake",
+            "args": [
+              "-S",
+              "{source}",
+              "-B",
+              "{source}/build",
+              "-G",
+              "Ninja",
+              "-DCMAKE_MAKE_PROGRAM={venv}/bin/ninja",
+              "-DCMAKE_BUILD_TYPE=Release",
+              "-DSTRATA_ENABLE_CUDA=ON",
+              "-DSTRATA_BUILD_TESTS=OFF",
+              "-DSTRATA_Q6K_EXPERTS=ON",
+              "-DSTRATA_MMQ_KQUANTS=ON",
+              "-DCMAKE_CUDA_ARCHITECTURES=native",
+              "-DSTRATA_GGML_DIR={source}/third_party/llama.cpp"
+            ]
+          },
+          {
+            "label": "Build Strata CUDA engine",
+            "program": "{venv}/bin/cmake",
+            "args": [
+              "--build",
+              "{source}/build",
+              "--target",
+              "strata",
+              "--parallel",
+              "2"
+            ]
+          }
+        ]
+      }
     }
   ],
   "kinds": [
     "chat"
   ],
   "install": {
-    "method": "external",
+    "method": "recipe",
     "requires_checkout": true,
     "source_revision": "9f7d977d220e9fdf2ec53cf2620cdadac1cfb24e",
     "assets": {
       "serve.py": "ef957f9b52686f6ccb88d577ded6c5511155f7c85d97e8b710b5618b65d1cbfc"
-    }
+    },
+    "repository": "https://github.com/ozabramov/strata.git"
   },
   "protocol": {
     "type": "openai-chat",
@@ -134,7 +225,7 @@
             }
           },
           {
-            "label": "Q2_0 \u00b7 SSD expert streaming",
+            "label": "Q2_0 · SSD expert streaming",
             "min_ram_gib": 16,
             "choices": {
               "quant": [

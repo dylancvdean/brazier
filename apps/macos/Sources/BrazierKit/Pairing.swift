@@ -3,6 +3,14 @@ import Foundation
 
 /// Picks the address another device can use to reach this Mac's pairing listener.
 public enum PairingNetwork {
+    public static var deviceName: String {
+        let raw = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        let clean = raw.components(separatedBy: .controlCharacters).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? "Brazier Mac" : String(clean.prefix(80))
+    }
+    public enum Route: String, CaseIterable, Sendable {
+        case automatic, lan, tailscale
+    }
     public struct Interface: Equatable, Sendable {
         public let name: String
         public let address: String
@@ -13,9 +21,14 @@ public enum PairingNetwork {
     public static let defaultPort = 7614
 
     /// A private LAN address on a physical interface first, then a Tailscale address.
-    public static func address(from interfaces: [Interface]) -> String? {
+    public static func address(from interfaces: [Interface], route: Route = .automatic) -> String? {
         let lan = interfaces.first { physical($0.name) && privateIPv4($0.address) }
-        return (lan ?? interfaces.first { tailscale($0.address) })?.address
+        let tailnet = interfaces.first { tailscale($0.address) }
+        switch route {
+        case .automatic: return (lan ?? tailnet)?.address
+        case .lan: return lan?.address
+        case .tailscale: return tailnet?.address
+        }
     }
 
     public static func origin(host: String, port: Int) -> URL? {
@@ -65,7 +78,14 @@ extension BrazierClient {
     /// certificate pin to put in an invitation. `fallbackPin` is the data-directory certificate
     /// the readiness file published, for listeners another app launched.
     public func openPairingAccess(fallbackPin: String?,
-                                  interfaces: [PairingNetwork.Interface] = PairingNetwork.interfaces()) async throws -> (origin: URL, pin: String?) {
+                                  interfaces: [PairingNetwork.Interface] = PairingNetwork.interfaces(),
+                                  route: PairingNetwork.Route = .automatic) async throws -> (origin: URL, pin: String?) {
+        guard let host = PairingNetwork.address(from: interfaces, route: route) else {
+            let message = route == .tailscale
+                ? "Connect this Mac to Tailscale before creating a Tailscale invitation. The other device must be on the same tailnet."
+                : "Connect this Mac to a local network or Tailscale so other devices can reach it."
+            throw BrazierError.response(message)
+        }
         let status: RemoteAccessStatus
         do {
             status = try await setRemoteAccess(true, port: PairingNetwork.defaultPort)
@@ -75,9 +95,8 @@ extension BrazierClient {
         guard status.listening, let port = status.port else {
             throw BrazierError.response("This Mac's daemon did not open its pairing listener.")
         }
-        guard let host = PairingNetwork.address(from: interfaces),
-              let origin = PairingNetwork.origin(host: host, port: port) else {
-            throw BrazierError.response("Connect this Mac to a local network or Tailscale so other devices can reach it.")
+        guard let origin = PairingNetwork.origin(host: host, port: port) else {
+            throw BrazierError.response("The pairing listener returned an invalid port.")
         }
         return (origin, status.tls_certificate_sha256 ?? fallbackPin)
     }

@@ -30,6 +30,8 @@
   <string>Brazier uses System Events to perform approved desktop actions.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Brazier captures your microphone during a Voice session.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Brazier uses your webcam to scan pairing QR codes.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>

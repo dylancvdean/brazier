@@ -35,6 +35,7 @@ import {
   verifyDaemonConnection
 } from '../../api'
 import { HostName } from './HostName'
+import { PairingScanner } from './PairingScanner'
 import { HostUsers } from './HostUsers'
 import { hostAccess, inviteAgentBlock, userNameFor, type HostAccess } from './hostUserRules'
 import {
@@ -90,7 +91,8 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
   const [notice, setNotice] = useState<string | null>(null)
   const [pairings, setPairings] = useState<DaemonPairingRequest[]>([])
   const [clients, setClients] = useState<DaemonApiClient[]>([])
-  const [pairingClientName, setPairingClientName] = useState('Brazier desktop')
+  const [pairingClientName, setPairingClientName] = useState('')
+  const [scanning, setScanning] = useState(false)
   const [pairingScopes, setPairingScopes] = useState<ClientScope[]>(['inference'])
   const [createdPairing, setCreatedPairing] = useState<PairingInvite | null>(null)
   const [pairingPreviewReachable, setPairingPreviewReachable] = useState(true)
@@ -457,18 +459,22 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
       return
     }
     event.preventDefault()
+    receiveInvite(invite)
+  }
+
+  function receiveInvite(invite: NonNullable<ReturnType<typeof parsePairingInvite>>): void {
     if (invite.version === 1 && invite.expiresAt <= Math.floor(Date.now() / 1_000)) {
       props.onError('This invite expired. Ask the host for a fresh invite.')
       return
     }
     setReview(null)
-    setDraft({
+    setDraft((draft) => ({
       ...draft, baseUrl: invite.origin ?? draft.baseUrl, pairingId: invite.pairingId, pairingCode: invite.code,
       pairingExpiresAt: invite.version === 1 ? invite.expiresAt : undefined,
       certificate: invite.version === 1 && invite.certificateSha256
         ? { origin: invite.origin, sha256: invite.certificateSha256 }
         : undefined
-    })
+    }))
   }
 
   async function cancelPairing(id: string): Promise<void> {
@@ -649,6 +655,19 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
         } else void save(event)
       }}>
         <div className="section-label">{draft.id ? 'Edit remote connection' : 'Add remote connection'}</div>
+        {scanning ? <PairingScanner
+          onCode={(code) => {
+            setScanning(false)
+            const invite = parsePairingInvite(code)
+            if (!invite) { props.onError('This QR code is not a valid Brazier pairing invitation.'); return }
+            props.onError(null)
+            receiveInvite(invite)
+            setNotice('Invitation scanned. Review it before pairing.')
+          }}
+          onError={(message) => { setScanning(false); props.onError(message) }}
+          onCancel={() => setScanning(false)}
+        /> : <button type="button" className="secondary-action" disabled={working != null}
+          onClick={() => { props.onError(null); setScanning(true) }}>Scan pairing QR code</button>}
         <div className="settings-grid">
           <label>
             <span>Name (optional)</span>
@@ -745,7 +764,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
                 </span>
               ) : null}
               <span>Daemon: {new URL(draft.baseUrl.trim()).origin}</span>
-              <span>Device name: {reviewed.pairing.client_name}</span>
+              <span>Device name: {reviewed.pairing.client_name || reviewed.deviceName || 'This computer'}</span>
               <span>Access: {reviewed.pairing.scopes.join(', ')}</span>
               <span>Expires in {Math.max(0, reviewed.pairing.expires_at - now)}s</span>
               {reviewed.warnings.map((warning) => (
@@ -875,14 +894,14 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
             ) : null}
           </label>
           <label>
-            <span>Client name</span>
+            <span>Client name (optional)</span>
             <input
-              required
               maxLength={80}
               value={pairingClientName}
               placeholder="Dylan's laptop"
               onChange={(event) => setPairingClientName(event.target.value)}
             />
+            <small>Leave blank to let the device choose its name when pairing.</small>
           </label>
           {showUsers ? (
             <label>
@@ -923,7 +942,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
             <button
               className="primary-action"
               type="submit"
-              disabled={!(originInput.trim() || localOrigin) || !pairingClientName.trim() || inviteScopes.length === 0 || working != null}
+              disabled={!(originInput.trim() || localOrigin) || inviteScopes.length === 0 || working != null}
             >
               {working === 'pair:create' ? <LoaderCircle className="spin" size={14} /> : <KeyRound size={14} />}
               Create pairing
@@ -979,7 +998,7 @@ export function ConnectionsSection(props: { onError: (message: string | null) =>
             {pendingPairings.map((pairing) => (
               <article className="runtime-card" key={pairing.id}>
                 <div className="runtime-card-info">
-                  <strong>{pairing.client_name}</strong>
+                  <strong>{pairing.client_name || 'Unnamed device'}</strong>
                   <span>{showUsers ? `For ${userNameFor(users, pairing.user_id)} · ` : ''}{pairing.scopes.join(', ')} · expires {new Date(pairing.expires_at * 1_000).toLocaleString()}</span>
                 </div>
                 <div className="library-card-actions">

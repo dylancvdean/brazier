@@ -8,13 +8,14 @@ import {
 } from 'node:fs'
 import { request as httpsRequest } from 'node:https'
 import { isIP } from 'node:net'
-import { networkInterfaces } from 'node:os'
+import { hostname, networkInterfaces } from 'node:os'
 import type { TLSSocket } from 'node:tls'
 import { dirname } from 'node:path'
 
 import { isCertificateSha256, normalizeShareableOrigin } from '../../../../packages/pairing/src/invite'
 import { certificateFetch, UNTRUSTED_CERTIFICATE } from '../agent/certificateFetch'
 import { isRendererDevelopmentOrigin } from './rendererTrust'
+import { hostDisplayName } from './hostName'
 
 export const LOCAL_CONNECTION_PROFILE_ID = 'local'
 export const MANAGEMENT_API_MAJOR = 1
@@ -103,6 +104,8 @@ export type PairingClaimInput = {
 }
 
 export type PairingPreview = {
+  /** This computer's automatic name, supplied by the desktop bridge. */
+  deviceName?: string
   pairing: {
     id: string
     client_name: string
@@ -697,6 +700,7 @@ type PairingRequestOptions = {
   fetch?: typeof fetch
   timeoutMs?: number
   expectedDaemonInstanceId?: string
+  clientName?: string
   /** The certificate the invite says the host serves; accepted besides a trusted one. */
   certificateSha256?: string
 }
@@ -731,7 +735,8 @@ async function requestPairing(
       response = await fetch_(`${address}/api/v1/auth/pairings/${encodeURIComponent(id)}/${action}`, {
         method: 'POST',
         headers: { accept: 'application/json', 'content-type': 'application/json' },
-        body: JSON.stringify({ code: pairingCode, expected_daemon_instance_id: options.expectedDaemonInstanceId }),
+        body: JSON.stringify({ code: pairingCode, expected_daemon_instance_id: options.expectedDaemonInstanceId,
+          ...(action === 'claim' && options.clientName ? { client_name: options.clientName } : {}) }),
         redirect: 'manual',
         signal: controller.signal
       })
@@ -1238,6 +1243,7 @@ export class ConnectionProfileManager {
       fetch: this.dependencies.fetch,
       timeoutMs: this.dependencies.handshakeTimeoutMs,
       expectedDaemonInstanceId: input.expectedDaemonInstanceId,
+      clientName: hostDisplayName(hostname()) ?? 'Brazier desktop',
       certificateSha256: input.certificateSha256
     })
     // Persist before the authenticated handshake: the server returns this key

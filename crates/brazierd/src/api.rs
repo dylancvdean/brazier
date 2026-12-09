@@ -1148,6 +1148,7 @@ async fn health(
 
 #[derive(Debug, Deserialize)]
 struct CreatePairingRequest {
+    #[serde(default)]
     client_name: String,
     scopes: Vec<crate::client_auth::ClientScope>,
     #[serde(default)]
@@ -1261,6 +1262,8 @@ async fn cancel_pairing_request(
 struct ClaimPairingRequest {
     code: String,
     expected_daemon_instance_id: Option<String>,
+    #[serde(default)]
+    client_name: Option<String>,
 }
 
 const PAIRING_ORIGIN_PROBE_ID: &str = "00000000-0000-0000-0000-000000000000";
@@ -1326,6 +1329,13 @@ async fn claim_pairing_request(
     Path(id): Path<String>,
     Json(request): Json<ClaimPairingRequest>,
 ) -> ApiResult<impl IntoResponse> {
+    if let Some(name) = request
+        .client_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+    {
+        crate::client_auth::valid_client_name(name).map_err(ApiError::bad_request)?;
+    }
     if let Some(expected) = request.expected_daemon_instance_id {
         let daemon = state
             .db
@@ -1340,7 +1350,7 @@ async fn claim_pairing_request(
     }
     let issued = state
         .db
-        .claim_pairing_request(&id, &request.code)
+        .claim_pairing_request_named(&id, &request.code, request.client_name.as_deref())
         .await
         .map_err(pairing_error)?;
     let user = user_or_not_found(&state, &issued.client.user_id).await?;
@@ -14980,6 +14990,44 @@ mod tests {
         ));
         assert!(voice_owner_is_active(&state.db, "owner").await);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn unnamed_pairing_accepts_a_device_name_without_consuming_invalid_claims() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+        let app = router(state);
+        let (status, created) = request_with_api_key(
+            &app,
+            "POST",
+            "/api/v1/auth/pairings",
+            json!({"scopes": ["inference"], "ttl_seconds": 60}),
+            "owner-key",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["pairing"]["client_name"], "");
+        let id = created["pairing"]["id"].as_str().unwrap();
+        let code = &created["code"];
+        let (status, preview) = json_request(
+            &app,
+            "POST",
+            &format!("/api/v1/auth/pairings/{id}/preview"),
+            json!({"code": code}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let identity = &preview["daemon"]["instance_id"];
+        let (status, _) = json_request(&app, "POST", &format!("/api/v1/auth/pairings/{id}/claim"),
+            json!({"code": code, "client_name": "x".repeat(81), "expected_daemon_instance_id": identity})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, issued) = json_request(&app, "POST", &format!("/api/v1/auth/pairings/{id}/claim"),
+            json!({"code": code, "client_name": "Studio Mac", "expected_daemon_instance_id": identity})).await;
+        assert_eq!(status, StatusCode::OK, "{issued}");
+        assert_eq!(issued["client"]["name"], "Studio Mac");
+        assert_eq!(issued["client"]["scopes"], json!(["inference"]));
+        assert_eq!(issued["client"]["user_id"], created["pairing"]["user_id"]);
     }
 
     #[tokio::test]

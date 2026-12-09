@@ -204,11 +204,12 @@ export async function request(fetch: Request, origin: string, path: string, init
   throw new DaemonError(body?.error?.message ?? `The host returned HTTP ${response.status}.`, response.status);
 }
 
-async function exchange(fetch: Request, input: InviteInput, action: 'preview' | 'claim', instanceId?: string): ReturnType<Request> {
+async function exchange(fetch: Request, input: InviteInput, action: 'preview' | 'claim', instanceId?: string, clientName?: string): ReturnType<Request> {
   try {
     return await request(fetch, input.origin, `/api/v1/auth/pairings/${encodeURIComponent(input.pairingId)}/${action}`, {
       method: 'POST',
-      body: JSON.stringify({ code: input.code, expected_daemon_instance_id: instanceId }),
+      body: JSON.stringify({ code: input.code, expected_daemon_instance_id: instanceId,
+        ...(action === 'claim' && clientName ? { client_name: clientName } : {}) }),
     });
   } catch (error) {
     if (error instanceof DaemonError && error.status === 400) {
@@ -224,7 +225,7 @@ async function exchange(fetch: Request, input: InviteInput, action: 'preview' | 
 export async function previewInvite(fetch: Request, input: InviteInput): Promise<Preview> {
   const data = await (await exchange(fetch, input, 'preview')).json() as Preview;
   if (!data?.daemon?.instance_id || !data.daemon.display_name || data.pairing?.id !== input.pairingId ||
-      !data.pairing.client_name || !scopesAreValid(data.pairing.scopes) || !Number.isSafeInteger(data.pairing.expires_at)) {
+      typeof data.pairing.client_name !== 'string' || !scopesAreValid(data.pairing.scopes) || !Number.isSafeInteger(data.pairing.expires_at)) {
     throw new DaemonError('The host returned an invalid pairing preview.');
   }
   if (data.pairing.expires_at <= Date.now() / 1000) throw new DaemonError('This invite expired. Ask for a fresh invite.');
@@ -255,10 +256,11 @@ function assertIdentity(actual: unknown, expected: string): void {
   }
 }
 
-export async function claimInvite(fetch: Request, input: InviteInput, preview: Preview): Promise<Credential> {
+export async function claimInvite(fetch: Request, input: InviteInput, preview: Preview, deviceName?: string): Promise<Credential> {
   if (preview.pairing.expires_at <= Date.now() / 1000) throw new DaemonError('This invite expired. Ask for a fresh invite.');
   await verifyPublicIdentity(fetch, input.origin, preview.daemon.instance_id);
-  const data = await (await exchange(fetch, input, 'claim', preview.daemon.instance_id)).json() as { api_key?: string };
+  const name = deviceName ? [...deviceName.replace(/\p{Cc}/gu, '').trim()].slice(0, 80).join('') : undefined;
+  const data = await (await exchange(fetch, input, 'claim', preview.daemon.instance_id, name)).json() as { api_key?: string };
   if (typeof data?.api_key !== 'string' || !data.api_key) {
     throw new DaemonError('The host did not return a credential. It may have used the invitation; ask for a fresh invite.');
   }

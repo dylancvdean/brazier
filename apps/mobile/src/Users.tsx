@@ -146,10 +146,10 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
       </View>;
     return <View style={{ gap: 10 }}>
       <Text style={styles.body}>Invite a device for {user.name}</Text>
-      <TextInput accessibilityLabel="Device name" style={styles.input} value={inviting.device} placeholder="Device name, such as Sam’s phone"
+      <TextInput accessibilityLabel="Device name (optional)" style={styles.input} value={inviting.device} placeholder="Device name (optional)"
         placeholderTextColor={palette.muted} keyboardAppearance={palette.dark ? 'dark' : 'light'} maxLength={60}
         onChangeText={(device) => setInviting({ ...inviting, device })} />
-      <Text style={styles.listMeta}>The device can chat and generate with {hostName}’s models as {user.name}.</Text>
+      <Text style={styles.listMeta}>Leave the name blank to use the device’s system name. The device can chat and generate with {hostName}’s models as {user.name}.</Text>
       {toggle('Agent and Computer Use', blocked || 'Run tasks that read and change files and run commands on the host.',
         inviting.agent && !blocked, !!blocked, (agent) => setInviting({ ...inviting, agent }))}
       {inviting.agent && !blocked && user.role === 'member' && warning
@@ -157,7 +157,7 @@ export function Users({ client, hostName, invite, onChanged, onClose }: {
       {toggle('Manage the host', 'Install and remove models and change the host’s shared settings.',
         inviting.management, false, (management) => setInviting({ ...inviting, management }))}
       <View style={styles.row}>
-        <Action label="Create invite" disabled={busy || !inviting.device.trim()} onPress={() => createInvite(user)} />
+        <Action label="Create invite" disabled={busy} onPress={() => createInvite(user)} />
         <Action label="Cancel" quiet onPress={() => setInviting(null)} />
       </View>
     </View>;

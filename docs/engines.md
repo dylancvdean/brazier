@@ -12,15 +12,17 @@ For your own standalone program, set `install.method` to `local-binary` and put 
 
 ## Rapid-MLX
 
-Use an Apple silicon Mac and a Rapid-MLX environment built from the revision in [the recipe](../engine-extensions/rapid-mlx/engine.json). Select **Rapid-MLX** in Runtimes and enter the absolute path to that environment's `bin/rapid-mlx`. Leave the local model fields empty to use the recipe catalog. Review the executable, launch arguments, environment, and host platform before confirming.
+On an Apple silicon Mac, select **Rapid-MLX** in **Manage → Runtimes → Extension engines** and click **Download and set up**. Brazier downloads the commit in [the bundled manifest](../engine-extensions/rapid-mlx/engine.json), creates a managed Python 3.12 environment with uv, and installs Rapid-MLX and its runtime dependencies. No executable or checkout path is needed. Git and uv must be installed on the inference host; a packaged Mac app also checks the Homebrew tool locations. Rapid-MLX dependencies follow the constraints at the pinned source revision.
 
 In Downloads, select **Rapid-MLX**, a model and its weights. Review the files and bytes before queueing. **Qwen4-35B-A3B** uses the pinned Rapid-MLX 4-bit MTP checkpoint. **Qwen3-0.6B** is a smaller choice for checking the installation. The upstream Qwen4 alias specifies 48 GB for its normal configuration and 32 GB for SSD offload. Use the 128 GB Mac for the Qwen4 qualification run. [Upstream model definitions](https://github.com/raullenchai/Rapid-MLX/blob/6a2578b6b7daa064c02051699fa9df634b3e9f32/rapid_mlx/aliases.json)
 
 ## Strata
 
-Use the checkout pinned in [the Strata recipe](../engine-extensions/strata/engine.json), its Python environment with upstream runtime dependencies, and its separately built native engine. Enter the Python interpreter as the executable, the checkout root, and the native Metal or CUDA binary. Paths refer to the machine running the daemon. Keep the tracked checkout clean and retain the executable at the reviewed path.
+Select **Strata** in Runtimes and click **Download and set up**. [The bundled manifest](../engine-extensions/strata/engine.json) supports Apple silicon macOS with Metal and Linux x86_64 with CUDA. Brazier downloads the pinned checkout, installs its pinned Python runtime and build dependencies into an isolated environment, and builds the native engine. macOS requires Command Line Tools and macOS 15 or later; Linux requires a C++ toolchain and an installed CUDA toolkit compatible with the host GPU. Both require Git and uv. Setup does not install system packages or download model weights.
 
 Select a Qwen3.8-Flash-Next quant in Downloads. The recipe includes both required shards. On first launch the packaged adapter prepares the tokenizer and native pack with the pinned checkout's `tools/iq_pack.py`. It starts Strata's HTTP server with the selected shards, a bounded expert cache and a loopback port. The Metal recipe requests expert streaming. Use cold-run read measurements to establish actual SSD use on the qualification host. [Upstream Mac setup](https://github.com/ozabramov/strata/blob/9f7d977d220e9fdf2ec53cf2620cdadac1cfb24e/docs/MAC.md)
+
+Managed setup keeps source, environment, native artifacts and `setup.log` under `engines/managed/<engine-id>/<manifest-digest>/` in the daemon data directory. Installation publishes the registration only after setup succeeds and verifies the source revision and executable digests. An interrupted setup retries from a clean directory; a completed setup can be reused without downloading again. Removal deletes the managed environment and leaves model weights in the library. These are bundled, ready-to-install manifests; Strata compiles its native engine on the host.
 
 ## Authoring and testing
 
@@ -38,7 +40,9 @@ brazierd engine run engine-extensions/rapid-mlx \
   --prompt 'Say hello.'
 ```
 
-The management API accepts the same manifest as the CLI. Send `{manifest, executable, models}` to `POST /api/v1/engines/install-plan`. For recipes with a checkout or native binary, include `engine_dir` and `native_executable`. For a custom text adapter, supply the file contents in `assets` and declare its SHA-256 in `manifest.install.assets`. Confirm with `{request, plan_hash}` at `POST /api/v1/engines/install`. The server recalculates the plan. Engine settings are available at `GET/PUT /api/v1/engines/{id}/settings`.
+The management API accepts the same manifest as the CLI. Send `{manifest, models: []}` for a managed `recipe`, or `{manifest, executable, models}` for an external or local-binary install, to `POST /api/v1/engines/install-plan`. External recipes with a checkout or native binary also need `engine_dir` and `native_executable`. For a custom text adapter, supply the file contents in `assets` and declare its SHA-256 in `manifest.install.assets`. The returned plan includes normalized host paths and the exact setup commands. Confirm with `{request: plan.package.request, plan_hash: plan.plan_hash}` at `POST /api/v1/engines/install`. The server recalculates the plan before setup. Engine settings are available at `GET/PUT /api/v1/engines/{id}/settings`.
+
+For a managed recipe, set `install.method` to `recipe`, `install.repository` to an HTTPS Git URL, and `install.source_revision` to an immutable commit. Each platform provides `setup` with a `python` version, an `executable` path relative to the installation root, an optional `native_executable` path, and `steps` with `label`, `program` and `args`. Setup creates `source/` and `venv/` automatically, then runs steps from the checkout. Templates support `{source}`, `{venv}`, `{python}` and `{uv}`; commands use separate arguments. `external` and `local-binary` manifests retain the manual review and confirmation flow.
 
 Upgrades use a fresh install plan. Unload the engine, then post the confirmation with an installed `model_ref` to `/api/v1/engines/{id}/upgrade`. A candidate must answer a smoke chat before the registration switches. Keep both external environments available for rollback. Removal unregisters the engine and leaves verified weights in the library.
 
@@ -47,11 +51,11 @@ For an end-to-end run, use an isolated data directory with sufficient disk space
 ```sh
 python3 qualification/engines/chat.py \
   --daemon target/debug/brazierd --data-dir /path/to/test-data \
-  --package engine-extensions/rapid-mlx --executable /path/to/venv/bin/rapid-mlx \
+  --package engine-extensions/rapid-mlx \
   --catalog-model qwen4-35b-a3b --quant 4bit
 ```
 
-For Strata, use `--package engine-extensions/strata --catalog-model qwen38-flash-next --quant q2-0`. Pass the checkout's Python interpreter with `--executable`, its root with `--checkout`, and the native binary with `--native`. The runner checks queued download, discovery, token streaming, unload, daemon restart and artifact reuse. It emits the model revision and executable digest with the result. Hardware-specific expert reads and Qwen execution-path measurements require separate evidence.
+For Strata, use `--package engine-extensions/strata --catalog-model qwen38-flash-next --quant q2-0`. The runner installs the managed engine before checking queued download, discovery, token streaming, unload, daemon restart and artifact reuse. It emits the model revision and executable digest with the result. External fixture manifests still accept `--executable`, `--checkout` and `--native`. Hardware-specific expert reads and Qwen execution-path measurements require separate evidence.
 
 ## Embeddings
 

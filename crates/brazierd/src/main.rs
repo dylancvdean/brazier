@@ -88,7 +88,7 @@ enum EngineCommand {
     Run {
         directory: PathBuf,
         #[arg(long)]
-        executable: PathBuf,
+        executable: Option<PathBuf>,
         #[arg(long)]
         engine_dir: Option<PathBuf>,
         #[arg(long)]
@@ -129,7 +129,10 @@ fn engine_command(action: EngineCommand) -> anyhow::Result<()> {
     let data = tempfile::tempdir()?;
     let request = InstallRequest {
         manifest,
-        executable: std::path::absolute(executable)?,
+        executable: executable
+            .map(std::path::absolute)
+            .transpose()?
+            .unwrap_or_default(),
         native_executable: native_executable.map(std::path::absolute).transpose()?,
         assets: Default::default(),
         engine_dir: engine_dir.map(std::path::absolute).transpose()?,

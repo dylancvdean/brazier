@@ -66,7 +66,7 @@ def run(args):
     selection = {"model": args.catalog_model, "choices": {"quant": [args.quant]}}
     data_dir = args.data_dir.absolute()
     data_dir.mkdir(parents=True, exist_ok=True)
-    registration = {"manifest": manifest, "executable": str(args.executable.absolute()), "models": [],
+    registration = {"manifest": manifest, "executable": str(args.executable.absolute()) if args.executable else "", "models": [],
                     "engine_dir": str(args.checkout.absolute()) if args.checkout else None,
                     "native_executable": str(args.native.absolute()) if args.native else None}
     with daemon(args.daemon, data_dir) as host:
@@ -75,7 +75,7 @@ def run(args):
         plan = call(host, "/api/v1/engines/install-plan", registration)
         if packages:
             package = packages[0]
-            if package != plan["package"]:
+            if package["request"] != plan["package"]["request"]:
                 raise RuntimeError("qualification data directory contains a different package or executable")
         else:
             package = call(host, "/api/v1/engines/install", {"request": registration, "plan_hash": plan["plan_hash"]})
@@ -118,8 +118,9 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("daemon", "data-dir", "package", "executable"):
+    for name in ("daemon", "data-dir", "package"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--executable", type=Path)
     parser.add_argument("--catalog-model", required=True)
     parser.add_argument("--quant", required=True)
     parser.add_argument("--checkout", type=Path)

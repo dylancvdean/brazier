@@ -175,7 +175,7 @@ fn normalized_scopes(scopes: &[ClientScope]) -> anyhow::Result<Vec<ClientScope>>
     Ok(scopes)
 }
 
-fn valid_client_name(name: &str) -> anyhow::Result<String> {
+pub fn valid_client_name(name: &str) -> anyhow::Result<String> {
     let name = name.trim();
     anyhow::ensure!(!name.is_empty(), "client name must not be empty");
     anyhow::ensure!(name.chars().count() <= 80, "client name is too long");
@@ -318,7 +318,11 @@ impl Database {
             self.get_user(user_id).await?.is_some(),
             crate::users::UserNotFound
         );
-        let client_name = valid_client_name(client_name)?;
+        let client_name = if client_name.trim().is_empty() {
+            String::new()
+        } else {
+            valid_client_name(client_name)?
+        };
         let scopes = normalized_scopes(scopes)?;
         let ttl_seconds = ttl_seconds.clamp(1, MAX_PAIRING_TTL_SECONDS);
         let id = Uuid::new_v4().to_string();
@@ -385,7 +389,22 @@ impl Database {
         id: &str,
         code: &str,
     ) -> anyhow::Result<IssuedClientCredential> {
-        self.exchange_pairing_request(id, code, true)
+        self.claim_pairing_request_named(id, code, None).await
+    }
+
+    /// An unnamed invitation takes the receiving device's system name without changing the
+    /// invite's owner, scopes, expiry or single-use behavior.
+    pub async fn claim_pairing_request_named(
+        &self,
+        id: &str,
+        code: &str,
+        client_name: Option<&str>,
+    ) -> anyhow::Result<IssuedClientCredential> {
+        let client_name = client_name
+            .filter(|name| !name.trim().is_empty())
+            .map(valid_client_name)
+            .transpose()?;
+        self.exchange_pairing_request(id, code, true, client_name.as_deref())
             .await?
             .1
             .context("claim did not issue a credential")
@@ -396,7 +415,10 @@ impl Database {
         id: &str,
         code: &str,
     ) -> anyhow::Result<PairingRequest> {
-        Ok(self.exchange_pairing_request(id, code, false).await?.0)
+        Ok(self
+            .exchange_pairing_request(id, code, false, None)
+            .await?
+            .0)
     }
 
     async fn exchange_pairing_request(
@@ -404,6 +426,7 @@ impl Database {
         id: &str,
         code: &str,
         claim: bool,
+        client_name: Option<&str>,
     ) -> anyhow::Result<(PairingRequest, Option<IssuedClientCredential>)> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query_as::<_, PairingRow>(
@@ -438,13 +461,20 @@ impl Database {
             tx.commit().await?;
             return Ok((request, None));
         }
+        // Older clients may omit a name when claiming an unnamed invitation.
+        let client_name = if row.client_name.is_empty() {
+            client_name.unwrap_or("Brazier device")
+        } else {
+            &row.client_name
+        };
 
         let claimed = sqlx::query(
             r#"UPDATE api_pairing_requests
-               SET consumed_at = datetime('now')
+               SET consumed_at = datetime('now'), client_name = ?
                WHERE id = ? AND consumed_at IS NULL AND expires_at > ?
                      AND attempts < max_attempts"#,
         )
+        .bind(client_name)
         .bind(id)
         .bind(now as i64)
         .execute(&mut *tx)
@@ -460,7 +490,7 @@ impl Database {
         )
         .bind(&client_id)
         .bind(&row.user_id)
-        .bind(&row.client_name)
+        .bind(client_name)
         .bind(digest(&api_key))
         .bind(&row.scopes_json)
         .fetch_one(&mut *tx)
@@ -580,6 +610,75 @@ mod tests {
             .await
             .unwrap();
         (dir, db)
+    }
+
+    #[tokio::test]
+    async fn unnamed_invites_take_the_receiving_device_name_without_changing_grants() {
+        let (_dir, db) = database().await;
+        let created = db
+            .create_pairing_request("  ", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let preview = db
+            .preview_pairing_request(&created.request.id, &created.code)
+            .await
+            .unwrap();
+        assert!(preview.client_name.is_empty());
+        let issued = db
+            .claim_pairing_request_named(&created.request.id, &created.code, Some(" Studio Mac "))
+            .await
+            .unwrap();
+        assert_eq!(issued.client.name, "Studio Mac");
+        assert_eq!(issued.client.scopes, vec![ClientScope::Inference]);
+        assert_eq!(issued.client.user_id, preview.user_id);
+        assert_eq!(
+            db.pairing_request(&created.request.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .client_name,
+            "Studio Mac"
+        );
+        assert!(
+            db.claim_pairing_request_named(&created.request.id, &created.code, Some("Other"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_device_name_does_not_consume_invite_and_named_invites_keep_their_label() {
+        let (_dir, db) = database().await;
+        let unnamed = db
+            .create_pairing_request("", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        for name in ["x".repeat(81), "bad\nname".into()] {
+            assert!(
+                db.claim_pairing_request_named(&unnamed.request.id, &unnamed.code, Some(&name))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            db.preview_pairing_request(&unnamed.request.id, &unnamed.code)
+                .await
+                .is_ok()
+        );
+        let legacy = db
+            .claim_pairing_request(&unnamed.request.id, &unnamed.code)
+            .await
+            .unwrap();
+        assert_eq!(legacy.client.name, "Brazier device");
+        let named = db
+            .create_pairing_request("Work laptop", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let issued = db
+            .claim_pairing_request_named(&named.request.id, &named.code, Some("OS device name"))
+            .await
+            .unwrap();
+        assert_eq!(issued.client.name, "Work laptop");
     }
 
     #[tokio::test]

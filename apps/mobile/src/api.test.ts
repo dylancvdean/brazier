@@ -11,6 +11,22 @@ const probeUrl = origin + '/api/v1/auth/pairings/00000000-0000-0000-0000-0000000
 const until = Math.floor(Date.now() / 1000) + 300;
 const credential = { origin, instanceId: 'known-host', apiKey: 'paired-key' };
 
+test('an unnamed invitation accepts the receiving phone’s system name at claim time', async () => {
+  const bodies: unknown[] = [];
+  const fetch: Parameters<typeof claimInvite>[0] = async (url, init) => {
+    if (url === probeUrl) return Response.json({ instance_id: credential.instanceId });
+    bodies.push(JSON.parse(init.body!));
+    return url.endsWith('/preview') ? Response.json({
+      daemon: { instance_id: credential.instanceId, display_name: 'Host' },
+      pairing: { id: 'invite', client_name: '', scopes: ['inference'], expires_at: until },
+    }) : Response.json({ api_key: credential.apiKey });
+  };
+  const input = { origin, pairingId: 'invite', code: 'code' };
+  const preview = await previewInvite(fetch, input);
+  await claimInvite(fetch, input, preview, ' Dylan’s iPhone ');
+  assert.deepEqual(bodies.at(-1), { code: 'code', expected_daemon_instance_id: credential.instanceId, client_name: 'Dylan’s iPhone' });
+});
+
 test('previews both shared invite formats before claiming against the reviewed identity', async () => {
   const payload = encodePairingInvite({
     version: 1, origin, pairingId: 'invite', code: 'code', hostName: 'Host',

@@ -200,7 +200,7 @@ fn resolve_command_program(program: &str, context: &CommandArgsContext<'_>) -> S
 
 /// Find a host build tool. macOS GUI apps do not source a login shell, so they
 /// commonly miss Homebrew's prefix even though `cmake` works in Terminal.
-fn command_path(program: &str) -> Option<PathBuf> {
+pub(crate) fn command_path(program: &str) -> Option<PathBuf> {
     let program_path = Path::new(program);
     if program_path.is_file() {
         return Some(program_path.to_path_buf());

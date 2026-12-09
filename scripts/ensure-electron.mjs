@@ -198,10 +198,13 @@ function nameDarwinBundle(electronRoot) {
   } catch {
     return
   }
-  for (const key of ['CFBundleName', 'CFBundleDisplayName']) {
-    const set = spawnSync('/usr/libexec/PlistBuddy', ['-c', `Set :${key} Brazier`, plist])
+  for (const [key, value] of [
+    ['CFBundleName', 'Brazier'], ['CFBundleDisplayName', 'Brazier'],
+    ['NSCameraUsageDescription', 'Brazier uses your webcam to scan pairing QR codes.']
+  ]) {
+    const set = spawnSync('/usr/libexec/PlistBuddy', ['-c', `Set :${key} ${value}`, plist])
     if (set.status !== 0) {
-      spawnSync('/usr/libexec/PlistBuddy', ['-c', `Add :${key} string Brazier`, plist])
+      spawnSync('/usr/libexec/PlistBuddy', ['-c', `Add :${key} string ${value}`, plist])
     }
   }
 }
@@ -221,6 +224,7 @@ async function main() {
 
   console.log(`[ensure-electron] repairing incomplete Electron ${version} install…`)
   await downloadAndExtract(electronRoot, version)
+  nameDarwinBundle(electronRoot)
 
   const binary = join(electronRoot, 'dist', platformBinaryName())
   if (!existsSync(binary)) {

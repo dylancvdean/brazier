@@ -1,5 +1,6 @@
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { fetch } from 'expo/fetch';
+import * as Device from 'expo-device';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { BackHandler, Platform, ScrollView, Text, TextInput, View } from 'react-native';
 import { parsePairingInvite } from '../../../packages/pairing/src/invite.ts';
@@ -15,6 +16,7 @@ import { Action, Busy, dragDismiss, ErrorText, errorText, useStyles } from './ui
 
 const androidEmulator = __DEV__ && Platform.OS === 'android';
 const emptyInvite = { origin: '', pairingId: '', code: '' };
+const deviceName = Device.deviceName || Device.modelName || (Platform.OS === 'ios' ? 'iPhone' : 'Android device');
 
 function inviteCertificate(invite: object): { certificateSha256?: string } {
   return 'certificateSha256' in invite && typeof invite.certificateSha256 === 'string'
@@ -107,7 +109,7 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
     setBusy('Pairing…');
     setError('');
     try {
-      const issued = await claimInvite(fetch, review.input, review.preview);
+      const issued = await claimInvite(fetch, review.input, review.preview, deviceName);
       try {
         await onPaired(issued, review.preview.daemon.display_name, review.preview.user);
       } catch {
@@ -135,7 +137,7 @@ export function Pairing({ onPaired, onCancel, header, footer }: {
       <View style={styles.card}>
         {([
           ['Host', review.preview.daemon.display_name], ['Address', review.input.origin],
-          ['This device', review.preview.pairing.client_name], ['Access', describeScopes(review.preview.pairing.scopes)],
+          ['This device', review.preview.pairing.client_name || deviceName], ['Access', describeScopes(review.preview.pairing.scopes)],
         ] as const).map(([label, value]) => <View key={label} accessible>
           <Text style={styles.label}>{label}</Text>
           <Text style={styles.body}>{value}</Text>

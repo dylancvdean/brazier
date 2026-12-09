@@ -31,8 +31,11 @@ public struct BrazierClient: Sendable {
     }
 
     @discardableResult
-    public func data(_ path: String, method: String = "GET", body: JSONValue? = nil) async throws -> Data {
-        let (data, response) = try await session.data(for: urlRequest(path, method: method, body: body))
+    public func data(_ path: String, method: String = "GET", body: JSONValue? = nil,
+                     timeout: TimeInterval? = nil) async throws -> Data {
+        var request = try urlRequest(path, method: method, body: body)
+        if let timeout { request.timeoutInterval = timeout }
+        let (data, response) = try await session.data(for: request)
         try check(response, data)
         return data
     }
@@ -604,7 +607,8 @@ public struct BrazierClient: Sendable {
     public func claim(_ invite: PairingInvite, expectedIdentity: String) async throws -> String {
         struct Claim: Decodable { let api_key: String }
         let result: Claim = try await request("/api/v1/auth/pairings/\(invite.pairingId)/claim", method: "POST", body: .object([
-            "code": .string(invite.code), "expected_daemon_instance_id": .string(expectedIdentity)
+            "code": .string(invite.code), "expected_daemon_instance_id": .string(expectedIdentity),
+            "client_name": .string(PairingNetwork.deviceName)
         ]))
         guard !result.api_key.isEmpty else { throw BrazierError.response("The host did not provide a pairing credential.") }
         return result.api_key
