@@ -9,6 +9,7 @@ struct ChatView: View {
     @State private var importing = false
     @State private var choosingModel = false
     @State private var choosingTools = false
+    @State private var tuning = false
     @State private var hovering: String?
     @FocusState private var composerFocused: Bool
 
@@ -293,6 +294,11 @@ struct ChatView: View {
                     }
                     .frame(maxWidth: 280)
                     .disabled(store.busy)
+                }
+                if let client = store.client {
+                    Button { tuning.toggle() } label: { Image(systemName: "slider.horizontal.3") }
+                        .help("Generation settings")
+                        .popover(isPresented: $tuning) { InferencePopover(store: store, client: client) }
                 }
                 Spacer()
                 Button {

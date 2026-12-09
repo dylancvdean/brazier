@@ -72,7 +72,10 @@ struct BrazierApp: App {
                           showingConnections: $showingConnections, showingDownloads: $showingDownloads)
                 .frame(minWidth: 820, minHeight: 560)
                 .background(WorkspaceWindowReader(workspace: delegate.workspaceWindow))
-                .onAppear { if !finishedWelcome { showingWelcome = true } }
+                .onAppear {
+                    UpdaterHolder.updater = updater?.updater
+                    if !finishedWelcome { showingWelcome = true }
+                }
         }
         .defaultSize(width: 1080, height: 720)
         .commands {

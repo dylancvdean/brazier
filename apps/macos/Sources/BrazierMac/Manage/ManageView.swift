@@ -1,13 +1,14 @@
 import AppKit
 import BrazierKit
 import SwiftUI
+import Sparkle
 
 enum ManageSection: String, CaseIterable, Identifiable {
     case library = "Model Library", recommended = "Recommended", discover = "Download Models",
          runtimes = "Runtimes", engine = "Engine Settings",
-         modes = "Workspace Modes", chat = "Chat Memory", websearch = "Web Search", knowledge = "Knowledge", mcp = "MCP Servers",
+         modes = "Workspace Modes", chat = "Chat", agent = "Agent", computer = "Computer Use", generate = "Generate", voice = "Voice", websearch = "Web Search", knowledge = "Knowledge", mcp = "MCP Servers", server = "OpenAI Server",
          remote = "Remote Servers", pairing = "Pairing", users = "Users & Devices",
-         connections = "Connections", support = "Support"
+         connections = "Connections", customization = "Customization", support = "Support"
 
     var id: Self { self }
 
@@ -19,8 +20,14 @@ enum ManageSection: String, CaseIterable, Identifiable {
         case .runtimes: "shippingbox"
         case .engine: "gearshape.2"
         case .modes: "square.grid.2x2"
-        case .chat: "brain"
+        case .chat: "bubble.left.and.text.bubble.right"
+        case .agent: "cpu"
+        case .computer: "desktopcomputer"
+        case .generate: "sparkles"
+        case .voice: "waveform"
+        case .customization: "paintpalette"
         case .support: "lifepreserver"
+        case .server: "key"
         case .websearch: "globe"
         case .knowledge: "book.closed"
         case .mcp: "puzzlepiece.extension"
@@ -33,11 +40,15 @@ enum ManageSection: String, CaseIterable, Identifiable {
 
     static let groups: [(String, [ManageSection])] = [
         ("Models & Engine", [.library, .recommended, .discover, .runtimes, .engine]),
-        ("Workspace", [.modes, .chat]),
-        ("Integrations & API", [.websearch, .knowledge, .mcp, .remote]),
+        ("Workspace Modes", [.modes, .chat, .agent, .computer, .generate, .voice]),
+        ("Integrations & API", [.websearch, .knowledge, .mcp, .remote, .server]),
         ("Access", [.pairing, .users, .connections]),
-        ("App", [.support])
+        ("App", [.customization, .support])
     ]
+}
+
+@MainActor enum UpdaterHolder {
+    static var updater: SPUUpdater?
 }
 
 struct ManageView: View {
@@ -104,7 +115,13 @@ struct ManageView: View {
         case .engine: EngineSettingsSection(store: store, client: client)
         case .modes: WorkspaceModesSection(store: store, client: client)
         case .chat: ChatMemorySection(store: store, client: client)
+        case .agent: AgentSettingsSection(client: client)
+        case .computer: ComputerSettingsSection(client: client)
+        case .generate: GenerateSettingsSection(client: client)
+        case .voice: VoiceSettingsSection(client: client)
+        case .customization: CustomizationSection(updater: UpdaterHolder.updater)
         case .support: SupportSection(store: store)
+        case .server: ServerSection(store: store)
         case .websearch: WebSearchSection(client: client)
         case .knowledge: KnowledgeSection(client: client)
         case .mcp: MCPSection(client: client)

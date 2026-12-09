@@ -1,0 +1,139 @@
+import BrazierKit
+import SwiftUI
+
+/// Sampling, context and reasoning defaults the host applies to every reply.
+struct InferencePopover: View {
+    let store: AppStore
+    let client: BrazierClient
+    @State private var settings: JSONValue = .object([:])
+    @State private var loaded = false
+    @State private var issue: String?
+    @State private var maxTokens = ""
+    @State private var toolRounds = ""
+
+    private struct Preset { let name: String; let temperature: Double; let topP: Double }
+    private static let presets = [
+        Preset(name: "Coding", temperature: 0.15, topP: 0.9),
+        Preset(name: "Balanced", temperature: 0.7, topP: 0.95),
+        Preset(name: "Creative", temperature: 1.0, topP: 0.98),
+        Preset(name: "Greedy", temperature: 0, topP: 1)
+    ]
+
+    private var capabilities: Model.Capabilities? { store.models.first { $0.id == store.model }?.capabilities }
+    private var temperature: Double { number("temperature") ?? 0.7 }
+    private var topP: Double { number("top_p") ?? 0.95 }
+    private var contextSize: Int { Int(number("context_size") ?? 8192) }
+
+    private var contextOptions: [Int] {
+        var options = [2048, 4096, 8192, 16384, 32768, 65536, 131072]
+        if let limit = capabilities?.max_context_length {
+            options = options.filter { $0 <= limit }
+            if !options.contains(limit) { options.append(limit) }
+        }
+        if !options.contains(contextSize) { options.append(contextSize) }
+        return options.sorted()
+    }
+
+    private var preset: String {
+        Self.presets.first { abs($0.temperature - temperature) < 0.005 && abs($0.topP - topP) < 0.005 }?.name ?? "Custom"
+    }
+
+    private var reasoningMode: String {
+        if settings["enable_reasoning"]?.bool == false { return "off" }
+        return number("reasoning_budget_tokens") != nil ? "budget" : "on"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Generation").font(.headline)
+            if !loaded {
+                if let issue { Text(issue).foregroundStyle(.orange) } else { ProgressView().controlSize(.small) }
+            } else {
+                Form {
+                    Picker("Context length", selection: Binding(get: { contextSize }, set: { save("context_size", .number(Double($0))) })) {
+                        ForEach(contextOptions, id: \.self) { Text($0.formatted()).tag($0) }
+                    }
+                    Picker("Sampling", selection: Binding(get: { preset }, set: { name in
+                        guard let chosen = Self.presets.first(where: { $0.name == name }) else { return }
+                        save(["temperature": .number(chosen.temperature), "top_p": .number(chosen.topP)])
+                    })) {
+                        ForEach(Self.presets, id: \.name) { Text($0.name).tag($0.name) }
+                        if preset == "Custom" { Text("Custom").tag("Custom") }
+                    }
+                    slider("Temperature", value: temperature, range: 0...2, key: "temperature")
+                    slider("Top P", value: topP, range: 0...1, key: "top_p")
+                    TextField("Max tokens", text: $maxTokens, prompt: Text("No limit"))
+                        .onSubmit { save("max_tokens", Int(maxTokens).map { .number(Double($0)) } ?? .null) }
+                    if capabilities?.canReason == true {
+                        Picker("Reasoning", selection: Binding(get: { reasoningMode }, set: setReasoning)) {
+                            Text("Off").tag("off")
+                            Text("On").tag("on")
+                            Text("Budget").tag("budget")
+                        }
+                        if reasoningMode == "budget" {
+                            Stepper(value: Binding(get: { Int(number("reasoning_budget_tokens") ?? 1024) },
+                                                   set: { save("reasoning_budget_tokens", .number(Double($0))) }),
+                                    in: 128...32768, step: 128) {
+                                LabeledContent("Thinking budget", value: "\(Int(number("reasoning_budget_tokens") ?? 1024)) tokens")
+                            }
+                        }
+                    }
+                    TextField("Tool round limit", text: $toolRounds, prompt: Text("No limit"))
+                        .onSubmit { save("max_tool_rounds", Int(toolRounds).map { .number(Double($0)) } ?? .null) }
+                    Toggle("Drop earlier reasoning from new requests",
+                           isOn: Binding(get: { settings["drop_reasoning_between_turns"]?.bool ?? false },
+                                         set: { save("drop_reasoning_between_turns", .bool($0)) }))
+                }
+                .formStyle(.columns)
+                Text("Applies to every reply on \(store.profile.name).").font(.caption).foregroundStyle(.secondary)
+                if let issue { Label(issue, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange) }
+            }
+        }
+        .padding(14).frame(width: 340)
+        .task {
+            do {
+                settings = try await client.runtimeSettings()
+                maxTokens = number("max_tokens").map { String(Int($0)) } ?? ""
+                toolRounds = number("max_tool_rounds").map { String(Int($0)) } ?? ""
+                loaded = true
+            } catch { issue = error.localizedDescription }
+        }
+    }
+
+    private func slider(_ label: String, value: Double, range: ClosedRange<Double>, key: String) -> some View {
+        LabeledContent(label) {
+            HStack {
+                Slider(value: Binding(get: { value }, set: { settings = settings.setting(key, .number(($0 * 100).rounded() / 100)) }),
+                       in: range) { editing in
+                    if !editing, let value = settings[key] { save(key, value) }
+                }
+                Text(value.formatted(.number.precision(.fractionLength(2)))).monospacedDigit().frame(width: 36)
+            }
+        }
+    }
+
+    private func setReasoning(_ mode: String) {
+        switch mode {
+        case "off": save(["enable_reasoning": .bool(false), "reasoning_budget_tokens": .null])
+        case "budget": save(["enable_reasoning": .bool(true),
+                             "reasoning_budget_tokens": .number(number("reasoning_budget_tokens") ?? 1024)])
+        default: save(["enable_reasoning": .bool(true), "reasoning_budget_tokens": .null])
+        }
+    }
+
+    private func number(_ key: String) -> Double? {
+        if case .number(let value)? = settings[key] { return value }
+        return nil
+    }
+
+    private func save(_ key: String, _ value: JSONValue) { save([key: value]) }
+
+    private func save(_ patch: [String: JSONValue]) {
+        for (key, value) in patch { settings = settings.setting(key, value) }
+        issue = nil
+        Task {
+            do { settings = try await client.saveRuntimeSettings(.object(patch)) }
+            catch { issue = error.localizedDescription }
+        }
+    }
+}

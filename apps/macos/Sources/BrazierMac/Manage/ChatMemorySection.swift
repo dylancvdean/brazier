@@ -13,6 +13,7 @@ struct ChatMemorySection: View {
     @State private var editing: Memory?
     @State private var editText = ""
     @State private var deleting: Memory?
+    @State private var defaults = RuntimeSettingsModel()
 
     private var visible: [Memory] {
         let needle = filter.trimmingCharacters(in: .whitespaces)
@@ -24,7 +25,14 @@ struct ChatMemorySection: View {
     var body: some View {
         Form {
             Section {
-                SectionHeader(title: "Chat Memory", summary: "What the chat model remembers between conversations. Incognito chats never read or write memory.")
+                SectionHeader(title: "Chat Memory", summary: "The default chat model, and what the model remembers between conversations. Incognito chats never read or write memory.")
+            }
+            Section("Default Model") {
+                DefaultModelPicker(label: "Chat and agent model", key: "default_chat_model", kind: .text, model: defaults) { key, value in
+                    defaults.settings = defaults.settings.setting(key, value)
+                    activity { defaults.settings = try await client.saveRuntimeSettings(.object([key: value])) }
+                }
+                Text("Used when no model is selected. It loads on the first message.").font(.caption).foregroundStyle(.secondary)
             }
             Section("Recall") {
                 Toggle("Remember across conversations", isOn: Binding(get: { preference.enabled }, set: { value in
@@ -106,6 +114,7 @@ struct ChatMemorySection: View {
     }
 
     private func load() async {
+        try? await defaults.load(client)
         do {
             preference = try await client.memoryPreference()
             loaded = true

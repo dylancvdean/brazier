@@ -47,16 +47,37 @@ final class LocalDaemon {
                 ?? Bundle.main.url(forAuxiliaryExecutable: "brazierd")
             else { throw BrazierError.response("The brazierd executable is missing from this application.") }
             process.executableURL = executable
-            process.arguments = ["--desktop", "--data-dir", directory.path]
+            var settings = ServerSettings.load()
+            process.arguments = ["--desktop", "--data-dir", directory.path] + settings.daemonArguments
+            var keyInput: Pipe?
             var environment = ProcessInfo.processInfo.environment
             if environment["BRAZIER_CHROMIUM_PATH"] == nil {
                 environment["BRAZIER_CHROMIUM_PATH"] = DesktopAuthority.chromiumExecutable()
             }
             process.environment = environment
-            process.standardInput = FileHandle.nullDevice
+            if settings.requiresKey {
+                // The app's own connection needs a credential too, so mint one that stays
+                // stable across restarts when nothing has been named yet.
+                if settings.keys.isEmpty {
+                    let key = ServerSettings.Key(id: UUID().uuidString, name: "Auto-generated", createdAt: .now)
+                    try ServerKeychain.store(ServerKeychain.generate(), for: key.id)
+                    settings.keys = [key]
+                    settings.save()
+                }
+                keyInput = Pipe()
+            }
+            if let keyInput { process.standardInput = keyInput } else { process.standardInput = FileHandle.nullDevice }
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.standardError
+            let credentials = try settings.requiresKey ? settings.keys.compactMap { try ServerKeychain.value(for: $0.id) } : []
+            if settings.requiresKey && credentials.isEmpty {
+                throw BrazierError.response("The server API keys are missing from Keychain. Create a new key in Manage → OpenAI Server.")
+            }
             try process.run()
+            if let keyInput {
+                try keyInput.fileHandleForWriting.write(contentsOf: Data((credentials.joined(separator: "\n") + "\n").utf8))
+                try keyInput.fileHandleForWriting.close()
+            }
             owned = process
         }
         let clock = ContinuousClock()
@@ -107,6 +128,24 @@ final class LocalDaemon {
         guard info.boot_id == ready.boot_id else { return nil }
         certificateSha256 = ready.tls_certificate_sha256
         return client
+    }
+
+    /// Whether this app started the running host and so may restart it.
+    var ownsHost: Bool { owned?.isRunning == true }
+
+    /// Relaunches the host this app owns so new listener settings apply.
+    func restart() async throws -> BrazierClient {
+        guard let process = owned, process.isRunning else {
+            throw BrazierError.response("Another Brazier app started this host. Quit it, then reopen Brazier Native to change server settings.")
+        }
+        pending?.cancel()
+        process.terminate()
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(15))
+        while process.isRunning, clock.now < deadline { try await Task.sleep(for: .milliseconds(100)) }
+        if process.isRunning { throw BrazierError.response("The host did not stop in time. Try again.") }
+        owned = nil
+        return try await connection()
     }
 
     func shutdown() {

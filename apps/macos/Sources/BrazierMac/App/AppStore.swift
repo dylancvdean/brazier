@@ -207,6 +207,19 @@ final class AppStore {
         } catch { report(error) }
     }
 
+    var canRestartLocalHost: Bool { profile.origin == nil && daemon.ownsHost && !busy && !connecting }
+
+    /// Relaunches this Mac's host so new listener settings apply, then reconnects.
+    func restartLocalHost() async throws {
+        guard !busy, !connecting else { throw BrazierError.response("Wait for the current reply to finish.") }
+        connecting = true
+        defer { connecting = false }
+        guard await confirmConnectionChange(if: true) else { return }
+        let fresh = try await daemon.restart()
+        let host = try await fresh.info()
+        await activate(.local, host: host, client: fresh, changed: true)
+    }
+
     func openModelPicker() {
         surface = .chat
         Task { @MainActor in
@@ -493,6 +506,8 @@ final class AppStore {
             }
             do {
                 var user = prompt
+                var startedConversation = false
+                var firstToken: ContinuousClock.Instant?
                 if persistPrompt {
                     if !incognito {
                         if selection == nil {
@@ -500,6 +515,7 @@ final class AppStore {
                             let created = try await client.createConversation(title: title.isEmpty ? "New conversation" : title)
                             selection = created.id
                             selectedConversation = created
+                            startedConversation = true
                         }
                         if let selection { user = try await client.append(prompt, to: selection) }
                         for attachment in prompt.attachments {
@@ -522,7 +538,9 @@ final class AppStore {
                 for try await event in client.chat(path, model: selectedModel, turn: turn,
                                                    options: .init(tools: enabledTools.sorted(), memory: memoryActive)) {
                     switch event {
-                    case .text(let token): partial += token
+                    case .text(let token):
+                        if firstToken == nil { firstToken = .now }
+                        partial += token
                     case .reasoning(let token): reasoning += token
                     case .tool(let call):
                         if !reasoning.isEmpty { trace.append(.reasoning(reasoning)); reasoning = "" }
@@ -546,8 +564,37 @@ final class AppStore {
                     messages.append(reply)
                     leaf = reply.id
                 }
+                if startedConversation, let selection, !incognito {
+                    let seconds = firstToken.map { ContinuousClock.now - $0 }.map { Double($0.components.seconds) + Double($0.components.attoseconds) / 1e18 } ?? 0
+                    let tokens = Double(max(partial.count, messages.last?.content.text.count ?? 0)) / 4
+                    suggestTitle(for: selection, prompt: prompt.content.text, model: selectedModel,
+                                 tokensPerSecond: seconds > 0 ? tokens / seconds : nil)
+                }
                 await reloadConversations()
             } catch { report(error) }
+        }
+    }
+
+    /// Asks the model for a short title once the first reply has finished.
+    private func suggestTitle(for conversation: String, prompt: String, model: String, tokensPerSecond: Double?) {
+        let mode = UserDefaults.standard.string(forKey: "chatTitleMode") ?? "always"
+        guard mode != "never", mode != "fast" || (tokensPerSecond ?? 0) >= 20, let client else { return }
+        let reply = messages.last { $0.role == "assistant" }?.content.text ?? ""
+        Task {
+            let request = [
+                Message(parent: nil, role: "system", content: .string("Write a title of at most six words for this conversation. Reply with only the title, no quotes or punctuation at the end.")),
+                Message(parent: nil, role: "user", content: .string("User: \(prompt.prefix(600))\n\nAssistant: \(reply.prefix(600))"))
+            ]
+            var title = ""
+            do {
+                for try await event in client.chat(request, model: model, turn: nil) {
+                    if case .text(let token) = event { title += token }
+                    if title.count > 120 { break }
+                }
+            } catch { return }
+            title = title.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+            guard !title.isEmpty, title.count <= 120, let target = conversations.first(where: { $0.id == conversation }) else { return }
+            await rename(target, to: String(title.prefix(72)))
         }
     }
 

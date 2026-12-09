@@ -17,7 +17,7 @@ struct WorkspaceModesSection: View {
     var body: some View {
         Form {
             Section {
-                SectionHeader(title: "Workspace Modes", summary: "Choose which workspaces appear in the toolbar, and the model each starts with.")
+                SectionHeader(title: "Workspace Modes", summary: "Choose which workspaces appear in the sidebar. Each mode has its own settings page.")
             }
             Section("Modes") {
                 ForEach(Self.modes, id: \.0) { key, label, help in
@@ -34,21 +34,6 @@ struct WorkspaceModesSection: View {
                         VStack(alignment: .leading) { Text(label); Text(help).font(.caption).foregroundStyle(.secondary) }
                     }
                 }
-            }
-            Section("Default Models") {
-                modelPicker("Chat and Agent", key: "default_chat_model", kind: .text)
-                modelPicker("Image", key: "default_image_gen_model", kind: .image)
-                modelPicker("Video", key: "default_video_gen_model", kind: .video)
-                modelPicker("Voice", key: "default_voice_model", kind: .voice)
-                HStack {
-                    TextField("Voice persona", text: textBinding("default_voice_persona"), prompt: Text("Default"))
-                        .onSubmit(savePersona)
-                    Button("Save", action: savePersona)
-                }
-            }
-            Section("Generated Media") {
-                Toggle("Show generated images to the chat model", isOn: toggle("show_generated_images_to_model"))
-                Toggle("Show generated video to the chat model", isOn: toggle("show_generated_video_to_model"))
             }
             Section { ActivityFooter(activity: activity) }
         }

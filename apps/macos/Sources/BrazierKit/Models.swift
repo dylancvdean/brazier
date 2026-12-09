@@ -167,6 +167,12 @@ public struct Model: Codable, Identifiable, Sendable {
         public let output_modalities: [String]
         public let input_modalities: [String]?
         public let tools: Bool?
+        public let reasoning: Bool?
+        public let reasoning_modes: [String]?
+        public let max_context_length: Int?
+
+        /// Whether the model can switch thinking on and off.
+        public var canReason: Bool { reasoning == true || reasoning_modes?.isEmpty == false }
     }
 }
 
