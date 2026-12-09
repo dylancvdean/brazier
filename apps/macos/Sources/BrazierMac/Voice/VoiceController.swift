@@ -79,7 +79,7 @@ final class VoiceController {
         async let list = try? client.models()
         async let capabilities: JSONValue = client.request("/api/v1/capabilities")
         async let settings: JSONValue? = try? client.request("/api/v1/runtime/settings")
-        models = await (list ?? []).filter { $0.id.hasPrefix("personaplex:") }
+        models = await (list ?? []).filter { $0.operations?.contains("realtime-voice") ?? $0.id.hasPrefix("personaplex:") }
         let defaults = await settings
         voiceModel = models.first { $0.id == defaults?["default_voice_model"]?.string }?.id ?? models.first?.id ?? ""
         persona = defaults?["default_voice_persona"]?.string ?? ""
