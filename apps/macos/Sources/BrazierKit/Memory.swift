@@ -30,6 +30,29 @@ public struct Memory: Decodable, Identifiable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey { case id, text, kind, pinned, tags, created_at, updated_at }
 }
 
+/// How dreaming is scheduled. `ask` prompts before running inference.
+public enum DreamingMode: String, CaseIterable, Codable, Sendable, Identifiable {
+    case off, auto, ask
+
+    public var id: Self { self }
+
+    public var label: String {
+        switch self {
+        case .off: "Off"
+        case .auto: "Auto"
+        case .ask: "Ask"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .off: "Never run dreaming."
+        case .auto: "Run silently while idle after a conversation."
+        case .ask: "Ask before running a dreaming pass."
+        }
+    }
+}
+
 /// How much memory a chat turn recalls and how the host consolidates it.
 public struct MemoryPreference: Codable, Sendable, Equatable {
     public var enabled: Bool
@@ -40,11 +63,202 @@ public struct MemoryPreference: Codable, Sendable, Equatable {
     public var last_dream_at: Double?
     public var dream_prompt: String?
 
+    public var dreamingMode: DreamingMode {
+        get { DreamingMode(rawValue: dreaming) ?? .off }
+        set { dreaming = newValue.rawValue }
+    }
+
     public init(enabled: Bool = true, recall_count: Int = 8, recall_chars: Int = 2000, dreaming: String = "off",
                 dream_interval_days: Int = 7, last_dream_at: Double? = nil, dream_prompt: String? = nil) {
         self.enabled = enabled; self.recall_count = recall_count; self.recall_chars = recall_chars
         self.dreaming = dreaming; self.dream_interval_days = dream_interval_days
         self.last_dream_at = last_dream_at; self.dream_prompt = dream_prompt
+    }
+}
+
+/// A validated consolidation proposal ready to apply against the memory store.
+public struct DreamProposal: Equatable, Sendable {
+    public struct NewMemory: Equatable, Sendable {
+        public let text: String
+        public let tags: [String]?
+        public init(text: String, tags: [String]? = nil) { self.text = text; self.tags = tags }
+    }
+
+    public struct Update: Equatable, Sendable {
+        public let id: String
+        public let text: String
+        public init(id: String, text: String) { self.id = id; self.text = text }
+    }
+
+    public let newMemories: [NewMemory]
+    public let updates: [Update]
+    public let deletes: [String]
+}
+
+/// Counts of changes applied by one dreaming pass.
+public struct DreamResult: Equatable, Sendable {
+    public let created: Int
+    public let updated: Int
+    public let deleted: Int
+
+    public init(created: Int = 0, updated: Int = 0, deleted: Int = 0) {
+        self.created = created; self.updated = updated; self.deleted = deleted
+    }
+
+    public var changed: Int { created + updated + deleted }
+
+    public var summaryText: String {
+        changed == 0
+            ? "Dreaming found nothing to change."
+            : "Dreaming done: \(created) added, \(updated) updated, \(deleted) removed."
+    }
+}
+
+/// Pure helpers for chat memory recall and dreaming consolidation.
+public enum MemoryDream {
+    /// How long chat must sit idle after a reply before a scheduled dream runs.
+    public static let idleDelaySeconds: TimeInterval = 120
+
+    public static let defaultPrompt = """
+    You are consolidating the user's long-term memory. Below are TODAY's date, the
+    current saved memories with their created/updated dates, and recent conversation
+    summaries. Produce a single JSON object with exactly these fields:
+    {
+      "new_memories": [{"text": "sentence", "tags": ["tag"]}],
+      "updates": [{"id": "existing-id", "text": "rewritten sentence"}],
+      "deletes": ["existing-id"]
+    }
+
+    Rules:
+    - Keep the store small and high-signal. Merge overlapping memories into one,
+      delete duplicates and facts the conversations contradict, and add anything new
+      the summaries reveal that is not already covered.
+    - Use TODAY and the [created]/[updated] dates on each memory to judge freshness:
+      update memories the conversations have superseded, and drop memories that are
+      clearly outdated or contradicted. Pinned memories are exempt from pruning.
+    - When adding a time-sensitive memory, say when it applies (for example
+      "As of June 2026, ..." or a specific date).
+    - Do not invent facts that are not supported by the input.
+    - Do not touch memories marked [pinned].
+    - Every id in "updates" and "deletes" must appear in the CURRENT MEMORIES list.
+    - Each new memory is one specific, self-contained sentence.
+    - If the conversations reveal nothing new and the store is already accurate,
+      reply with exactly {"nop": true} instead of the object above.
+    - Return ONLY the JSON object, with no surrounding text or markdown.
+    """
+
+    /// Short day for a SQLite or ISO timestamp: `YYYY-MM-DD`, or `unknown`.
+    public static func formatDay(_ value: String?) -> String {
+        guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.count >= 10 else { return "unknown" }
+        let prefix = String(raw.prefix(10))
+        guard prefix.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil else {
+            return "unknown"
+        }
+        return prefix
+    }
+
+    /// Short UTC day for a Date: `YYYY-MM-DD`.
+    public static func formatDay(_ date: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        guard let year = parts.year, let month = parts.month, let day = parts.day else { return "unknown" }
+        return String(format: "%04d-%02d-%02d", year, month, day)
+    }
+
+    /// Render recalled memories into the system message a chat turn starts with.
+    public static func buildContext(memories: [Memory], budgetChars: Int, now: Date = .now) -> String? {
+        guard !memories.isEmpty, budgetChars > 0 else { return nil }
+        let today = formatDay(now)
+        var lines: [String] = []
+        var used = 0
+        for memory in memories {
+            let line = "- \(memory.text) (updated \(formatDay(memory.updated_at)))"
+            if used + line.count + 1 > budgetChars { break }
+            lines.append(line)
+            used += line.count + 1
+        }
+        guard !lines.isEmpty else { return nil }
+        return ([
+            "The user has a long-term memory of the following facts, drawn from past conversations (today is \(today)).",
+            "Use them when they are relevant, and update them when the user corrects one."
+        ] + lines).joined(separator: "\n")
+    }
+
+    /// Build the user message fed to the dreaming pass.
+    public static func renderInput(memories: [Memory], conversations: [Conversation], now: Date = .now) -> String {
+        let today = formatDay(now)
+        let memoryLines = memories.isEmpty ? "(none)" : memories.map { memory in
+            "[id: \(memory.id)]\(memory.pinned ? " [pinned]" : "") [created: \(formatDay(memory.created_at))] [updated: \(formatDay(memory.updated_at))] \(memory.text)"
+        }.joined(separator: "\n")
+        let conversationLines = conversations.isEmpty ? "(none)" : conversations.map { conversation in
+            let summary = conversation.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "- \(conversation.title) (\(formatDay(conversation.updated_at))): \(summary?.isEmpty == false ? summary! : "no summary")"
+        }.joined(separator: "\n")
+        return "TODAY: \(today)\n\nCURRENT MEMORIES:\n\(memoryLines)\n\nRECENT CONVERSATIONS:\n\(conversationLines)"
+    }
+
+    /// Pull the first balanced JSON object out of a model's reply.
+    public static func extractProposal(from raw: String) -> JSONValue? {
+        guard let start = raw.firstIndex(of: "{"),
+              let end = raw.lastIndex(of: "}"),
+              end > start else { return nil }
+        let slice = String(raw[start...end])
+        guard let decoded = try? JSONDecoder().decode(JSONValue.self, from: Data(slice.utf8)),
+              case .object = decoded else { return nil }
+        return decoded
+    }
+
+    /// Validate a parsed proposal against the current store, dropping anything
+    /// that references an unknown id or a pinned memory.
+    public static func normalizeProposal(_ proposal: JSONValue, current: [Memory]) -> DreamProposal? {
+        let byID = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        let pinned = Set(current.filter(\.pinned).map(\.id))
+
+        var newMemories: [DreamProposal.NewMemory] = []
+        for entry in proposal["new_memories"]?.elements ?? [] {
+            let text = entry["text"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !text.isEmpty else { continue }
+            let rawTags = entry["tags"]?.elements.compactMap { tag -> String? in
+                guard let value = tag.string, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return value
+            }
+            let tags = rawTags?.isEmpty == false ? rawTags : nil
+            newMemories.append(.init(text: text, tags: tags))
+        }
+
+        var updates: [DreamProposal.Update] = []
+        for entry in proposal["updates"]?.elements ?? [] {
+            let id = entry["id"]?.string ?? ""
+            let text = entry["text"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !id.isEmpty, !text.isEmpty, byID[id] != nil, !pinned.contains(id) else { continue }
+            updates.append(.init(id: id, text: text))
+        }
+
+        var deletes: [String] = []
+        for entry in proposal["deletes"]?.elements ?? [] {
+            guard let id = entry.string, byID[id] != nil, !pinned.contains(id), !deletes.contains(id) else { continue }
+            deletes.append(id)
+        }
+
+        if newMemories.isEmpty && updates.isEmpty && deletes.isEmpty { return nil }
+        return DreamProposal(newMemories: newMemories, updates: updates, deletes: deletes)
+    }
+
+    /// Whether an idle dreaming pass should be scheduled after a reply.
+    public static func shouldSchedule(preference: MemoryPreference?, incognito: Bool, model: String,
+                                      nowMs: Double, fallbackLastDreamAtMs: Double = 0) -> Bool {
+        guard let preference, preference.dreamingMode != .off, !incognito, !model.isEmpty else { return false }
+        let days = max(1, preference.dream_interval_days)
+        let intervalMs = Double(days) * 24 * 60 * 60 * 1000
+        let lastDreamAt = preference.last_dream_at ?? fallbackLastDreamAtMs
+        return nowMs - lastDreamAt >= intervalMs
+    }
+
+    /// Relabel a model-load status event so it describes dreaming rather than a chat turn.
+    public static func statusForLoad(phase: String?, message: String) -> String {
+        phase == "ready" ? "Dreaming…" : "Dreaming: \(message)"
     }
 }
 
@@ -75,19 +289,39 @@ extension BrazierClient {
         try await (request("/api/v1/tools") as Page<HostTool>).data
     }
 
-    public func memories(matching query: String = "") async throws -> [Memory] {
-        var path = "/api/v1/memories"
+    public func memories(matching query: String = "", limit: Int? = nil) async throws -> [Memory] {
+        var components = URLComponents()
+        components.path = "/api/v1/memories"
+        var items: [URLQueryItem] = []
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty, let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-            path += "?q=\(encoded)"
+        if !trimmed.isEmpty { items.append(URLQueryItem(name: "q", value: trimmed)) }
+        if let limit { items.append(URLQueryItem(name: "limit", value: String(limit))) }
+        if !items.isEmpty {
+            components.queryItems = items
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         }
-        return try await (request(path) as Page<Memory>).data
+        return try await (request(components.string ?? "/api/v1/memories") as Page<Memory>).data
+    }
+
+    /// Keyword search for the prompt, falling back to recent memories when nothing matches.
+    public func loadRelevantMemories(query: String, count: Int) async -> [Memory] {
+        guard count > 0 else { return [] }
+        do {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matches = trimmed.isEmpty ? [] : try await memories(matching: trimmed, limit: count)
+            let result = matches.isEmpty ? try await memories(limit: count) : matches
+            return Array(result.prefix(count))
+        } catch {
+            return []
+        }
     }
 
     @discardableResult
-    public func createMemory(_ text: String, pinned: Bool = false) async throws -> Memory {
-        try await request("/api/v1/memories", method: "POST",
-                          body: .object(["text": .string(text), "pinned": .bool(pinned)]))
+    public func createMemory(_ text: String, kind: String? = nil, tags: [String]? = nil, pinned: Bool = false) async throws -> Memory {
+        var body: [String: JSONValue] = ["text": .string(text), "pinned": .bool(pinned)]
+        if let kind { body["kind"] = .string(kind) }
+        if let tags, !tags.isEmpty { body["tags"] = .array(tags.map(JSONValue.string)) }
+        return try await request("/api/v1/memories", method: "POST", body: .object(body))
     }
 
     @discardableResult
@@ -121,5 +355,50 @@ extension BrazierClient {
             do { return try await request(path, method: "PUT", body: body) } catch { failure = failure ?? error }
         }
         throw failure ?? BrazierError.response("Memory settings are unavailable.")
+    }
+
+    /// Run one dreaming pass: ask the model to consolidate the memory store from
+    /// recent conversation summaries, then apply the validated proposal.
+    public func dream(model: String, memories: [Memory], conversations: [Conversation],
+                      prompt: String? = nil, now: Date = .now,
+                      onStatus: (@Sendable (String) -> Void)? = nil) async throws -> DreamResult {
+        let systemPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let system = Message(parent: nil, role: "system",
+                             content: .string(systemPrompt?.isEmpty == false ? systemPrompt! : MemoryDream.defaultPrompt))
+        let user = Message(parent: system.id, role: "user",
+                           content: .string(MemoryDream.renderInput(memories: memories, conversations: conversations, now: now)))
+        var responseText = ""
+        for try await event in chat([system, user], model: model, turn: nil, options: ChatOptions(toolChoice: "none")) {
+            switch event {
+            case .text(let token): responseText += token
+            case .status(let message, let phase): onStatus?(MemoryDream.statusForLoad(phase: phase, message: message))
+            case .reasoning, .tool, .saved: break
+            }
+        }
+        try Task.checkCancellation()
+        guard let rawProposal = MemoryDream.extractProposal(from: responseText) else {
+            return DreamResult()
+        }
+        if rawProposal["nop"] == .bool(true) { return DreamResult() }
+        guard let normalized = MemoryDream.normalizeProposal(rawProposal, current: memories) else {
+            return DreamResult()
+        }
+        var created = 0, updated = 0, deleted = 0
+        for item in normalized.newMemories {
+            try Task.checkCancellation()
+            try await createMemory(item.text, kind: "summary", tags: item.tags)
+            created += 1
+        }
+        for item in normalized.updates {
+            try Task.checkCancellation()
+            try await updateMemory(item.id, text: item.text)
+            updated += 1
+        }
+        for id in normalized.deletes {
+            try Task.checkCancellation()
+            try await deleteMemory(id)
+            deleted += 1
+        }
+        return DreamResult(created: created, updated: updated, deleted: deleted)
     }
 }

@@ -62,9 +62,17 @@ final class AppStore {
     var hostTools: [HostTool] = []
     var enabledTools: Set<String> = []
     var memoryPreference: MemoryPreference?
+    var dreamPromptOpen = false
+    var dreamStatus: String?
+    var dreaming = false
+    var memoriesRevision = 0
     @ObservationIgnored private let daemon: LocalDaemon
     @ObservationIgnored private let connections = ConnectionStore()
     @ObservationIgnored private var generation: Task<Void, Never>?
+    @ObservationIgnored private var dreamTimer: Task<Void, Never>?
+    @ObservationIgnored private var dreamTask: Task<Void, Never>?
+    @ObservationIgnored private var dreamDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var lastDreamAtMs: Double = 0
     @ObservationIgnored private var selectionRevision = 0
     @ObservationIgnored private var connectionRevision = 0
     @ObservationIgnored private var downloadRefreshRevision = 0
@@ -148,6 +156,8 @@ final class AppStore {
             hostTools = []
             enabledTools = []
             memoryPreference = nil
+            cancelDream()
+            lastDreamAtMs = 0
             workspaceModes = [:]
         }
         issue = nil
@@ -485,6 +495,8 @@ final class AppStore {
 
     private func beginReply(to prompt: Message, persistPrompt: Bool, preserveDraft: Bool = false) {
         guard !busy, let client, !model.isEmpty else { return }
+        cancelDreamTimer()
+        dreamPromptOpen = false
         busy = true
         savingPrompt = persistPrompt
         issue = nil
@@ -534,8 +546,16 @@ final class AppStore {
                 }
                 leaf = user.id
                 let turn = selection.map { BrazierClient.HostTurn(conversation: $0, parent: user.id) }
+                var requestMessages = path
+                if memoryActive, let preference = memoryPreference,
+                   !user.content.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let recalled = await client.loadRelevantMemories(query: user.content.text, count: preference.recall_count)
+                    if let context = MemoryDream.buildContext(memories: recalled, budgetChars: preference.recall_chars) {
+                        requestMessages.insert(Message(parent: nil, role: "system", content: .string(context)), at: 0)
+                    }
+                }
                 var saved: [Message]?
-                for try await event in client.chat(path, model: selectedModel, turn: turn,
+                for try await event in client.chat(requestMessages, model: selectedModel, turn: turn,
                                                    options: .init(tools: enabledTools.sorted(), memory: memoryActive)) {
                     switch event {
                     case .text(let token):
@@ -546,7 +566,7 @@ final class AppStore {
                         if !reasoning.isEmpty { trace.append(.reasoning(reasoning)); reasoning = "" }
                         if !partial.isEmpty { trace.append(.text(partial)); partial = "" }
                         trace.append(.tool(call))
-                    case .status(let status): loadingMessage = status
+                    case .status(let status, _): loadingMessage = status
                     case .saved(let committed): saved = committed
                     }
                 }
@@ -571,7 +591,129 @@ final class AppStore {
                                  tokensPerSecond: seconds > 0 ? tokens / seconds : nil)
                 }
                 await reloadConversations()
+                scheduleDream()
             } catch { report(error) }
+        }
+    }
+
+    func runDream() {
+        dreamPromptOpen = false
+        guard !dreaming, let client else { return }
+        guard !model.isEmpty else {
+            issue = "Choose a chat model before running dreaming."
+            return
+        }
+        cancelDreamTimer()
+        dreamDismissTask?.cancel()
+        dreamDismissTask = nil
+        dreaming = true
+        dreamStatus = "Dreaming…"
+        let dreamModel = model
+        let revision = connectionRevision
+        let customPrompt = memoryPreference?.dream_prompt
+        dreamTask = Task {
+            defer {
+                if revision == connectionRevision {
+                    dreaming = false
+                    dreamTask = nil
+                }
+            }
+            do {
+                let recent = try await client.conversations(matching: "")
+                let currentMemories = try await client.memories()
+                let result = try await client.dream(model: dreamModel, memories: currentMemories,
+                                                    conversations: Array(recent.prefix(10)), prompt: customPrompt) { status in
+                    Task { @MainActor in
+                        guard self.connectionRevision == revision, self.dreaming else { return }
+                        self.dreamStatus = status
+                    }
+                }
+                guard revision == connectionRevision else { return }
+                markDreamed()
+                dreamStatus = result.summaryText
+                if result.changed > 0 { memoriesRevision += 1 }
+                scheduleDreamStatusDismiss()
+            } catch is CancellationError {
+                if revision == connectionRevision { dreamStatus = nil }
+            } catch {
+                if revision == connectionRevision {
+                    report(error)
+                    scheduleDreamStatusDismiss()
+                }
+            }
+        }
+    }
+
+    func declineDream() {
+        dreamPromptOpen = false
+        markDreamed()
+    }
+
+    func dismissDreamStatus() {
+        dreamDismissTask?.cancel()
+        dreamDismissTask = nil
+        dreamStatus = nil
+    }
+
+    func cancelDream() {
+        cancelDreamTimer()
+        dreamTask?.cancel()
+        dreamTask = nil
+        dreamDismissTask?.cancel()
+        dreamDismissTask = nil
+        dreaming = false
+        dreamPromptOpen = false
+        dreamStatus = nil
+    }
+
+    private func cancelDreamTimer() {
+        dreamTimer?.cancel()
+        dreamTimer = nil
+    }
+
+    private func scheduleDreamStatusDismiss() {
+        dreamDismissTask?.cancel()
+        dreamDismissTask = Task {
+            do {
+                try await Task.sleep(for: .seconds(6))
+                dreamDismissTask = nil
+                if !dreaming { dreamStatus = nil }
+            } catch {}
+        }
+    }
+
+    private func markDreamed() {
+        let nowMs = Date.now.timeIntervalSince1970 * 1000
+        lastDreamAtMs = nowMs
+        guard var next = memoryPreference, let client else { return }
+        next.last_dream_at = nowMs
+        memoryPreference = next
+        let revision = connectionRevision
+        Task {
+            if let saved = try? await client.saveMemoryPreference(next), revision == connectionRevision {
+                memoryPreference = saved
+            }
+        }
+    }
+
+    private func scheduleDream() {
+        let nowMs = Date.now.timeIntervalSince1970 * 1000
+        guard MemoryDream.shouldSchedule(preference: memoryPreference, incognito: incognito, model: model,
+                                         nowMs: nowMs, fallbackLastDreamAtMs: lastDreamAtMs) else { return }
+        cancelDreamTimer()
+        let revision = connectionRevision
+        dreamTimer = Task {
+            do {
+                try await Task.sleep(for: .seconds(MemoryDream.idleDelaySeconds))
+            } catch { return }
+            dreamTimer = nil
+            guard revision == connectionRevision, !busy, !dreaming, !incognito, !model.isEmpty,
+                  let mode = memoryPreference?.dreamingMode, mode != .off else { return }
+            switch mode {
+            case .auto: runDream()
+            case .ask: dreamPromptOpen = true
+            case .off: break
+            }
         }
     }
 

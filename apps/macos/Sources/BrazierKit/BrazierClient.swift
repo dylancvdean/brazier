@@ -654,7 +654,7 @@ public struct BrazierClient: Sendable {
     }
 
     public enum ChatEvent: Sendable {
-        case text(String), reasoning(String), tool(ToolTrace), status(String), saved([Message])
+        case text(String), reasoning(String), tool(ToolTrace), status(String, phase: String?), saved([Message])
     }
 
     private struct Chunk: Decodable {
@@ -663,7 +663,7 @@ public struct BrazierClient: Sendable {
             let delta: Delta?
         }
         struct Extension: Decodable {
-            struct Status: Decodable { let message: String }
+            struct Status: Decodable { let phase: String?; let message: String }
             let load: Status?
             let tool_call: ToolTrace?
             let saved_messages: [Message]?
@@ -678,7 +678,12 @@ public struct BrazierClient: Sendable {
     public struct ChatOptions: Sendable {
         public var tools: [String]
         public var memory: Bool
-        public init(tools: [String] = [], memory: Bool = false) { self.tools = tools; self.memory = memory }
+        public var toolChoice: String?
+        public init(tools: [String] = [], memory: Bool = false, toolChoice: String? = nil) {
+            self.tools = tools
+            self.memory = memory
+            self.toolChoice = toolChoice
+        }
     }
 
     public func chat(_ messages: [Message], model: String, turn: HostTurn?,
@@ -707,7 +712,11 @@ public struct BrazierClient: Sendable {
                     } else if options.memory {
                         fields["brazier_memory"] = .object([:])
                     }
-                    if !options.tools.isEmpty || options.memory { fields["tool_choice"] = .string("auto") }
+                    if let choice = options.toolChoice {
+                        fields["tool_choice"] = .string(choice)
+                    } else if !options.tools.isEmpty || options.memory {
+                        fields["tool_choice"] = .string("auto")
+                    }
                     let body: JSONValue = .object(fields)
                     let request = try urlRequest("/v1/chat/completions", method: "POST", body: body, headers: headers)
                     let (bytes, response) = try await session.bytes(for: request)
@@ -726,7 +735,7 @@ public struct BrazierClient: Sendable {
                         if frame == "[DONE]" { stream.finish(); return }
                         let chunk = try decoder.decode(Chunk.self, from: Data(frame.utf8))
                         if let error = chunk.error { throw BrazierError.response(error.message) }
-                        if let status = chunk.brazier?.load?.message { stream.yield(.status(status)) }
+                        if let load = chunk.brazier?.load { stream.yield(.status(load.message, phase: load.phase)) }
                         if let saved = chunk.brazier?.saved_messages { stream.yield(.saved(saved)) }
                         if let text = chunk.choices?.first?.delta?.content { stream.yield(.text(text)) }
                         if let reasoning = chunk.choices?.first?.delta?.reasoning_content { stream.yield(.reasoning(reasoning)) }

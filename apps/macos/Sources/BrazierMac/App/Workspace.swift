@@ -17,7 +17,10 @@ struct WorkspaceRoot: View {
 
     var body: some View {
         @Bindable var store = store
-        VStack(spacing: 0) { workspace }
+        VStack(spacing: 0) {
+            dreamBanner
+            workspace
+        }
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button { showingPalette = true } label: { Image(systemName: "command") }
@@ -67,6 +70,9 @@ struct WorkspaceRoot: View {
                     .init(title: "Downloads…", detail: "⌘J") { showingDownloads = true },
                     .init(title: "Export Conversation…", detail: "Current Chat") {
                         if let chat = store.selectedConversation { export(chat) }
+                    },
+                    .init(title: "Run Dreaming Now", detail: "Consolidate chat memories") {
+                        store.runDream()
                     }
                 ]
             }
@@ -126,6 +132,46 @@ struct WorkspaceRoot: View {
     }
 
     private func toggleSidebar() { columns = columns == .detailOnly ? .all : .detailOnly }
+
+    @ViewBuilder private var dreamBanner: some View {
+        if store.dreamPromptOpen {
+            HStack(spacing: 10) {
+                Image(systemName: "brain").foregroundStyle(Color.accentColor)
+                Text("Dream with \(store.model)? It merges and prunes memories from recent chats.")
+                    .lineLimit(2)
+                Spacer()
+                Button("Dream") { store.runDream() }
+                    .buttonStyle(.borderedProminent).controlSize(.small)
+                Button("Not Now") { store.declineDream() }
+                    .controlSize(.small)
+            }
+            .font(.callout)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(.bar)
+            Divider()
+        } else if let status = store.dreamStatus {
+            HStack(spacing: 10) {
+                if store.dreaming {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "brain").foregroundStyle(Color.accentColor)
+                }
+                Text(status).lineLimit(1)
+                Spacer()
+                if store.dreaming {
+                    Button("Stop") { store.cancelDream() }.controlSize(.small)
+                } else {
+                    Button { store.dismissDreamStatus() } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless)
+                        .help("Dismiss")
+                }
+            }
+            .font(.callout)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(.bar)
+            Divider()
+        }
+    }
 
     @ViewBuilder private var workspace: some View {
         switch store.surface {
