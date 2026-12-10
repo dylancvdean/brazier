@@ -243,6 +243,47 @@ public struct AutomationUsageToday: Codable, Equatable, Sendable {
     public let active_runs: Int
 }
 
+public struct ZotToolEvent: Codable, Equatable, Sendable {
+    public let name: String
+    public let summary: String
+    public let task_id: String?
+    public let ok: Bool
+}
+
+public struct ZotMessage: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let agent_id: String
+    public let user_id: String
+    public let role: String
+    public let kind: String
+    public let content: String
+    public let goal_id: String?
+    public let activity_id: String?
+    public let tool_events: [ZotToolEvent]
+    public let model: String?
+    public let read_at_ms: Int64?
+    public let created_at_ms: Int64
+    public let created_at: String
+
+    public var isProactive: Bool {
+        kind == "proactive" || kind == "needs_input" || kind == "task_update"
+    }
+}
+
+public struct SendZotMessageResponse: Decodable, Sendable {
+    public let user_message: ZotMessage
+    public let assistant_message: ZotMessage
+}
+
+public enum ZotChatStreamEvent: Sendable {
+    case userMessage(ZotMessage)
+    case delta(String)
+    case tool(ZotToolEvent)
+    case assistantMessage(ZotMessage)
+    case error(String)
+    case done
+}
+
 public struct AutomationsOverview: Decodable, Sendable {
     public let host_name: String
     public let host_instance_id: String
@@ -259,6 +300,7 @@ public struct AutomationsOverview: Decodable, Sendable {
     public let dream_history: [DreamRunRecord]
     public let activity: [AutomationActivity]
     public let usage_today: AutomationUsageToday
+    public let unread_counts: [String: Int]?
 }
 
 extension BrazierClient {
@@ -377,5 +419,89 @@ extension BrazierClient {
 
     public func cancelAutomationActivity(_ id: String) async throws {
         try await data("/api/v1/automations/activity/\(Self.pathComponent(id))/cancel", method: "POST")
+    }
+
+    public func zotMessages(agentID: String, limit: Int = 100) async throws -> [ZotMessage] {
+        struct Envelope: Decodable { let data: [ZotMessage] }
+        let res: Envelope = try await request(
+            "/api/v1/automations/agents/\(Self.pathComponent(agentID))/messages?limit=\(limit)"
+        )
+        return res.data
+    }
+
+    public func sendZotMessage(agentID: String, content: String, model: String? = nil) async throws -> SendZotMessageResponse {
+        var obj: [String: JSONValue] = ["content": .string(content)]
+        if let model, !model.isEmpty { obj["model"] = .string(model) }
+        return try await request(
+            "/api/v1/automations/agents/\(Self.pathComponent(agentID))/messages",
+            method: "POST",
+            body: .object(obj)
+        )
+    }
+
+    public func streamZotMessage(agentID: String, content: String, model: String? = nil) -> AsyncThrowingStream<ZotChatStreamEvent, Error> {
+        var obj: [String: JSONValue] = ["content": .string(content)]
+        if let model, !model.isEmpty { obj["model"] = .string(model) }
+        let frames = postEventFrames(
+            "/api/v1/automations/agents/\(Self.pathComponent(agentID))/messages/stream",
+            body: .object(obj)
+        )
+        return AsyncThrowingStream { stream in
+            let task = Task {
+                struct RawEvent: Decodable {
+                    let type: String
+                    let content: String?
+                    let message: JSONValue?
+                    let event: ZotToolEvent?
+                }
+                let decoder = JSONDecoder()
+                do {
+                    for try await frame in frames {
+                        guard let data = frame.data(using: .utf8),
+                              let raw = try? decoder.decode(RawEvent.self, from: data) else { continue }
+                        switch raw.type {
+                        case "user_message":
+                            if let msgVal = raw.message,
+                               let encoded = try? JSONEncoder().encode(msgVal),
+                               let msg = try? decoder.decode(ZotMessage.self, from: encoded) {
+                                stream.yield(.userMessage(msg))
+                            }
+                        case "delta":
+                            if let text = raw.content, !text.isEmpty { stream.yield(.delta(text)) }
+                        case "tool":
+                            if let ev = raw.event { stream.yield(.tool(ev)) }
+                        case "assistant_message":
+                            if let msgVal = raw.message,
+                               let encoded = try? JSONEncoder().encode(msgVal),
+                               let msg = try? decoder.decode(ZotMessage.self, from: encoded) {
+                                stream.yield(.assistantMessage(msg))
+                            }
+                        case "error":
+                            let errText: String = {
+                                if case .string(let s) = raw.message { return s }
+                                return raw.content ?? "Zot could not complete the reply."
+                            }()
+                            stream.yield(.error(errText))
+                        case "done":
+                            stream.yield(.done)
+                        default:
+                            break
+                        }
+                    }
+                    stream.finish()
+                } catch {
+                    stream.finish(throwing: error)
+                }
+            }
+            stream.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    public func markZotMessagesRead(agentID: String) async throws {
+        try await data("/api/v1/automations/agents/\(Self.pathComponent(agentID))/messages/read", method: "POST")
+    }
+
+    public func clearZotMessages(agentID: String) async throws {
+        try await data("/api/v1/automations/agents/\(Self.pathComponent(agentID))/messages", method: "DELETE")
     }
 }

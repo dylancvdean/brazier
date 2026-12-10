@@ -77,7 +77,8 @@ final class AutomationsTests: XCTestCase {
             "created_at": "2026-12-09 10:00:00", "reverted_at": null
           }],
           "activity": [],
-          "usage_today": {"runs_today": 2, "tokens_today": 1400, "active_runs": 0}
+          "usage_today": {"runs_today": 2, "tokens_today": 1400, "active_runs": 0},
+          "unread_counts": {"zot-1": 1}
         }
         """
         MockDaemon.reset([
@@ -87,6 +88,9 @@ final class AutomationsTests: XCTestCase {
             """),
             "POST /api/v1/automations/stop": .init(body: """
             {"enabled":false,"paused":true,"stopped_at":"2026-12-09","persistent_agent_enabled":true,"dream_model":null,"timezone":"UTC","utc_offset_minutes":0,"window_start_hour":null,"window_end_hour":null,"idle_only":true,"require_ac_power":false,"max_concurrent_runs":1,"max_run_seconds":180,"max_daily_runs":24,"max_daily_tokens":null,"onboarding_completed":true,"memory_revision":3,"dream_source_cursor_ms":1000,"dream_last_attempt_ms":null,"dream_last_success_ms":null}
+            """),
+            "GET /api/v1/automations/agents/zot-1/messages": .init(body: """
+            {"data":[{"id":"m1","agent_id":"zot-1","user_id":"admin","role":"assistant","kind":"proactive","content":"**Watch releases**\\n\\nNew beta shipped.","goal_id":"g-1","activity_id":"a-1","tool_events":[{"name":"add_task","summary":"Added task: Watch releases","task_id":"g-1","ok":true}],"model":"qwen","read_at_ms":null,"created_at_ms":3000,"created_at":"2026-12-10 09:00:00"}]}
             """)
         ])
 
@@ -100,6 +104,12 @@ final class AutomationsTests: XCTestCase {
         XCTAssertEqual(overview.settings.fallback_model, "qwen-3b")
         XCTAssertEqual(overview.host_resources?.loaded_chat_model, "qwen-14b")
         XCTAssertEqual(overview.host_resources?.on_ac_power, true)
+        XCTAssertEqual(overview.unread_counts?["zot-1"], 1)
+
+        let msgs = try await client().zotMessages(agentID: "zot-1")
+        XCTAssertEqual(msgs.count, 1)
+        XCTAssertTrue(msgs[0].isProactive)
+        XCTAssertEqual(msgs[0].tool_events.first?.name, "add_task")
 
         let steered = try await client().steerPersistentGoal("g-1", note: "Focus on Swift")
         XCTAssertEqual(steered.steering_note, "Focus on Swift")

@@ -1,5 +1,7 @@
 //! Shared wire types for Zot persistent agents, daemon dreaming, and scheduled tasks.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -499,6 +501,51 @@ pub struct HostResources {
     pub launch_blocked_reason: Option<String>,
 }
 
+/// Compact summary of a tool call Zot executed while replying in chat (e.g. `add_task`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZotToolEvent {
+    pub name: String,
+    pub summary: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub ok: bool,
+}
+
+/// One message in a Zot's dedicated chat timeline (user messages, Zot replies,
+/// and proactive updates posted by background runs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZotMessage {
+    pub id: String,
+    pub agent_id: String,
+    pub user_id: String,
+    /// `user` or `assistant`.
+    pub role: String,
+    /// `chat`, `proactive`, `task_update`, or `needs_input`.
+    pub kind: String,
+    pub content: String,
+    pub goal_id: Option<String>,
+    pub activity_id: Option<String>,
+    #[serde(default)]
+    pub tool_events: Vec<ZotToolEvent>,
+    pub model: Option<String>,
+    pub read_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SendZotMessageRequest {
+    pub content: String,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendZotMessageResponse {
+    pub user_message: ZotMessage,
+    pub assistant_message: ZotMessage,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutomationsOverview {
     pub host_name: String,
@@ -517,4 +564,7 @@ pub struct AutomationsOverview {
     pub dream_history: Vec<DreamRunRecord>,
     pub activity: Vec<AutomationActivity>,
     pub usage_today: AutomationUsageToday,
+    /// Count of unread proactive messages per agent ID.
+    #[serde(default)]
+    pub unread_counts: HashMap<String, i64>,
 }

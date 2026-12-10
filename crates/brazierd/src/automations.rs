@@ -9,10 +9,11 @@ use std::{
 use anyhow::{Context, bail, ensure};
 use brazier_protocol::{
     automations::{
-        AutomationActivity, AutomationSettings, DEFAULT_DREAM_PROMPT, DreamRunRecord,
-        HostResources, PersistentAgent, PersistentGoal, ScheduledJob,
+        AutomationActivity, AutomationSettings, CreatePersistentGoal, DEFAULT_DREAM_PROMPT,
+        DreamRunRecord, HostResources, PersistentAgent, PersistentGoal, ScheduledJob,
+        SendZotMessageResponse, UpdatePersistentGoal, ZotMessage, ZotToolEvent,
     },
-    types::{ChatCompletionRequest, Memory, ModelDescriptor, OpenAiMessage},
+    types::{ChatCompletionRequest, Memory, MemoryTurn, ModelDescriptor, OpenAiMessage},
 };
 use brazier_runtime::engine::StreamEvent;
 use brazier_storage::automation_store::{
@@ -938,16 +939,39 @@ Reply with a single JSON object with these fields:
   "status": "active" | "completed" | "needs_input",
   "substantive_update": true | false,
   "progress_summary": "concise updated status of the goal",
-  "report": "what the user should see (empty if substantive_update is false)",
-  "next_review_minutes": 360
+  "report": "what the user should see in your chat window (empty if substantive_update is false)",
+  "next_review_minutes": 360,
+  "new_tasks": [{"title": "optional follow-up task", "instructions": "...", "cadence_minutes": 360}],
+  "update_tasks": [{"task_id": "optional id", "title": "...", "instructions": "...", "status": "active|paused|completed", "cadence_minutes": 360}],
+  "remove_task_ids": ["optional obsolete task id"]
 }
 
 Rules:
 - Stay quiet (`"substantive_update": false`) when nothing meaningful changed so the user is not spammed.
+- Whenever `"substantive_update": true` or `"status": "needs_input"`, write `"report"` as a clear, direct message to the user — it will be posted proactively into your chat window.
 - If the success criteria are fully met, set `"status": "completed"`.
 - If you need a user decision or clarification, set `"status": "needs_input"` and ask clearly in `"report"`.
+- Only use `"new_tasks"` (at most 2), `"update_tasks"`, or `"remove_task_ids"` when genuinely warranted; otherwise omit them.
 - Keep `"next_review_minutes"` between 15 and 10080.
 - Return ONLY the JSON object."#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTaskProposal {
+    pub title: String,
+    pub instructions: String,
+    pub success_criteria: String,
+    pub cadence_minutes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateTaskProposal {
+    pub task_id: String,
+    pub title: Option<String>,
+    pub instructions: Option<String>,
+    pub success_criteria: Option<String>,
+    pub status: Option<String>,
+    pub cadence_minutes: Option<i64>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalOutcome {
@@ -956,6 +980,9 @@ pub struct GoalOutcome {
     pub progress_summary: String,
     pub report: Option<String>,
     pub next_review_minutes: i64,
+    pub new_tasks: Vec<NewTaskProposal>,
+    pub update_tasks: Vec<UpdateTaskProposal>,
+    pub remove_task_ids: Vec<String>,
 }
 
 pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcome {
@@ -988,12 +1015,107 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
             .and_then(Value::as_i64)
             .unwrap_or(default_cadence_minutes)
             .clamp(15, 60 * 24 * 7);
+        let new_tasks = obj
+            .get("new_tasks")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .take(2)
+                    .filter_map(|item| {
+                        let title = item.get("title")?.as_str()?.trim();
+                        if title.is_empty() {
+                            return None;
+                        }
+                        let instructions = item
+                            .get("instructions")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_owned();
+                        let success_criteria = item
+                            .get("success_criteria")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_owned();
+                        let cadence_minutes = item
+                            .get("cadence_minutes")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(360)
+                            .clamp(15, 60 * 24 * 7);
+                        Some(NewTaskProposal {
+                            title: title.to_owned(),
+                            instructions,
+                            success_criteria,
+                            cadence_minutes,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let update_tasks = obj
+            .get("update_tasks")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .take(4)
+                    .filter_map(|item| {
+                        let task_id = item.get("task_id")?.as_str()?.trim();
+                        if task_id.is_empty() {
+                            return None;
+                        }
+                        Some(UpdateTaskProposal {
+                            task_id: task_id.to_owned(),
+                            title: item
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty()),
+                            instructions: item
+                                .get("instructions")
+                                .and_then(Value::as_str)
+                                .map(|s| s.trim().to_owned()),
+                            success_criteria: item
+                                .get("success_criteria")
+                                .and_then(Value::as_str)
+                                .map(|s| s.trim().to_owned()),
+                            status: item
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty()),
+                            cadence_minutes: item
+                                .get("cadence_minutes")
+                                .and_then(Value::as_i64)
+                                .map(|m| m.clamp(15, 60 * 24 * 7)),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let remove_task_ids = obj
+            .get("remove_task_ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .take(4)
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         return GoalOutcome {
             status,
             substantive_update: substantive,
             progress_summary: progress,
             report,
             next_review_minutes: next_mins,
+            new_tasks,
+            update_tasks,
+            remove_task_ids,
         };
     }
 
@@ -1004,6 +1126,9 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
         progress_summary: trimmed.chars().take(240).collect(),
         report: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
         next_review_minutes: default_cadence_minutes.clamp(15, 60 * 24 * 7),
+        new_tasks: vec![],
+        update_tasks: vec![],
+        remove_task_ids: vec![],
     }
 }
 
@@ -1171,6 +1296,109 @@ pub async fn run_goal_now(
             Some(outcome.elapsed_ms),
         )
         .await?;
+
+    // Allow Zot to add, modify, or remove its own tasks when warranted.
+    let mut tool_events = Vec::new();
+    for proposal in &parsed.new_tasks {
+        if let Ok(created) = state
+            .db
+            .create_persistent_goal(
+                user_id,
+                &agent.id,
+                CreatePersistentGoal {
+                    title: proposal.title.clone(),
+                    instructions: proposal.instructions.clone(),
+                    success_criteria: proposal.success_criteria.clone(),
+                    cadence_minutes: proposal.cadence_minutes,
+                },
+            )
+            .await
+        {
+            tool_events.push(ZotToolEvent {
+                name: "add_task".to_owned(),
+                summary: format!("Added follow-up task: {}", created.title),
+                task_id: Some(created.id),
+                ok: true,
+            });
+        }
+    }
+    for upd in &parsed.update_tasks {
+        if let Ok(existing) = state.db.get_persistent_goal(user_id, &upd.task_id).await
+            && existing.agent_id == agent.id
+            && let Ok(updated) = state
+                .db
+                .update_persistent_goal(
+                    user_id,
+                    &upd.task_id,
+                    UpdatePersistentGoal {
+                        title: upd.title.clone(),
+                        instructions: upd.instructions.clone(),
+                        success_criteria: upd.success_criteria.clone(),
+                        status: upd.status.clone(),
+                        cadence_minutes: upd.cadence_minutes,
+                    },
+                )
+                .await
+        {
+            tool_events.push(ZotToolEvent {
+                name: "update_task".to_owned(),
+                summary: format!("Updated task: {} ({})", updated.title, updated.status),
+                task_id: Some(updated.id),
+                ok: true,
+            });
+        }
+    }
+    for remove_id in &parsed.remove_task_ids {
+        if let Ok(existing) = state.db.get_persistent_goal(user_id, remove_id).await
+            && existing.agent_id == agent.id
+            && matches!(
+                state.db.delete_persistent_goal(user_id, remove_id).await,
+                Ok(true)
+            )
+        {
+            tool_events.push(ZotToolEvent {
+                name: "remove_task".to_owned(),
+                summary: format!("Removed task: {}", existing.title),
+                task_id: Some(remove_id.clone()),
+                ok: true,
+            });
+        }
+    }
+
+    // Proactively message the user in this Zot's chat window whenever there is
+    // a substantive update, completion, or request for input.
+    if parsed.substantive_update
+        || parsed.status == "needs_input"
+        || parsed.status == "completed"
+        || !tool_events.is_empty()
+    {
+        let body = parsed
+            .report
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&parsed.progress_summary);
+        let proactive_content = format!("**{}**\n\n{}", goal.title, body);
+        let kind = if parsed.status == "needs_input" {
+            "needs_input"
+        } else {
+            "proactive"
+        };
+        let _ = state
+            .db
+            .append_zot_message(
+                user_id,
+                &agent.id,
+                "assistant",
+                kind,
+                &proactive_content,
+                Some(&goal.id),
+                Some(&activity_id),
+                &tool_events,
+                Some(&model),
+                false,
+            )
+            .await;
+    }
 
     state
         .db
@@ -1367,6 +1595,27 @@ pub async fn run_job_now(
                     disable_once,
                 )
                 .await?;
+            // If this scheduled job belongs to a Zot, post its result proactively into that Zot's chat.
+            if let Some(ref agent_id) = job.agent_id
+                && !trimmed.is_empty()
+            {
+                let proactive_content = format!("**{}**\n\n{}", job.name, trimmed);
+                let _ = state
+                    .db
+                    .append_zot_message(
+                        user_id,
+                        agent_id,
+                        "assistant",
+                        "proactive",
+                        &proactive_content,
+                        None,
+                        Some(&activity_id),
+                        &[],
+                        Some(&model),
+                        false,
+                    )
+                    .await;
+            }
         }
         Err(error) => {
             let status = if error.to_string().contains("cancelled") {
@@ -1402,6 +1651,740 @@ pub async fn run_job_now(
         .into_iter()
         .find(|a| a.id == activity_id)
         .context("recorded job activity not found")
+}
+
+// ---------------------------------------------------------------------------
+// Zot Interactive Chat & Self-Task Tools
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ZotChatStreamEvent {
+    UserMessage { message: ZotMessage },
+    Delta { content: String },
+    Tool { event: ZotToolEvent },
+    AssistantMessage { message: ZotMessage },
+    Error { message: String },
+    Done,
+}
+
+/// OpenAI function-tool schemas offered to a Zot so it can add, inspect, and
+/// update its own ongoing tasks directly from chat.
+pub fn zot_self_tools_schema() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "add_task",
+                "description": "Add a new ongoing background task (responsibility) for yourself to track and work on proactively. Whenever you have a substantive update or need input, you will message the user in this chat.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {
+                            "type": "string",
+                            "description": "Concise task title (e.g. 'Daily release notes digest')."
+                        },
+                        "instructions": {
+                            "type": "string",
+                            "description": "Clear instructions for what you should monitor, research, or prepare."
+                        },
+                        "success_criteria": {
+                            "type": "string",
+                            "description": "Optional definition of done; leave empty for continuous tracking."
+                        },
+                        "cadence_minutes": {
+                            "type": "integer",
+                            "description": "Minutes between automatic reviews (15 to 10080; default 360 = 6 hours)."
+                        }
+                    },
+                    "required": ["title", "instructions"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_tasks",
+                "description": "List all of your current tasks (responsibilities), including their IDs, statuses, cadences, and latest progress.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "update_task",
+                "description": "Modify, rename, steer, pause, resume, or complete one of your existing tasks.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "The ID of the task from list_tasks."
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "Optional new concise title for the task."
+                        },
+                        "instructions": {
+                            "type": "string",
+                            "description": "Optional updated instructions."
+                        },
+                        "success_criteria": {
+                            "type": "string",
+                            "description": "Optional updated success criteria."
+                        },
+                        "status": {
+                            "type": "string",
+                            "enum": ["active", "paused", "completed"],
+                            "description": "Optional new status for the task."
+                        },
+                        "cadence_minutes": {
+                            "type": "integer",
+                            "description": "Optional new review cadence in minutes (15 to 10080)."
+                        },
+                        "steering_note": {
+                            "type": "string",
+                            "description": "Optional steering note to prioritize on the next review."
+                        }
+                    },
+                    "required": ["task_id"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "remove_task",
+                "description": "Permanently remove one of your own tasks when it is no longer needed or the user asks to delete it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "The ID of the task from list_tasks to remove."
+                        }
+                    },
+                    "required": ["task_id"]
+                }
+            }
+        }
+    ])
+}
+
+/// Executes one Zot self-task tool call strictly scoped to `(user_id, agent.id)`.
+pub async fn execute_zot_tool_call(
+    db: &brazier_storage::db::Database,
+    user_id: &str,
+    agent: &PersistentAgent,
+    name: &str,
+    raw_arguments: &str,
+) -> (String, ZotToolEvent) {
+    let args: Value = serde_json::from_str(raw_arguments).unwrap_or_else(|_| json!({}));
+    match name {
+        "add_task" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if title.is_empty() {
+                let ev = ZotToolEvent {
+                    name: "add_task".to_owned(),
+                    summary: "Could not add task: missing title.".to_owned(),
+                    task_id: None,
+                    ok: false,
+                };
+                return (
+                    json!({ "ok": false, "error": "title is required" }).to_string(),
+                    ev,
+                );
+            }
+            let instructions = args
+                .get("instructions")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            let success_criteria = args
+                .get("success_criteria")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            let cadence_minutes = args
+                .get("cadence_minutes")
+                .and_then(Value::as_i64)
+                .unwrap_or(360)
+                .clamp(15, 60 * 24 * 7);
+            match db
+                .create_persistent_goal(
+                    user_id,
+                    &agent.id,
+                    CreatePersistentGoal {
+                        title: title.to_owned(),
+                        instructions,
+                        success_criteria,
+                        cadence_minutes,
+                    },
+                )
+                .await
+            {
+                Ok(goal) => {
+                    let ev = ZotToolEvent {
+                        name: "add_task".to_owned(),
+                        summary: format!(
+                            "Added task: {} (every {})",
+                            goal.title,
+                            format_cadence_human(goal.cadence_minutes)
+                        ),
+                        task_id: Some(goal.id.clone()),
+                        ok: true,
+                    };
+                    (json!({ "ok": true, "task": goal }).to_string(), ev)
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let ev = ZotToolEvent {
+                        name: "add_task".to_owned(),
+                        summary: format!("Failed to add task: {msg}"),
+                        task_id: None,
+                        ok: false,
+                    };
+                    (json!({ "ok": false, "error": msg }).to_string(), ev)
+                }
+            }
+        }
+        "list_tasks" => match db.list_persistent_goals(user_id, Some(&agent.id)).await {
+            Ok(goals) => {
+                let ev = ZotToolEvent {
+                    name: "list_tasks".to_owned(),
+                    summary: format!("Checked tasks ({} total)", goals.len()),
+                    task_id: None,
+                    ok: true,
+                };
+                (json!({ "ok": true, "tasks": goals }).to_string(), ev)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let ev = ZotToolEvent {
+                    name: "list_tasks".to_owned(),
+                    summary: format!("Failed to list tasks: {msg}"),
+                    task_id: None,
+                    ok: false,
+                };
+                (json!({ "ok": false, "error": msg }).to_string(), ev)
+            }
+        },
+        "update_task" => {
+            let task_id = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if task_id.is_empty() {
+                let ev = ZotToolEvent {
+                    name: "update_task".to_owned(),
+                    summary: "Could not update task: missing task_id.".to_owned(),
+                    task_id: None,
+                    ok: false,
+                };
+                return (
+                    json!({ "ok": false, "error": "task_id is required" }).to_string(),
+                    ev,
+                );
+            }
+            match db.get_persistent_goal(user_id, task_id).await {
+                Ok(existing) if existing.agent_id == agent.id => {
+                    if let Some(note) = args
+                        .get("steering_note")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && let Err(err) = db.steer_persistent_goal(user_id, task_id, note).await
+                    {
+                        let msg = err.to_string();
+                        let ev = ZotToolEvent {
+                            name: "update_task".to_owned(),
+                            summary: format!("Failed to steer task: {msg}"),
+                            task_id: Some(task_id.to_owned()),
+                            ok: false,
+                        };
+                        return (json!({ "ok": false, "error": msg }).to_string(), ev);
+                    }
+                    let patch = UpdatePersistentGoal {
+                        title: args
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty()),
+                        instructions: args
+                            .get("instructions")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_owned()),
+                        success_criteria: args
+                            .get("success_criteria")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_owned()),
+                        status: args
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty()),
+                        cadence_minutes: args
+                            .get("cadence_minutes")
+                            .and_then(Value::as_i64)
+                            .map(|m| m.clamp(15, 60 * 24 * 7)),
+                    };
+                    match db.update_persistent_goal(user_id, task_id, patch).await {
+                        Ok(updated) => {
+                            let ev = ZotToolEvent {
+                                name: "update_task".to_owned(),
+                                summary: format!(
+                                    "Updated task: {} ({})",
+                                    updated.title, updated.status
+                                ),
+                                task_id: Some(updated.id.clone()),
+                                ok: true,
+                            };
+                            (json!({ "ok": true, "task": updated }).to_string(), ev)
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let ev = ZotToolEvent {
+                                name: "update_task".to_owned(),
+                                summary: format!("Failed to update task: {msg}"),
+                                task_id: Some(task_id.to_owned()),
+                                ok: false,
+                            };
+                            (json!({ "ok": false, "error": msg }).to_string(), ev)
+                        }
+                    }
+                }
+                _ => {
+                    let ev = ZotToolEvent {
+                        name: "update_task".to_owned(),
+                        summary: "Task not found for this Zot.".to_owned(),
+                        task_id: Some(task_id.to_owned()),
+                        ok: false,
+                    };
+                    (
+                        json!({ "ok": false, "error": "Task not found for this Zot." }).to_string(),
+                        ev,
+                    )
+                }
+            }
+        }
+        "remove_task" => {
+            let task_id = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if task_id.is_empty() {
+                let ev = ZotToolEvent {
+                    name: "remove_task".to_owned(),
+                    summary: "Could not remove task: missing task_id.".to_owned(),
+                    task_id: None,
+                    ok: false,
+                };
+                return (
+                    json!({ "ok": false, "error": "task_id is required" }).to_string(),
+                    ev,
+                );
+            }
+            match db.get_persistent_goal(user_id, task_id).await {
+                Ok(existing) if existing.agent_id == agent.id => {
+                    match db.delete_persistent_goal(user_id, task_id).await {
+                        Ok(true) => {
+                            let ev = ZotToolEvent {
+                                name: "remove_task".to_owned(),
+                                summary: format!("Removed task: {}", existing.title),
+                                task_id: Some(task_id.to_owned()),
+                                ok: true,
+                            };
+                            (
+                                json!({
+                                    "ok": true,
+                                    "removed_task_id": task_id,
+                                    "title": existing.title
+                                })
+                                .to_string(),
+                                ev,
+                            )
+                        }
+                        Ok(false) => {
+                            let ev = ZotToolEvent {
+                                name: "remove_task".to_owned(),
+                                summary: "Task not found for this Zot.".to_owned(),
+                                task_id: Some(task_id.to_owned()),
+                                ok: false,
+                            };
+                            (
+                                json!({ "ok": false, "error": "Task not found for this Zot." })
+                                    .to_string(),
+                                ev,
+                            )
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let ev = ZotToolEvent {
+                                name: "remove_task".to_owned(),
+                                summary: format!("Failed to remove task: {msg}"),
+                                task_id: Some(task_id.to_owned()),
+                                ok: false,
+                            };
+                            (json!({ "ok": false, "error": msg }).to_string(), ev)
+                        }
+                    }
+                }
+                _ => {
+                    let ev = ZotToolEvent {
+                        name: "remove_task".to_owned(),
+                        summary: "Task not found for this Zot.".to_owned(),
+                        task_id: Some(task_id.to_owned()),
+                        ok: false,
+                    };
+                    (
+                        json!({ "ok": false, "error": "Task not found for this Zot." }).to_string(),
+                        ev,
+                    )
+                }
+            }
+        }
+        other => {
+            let ev = ZotToolEvent {
+                name: other.to_owned(),
+                summary: format!("Unsupported tool '{other}'."),
+                task_id: None,
+                ok: false,
+            };
+            (
+                json!({ "ok": false, "error": format!("Unknown tool '{other}'") }).to_string(),
+                ev,
+            )
+        }
+    }
+}
+
+fn format_cadence_human(minutes: i64) -> String {
+    if minutes % 1440 == 0 {
+        let days = minutes / 1440;
+        if days == 1 {
+            "day".to_owned()
+        } else {
+            format!("{days} days")
+        }
+    } else if minutes % 60 == 0 {
+        let hours = minutes / 60;
+        if hours == 1 {
+            "hour".to_owned()
+        } else {
+            format!("{hours} hours")
+        }
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+/// Sends a chat message to a specific Zot, runs a bounded tool-enabled response
+/// (giving Zot `add_task`, `list_tasks`, and `update_task` tools plus its
+/// configured standing tools and optional shared memory), persists both sides,
+/// and optionally streams live events to `stream_tx`.
+pub async fn send_zot_chat_message(
+    state: &AppState,
+    user_id: &str,
+    agent_id: &str,
+    content: &str,
+    model_override: Option<&str>,
+    stream_tx: Option<tokio::sync::mpsc::Sender<ZotChatStreamEvent>>,
+) -> anyhow::Result<SendZotMessageResponse> {
+    let trimmed = content.trim();
+    ensure!(!trimmed.is_empty(), "Message content cannot be empty.");
+
+    let agent = state.db.get_persistent_agent(user_id, agent_id).await?;
+    ensure!(
+        agent.status != "retired",
+        "{} is retired. Restore it before chatting.",
+        agent.name
+    );
+
+    let settings = state.db.automation_settings(user_id).await?;
+    let model = resolve_model_for_user(
+        state,
+        &settings,
+        model_override,
+        agent.model.as_deref(),
+        true,
+    )
+    .await?;
+
+    // Mark any unread proactive messages read now that the user is replying in this window.
+    let _ = state.db.mark_zot_messages_read(user_id, &agent.id).await;
+
+    let user_message = state
+        .db
+        .append_zot_message(
+            user_id,
+            &agent.id,
+            "user",
+            "chat",
+            trimmed,
+            None,
+            None,
+            &[],
+            None,
+            true,
+        )
+        .await?;
+
+    if let Some(ref tx) = stream_tx {
+        let _ = tx
+            .send(ZotChatStreamEvent::UserMessage {
+                message: user_message.clone(),
+            })
+            .await;
+    }
+
+    let tasks = state
+        .db
+        .list_persistent_goals(user_id, Some(&agent.id))
+        .await
+        .unwrap_or_default();
+    let history = state
+        .db
+        .list_zot_messages(user_id, &agent.id, 30)
+        .await
+        .unwrap_or_default();
+
+    let mut system = format!(
+        "You are {}, a persistent agent on the user's Brazier host. Today is {}.\n\
+         You are chatting directly with the user in your dedicated Zot window.\n\
+         - Respond conversationally, accurately, and concisely.\n\
+         - You have tools (`add_task`, `list_tasks`, `update_task`, `remove_task`) to add, inspect, modify, or remove your own ongoing background tasks.\n\
+         - Whenever the user asks you to monitor, track, research, remind, change, or stop tracking something, call the appropriate task tool right away so your Tasks list stays in sync, and confirm what you changed.\n\
+         - Background task updates will be posted proactively into this same chat window.",
+        agent.name,
+        format_utc_day(now_ms())
+    );
+    if !agent.role_description.trim().is_empty() {
+        system.push_str("\n\nRole: ");
+        system.push_str(agent.role_description.trim());
+    }
+    if !agent.instructions.trim().is_empty() {
+        system.push_str("\n\nStanding instructions:\n");
+        system.push_str(agent.instructions.trim());
+    }
+    if !tasks.is_empty() {
+        system.push_str("\n\nYour current tasks:\n");
+        for g in &tasks {
+            system.push_str(&format!(
+                "- [id: {}] {} ({}, every {})",
+                g.id,
+                g.title,
+                g.status,
+                format_cadence_human(g.cadence_minutes)
+            ));
+            if !g.progress_summary.is_empty() {
+                system.push_str(&format!(" — {}", g.progress_summary));
+            }
+            system.push('\n');
+        }
+    }
+    if agent.use_shared_memory {
+        let memories = state
+            .db
+            .user(user_id)
+            .search_memories(Some(trimmed), 6)
+            .await
+            .unwrap_or_default();
+        if !memories.is_empty() {
+            system.push_str("\n\nRelevant user memories:\n");
+            for m in memories {
+                system.push_str(&format!("- {}\n", m.text));
+            }
+        }
+    }
+
+    let mut messages = Vec::with_capacity(history.len() + 1);
+    messages.push(OpenAiMessage {
+        role: "system".to_owned(),
+        content: Value::String(system),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: None,
+    });
+    for msg in &history {
+        let role = if msg.role == "user" {
+            "user"
+        } else {
+            "assistant"
+        };
+        messages.push(OpenAiMessage {
+            role: role.to_owned(),
+            content: Value::String(msg.content.clone()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+        });
+    }
+
+    let mut collected_text = String::new();
+    let mut tool_events: Vec<ZotToolEvent> = Vec::new();
+    let max_rounds = 4usize;
+
+    for _round in 0..max_rounds {
+        let use_builtin = !agent.allowed_tools.is_empty();
+        let request = ChatCompletionRequest {
+            model: model.clone(),
+            messages: messages.clone(),
+            stream: true,
+            tools: Some(zot_self_tools_schema()),
+            temperature: Some(0.5),
+            top_p: None,
+            max_tokens: None,
+            seed: None,
+            enable_reasoning: None,
+            reasoning_budget_tokens: None,
+            tool_choice: None,
+            builtin_tools: use_builtin.then_some(true),
+            builtin_tool_names: use_builtin.then(|| agent.allowed_tools.clone()),
+            brazier_mode: Some("chat".to_owned()),
+            brazier_memory: agent.use_shared_memory.then(|| MemoryTurn {
+                user_id: user_id.to_owned(),
+                source_conversation_id: None,
+                source_message_id: None,
+            }),
+            llama_slot: None,
+        };
+
+        let mut stream = state.runtime.generate_stream(&request).await?;
+        let mut round_text = String::new();
+        let mut client_calls = Vec::new();
+
+        while let Some(event) = stream.recv().await {
+            match event {
+                Ok(StreamEvent::Content(delta)) => {
+                    round_text.push_str(&delta);
+                    collected_text.push_str(&delta);
+                    if let Some(ref tx) = stream_tx {
+                        let _ = tx.send(ZotChatStreamEvent::Delta { content: delta }).await;
+                    }
+                }
+                Ok(StreamEvent::ClientToolCalls(calls)) => {
+                    client_calls.extend(calls);
+                }
+                Ok(StreamEvent::TranscriptMessage(tm)) => {
+                    messages.push(tm);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if let Some(ref tx) = stream_tx {
+                        let _ = tx
+                            .send(ZotChatStreamEvent::Error {
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if client_calls.is_empty() {
+            break;
+        }
+
+        let tool_calls_json: Vec<Value> = client_calls
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "type": "function",
+                    "function": {
+                        "name": c.name,
+                        "arguments": c.arguments,
+                    }
+                })
+            })
+            .collect();
+        messages.push(OpenAiMessage {
+            role: "assistant".to_owned(),
+            content: if round_text.is_empty() {
+                Value::Null
+            } else {
+                Value::String(round_text)
+            },
+            reasoning_content: None,
+            tool_calls: Some(Value::Array(tool_calls_json)),
+            tool_call_id: None,
+        });
+
+        for call in client_calls {
+            let (result_json, ev) =
+                execute_zot_tool_call(&state.db, user_id, &agent, &call.name, &call.arguments)
+                    .await;
+            if let Some(ref tx) = stream_tx {
+                let _ = tx
+                    .send(ZotChatStreamEvent::Tool { event: ev.clone() })
+                    .await;
+            }
+            tool_events.push(ev);
+            messages.push(OpenAiMessage {
+                role: "tool".to_owned(),
+                content: Value::String(result_json),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some(call.id),
+            });
+        }
+    }
+
+    let final_reply = if collected_text.trim().is_empty() && !tool_events.is_empty() {
+        tool_events
+            .iter()
+            .map(|e| e.summary.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        collected_text.trim().to_owned()
+    };
+
+    let assistant_message = state
+        .db
+        .append_zot_message(
+            user_id,
+            &agent.id,
+            "assistant",
+            "chat",
+            &final_reply,
+            None,
+            None,
+            &tool_events,
+            Some(&model),
+            true,
+        )
+        .await?;
+
+    if !tool_events.is_empty() {
+        state.automations.notify_change();
+    }
+
+    if let Some(ref tx) = stream_tx {
+        let _ = tx
+            .send(ZotChatStreamEvent::AssistantMessage {
+                message: assistant_message.clone(),
+            })
+            .await;
+        let _ = tx.send(ZotChatStreamEvent::Done).await;
+    }
+
+    Ok(SendZotMessageResponse {
+        user_message,
+        assistant_message,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2093,5 +3076,154 @@ mod tests {
         // If budget is too small for any local model, defer cleanly instead of using remote.
         settings.max_background_memory_mb = Some(1024);
         assert!(select_model_for_resources("local-70b", &settings, &res, &models).is_err());
+    }
+
+    #[tokio::test]
+    async fn zot_chat_messages_self_task_tool_and_proactive_unread() {
+        use brazier_protocol::automations::{CreatePersistentAgent, UpdateAutomationSettings};
+        use brazier_storage::{db::Database, users::ADMIN_USER_ID};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).await.unwrap();
+        db.update_automation_settings(
+            ADMIN_USER_ID,
+            UpdateAutomationSettings {
+                enabled: Some(true),
+                persistent_agent_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let agents = db.list_persistent_agents(ADMIN_USER_ID).await.unwrap();
+        let primary = &agents[0];
+        let other = db
+            .create_persistent_agent(
+                ADMIN_USER_ID,
+                CreatePersistentAgent {
+                    name: "Scout".into(),
+                    is_primary: false,
+                    role_description: String::new(),
+                    instructions: String::new(),
+                    model: None,
+                    use_shared_memory: true,
+                    allowed_tools: vec![],
+                },
+            )
+            .await
+            .unwrap();
+
+        // Zot uses its own add_task tool to create a task for itself.
+        let (out, ev) = execute_zot_tool_call(
+            &db,
+            ADMIN_USER_ID,
+            primary,
+            "add_task",
+            r#"{"title":"Daily digest","instructions":"Summarize news","cadence_minutes":1440}"#,
+        )
+        .await;
+        assert!(ev.ok, "{out}");
+        let created_id = ev.task_id.clone().unwrap();
+
+        // list_tasks returns the created task.
+        let (list_out, list_ev) =
+            execute_zot_tool_call(&db, ADMIN_USER_ID, primary, "list_tasks", "{}").await;
+        assert!(list_ev.ok);
+        assert!(list_out.contains("Daily digest"));
+
+        // Another Zot cannot update primary's task.
+        let (_, cross_ev) = execute_zot_tool_call(
+            &db,
+            ADMIN_USER_ID,
+            &other,
+            "update_task",
+            &format!(r#"{{"task_id":"{created_id}","status":"paused"}}"#),
+        )
+        .await;
+        assert!(!cross_ev.ok);
+
+        // Primary Zot can modify its own task (title, instructions, criteria, cadence, status).
+        let (upd_out, upd_ev) = execute_zot_tool_call(
+            &db,
+            ADMIN_USER_ID,
+            primary,
+            "update_task",
+            &format!(
+                r#"{{"task_id":"{created_id}","title":"Evening digest","instructions":"Summarize evening news","success_criteria":"Under 5 bullets","cadence_minutes":720,"status":"paused"}}"#
+            ),
+        )
+        .await;
+        assert!(upd_ev.ok, "{upd_out}");
+        let modified = db
+            .get_persistent_goal(ADMIN_USER_ID, &created_id)
+            .await
+            .unwrap();
+        assert_eq!(modified.title, "Evening digest");
+        assert_eq!(modified.instructions, "Summarize evening news");
+        assert_eq!(modified.success_criteria, "Under 5 bullets");
+        assert_eq!(modified.cadence_minutes, 720);
+        assert_eq!(modified.status, "paused");
+
+        // Another Zot cannot remove primary's task.
+        let (_, cross_rm) = execute_zot_tool_call(
+            &db,
+            ADMIN_USER_ID,
+            &other,
+            "remove_task",
+            &format!(r#"{{"task_id":"{created_id}"}}"#),
+        )
+        .await;
+        assert!(!cross_rm.ok);
+
+        // Primary Zot can remove its own task.
+        let (rm_out, rm_ev) = execute_zot_tool_call(
+            &db,
+            ADMIN_USER_ID,
+            primary,
+            "remove_task",
+            &format!(r#"{{"task_id":"{created_id}"}}"#),
+        )
+        .await;
+        assert!(rm_ev.ok, "{rm_out}");
+        assert!(
+            db.list_persistent_goals(ADMIN_USER_ID, Some(&primary.id))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Proactive message shows up as unread until marked read.
+        let proactive = db
+            .append_zot_message(
+                ADMIN_USER_ID,
+                &primary.id,
+                "assistant",
+                "proactive",
+                "**Daily digest**\n\nHere is what changed.",
+                None,
+                None,
+                &[],
+                Some("qwen"),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(proactive.read_at_ms.is_none());
+        let unread = db.zot_unread_counts(ADMIN_USER_ID).await.unwrap();
+        assert_eq!(unread.get(&primary.id).copied(), Some(1));
+
+        db.mark_zot_messages_read(ADMIN_USER_ID, &primary.id)
+            .await
+            .unwrap();
+        let unread_after = db.zot_unread_counts(ADMIN_USER_ID).await.unwrap();
+        assert_eq!(unread_after.get(&primary.id).copied(), None);
+
+        let msgs = db
+            .list_zot_messages(ADMIN_USER_ID, &primary.id, 50)
+            .await
+            .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].kind, "proactive");
     }
 }

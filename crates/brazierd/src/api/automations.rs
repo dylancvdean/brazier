@@ -1,14 +1,19 @@
 //! Authenticated HTTP routes for Zot persistent agents, scheduled tasks,
 //! daemon dreaming, and administrator agent access controls.
 
-use axum::routing::{get, patch, post, put};
+use axum::{
+    extract::Query,
+    response::sse::{Event, KeepAlive, Sse},
+    routing::{get, patch, post, put},
+};
 use brazier_protocol::automations::{
     AdminAccessSummary, AgentAccessDefaults, AutomationActivity, AutomationSettings,
     AutomationsOverview, CreatePersistentAgent, CreatePersistentGoal, CreateScheduledJob,
-    DreamRunRecord, PersistentAgent, PersistentGoal, ScheduledJob, SteerGoalRequest,
-    UpdateAutomationSettings, UpdatePersistentAgent, UpdatePersistentGoal, UpdateScheduledJob,
-    UpdateUserAccessRequest,
+    DreamRunRecord, PersistentAgent, PersistentGoal, ScheduledJob, SendZotMessageRequest,
+    SendZotMessageResponse, SteerGoalRequest, UpdateAutomationSettings, UpdatePersistentAgent,
+    UpdatePersistentGoal, UpdateScheduledJob, UpdateUserAccessRequest,
 };
+use futures::stream::Stream;
 
 use super::*;
 use crate::automations as worker;
@@ -53,6 +58,20 @@ pub(super) fn routes() -> Router<AppState> {
         .route(
             "/api/v1/automations/agents/{agent_id}/goals",
             get(list_agent_goals).post(create_goal),
+        )
+        .route(
+            "/api/v1/automations/agents/{agent_id}/messages",
+            get(list_agent_messages)
+                .post(send_agent_message)
+                .delete(clear_agent_messages),
+        )
+        .route(
+            "/api/v1/automations/agents/{agent_id}/messages/stream",
+            post(stream_agent_message),
+        )
+        .route(
+            "/api/v1/automations/agents/{agent_id}/messages/read",
+            post(mark_agent_messages_read),
         )
         .route(
             "/api/v1/automations/goals/{goal_id}",
@@ -182,6 +201,11 @@ async fn overview(
         .automation_usage_today(&auth.user_id)
         .await
         .map_err(ApiError::internal)?;
+    let unread_counts = state
+        .db
+        .zot_unread_counts(&auth.user_id)
+        .await
+        .map_err(ApiError::internal)?;
     let host_resources = worker::probe_host_resources(&state, &settings).await;
 
     Ok(Json(AutomationsOverview {
@@ -200,6 +224,7 @@ async fn overview(
         dream_history,
         activity,
         usage_today,
+        unread_counts,
     }))
 }
 
@@ -665,4 +690,126 @@ async fn cancel_activity(
         .cancel_activity(&auth.user_id, &activity_id)
         .await;
     Ok(Json(json!({ "cancelled": cancelled })))
+}
+
+// ---------------------------------------------------------------------------
+// Zot per-agent chat messages (interactive, streaming, proactive & read state)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct MessageListQuery {
+    limit: Option<i64>,
+}
+
+async fn list_agent_messages(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(agent_id): Path<String>,
+    Query(query): Query<MessageListQuery>,
+) -> ApiResult<Json<Value>> {
+    let messages = state
+        .db
+        .list_zot_messages(&auth.user_id, &agent_id, query.limit.unwrap_or(100))
+        .await
+        .map_err(map_store_error)?;
+    Ok(Json(json!({ "data": messages })))
+}
+
+async fn send_agent_message(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(agent_id): Path<String>,
+    Json(body): Json<SendZotMessageRequest>,
+) -> ApiResult<Json<SendZotMessageResponse>> {
+    let response = worker::send_zot_chat_message(
+        &state,
+        &auth.user_id,
+        &agent_id,
+        &body.content,
+        body.model.as_deref(),
+        None,
+    )
+    .await
+    .map_err(map_store_error)?;
+    Ok(Json(response))
+}
+
+async fn stream_agent_message(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(agent_id): Path<String>,
+    Json(body): Json<SendZotMessageRequest>,
+) -> ApiResult<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>> {
+    let content = body.content.trim().to_owned();
+    if content.is_empty() {
+        return Err(ApiError::bad_request("Message content cannot be empty."));
+    }
+    // Validate agent existence/status synchronously before opening the SSE stream.
+    let agent = state
+        .db
+        .get_persistent_agent(&auth.user_id, &agent_id)
+        .await
+        .map_err(map_store_error)?;
+    if agent.status == "retired" {
+        return Err(ApiError::conflict(format!(
+            "{} is retired. Restore it before chatting.",
+            agent.name
+        )));
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<worker::ZotChatStreamEvent>(64);
+    let user_id = auth.user_id.clone();
+    let model = body.model.clone();
+    tokio::spawn(async move {
+        if let Err(err) = worker::send_zot_chat_message(
+            &state,
+            &user_id,
+            &agent_id,
+            &content,
+            model.as_deref(),
+            Some(tx.clone()),
+        )
+        .await
+        {
+            let _ = tx
+                .send(worker::ZotChatStreamEvent::Error {
+                    message: err.to_string(),
+                })
+                .await;
+            let _ = tx.send(worker::ZotChatStreamEvent::Done).await;
+        }
+    });
+
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        let ev = rx.recv().await?;
+        let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_owned());
+        Some((Ok(Event::default().data(payload)), rx))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn mark_agent_messages_read(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(agent_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let updated = state
+        .db
+        .mark_zot_messages_read(&auth.user_id, &agent_id)
+        .await
+        .map_err(map_store_error)?;
+    Ok(Json(json!({ "marked_read": updated })))
+}
+
+async fn clear_agent_messages(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(agent_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let deleted = state
+        .db
+        .clear_zot_messages(&auth.user_id, &agent_id)
+        .await
+        .map_err(map_store_error)?;
+    Ok(Json(json!({ "deleted": deleted })))
 }

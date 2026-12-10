@@ -2,8 +2,10 @@ import BrazierKit
 import SwiftUI
 
 /// Dedicated Zots workspace where the sidebar lists the user's Primary Zot
-/// (with optional custom name) and any additional named Zots allowed by host policy,
-/// replacing the chat list.
+/// (with optional custom name) and any additional named Zots allowed by host policy.
+/// The primary interface for each Zot is a live chat window where Zot responds,
+/// uses its own task tools (`add_task`, `list_tasks`, `update_task`), and posts
+/// proactive updates from background runs; Tasks and Settings live right beside Chat.
 struct ZotsWorkspace: View {
     let store: AppStore
     @Binding var columns: NavigationSplitViewVisibility
@@ -17,13 +19,18 @@ struct ZotsWorkspace: View {
             WorkspaceSplitView(store: store, columns: $columns, showingConnections: $showingConnections) {
                 EmptyView()
             } content: {
-                ContentUnavailableView("Zots", systemImage: "bolt.circle", description: Text("Connect to a Brazier host to manage your Zots."))
+                ContentUnavailableView("Zots", systemImage: "bolt.circle", description: Text("Connect to a Brazier host to chat with your Zots."))
             }
         }
     }
 }
 
 private struct ZotsWorkspaceContent: View {
+    private enum Pane: String, CaseIterable, Identifiable {
+        case chat = "Chat", tasks = "Tasks", settings = "Settings"
+        var id: Self { self }
+    }
+
     let client: BrazierClient
     let store: AppStore
     @Binding var columns: NavigationSplitViewVisibility
@@ -32,12 +39,22 @@ private struct ZotsWorkspaceContent: View {
     @State private var overview: AutomationsOverview?
     @State private var models: [LocalModel] = []
     @State private var selectedAgentID: String?
+    @State private var pane: Pane = .chat
     @State private var activity = Activity()
+
+    // Chat state for the currently selected Zot
+    @State private var messages: [ZotMessage] = []
+    @State private var draft = ""
+    @State private var sending = false
+    @State private var streamingText = ""
+    @State private var streamingTools: [ZotToolEvent] = []
+    @State private var streamTask: Task<Void, Never>?
+    @State private var confirmingClearChat = false
 
     // Onboarding primary Zot optional name
     @State private var initialPrimaryName = ""
 
-    // Rename sheet
+    // Rename alert
     @State private var renamingAgent: PersistentAgent?
     @State private var renameDraft = ""
 
@@ -95,7 +112,27 @@ private struct ZotsWorkspaceContent: View {
             detail
         }
         .task { await load() }
-        .onChange(of: selectedAgent?.id) { syncDrafts() }
+        .task(id: selectedAgent?.id) {
+            await loadMessages(markRead: pane == .chat)
+            syncDrafts()
+        }
+        .onChange(of: pane) {
+            if pane == .chat {
+                Task { await loadMessages(markRead: true) }
+            }
+        }
+        // Poll lightly so proactive background messages appear live in the chat window.
+        .task(id: selectedAgent?.id) {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(8)) } catch { break }
+                guard !sending else { continue }
+                await pollSilently()
+            }
+        }
+        .onDisappear {
+            streamTask?.cancel()
+            streamTask = nil
+        }
         .sheet(isPresented: $creatingAgent) { newAgentSheet }
         .sheet(item: $addingGoalFor) { agent in newGoalSheet(for: agent) }
         .sheet(item: $steeringGoal) { goal in steerGoalSheet(for: goal) }
@@ -116,6 +153,19 @@ private struct ZotsWorkspaceContent: View {
                  ? "Give your primary Zot a custom name, or leave it blank to use “Zot”."
                  : "Choose a name for this Zot.")
         }
+        .confirmationDialog("Clear chat history with \(selectedAgent?.name ?? "this Zot")?",
+                            isPresented: $confirmingClearChat, titleVisibility: .visible) {
+            Button("Clear Chat", role: .destructive) {
+                guard let id = selectedAgent?.id else { return }
+                mutate {
+                    try await client.clearZotMessages(agentID: id)
+                    messages = []
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes chat messages for this Zot. Its saved tasks and settings are kept.")
+        }
     }
 
     // MARK: - Sidebar (replaces Chats list)
@@ -131,6 +181,7 @@ private struct ZotsWorkspaceContent: View {
                 ForEach(activeAgents) { agent in
                     let isSelected = selectedAgent?.id == agent.id
                     let goalCount = (overview?.goals ?? []).filter { $0.agent_id == agent.id && $0.status == "active" }.count
+                    let unread = overview?.unread_counts?[agent.id] ?? 0
                     Button {
                         selectedAgentID = agent.id
                     } label: {
@@ -140,7 +191,7 @@ private struct ZotsWorkspaceContent: View {
                                 .frame(width: 7, height: 7)
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 5) {
-                                    Text(agent.name).lineLimit(1).fontWeight(isSelected ? .semibold : .regular)
+                                    Text(agent.name).lineLimit(1).fontWeight(isSelected || unread > 0 ? .semibold : .regular)
                                     if agent.is_primary {
                                         Text("Primary")
                                             .font(.caption2)
@@ -149,11 +200,18 @@ private struct ZotsWorkspaceContent: View {
                                     }
                                 }
                                 Text(goalCount == 0
-                                     ? (agent.status == "paused" ? "Paused" : "Ready")
-                                     : "\(goalCount) active \(goalCount == 1 ? "goal" : "goals")")
+                                     ? (agent.status == "paused" ? "Paused" : "Ready to chat")
+                                     : "\(goalCount) active \(goalCount == 1 ? "task" : "tasks")")
                                     .font(.caption2).foregroundStyle(.secondary)
                             }
                             Spacer()
+                            if unread > 0 {
+                                Text("\(unread)")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Color.accentColor, in: Capsule())
+                            }
                         }
                         .padding(.vertical, 3)
                         .padding(.horizontal, 4)
@@ -246,7 +304,7 @@ private struct ZotsWorkspaceContent: View {
                 .foregroundStyle(Color.accentColor)
             Text("Meet Zot")
                 .font(.title.weight(.semibold))
-            Text("Give your personal persistent agent ongoing responsibilities on \(overview.host_name). Zot checks in on a schedule, works in the background when host resources allow, and stays quiet when nothing has changed.")
+            Text("Chat directly with your personal persistent agent on \(overview.host_name). Ask Zot to track ongoing tasks, and it will follow up proactively right in this window whenever something matters.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 460)
@@ -278,162 +336,456 @@ private struct ZotsWorkspaceContent: View {
 
     private func agentDetailView(_ agent: PersistentAgent, overview: AutomationsOverview) -> some View {
         let goals = overview.goals.filter { $0.agent_id == agent.id }
+        let activeGoalCount = goals.filter { $0.status == "active" || $0.status == "needs_input" }.count
         let entries = overview.activity.filter { $0.agent_id == agent.id }
 
         return VStack(spacing: 0) {
-            // Top bar
+            // Header with Chat | Tasks | Settings switcher
             HStack(spacing: 10) {
                 Circle()
                     .fill(agent.status == "active" ? Color.green : Color.orange)
                     .frame(width: 9, height: 9)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
-                        Text(agent.name).font(.title3.weight(.semibold))
+                        Text(agent.name).font(.headline)
                         if agent.is_primary {
-                            Text("Primary Zot")
-                                .font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
+                            Text("Primary")
+                                .font(.caption2).padding(.horizontal, 6).padding(.vertical, 1)
                                 .background(Color.accentColor.opacity(0.16), in: Capsule())
                         }
-                        Text(agent.status.capitalized)
-                            .font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(.quaternary, in: Capsule())
+                        if agent.status != "active" {
+                            Text(agent.status.capitalized)
+                                .font(.caption2).padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(Color.orange.opacity(0.18), in: Capsule())
+                        }
                     }
                     Text(agent.role_description.isEmpty
-                         ? "Persistent agent on \(overview.host_name)"
+                         ? (agent.model ?? "Default chat model")
                          : agent.role_description)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
-                Button("Rename…") { renamingAgent = agent; renameDraft = agent.name }
-                    .controlSize(.small)
-                if agent.status == "active" {
-                    Button("Pause") { mutate { _ = try await client.transitionPersistentAgent(agent.id, action: "pause") } }
-                        .controlSize(.small)
-                } else if agent.status == "paused" {
-                    Button("Resume") { mutate { _ = try await client.transitionPersistentAgent(agent.id, action: "resume") } }
-                        .buttonStyle(.borderedProminent).controlSize(.small)
+                Picker("View", selection: $pane) {
+                    Text("Chat").tag(Pane.chat)
+                    Text(activeGoalCount > 0 ? "Tasks (\(activeGoalCount))" : "Tasks").tag(Pane.tasks)
+                    Text("Settings").tag(Pane.settings)
                 }
-                Button("Automations…") { openAutomationsSettings() }
-                    .controlSize(.small)
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 260)
             }
-            .padding(.horizontal, 18).padding(.vertical, 12)
+            .padding(.horizontal, 16).padding(.vertical, 10)
             .background(.bar)
             Divider()
 
-            Form {
-                if !overview.settings.enabled || overview.settings.paused || overview.settings.isStopped {
-                    Section {
-                        HStack {
-                            Image(systemName: "pause.circle.fill").foregroundStyle(.orange)
-                            Text(overview.settings.isStopped
-                                 ? "All background work is stopped on \(overview.host_name)."
-                                 : overview.settings.paused
-                                 ? "Scheduled execution is paused on \(overview.host_name)."
-                                 : "Background execution is currently turned off on \(overview.host_name).")
-                                .font(.callout)
-                            Spacer()
-                            Button("Enable / Resume") {
-                                mutate {
-                                    _ = try await client.saveAutomationSettings(.object([
-                                        "enabled": .bool(true),
-                                        "paused": .bool(false)
-                                    ]))
-                                }
+            if let banner = hostBanner(overview) {
+                HStack(spacing: 10) {
+                    Image(systemName: "pause.circle.fill").foregroundStyle(.orange)
+                    Text(banner).font(.caption).lineLimit(2)
+                    Spacer()
+                    if !overview.settings.enabled || overview.settings.paused || overview.settings.isStopped {
+                        Button("Enable / Resume") {
+                            mutate {
+                                _ = try await client.saveAutomationSettings(.object([
+                                    "enabled": .bool(true),
+                                    "paused": .bool(false)
+                                ]))
                             }
-                            .buttonStyle(.borderedProminent).controlSize(.small)
                         }
-                    }
-                } else if let blocked = overview.host_resources?.launch_blocked_reason {
-                    Section {
-                        WarningBox(text: blocked)
-                    }
-                }
-
-                // Responsibilities / Goals
-                Section {
-                    if goals.isEmpty {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("No ongoing responsibilities yet")
-                                    .font(.subheadline.weight(.medium))
-                                Text("Give \(agent.name) something to monitor, research, or prepare on a cadence.")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("Add Responsibility…") { addingGoalFor = agent }
-                                .buttonStyle(.borderedProminent)
-                        }
-                        .padding(.vertical, 4)
+                        .controlSize(.small)
                     } else {
-                        ForEach(goals) { goal in
-                            goalCard(goal)
-                        }
-                    }
-                } header: {
-                    HStack {
-                        Text("Responsibilities (\(goals.count))")
-                        Spacer()
-                        Button("Add Responsibility…", systemImage: "plus") { addingGoalFor = agent }
+                        Button("Automations…") { openAutomationsSettings() }
                             .controlSize(.small)
                     }
                 }
+                .padding(.horizontal, 16).padding(.vertical, 7)
+                .background(Color.orange.opacity(0.10))
+                Divider()
+            }
 
-                // Identity & Model Configuration
-                Section("Configuration") {
-                    TextField("Role", text: $editRole, prompt: Text("What this Zot focuses on"))
-                    TextField("Standing instructions", text: $editInstructions,
-                              prompt: Text("How this Zot should think and report"), axis: .vertical)
-                        .lineLimit(2...5)
-                    Picker("Model", selection: $editModel) {
-                        Text("Host default chat model").tag("")
-                        ForEach(chatModels) { Text($0.id).tag($0.id) }
+            switch pane {
+            case .chat:
+                chatPane(agent, goals: goals)
+            case .tasks:
+                tasksPane(agent, goals: goals, entries: entries)
+            case .settings:
+                settingsPane(agent, overview: overview)
+            }
+        }
+    }
+
+    private func hostBanner(_ overview: AutomationsOverview) -> String? {
+        if overview.settings.isStopped {
+            return "All background work is stopped on \(overview.host_name). You can still chat, or re-enable to resume proactive tasks."
+        }
+        if overview.settings.paused {
+            return "Background execution is paused on \(overview.host_name)."
+        }
+        if !overview.settings.enabled {
+            return "Background execution is turned off on \(overview.host_name). Enable it so Zot can run tasks proactively."
+        }
+        return overview.host_resources?.launch_blocked_reason
+    }
+
+    // MARK: - Primary Pane: Chat
+
+    private func chatPane(_ agent: PersistentAgent, goals: [PersistentGoal]) -> some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        if messages.isEmpty && !sending {
+                            chatEmptyState(agent, goals: goals)
+                        } else {
+                            ForEach(messages) { message in
+                                messageBubble(message, agentName: agent.name)
+                                    .id(message.id)
+                            }
+                            if sending {
+                                streamingBubble(agentName: agent.name)
+                                    .id("zot-streaming")
+                            }
+                        }
                     }
-                    Toggle("Allow reading shared chat memories", isOn: $editSharedMemory)
+                    .padding(18)
+                }
+                .onChange(of: messages.count) {
+                    if let last = messages.last {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: streamingText) {
+                    if sending {
+                        proxy.scrollTo("zot-streaming", anchor: .bottom)
+                    }
+                }
+            }
+
+            if let issue = activity.issue {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(issue).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button { activity.issue = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 6)
+                .background(Color.orange.opacity(0.08))
+            }
+
+            Divider()
+            HStack(alignment: .bottom, spacing: 10) {
+                TextField("Message \(agent.name)… (ask to add, modify, or remove tasks)", text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...6)
+                    .padding(10)
+                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+                    .onSubmit {
+                        if !sending { sendCurrentDraft(to: agent) }
+                    }
+                if sending {
+                    Button {
+                        streamTask?.cancel()
+                        streamTask = nil
+                        sending = false
+                        streamingText = ""
+                        streamingTools = []
+                    } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.red)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Stop")
+                } else {
+                    Button {
+                        sendCurrentDraft(to: agent)
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                             ? Color.secondary : Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help("Send")
+                }
+            }
+            .padding(14)
+            .background(.bar)
+        }
+    }
+
+    private func chatEmptyState(_ agent: PersistentAgent, goals: [PersistentGoal]) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "bolt.circle.fill")
+                .font(.system(size: 38))
+                .foregroundStyle(Color.accentColor)
+            Text("Chat with \(agent.name)")
+                .font(.title3.weight(.semibold))
+            Text("Message \(agent.name) directly, ask it to create or adjust ongoing tasks, and receive proactive updates right here whenever something changes.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: 440)
+
+            VStack(spacing: 8) {
+                starterChip("Add a daily task to prepare a morning briefing on my active goals", agent: agent)
+                starterChip(goals.isEmpty
+                            ? "Help me set up my first ongoing task"
+                            : "Summarize the tasks you are currently tracking", agent: agent)
+            }
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 48)
+    }
+
+    private func starterChip(_ prompt: String, agent: PersistentAgent) -> some View {
+        Button {
+            draft = prompt
+            sendCurrentDraft(to: agent)
+        } label: {
+            Text(prompt)
+                .font(.callout)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(.quaternary.opacity(0.6), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func messageBubble(_ message: ZotMessage, agentName: String) -> some View {
+        let isUser = message.role == "user"
+        return HStack(alignment: .top) {
+            if isUser { Spacer(minLength: 60) }
+            VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
+                if !isUser {
+                    HStack(spacing: 6) {
+                        Image(systemName: message.isProactive ? "sparkles" : "bolt.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(message.kind == "needs_input" ? Color.orange : Color.accentColor)
+                        Text(agentName).font(.caption.weight(.semibold))
+                        if message.kind == "needs_input" {
+                            Text("Needs your input")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(Color.orange.opacity(0.18), in: Capsule())
+                                .foregroundStyle(.orange)
+                        } else if message.isProactive {
+                            Text("Proactive update")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.16), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                }
+
+                if !message.tool_events.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(message.tool_events.enumerated()), id: \.offset) { _, ev in
+                            HStack(spacing: 5) {
+                                Image(systemName: ev.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .foregroundStyle(ev.ok ? .green : .red)
+                                Text(ev.summary)
+                            }
+                            .font(.caption)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+
+                markdownText(message.content)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 12).padding(.vertical, 9)
+                    .background(
+                        isUser
+                            ? Color.accentColor.opacity(0.18)
+                            : (message.isProactive
+                               ? Color.accentColor.opacity(0.08)
+                               : Color.primary.opacity(0.06)),
+                        in: RoundedRectangle(cornerRadius: 12)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(
+                                message.kind == "needs_input"
+                                    ? Color.orange.opacity(0.5)
+                                    : (message.isProactive ? Color.accentColor.opacity(0.35) : .clear),
+                                lineWidth: 1
+                            )
+                    )
+
+                Text([message.model, String(message.created_at.prefix(16))].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption2).foregroundStyle(.tertiary)
+            }
+            if !isUser { Spacer(minLength: 40) }
+        }
+    }
+
+    private func streamingBubble(agentName: String) -> some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(agentName).font(.caption.weight(.semibold))
+                }
+                if !streamingTools.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(streamingTools.enumerated()), id: \.offset) { _, ev in
+                            HStack(spacing: 5) {
+                                Image(systemName: ev.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .foregroundStyle(ev.ok ? .green : .red)
+                                Text(ev.summary)
+                            }
+                            .font(.caption)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+                if !streamingText.isEmpty {
+                    markdownText(streamingText)
+                        .padding(.horizontal, 12).padding(.vertical, 9)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
+            Spacer(minLength: 40)
+        }
+    }
+
+    private func markdownText(_ source: String) -> Text {
+        if let attr = try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+            return Text(attr)
+        }
+        return Text(source)
+    }
+
+    // MARK: - Tasks Pane
+
+    private func tasksPane(_ agent: PersistentAgent, goals: [PersistentGoal], entries: [AutomationActivity]) -> some View {
+        Form {
+            Section {
+                if goals.isEmpty {
                     HStack {
-                        if let policy = policyLabel(overview.settings.model_selection_policy) {
-                            Text("Resource policy: \(policy)")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("No tasks yet").font(.subheadline.weight(.medium))
+                            Text("Add a task here, or ask \(agent.name) in Chat to create one for itself.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Save Changes") {
-                            mutate {
-                                _ = try await client.updatePersistentAgent(agent.id, body: .object([
-                                    "role_description": .string(editRole.trimmingCharacters(in: .whitespacesAndNewlines)),
-                                    "instructions": .string(editInstructions.trimmingCharacters(in: .whitespacesAndNewlines)),
-                                    "model": editModel.isEmpty ? .null : .string(editModel),
-                                    "use_shared_memory": .bool(editSharedMemory)
-                                ]))
-                                activity.notice = "Saved \(agent.name) configuration."
-                            }
+                        Button("Add Task…") { addingGoalFor = agent }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    ForEach(goals) { goal in goalCard(goal) }
+                }
+            } header: {
+                HStack {
+                    Text("Tasks (\(goals.count))")
+                    Spacer()
+                    Button("Add Task…", systemImage: "plus") { addingGoalFor = agent }
+                        .controlSize(.small)
+                }
+            }
+
+            Section {
+                if entries.isEmpty {
+                    Text("No background runs recorded for \(agent.name) yet.").foregroundStyle(.secondary)
+                } else {
+                    ForEach(entries) { entry in activityRow(entry) }
+                }
+            } header: {
+                HStack {
+                    Text("Background Activity")
+                    Spacer()
+                    Button("Refresh") { Task { await load() } }.controlSize(.small)
+                }
+            }
+
+            if activity.issue != nil || activity.notice != nil {
+                Section { ActivityFooter(activity: activity) }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Settings Pane
+
+    private func settingsPane(_ agent: PersistentAgent, overview: AutomationsOverview) -> some View {
+        Form {
+            Section("Identity") {
+                LabeledContent("Name") {
+                    HStack {
+                        Text(agent.name)
+                        Button("Rename…") { renamingAgent = agent; renameDraft = agent.name }
+                            .controlSize(.small)
+                    }
+                }
+                TextField("Role", text: $editRole, prompt: Text("What this Zot focuses on"))
+                TextField("Standing instructions", text: $editInstructions,
+                          prompt: Text("How this Zot should think, act, and report"), axis: .vertical)
+                    .lineLimit(2...5)
+                Picker("Model", selection: $editModel) {
+                    Text("Host default chat model").tag("")
+                    ForEach(chatModels) { Text($0.id).tag($0.id) }
+                }
+                Toggle("Allow reading shared chat memories", isOn: $editSharedMemory)
+                HStack {
+                    if let policy = policyLabel(overview.settings.model_selection_policy) {
+                        Text("Resource policy: \(policy)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Save Changes") {
+                        mutate {
+                            _ = try await client.updatePersistentAgent(agent.id, body: .object([
+                                "role_description": .string(editRole.trimmingCharacters(in: .whitespacesAndNewlines)),
+                                "instructions": .string(editInstructions.trimmingCharacters(in: .whitespacesAndNewlines)),
+                                "model": editModel.isEmpty ? .null : .string(editModel),
+                                "use_shared_memory": .bool(editSharedMemory)
+                            ]))
+                            activity.notice = "Saved \(agent.name) settings."
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+
+            Section("Lifecycle & Host Controls") {
+                HStack {
+                    if agent.status == "active" {
+                        Button("Pause \(agent.name)") {
+                            mutate { _ = try await client.transitionPersistentAgent(agent.id, action: "pause") }
+                        }
+                    } else if agent.status == "paused" {
+                        Button("Resume \(agent.name)") {
+                            mutate { _ = try await client.transitionPersistentAgent(agent.id, action: "resume") }
                         }
                         .buttonStyle(.borderedProminent)
                     }
-                }
-
-                // Activity feed for this Zot
-                Section {
-                    if entries.isEmpty {
-                        Text("No updates from \(agent.name) yet.").foregroundStyle(.secondary)
-                    } else {
-                        ForEach(entries) { entry in
-                            activityRow(entry)
+                    if !agent.is_primary {
+                        Button("Retire \(agent.name)", role: .destructive) {
+                            mutate { _ = try await client.transitionPersistentAgent(agent.id, action: "retire") }
                         }
                     }
-                } header: {
-                    HStack {
-                        Text("Recent Updates")
-                        Spacer()
-                        Button("Refresh") { Task { await load() } }.controlSize(.small)
-                    }
+                    Spacer()
+                    Button("Clear Chat…", role: .destructive) { confirmingClearChat = true }
                 }
-
-                if activity.issue != nil || activity.notice != nil {
-                    Section { ActivityFooter(activity: activity) }
-                }
+                Button("Host Automations, Dreaming & Resource Policy…") { openAutomationsSettings() }
             }
-            .formStyle(.grouped)
+
+            if activity.issue != nil || activity.notice != nil {
+                Section { ActivityFooter(activity: activity) }
+            }
         }
+        .formStyle(.grouped)
     }
+
+    // MARK: - Cards
 
     private func goalCard(_ goal: PersistentGoal) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -447,6 +799,7 @@ private struct ZotsWorkspaceContent: View {
                 Button("Run Now") {
                     mutate {
                         _ = try await client.runPersistentGoal(goal.id)
+                        await loadMessages(markRead: pane == .chat)
                         activity.notice = "Completed review for “\(goal.title)”."
                     }
                 }
@@ -561,6 +914,7 @@ private struct ZotsWorkspaceContent: View {
                     mutate {
                         let created = try await client.createPersistentAgent(.object(body))
                         selectedAgentID = created.id
+                        pane = .chat
                         newAgentName = ""; newAgentRole = ""; newAgentInstructions = ""; newAgentModel = ""
                     }
                 }
@@ -573,7 +927,7 @@ private struct ZotsWorkspaceContent: View {
 
     private func newGoalSheet(for agent: PersistentAgent) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("New Responsibility for \(agent.name)").font(.headline)
+            Text("New Task for \(agent.name)").font(.headline)
             Form {
                 TextField("Title", text: $newGoalTitle, prompt: Text("Weekly release notes digest"))
                 TextField("Instructions", text: $newGoalInstructions,
@@ -586,7 +940,7 @@ private struct ZotsWorkspaceContent: View {
             HStack {
                 Spacer()
                 Button("Cancel") { addingGoalFor = nil }
-                Button("Add Responsibility") {
+                Button("Add Task") {
                     let body: JSONValue = .object([
                         "title": .string(newGoalTitle.trimmingCharacters(in: .whitespacesAndNewlines)),
                         "instructions": .string(newGoalInstructions.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -633,7 +987,58 @@ private struct ZotsWorkspaceContent: View {
         .padding(18).frame(width: 440)
     }
 
-    // MARK: - Helpers
+    // MARK: - Actions & Loading
+
+    private func sendCurrentDraft(to agent: PersistentAgent) {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !sending else { return }
+        draft = ""
+        activity.issue = nil
+        sending = true
+        streamingText = ""
+        streamingTools = []
+
+        streamTask?.cancel()
+        streamTask = Task { @MainActor in
+            defer {
+                sending = false
+                streamingText = ""
+                streamingTools = []
+            }
+            var sawTool = false
+            do {
+                for try await event in client.streamZotMessage(agentID: agent.id, content: text) {
+                    if Task.isCancelled { break }
+                    switch event {
+                    case .userMessage(let msg):
+                        if !messages.contains(where: { $0.id == msg.id }) {
+                            messages.append(msg)
+                        }
+                    case .delta(let chunk):
+                        streamingText += chunk
+                    case .tool(let ev):
+                        sawTool = true
+                        streamingTools.append(ev)
+                    case .assistantMessage(let msg):
+                        if !messages.contains(where: { $0.id == msg.id }) {
+                            messages.append(msg)
+                        }
+                    case .error(let err):
+                        activity.issue = err
+                    case .done:
+                        break
+                    }
+                }
+                if sawTool {
+                    overview = try? await client.automationsOverview()
+                }
+            } catch {
+                if !Task.isCancelled {
+                    activity.issue = error.localizedDescription
+                }
+            }
+        }
+    }
 
     private func enablePrimaryZot() {
         let customName = initialPrimaryName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -671,9 +1076,31 @@ private struct ZotsWorkspaceContent: View {
                 selectedAgentID = activeAgents.first?.id
             }
             syncDrafts()
+            await loadMessages(markRead: pane == .chat)
         } catch {
             activity.issue = error.localizedDescription
         }
+    }
+
+    private func loadMessages(markRead: Bool) async {
+        guard let id = selectedAgent?.id else {
+            messages = []
+            return
+        }
+        if let fetched = try? await client.zotMessages(agentID: id, limit: 120) {
+            messages = fetched
+            if markRead, (overview?.unread_counts?[id] ?? 0) > 0 || fetched.contains(where: { $0.role == "assistant" && $0.read_at_ms == nil }) {
+                try? await client.markZotMessagesRead(agentID: id)
+                overview = try? await client.automationsOverview()
+            }
+        }
+    }
+
+    private func pollSilently() async {
+        if let refreshed = try? await client.automationsOverview() {
+            overview = refreshed
+        }
+        await loadMessages(markRead: pane == .chat)
     }
 
     private func syncDrafts() {

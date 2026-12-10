@@ -1,30 +1,40 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  CheckCircle2,
   Pause,
   Pencil,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  Send,
   SlidersHorizontal,
   Sparkles,
-  Trash2
+  Square,
+  Trash2,
+  XCircle
 } from 'lucide-react'
 import type { LocalModel } from '../api'
 import {
   cancelAutomationActivity,
+  clearZotMessages,
   createPersistentAgent,
   createPersistentGoal,
   deletePersistentGoal,
   fetchAutomationsOverview,
+  fetchZotMessages,
+  markZotMessagesRead,
   runPersistentGoal,
   steerPersistentGoal,
+  streamZotMessage,
   transitionPersistentAgent,
   updateAutomationSettings,
   updatePersistentAgent,
   updatePersistentGoal,
   type AutomationsOverview,
-  type PersistentAgent
+  type PersistentAgent,
+  type ZotMessage,
+  type ZotToolEvent
 } from '../automationsApi'
 import { isChatModel, modelDisplayName } from '../model-utils'
 
@@ -40,6 +50,8 @@ export type ZotsSidebarControls = {
 type SidebarProps = {
   controls: ZotsSidebarControls | null
 }
+
+type Pane = 'chat' | 'tasks' | 'settings'
 
 function formatCadence(minutes: number): string {
   if (minutes % 1440 === 0) {
@@ -124,6 +136,7 @@ export function ZotsSidebar({ controls }: SidebarProps): React.JSX.Element {
             const goalCount = overview.goals.filter(
               (g) => g.agent_id === agent.id && g.status === 'active'
             ).length
+            const unread = overview.unread_counts?.[agent.id] ?? 0
             return (
               <div
                 key={agent.id}
@@ -148,7 +161,10 @@ export function ZotsSidebar({ controls }: SidebarProps): React.JSX.Element {
                             : 'var(--warn, #f59e0b)'
                       }}
                     />
-                    <span className="conversation-title" style={{ flex: 1 }}>
+                    <span
+                      className="conversation-title"
+                      style={{ flex: 1, fontWeight: unread > 0 ? 600 : undefined }}
+                    >
                       {agent.name}
                     </span>
                     {agent.is_primary && (
@@ -156,13 +172,27 @@ export function ZotsSidebar({ controls }: SidebarProps): React.JSX.Element {
                         Primary
                       </span>
                     )}
+                    {unread > 0 && (
+                      <span
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 600,
+                          padding: '1px 6px',
+                          borderRadius: 999,
+                          background: 'var(--accent, #d97706)',
+                          color: '#fff'
+                        }}
+                      >
+                        {unread}
+                      </span>
+                    )}
                   </span>
                   <small className="model-help" style={{ paddingLeft: 13 }}>
                     {goalCount === 0
                       ? agent.status === 'paused'
                         ? 'Paused'
-                        : 'Ready'
-                      : `${goalCount} active ${goalCount === 1 ? 'goal' : 'goals'}`}
+                        : 'Ready to chat'
+                      : `${goalCount} active ${goalCount === 1 ? 'task' : 'tasks'}`}
                   </small>
                 </button>
               </div>
@@ -211,6 +241,16 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
   const [notice, setNotice] = useState<string | null>(null)
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null)
   const [creatingNew, setCreatingNew] = useState(false)
+  const [pane, setPane] = useState<Pane>('chat')
+
+  // Chat state for the selected Zot
+  const [messages, setMessages] = useState<ZotMessage[]>([])
+  const [draft, setDraft] = useState('')
+  const [sending, setSending] = useState(false)
+  const [streamingText, setStreamingText] = useState('')
+  const [streamingTools, setStreamingTools] = useState<ZotToolEvent[]>([])
+  const abortRef = useRef<AbortController | null>(null)
+  const chatEndRef = useRef<HTMLDivElement | null>(null)
 
   // Initial primary Zot optional custom name
   const [initialPrimaryName, setInitialPrimaryName] = useState('')
@@ -232,7 +272,7 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
   const [editModel, setEditModel] = useState('')
   const [editSharedMemory, setEditSharedMemory] = useState(true)
 
-  // Goal creation & steering
+  // Task creation & steering
   const [addingGoal, setAddingGoal] = useState(false)
   const [goalTitle, setGoalTitle] = useState('')
   const [goalInstructions, setGoalInstructions] = useState('')
@@ -267,6 +307,27 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
     }
   }, [props])
 
+  const loadMessages = useCallback(
+    async (agentId: string | null, markRead: boolean) => {
+      if (!agentId) {
+        setMessages([])
+        return
+      }
+      try {
+        const fetched = await fetchZotMessages(agentId, 120)
+        setMessages(fetched)
+        if (markRead && fetched.some((m) => m.role === 'assistant' && m.read_at_ms === null)) {
+          await markZotMessagesRead(agentId)
+          const refreshed = await fetchAutomationsOverview()
+          setOverview(refreshed)
+        }
+      } catch {
+        // best effort on background poll
+      }
+    },
+    []
+  )
+
   useEffect(() => {
     void reload()
   }, [reload])
@@ -285,7 +346,31 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
     setRenaming(false)
     setRenameDraft(selectedAgent.name)
     setAddingGoal(false)
-  }, [selectedAgent])
+    void loadMessages(selectedAgent.id, pane === 'chat')
+  }, [selectedAgent, pane, loadMessages])
+
+  // Poll lightly so proactive background messages appear live in the chat window.
+  useEffect(() => {
+    if (!selectedAgentId) return
+    const timer = window.setInterval(() => {
+      if (sending) return
+      void fetchAutomationsOverview()
+        .then((data) => setOverview(data))
+        .catch(() => undefined)
+      void loadMessages(selectedAgentId, pane === 'chat')
+    }, 8_000)
+    return () => window.clearInterval(timer)
+  }, [selectedAgentId, pane, sending, loadMessages])
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages.length, streamingText])
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort()
+    }
+  }, [])
 
   const mutate = useCallback(
     async (tag: string, fn: () => Promise<void>) => {
@@ -304,12 +389,78 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
     [props, reload]
   )
 
+  const sendMessage = useCallback(
+    async (agent: PersistentAgent, rawText?: string) => {
+      const text = (rawText ?? draft).trim()
+      if (!text || sending) return
+      setDraft('')
+      setNotice(null)
+      props.onError(null)
+      setSending(true)
+      setStreamingText('')
+      setStreamingTools([])
+
+      abortRef.current?.abort()
+      const controller = new AbortController()
+      abortRef.current = controller
+      let sawTool = false
+
+      try {
+        await streamZotMessage(
+          agent.id,
+          text,
+          (ev) => {
+            switch (ev.type) {
+              case 'user_message':
+                setMessages((prev) =>
+                  prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message]
+                )
+                break
+              case 'delta':
+                setStreamingText((prev) => prev + ev.content)
+                break
+              case 'tool':
+                sawTool = true
+                setStreamingTools((prev) => [...prev, ev.event])
+                break
+              case 'assistant_message':
+                setMessages((prev) =>
+                  prev.some((m) => m.id === ev.message.id) ? prev : [...prev, ev.message]
+                )
+                break
+              case 'error':
+                props.onError(ev.message)
+                break
+              case 'done':
+                break
+            }
+          },
+          { signal: controller.signal }
+        )
+        if (sawTool) {
+          await reload()
+        }
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          props.onError(err instanceof Error ? err.message : String(err))
+        }
+      } finally {
+        setSending(false)
+        setStreamingText('')
+        setStreamingTools([])
+        abortRef.current = null
+      }
+    },
+    [draft, sending, props, reload]
+  )
+
   const restoreAgent = useCallback(
     (id: string) => {
       void mutate(`restore-${id}`, async () => {
         await transitionPersistentAgent(id, 'restore')
         setSelectedAgentId(id)
         setCreatingNew(false)
+        setPane('chat')
       })
     },
     [mutate]
@@ -367,9 +518,9 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
             <h2 style={{ margin: 0 }}>Meet Zot</h2>
           </div>
           <p className="model-help" style={{ marginTop: 0 }}>
-            Give your personal persistent agent ongoing responsibilities on{' '}
-            <strong>{overview.host_name}</strong>. Zot checks in on a schedule, honors your host
-            resource guards, and stays quiet when nothing has changed.
+            Chat directly with your personal persistent agent on{' '}
+            <strong>{overview.host_name}</strong>. Ask Zot to track ongoing tasks, and it will post
+            proactive updates right in its chat window whenever something matters.
           </p>
           {overview.access.persistent_agent_allowed ? (
             <>
@@ -509,6 +660,7 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                   setNewModel('')
                   setSelectedAgentId(created.id)
                   setCreatingNew(false)
+                  setPane('chat')
                 })
               }
             >
@@ -530,141 +682,120 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
   if (!selectedAgent) {
     return (
       <div className="chat" style={{ padding: 28 }}>
-        <p className="model-help">Select a Zot in the sidebar to inspect or steer its work.</p>
+        <p className="model-help">Select a Zot in the sidebar to start chatting.</p>
       </div>
     )
   }
 
   const goals = overview.goals.filter((g) => g.agent_id === selectedAgent.id)
+  const activeGoalCount = goals.filter(
+    (g) => g.status === 'active' || g.status === 'needs_input'
+  ).length
   const entries = overview.activity.filter((a) => a.agent_id === selectedAgent.id)
   const hostStopped = Boolean(overview.settings.stopped_at)
+  const hostBanner = hostStopped
+    ? `All background work is stopped on ${overview.host_name}. You can still chat, or re-enable to resume proactive tasks.`
+    : overview.settings.paused
+      ? `Scheduled execution is paused on ${overview.host_name}.`
+      : !overview.settings.enabled
+        ? `Background execution is turned off on ${overview.host_name}. Enable it so ${selectedAgent.name} can run tasks proactively.`
+        : (overview.host_resources?.launch_blocked_reason ?? null)
 
   return (
-    <div className="chat" style={{ padding: 24, maxWidth: 860, margin: '0 auto', width: '100%' }}>
-      {/* Header */}
+    <div
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        flex: 1,
+        minHeight: 0,
+        overflow: 'hidden'
+      }}
+    >
+      {/* Compact Header with Chat | Tasks | Settings tabs */}
       <div
-        className="settings-group"
-        style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          padding: '10px 18px',
+          borderBottom: '1px solid var(--border, rgba(127,127,127,0.2))',
+          flexShrink: 0,
+          flexWrap: 'wrap'
+        }}
       >
-        <div
-          className="runtime-actions"
-          style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            {renaming ? (
-              <>
-                <input
-                  value={renameDraft}
-                  placeholder={selectedAgent.is_primary ? 'Zot' : 'Zot name'}
-                  onChange={(e) => setRenameDraft(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="primary-action"
-                  disabled={busy !== null}
-                  onClick={() => {
-                    const trimmed = renameDraft.trim()
-                    const finalName = !trimmed && selectedAgent.is_primary ? 'Zot' : trimmed
-                    if (!finalName) return
-                    void mutate('rename-agent', async () => {
-                      await updatePersistentAgent(selectedAgent.id, { name: finalName })
-                      setRenaming(false)
-                    })
-                  }}
-                >
-                  Save
-                </button>
-                <button
-                  type="button"
-                  className="chip-button subtle"
-                  onClick={() => setRenaming(false)}
-                >
-                  Cancel
-                </button>
-              </>
-            ) : (
-              <>
-                <h2 style={{ margin: 0 }}>{selectedAgent.name}</h2>
-                {selectedAgent.is_primary && <span className="installed-badge">Primary Zot</span>}
-                <span className="installed-badge">{selectedAgent.status}</span>
-              </>
-            )}
-          </div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            {!renaming && (
-              <button
-                type="button"
-                className="chip-button subtle"
-                onClick={() => {
-                  setRenameDraft(selectedAgent.name)
-                  setRenaming(true)
-                }}
-              >
-                <Pencil size={13} /> Rename
-              </button>
-            )}
-            <button
-              type="button"
-              className="chip-button subtle"
-              disabled={busy !== null}
-              onClick={() =>
-                void mutate('toggle-agent', async () => {
-                  await transitionPersistentAgent(
-                    selectedAgent.id,
-                    selectedAgent.status === 'active' ? 'pause' : 'resume'
-                  )
-                })
-              }
-            >
-              {selectedAgent.status === 'active' ? (
-                <>
-                  <Pause size={13} /> Pause
-                </>
-              ) : (
-                <>
-                  <Play size={13} /> Resume
-                </>
-              )}
-            </button>
-            {!selectedAgent.is_primary && (
-              <button
-                type="button"
-                className="chip-button subtle danger-hover"
-                disabled={busy !== null}
-                onClick={() =>
-                  void mutate('retire-agent', async () => {
-                    await transitionPersistentAgent(selectedAgent.id, 'retire')
-                  })
-                }
-              >
-                Retire
-              </button>
-            )}
-            <button
-              type="button"
-              className="chip-button subtle"
-              onClick={() => props.onOpenManage('automations')}
-            >
-              <SlidersHorizontal size={13} /> Automations
-            </button>
-          </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+          <span
+            style={{
+              width: 9,
+              height: 9,
+              borderRadius: '50%',
+              flexShrink: 0,
+              background:
+                selectedAgent.status === 'active'
+                  ? 'var(--ok, #22c55e)'
+                  : 'var(--warn, #f59e0b)'
+            }}
+          />
+          <strong style={{ fontSize: 15 }}>{selectedAgent.name}</strong>
+          {selectedAgent.is_primary && <span className="installed-badge">Primary</span>}
+          {selectedAgent.status !== 'active' && (
+            <span className="installed-badge">{selectedAgent.status}</span>
+          )}
         </div>
 
-        {(!overview.settings.enabled || overview.settings.paused || hostStopped) && (
-          <div
-            className="inline-warning"
-            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}
+        <div className="mode-switch" role="tablist" aria-label="Zot view">
+          <button
+            type="button"
+            role="tab"
+            className={pane === 'chat' ? 'active' : ''}
+            aria-selected={pane === 'chat'}
+            onClick={() => setPane('chat')}
           >
-            <span>
-              {hostStopped
-                ? `All background work is stopped on ${overview.host_name}.`
-                : overview.settings.paused
-                  ? `Scheduled execution is paused on ${overview.host_name}.`
-                  : `Background execution is turned off on ${overview.host_name}.`}
-            </span>
+            Chat
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className={pane === 'tasks' ? 'active' : ''}
+            aria-selected={pane === 'tasks'}
+            onClick={() => setPane('tasks')}
+          >
+            {activeGoalCount > 0 ? `Tasks (${activeGoalCount})` : 'Tasks'}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className={pane === 'settings' ? 'active' : ''}
+            aria-selected={pane === 'settings'}
+            onClick={() => setPane('settings')}
+          >
+            Settings
+          </button>
+        </div>
+      </div>
+
+      {/* Host status / resource guard strip */}
+      {hostBanner && (
+        <div
+          className="inline-warning"
+          style={{
+            margin: 0,
+            borderRadius: 0,
+            padding: '7px 18px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 10,
+            fontSize: 12,
+            flexShrink: 0
+          }}
+        >
+          <span>{hostBanner}</span>
+          {!overview.settings.enabled || overview.settings.paused || hostStopped ? (
             <button
               type="button"
-              className="primary-action"
+              className="chip-button"
               disabled={busy !== null}
               onClick={() =>
                 void mutate('resume-host', async () => {
@@ -674,379 +805,773 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
             >
               Enable / Resume
             </button>
-          </div>
-        )}
-        {overview.settings.enabled &&
-          !overview.settings.paused &&
-          !hostStopped &&
-          overview.host_resources?.launch_blocked_reason && (
-            <p className="inline-warning" style={{ margin: 0 }}>
-              {overview.host_resources.launch_blocked_reason}
-            </p>
+          ) : (
+            <button
+              type="button"
+              className="chip-button subtle"
+              onClick={() => props.onOpenManage('automations')}
+            >
+              Automations
+            </button>
           )}
-        {notice && (
-          <p className="model-help" style={{ margin: 0 }}>
-            {notice}
-          </p>
-        )}
-      </div>
-
-      {/* Responsibilities / Goals */}
-      <div className="settings-group" style={{ marginTop: 14 }}>
-        <div
-          className="runtime-actions"
-          style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}
-        >
-          <div className="section-label" style={{ margin: 0 }}>
-            Responsibilities ({goals.length})
-          </div>
-          <button
-            type="button"
-            className="chip-button"
-            onClick={() => setAddingGoal((open) => !open)}
-          >
-            <Plus size={13} /> {addingGoal ? 'Close' : 'Add responsibility'}
-          </button>
         </div>
+      )}
 
-        {addingGoal && (
-          <div className="settings-grid" style={{ marginBottom: 14 }}>
-            <label>
-              <span>Title</span>
-              <input
-                value={goalTitle}
-                placeholder="Weekly release notes digest"
-                onChange={(e) => setGoalTitle(e.target.value)}
-              />
-            </label>
-            <label>
-              <span>Review cadence (minutes)</span>
-              <input
-                type="number"
-                min={15}
-                max={10080}
-                value={goalCadence}
-                onChange={(e) => setGoalCadence(Math.max(15, Number(e.target.value) || 360))}
-              />
-            </label>
-            <label className="span-2">
-              <span>Instructions</span>
-              <textarea
-                rows={2}
-                value={goalInstructions}
-                placeholder="What should this Zot monitor or prepare?"
-                onChange={(e) => setGoalInstructions(e.target.value)}
-              />
-            </label>
-            <label className="span-2">
-              <span>Success criteria (optional)</span>
-              <input
-                value={goalCriteria}
-                onChange={(e) => setGoalCriteria(e.target.value)}
-              />
-            </label>
-            <div className="runtime-actions">
-              <button
-                type="button"
-                className="primary-action"
-                disabled={!goalTitle.trim() || busy !== null}
-                onClick={() =>
-                  void mutate('new-goal', async () => {
-                    await createPersistentGoal(selectedAgent.id, {
-                      title: goalTitle.trim(),
-                      instructions: goalInstructions.trim(),
-                      success_criteria: goalCriteria.trim(),
-                      cadence_minutes: goalCadence
-                    })
-                    setGoalTitle('')
-                    setGoalInstructions('')
-                    setGoalCriteria('')
-                    setAddingGoal(false)
-                  })
-                }
-              >
-                Add responsibility
-              </button>
-            </div>
-          </div>
-        )}
-
-        {goals.length === 0 ? (
-          <p className="model-help" style={{ margin: 0 }}>
-            No ongoing responsibilities assigned to {selectedAgent.name} yet.
-          </p>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {goals.map((goal) => (
+      {/* Primary Pane: Chat */}
+      {pane === 'chat' && (
+        <>
+          <div
+            className="chat"
+            style={{
+              flex: 1,
+              overflowY: 'auto',
+              padding: '18px 20px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 14,
+              maxWidth: 860,
+              width: '100%',
+              margin: '0 auto'
+            }}
+          >
+            {messages.length === 0 && !sending ? (
               <div
-                key={goal.id}
-                className="memory-row"
-                style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}
+                style={{
+                  textAlign: 'center',
+                  padding: '48px 16px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: 10
+                }}
               >
-                <div className="runtime-actions" style={{ justifyContent: 'space-between' }}>
-                  <div>
-                    <strong>{goal.title}</strong>{' '}
-                    <span className="installed-badge">{goal.status}</span>{' '}
-                    <small className="model-help">Every {formatCadence(goal.cadence_minutes)}</small>
-                  </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="chip-button subtle"
-                      onClick={() => {
-                        setSteeringId(steeringId === goal.id ? null : goal.id)
-                        setSteeringNote(goal.steering_note ?? '')
+                <Sparkles size={32} />
+                <h3 style={{ margin: 0 }}>Chat with {selectedAgent.name}</h3>
+                <p className="model-help" style={{ maxWidth: 440, margin: 0 }}>
+                  Message {selectedAgent.name} directly, ask it to add or update ongoing tasks, and
+                  receive proactive updates right here whenever something changes.
+                </p>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="chip-button"
+                    onClick={() =>
+                      void sendMessage(
+                        selectedAgent,
+                        'Add a daily task to prepare a morning briefing on my active goals'
+                      )
+                    }
+                  >
+                    Add a daily task to prepare a morning briefing on my active goals
+                  </button>
+                  <button
+                    type="button"
+                    className="chip-button"
+                    onClick={() =>
+                      void sendMessage(
+                        selectedAgent,
+                        goals.length === 0
+                          ? 'Help me set up my first ongoing task'
+                          : 'Summarize the tasks you are currently tracking'
+                      )
+                    }
+                  >
+                    {goals.length === 0
+                      ? 'Help me set up my first ongoing task'
+                      : 'Summarize the tasks you are currently tracking'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                {messages.map((msg) => {
+                  const isUser = msg.role === 'user'
+                  const isProactive =
+                    msg.kind === 'proactive' ||
+                    msg.kind === 'needs_input' ||
+                    msg.kind === 'task_update'
+                  return (
+                    <div
+                      key={msg.id}
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: isUser ? 'flex-end' : 'flex-start',
+                        gap: 4
                       }}
                     >
-                      Steer
-                    </button>
-                    <button
-                      type="button"
-                      className="chip-button"
-                      disabled={busy !== null}
-                      onClick={() =>
-                        void mutate(`run-goal-${goal.id}`, async () => {
-                          const res = await runPersistentGoal(goal.id)
-                          setNotice(res.summary)
-                        })
-                      }
-                    >
-                      Run now
-                    </button>
-                    <button
-                      type="button"
-                      className="chip-button subtle"
-                      disabled={busy !== null}
-                      onClick={() =>
-                        void mutate(`toggle-goal-${goal.id}`, async () => {
-                          await updatePersistentGoal(goal.id, {
-                            status: goal.status === 'paused' ? 'active' : 'paused'
-                          })
-                        })
-                      }
-                    >
-                      {goal.status === 'paused' ? 'Resume' : 'Pause'}
-                    </button>
-                    <button
-                      type="button"
-                      className="chip-button subtle danger-hover"
-                      disabled={busy !== null}
-                      onClick={() =>
-                        void mutate(`del-goal-${goal.id}`, async () => {
-                          await deletePersistentGoal(goal.id)
-                        })
-                      }
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                </div>
-                {goal.instructions && (
-                  <p className="model-help" style={{ margin: 0 }}>
-                    {goal.instructions}
-                  </p>
-                )}
-                {goal.progress_summary && (
-                  <p style={{ margin: 0, fontSize: 13 }}>{goal.progress_summary}</p>
-                )}
-                {goal.steering_note && (
-                  <p className="model-help" style={{ margin: 0 }}>
-                    Steering queued: {goal.steering_note}
-                  </p>
-                )}
-                {steeringId === goal.id && (
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <input
-                      style={{ flex: 1 }}
-                      placeholder="Steer next review…"
-                      value={steeringNote}
-                      onChange={(e) => setSteeringNote(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="primary-action"
-                      disabled={!steeringNote.trim() || busy !== null}
-                      onClick={() =>
-                        void mutate(`steer-${goal.id}`, async () => {
-                          await steerPersistentGoal(goal.id, steeringNote.trim())
-                          setSteeringId(null)
-                          setSteeringNote('')
-                          setNotice(`Saved steering for ${goal.title}.`)
-                        })
-                      }
-                    >
-                      Save
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+                      {!isUser && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                          <strong>{selectedAgent.name}</strong>
+                          {msg.kind === 'needs_input' && (
+                            <span className="installed-badge">Needs your input</span>
+                          )}
+                          {isProactive && msg.kind !== 'needs_input' && (
+                            <span className="installed-badge">Proactive update</span>
+                          )}
+                        </div>
+                      )}
 
-      {/* Configuration */}
-      <div className="settings-group" style={{ marginTop: 14 }}>
-        <div className="section-label">Configuration</div>
-        <div className="settings-grid">
-          <label>
-            <span>Role</span>
-            <input
-              value={editRole}
-              placeholder="What this Zot focuses on"
-              onChange={(e) => setEditRole(e.target.value)}
-            />
-          </label>
-          <label>
-            <span>Model</span>
-            <select value={editModel} onChange={(e) => setEditModel(e.target.value)}>
-              <option value="">Host default chat model</option>
-              {chatModels.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {modelDisplayName(m.id, m).title}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="span-2">
-            <span>Standing instructions</span>
-            <textarea
-              rows={2}
-              value={editInstructions}
-              onChange={(e) => setEditInstructions(e.target.value)}
-            />
-          </label>
-        </div>
-        <label className="settings-toggle" style={{ marginTop: 8 }}>
-          <input
-            type="checkbox"
-            checked={editSharedMemory}
-            onChange={(e) => setEditSharedMemory(e.target.checked)}
-          />
-          <span>Allow reading shared chat memories</span>
-        </label>
-        <div
-          className="runtime-actions"
-          style={{ justifyContent: 'space-between', alignItems: 'center', marginTop: 10 }}
-        >
-          <small className="model-help">
-            Resource policy: {policyLabel(overview.settings.model_selection_policy)}
-          </small>
-          <button
-            type="button"
-            className="primary-action"
-            disabled={busy !== null}
-            onClick={() =>
-              void mutate('save-agent-config', async () => {
-                await updatePersistentAgent(selectedAgent.id, {
-                  role_description: editRole.trim(),
-                  instructions: editInstructions.trim(),
-                  model: editModel || null,
-                  use_shared_memory: editSharedMemory
-                })
-                setNotice(`Saved ${selectedAgent.name} configuration.`)
-              })
-            }
-          >
-            Save changes
-          </button>
-        </div>
-      </div>
+                      {msg.tool_events.length > 0 && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          {msg.tool_events.map((ev, i) => (
+                            <div
+                              key={`${msg.id}-tool-${i}`}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 5,
+                                fontSize: 12,
+                                padding: '4px 8px',
+                                borderRadius: 6,
+                                background: 'var(--bg-subtle, rgba(127,127,127,0.12))'
+                              }}
+                            >
+                              {ev.ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                              <span>{ev.summary}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
 
-      {/* Recent Updates */}
-      <div className="settings-group" style={{ marginTop: 14 }}>
-        <div
-          className="runtime-actions"
-          style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}
-        >
-          <div className="section-label" style={{ margin: 0 }}>
-            Recent updates
-          </div>
-          <button type="button" className="chip-button subtle" onClick={() => void reload()}>
-            <RefreshCw size={13} /> Refresh
-          </button>
-        </div>
-        {entries.length === 0 ? (
-          <p className="model-help" style={{ margin: 0 }}>
-            No updates from {selectedAgent.name} yet.
-          </p>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {entries.map((entry) => {
-              const expanded = Boolean(expandedActivity[entry.id])
-              return (
-                <div
-                  key={entry.id}
-                  className="memory-row"
-                  style={{ flexDirection: 'column', alignItems: 'stretch', gap: 4 }}
-                >
-                  <div className="runtime-actions" style={{ justifyContent: 'space-between' }}>
-                    <div>
-                      <strong>{entry.title}</strong>{' '}
-                      <span className="installed-badge">{entry.status.replace('_', ' ')}</span>
+                      <div
+                        style={{
+                          maxWidth: '82%',
+                          padding: '10px 13px',
+                          borderRadius: 12,
+                          whiteSpace: 'pre-wrap',
+                          fontSize: 14,
+                          lineHeight: 1.5,
+                          background: isUser
+                            ? 'var(--accent-soft, rgba(217,119,6,0.18))'
+                            : isProactive
+                              ? 'var(--accent-soft, rgba(217,119,6,0.09))'
+                              : 'var(--bg-subtle, rgba(127,127,127,0.1))',
+                          border:
+                            msg.kind === 'needs_input'
+                              ? '1px solid var(--warn, #f59e0b)'
+                              : isProactive
+                                ? '1px solid var(--accent, rgba(217,119,6,0.4))'
+                                : '1px solid transparent'
+                        }}
+                      >
+                        {msg.content}
+                      </div>
+                      <small className="model-help" style={{ fontSize: 11 }}>
+                        {[msg.model, msg.created_at.slice(0, 16)].filter(Boolean).join(' · ')}
+                      </small>
                     </div>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      {entry.detail && (
+                  )
+                })}
+
+                {sending && (
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
+                    <small className="model-help">
+                      <strong>{selectedAgent.name}</strong> is replying…
+                    </small>
+                    {streamingTools.map((ev, i) => (
+                      <div
+                        key={`live-tool-${i}`}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 5,
+                          fontSize: 12,
+                          padding: '4px 8px',
+                          borderRadius: 6,
+                          background: 'var(--bg-subtle, rgba(127,127,127,0.12))'
+                        }}
+                      >
+                        {ev.ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                        <span>{ev.summary}</span>
+                      </div>
+                    ))}
+                    {streamingText && (
+                      <div
+                        style={{
+                          maxWidth: '82%',
+                          padding: '10px 13px',
+                          borderRadius: 12,
+                          whiteSpace: 'pre-wrap',
+                          fontSize: 14,
+                          lineHeight: 1.5,
+                          background: 'var(--bg-subtle, rgba(127,127,127,0.1))'
+                        }}
+                      >
+                        {streamingText}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div ref={chatEndRef} />
+              </>
+            )}
+          </div>
+
+          {/* Chat Composer */}
+          <form
+            style={{
+              display: 'flex',
+              alignItems: 'flex-end',
+              gap: 10,
+              padding: '12px 18px',
+              borderTop: '1px solid var(--border, rgba(127,127,127,0.2))',
+              flexShrink: 0,
+              maxWidth: 860,
+              width: '100%',
+              margin: '0 auto'
+            }}
+            onSubmit={(e) => {
+              e.preventDefault()
+              void sendMessage(selectedAgent)
+            }}
+          >
+            <textarea
+              rows={1}
+              style={{ flex: 1, resize: 'none', padding: '10px 12px', borderRadius: 10 }}
+              placeholder={`Message ${selectedAgent.name}… (ask to add, modify, or remove tasks)`}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  void sendMessage(selectedAgent)
+                }
+              }}
+            />
+            {sending ? (
+              <button
+                type="button"
+                className="chip-button danger-hover"
+                onClick={() => abortRef.current?.abort()}
+              >
+                <Square size={14} /> Stop
+              </button>
+            ) : (
+              <button
+                type="submit"
+                className="primary-action"
+                disabled={!draft.trim()}
+              >
+                <Send size={14} /> Send
+              </button>
+            )}
+          </form>
+        </>
+      )}
+
+      {/* Tasks Pane */}
+      {pane === 'tasks' && (
+        <div
+          className="chat"
+          style={{
+            flex: 1,
+            overflowY: 'auto',
+            padding: 24,
+            maxWidth: 860,
+            width: '100%',
+            margin: '0 auto'
+          }}
+        >
+          {notice && (
+            <p className="model-help" style={{ marginTop: 0 }}>
+              {notice}
+            </p>
+          )}
+          <div className="settings-group">
+            <div
+              className="runtime-actions"
+              style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}
+            >
+              <div className="section-label" style={{ margin: 0 }}>
+                Tasks ({goals.length})
+              </div>
+              <button
+                type="button"
+                className="chip-button"
+                onClick={() => setAddingGoal((open) => !open)}
+              >
+                <Plus size={13} /> {addingGoal ? 'Close' : 'Add task'}
+              </button>
+            </div>
+
+            {addingGoal && (
+              <div className="settings-grid" style={{ marginBottom: 14 }}>
+                <label>
+                  <span>Title</span>
+                  <input
+                    value={goalTitle}
+                    placeholder="Weekly release notes digest"
+                    onChange={(e) => setGoalTitle(e.target.value)}
+                  />
+                </label>
+                <label>
+                  <span>Review cadence (minutes)</span>
+                  <input
+                    type="number"
+                    min={15}
+                    max={10080}
+                    value={goalCadence}
+                    onChange={(e) => setGoalCadence(Math.max(15, Number(e.target.value) || 360))}
+                  />
+                </label>
+                <label className="span-2">
+                  <span>Instructions</span>
+                  <textarea
+                    rows={2}
+                    value={goalInstructions}
+                    placeholder="What should this Zot monitor or prepare?"
+                    onChange={(e) => setGoalInstructions(e.target.value)}
+                  />
+                </label>
+                <label className="span-2">
+                  <span>Success criteria (optional)</span>
+                  <input
+                    value={goalCriteria}
+                    onChange={(e) => setGoalCriteria(e.target.value)}
+                  />
+                </label>
+                <div className="runtime-actions">
+                  <button
+                    type="button"
+                    className="primary-action"
+                    disabled={!goalTitle.trim() || busy !== null}
+                    onClick={() =>
+                      void mutate('new-goal', async () => {
+                        await createPersistentGoal(selectedAgent.id, {
+                          title: goalTitle.trim(),
+                          instructions: goalInstructions.trim(),
+                          success_criteria: goalCriteria.trim(),
+                          cadence_minutes: goalCadence
+                        })
+                        setGoalTitle('')
+                        setGoalInstructions('')
+                        setGoalCriteria('')
+                        setAddingGoal(false)
+                      })
+                    }
+                  >
+                    Add task
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {goals.length === 0 ? (
+              <p className="model-help" style={{ margin: 0 }}>
+                No ongoing tasks assigned yet. Add one here, or ask {selectedAgent.name} in Chat to
+                add one for itself.
+              </p>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {goals.map((goal) => (
+                  <div
+                    key={goal.id}
+                    className="memory-row"
+                    style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}
+                  >
+                    <div className="runtime-actions" style={{ justifyContent: 'space-between' }}>
+                      <div>
+                        <strong>{goal.title}</strong>{' '}
+                        <span className="installed-badge">{goal.status}</span>{' '}
+                        <small className="model-help">
+                          Every {formatCadence(goal.cadence_minutes)}
+                        </small>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6 }}>
                         <button
                           type="button"
                           className="chip-button subtle"
-                          onClick={() =>
-                            setExpandedActivity((prev) => ({ ...prev, [entry.id]: !expanded }))
-                          }
+                          onClick={() => {
+                            setSteeringId(steeringId === goal.id ? null : goal.id)
+                            setSteeringNote(goal.steering_note ?? '')
+                          }}
                         >
-                          {expanded ? 'Hide report' : 'View report'}
+                          Steer
                         </button>
-                      )}
-                      {entry.status === 'running' && (
                         <button
                           type="button"
-                          className="chip-button subtle danger-hover"
+                          className="chip-button"
+                          disabled={busy !== null}
                           onClick={() =>
-                            void mutate(`cancel-${entry.id}`, async () => {
-                              await cancelAutomationActivity(entry.id)
+                            void mutate(`run-goal-${goal.id}`, async () => {
+                              const res = await runPersistentGoal(goal.id)
+                              setNotice(res.summary)
+                              await loadMessages(selectedAgent.id, false)
                             })
                           }
                         >
-                          Cancel
+                          Run now
                         </button>
-                      )}
+                        <button
+                          type="button"
+                          className="chip-button subtle"
+                          disabled={busy !== null}
+                          onClick={() =>
+                            void mutate(`toggle-goal-${goal.id}`, async () => {
+                              await updatePersistentGoal(goal.id, {
+                                status: goal.status === 'paused' ? 'active' : 'paused'
+                              })
+                            })
+                          }
+                        >
+                          {goal.status === 'paused' ? 'Resume' : 'Pause'}
+                        </button>
+                        <button
+                          type="button"
+                          className="chip-button subtle danger-hover"
+                          disabled={busy !== null}
+                          onClick={() =>
+                            void mutate(`del-goal-${goal.id}`, async () => {
+                              await deletePersistentGoal(goal.id)
+                            })
+                          }
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
                     </div>
+                    {goal.instructions && (
+                      <p className="model-help" style={{ margin: 0 }}>
+                        {goal.instructions}
+                      </p>
+                    )}
+                    {goal.progress_summary && (
+                      <p style={{ margin: 0, fontSize: 13 }}>{goal.progress_summary}</p>
+                    )}
+                    {goal.steering_note && (
+                      <p className="model-help" style={{ margin: 0 }}>
+                        Steering queued: {goal.steering_note}
+                      </p>
+                    )}
+                    {steeringId === goal.id && (
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <input
+                          style={{ flex: 1 }}
+                          placeholder="Steer next review…"
+                          value={steeringNote}
+                          onChange={(e) => setSteeringNote(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="primary-action"
+                          disabled={!steeringNote.trim() || busy !== null}
+                          onClick={() =>
+                            void mutate(`steer-${goal.id}`, async () => {
+                              await steerPersistentGoal(goal.id, steeringNote.trim())
+                              setSteeringId(null)
+                              setSteeringNote('')
+                              setNotice(`Saved steering for ${goal.title}.`)
+                            })
+                          }
+                        >
+                          Save
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  {entry.summary && (
-                    <p className="model-help" style={{ margin: 0 }}>
-                      {entry.summary}
-                    </p>
-                  )}
-                  {expanded && entry.detail && (
-                    <pre
-                      style={{
-                        margin: '4px 0 0',
-                        padding: 10,
-                        borderRadius: 6,
-                        background: 'var(--bg-subtle, rgba(127,127,127,0.1))',
-                        whiteSpace: 'pre-wrap',
-                        fontSize: 12
-                      }}
-                    >
-                      {entry.detail}
-                    </pre>
-                  )}
-                  <small className="model-help">
-                    {[
-                      entry.model,
-                      entry.tokens_used != null ? `${entry.tokens_used} tok` : null,
-                      entry.elapsed_ms != null ? `${(entry.elapsed_ms / 1000).toFixed(1)}s` : null,
-                      entry.created_at.slice(0, 16)
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </small>
-                </div>
-              )
-            })}
+                ))}
+              </div>
+            )}
           </div>
-        )}
-      </div>
+
+          <div className="settings-group" style={{ marginTop: 14 }}>
+            <div
+              className="runtime-actions"
+              style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}
+            >
+              <div className="section-label" style={{ margin: 0 }}>
+                Background activity
+              </div>
+              <button type="button" className="chip-button subtle" onClick={() => void reload()}>
+                <RefreshCw size={13} /> Refresh
+              </button>
+            </div>
+            {entries.length === 0 ? (
+              <p className="model-help" style={{ margin: 0 }}>
+                No background runs recorded for {selectedAgent.name} yet.
+              </p>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {entries.map((entry) => {
+                  const expanded = Boolean(expandedActivity[entry.id])
+                  return (
+                    <div
+                      key={entry.id}
+                      className="memory-row"
+                      style={{ flexDirection: 'column', alignItems: 'stretch', gap: 4 }}
+                    >
+                      <div className="runtime-actions" style={{ justifyContent: 'space-between' }}>
+                        <div>
+                          <strong>{entry.title}</strong>{' '}
+                          <span className="installed-badge">{entry.status.replace('_', ' ')}</span>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          {entry.detail && (
+                            <button
+                              type="button"
+                              className="chip-button subtle"
+                              onClick={() =>
+                                setExpandedActivity((prev) => ({ ...prev, [entry.id]: !expanded }))
+                              }
+                            >
+                              {expanded ? 'Hide report' : 'View report'}
+                            </button>
+                          )}
+                          {entry.status === 'running' && (
+                            <button
+                              type="button"
+                              className="chip-button subtle danger-hover"
+                              onClick={() =>
+                                void mutate(`cancel-${entry.id}`, async () => {
+                                  await cancelAutomationActivity(entry.id)
+                                })
+                              }
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {entry.summary && (
+                        <p className="model-help" style={{ margin: 0 }}>
+                          {entry.summary}
+                        </p>
+                      )}
+                      {expanded && entry.detail && (
+                        <pre
+                          style={{
+                            margin: '4px 0 0',
+                            padding: 10,
+                            borderRadius: 6,
+                            background: 'var(--bg-subtle, rgba(127,127,127,0.1))',
+                            whiteSpace: 'pre-wrap',
+                            fontSize: 12
+                          }}
+                        >
+                          {entry.detail}
+                        </pre>
+                      )}
+                      <small className="model-help">
+                        {[
+                          entry.model,
+                          entry.tokens_used != null ? `${entry.tokens_used} tok` : null,
+                          entry.elapsed_ms != null ? `${(entry.elapsed_ms / 1000).toFixed(1)}s` : null,
+                          entry.created_at.slice(0, 16)
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </small>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Settings Pane */}
+      {pane === 'settings' && (
+        <div
+          className="chat"
+          style={{
+            flex: 1,
+            overflowY: 'auto',
+            padding: 24,
+            maxWidth: 860,
+            width: '100%',
+            margin: '0 auto'
+          }}
+        >
+          {notice && (
+            <p className="model-help" style={{ marginTop: 0 }}>
+              {notice}
+            </p>
+          )}
+          <div className="settings-group">
+            <div className="section-label">Identity &amp; model</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+              {renaming ? (
+                <>
+                  <input
+                    value={renameDraft}
+                    placeholder={selectedAgent.is_primary ? 'Zot' : 'Zot name'}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="primary-action"
+                    disabled={busy !== null}
+                    onClick={() => {
+                      const trimmed = renameDraft.trim()
+                      const finalName = !trimmed && selectedAgent.is_primary ? 'Zot' : trimmed
+                      if (!finalName) return
+                      void mutate('rename-agent', async () => {
+                        await updatePersistentAgent(selectedAgent.id, { name: finalName })
+                        setRenaming(false)
+                      })
+                    }}
+                  >
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    className="chip-button subtle"
+                    onClick={() => setRenaming(false)}
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span>
+                    Name: <strong>{selectedAgent.name}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    className="chip-button subtle"
+                    onClick={() => {
+                      setRenameDraft(selectedAgent.name)
+                      setRenaming(true)
+                    }}
+                  >
+                    <Pencil size={13} /> Rename
+                  </button>
+                </>
+              )}
+            </div>
+
+            <div className="settings-grid">
+              <label>
+                <span>Role</span>
+                <input
+                  value={editRole}
+                  placeholder="What this Zot focuses on"
+                  onChange={(e) => setEditRole(e.target.value)}
+                />
+              </label>
+              <label>
+                <span>Model</span>
+                <select value={editModel} onChange={(e) => setEditModel(e.target.value)}>
+                  <option value="">Host default chat model</option>
+                  {chatModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {modelDisplayName(m.id, m).title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="span-2">
+                <span>Standing instructions</span>
+                <textarea
+                  rows={3}
+                  value={editInstructions}
+                  onChange={(e) => setEditInstructions(e.target.value)}
+                />
+              </label>
+            </div>
+            <label className="settings-toggle" style={{ marginTop: 8 }}>
+              <input
+                type="checkbox"
+                checked={editSharedMemory}
+                onChange={(e) => setEditSharedMemory(e.target.checked)}
+              />
+              <span>Allow reading shared chat memories</span>
+            </label>
+            <div
+              className="runtime-actions"
+              style={{ justifyContent: 'space-between', alignItems: 'center', marginTop: 12 }}
+            >
+              <small className="model-help">
+                Resource policy: {policyLabel(overview.settings.model_selection_policy)}
+              </small>
+              <button
+                type="button"
+                className="primary-action"
+                disabled={busy !== null}
+                onClick={() =>
+                  void mutate('save-agent-config', async () => {
+                    await updatePersistentAgent(selectedAgent.id, {
+                      role_description: editRole.trim(),
+                      instructions: editInstructions.trim(),
+                      model: editModel || null,
+                      use_shared_memory: editSharedMemory
+                    })
+                    setNotice(`Saved ${selectedAgent.name} settings.`)
+                  })
+                }
+              >
+                Save changes
+              </button>
+            </div>
+          </div>
+
+          <div className="settings-group" style={{ marginTop: 14 }}>
+            <div className="section-label">Lifecycle &amp; host controls</div>
+            <div className="runtime-actions" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <button
+                type="button"
+                className="chip-button subtle"
+                disabled={busy !== null}
+                onClick={() =>
+                  void mutate('toggle-agent', async () => {
+                    await transitionPersistentAgent(
+                      selectedAgent.id,
+                      selectedAgent.status === 'active' ? 'pause' : 'resume'
+                    )
+                  })
+                }
+              >
+                {selectedAgent.status === 'active' ? (
+                  <>
+                    <Pause size={13} /> Pause {selectedAgent.name}
+                  </>
+                ) : (
+                  <>
+                    <Play size={13} /> Resume {selectedAgent.name}
+                  </>
+                )}
+              </button>
+              {!selectedAgent.is_primary && (
+                <button
+                  type="button"
+                  className="chip-button subtle danger-hover"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void mutate('retire-agent', async () => {
+                      await transitionPersistentAgent(selectedAgent.id, 'retire')
+                    })
+                  }
+                >
+                  Retire {selectedAgent.name}
+                </button>
+              )}
+              <button
+                type="button"
+                className="chip-button subtle danger-hover"
+                disabled={busy !== null}
+                onClick={() =>
+                  void mutate('clear-chat', async () => {
+                    await clearZotMessages(selectedAgent.id)
+                    setMessages([])
+                    setNotice(`Cleared chat history with ${selectedAgent.name}.`)
+                  })
+                }
+              >
+                <Trash2 size={13} /> Clear chat history
+              </button>
+              <button
+                type="button"
+                className="chip-button subtle"
+                onClick={() => props.onOpenManage('automations')}
+              >
+                <SlidersHorizontal size={13} /> Host Automations &amp; Resource Policy
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

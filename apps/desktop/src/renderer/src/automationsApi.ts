@@ -1,4 +1,5 @@
-import { request } from './daemonClient'
+import { connection, request } from './daemonClient'
+import { daemonFetch } from './daemonAvailability'
 import type { MemoryPreference } from './api'
 
 export type AgentAccessDefaults = {
@@ -190,6 +191,42 @@ export type PendingDreamRequest = {
   source_count: number
 }
 
+export type ZotToolEvent = {
+  name: string
+  summary: string
+  task_id?: string | null
+  ok: boolean
+}
+
+export type ZotMessage = {
+  id: string
+  agent_id: string
+  user_id: string
+  role: 'user' | 'assistant'
+  kind: 'chat' | 'proactive' | 'task_update' | 'needs_input'
+  content: string
+  goal_id: string | null
+  activity_id: string | null
+  tool_events: ZotToolEvent[]
+  model: string | null
+  read_at_ms: number | null
+  created_at_ms: number
+  created_at: string
+}
+
+export type SendZotMessageResponse = {
+  user_message: ZotMessage
+  assistant_message: ZotMessage
+}
+
+export type ZotChatStreamEvent =
+  | { type: 'user_message'; message: ZotMessage }
+  | { type: 'delta'; content: string }
+  | { type: 'tool'; event: ZotToolEvent }
+  | { type: 'assistant_message'; message: ZotMessage }
+  | { type: 'error'; message: string }
+  | { type: 'done' }
+
 export type AutomationsOverview = {
   host_name: string
   host_instance_id: string
@@ -210,6 +247,7 @@ export type AutomationsOverview = {
     tokens_today: number
     active_runs: number
   }
+  unread_counts?: Record<string, number>
 }
 
 export function fetchAutomationsOverview(): Promise<AutomationsOverview> {
@@ -401,5 +439,96 @@ export function revertDreamRun(runId: string): Promise<DreamRunRecord> {
 export function cancelAutomationActivity(activityId: string): Promise<{ cancelled: boolean }> {
   return request(`/api/v1/automations/activity/${encodeURIComponent(activityId)}/cancel`, {
     method: 'POST'
+  })
+}
+
+export async function fetchZotMessages(agentId: string, limit = 120): Promise<ZotMessage[]> {
+  const res = await request<{ data: ZotMessage[] }>(
+    `/api/v1/automations/agents/${encodeURIComponent(agentId)}/messages?limit=${limit}`
+  )
+  return res.data
+}
+
+export function sendZotMessage(
+  agentId: string,
+  content: string,
+  model?: string | null
+): Promise<SendZotMessageResponse> {
+  return request(`/api/v1/automations/agents/${encodeURIComponent(agentId)}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content, model: model || undefined })
+  })
+}
+
+export async function streamZotMessage(
+  agentId: string,
+  content: string,
+  onEvent: (event: ZotChatStreamEvent) => void,
+  options?: { model?: string | null; signal?: AbortSignal }
+): Promise<void> {
+  const daemon = await connection()
+  const response = await daemonFetch(
+    `${daemon.address}/api/v1/automations/agents/${encodeURIComponent(agentId)}/messages/stream`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream'
+      },
+      body: JSON.stringify({ content, model: options?.model || undefined }),
+      signal: options?.signal
+    }
+  )
+  if (!response.ok) {
+    const text = await response.text().catch(() => '')
+    let message = text || `Request failed (${response.status})`
+    try {
+      const parsed = JSON.parse(text) as { error?: { message?: string } | string }
+      if (typeof parsed.error === 'string') message = parsed.error
+      else if (parsed.error?.message) message = parsed.error.message
+    } catch {
+      // keep raw text
+    }
+    throw new Error(message)
+  }
+  const reader = response.body?.getReader()
+  if (!reader) return
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    let idx = buffer.indexOf('\n\n')
+    while (idx !== -1) {
+      const rawFrame = buffer.slice(0, idx)
+      buffer = buffer.slice(idx + 2)
+      const dataLines = rawFrame
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trimStart())
+      if (dataLines.length > 0) {
+        const joined = dataLines.join('\n')
+        try {
+          const parsed = JSON.parse(joined) as ZotChatStreamEvent
+          onEvent(parsed)
+        } catch {
+          // ignore malformed keepalive frame
+        }
+      }
+      idx = buffer.indexOf('\n\n')
+    }
+  }
+}
+
+export function markZotMessagesRead(agentId: string): Promise<{ marked_read: number }> {
+  return request(`/api/v1/automations/agents/${encodeURIComponent(agentId)}/messages/read`, {
+    method: 'POST'
+  })
+}
+
+export function clearZotMessages(agentId: string): Promise<{ deleted: number }> {
+  return request(`/api/v1/automations/agents/${encodeURIComponent(agentId)}/messages`, {
+    method: 'DELETE'
   })
 }

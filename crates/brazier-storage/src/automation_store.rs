@@ -1,6 +1,8 @@
 //! SQLite persistence for Zot persistent agents, scheduled tasks, daemon dreaming,
 //! admin access/quotas, and durable background task leases.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, bail, ensure};
 use brazier_protocol::automations::{
     AdminAccessSummary, AdminUserAccessRow, AgentAccessDefaults, AutomationActivity,
@@ -8,7 +10,7 @@ use brazier_protocol::automations::{
     CreateScheduledJob, DreamMemoryChange, DreamRunRecord, EffectiveAgentAccess,
     PRIMARY_AGENT_DEFAULT_NAME, PendingDreamRequest, PersistentAgent, PersistentGoal, ScheduledJob,
     UpdateAutomationSettings, UpdatePersistentAgent, UpdatePersistentGoal, UpdateScheduledJob,
-    UpdateUserAccessRequest, UserAgentAccessOverride,
+    UpdateUserAccessRequest, UserAgentAccessOverride, ZotMessage, ZotToolEvent,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Sqlite, Transaction};
@@ -284,6 +286,48 @@ pub(crate) async fn migrate_v22(
             .await?;
         }
     }
+    Ok(())
+}
+
+/// Migration v23: dedicated per-Zot chat messages table supporting interactive
+/// replies, inline tool actions, and proactive background messages with unread tracking.
+pub(crate) async fn migrate_v23(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS persistent_agent_messages (
+            id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL REFERENCES persistent_agents(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            role TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'chat',
+            content TEXT NOT NULL,
+            goal_id TEXT REFERENCES persistent_goals(id) ON DELETE SET NULL,
+            activity_id TEXT,
+            tool_events_json TEXT NOT NULL DEFAULT '[]',
+            model TEXT,
+            read_at_ms INTEGER,
+            created_at_ms INTEGER NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )"#,
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"CREATE INDEX IF NOT EXISTS persistent_agent_messages_agent_created
+           ON persistent_agent_messages(agent_id, created_at_ms ASC)"#,
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"CREATE INDEX IF NOT EXISTS persistent_agent_messages_user_unread
+           ON persistent_agent_messages(user_id, agent_id, read_at_ms)"#,
+    )
+    .execute(&mut **tx)
+    .await?;
+
     Ok(())
 }
 
@@ -2524,5 +2568,167 @@ impl Database {
         .fetch_all(&self.pool)
         .await?;
         Ok(ids)
+    }
+
+    // -----------------------------------------------------------------------
+    // Zot per-agent chat messages (interactive & proactive)
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_zot_message(
+        &self,
+        user_id: &str,
+        agent_id: &str,
+        role: &str,
+        kind: &str,
+        content: &str,
+        goal_id: Option<&str>,
+        activity_id: Option<&str>,
+        tool_events: &[ZotToolEvent],
+        model: Option<&str>,
+        mark_read: bool,
+    ) -> anyhow::Result<ZotMessage> {
+        let id = Uuid::new_v4().to_string();
+        let now = now_ms();
+        let read_at = mark_read.then_some(now);
+        let tool_events_json = serde_json::to_string(tool_events)?;
+
+        sqlx::query(
+            "INSERT INTO persistent_agent_messages
+             (id, agent_id, user_id, role, kind, content, goal_id, activity_id,
+              tool_events_json, model, read_at_ms, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(agent_id)
+        .bind(user_id)
+        .bind(role)
+        .bind(kind)
+        .bind(content)
+        .bind(goal_id)
+        .bind(activity_id)
+        .bind(&tool_events_json)
+        .bind(model)
+        .bind(read_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+
+        let row = sqlx::query_as::<_, ZotMessageRow>(
+            "SELECT id, agent_id, user_id, role, kind, content, goal_id, activity_id,
+                    tool_events_json, model, read_at_ms, created_at_ms, created_at
+             FROM persistent_agent_messages WHERE id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.into())
+    }
+
+    pub async fn list_zot_messages(
+        &self,
+        user_id: &str,
+        agent_id: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<ZotMessage>> {
+        // Confirm agent belongs to this user first.
+        let _ = self.get_persistent_agent(user_id, agent_id).await?;
+        let capped = limit.clamp(1, 500);
+        let mut rows = sqlx::query_as::<_, ZotMessageRow>(
+            "SELECT id, agent_id, user_id, role, kind, content, goal_id, activity_id,
+                    tool_events_json, model, read_at_ms, created_at_ms, created_at
+             FROM persistent_agent_messages
+             WHERE user_id = ? AND agent_id = ?
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT ?",
+        )
+        .bind(user_id)
+        .bind(agent_id)
+        .bind(capped)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.reverse();
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn mark_zot_messages_read(
+        &self,
+        user_id: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<u64> {
+        let now = now_ms();
+        let res = sqlx::query(
+            "UPDATE persistent_agent_messages
+             SET read_at_ms = ?
+             WHERE user_id = ? AND agent_id = ? AND read_at_ms IS NULL",
+        )
+        .bind(now)
+        .bind(user_id)
+        .bind(agent_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn clear_zot_messages(&self, user_id: &str, agent_id: &str) -> anyhow::Result<u64> {
+        let _ = self.get_persistent_agent(user_id, agent_id).await?;
+        let res =
+            sqlx::query("DELETE FROM persistent_agent_messages WHERE user_id = ? AND agent_id = ?")
+                .bind(user_id)
+                .bind(agent_id)
+                .execute(&self.pool)
+                .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn zot_unread_counts(&self, user_id: &str) -> anyhow::Result<HashMap<String, i64>> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT agent_id, COUNT(*)
+             FROM persistent_agent_messages
+             WHERE user_id = ? AND role = 'assistant' AND read_at_ms IS NULL
+             GROUP BY agent_id",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+}
+
+#[derive(FromRow)]
+struct ZotMessageRow {
+    id: String,
+    agent_id: String,
+    user_id: String,
+    role: String,
+    kind: String,
+    content: String,
+    goal_id: Option<String>,
+    activity_id: Option<String>,
+    tool_events_json: String,
+    model: Option<String>,
+    read_at_ms: Option<i64>,
+    created_at_ms: i64,
+    created_at: String,
+}
+
+impl From<ZotMessageRow> for ZotMessage {
+    fn from(r: ZotMessageRow) -> Self {
+        let tool_events = serde_json::from_str(&r.tool_events_json).unwrap_or_default();
+        Self {
+            id: r.id,
+            agent_id: r.agent_id,
+            user_id: r.user_id,
+            role: r.role,
+            kind: r.kind,
+            content: r.content,
+            goal_id: r.goal_id,
+            activity_id: r.activity_id,
+            tool_events,
+            model: r.model,
+            read_at_ms: r.read_at_ms,
+            created_at_ms: r.created_at_ms,
+            created_at: r.created_at,
+        }
     }
 }
