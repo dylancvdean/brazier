@@ -12853,18 +12853,20 @@ mod tests {
         let (_, pending) = get_request(&app, &format!("/api/v1/agent/approvals/{approval}")).await;
         assert!(!workspace.path().join("hello.txt").exists());
         if shutdown {
+            // Subscribe to the event stream before triggering shutdown so the
+            // terminal `run-cancelled` event cannot race ahead of the reader.
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{run}/events"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
             let (_, collected) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(state.agent_runs.shutdown(), async {
-                    let response = app
-                        .clone()
-                        .oneshot(
-                            Request::builder()
-                                .uri(format!("{run}/events"))
-                                .body(Body::empty())
-                                .unwrap(),
-                        )
-                        .await
-                        .unwrap();
                     response.into_body().collect().await.unwrap().to_bytes()
                 })
             })
