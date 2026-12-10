@@ -285,6 +285,17 @@ struct CustomizationSection: View {
     @State private var checksAutomatically = false
     @State private var downloadsAutomatically = false
 
+    private var installedVersionLabel: String {
+        let info = Bundle.main.infoDictionary
+        let semver = (info?["BrazierVersion"] as? String)
+            ?? (info?["CFBundleShortVersionString"] as? String)
+            ?? "development"
+        if let build = info?["CFBundleVersion"] as? String, !build.isEmpty {
+            return "\(semver) (build \(build))"
+        }
+        return semver
+    }
+
     var body: some View {
         Form {
             Section { SectionHeader(title: "Customization", summary: "Chat naming and app updates for Brazier Native.") }
@@ -297,6 +308,7 @@ struct CustomizationSection: View {
                 Text("The model writes a short title after the first reply.").font(.caption).foregroundStyle(.secondary)
             }
             Section("App Updates") {
+                LabeledContent("Installed version", value: installedVersionLabel)
                 if let updater {
                     Toggle("Check for updates automatically", isOn: Binding(get: { checksAutomatically }, set: {
                         checksAutomatically = $0

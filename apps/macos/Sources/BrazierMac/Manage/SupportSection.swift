@@ -9,7 +9,14 @@ struct SupportSection: View {
     @State private var savedURL: URL?
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "development"
+        let info = Bundle.main.infoDictionary
+        let semver = (info?["BrazierVersion"] as? String)
+            ?? (info?["CFBundleShortVersionString"] as? String)
+            ?? "development"
+        if let build = info?["CFBundleVersion"] as? String, !build.isEmpty {
+            return "\(semver) (build \(build))"
+        }
+        return semver
     }
 
     private var diagnostics: String {

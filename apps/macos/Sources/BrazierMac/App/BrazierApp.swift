@@ -60,11 +60,20 @@ struct BrazierApp: App {
     @State private var showingDownloads = false
     @AppStorage("finishedWelcome") private var finishedWelcome = false
 
-    private let updater: SPUStandardUpdaterController? = {
-        guard let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
-              !key.isEmpty else { return nil }
-        return SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
-    }()
+    private let updaterDelegate = BrazierUpdaterUserDriverDelegate()
+    private let updater: SPUStandardUpdaterController?
+
+    init() {
+        if let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String, !key.isEmpty {
+            updater = SPUStandardUpdaterController(
+                startingUpdater: true,
+                updaterDelegate: nil,
+                userDriverDelegate: updaterDelegate
+            )
+        } else {
+            updater = nil
+        }
+    }
 
     var body: some Scene {
         Window("Brazier Native", id: "main") {
@@ -144,6 +153,44 @@ struct WorkspaceCommands: Commands {
                 showingWelcome = true
             }
         }
+    }
+}
+
+private final class BrazierUpdaterUserDriverDelegate: NSObject, SPUStandardUserDriverDelegate {
+    private let versionDisplay = BrazierVersionDisplay()
+
+    func standardUserDriverRequestsVersionDisplayer() -> (any SUVersionDisplay)? {
+        versionDisplay
+    }
+}
+
+/// Ensures Sparkle alerts show the full prerelease version from `BrazierVersion`
+/// (e.g. `0.5.1-beta.4`) instead of the stripped numeric `CFBundleShortVersionString`.
+private final class BrazierVersionDisplay: NSObject, SUVersionDisplay {
+    private var installedDisplayVersion: String? {
+        Bundle.main.object(forInfoDictionaryKey: "BrazierVersion") as? String
+    }
+
+    func formatUpdateVersion(
+        fromUpdate update: SUAppcastItem,
+        andBundleDisplayVersion inOutBundleDisplayVersion: AutoreleasingUnsafeMutablePointer<NSString>,
+        withBundleVersion bundleVersion: String
+    ) -> String {
+        if let full = installedDisplayVersion, !full.isEmpty {
+            inOutBundleDisplayVersion.pointee = full as NSString
+        }
+        return update.displayVersionString
+    }
+
+    func formatBundleDisplayVersion(
+        _ bundleDisplayVersion: String,
+        withBundleVersion bundleVersion: String,
+        matchingUpdate: SUAppcastItem?
+    ) -> String {
+        if let full = installedDisplayVersion, !full.isEmpty {
+            return full
+        }
+        return bundleDisplayVersion
     }
 }
 

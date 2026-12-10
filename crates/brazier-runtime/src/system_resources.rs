@@ -1,6 +1,7 @@
 //! Live host resource probing (available memory, AC/battery power, CPU load)
 //! used by the automation scheduler for resource-aware launch and model selection.
 
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,7 @@ pub fn probe() -> HostResourceSnapshot {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program).args(args).output().ok()?;
     if !output.status.success() {
@@ -129,15 +131,15 @@ fn linux_power_status() -> (Option<bool>, Option<u8>) {
             }
         } else if kind == "battery" {
             saw_battery = true;
-            if let Ok(cap) = std::fs::read_to_string(dir.join("capacity")) {
-                if let Ok(pct) = cap.trim().parse::<u8>() {
-                    battery_percent = Some(pct.min(100));
-                }
+            if let Ok(cap) = std::fs::read_to_string(dir.join("capacity"))
+                && let Ok(pct) = cap.trim().parse::<u8>()
+            {
+                battery_percent = Some(pct.min(100));
             }
-            if let Ok(status) = std::fs::read_to_string(dir.join("status")) {
-                if status.trim().eq_ignore_ascii_case("discharging") {
-                    discharging = true;
-                }
+            if let Ok(status) = std::fs::read_to_string(dir.join("status"))
+                && status.trim().eq_ignore_ascii_case("discharging")
+            {
+                discharging = true;
             }
         }
     }
