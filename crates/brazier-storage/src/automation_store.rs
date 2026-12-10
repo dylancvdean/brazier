@@ -1538,7 +1538,7 @@ impl Database {
                         cadence_minutes, next_review_at_ms, last_review_at_ms, progress_summary,
                         steering_note, revision, created_at, updated_at
                  FROM persistent_goals WHERE user_id = ? AND agent_id = ?
-                 ORDER BY CASE status WHEN 'needs_input' THEN 0 WHEN 'active' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, updated_at DESC",
+                 ORDER BY CASE status WHEN 'needs_input' THEN 0 WHEN 'active' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, created_at ASC, rowid ASC",
             )
             .bind(user_id)
             .bind(agent_id)
@@ -1550,7 +1550,7 @@ impl Database {
                         cadence_minutes, next_review_at_ms, last_review_at_ms, progress_summary,
                         steering_note, revision, created_at, updated_at
                  FROM persistent_goals WHERE user_id = ?
-                 ORDER BY CASE status WHEN 'needs_input' THEN 0 WHEN 'active' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, updated_at DESC",
+                 ORDER BY CASE status WHEN 'needs_input' THEN 0 WHEN 'active' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, created_at ASC, rowid ASC",
             )
             .bind(user_id)
             .fetch_all(&self.pool)
@@ -1629,6 +1629,7 @@ impl Database {
         if let Some(criteria) = patch.success_criteria {
             goal.success_criteria = criteria.trim().to_owned();
         }
+        let prev_status = goal.status.clone();
         if let Some(status) = patch.status {
             ensure!(
                 matches!(
@@ -1642,6 +1643,9 @@ impl Database {
         if let Some(cadence) = patch.cadence_minutes {
             goal.cadence_minutes = cadence.clamp(5, 60 * 24 * 84);
             goal.next_review_at_ms = Some(now_ms() + goal.cadence_minutes * 60 * 1000);
+        } else if prev_status == "needs_input" && goal.status == "active" {
+            // Resuming a goal that was waiting for input should trigger a prompt review.
+            goal.next_review_at_ms = Some(now_ms() + 5_000);
         }
         sqlx::query(
             "UPDATE persistent_goals SET

@@ -68,6 +68,22 @@ const CADENCE_SLOTS = [
   20160, 30240, 40320
 ]
 
+function formatLocalTimestamp(input: number | string): string {
+  const date =
+    typeof input === 'number'
+      ? new Date(input)
+      : new Date(input.includes('T') ? input : `${input.replace(' ', 'T')}Z`)
+  if (Number.isNaN(date.getTime())) {
+    return typeof input === 'string' ? input.slice(0, 16) : ''
+  }
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit'
+  })
+}
+
 function formatCadence(minutes: number): string {
   if (minutes >= 10080 && minutes % 10080 === 0) {
     const weeks = minutes / 10080
@@ -889,7 +905,7 @@ export function AutomationsSection(props: Props): React.JSX.Element {
                               : `${run.created_count} added, ${run.updated_count} updated, ${run.deleted_count} removed`}
                         </strong>{' '}
                         <small className="model-help">
-                          {run.model ?? ''} · {run.created_at.slice(0, 16)}
+                          {run.model ?? ''} · {formatLocalTimestamp(run.created_at)}
                         </small>
                       </span>
                       {run.status === 'applied' &&
@@ -1388,7 +1404,7 @@ export function AutomationsSection(props: Props): React.JSX.Element {
                           entry.model,
                           entry.tokens_used != null ? `${entry.tokens_used} tok` : null,
                           entry.elapsed_ms != null ? `${(entry.elapsed_ms / 1000).toFixed(1)}s` : null,
-                          entry.created_at.slice(0, 16)
+                          formatLocalTimestamp(entry.created_at)
                         ]
                           .filter(Boolean)
                           .join(' · ')}

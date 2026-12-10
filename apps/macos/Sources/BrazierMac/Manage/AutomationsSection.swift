@@ -464,7 +464,7 @@ struct AutomationsSection: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(run.summaryText).font(.subheadline.weight(.medium))
-                            Text([run.model, String(run.created_at.prefix(16))].compactMap { $0 }.joined(separator: " · "))
+                            Text([run.model, formatLocalSQLiteTimestamp(run.created_at)].compactMap { $0 }.joined(separator: " · "))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -740,7 +740,7 @@ struct AutomationsSection: View {
                     }
                     Text([entry.model, entry.tokens_used.map { "\($0) tok" },
                           entry.elapsed_ms.map { String(format: "%.1fs", Double($0) / 1000) },
-                          String(entry.created_at.prefix(16))].compactMap { $0 }.joined(separator: " · "))
+                          formatLocalSQLiteTimestamp(entry.created_at)].compactMap { $0 }.joined(separator: " · "))
                         .font(.caption2).foregroundStyle(.tertiary)
                 }
                 .padding(.vertical, 2)
@@ -947,6 +947,15 @@ struct AutomationsSection: View {
             let saved = try await client.saveMemoryPreference(next)
             store.memoryPreference = saved
         }
+    }
+
+    private func formatLocalSQLiteTimestamp(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let iso = trimmed.contains("T") ? trimmed : trimmed.replacingOccurrences(of: " ", with: "T") + "Z"
+        if let date = ISO8601DateFormatter().date(from: iso) {
+            return date.formatted(date: .abbreviated, time: .shortened)
+        }
+        return String(trimmed.prefix(16))
     }
 
     private func formatGiB(_ bytes: UInt64) -> String {

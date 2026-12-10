@@ -78,6 +78,22 @@ function formatCadence(minutes: number): string {
   return `${minutes} min`
 }
 
+function formatLocalTimestamp(input: number | string): string {
+  const date =
+    typeof input === 'number'
+      ? new Date(input)
+      : new Date(input.includes('T') ? input : `${input.replace(' ', 'T')}Z`)
+  if (Number.isNaN(date.getTime())) {
+    return typeof input === 'string' ? input.slice(0, 16) : ''
+  }
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit'
+  })
+}
+
 function policyLabel(policy?: string): string {
   switch (policy) {
     case 'prefer_loaded':
@@ -295,6 +311,8 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
   const [goalCadence, setGoalCadence] = useState(DEFAULT_CADENCE_MINUTES)
   const [steeringId, setSteeringId] = useState<string | null>(null)
   const [steeringNote, setSteeringNote] = useState('')
+  const [respondingMsgId, setRespondingMsgId] = useState<string | null>(null)
+  const [respondingNote, setRespondingNote] = useState('')
   const [expandedActivity, setExpandedActivity] = useState<Record<string, boolean>>({})
 
   const chatModels = useMemo(
@@ -956,6 +974,12 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                     msg.kind === 'proactive' ||
                     msg.kind === 'needs_input' ||
                     msg.kind === 'task_update'
+                  const linkedGoal = msg.goal_id
+                    ? (goals.find((g) => g.id === msg.goal_id) ?? null)
+                    : null
+                  const isPendingInput =
+                    msg.kind === 'needs_input' && linkedGoal?.status === 'needs_input'
+                  const isResolvedInput = msg.kind === 'needs_input' && !isPendingInput
                   return (
                     <div
                       key={msg.id}
@@ -969,8 +993,21 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                       {!isUser && (
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
                           <strong>{selectedAgent.name}</strong>
-                          {msg.kind === 'needs_input' && (
-                            <span className="installed-badge">Needs your input</span>
+                          {isPendingInput && (
+                            <span
+                              className="installed-badge"
+                              style={{
+                                background: 'rgba(245,158,11,0.18)',
+                                color: 'var(--warn, #f59e0b)'
+                              }}
+                            >
+                              Needs your input
+                            </span>
+                          )}
+                          {isResolvedInput && (
+                            <span className="installed-badge" style={{ opacity: 0.7 }}>
+                              Input resolved
+                            </span>
                           )}
                           {isProactive && msg.kind !== 'needs_input' && (
                             <span className="installed-badge">Proactive update</span>
@@ -1010,12 +1047,15 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                           lineHeight: 1.5,
                           background: isUser
                             ? 'var(--accent-soft, rgba(217,119,6,0.18))'
-                            : isProactive
-                              ? 'var(--accent-soft, rgba(217,119,6,0.09))'
-                              : 'var(--bg-subtle, rgba(127,127,127,0.1))',
-                          border:
-                            msg.kind === 'needs_input'
-                              ? '1px solid var(--warn, #f59e0b)'
+                            : isPendingInput
+                              ? 'rgba(245,158,11,0.1)'
+                              : isProactive
+                                ? 'var(--accent-soft, rgba(217,119,6,0.09))'
+                                : 'var(--bg-subtle, rgba(127,127,127,0.1))',
+                          border: isPendingInput
+                            ? '1px solid var(--warn, #f59e0b)'
+                            : isResolvedInput
+                              ? '1px solid var(--border, rgba(127,127,127,0.25))'
                               : isProactive
                                 ? '1px solid var(--accent, rgba(217,119,6,0.4))'
                                 : '1px solid transparent'
@@ -1023,8 +1063,86 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                       >
                         {msg.content}
                       </div>
+
+                      {isPendingInput && linkedGoal && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxWidth: '82%' }}>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                            <button
+                              type="button"
+                              className="primary-action"
+                              disabled={busy !== null}
+                              onClick={() => {
+                                setRespondingMsgId(respondingMsgId === msg.id ? null : msg.id)
+                                setRespondingNote(linkedGoal.steering_note ?? '')
+                              }}
+                            >
+                              {respondingMsgId === msg.id ? 'Cancel' : 'Respond & resume'}
+                            </button>
+                            <button
+                              type="button"
+                              className="chip-button"
+                              disabled={busy !== null}
+                              onClick={() =>
+                                void mutate(`resume-run-${linkedGoal.id}`, async () => {
+                                  await updatePersistentGoal(linkedGoal.id, { status: 'active' })
+                                  await runPersistentGoal(linkedGoal.id)
+                                  await loadMessages(selectedAgent.id, true)
+                                })
+                              }
+                            >
+                              Resume &amp; run now
+                            </button>
+                            <button
+                              type="button"
+                              className="chip-button subtle"
+                              onClick={() => setPane('settings')}
+                            >
+                              Open settings
+                            </button>
+                          </div>
+                          {respondingMsgId === msg.id && (
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              <input
+                                style={{ flex: 1, minWidth: 220 }}
+                                placeholder="Reply to resume this task…"
+                                value={respondingNote}
+                                onChange={(e) => setRespondingNote(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && respondingNote.trim()) {
+                                    e.preventDefault()
+                                    void mutate(`respond-${linkedGoal.id}`, async () => {
+                                      await steerPersistentGoal(linkedGoal.id, respondingNote.trim())
+                                      setRespondingMsgId(null)
+                                      setRespondingNote('')
+                                      setNotice(`Resumed ${linkedGoal.title} with your response.`)
+                                    })
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="primary-action"
+                                disabled={!respondingNote.trim() || busy !== null}
+                                onClick={() =>
+                                  void mutate(`respond-${linkedGoal.id}`, async () => {
+                                    await steerPersistentGoal(linkedGoal.id, respondingNote.trim())
+                                    setRespondingMsgId(null)
+                                    setRespondingNote('')
+                                    setNotice(`Resumed ${linkedGoal.title} with your response.`)
+                                  })
+                                }
+                              >
+                                Send &amp; resume
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       <small className="model-help" style={{ fontSize: 11 }}>
-                        {[msg.model, msg.created_at.slice(0, 16)].filter(Boolean).join(' · ')}
+                        {[msg.model, formatLocalTimestamp(msg.created_at_ms)]
+                          .filter(Boolean)
+                          .join(' · ')}
                       </small>
                     </div>
                   )
@@ -1250,13 +1368,15 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                       <div style={{ display: 'flex', gap: 6 }}>
                         <button
                           type="button"
-                          className="chip-button subtle"
+                          className={
+                            goal.status === 'needs_input' ? 'primary-action' : 'chip-button subtle'
+                          }
                           onClick={() => {
                             setSteeringId(steeringId === goal.id ? null : goal.id)
                             setSteeringNote(goal.steering_note ?? '')
                           }}
                         >
-                          Steer
+                          {goal.status === 'needs_input' ? 'Respond & resume' : 'Steer'}
                         </button>
                         <button
                           type="button"
@@ -1279,12 +1399,17 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                           onClick={() =>
                             void mutate(`toggle-goal-${goal.id}`, async () => {
                               await updatePersistentGoal(goal.id, {
-                                status: goal.status === 'paused' ? 'active' : 'paused'
+                                status:
+                                  goal.status === 'paused' || goal.status === 'needs_input'
+                                    ? 'active'
+                                    : 'paused'
                               })
                             })
                           }
                         >
-                          {goal.status === 'paused' ? 'Resume' : 'Pause'}
+                          {goal.status === 'paused' || goal.status === 'needs_input'
+                            ? 'Resume'
+                            : 'Pause'}
                         </button>
                         <button
                           type="button"
@@ -1426,7 +1551,7 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                           entry.model,
                           entry.tokens_used != null ? `${entry.tokens_used} tok` : null,
                           entry.elapsed_ms != null ? `${(entry.elapsed_ms / 1000).toFixed(1)}s` : null,
-                          entry.created_at.slice(0, 16)
+                          formatLocalTimestamp(entry.created_at)
                         ]
                           .filter(Boolean)
                           .join(' · ')}

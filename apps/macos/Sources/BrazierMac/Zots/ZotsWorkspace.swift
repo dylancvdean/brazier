@@ -469,7 +469,7 @@ private struct ZotsWorkspaceContent: View {
                             chatEmptyState(agent, goals: goals)
                         } else {
                             ForEach(messages) { message in
-                                messageBubble(message, agentName: agent.name)
+                                messageBubble(message, agentName: agent.name, goals: goals)
                                     .id(message.id)
                             }
                             if sending {
@@ -586,8 +586,11 @@ private struct ZotsWorkspaceContent: View {
         .buttonStyle(.plain)
     }
 
-    private func messageBubble(_ message: ZotMessage, agentName: String) -> some View {
+    private func messageBubble(_ message: ZotMessage, agentName: String, goals: [PersistentGoal]) -> some View {
         let isUser = message.role == "user"
+        let linkedGoal = message.goal_id.flatMap { gid in goals.first { $0.id == gid } }
+        let isPendingInput = message.kind == "needs_input" && linkedGoal?.status == "needs_input"
+        let isResolvedInput = message.kind == "needs_input" && !isPendingInput
         return HStack(alignment: .top) {
             if isUser { Spacer(minLength: 60) }
             VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
@@ -595,14 +598,20 @@ private struct ZotsWorkspaceContent: View {
                     HStack(spacing: 6) {
                         Image(systemName: message.isProactive ? "sparkles" : "bolt.circle.fill")
                             .font(.caption)
-                            .foregroundStyle(message.kind == "needs_input" ? Color.orange : Color.accentColor)
+                            .foregroundStyle(isPendingInput ? Color.orange : Color.accentColor)
                         Text(agentName).font(.caption.weight(.semibold))
-                        if message.kind == "needs_input" {
+                        if isPendingInput {
                             Text("Needs your input")
                                 .font(.caption2.weight(.medium))
                                 .padding(.horizontal, 6).padding(.vertical, 1)
                                 .background(Color.orange.opacity(0.18), in: Capsule())
                                 .foregroundStyle(.orange)
+                        } else if isResolvedInput {
+                            Text("Input resolved")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(.quaternary, in: Capsule())
+                                .foregroundStyle(.secondary)
                         } else if message.isProactive {
                             Text("Proactive update")
                                 .font(.caption2.weight(.medium))
@@ -634,22 +643,55 @@ private struct ZotsWorkspaceContent: View {
                     .background(
                         isUser
                             ? Color.accentColor.opacity(0.18)
-                            : (message.isProactive
-                               ? Color.accentColor.opacity(0.08)
-                               : Color.primary.opacity(0.06)),
+                            : (isPendingInput
+                               ? Color.orange.opacity(0.08)
+                               : (message.isProactive
+                                  ? Color.accentColor.opacity(0.08)
+                                  : Color.primary.opacity(0.06))),
                         in: RoundedRectangle(cornerRadius: 12)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 12)
                             .strokeBorder(
-                                message.kind == "needs_input"
-                                    ? Color.orange.opacity(0.5)
-                                    : (message.isProactive ? Color.accentColor.opacity(0.35) : .clear),
+                                isPendingInput
+                                    ? Color.orange.opacity(0.55)
+                                    : (isResolvedInput
+                                       ? Color.secondary.opacity(0.22)
+                                       : (message.isProactive ? Color.accentColor.opacity(0.35) : .clear)),
                                 lineWidth: 1
                             )
                     )
 
-                Text([message.model, String(message.created_at.prefix(16))].compactMap { $0 }.joined(separator: " · "))
+                if isPendingInput, let goal = linkedGoal {
+                    HStack(spacing: 8) {
+                        Button("Respond & Resume…") {
+                            steeringGoal = goal
+                            steeringNote = goal.steering_note ?? ""
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button("Resume & Run Now") {
+                            mutate {
+                                _ = try await client.updatePersistentGoal(goal.id, body: .object([
+                                    "status": .string("active"),
+                                    "expected_revision": .number(Double(goal.revision))
+                                ]))
+                                _ = try await client.runPersistentGoal(goal.id)
+                                await loadMessages(markRead: true)
+                            }
+                        }
+                        .controlSize(.small)
+
+                        Button("Open Settings") {
+                            pane = .settings
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(.top, 2)
+                }
+
+                Text([message.model, formatLocalTimestamp(ms: message.created_at_ms)].compactMap { $0 }.joined(separator: " · "))
                     .font(.caption2).foregroundStyle(.tertiary)
             }
             if !isUser { Spacer(minLength: 40) }
@@ -885,6 +927,20 @@ private struct ZotsWorkspaceContent: View {
                     .background(statusColor(goal.status).opacity(0.16), in: Capsule())
                     .foregroundStyle(statusColor(goal.status))
                 Spacer()
+                if goal.status == "needs_input" {
+                    Button("Respond & Resume…") {
+                        steeringGoal = goal
+                        steeringNote = goal.steering_note ?? ""
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else {
+                    Button("Steer…") {
+                        steeringGoal = goal
+                        steeringNote = goal.steering_note ?? ""
+                    }
+                    .controlSize(.small)
+                }
                 Button("Run Now") {
                     mutate {
                         _ = try await client.runPersistentGoal(goal.id)
@@ -893,15 +949,10 @@ private struct ZotsWorkspaceContent: View {
                     }
                 }
                 .controlSize(.small)
-                Button("Steer…") {
-                    steeringGoal = goal
-                    steeringNote = goal.steering_note ?? ""
-                }
-                .controlSize(.small)
-                Button(goal.status == "paused" ? "Resume" : "Pause") {
+                Button(goal.status == "paused" || goal.status == "needs_input" ? "Resume" : "Pause") {
                     mutate {
                         _ = try await client.updatePersistentGoal(goal.id, body: .object([
-                            "status": .string(goal.status == "paused" ? "active" : "paused"),
+                            "status": .string(goal.status == "paused" || goal.status == "needs_input" ? "active" : "paused"),
                             "expected_revision": .number(Double(goal.revision))
                         ]))
                     }
@@ -964,7 +1015,7 @@ private struct ZotsWorkspaceContent: View {
             }
             Text([entry.model, entry.tokens_used.map { "\($0) tok" },
                   entry.elapsed_ms.map { String(format: "%.1fs", Double($0) / 1000) },
-                  String(entry.created_at.prefix(16))].compactMap { $0 }.joined(separator: " · "))
+                  formatLocalSQLiteTimestamp(entry.created_at)].compactMap { $0 }.joined(separator: " · "))
                 .font(.caption2).foregroundStyle(.tertiary)
         }
         .padding(.vertical, 3)
@@ -1067,23 +1118,29 @@ private struct ZotsWorkspaceContent: View {
     }
 
     private func steerGoalSheet(for goal: PersistentGoal) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Steer “\(goal.title)”").font(.headline)
-            Text("Your note is persisted and applied cleanly at the next review without interrupting an active turn.")
+        let awaitingInput = goal.status == "needs_input"
+        return VStack(alignment: .leading, spacing: 14) {
+            Text(awaitingInput ? "Respond to “\(goal.title)”" : "Steer “\(goal.title)”").font(.headline)
+            Text(awaitingInput
+                 ? "Your response will resume this task and trigger a fresh review right away."
+                 : "Your note is persisted and applied cleanly at the next review without interrupting an active turn.")
                 .font(.caption).foregroundStyle(.secondary)
-            TextField("Steering note", text: $steeringNote,
-                      prompt: Text("Focus on Apple Silicon benchmarks; skip older posts"), axis: .vertical)
+            TextField(awaitingInput ? "Your response" : "Steering note", text: $steeringNote,
+                      prompt: Text(awaitingInput ? "Proceed with web search enabled; focus on arXiv cs.LG" : "Focus on Apple Silicon benchmarks; skip older posts"),
+                      axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(3...6)
             HStack {
                 Spacer()
                 Button("Cancel") { steeringGoal = nil }
-                Button("Save Steering Note") {
+                Button(awaitingInput ? "Send & Resume" : "Save Steering Note") {
                     let note = steeringNote.trimmingCharacters(in: .whitespacesAndNewlines)
                     steeringGoal = nil
                     mutate {
                         _ = try await client.steerPersistentGoal(goal.id, note: note)
-                        activity.notice = "Saved steering note for “\(goal.title)”."
+                        activity.notice = awaitingInput
+                            ? "Resumed “\(goal.title)” with your response."
+                            : "Saved steering note for “\(goal.title)”."
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -1275,6 +1332,20 @@ private struct ZotsWorkspaceContent: View {
         case "auto_fit_fallback": "Auto-fit smaller local model"
         default: "Configured model only"
         }
+    }
+
+    private func formatLocalTimestamp(ms: Int64) -> String {
+        Date(timeIntervalSince1970: Double(ms) / 1000.0)
+            .formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private func formatLocalSQLiteTimestamp(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let iso = trimmed.contains("T") ? trimmed : trimmed.replacingOccurrences(of: " ", with: "T") + "Z"
+        if let date = ISO8601DateFormatter().date(from: iso) {
+            return date.formatted(date: .abbreviated, time: .shortened)
+        }
+        return String(trimmed.prefix(16))
     }
 
     private func cadenceLabel(_ minutes: Int) -> String {

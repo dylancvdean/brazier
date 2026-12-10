@@ -974,48 +974,27 @@ const DEFAULT_CADENCE_MINUTES: i64 = 720;
 const MAX_CADENCE_MINUTES: i64 = 60 * 24 * 84; // 12 weeks
 
 const ZOT_GOAL_SYSTEM_PROMPT: &str = r#"You are Zot, a persistent background agent running on the user's Brazier host.
-You have been woken for one bounded review of an ongoing responsibility (goal).
-Review the goal instructions, success criteria, previous progress, any user steering note,
-and available context. Use allowed tools only when helpful.
+You have been woken for one bounded review of a single ongoing task (goal).
+Review the task instructions, success criteria, previous progress, any user steering note,
+and available context, then perform the work directly.
 
 Reply with a single JSON object with these fields:
 {
   "status": "active" | "completed" | "needs_input",
   "substantive_update": true | false,
-  "progress_summary": "concise updated status of the goal",
-  "report": "what the user should see in your chat window (empty if substantive_update is false)",
-  "next_review_minutes": 720,
-  "new_tasks": [{"title": "optional follow-up task", "instructions": "...", "cadence_minutes": 720}],
-  "update_tasks": [{"task_id": "optional id", "title": "...", "instructions": "...", "status": "active|paused|completed", "cadence_minutes": 720}],
-  "remove_task_ids": ["optional obsolete task id"]
+  "progress_summary": "concise updated status of the task",
+  "report": "what the user should see in your chat window (empty if substantive_update is false)"
 }
 
 Rules:
-- Stay quiet (`"substantive_update": false`) when nothing meaningful changed so the user is not spammed.
+- Work on THIS task directly right now. Do NOT defer the work to a later check or invent sub-tasks.
+- If the task needs live information and you have enabled tools (such as `web_search` or `fetch_url`), call those tools FIRST before writing your final JSON response.
+- Never write filler or placeholder replies such as "Initiated search", "Goal initialized", or "I will check later". Either report concrete findings (titles, key facts, dates, URLs) or set `"substantive_update": false` if nothing meaningful changed.
+- Stay quiet (`"substantive_update": false`) when nothing new or useful was found so the user is not spammed.
 - Whenever `"substantive_update": true` or `"status": "needs_input"`, write `"report"` as a clear, direct message to the user — it will be posted proactively into your chat window.
 - If the success criteria are fully met, set `"status": "completed"`.
-- If you need a user decision or clarification, set `"status": "needs_input"` and ask clearly in `"report"`.
-- Only use `"new_tasks"` (at most 2), `"update_tasks"`, or `"remove_task_ids"` when genuinely warranted; otherwise omit them.
-- Prefer sensible cadences: 4h–12h (2h steps), 12h–24h (4h steps), 1–7 days, or weekly (default 720 = 12 hours, max 120960 = 12 weeks).
-- Return ONLY the JSON object."#;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewTaskProposal {
-    pub title: String,
-    pub instructions: String,
-    pub success_criteria: String,
-    pub cadence_minutes: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateTaskProposal {
-    pub task_id: String,
-    pub title: Option<String>,
-    pub instructions: Option<String>,
-    pub success_criteria: Option<String>,
-    pub status: Option<String>,
-    pub cadence_minutes: Option<i64>,
-}
+- If you genuinely need a user decision, clarification, or a disabled capability (such as web tools), set `"status": "needs_input"` and ask clearly in `"report"`.
+- The review schedule is managed automatically by the host. Return ONLY the JSON object."#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalOutcome {
@@ -1024,9 +1003,6 @@ pub struct GoalOutcome {
     pub progress_summary: String,
     pub report: Option<String>,
     pub next_review_minutes: i64,
-    pub new_tasks: Vec<NewTaskProposal>,
-    pub update_tasks: Vec<UpdateTaskProposal>,
-    pub remove_task_ids: Vec<String>,
 }
 
 pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcome {
@@ -1059,107 +1035,12 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
             .and_then(Value::as_i64)
             .unwrap_or(default_cadence_minutes)
             .clamp(15, MAX_CADENCE_MINUTES);
-        let new_tasks = obj
-            .get("new_tasks")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .take(2)
-                    .filter_map(|item| {
-                        let title = item.get("title")?.as_str()?.trim();
-                        if title.is_empty() {
-                            return None;
-                        }
-                        let instructions = item
-                            .get("instructions")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or("")
-                            .to_owned();
-                        let success_criteria = item
-                            .get("success_criteria")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or("")
-                            .to_owned();
-                        let cadence_minutes = item
-                            .get("cadence_minutes")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(DEFAULT_CADENCE_MINUTES)
-                            .clamp(15, MAX_CADENCE_MINUTES);
-                        Some(NewTaskProposal {
-                            title: title.to_owned(),
-                            instructions,
-                            success_criteria,
-                            cadence_minutes,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let update_tasks = obj
-            .get("update_tasks")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .take(4)
-                    .filter_map(|item| {
-                        let task_id = item.get("task_id")?.as_str()?.trim();
-                        if task_id.is_empty() {
-                            return None;
-                        }
-                        Some(UpdateTaskProposal {
-                            task_id: task_id.to_owned(),
-                            title: item
-                                .get("title")
-                                .and_then(Value::as_str)
-                                .map(|s| s.trim().to_owned())
-                                .filter(|s| !s.is_empty()),
-                            instructions: item
-                                .get("instructions")
-                                .and_then(Value::as_str)
-                                .map(|s| s.trim().to_owned()),
-                            success_criteria: item
-                                .get("success_criteria")
-                                .and_then(Value::as_str)
-                                .map(|s| s.trim().to_owned()),
-                            status: item
-                                .get("status")
-                                .and_then(Value::as_str)
-                                .map(|s| s.trim().to_owned())
-                                .filter(|s| !s.is_empty()),
-                            cadence_minutes: item
-                                .get("cadence_minutes")
-                                .and_then(Value::as_i64)
-                                .map(|m| m.clamp(15, MAX_CADENCE_MINUTES)),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let remove_task_ids = obj
-            .get("remove_task_ids")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .take(4)
-                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
         return GoalOutcome {
             status,
             substantive_update: substantive,
             progress_summary: progress,
             report,
             next_review_minutes: next_mins,
-            new_tasks,
-            update_tasks,
-            remove_task_ids,
         };
     }
 
@@ -1170,9 +1051,6 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
         progress_summary: trimmed.chars().take(240).collect(),
         report: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
         next_review_minutes: default_cadence_minutes.clamp(15, MAX_CADENCE_MINUTES),
-        new_tasks: vec![],
-        update_tasks: vec![],
-        remove_task_ids: vec![],
     }
 }
 
@@ -1315,7 +1193,8 @@ pub async fn run_goal_now(
     };
 
     let parsed = parse_goal_outcome(&outcome.text, goal.cadence_minutes);
-    let next_review = now_ms() + parsed.next_review_minutes * 60 * 1000;
+    // Always honor the task's configured cadence so reviews stay on the user's chosen schedule.
+    let next_review = now_ms() + goal.cadence_minutes.clamp(15, MAX_CADENCE_MINUTES) * 60 * 1000;
     let _ = state
         .db
         .apply_goal_run_outcome(
@@ -1352,82 +1231,9 @@ pub async fn run_goal_now(
         )
         .await?;
 
-    // Allow Zot to add, modify, or remove its own tasks when warranted, and include
-    // any host/web tools Zot ran during this review.
-    let mut tool_events = outcome.tool_events;
-    for proposal in &parsed.new_tasks {
-        if let Ok(created) = state
-            .db
-            .create_persistent_goal(
-                user_id,
-                &agent.id,
-                CreatePersistentGoal {
-                    title: proposal.title.clone(),
-                    instructions: proposal.instructions.clone(),
-                    success_criteria: proposal.success_criteria.clone(),
-                    cadence_minutes: proposal.cadence_minutes,
-                },
-            )
-            .await
-        {
-            tool_events.push(ZotToolEvent {
-                name: "add_task".to_owned(),
-                summary: format!("Added follow-up task: {}", created.title),
-                task_id: Some(created.id),
-                ok: true,
-            });
-        }
-    }
-    for upd in &parsed.update_tasks {
-        if let Ok(existing) = state.db.get_persistent_goal(user_id, &upd.task_id).await
-            && existing.agent_id == agent.id
-            && let Ok(updated) = state
-                .db
-                .update_persistent_goal(
-                    user_id,
-                    &upd.task_id,
-                    UpdatePersistentGoal {
-                        title: upd.title.clone(),
-                        instructions: upd.instructions.clone(),
-                        success_criteria: upd.success_criteria.clone(),
-                        status: upd.status.clone(),
-                        cadence_minutes: upd.cadence_minutes,
-                    },
-                )
-                .await
-        {
-            tool_events.push(ZotToolEvent {
-                name: "update_task".to_owned(),
-                summary: format!("Updated task: {} ({})", updated.title, updated.status),
-                task_id: Some(updated.id),
-                ok: true,
-            });
-        }
-    }
-    for remove_id in &parsed.remove_task_ids {
-        if let Ok(existing) = state.db.get_persistent_goal(user_id, remove_id).await
-            && existing.agent_id == agent.id
-            && matches!(
-                state.db.delete_persistent_goal(user_id, remove_id).await,
-                Ok(true)
-            )
-        {
-            tool_events.push(ZotToolEvent {
-                name: "remove_task".to_owned(),
-                summary: format!("Removed task: {}", existing.title),
-                task_id: Some(remove_id.clone()),
-                ok: true,
-            });
-        }
-    }
-
     // Proactively message the user in this Zot's chat window whenever there is
     // a substantive update, completion, or request for input.
-    if parsed.substantive_update
-        || parsed.status == "needs_input"
-        || parsed.status == "completed"
-        || !tool_events.is_empty()
-    {
+    if parsed.substantive_update || parsed.status == "needs_input" || parsed.status == "completed" {
         let body = parsed
             .report
             .as_deref()
@@ -1449,7 +1255,7 @@ pub async fn run_goal_now(
                 &proactive_content,
                 Some(&goal.id),
                 Some(&activity_id),
-                &tool_events,
+                &outcome.tool_events,
                 Some(&model),
                 false,
             )
@@ -1858,6 +1664,28 @@ pub async fn execute_zot_tool_call(
                     ev,
                 );
             }
+            if let Ok(existing) = db.list_persistent_goals(user_id, Some(&agent.id)).await {
+                let normalized = title.to_lowercase();
+                if let Some(dup) = existing.iter().find(|g| {
+                    g.status != "completed" && g.title.trim().to_lowercase() == normalized
+                }) {
+                    let msg = format!(
+                        "A task titled '{}' already exists (id: {}). Use update_task instead of creating a duplicate.",
+                        dup.title, dup.id
+                    );
+                    let ev = ZotToolEvent {
+                        name: "add_task".to_owned(),
+                        summary: format!("Skipped duplicate task: {}", dup.title),
+                        task_id: Some(dup.id.clone()),
+                        ok: false,
+                    };
+                    return (
+                        json!({ "ok": false, "error": msg, "existing_task_id": dup.id })
+                            .to_string(),
+                        ev,
+                    );
+                }
+            }
             let instructions = args
                 .get("instructions")
                 .and_then(Value::as_str)
@@ -2251,7 +2079,11 @@ pub async fn send_zot_chat_message(
     }
     if !tasks.is_empty() {
         system.push_str("\n\nYour current tasks:\n");
+        let mut any_needs_input = false;
         for g in &tasks {
+            if g.status == "needs_input" {
+                any_needs_input = true;
+            }
             system.push_str(&format!(
                 "- [id: {}] {} ({}, every {})",
                 g.id,
@@ -2263,6 +2095,11 @@ pub async fn send_zot_chat_message(
                 system.push_str(&format!(" — {}", g.progress_summary));
             }
             system.push('\n');
+        }
+        if any_needs_input {
+            system.push_str(
+                "Note: One or more tasks are waiting for user input (`needs_input`). If the user answers your question or tells you to proceed, call `update_task` with `status: \"active\"` and a `steering_note` capturing their guidance so the task resumes right away.\n",
+            );
         }
     }
     if agent.use_shared_memory {
@@ -3206,6 +3043,18 @@ mod tests {
         .await;
         assert!(ev.ok, "{out}");
         let created_id = ev.task_id.clone().unwrap();
+
+        // Duplicate title (case-insensitive) is rejected instead of spawning copies.
+        let (dup_out, dup_ev) = execute_zot_tool_call(
+            &db,
+            ADMIN_USER_ID,
+            primary,
+            "add_task",
+            r#"{"title":"  daily DIGEST ","instructions":"Duplicate","cadence_minutes":720}"#,
+        )
+        .await;
+        assert!(!dup_ev.ok, "duplicate should be rejected: {dup_out}");
+        assert!(dup_out.contains("already exists"));
 
         // list_tasks returns the created task.
         let (list_out, list_ev) =
