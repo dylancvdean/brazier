@@ -60,14 +60,26 @@ type Props = {
   onOpenChatSettings?: () => void
 }
 
+const DEFAULT_CADENCE_MINUTES = 720
+const CADENCE_SLOTS = [
+  240, 360, 480, 600, 720,
+  960, 1200, 1440,
+  2880, 4320, 5760, 7200, 8640, 10080,
+  20160, 30240, 40320
+]
+
 function formatCadence(minutes: number): string {
+  if (minutes >= 10080 && minutes % 10080 === 0) {
+    const weeks = minutes / 10080
+    return weeks === 1 ? '1 week' : `${weeks} weeks`
+  }
   if (minutes >= 1440 && minutes % 1440 === 0) {
     const days = minutes / 1440
-    return `${days} ${days === 1 ? 'day' : 'days'}`
+    return days === 1 ? '1 day' : `${days} days`
   }
   if (minutes >= 60 && minutes % 60 === 0) {
     const hours = minutes / 60
-    return `${hours} ${hours === 1 ? 'hour' : 'hours'}`
+    return hours === 1 ? '1 hour' : `${hours} hours`
   }
   return `${minutes} min`
 }
@@ -91,7 +103,7 @@ export function AutomationsSection(props: Props): React.JSX.Element {
   const [goalTitle, setGoalTitle] = useState('')
   const [goalInstructions, setGoalInstructions] = useState('')
   const [goalCriteria, setGoalCriteria] = useState('')
-  const [goalCadence, setGoalCadence] = useState(360)
+  const [goalCadence, setGoalCadence] = useState(DEFAULT_CADENCE_MINUTES)
 
   // Steering inline input
   const [steeringId, setSteeringId] = useState<string | null>(null)
@@ -106,7 +118,7 @@ export function AutomationsSection(props: Props): React.JSX.Element {
   const [jobScheduleKind, setJobScheduleKind] = useState<'daily' | 'interval'>('daily')
   const [jobHour, setJobHour] = useState(9)
   const [jobMinute, setJobMinute] = useState(0)
-  const [jobInterval, setJobInterval] = useState(60)
+  const [jobInterval, setJobInterval] = useState(DEFAULT_CADENCE_MINUTES)
   const [jobAgentId, setJobAgentId] = useState('')
 
   const chatModels = useMemo(
@@ -434,14 +446,19 @@ export function AutomationsSection(props: Props): React.JSX.Element {
                       />
                     </label>
                     <label>
-                      <span>Review cadence (minutes)</span>
-                      <input
-                        type="number"
-                        min={15}
-                        max={10080}
+                      <span>Review cadence</span>
+                      <select
                         value={goalCadence}
-                        onChange={(e) => setGoalCadence(Math.max(15, Number(e.target.value) || 360))}
-                      />
+                        onChange={(e) =>
+                          setGoalCadence(Number(e.target.value) || DEFAULT_CADENCE_MINUTES)
+                        }
+                      >
+                        {CADENCE_SLOTS.map((mins) => (
+                          <option key={mins} value={mins}>
+                            Every {formatCadence(mins)}
+                          </option>
+                        ))}
+                      </select>
                     </label>
                     <label className="span-2">
                       <span>Instructions</span>
@@ -1024,14 +1041,19 @@ export function AutomationsSection(props: Props): React.JSX.Element {
                 </>
               ) : (
                 <label>
-                  <span>Interval (minutes)</span>
-                  <input
-                    type="number"
-                    min={15}
-                    max={1440}
+                  <span>Interval</span>
+                  <select
                     value={jobInterval}
-                    onChange={(e) => setJobInterval(Math.max(15, Number(e.target.value) || 60))}
-                  />
+                    onChange={(e) =>
+                      setJobInterval(Number(e.target.value) || DEFAULT_CADENCE_MINUTES)
+                    }
+                  >
+                    {CADENCE_SLOTS.map((mins) => (
+                      <option key={mins} value={mins}>
+                        Every {formatCadence(mins)}
+                      </option>
+                    ))}
+                  </select>
                 </label>
               )}
               {activeAgents.length > 0 && (

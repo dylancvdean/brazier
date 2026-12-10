@@ -644,6 +644,42 @@ struct CompletionOutcome {
     text: String,
     tokens: Option<i64>,
     elapsed_ms: i64,
+    tool_events: Vec<ZotToolEvent>,
+}
+
+fn summarize_builtin_tool_invocation(inv: &brazier_runtime::tools::ToolInvocation) -> ZotToolEvent {
+    let args: Value = serde_json::from_str(&inv.arguments).unwrap_or(Value::Null);
+    let hint = args
+        .get("query")
+        .or_else(|| args.get("url"))
+        .or_else(|| args.get("expression"))
+        .or_else(|| args.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let summary = match hint {
+        Some(h) => {
+            let short: String = h.chars().take(72).collect();
+            if inv.is_error {
+                format!("Tool {} failed ({short})", inv.name)
+            } else {
+                format!("Used {}: {short}", inv.name)
+            }
+        }
+        None => {
+            if inv.is_error {
+                format!("Tool {} failed", inv.name)
+            } else {
+                format!("Used {}", inv.name)
+            }
+        }
+    };
+    ZotToolEvent {
+        name: inv.name.clone(),
+        summary,
+        task_id: None,
+        ok: !inv.is_error,
+    }
 }
 
 async fn run_bounded_completion(
@@ -656,6 +692,7 @@ async fn run_bounded_completion(
     let mut stream = state.runtime.generate_stream(&request).await?;
     let mut text = String::new();
     let mut tokens: Option<i64> = None;
+    let mut tool_events: Vec<ZotToolEvent> = Vec::new();
     let deadline = tokio::time::sleep(Duration::from_secs(max_seconds.clamp(15, 3600) as u64));
     tokio::pin!(deadline);
 
@@ -673,6 +710,9 @@ async fn run_bounded_completion(
             next = stream.recv() => {
                 match next {
                     Some(Ok(StreamEvent::Content(delta))) => text.push_str(&delta),
+                    Some(Ok(StreamEvent::Tool(inv))) => {
+                        tool_events.push(summarize_builtin_tool_invocation(&inv));
+                    }
                     Some(Ok(StreamEvent::GenerationStats {
                         prompt_tokens,
                         completion_tokens,
@@ -692,6 +732,7 @@ async fn run_bounded_completion(
         text,
         tokens,
         elapsed_ms: started.elapsed().as_millis() as i64,
+        tool_events,
     })
 }
 
@@ -929,6 +970,9 @@ pub async fn run_dream_now(
 // Zot Persistent Agent goal worker
 // ---------------------------------------------------------------------------
 
+const DEFAULT_CADENCE_MINUTES: i64 = 720;
+const MAX_CADENCE_MINUTES: i64 = 60 * 24 * 84; // 12 weeks
+
 const ZOT_GOAL_SYSTEM_PROMPT: &str = r#"You are Zot, a persistent background agent running on the user's Brazier host.
 You have been woken for one bounded review of an ongoing responsibility (goal).
 Review the goal instructions, success criteria, previous progress, any user steering note,
@@ -940,9 +984,9 @@ Reply with a single JSON object with these fields:
   "substantive_update": true | false,
   "progress_summary": "concise updated status of the goal",
   "report": "what the user should see in your chat window (empty if substantive_update is false)",
-  "next_review_minutes": 360,
-  "new_tasks": [{"title": "optional follow-up task", "instructions": "...", "cadence_minutes": 360}],
-  "update_tasks": [{"task_id": "optional id", "title": "...", "instructions": "...", "status": "active|paused|completed", "cadence_minutes": 360}],
+  "next_review_minutes": 720,
+  "new_tasks": [{"title": "optional follow-up task", "instructions": "...", "cadence_minutes": 720}],
+  "update_tasks": [{"task_id": "optional id", "title": "...", "instructions": "...", "status": "active|paused|completed", "cadence_minutes": 720}],
   "remove_task_ids": ["optional obsolete task id"]
 }
 
@@ -952,7 +996,7 @@ Rules:
 - If the success criteria are fully met, set `"status": "completed"`.
 - If you need a user decision or clarification, set `"status": "needs_input"` and ask clearly in `"report"`.
 - Only use `"new_tasks"` (at most 2), `"update_tasks"`, or `"remove_task_ids"` when genuinely warranted; otherwise omit them.
-- Keep `"next_review_minutes"` between 15 and 10080.
+- Prefer sensible cadences: 4h–12h (2h steps), 12h–24h (4h steps), 1–7 days, or weekly (default 720 = 12 hours, max 120960 = 12 weeks).
 - Return ONLY the JSON object."#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1014,7 +1058,7 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
             .get("next_review_minutes")
             .and_then(Value::as_i64)
             .unwrap_or(default_cadence_minutes)
-            .clamp(15, 60 * 24 * 7);
+            .clamp(15, MAX_CADENCE_MINUTES);
         let new_tasks = obj
             .get("new_tasks")
             .and_then(Value::as_array)
@@ -1042,8 +1086,8 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
                         let cadence_minutes = item
                             .get("cadence_minutes")
                             .and_then(Value::as_i64)
-                            .unwrap_or(360)
-                            .clamp(15, 60 * 24 * 7);
+                            .unwrap_or(DEFAULT_CADENCE_MINUTES)
+                            .clamp(15, MAX_CADENCE_MINUTES);
                         Some(NewTaskProposal {
                             title: title.to_owned(),
                             instructions,
@@ -1089,7 +1133,7 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
                             cadence_minutes: item
                                 .get("cadence_minutes")
                                 .and_then(Value::as_i64)
-                                .map(|m| m.clamp(15, 60 * 24 * 7)),
+                                .map(|m| m.clamp(15, MAX_CADENCE_MINUTES)),
                         })
                     })
                     .collect()
@@ -1125,7 +1169,7 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
         substantive_update: !trimmed.is_empty(),
         progress_summary: trimmed.chars().take(240).collect(),
         report: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
-        next_review_minutes: default_cadence_minutes.clamp(15, 60 * 24 * 7),
+        next_review_minutes: default_cadence_minutes.clamp(15, MAX_CADENCE_MINUTES),
         new_tasks: vec![],
         update_tasks: vec![],
         remove_task_ids: vec![],
@@ -1186,6 +1230,17 @@ pub async fn run_goal_now(
         .await;
 
     let mut system = String::from(ZOT_GOAL_SYSTEM_PROMPT);
+    if !agent.allowed_tools.is_empty() {
+        system.push_str("\n\nEnabled tools you may call during this review: ");
+        system.push_str(&agent.allowed_tools.join(", "));
+        system.push_str(
+            ". Actually call them (e.g. `web_search` / `fetch_url`) when the task needs live information.",
+        );
+    } else {
+        system.push_str(
+            "\n\nYou currently have NO web or external tools enabled. Never pretend to check the internet; if this task requires web access, set `\"status\": \"needs_input\"` and ask the user to enable Web search & Web fetch in your Settings tab.",
+        );
+    }
     if !agent.instructions.is_empty() {
         system.push_str("\n\nAgent persona & instructions:\n");
         system.push_str(&agent.instructions);
@@ -1297,8 +1352,9 @@ pub async fn run_goal_now(
         )
         .await?;
 
-    // Allow Zot to add, modify, or remove its own tasks when warranted.
-    let mut tool_events = Vec::new();
+    // Allow Zot to add, modify, or remove its own tasks when warranted, and include
+    // any host/web tools Zot ran during this review.
+    let mut tool_events = outcome.tool_events;
     for proposal in &parsed.new_tasks {
         if let Ok(created) = state
             .db
@@ -1610,7 +1666,7 @@ pub async fn run_job_now(
                         &proactive_content,
                         None,
                         Some(&activity_id),
-                        &[],
+                        &outcome.tool_events,
                         Some(&model),
                         false,
                     )
@@ -1694,7 +1750,7 @@ pub fn zot_self_tools_schema() -> Value {
                         },
                         "cadence_minutes": {
                             "type": "integer",
-                            "description": "Minutes between automatic reviews (15 to 10080; default 360 = 6 hours)."
+                            "description": "Minutes between automatic reviews. Prefer 4h–12h (2h steps), 12h–24h (4h steps), 1–7 days, or weekly (default 720 = 12 hours; max 120960 = 12 weeks)."
                         }
                     },
                     "required": ["title", "instructions"]
@@ -1743,7 +1799,7 @@ pub fn zot_self_tools_schema() -> Value {
                         },
                         "cadence_minutes": {
                             "type": "integer",
-                            "description": "Optional new review cadence in minutes (15 to 10080)."
+                            "description": "Optional new review cadence in minutes (default 720 = 12 hours; up to 120960 = 12 weeks)."
                         },
                         "steering_note": {
                             "type": "string",
@@ -1817,8 +1873,8 @@ pub async fn execute_zot_tool_call(
             let cadence_minutes = args
                 .get("cadence_minutes")
                 .and_then(Value::as_i64)
-                .unwrap_or(360)
-                .clamp(15, 60 * 24 * 7);
+                .unwrap_or(DEFAULT_CADENCE_MINUTES)
+                .clamp(15, MAX_CADENCE_MINUTES);
             match db
                 .create_persistent_goal(
                     user_id,
@@ -1936,7 +1992,7 @@ pub async fn execute_zot_tool_call(
                         cadence_minutes: args
                             .get("cadence_minutes")
                             .and_then(Value::as_i64)
-                            .map(|m| m.clamp(15, 60 * 24 * 7)),
+                            .map(|m| m.clamp(15, MAX_CADENCE_MINUTES)),
                     };
                     match db.update_persistent_goal(user_id, task_id, patch).await {
                         Ok(updated) => {
@@ -2070,14 +2126,21 @@ pub async fn execute_zot_tool_call(
 }
 
 fn format_cadence_human(minutes: i64) -> String {
-    if minutes % 1440 == 0 {
+    if minutes >= 10_080 && minutes % 10_080 == 0 {
+        let weeks = minutes / 10_080;
+        if weeks == 1 {
+            "week".to_owned()
+        } else {
+            format!("{weeks} weeks")
+        }
+    } else if minutes >= 1440 && minutes % 1440 == 0 {
         let days = minutes / 1440;
         if days == 1 {
             "day".to_owned()
         } else {
             format!("{days} days")
         }
-    } else if minutes % 60 == 0 {
+    } else if minutes >= 60 && minutes % 60 == 0 {
         let hours = minutes / 60;
         if hours == 1 {
             "hour".to_owned()
@@ -2172,6 +2235,15 @@ pub async fn send_zot_chat_message(
     if !agent.role_description.trim().is_empty() {
         system.push_str("\n\nRole: ");
         system.push_str(agent.role_description.trim());
+    }
+    if !agent.allowed_tools.is_empty() {
+        system.push_str("\n\nEnabled external/host tools: ");
+        system.push_str(&agent.allowed_tools.join(", "));
+        system.push_str(". Use them whenever live lookup or calculation is helpful.");
+    } else {
+        system.push_str(
+            "\n\nYou currently have NO web or external host tools enabled (only your own task tools). Do not claim to browse the web; if the user asks for web monitoring, let them know they can enable Web search & Web fetch in your Settings tab.",
+        );
     }
     if !agent.instructions.trim().is_empty() {
         system.push_str("\n\nStanding instructions:\n");
@@ -2272,6 +2344,15 @@ pub async fn send_zot_chat_message(
                     if let Some(ref tx) = stream_tx {
                         let _ = tx.send(ZotChatStreamEvent::Delta { content: delta }).await;
                     }
+                }
+                Ok(StreamEvent::Tool(inv)) => {
+                    let ev = summarize_builtin_tool_invocation(&inv);
+                    if let Some(ref tx) = stream_tx {
+                        let _ = tx
+                            .send(ZotChatStreamEvent::Tool { event: ev.clone() })
+                            .await;
+                    }
+                    tool_events.push(ev);
                 }
                 Ok(StreamEvent::ClientToolCalls(calls)) => {
                     client_calls.extend(calls);

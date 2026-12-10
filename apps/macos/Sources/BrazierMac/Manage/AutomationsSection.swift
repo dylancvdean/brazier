@@ -30,7 +30,14 @@ struct AutomationsSection: View {
     @State private var newGoalTitle = ""
     @State private var newGoalInstructions = ""
     @State private var newGoalCriteria = ""
-    @State private var newGoalCadence = 360
+    @State private var newGoalCadence = 720
+
+    private static let cadenceSlots: [Int] = [
+        240, 360, 480, 600, 720,
+        960, 1200, 1440,
+        2880, 4320, 5760, 7200, 8640, 10080,
+        20160, 30240, 40320
+    ]
 
     // Steering sheet state
     @State private var steeringGoal: PersistentGoal?
@@ -43,7 +50,7 @@ struct AutomationsSection: View {
     @State private var newJobName = ""
     @State private var newJobPrompt = ""
     @State private var newJobSchedule = "daily"
-    @State private var newJobInterval = 60
+    @State private var newJobInterval = 720
     @State private var newJobHour = 9
     @State private var newJobMinute = 0
     @State private var newJobAgentID = ""
@@ -255,7 +262,7 @@ struct AutomationsSection: View {
                 }
                 Spacer()
                 Button("Add Goal…", systemImage: "plus") {
-                    newGoalTitle = ""; newGoalInstructions = ""; newGoalCriteria = ""; newGoalCadence = 360
+                    newGoalTitle = ""; newGoalInstructions = ""; newGoalCriteria = ""; newGoalCadence = 720
                     addingGoalFor = agent
                 }.controlSize(.small)
                 Menu {
@@ -531,7 +538,11 @@ struct AutomationsSection: View {
                     Stepper("Minute: \(String(format: "%02d", newJobMinute))", value: $newJobMinute, in: 0...55, step: 5)
                 }
             } else {
-                Stepper("Every \(cadenceLabel(newJobInterval))", value: $newJobInterval, in: 15...1440, step: 15)
+                Picker("Every", selection: $newJobInterval) {
+                    ForEach(Self.cadenceSlots, id: \.self) { mins in
+                        Text(cadenceLabel(mins)).tag(mins)
+                    }
+                }
             }
             if !overview.agents.isEmpty {
                 Picker("Run as agent", selection: $newJobAgentID) {
@@ -836,7 +847,23 @@ struct AutomationsSection: View {
                 TextField("Title", text: $newGoalTitle, prompt: Text("Track local LLM releases"))
                 TextField("Instructions", text: $newGoalInstructions, axis: .vertical).lineLimit(3...6)
                 TextField("Success criteria", text: $newGoalCriteria, prompt: Text("Optional"), axis: .vertical).lineLimit(2...4)
-                Stepper("Review every \(cadenceLabel(newGoalCadence))", value: $newGoalCadence, in: 15...10080, step: 60)
+                HStack {
+                    Picker("Review every", selection: $newGoalCadence) {
+                        ForEach(Self.cadenceSlots, id: \.self) { mins in
+                            Text(cadenceLabel(mins)).tag(mins)
+                        }
+                    }
+                    Stepper("", onIncrement: {
+                        if let idx = Self.cadenceSlots.firstIndex(of: newGoalCadence), idx + 1 < Self.cadenceSlots.count {
+                            newGoalCadence = Self.cadenceSlots[idx + 1]
+                        }
+                    }, onDecrement: {
+                        if let idx = Self.cadenceSlots.firstIndex(of: newGoalCadence), idx > 0 {
+                            newGoalCadence = Self.cadenceSlots[idx - 1]
+                        }
+                    })
+                    .labelsHidden()
+                }
             }.formStyle(.grouped)
             HStack {
                 Spacer()
@@ -927,6 +954,10 @@ struct AutomationsSection: View {
     }
 
     private func cadenceLabel(_ minutes: Int) -> String {
+        if minutes >= 10080 && minutes % 10080 == 0 {
+            let weeks = minutes / 10080
+            return "\(weeks) \(weeks == 1 ? "week" : "weeks")"
+        }
         if minutes >= 1440 && minutes % 1440 == 0 {
             let days = minutes / 1440
             return "\(days) \(days == 1 ? "day" : "days")"

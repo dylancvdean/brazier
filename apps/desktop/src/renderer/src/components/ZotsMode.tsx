@@ -14,7 +14,7 @@ import {
   Trash2,
   XCircle
 } from 'lucide-react'
-import type { LocalModel } from '../api'
+import { listTools, type BundledTool, type LocalModel } from '../api'
 import {
   cancelAutomationActivity,
   clearZotMessages,
@@ -53,14 +53,27 @@ type SidebarProps = {
 
 type Pane = 'chat' | 'tasks' | 'settings'
 
+const DEFAULT_ZOT_TOOLS = ['web_search', 'fetch_url', 'get_current_time', 'calculator']
+const DEFAULT_CADENCE_MINUTES = 720
+const CADENCE_SLOTS = [
+  240, 360, 480, 600, 720,
+  960, 1200, 1440,
+  2880, 4320, 5760, 7200, 8640, 10080,
+  20160, 30240, 40320
+]
+
 function formatCadence(minutes: number): string {
-  if (minutes % 1440 === 0) {
-    const days = minutes / 1440
-    return days === 1 ? 'day' : `${days} days`
+  if (minutes >= 10080 && minutes % 10080 === 0) {
+    const weeks = minutes / 10080
+    return weeks === 1 ? '1 week' : `${weeks} weeks`
   }
-  if (minutes % 60 === 0) {
+  if (minutes >= 1440 && minutes % 1440 === 0) {
+    const days = minutes / 1440
+    return days === 1 ? '1 day' : `${days} days`
+  }
+  if (minutes >= 60 && minutes % 60 === 0) {
     const hours = minutes / 60
-    return hours === 1 ? 'hour' : `${hours} hours`
+    return hours === 1 ? '1 hour' : `${hours} hours`
   }
   return `${minutes} min`
 }
@@ -236,6 +249,7 @@ type ModeProps = {
 
 export function ZotsMode(props: ModeProps): React.JSX.Element {
   const [overview, setOverview] = useState<AutomationsOverview | null>(null)
+  const [availableTools, setAvailableTools] = useState<BundledTool[]>([])
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -271,13 +285,14 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
   const [editInstructions, setEditInstructions] = useState('')
   const [editModel, setEditModel] = useState('')
   const [editSharedMemory, setEditSharedMemory] = useState(true)
+  const [editAllowedTools, setEditAllowedTools] = useState<string[]>([])
 
   // Task creation & steering
   const [addingGoal, setAddingGoal] = useState(false)
   const [goalTitle, setGoalTitle] = useState('')
   const [goalInstructions, setGoalInstructions] = useState('')
   const [goalCriteria, setGoalCriteria] = useState('')
-  const [goalCadence, setGoalCadence] = useState(360)
+  const [goalCadence, setGoalCadence] = useState(DEFAULT_CADENCE_MINUTES)
   const [steeringId, setSteeringId] = useState<string | null>(null)
   const [steeringNote, setSteeringNote] = useState('')
   const [expandedActivity, setExpandedActivity] = useState<Record<string, boolean>>({})
@@ -330,6 +345,9 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
 
   useEffect(() => {
     void reload()
+    void listTools()
+      .then((tools) => setAvailableTools(tools))
+      .catch(() => undefined)
   }, [reload])
 
   const selectedAgent: PersistentAgent | null = useMemo(() => {
@@ -343,6 +361,7 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
     setEditInstructions(selectedAgent.instructions)
     setEditModel(selectedAgent.model ?? '')
     setEditSharedMemory(selectedAgent.use_shared_memory)
+    setEditAllowedTools(selectedAgent.allowed_tools ?? [])
     setRenaming(false)
     setRenameDraft(selectedAgent.name)
     setAddingGoal(false)
@@ -652,7 +671,8 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                     role_description: newRole.trim(),
                     instructions: newInstructions.trim(),
                     model: newModel || null,
-                    use_shared_memory: newSharedMemory
+                    use_shared_memory: newSharedMemory,
+                    allowed_tools: DEFAULT_ZOT_TOOLS
                   })
                   setNewName('')
                   setNewRole('')
@@ -814,6 +834,52 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
               Automations
             </button>
           )}
+        </div>
+      )}
+
+      {/* Prompt to enable web access for older Zots created with empty tools */}
+      {selectedAgent.allowed_tools.length === 0 && pane !== 'settings' && (
+        <div
+          style={{
+            padding: '7px 18px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 10,
+            fontSize: 12,
+            background: 'var(--accent-soft, rgba(217,119,6,0.1))',
+            borderBottom: '1px solid var(--border, rgba(127,127,127,0.2))',
+            flexShrink: 0
+          }}
+        >
+          <span>
+            {selectedAgent.name} has no web or host tools enabled yet, so it cannot search the
+            internet.
+          </span>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="primary-action"
+              disabled={busy !== null}
+              onClick={() =>
+                void mutate('grant-web-tools', async () => {
+                  await updatePersistentAgent(selectedAgent.id, {
+                    allowed_tools: DEFAULT_ZOT_TOOLS
+                  })
+                  setNotice(`Enabled web search & fetch for ${selectedAgent.name}.`)
+                })
+              }
+            >
+              Enable web access
+            </button>
+            <button
+              type="button"
+              className="chip-button subtle"
+              onClick={() => setPane('settings')}
+            >
+              Choose tools
+            </button>
+          </div>
         </div>
       )}
 
@@ -1106,14 +1172,17 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                   />
                 </label>
                 <label>
-                  <span>Review cadence (minutes)</span>
-                  <input
-                    type="number"
-                    min={15}
-                    max={10080}
+                  <span>Review cadence</span>
+                  <select
                     value={goalCadence}
-                    onChange={(e) => setGoalCadence(Math.max(15, Number(e.target.value) || 360))}
-                  />
+                    onChange={(e) => setGoalCadence(Number(e.target.value) || DEFAULT_CADENCE_MINUTES)}
+                  >
+                    {CADENCE_SLOTS.map((mins) => (
+                      <option key={mins} value={mins}>
+                        Every {formatCadence(mins)}
+                      </option>
+                    ))}
+                  </select>
                 </label>
                 <label className="span-2">
                   <span>Instructions</span>
@@ -1496,7 +1565,8 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                       role_description: editRole.trim(),
                       instructions: editInstructions.trim(),
                       model: editModel || null,
-                      use_shared_memory: editSharedMemory
+                      use_shared_memory: editSharedMemory,
+                      allowed_tools: editAllowedTools
                     })
                     setNotice(`Saved ${selectedAgent.name} settings.`)
                   })
@@ -1505,6 +1575,92 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                 Save changes
               </button>
             </div>
+          </div>
+
+          <div className="settings-group" style={{ marginTop: 14 }}>
+            <div
+              className="runtime-actions"
+              style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}
+            >
+              <div className="section-label" style={{ margin: 0 }}>
+                Allowed tools ({editAllowedTools.length})
+              </div>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="chip-button"
+                  disabled={busy !== null}
+                  onClick={() => {
+                    const merged = Array.from(new Set([...editAllowedTools, ...DEFAULT_ZOT_TOOLS])).sort()
+                    setEditAllowedTools(merged)
+                    void mutate('enable-web-tools', async () => {
+                      await updatePersistentAgent(selectedAgent.id, { allowed_tools: merged })
+                      setNotice(`Enabled web search & fetch for ${selectedAgent.name}.`)
+                    })
+                  }}
+                >
+                  Enable web access
+                </button>
+                {editAllowedTools.length > 0 && (
+                  <button
+                    type="button"
+                    className="chip-button subtle"
+                    disabled={busy !== null}
+                    onClick={() => {
+                      setEditAllowedTools([])
+                      void mutate('clear-tools', async () => {
+                        await updatePersistentAgent(selectedAgent.id, { allowed_tools: [] })
+                      })
+                    }}
+                  >
+                    Clear all
+                  </button>
+                )}
+              </div>
+            </div>
+            <p className="model-help" style={{ marginTop: 0 }}>
+              Tools {selectedAgent.name} may call during chat and background task reviews (in
+              addition to its own task management tools).
+            </p>
+            {availableTools.length === 0 ? (
+              <p className="model-help" style={{ margin: 0 }}>
+                No host tools reported by {overview.host_name}.
+              </p>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {availableTools.map((tool) => {
+                  const checked = editAllowedTools.includes(tool.name)
+                  return (
+                    <label key={tool.name} className="settings-toggle">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={busy !== null}
+                        onChange={(e) => {
+                          const next = e.target.checked
+                            ? Array.from(new Set([...editAllowedTools, tool.name])).sort()
+                            : editAllowedTools.filter((t) => t !== tool.name)
+                          setEditAllowedTools(next)
+                          void mutate(`tool-${tool.name}`, async () => {
+                            await updatePersistentAgent(selectedAgent.id, { allowed_tools: next })
+                          })
+                        }}
+                      />
+                      <span>
+                        <strong>{tool.title || tool.name}</strong>{' '}
+                        {tool.network && <span className="installed-badge">Web</span>}{' '}
+                        {tool.source === 'mcp' && (
+                          <span className="installed-badge">
+                            MCP · {tool.server_name || 'server'}
+                          </span>
+                        )}
+                        {tool.description && <small>{tool.description}</small>}
+                      </span>
+                    </label>
+                  )
+                })}
+              </div>
+            )}
           </div>
 
           <div className="settings-group" style={{ marginTop: 14 }}>

@@ -10,7 +10,7 @@ use brazier_protocol::automations::{
     CreateScheduledJob, DreamMemoryChange, DreamRunRecord, EffectiveAgentAccess,
     PRIMARY_AGENT_DEFAULT_NAME, PendingDreamRequest, PersistentAgent, PersistentGoal, ScheduledJob,
     UpdateAutomationSettings, UpdatePersistentAgent, UpdatePersistentGoal, UpdateScheduledJob,
-    UpdateUserAccessRequest, UserAgentAccessOverride, ZotMessage, ZotToolEvent,
+    UpdateUserAccessRequest, UserAgentAccessOverride, ZotMessage, ZotToolEvent, default_zot_tools,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Sqlite, Transaction};
@@ -130,7 +130,7 @@ pub async fn migrate(tx: &mut Transaction<'_, Sqlite>) -> anyhow::Result<()> {
             instructions TEXT NOT NULL DEFAULT '',
             success_criteria TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'active',
-            cadence_minutes INTEGER NOT NULL DEFAULT 360,
+            cadence_minutes INTEGER NOT NULL DEFAULT 720,
             next_review_at_ms INTEGER,
             last_review_at_ms INTEGER,
             progress_summary TEXT NOT NULL DEFAULT '',
@@ -1229,16 +1229,18 @@ impl Database {
             .await?;
             if primary_count == 0 {
                 let id = Uuid::new_v4().to_string();
+                let default_tools_json = serde_json::to_string(&default_zot_tools())?;
                 sqlx::query(
                     "INSERT INTO persistent_agents
                      (id, user_id, name, is_primary, role_description, instructions, status, use_shared_memory, allowed_tools_json)
-                     VALUES (?, ?, ?, 1, ?, ?, 'active', 1, '[]')",
+                     VALUES (?, ?, ?, 1, ?, ?, 'active', 1, ?)",
                 )
                 .bind(id)
                 .bind(user_id)
                 .bind(PRIMARY_AGENT_DEFAULT_NAME)
                 .bind("Your primary personal persistent agent.")
                 .bind("Follow assigned responsibilities carefully, report substantive progress concisely, and stay quiet when nothing has changed.")
+                .bind(&default_tools_json)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -1586,9 +1588,11 @@ impl Database {
         let title = input.title.trim().to_owned();
         ensure!(!title.is_empty(), "goal title must not be empty");
         ensure!(title.chars().count() <= 140, "goal title is too long");
-        let cadence = input.cadence_minutes.clamp(5, 60 * 24 * 30);
+        let cadence = input.cadence_minutes.clamp(5, 60 * 24 * 84);
         let id = Uuid::new_v4().to_string();
-        let next_review = now_ms() + cadence * 60 * 1000;
+        // Schedule the first check promptly (~15s) instead of waiting a full cadence
+        // interval before the Zot ever looks at a newly assigned task.
+        let next_review = now_ms() + 15_000;
         sqlx::query(
             "INSERT INTO persistent_goals
              (id, agent_id, user_id, title, instructions, success_criteria, status, cadence_minutes, next_review_at_ms)
@@ -1636,7 +1640,7 @@ impl Database {
             goal.status = status;
         }
         if let Some(cadence) = patch.cadence_minutes {
-            goal.cadence_minutes = cadence.clamp(5, 60 * 24 * 30);
+            goal.cadence_minutes = cadence.clamp(5, 60 * 24 * 84);
             goal.next_review_at_ms = Some(now_ms() + goal.cadence_minutes * 60 * 1000);
         }
         sqlx::query(

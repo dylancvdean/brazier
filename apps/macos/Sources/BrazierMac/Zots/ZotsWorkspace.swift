@@ -38,6 +38,7 @@ private struct ZotsWorkspaceContent: View {
 
     @State private var overview: AutomationsOverview?
     @State private var models: [LocalModel] = []
+    @State private var availableTools: [HostTool] = []
     @State private var selectedAgentID: String?
     @State private var pane: Pane = .chat
     @State private var activity = Activity()
@@ -71,7 +72,7 @@ private struct ZotsWorkspaceContent: View {
     @State private var newGoalTitle = ""
     @State private var newGoalInstructions = ""
     @State private var newGoalCriteria = ""
-    @State private var newGoalCadence = 360
+    @State private var newGoalCadence = 720
 
     @State private var steeringGoal: PersistentGoal?
     @State private var steeringNote = ""
@@ -81,7 +82,19 @@ private struct ZotsWorkspaceContent: View {
     @State private var editInstructions = ""
     @State private var editModel = ""
     @State private var editSharedMemory = true
+    @State private var editAllowedTools: Set<String> = []
     @State private var expandedActivityIDs: Set<String> = []
+
+    private static let defaultWebTools: [String] = ["web_search", "fetch_url", "get_current_time", "calculator"]
+
+    /// Ordered cadence slots (minutes): 2h steps 4h–12h (default 12h), 4h steps 12h–24h,
+    /// daily up to 1 week, then weekly up to 4 weeks.
+    private static let cadenceSlots: [Int] = [
+        240, 360, 480, 600, 720,
+        960, 1200, 1440,
+        2880, 4320, 5760, 7200, 8640, 10080,
+        20160, 30240, 40320
+    ]
 
     private var chatModels: [LocalModel] { models.filter { $0.kind == .text } }
 
@@ -400,6 +413,24 @@ private struct ZotsWorkspaceContent: View {
                 }
                 .padding(.horizontal, 16).padding(.vertical, 7)
                 .background(Color.orange.opacity(0.10))
+                Divider()
+            }
+
+            if agent.allowed_tools.isEmpty && pane != .settings {
+                HStack(spacing: 10) {
+                    Image(systemName: "globe").foregroundStyle(Color.accentColor)
+                    Text("\(agent.name) currently has no web or host tools enabled, so it cannot search the internet.")
+                        .font(.caption).lineLimit(2)
+                    Spacer()
+                    Button("Enable Web Access") {
+                        grantDefaultWebTools(for: agent)
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.small)
+                    Button("Choose Tools…") { pane = .settings }
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 7)
+                .background(Color.accentColor.opacity(0.08))
                 Divider()
             }
 
@@ -746,13 +777,71 @@ private struct ZotsWorkspaceContent: View {
                                 "role_description": .string(editRole.trimmingCharacters(in: .whitespacesAndNewlines)),
                                 "instructions": .string(editInstructions.trimmingCharacters(in: .whitespacesAndNewlines)),
                                 "model": editModel.isEmpty ? .null : .string(editModel),
-                                "use_shared_memory": .bool(editSharedMemory)
+                                "use_shared_memory": .bool(editSharedMemory),
+                                "allowed_tools": .array(editAllowedTools.sorted().map(JSONValue.string))
                             ]))
                             activity.notice = "Saved \(agent.name) settings."
                         }
                     }
                     .buttonStyle(.borderedProminent)
                 }
+            }
+
+            Section {
+                HStack {
+                    Text("Tools \(agent.name) can call during chat and background task reviews (in addition to its own task tools).")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Enable Web Access") {
+                        editAllowedTools.formUnion(Self.defaultWebTools)
+                        saveTools(for: agent)
+                    }
+                    .controlSize(.small)
+                    if !editAllowedTools.isEmpty {
+                        Button("Clear All") {
+                            editAllowedTools.removeAll()
+                            saveTools(for: agent)
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                if availableTools.isEmpty {
+                    Text("No host tools reported by \(overview.host_name).").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(availableTools) { tool in
+                        Toggle(isOn: Binding(
+                            get: { editAllowedTools.contains(tool.name) },
+                            set: { on in
+                                if on { editAllowedTools.insert(tool.name) }
+                                else { editAllowedTools.remove(tool.name) }
+                                saveTools(for: agent)
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(tool.displayTitle)
+                                    if tool.network == true {
+                                        Text("Web")
+                                            .font(.caption2)
+                                            .padding(.horizontal, 5).padding(.vertical, 1)
+                                            .background(Color.accentColor.opacity(0.15), in: Capsule())
+                                    }
+                                    if tool.isMCP {
+                                        Text(tool.group)
+                                            .font(.caption2)
+                                            .padding(.horizontal, 5).padding(.vertical, 1)
+                                            .background(.quaternary, in: Capsule())
+                                    }
+                                }
+                                if let desc = tool.description, !desc.isEmpty {
+                                    Text(desc).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("Allowed Tools (\(editAllowedTools.count))")
             }
 
             Section("Lifecycle & Host Controls") {
@@ -907,7 +996,8 @@ private struct ZotsWorkspaceContent: View {
                         "is_primary": .bool(false),
                         "role_description": .string(newAgentRole.trimmingCharacters(in: .whitespacesAndNewlines)),
                         "instructions": .string(newAgentInstructions.trimmingCharacters(in: .whitespacesAndNewlines)),
-                        "use_shared_memory": .bool(newAgentSharedMemory)
+                        "use_shared_memory": .bool(newAgentSharedMemory),
+                        "allowed_tools": .array(Self.defaultWebTools.map(JSONValue.string))
                     ]
                     if !newAgentModel.isEmpty { body["model"] = .string(newAgentModel) }
                     creatingAgent = false
@@ -934,7 +1024,23 @@ private struct ZotsWorkspaceContent: View {
                           prompt: Text("What should this Zot work on or watch for?"), axis: .vertical).lineLimit(3...6)
                 TextField("Success criteria", text: $newGoalCriteria,
                           prompt: Text("Optional definition of done"))
-                Stepper("Review every \(cadenceLabel(newGoalCadence))", value: $newGoalCadence, in: 15...10080, step: 30)
+                HStack {
+                    Picker("Review every", selection: $newGoalCadence) {
+                        ForEach(Self.cadenceSlots, id: \.self) { mins in
+                            Text(cadenceLabel(mins)).tag(mins)
+                        }
+                    }
+                    Stepper("", onIncrement: {
+                        if let idx = Self.cadenceSlots.firstIndex(of: newGoalCadence), idx + 1 < Self.cadenceSlots.count {
+                            newGoalCadence = Self.cadenceSlots[idx + 1]
+                        }
+                    }, onDecrement: {
+                        if let idx = Self.cadenceSlots.firstIndex(of: newGoalCadence), idx > 0 {
+                            newGoalCadence = Self.cadenceSlots[idx - 1]
+                        }
+                    })
+                    .labelsHidden()
+                }
             }
             .formStyle(.grouped)
             HStack {
@@ -1070,8 +1176,10 @@ private struct ZotsWorkspaceContent: View {
         do {
             async let ov = client.automationsOverview()
             async let mods = (try? client.libraryModels()) ?? []
+            async let tools = (try? client.tools()) ?? []
             overview = try await ov
             models = await mods
+            availableTools = await tools
             if selectedAgentID == nil || !(overview?.agents.contains { $0.id == selectedAgentID } ?? false) {
                 selectedAgentID = activeAgents.first?.id
             }
@@ -1109,6 +1217,27 @@ private struct ZotsWorkspaceContent: View {
         editInstructions = agent.instructions
         editModel = agent.model ?? ""
         editSharedMemory = agent.use_shared_memory
+        editAllowedTools = Set(agent.allowed_tools)
+    }
+
+    private func saveTools(for agent: PersistentAgent) {
+        let sorted = editAllowedTools.sorted()
+        mutate {
+            _ = try await client.updatePersistentAgent(agent.id, body: .object([
+                "allowed_tools": .array(sorted.map(JSONValue.string))
+            ]))
+        }
+    }
+
+    private func grantDefaultWebTools(for agent: PersistentAgent) {
+        editAllowedTools.formUnion(Self.defaultWebTools)
+        let sorted = editAllowedTools.sorted()
+        mutate {
+            _ = try await client.updatePersistentAgent(agent.id, body: .object([
+                "allowed_tools": .array(sorted.map(JSONValue.string))
+            ]))
+            activity.notice = "Enabled web search & fetch for \(agent.name)."
+        }
     }
 
     private func mutate(_ operation: @escaping @MainActor () async throws -> Void) {
@@ -1149,15 +1278,18 @@ private struct ZotsWorkspaceContent: View {
     }
 
     private func cadenceLabel(_ minutes: Int) -> String {
-        if minutes < 60 { return "\(minutes)m" }
-        if minutes % 1440 == 0 {
+        if minutes >= 10080 && minutes % 10080 == 0 {
+            let weeks = minutes / 10080
+            return weeks == 1 ? "1 week" : "\(weeks) weeks"
+        }
+        if minutes >= 1440 && minutes % 1440 == 0 {
             let days = minutes / 1440
-            return days == 1 ? "day" : "\(days) days"
+            return days == 1 ? "1 day" : "\(days) days"
         }
-        if minutes % 60 == 0 {
+        if minutes >= 60 && minutes % 60 == 0 {
             let hours = minutes / 60
-            return hours == 1 ? "hour" : "\(hours) hours"
+            return hours == 1 ? "1 hour" : "\(hours) hours"
         }
-        return "\(minutes / 60)h \(minutes % 60)m"
+        return "\(minutes)m"
     }
 }

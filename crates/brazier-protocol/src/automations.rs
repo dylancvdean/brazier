@@ -8,6 +8,15 @@ use serde_json::Value;
 /// The canonical default name for each user's primary personal persistent agent.
 pub const PRIMARY_AGENT_DEFAULT_NAME: &str = "Zot";
 
+/// Safe, read-only default tools granted to newly provisioned Zots so they can
+/// search the web, fetch public URLs, check the time, and do math out of the box.
+pub const DEFAULT_ZOT_TOOLS: &[&str] =
+    &["web_search", "fetch_url", "get_current_time", "calculator"];
+
+pub fn default_zot_tools() -> Vec<String> {
+    DEFAULT_ZOT_TOOLS.iter().map(|s| (*s).to_owned()).collect()
+}
+
 pub const DEFAULT_DREAM_PROMPT: &str = r#"You are consolidating the user's long-term memory. Below are TODAY's date, the
 current saved memories with their created/updated dates, and recent conversation
 summaries. Produce a single JSON object with exactly these fields:
@@ -260,7 +269,7 @@ pub struct CreatePersistentAgent {
     pub model: Option<String>,
     #[serde(default = "default_true")]
     pub use_shared_memory: bool,
-    #[serde(default)]
+    #[serde(default = "default_zot_tools")]
     pub allowed_tools: Vec<String>,
 }
 
@@ -288,7 +297,7 @@ pub struct PersistentGoal {
     pub success_criteria: String,
     /// `active`, `paused`, `completed`, or `needs_input`.
     pub status: String,
-    /// Minutes between automatic reviews (minimum 5, default 360 = 6 hours).
+    /// Minutes between automatic reviews (default 720 = 12 hours).
     pub cadence_minutes: i64,
     pub next_review_at_ms: Option<i64>,
     pub last_review_at_ms: Option<i64>,
@@ -311,7 +320,7 @@ pub struct CreatePersistentGoal {
 }
 
 fn default_cadence_minutes() -> i64 {
-    360
+    720
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -371,7 +380,7 @@ pub struct CreateScheduledJob {
     #[serde(default)]
     pub prompt: String,
     pub model: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_zot_tools")]
     pub allowed_tools: Vec<String>,
     #[serde(default = "default_schedule_kind")]
     pub schedule_kind: String,
