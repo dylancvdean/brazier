@@ -3073,6 +3073,7 @@ impl Runtime {
             llama_slot: None,
             brazier_mode: agent_mode.then(|| "agent".to_owned()),
             brazier_memory: None,
+            skip_profile_system_prompt: false,
         };
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
@@ -4607,6 +4608,7 @@ mod tests {
                 llama_slot: None,
                 brazier_mode: None,
                 brazier_memory: None,
+                skip_profile_system_prompt: false,
             })
             .await
             .unwrap_err();
@@ -4641,6 +4643,7 @@ mod tests {
                 llama_slot: None,
                 brazier_mode: None,
                 brazier_memory: None,
+                skip_profile_system_prompt: false,
             })
             .await
             .unwrap_err();

@@ -76,7 +76,8 @@ export type DownloadJob = {
 };
 export type Model = {
   operations?: string[];
-  id: string; name?: string; engine?: string; owned_by?: string; capabilities?: { output_modalities: string[]; input_modalities?: string[]; audio_input?: string | null };
+  id: string; name?: string; engine?: string; owned_by?: string;
+  capabilities?: { output_modalities: string[]; input_modalities?: string[]; audio_input?: string | null; tools?: boolean };
   /** What an installed video model can be given besides the prompt. Hosts before this field leave it out. */
   conditioning?: 'text' | 'init_image' | 'first_last_frame' | 'references' | null;
 };
@@ -135,6 +136,135 @@ export type HostTurn = { conversation: string; parent: string };
 /** Answers when the conversation's reply ends, or after `waitSeconds`. */
 export const turnPath = (id: string, waitSeconds = 0) =>
   `/api/v1/conversations/${encodeURIComponent(id)}/turn${waitSeconds ? `?wait=${waitSeconds}` : ''}`;
+
+/** Answers when a Zot's active turn ends, or after `waitSeconds`. */
+export const zotTurnPath = (agentId: string, waitSeconds = 0) =>
+  `/api/v1/automations/agents/${encodeURIComponent(agentId)}/turn${waitSeconds ? `?wait=${waitSeconds}` : ''}`;
+
+export type AutomationSettings = {
+  enabled: boolean;
+  paused: boolean;
+  stopped_at: string | null;
+  persistent_agent_enabled: boolean;
+  dream_model: string | null;
+  timezone: string;
+  utc_offset_minutes: number;
+  window_start_hour: number | null;
+  window_end_hour: number | null;
+  idle_only: boolean;
+  require_ac_power: boolean;
+  max_concurrent_runs: number;
+  max_run_seconds: number;
+  max_daily_runs: number;
+  max_daily_tokens: number | null;
+  onboarding_completed: boolean;
+  /** Optional webhook URL (e.g., ntfy / Pushover) for unattended push notifications. */
+  notify_webhook_url?: string | null;
+};
+
+export type PersistentAgent = {
+  id: string;
+  user_id: string;
+  name: string;
+  is_primary: boolean;
+  role_description: string;
+  instructions: string;
+  model: string | null;
+  status: 'active' | 'paused' | 'retired';
+  use_shared_memory: boolean;
+  allowed_tools: string[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type PersistentGoal = {
+  id: string;
+  agent_id: string;
+  user_id: string;
+  title: string;
+  instructions: string;
+  success_criteria: string;
+  status: 'active' | 'paused' | 'completed' | 'needs_input';
+  cadence_minutes: number;
+  next_review_at_ms: number | null;
+  last_review_at_ms: number | null;
+  progress_summary: string;
+  steering_note: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AutomationActivity = {
+  id: string;
+  user_id: string;
+  agent_id: string | null;
+  goal_id: string | null;
+  job_id: string | null;
+  kind: string;
+  title: string;
+  status: string;
+  summary: string;
+  detail: string | null;
+  model: string | null;
+  tokens_used: number | null;
+  elapsed_ms: number | null;
+  created_at: string;
+  finished_at: string | null;
+};
+
+export type ZotToolEvent = {
+  name: string;
+  summary: string;
+  task_id?: string | null;
+  ok: boolean;
+};
+
+export type ZotMessage = {
+  id: string;
+  agent_id: string;
+  user_id: string;
+  role: 'user' | 'assistant';
+  kind: 'chat' | 'proactive' | 'task_update' | 'needs_input';
+  content: string;
+  goal_id: string | null;
+  activity_id: string | null;
+  tool_events: ZotToolEvent[];
+  model: string | null;
+  read_at_ms: number | null;
+  created_at_ms: number;
+  created_at: string;
+};
+
+export type ZotChatStreamEvent =
+  | { type: 'user_message'; message: ZotMessage }
+  | { type: 'delta'; content: string }
+  | { type: 'tool'; event: ZotToolEvent }
+  | { type: 'assistant_message'; message: ZotMessage }
+  | { type: 'error'; message: string }
+  | { type: 'done' };
+
+export type AutomationsOverview = {
+  host_name: string;
+  host_instance_id: string;
+  daemon_version: string;
+  settings: AutomationSettings;
+  agents: PersistentAgent[];
+  goals: PersistentGoal[];
+  activity: AutomationActivity[];
+  usage_today: {
+    runs_today: number;
+    tokens_today: number;
+    active_runs: number;
+  };
+  unread_counts?: Record<string, number>;
+};
+
+export type ZotTurnWatch = {
+  url: string;
+  headers: Record<string, string>;
+  pin?: string;
+};
 
 export class DaemonError extends Error {
   readonly status?: number;
@@ -466,8 +596,8 @@ export function daemonClient(fetch: Request, credential: Credential) {
         throw new DaemonError('This host runs an older Brazier. Update it to change memory from here.', 404);
       }
     },
-    recall(prompt: string): Promise<string | null> {
-      return recallMemories(this, prompt);
+    recall(prompt: string, canUpdate = true): Promise<string | null> {
+      return recallMemories(this, prompt, undefined, canUpdate);
     },
     wikipediaLibrary: (refresh = false) =>
       json<WikipediaLibrary>(`/api/v1/knowledge/wikipedia${refresh ? '?refresh=true' : ''}`),
@@ -584,6 +714,57 @@ export function daemonClient(fetch: Request, credential: Credential) {
     async cancelTurn(id: string): Promise<void> {
       await json(`/api/v1/conversations/${encodeURIComponent(id)}/turn/cancel`, post({}));
     },
+    automationsOverview: () => json<AutomationsOverview>('/api/v1/automations/overview'),
+    async zotMessages(agentId: string, limit = 120): Promise<ZotMessage[]> {
+      return (await json<{ data: ZotMessage[] }>(
+        `/api/v1/automations/agents/${encodeURIComponent(agentId)}/messages?limit=${limit}`,
+      )).data;
+    },
+    markZotMessagesRead: (agentId: string) =>
+      json<{ marked_read: number }>(`/api/v1/automations/agents/${encodeURIComponent(agentId)}/messages/read`, { method: 'POST' }),
+    async streamZotMessage(
+      agentId: string,
+      content: string,
+      onEvent: (event: ZotChatStreamEvent) => void,
+      options?: { model?: string | null; signal?: AbortSignal },
+    ): Promise<void> {
+      const signal = options?.signal ?? new AbortController().signal;
+      const response = await request(fetch, credential.origin, `/api/v1/automations/agents/${encodeURIComponent(agentId)}/messages/stream`, {
+        ...post({ content, ...(options?.model ? { model: options.model } : {}) }, signal),
+        headers: { accept: 'text/event-stream' },
+      }, credential.apiKey);
+      if (!response.body) throw new DaemonError('The host did not return a Zot stream.');
+      await consumeZotStream(response.body, signal, onEvent, CHAT_STALL_MS);
+    },
+    zotTurnWatch(agentId: string): ZotTurnWatch {
+      return {
+        url: credential.origin + zotTurnPath(agentId, 3600),
+        headers: { Authorization: `Bearer ${credential.apiKey}` },
+        ...(credential.certificateSha256 ? { pin: credential.certificateSha256 } : {}),
+      };
+    },
+    async zotTurnActive(agentId: string, waitSeconds = 0): Promise<boolean> {
+      try {
+        return (await json<{ active?: boolean }>(zotTurnPath(agentId, waitSeconds))).active === true;
+      } catch (cause) {
+        if (olderHost(cause)) return false;
+        throw cause;
+      }
+    },
+    steerGoal: (goalId: string, note: string) =>
+      json<PersistentGoal>(`/api/v1/automations/goals/${encodeURIComponent(goalId)}/steer`, post({ note })),
+    runGoal: (goalId: string) =>
+      json<AutomationActivity>(`/api/v1/automations/goals/${encodeURIComponent(goalId)}/run`, { method: 'POST' }),
+    updateGoal: (
+      goalId: string,
+      patch: Partial<Pick<PersistentGoal, 'title' | 'instructions' | 'success_criteria' | 'status' | 'cadence_minutes'>>,
+    ) => json<PersistentGoal>(`/api/v1/automations/goals/${encodeURIComponent(goalId)}`, {
+      method: 'PATCH', body: JSON.stringify(patch),
+    }),
+    updateAutomationSettings: (patch: Partial<AutomationSettings>) =>
+      json<AutomationSettings>('/api/v1/automations/settings', {
+        method: 'PUT', body: JSON.stringify(patch),
+      }),
   };
 }
 
@@ -860,6 +1041,61 @@ export async function consumeChatStream(
           result += token;
           onToken(token);
           checkAbort();
+        }
+      }
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    if (!completed && !signal.aborted) cancel();
+    reader.releaseLock();
+  }
+}
+
+export async function consumeZotStream(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  onEvent: (event: ZotChatStreamEvent) => void,
+  stallMs?: number,
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let completed = false;
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  const checkAbort = () => {
+    if (signal.aborted) throw new DaemonError('Zot reply stopped.');
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    for (;;) {
+      checkAbort();
+      const chunk = await readWithin(reader, stallMs);
+      checkAbort();
+      if (chunk.done) {
+        completed = true;
+        return;
+      }
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let separator: RegExpExecArray | null;
+      while ((separator = /\r?\n\r?\n/.exec(buffer))) {
+        const frame = buffer.slice(0, separator.index);
+        buffer = buffer.slice(separator.index + separator[0].length);
+        const data = frame.split(/\r?\n/).filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).trimStart()).join('\n');
+        if (!data) continue;
+        let parsed: ZotChatStreamEvent;
+        try {
+          parsed = JSON.parse(data) as ZotChatStreamEvent;
+        } catch {
+          continue;
+        }
+        onEvent(parsed);
+        if (parsed.type === 'error') {
+          throw new DaemonError(parsed.message || 'Zot reply failed.');
+        }
+        if (parsed.type === 'done') {
+          completed = true;
+          return;
         }
       }
     }

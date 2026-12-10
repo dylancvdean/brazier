@@ -3,10 +3,15 @@ import { Agent, AgentUnavailable } from './Agent.tsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { withReconnect } from './reconnect.ts';
 import { Alert, AppState, BackHandler, Pressable, ScrollView, Share, Text, useColorScheme, View } from 'react-native';
-import { daemonClient, DaemonError, UnreachableError, type Credential, type Host } from './api.ts';
+import { daemonClient, DaemonError, UnreachableError, type AutomationsOverview, type Credential, type Host } from './api.ts';
+import {
+  cancelAllCompletionNotices, consumePendingNotificationTap, onNotificationTap,
+  setCompletionNotificationsEnabled, type NotificationTarget,
+} from './backgroundWait.ts';
 import { Chat } from './Chat.tsx';
 import { hostGenerator, keepMediaFor } from './blobFiles.ts';
 import { Generate } from './Generate.tsx';
+import { Zots } from './Zots.tsx';
 import { HostModels } from './HostModels.tsx';
 import { HostSwitch } from './HostSwitch.tsx';
 import { defaultPreferences, DEVICE_ID, hostId, followHostName, identifyHost, renameHost, unnameHost, userKey, selectHost, type Preferences } from './hosts.ts';
@@ -23,7 +28,7 @@ import { hostLabel, Settings } from './Settings.tsx';
 import {
   deleteHost, emptyIndex, loadHosts, loadPreferences, saveHost, saveIndex, savePreferences, type SavedHosts,
 } from './storage.ts';
-import { resolvePalette, ThemeContext } from './theme.ts';
+import { resolvePalette, ThemeContext, useTheme } from './theme.ts';
 import { pinCertificate } from './tlsPinning';
 import { Action, Busy, ErrorText, errorText, KeyboardScreen, Screen, useStyles } from './ui.tsx';
 
@@ -37,6 +42,9 @@ export function App() {
   const [preferences, setPreferences] = useState<Preferences>(defaultPreferences);
   useEffect(() => { void loadPreferences().then(setPreferences); }, []);
   useEffect(() => { setToolRoundLimit(preferences.toolRounds ?? null); }, [preferences.toolRounds]);
+  useEffect(() => {
+    setCompletionNotificationsEnabled(preferences.completionNotificationsEnabled !== false);
+  }, [preferences.completionNotificationsEnabled]);
   // A model load that closed the app last time left a note; offer it once as a report.
   useEffect(() => {
     void interruptedLoadReport().then((report) => {
@@ -65,10 +73,18 @@ function Shell({ preferences, onPreferences }: {
   preferences: Preferences; onPreferences: (change: Partial<Preferences>) => void;
 }) {
   const styles = useStyles();
+  const palette = useTheme();
   const [saved, setSaved] = useState<SavedHosts>({ index: emptyIndex, credentials: {} });
   const [starting, setStarting] = useState(true);
   const [view, setView] = useState<AppView>('chat');
   const [generateOpened, setGenerateOpened] = useState(false);
+  const [zotsOpened, setZotsOpened] = useState(false);
+  const [automations, setAutomations] = useState<AutomationsOverview | null>(null);
+  const [automationsChecked, setAutomationsChecked] = useState(false);
+  const [pendingTarget, setPendingTarget] = useState<NotificationTarget | null>(null);
+  const [requestedChat, setRequestedChat] = useState<{ id: string; nonce: number } | null>(null);
+  const [requestedZot, setRequestedZot] = useState<{ id: string; nonce: number } | null>(null);
+  const [banner, setBanner] = useState<{ title: string; body: string; target: NotificationTarget } | null>(null);
   // Agent is mounted on first use and then kept, so a running task survives a visit to Chat.
   const [agent, setAgent] = useState<'unopened' | 'shown' | 'hidden'>('unopened');
   const [access, setAccess] = useState<Access | null>(null);
@@ -88,6 +104,82 @@ function Shell({ preferences, onPreferences }: {
   useEffect(() => {
     if (!onDevice && !starting) void deviceEngine.unload().catch(() => undefined);
   }, [onDevice, starting]);
+
+  // Check whether Zots (persistent agents) are enabled on the active paired host.
+  useEffect(() => {
+    setAutomations(null);
+    setAutomationsChecked(false);
+    setZotsOpened(false);
+    if (!credential || !hostBackend || !verified || verified.credential !== credential) return;
+    let active = true;
+    const load = () => {
+      void hostBackend.automationsOverview().then((overview) => {
+        if (active) { setAutomations(overview); setAutomationsChecked(true); }
+      }, () => {
+        // Older hosts or hosts without automations access stay quiet.
+        if (active) { setAutomations(null); setAutomationsChecked(true); }
+      });
+    };
+    load();
+    const listener = AppState.addEventListener('change', (state) => {
+      if (state === 'active') load();
+    });
+    return () => { active = false; listener.remove(); };
+  }, [credential, hostBackend, verified, revision]);
+
+  // Auto-dismiss in-app foreground completion banner after 6 seconds or when navigating to its destination.
+  useEffect(() => {
+    if (!banner) return undefined;
+    const timer = setTimeout(() => setBanner(null), 6_000);
+    return () => clearTimeout(timer);
+  }, [banner]);
+  useEffect(() => {
+    if (banner && banner.target.screen === view) setBanner(null);
+  }, [view, banner]);
+
+  // Handle notification tap deep-linking (both cold launch pending tap and warm taps).
+  useEffect(() => {
+    const checkPending = () => {
+      void consumePendingNotificationTap().then((target) => {
+        if (target) setPendingTarget(target);
+      });
+    };
+    checkPending();
+    const unsubscribe = onNotificationTap((target) => setPendingTarget(target));
+    const appListener = AppState.addEventListener('change', (state) => {
+      if (state === 'active') checkPending();
+    });
+    return () => { unsubscribe(); appListener.remove(); };
+  }, []);
+
+  const readyHost = credential && verified?.credential === credential ? verified.host : null;
+  useEffect(() => {
+    if (!pendingTarget || starting) return;
+    if (!onDevice && credential && !readyHost) return;
+    if (pendingTarget.screen === 'zots') {
+      if (onDevice || !credential) { setPendingTarget(null); return; }
+      if (!automationsChecked) return;
+      if (automations?.settings.persistent_agent_enabled) {
+        setBanner(null);
+        setAgent((current) => current === 'shown' ? 'hidden' : current);
+        setZotsOpened(true);
+        setView('zots');
+        if (pendingTarget.targetId) setRequestedZot({ id: pendingTarget.targetId, nonce: Date.now() });
+      }
+      setPendingTarget(null);
+      return;
+    }
+    setBanner(null);
+    setAgent((current) => current === 'shown' ? 'hidden' : current);
+    if (pendingTarget.screen === 'generate') {
+      setGenerateOpened(true);
+      setView('generate');
+    } else if (pendingTarget.screen === 'chat') {
+      setView('chat');
+      if (pendingTarget.targetId) setRequestedChat({ id: pendingTarget.targetId, nonce: Date.now() });
+    }
+    setPendingTarget(null);
+  }, [pendingTarget, starting, onDevice, credential, readyHost, automationsChecked, automations]);
 
   useEffect(() => {
     let active = true;
@@ -247,6 +339,11 @@ function Shell({ preferences, onPreferences }: {
   const settings = <Settings saved={saved} theme={preferences.theme} error={storageError}
       onTheme={(theme) => onPreferences({ theme })}
       toolRounds={preferences.toolRounds} onToolRounds={(toolRounds) => onPreferences({ toolRounds })}
+      completionNotifications={preferences.completionNotificationsEnabled !== false}
+      onCompletionNotifications={(completionNotificationsEnabled) => {
+        onPreferences({ completionNotificationsEnabled });
+        if (!completionNotificationsEnabled) cancelAllCompletionNotices();
+      }}
       onSelect={(id) => { void applyIndex(selectHost(saved.index, id)); setView('chat'); }}
       onRename={(id, next) => void applyIndex(next.trim() ? renameHost(saved.index, id, next) : unnameHost(saved.index, id))}
       onRemove={(id) => void remove(id)} onAdd={() => setView('pairing')} onModels={() => setView('models')} onHostModels={() => setView('hostModels')}
@@ -259,7 +356,7 @@ function Shell({ preferences, onPreferences }: {
   const hostModels = <HostModels key={activeId ?? ''} client={onDevice || !host ? null : hostBackend} scopes={host?.scopes ?? null}
     hostName={name} blocked={host ? null : access?.message ?? null} onChanged={() => setModelsRevision((value) => value + 1)}
     onUnauthorized={reportAccess} onClose={() => setView('settings')} />;
-  const choose = (id: string) => { void applyIndex(selectHost(saved.index, id)); setAgent('unopened'); setView('chat'); };
+  const choose = (id: string) => { void applyIndex(selectHost(saved.index, id)); setAgent('unopened'); setZotsOpened(false); setView('chat'); };
   const location = (title?: string, busy?: boolean) => <HostSwitch saved={saved} title={title} busy={busy}
     onSelect={choose} onManage={() => setView('settings')} />;
   const licenses = <Licenses onClose={() => setView('settings')} />;
@@ -272,18 +369,39 @@ function Shell({ preferences, onPreferences }: {
   const memory = <Memories client={onDevice || access || !host ? null : hostBackend} onDevice={onDevice} hostName={name} onClose={() => setView('settings')} />;
 
 
+  const zotsEnabled = !onDevice && !!credential && automations?.settings.persistent_agent_enabled === true;
+  const zotUnreadTotal = Object.values(automations?.unread_counts ?? {}).reduce((sum, n) => sum + (n > 0 ? n : 0), 0);
+  const completionBanner = banner ? <View style={{
+    flexDirection: 'row', alignItems: 'center', gap: 10, marginHorizontal: 10, marginTop: 6, marginBottom: 2,
+    paddingHorizontal: 12, paddingVertical: 10, borderRadius: 12,
+    backgroundColor: palette.panel, borderWidth: 1, borderColor: palette.accent,
+  }}>
+    <Pressable accessibilityRole="button" accessibilityLabel={`${banner.title}. Tap to view`} style={styles.flex}
+      onPress={() => { const target = banner.target; setBanner(null); setPendingTarget(target); }}>
+      <Text numberOfLines={1} style={[styles.listText, { fontWeight: '700', color: palette.accent }]}>{banner.title}</Text>
+      <Text numberOfLines={1} style={styles.listMeta}>{banner.body} · Tap to view</Text>
+    </Pressable>
+    <Pressable accessibilityRole="button" accessibilityLabel="Dismiss notification" hitSlop={10}
+      onPress={() => setBanner(null)}>
+      <Text style={styles.listMeta}>✕</Text>
+    </Pressable>
+  </View> : null;
+
   // Chat stays mounted behind Settings and Models so a draft or a running reply survives the visit.
   if (onDevice || !credential || !hostBackend || !generator) {
     return <>
+      {completionBanner}
       {view === 'settings' ? settings : view === 'models' ? models : view === 'hostModels' ? hostModels : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : view === 'memory' ? memory : view === 'users' ? users : null}
       {generateOpened ? <View style={view === 'generate' ? styles.flex : { display: 'none' }}>
         <Generate key={DEVICE_ID} generator={deviceGenerator} hostName="This device" visible={view === 'generate'}
+          onBackgroundComplete={(notice) => setBanner({ ...notice, target: { screen: 'generate', targetId: 'active' } })}
           onUnauthorized={() => undefined} onClose={() => setView('chat')} onOpenModels={() => setView('models')} />
       </View> : null}
       <View style={view === 'chat' ? styles.flex : { display: 'none' }}>
         <Chat key={DEVICE_ID} backend={deviceBackend} credential={null} hostName="This device" modelsRevision={modelsRevision}
           disabledTools={preferences.disabledLocalTools}
           onDisabledTools={(disabledLocalTools) => onPreferences({ disabledLocalTools })} onUnauthorized={() => undefined}
+          requestedConversation={requestedChat}
           onOpenSettings={() => setView('settings')} onOpenModels={() => setView('models')}
           onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} onOpenAgent={() => undefined} location={location} />
       </View>
@@ -330,9 +448,10 @@ function Shell({ preferences, onPreferences }: {
       <Action label="Hosts and settings" quiet onPress={() => setView('settings')} /></View>;
   }
 
-  // Chat stays mounted behind Settings and Agent so a draft or a running reply survives the visit.
+  // Chat stays mounted behind Settings, Generate, Zots and Agent so a draft or a running reply survives the visit.
   const main = view !== 'chat' ? null : agent === 'shown' ? 'agent' : 'chat';
   return <>
+    {completionBanner}
     {offline ? <Pressable accessibilityRole="button" accessibilityLabel={`Can’t reach ${name}. Retry now`}
       style={{ paddingHorizontal: 12, paddingVertical: 6 }} onPress={() => setRevision((value) => value + 1)}>
       <Text accessibilityLiveRegion="polite" style={styles.listMeta}>Can’t reach {name}. Reconnecting… Tap to retry now.</Text>
@@ -341,12 +460,24 @@ function Shell({ preferences, onPreferences }: {
     {/* Stays mounted once opened so a running generation is not lost on returning to the chat. */}
     {generateOpened ? <View style={view === 'generate' ? styles.flex : { display: 'none' }}>
       <Generate key={hostId(credential) + userKey(identity)} generator={generator} hostName={name} visible={view === 'generate'}
+        onBackgroundComplete={(notice) => setBanner({ ...notice, target: { screen: 'generate', targetId: 'active' } })}
+        onUnauthorized={reportAccess} onClose={() => setView('chat')} />
+    </View> : null}
+    {/* Stays mounted once opened so a running Zot reply survives switching back to Chat. */}
+    {zotsOpened && zotsEnabled ? <View style={view === 'zots' ? styles.flex : { display: 'none' }}>
+      <Zots key={hostId(credential) + userKey(identity)} client={hostBackend} hostName={name} visible={view === 'zots'}
+        initialOverview={automations} requestedAgent={requestedZot}
+        onOverview={setAutomations}
+        onBackgroundComplete={({ title, body, agentId }) => setBanner({ title, body, target: { screen: 'zots', targetId: agentId } })}
         onUnauthorized={reportAccess} onClose={() => setView('chat')} />
     </View> : null}
     <View style={main === 'chat' ? styles.flex : { display: 'none' }}>
       <Chat key={hostId(credential) + userKey(identity)} backend={hostBackend} credential={credential} hostName={name} modelsRevision={modelsRevision}
         disabledTools={preferences.disabledTools} onDisabledTools={(disabledTools) => onPreferences({ disabledTools })}
         onUnauthorized={reportAccess} onOpenSettings={() => setView('settings')} onOpenAgent={() => setAgent('shown')}
+        onOpenZots={zotsEnabled ? () => { setZotsOpened(true); setView('zots'); } : undefined}
+        zotUnreadCount={zotUnreadTotal}
+        requestedConversation={requestedChat}
         onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} location={location} />
     </View>
     {agent === 'unopened' ? null : <View style={main === 'agent' ? styles.flex : { display: 'none' }}>

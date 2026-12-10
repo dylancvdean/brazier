@@ -13,6 +13,8 @@ export type Preferences = {
   disabledLocalTools: string[];
   /** Most rounds of tool calls a reply written on this device may take. Unset, there is no limit. */
   toolRounds?: number;
+  /** Whether background completion notifications are enabled (defaults to true when unset). */
+  completionNotificationsEnabled?: boolean;
 };
 
 /** The built-in "This device" entry. Host ids never contain "@", so it cannot collide with one. */
@@ -144,6 +146,8 @@ export function parsePreferences(raw: string | null): Preferences {
     const rounds = value.toolRounds;
     return {
       ...(typeof rounds === 'number' && Number.isInteger(rounds) && rounds > 0 ? { toolRounds: rounds } : {}),
+      ...(typeof value.completionNotificationsEnabled === 'boolean'
+        ? { completionNotificationsEnabled: value.completionNotificationsEnabled } : {}),
       disabledLocalTools: names(value.disabledLocalTools),
       theme: value.theme === 'dark' || value.theme === 'light' ? value.theme : 'system',
       disabledTools: Array.isArray(value.disabledTools)

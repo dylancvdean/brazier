@@ -54,16 +54,35 @@ describe('buildVoiceContext', () => {
       config
     })
 
-    expect(context.recentTurns).toHaveLength(config.voiceContextRecentTurnLimit)
+    expect(context.recentTurns).toHaveLength(4)
     expect(context.recentTurns.at(-1)?.content).toBe('Turn 39')
-    expect(context.conversationSummary.length).toBeLessThanOrEqual(
-      config.voiceContextSummaryLimitChars
-    )
+    expect(context.conversationSummary.length).toBeLessThanOrEqual(600)
+    expect(context.behavioralRules.length).toBeGreaterThanOrEqual(3)
+    expect(context.behavioralRules.length).toBeLessThanOrEqual(5)
     expect(context.behavioralRules[0]).toContain('only audible voice')
-    expect(context.behavioralRules[0]).toContain('Lightweight turns')
+    expect(context.behavioralRules[0]).toContain('lightweight turns')
     expect(context.behavioralRules).toEqual(
       expect.arrayContaining([...VOICE_BEHAVIORAL_RULES])
     )
+  })
+
+  it('enforces PersonaPlex 7B upper bounds even when config values are larger', () => {
+    const history = Array.from({ length: 10 }, (_, index) =>
+      message(index % 2 === 0 ? 'user' : 'assistant', `Turn ${index}`)
+    )
+    const context = buildVoiceContext({
+      personaInstructions: 'Persona',
+      conversationSummary: 'x'.repeat(2000),
+      messages: history,
+      task: null,
+      config: {
+        ...config,
+        voiceContextRecentTurnLimit: 10,
+        voiceContextSummaryLimitChars: 2000
+      }
+    })
+    expect(context.recentTurns).toHaveLength(4)
+    expect(context.conversationSummary.length).toBeLessThanOrEqual(600)
   })
 
   it('omits withdrawn turns and the voice’s own renderings', () => {
@@ -93,7 +112,7 @@ describe('buildVoiceContext', () => {
       config
     })
     expect(context.recentTurns).toHaveLength(2)
-    expect(context.recentTurns[0].content.length).toBeLessThan(420)
+    expect(context.recentTurns[0].content.length).toBeLessThanOrEqual(200)
     expect(context.recentTurns[0].content.endsWith('…')).toBe(true)
   })
 
@@ -105,7 +124,7 @@ describe('buildVoiceContext', () => {
 })
 
 describe('renderVoicePrompt', () => {
-  it('leads with the directive and always ends with the rules', () => {
+  it('leads with persona instructions and ends with the rules', () => {
     const context = buildVoiceContext({
       personaInstructions: 'You are a terse engineer.',
       conversationSummary: 'Fixing a failing test.',
@@ -117,9 +136,9 @@ describe('renderVoicePrompt', () => {
     })
     const prompt = renderVoicePrompt(context)
 
-    expect(prompt.startsWith('Say this now:\nOne test failed: oggOpus.')).toBe(true)
+    expect(prompt.startsWith('You are a terse engineer.')).toBe(true)
+    expect(prompt).toContain('Say this now:\nOne test failed: oggOpus.')
     expect(prompt).toContain('Active task: Fix the failing test')
-    expect(prompt).toContain('You are a terse engineer.')
     expect(prompt.indexOf('Rules:')).toBeGreaterThan(prompt.indexOf('You are a terse engineer.'))
     for (const rule of VOICE_BEHAVIORAL_RULES) expect(prompt).toContain(rule)
   })
@@ -152,22 +171,25 @@ describe('renderVoicePrompt', () => {
     )
 
     expect(prompt).toContain('only audible voice')
-    expect(prompt).toContain('Lightweight turns may stay entirely with you')
+    expect(prompt).toContain('lightweight turns')
     expect(prompt).toContain('need files, tools, or checked facts')
+    expect(prompt).toContain('say you are checking')
   })
 
-  it('does not constrain PersonaPlex to handoffs when used on its own', () => {
-    const prompt = renderVoicePrompt(
-      buildVoiceContext({
-        personaInstructions: 'Warm and direct.',
-        conversationSummary: '',
-        messages: [],
-        task: null,
-        config: { ...config, voiceSessionTarget: 'neither' }
-      })
-    )
+  it('does not constrain PersonaPlex to handoffs or checking when used on its own', () => {
+    const context = buildVoiceContext({
+      personaInstructions: 'Warm and direct.',
+      conversationSummary: '',
+      messages: [],
+      task: null,
+      config: { ...config, voiceSessionTarget: 'neither' }
+    })
+    const prompt = renderVoicePrompt(context)
 
+    expect(context.behavioralRules.length).toBeGreaterThanOrEqual(3)
+    expect(context.behavioralRules.length).toBeLessThanOrEqual(5)
     expect(prompt).not.toContain('only audible voice')
+    expect(prompt).not.toContain('say you are checking')
   })
 })
 

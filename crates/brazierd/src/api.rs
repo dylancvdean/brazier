@@ -10235,6 +10235,7 @@ async fn responses(
         llama_slot: None,
         brazier_mode: None,
         brazier_memory: None,
+        skip_profile_system_prompt: false,
     };
     require_request_blobs(&state, &auth, &chat_request.messages).await?;
     let response_id = format!("resp_{}", Uuid::new_v4().simple());

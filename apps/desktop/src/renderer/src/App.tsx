@@ -280,12 +280,27 @@ function shortDate(iso: string): string {
   })
 }
 
-function titleFromCompletion(text: string): string | null {
-  const title = text
-    .replace(/[\r\n]+/g, ' ')
-    .replace(/^\s*["'`]+|["'`]+\s*$/g, '')
+export function titleFromCompletion(text: string): string | null {
+  const withoutThinking = text
+    .replace(
+      /<think>[\s\S]*?(?:<\/think>|$)|<thought>[\s\S]*?(?:<\/thought>|$)|<\|thought\|>[\s\S]*?(?:<\/\|thought\|>|<\|\/thought\|>|$)/gi,
+      ''
+    )
     .trim()
-  return title ? title.slice(0, 80) : null
+  const firstLine = withoutThinking
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0)
+  if (!firstLine) return null
+  const title = firstLine
+    .replace(/^\s*#+\s*/, '')
+    .replace(/\*\*|__|`/g, '')
+    .replace(/^\s*["'“”]+|["'“”]+\s*$/g, '')
+    .replace(/^title\s*:\s*/i, '')
+    .replace(/^\s*["'“”]+|["'“”]+\s*$/g, '')
+    .replace(/\.+$/, '')
+    .trim()
+  return title ? title.slice(0, 72) : null
 }
 
 /**
@@ -1415,7 +1430,11 @@ export function App(): React.JSX.Element {
                 : [...chainRef.current, asked]
             if (!memoryEnabled || !memoryPreference || !text) return base
             const memories = await loadRelevantMemories(text, memoryPreference.recall_count)
-            const context = buildMemoryContext(memories, memoryPreference.recall_chars)
+            const context = buildMemoryContext(
+              memories,
+              memoryPreference.recall_chars,
+              selectedCapabilities?.tools !== false
+            )
             if (!context) return base
             return [
               {
@@ -1479,7 +1498,15 @@ export function App(): React.JSX.Element {
         controllers.get(correlationId)?.abort()
       }
     }
-  }, [conversationId, selectedModel, toolsEnabled, enabledTools, memoryPreference, incognito])
+  }, [
+    conversationId,
+    selectedModel,
+    selectedCapabilities?.tools,
+    toolsEnabled,
+    enabledTools,
+    memoryPreference,
+    incognito
+  ])
 
   const session = useSessionCoordinator({
     conversationId,
@@ -2254,7 +2281,7 @@ export function App(): React.JSX.Element {
         parent_id: null,
         role: 'system',
         content:
-          'Write a short, specific chat title for this exchange. Return only the title, with no quotation marks or punctuation at the end.',
+          'Write a concise title (3 to 6 words) for this conversation. Reply with only the title — no quotes, labels, markdown, or trailing punctuation.',
         model: null,
         created_at: new Date().toISOString()
       },
@@ -2263,13 +2290,15 @@ export function App(): React.JSX.Element {
         conversation_id: id,
         parent_id: 'title-instruction',
         role: 'user',
-        content: `User: ${prompt}\n\nAssistant: ${answer}`,
+        content: `User: ${prompt.slice(0, 600)}\n\nAssistant: ${answer.slice(0, 600)}`,
         model: null,
         created_at: new Date().toISOString()
       }
     ]
     void streamCompletion(titleMessages, modelForTitle, controller.signal, () => {}, {
-      toolChoice: 'none'
+      toolChoice: 'none',
+      enableReasoning: false,
+      maxTokens: 32
     })
       .then(({ responseText }) => {
         if (controller.signal.aborted) return
@@ -2799,7 +2828,11 @@ export function App(): React.JSX.Element {
     if (memoryEnabled && memoryPreference && promptText) {
       const memories = await loadRelevantMemories(promptText, memoryPreference.recall_count)
       if (turn !== chatTurnRef.current) return
-      const context = buildMemoryContext(memories, memoryPreference.recall_chars)
+      const context = buildMemoryContext(
+        memories,
+        memoryPreference.recall_chars,
+        selectedCapabilities?.tools !== false
+      )
       if (context) {
         const memorySystemMessage: Message = {
           id: `memory-${crypto.randomUUID()}`,

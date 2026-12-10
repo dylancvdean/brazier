@@ -79,6 +79,7 @@ pub async fn migrate(tx: &mut Transaction<'_, Sqlite>) -> anyhow::Result<()> {
             max_cpu_load_percent INTEGER,
             model_selection_policy TEXT NOT NULL DEFAULT 'configured_only',
             fallback_model TEXT,
+            notify_webhook_url TEXT,
             max_concurrent_runs INTEGER NOT NULL DEFAULT 1,
             max_run_seconds INTEGER NOT NULL DEFAULT 180,
             max_daily_runs INTEGER NOT NULL DEFAULT 24,
@@ -331,6 +332,23 @@ pub(crate) async fn migrate_v23(
     Ok(())
 }
 
+/// Migration v24: add optional `notify_webhook_url` column to `automation_settings`
+/// for best-effort push notifications on unattended Zot updates.
+pub(crate) async fn migrate_v24(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> anyhow::Result<()> {
+    let existing: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('automation_settings')")
+            .fetch_all(&mut **tx)
+            .await?;
+    if !existing.iter().any(|name| name == "notify_webhook_url") {
+        sqlx::query("ALTER TABLE automation_settings ADD COLUMN notify_webhook_url TEXT")
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Internal row decoders
 // ---------------------------------------------------------------------------
@@ -368,6 +386,7 @@ struct SettingsRow {
     max_cpu_load_percent: Option<i64>,
     model_selection_policy: String,
     fallback_model: Option<String>,
+    notify_webhook_url: Option<String>,
     max_concurrent_runs: i64,
     max_run_seconds: i64,
     max_daily_runs: i64,
@@ -402,6 +421,7 @@ impl From<SettingsRow> for AutomationSettings {
                 _ => "configured_only".to_owned(),
             },
             fallback_model: r.fallback_model,
+            notify_webhook_url: r.notify_webhook_url,
             max_concurrent_runs: r.max_concurrent_runs.max(1),
             max_run_seconds: r.max_run_seconds.clamp(15, 3600),
             max_daily_runs: r.max_daily_runs.clamp(1, 500),
@@ -1074,7 +1094,7 @@ impl Database {
                     timezone, utc_offset_minutes, window_start_hour, window_end_hour,
                     idle_only, require_ac_power, min_free_memory_mb, max_background_memory_mb,
                     max_cpu_load_percent, model_selection_policy, fallback_model,
-                    max_concurrent_runs, max_run_seconds,
+                    notify_webhook_url, max_concurrent_runs, max_run_seconds,
                     max_daily_runs, max_daily_tokens, onboarding_completed, memory_revision,
                     dream_source_cursor_ms, dream_last_attempt_ms, dream_last_success_ms
              FROM automation_settings WHERE user_id = ?",
@@ -1163,6 +1183,25 @@ impl Database {
                 (!t.is_empty()).then_some(t)
             });
         }
+        if let Some(webhook) = patch.notify_webhook_url {
+            current.notify_webhook_url = match webhook {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        ensure!(
+                            trimmed.len() <= 2048
+                                && (trimmed.starts_with("http://")
+                                    || trimmed.starts_with("https://")),
+                            "notify_webhook_url must be a valid http:// or https:// URL"
+                        );
+                        Some(trimmed.to_owned())
+                    }
+                }
+                None => None,
+            };
+        }
         if let Some(conc) = patch.max_concurrent_runs {
             current.max_concurrent_runs = conc.clamp(1, 4);
         }
@@ -1188,7 +1227,7 @@ impl Database {
                window_start_hour = ?, window_end_hour = ?, idle_only = ?,
                require_ac_power = ?, min_free_memory_mb = ?, max_background_memory_mb = ?,
                max_cpu_load_percent = ?, model_selection_policy = ?, fallback_model = ?,
-               max_concurrent_runs = ?, max_run_seconds = ?,
+               notify_webhook_url = ?, max_concurrent_runs = ?, max_run_seconds = ?,
                max_daily_runs = ?, max_daily_tokens = ?, onboarding_completed = ?,
                updated_at = datetime('now')
              WHERE user_id = ?",
@@ -1209,6 +1248,7 @@ impl Database {
         .bind(current.max_cpu_load_percent)
         .bind(&current.model_selection_policy)
         .bind(&current.fallback_model)
+        .bind(&current.notify_webhook_url)
         .bind(current.max_concurrent_runs)
         .bind(current.max_run_seconds)
         .bind(current.max_daily_runs)

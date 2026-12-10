@@ -92,12 +92,14 @@ function BranchSwitch({ messages, id, disabled, onSelect }: {
  */
 export function Chat({
   backend: api, credential, hostName, modelsRevision = 0, disabledTools, onDisabledTools, onUnauthorized, onOpenSettings,
-  onOpenGenerate, onOpenAgent, onOpenModels, location,
+  onOpenGenerate, onOpenAgent, onOpenZots, zotUnreadCount = 0, requestedConversation = null, onOpenModels, location,
 }: {
   backend: ChatBackend; credential: Credential | null; hostName: string; modelsRevision?: number;
   disabledTools: readonly string[];
   onDisabledTools: (names: string[]) => void; onUnauthorized: (error: unknown) => void; onOpenSettings: () => void;
-  onOpenGenerate: () => void; onOpenAgent: () => void; onOpenModels?: () => void;
+  onOpenGenerate: () => void; onOpenAgent: () => void; onOpenZots?: () => void; zotUnreadCount?: number;
+  requestedConversation?: { id: string; nonce: number } | null;
+  onOpenModels?: () => void;
   /** The conversation title with the switch for where inference runs under it. */
   location?: (title: string, busy: boolean) => ReactNode;
 }) {
@@ -178,6 +180,7 @@ export function Chat({
   };
   // The conversation whose reply the host is writing and will save itself, with or without this app.
   const hostTurn = useRef<Conversation | null>(null);
+  const watchedJob = useRef<string | null>(null);
   const mounted = useRef(true);
   const detached = useRef(false);
   const suspended = useRef(false);
@@ -287,7 +290,10 @@ export function Chat({
   // a notice when it is done, and catch up on return.
   const resume = useRef<() => void>(() => undefined);
   resume.current = () => {
-    cancelCompletionNotice();
+    if (watchedJob.current) {
+      cancelCompletionNotice(watchedJob.current);
+      watchedJob.current = null;
+    }
     // A stream open when the app was suspended is usually dead without saying so: wait for the saved reply instead.
     // A host too old to save replies is left alone: its stream is the only copy.
     const turn = currentTurn.current;
@@ -311,12 +317,56 @@ export function Chat({
       } else if (state !== 'background') return;
       else suspended.current = true;
       if (state === 'background' && hostTurn.current && credential) {
-        noticeWhenDone({ url: credential.origin + turnPath(hostTurn.current.id, 3600), apiKey: credential.apiKey },
-          'Reply ready', hostTurn.current.title || 'Your chat has a new reply.');
+        const jobId = `chat:${hostTurn.current.id}`;
+        watchedJob.current = jobId;
+        noticeWhenDone(
+          jobId,
+          {
+            url: credential.origin + turnPath(hostTurn.current.id, 3600),
+            apiKey: credential.apiKey,
+            ...(credential.certificateSha256 ? { pin: credential.certificateSha256 } : {}),
+          },
+          'Reply ready',
+          hostTurn.current.title || 'Your chat has a new reply.',
+          { screen: 'chat', targetId: hostTurn.current.id },
+        );
       }
     });
     return () => listener.remove();
   }, [credential]);
+
+  // Open a specific conversation when deep-linked from a completion notification tap.
+  const pendingOpenId = useRef<string | null>(null);
+  const openRequested = useRef<(id: string) => void>(() => undefined);
+  openRequested.current = (id: string) => {
+    if (!id || busy || currentTurn.current) return;
+    pendingOpenId.current = null;
+    if (shownChat.current?.id === id) {
+      if (!local) void follow(shownChat.current, shown.current.length).catch(() => undefined);
+      return;
+    }
+    const existing = conversations.find((chat) => chat.id === id);
+    if (existing) {
+      void openConversation(existing);
+      return;
+    }
+    void api.conversations().then((history) => {
+      if (!mounted.current) return;
+      setConversations(history);
+      const found = history.find((chat) => chat.id === id) ?? { id, title: 'Chat' };
+      void openConversation(found);
+    }, () => undefined);
+  };
+  useEffect(() => {
+    if (!requestedConversation?.id) return;
+    pendingOpenId.current = requestedConversation.id;
+    openRequested.current(requestedConversation.id);
+  }, [requestedConversation?.nonce]);
+  useEffect(() => {
+    if (!busy && !currentTurn.current && pendingOpenId.current) {
+      openRequested.current(pendingOpenId.current);
+    }
+  }, [busy]);
 
   function stop() {
     unsend();
@@ -569,8 +619,11 @@ export function Chat({
       // What the model reasoned since its last tool round; saved with the message it led to.
       let thought = '';
       const asked = prompt || messageText(user.content);
+      const activeModel = models.find(({ id }) => id === model);
       // Memory is off in an incognito chat.
-      const remembered = asked && chat.id !== INCOGNITO.id ? await api.recall?.(asked).catch(() => null) : null;
+      const remembered = asked && chat.id !== INCOGNITO.id
+        ? await api.recall?.(asked, activeModel?.capabilities?.tools !== false).catch(() => null)
+        : null;
       if (turn.signal.aborted) return;
       // Sent with this turn only: memories are the host's to keep, not part of the conversation.
       const context = [...(remembered ? [{ role: 'system', content: remembered }] : []), ...chatContext(history)];
@@ -885,6 +938,16 @@ export function Chat({
             <Text style={styles.iconText}>✦</Text><Text style={styles.listText}>Generate</Text>
           </Pressable>
           {local ? null : <>
+            {onOpenZots ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenZots)}>
+              <Text style={styles.iconText}>◎</Text>
+              <Text style={styles.listText}>Zots</Text>
+              {zotUnreadCount > 0 ? <View style={{
+                minWidth: 20, height: 20, borderRadius: 10, paddingHorizontal: 6,
+                backgroundColor: palette.accent, alignItems: 'center', justifyContent: 'center',
+              }}>
+                <Text style={{ color: palette.onAccent, fontSize: 11, fontWeight: '700' }}>{zotUnreadCount}</Text>
+              </View> : null}
+            </Pressable> : null}
             <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenAgent)}>
               <Text style={styles.iconText}>🛠</Text><Text style={styles.listText}>Agent</Text>
             </Pressable>

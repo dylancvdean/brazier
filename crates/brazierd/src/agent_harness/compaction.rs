@@ -115,8 +115,9 @@ pub(crate) fn plan(
         }
     }
     let facts = digest(dropped, ledger);
-    let mut transcript = String::new();
-    for item in dropped {
+    let mut lines: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for item in dropped.iter().rev() {
         let line = if item.role == "tool" {
             format!(
                 "tool {}: {}",
@@ -130,15 +131,22 @@ pub(crate) fn plan(
         } else {
             format!("{}: {}", item.role, string(&item.payload, "text"))
         };
-        transcript.push_str(clip(
-            &line,
-            NARRATIVE_INPUT_LIMIT.saturating_sub(transcript.len()),
-        ));
-        if transcript.len() >= NARRATIVE_INPUT_LIMIT.saturating_sub(4) {
+        let sep = usize::from(!lines.is_empty());
+        let budget = NARRATIVE_INPUT_LIMIT.saturating_sub(used + sep);
+        if budget == 0 {
             break;
         }
-        transcript.push('\n');
+        if line.len() <= budget {
+            used += line.len() + sep;
+            lines.push(line);
+        } else {
+            let start = line.ceil_char_boundary(line.len() - budget);
+            lines.push(line[start..].to_owned());
+            break;
+        }
     }
+    lines.reverse();
+    let transcript = lines.join("\n");
     Plan {
         removed: split,
         narrative_input: format!("Known facts:\n{facts}\n\nTranscript to summarize:\n{transcript}"),
@@ -224,7 +232,12 @@ fn digest(dropped: &[AgentMessageRecord], ledger: &[ToolExecutionRecord]) -> Str
 }
 
 pub(crate) fn merge(narrative: Option<&str>, facts: &str) -> (String, &'static str) {
-    let Some(narrative) = narrative.map(str::trim).filter(|text| !text.is_empty()) else {
+    let cleaned = narrative.map(crate::tool_registry::strip_think_tags);
+    let Some(narrative) = cleaned
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
         return (facts.to_owned(), "deterministic");
     };
     let mut shortened = clip(narrative, NARRATIVE_LIMIT);
@@ -321,5 +334,41 @@ mod tests {
         assert!(!context_overflow(
             "failed to load model with context window"
         ));
+    }
+
+    #[test]
+    fn merge_strips_think_tags_and_plan_keeps_recent_tail_of_dropped_turns() {
+        let (merged, source) = merge(
+            Some("<think>internal plan</think>\nThe user fixed the bug."),
+            "Facts",
+        );
+        assert_eq!(source, "model");
+        assert_eq!(merged, "The user fixed the bug.\n\nFacts");
+
+        let (fallback, source) = merge(Some("<think>only thoughts"), "Facts");
+        assert_eq!(source, "deterministic");
+        assert_eq!(fallback, "Facts");
+
+        let mut transcript = vec![
+            record(
+                "user",
+                json!({"role":"user","text":format!("OLD_MARKER {}", "x".repeat(NARRATIVE_INPUT_LIMIT))}),
+            ),
+            record(
+                "assistant",
+                json!({"role":"assistant","text":"RECENT_DECISION keep this tail"}),
+            ),
+        ];
+        transcript.extend(
+            (0..KEEP_TAIL).map(|_| record("assistant", json!({"role":"assistant","text":"Kept"}))),
+        );
+        let planned = plan(&transcript, &[], false);
+        let (_, transcript_section) = planned
+            .narrative_input
+            .split_once("Transcript to summarize:\n")
+            .expect("transcript section");
+        assert!(transcript_section.contains("RECENT_DECISION keep this tail"));
+        assert!(!transcript_section.contains("OLD_MARKER"));
+        assert!(transcript_section.len() <= NARRATIVE_INPUT_LIMIT);
     }
 }

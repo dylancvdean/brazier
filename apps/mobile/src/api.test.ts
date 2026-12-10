@@ -716,3 +716,97 @@ test('a host is sent attachments as message content, and uploads name the file',
   assert.deepEqual(await client.attachmentSupport({ id: 't', capabilities: { output_modalities: ['text'], audio_input: 'native' } }),
     { image: false, audio: true, video: false });
 });
+
+test('Zots API methods hit the automations endpoints, stream SSE events, and build turn watches', async () => {
+  const calls: Array<[string, string, unknown]> = [];
+  const pin = 'a'.repeat(64);
+  const pinnedCred = { ...credential, certificateSha256: pin };
+  const client = daemonClient(async (url, init) => {
+    const path = url.slice(origin.length);
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push([init.method ?? 'GET', path, body]);
+    if (path === '/api/v1/automations/overview') {
+      return Response.json({
+        host_name: 'Host', host_instance_id: 'known-host', daemon_version: '0.1.0',
+        settings: { persistent_agent_enabled: true, notify_webhook_url: 'https://ntfy.sh/test' },
+        agents: [{ id: 'zot-1', name: 'Zot', is_primary: true, status: 'active' }],
+        goals: [], activity: [], usage_today: { runs_today: 0, tokens_today: 0, active_runs: 0 },
+        unread_counts: { 'zot-1': 2 },
+      });
+    }
+    if (path.startsWith('/api/v1/automations/agents/zot-1/messages?limit=')) {
+      return Response.json({ data: [{ id: 'm1', agent_id: 'zot-1', role: 'assistant', kind: 'proactive', content: 'Hi', tool_events: [], created_at_ms: 1000, created_at: '2026-12-10' }] });
+    }
+    if (path === '/api/v1/automations/agents/zot-1/messages/read') {
+      return Response.json({ marked_read: 2 });
+    }
+    if (path === '/api/v1/automations/agents/zot-1/messages/stream') {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(
+            'data: {"type":"user_message","message":{"id":"u1","agent_id":"zot-1","role":"user","kind":"chat","content":"Ping","tool_events":[],"created_at_ms":1001,"created_at":"2026-12-10"}}\n\n'
+            + 'data: {"type":"tool","event":{"name":"check","summary":"Checked status","ok":true}}\n\n'
+            + 'data: {"type":"delta","content":"Pong"}\n\n'
+            + 'data: {"type":"assistant_message","message":{"id":"a1","agent_id":"zot-1","role":"assistant","kind":"chat","content":"Pong","tool_events":[],"created_at_ms":1002,"created_at":"2026-12-10"}}\n\n'
+            + 'data: {"type":"done"}\n\n',
+          ));
+          controller.close();
+        },
+      });
+      return new Response(stream);
+    }
+    if (path === '/api/v1/automations/agents/zot-1/turn?wait=20') {
+      return Response.json({ active: true });
+    }
+    if (path === '/api/v1/automations/agents/old-zot/turn') {
+      return Response.json({ error: { message: 'Not found' } }, { status: 404 });
+    }
+    if (path === '/api/v1/automations/goals/g-1/steer') return Response.json({ id: 'g-1', status: 'active' });
+    if (path === '/api/v1/automations/goals/g-1/run') return Response.json({ id: 'act-1', status: 'running' });
+    if (path === '/api/v1/automations/goals/g-1') return Response.json({ id: 'g-1', status: 'paused' });
+    if (path === '/api/v1/automations/settings') return Response.json({ persistent_agent_enabled: true, notify_webhook_url: 'https://ntfy.sh/new' });
+    return Response.json({});
+  }, pinnedCred);
+
+  const overview = await client.automationsOverview();
+  assert.equal(overview.settings.persistent_agent_enabled, true);
+  assert.equal(overview.unread_counts?.['zot-1'], 2);
+
+  const msgs = await client.zotMessages('zot-1', 50);
+  assert.equal(msgs.length, 1);
+  assert.deepEqual(await client.markZotMessagesRead('zot-1'), { marked_read: 2 });
+
+  const events: string[] = [];
+  await client.streamZotMessage('zot-1', 'Ping', (ev) => events.push(ev.type));
+  assert.deepEqual(events, ['user_message', 'tool', 'delta', 'assistant_message', 'done']);
+
+  assert.deepEqual(client.zotTurnWatch('zot-1'), {
+    url: `${origin}/api/v1/automations/agents/zot-1/turn?wait=3600`,
+    headers: { Authorization: `Bearer ${credential.apiKey}` },
+    pin,
+  });
+  assert.equal(await client.zotTurnActive('zot-1', 20), true);
+  assert.equal(await client.zotTurnActive('old-zot'), false);
+
+  await client.steerGoal('g-1', 'Focus on top 3');
+  await client.runGoal('g-1');
+  await client.updateGoal('g-1', { status: 'paused' });
+  await client.updateAutomationSettings({ notify_webhook_url: 'https://ntfy.sh/new' });
+
+  assert.deepEqual(calls.map(([method, path]) => [method, path]), [
+    ['GET', '/api/v1/automations/overview'],
+    ['GET', '/api/v1/automations/agents/zot-1/messages?limit=50'],
+    ['POST', '/api/v1/automations/agents/zot-1/messages/read'],
+    ['POST', '/api/v1/automations/agents/zot-1/messages/stream'],
+    ['GET', '/api/v1/automations/agents/zot-1/turn?wait=20'],
+    ['GET', '/api/v1/automations/agents/old-zot/turn'],
+    ['POST', '/api/v1/automations/goals/g-1/steer'],
+    ['POST', '/api/v1/automations/goals/g-1/run'],
+    ['PATCH', '/api/v1/automations/goals/g-1'],
+    ['PUT', '/api/v1/automations/settings'],
+  ]);
+  assert.deepEqual(calls[6]?.[2], { note: 'Focus on top 3' });
+  assert.deepEqual(calls[8]?.[2], { status: 'paused' });
+  assert.deepEqual(calls[9]?.[2], { notify_webhook_url: 'https://ntfy.sh/new' });
+});

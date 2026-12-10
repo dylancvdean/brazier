@@ -3,6 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
@@ -24,16 +25,48 @@ use tokio::sync::{Mutex, Notify, watch};
 
 use crate::{AppState, api::MEMORY_PREFERENCE_KEY};
 
-/// Tracks live background runs so Pause/Stop/Revoke/Cancel can halt in-flight inference promptly.
+/// Tracks live background runs so Pause/Stop/Revoke/Cancel can halt in-flight inference promptly,
+/// plus active interactive Zot chat turns so mobile clients can wait for replies across reconnects.
 #[derive(Default)]
 pub struct AutomationsRuntime {
     active: Mutex<HashMap<String, ActiveRun>>,
+    chat_turns: StdMutex<HashMap<(String, String), ActiveChatTurn>>,
     wake: Notify,
 }
 
 struct ActiveRun {
     user_id: String,
     cancel: watch::Sender<bool>,
+}
+
+struct ActiveChatTurn {
+    count: usize,
+    done: watch::Sender<bool>,
+}
+
+/// RAII guard tracking an in-flight interactive Zot chat turn.
+pub struct ZotChatTurnGuard {
+    runtime: Arc<AutomationsRuntime>,
+    key: (String, String),
+}
+
+impl Drop for ZotChatTurnGuard {
+    fn drop(&mut self) {
+        let mut turns = self
+            .runtime
+            .chat_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let finished = if let Some(entry) = turns.get_mut(&self.key) {
+            entry.count = entry.count.saturating_sub(1);
+            entry.count == 0
+        } else {
+            false
+        };
+        if finished && let Some(entry) = turns.remove(&self.key) {
+            let _ = entry.done.send(true);
+        }
+    }
 }
 
 impl AutomationsRuntime {
@@ -43,6 +76,57 @@ impl AutomationsRuntime {
 
     pub fn notify_change(&self) {
         self.wake.notify_one();
+    }
+
+    /// Marks an interactive Zot chat turn active until the returned guard drops.
+    pub fn begin_zot_chat_turn(
+        self: &Arc<Self>,
+        user_id: &str,
+        agent_id: &str,
+    ) -> ZotChatTurnGuard {
+        let key = (user_id.to_owned(), agent_id.to_owned());
+        let mut turns = self
+            .chat_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        turns
+            .entry(key.clone())
+            .and_modify(|entry| entry.count += 1)
+            .or_insert_with(|| {
+                let (done, _) = watch::channel(false);
+                ActiveChatTurn { count: 1, done }
+            });
+        ZotChatTurnGuard {
+            runtime: Arc::clone(self),
+            key,
+        }
+    }
+
+    /// Whether an interactive Zot chat turn is currently running for `(user_id, agent_id)`.
+    pub fn zot_chat_turn_active(&self, user_id: &str, agent_id: &str) -> bool {
+        let turns = self
+            .chat_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        turns.contains_key(&(user_id.to_owned(), agent_id.to_owned()))
+    }
+
+    /// Waits up to `limit` for an interactive Zot chat turn to finish.
+    /// Returns `true` if the turn is still running afterwards.
+    pub async fn wait_zot_chat_turn(&self, user_id: &str, agent_id: &str, limit: Duration) -> bool {
+        let key = (user_id.to_owned(), agent_id.to_owned());
+        let rx = {
+            let turns = self
+                .chat_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            turns.get(&key).map(|entry| entry.done.subscribe())
+        };
+        let Some(mut rx) = rx else {
+            return false;
+        };
+        let _ = tokio::time::timeout(limit, rx.wait_for(|finished| *finished)).await;
+        self.zot_chat_turn_active(user_id, agent_id)
     }
 
     pub async fn active_count_for(&self, user_id: &str) -> usize {
@@ -741,6 +825,7 @@ fn simple_request(
     system: String,
     user: String,
     allowed_tools: Vec<String>,
+    enable_reasoning: Option<bool>,
 ) -> ChatCompletionRequest {
     let use_tools = !allowed_tools.is_empty();
     ChatCompletionRequest {
@@ -767,7 +852,7 @@ fn simple_request(
         top_p: None,
         max_tokens: Some(1500),
         seed: None,
-        enable_reasoning: None,
+        enable_reasoning,
         reasoning_budget_tokens: None,
         tool_choice: Some(Value::String(
             if use_tools { "auto" } else { "none" }.to_owned(),
@@ -777,7 +862,66 @@ fn simple_request(
         brazier_mode: Some("chat".to_owned()),
         brazier_memory: None,
         llama_slot: None,
+        skip_profile_system_prompt: true,
     }
+}
+
+/// Whether a webhook URL targets an ntfy-compatible plain-text push endpoint.
+pub fn is_ntfy_webhook(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|parsed| {
+        let host_hit = parsed
+            .host_str()
+            .is_some_and(|host| host.to_ascii_lowercase().contains("ntfy"));
+        let path_hit = parsed.path().to_ascii_lowercase().contains("ntfy");
+        host_hit || path_hit
+    })
+}
+
+/// Best-effort non-blocking webhook notification for unattended Zot updates.
+fn spawn_zot_webhook_notification(
+    http: reqwest::Client,
+    webhook_url: Option<&str>,
+    title: String,
+    message: String,
+    agent: String,
+    kind: &'static str,
+) {
+    let Some(raw) = webhook_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return;
+    }
+    let url = parsed.to_string();
+    let ntfy = is_ntfy_webhook(&url);
+    tokio::spawn(async move {
+        let req = if ntfy {
+            let safe_title: String = title
+                .chars()
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .take(160)
+                .collect();
+            http.post(&url)
+                .timeout(Duration::from_secs(8))
+                .header("Title", safe_title)
+                .body(message)
+        } else {
+            http.post(&url)
+                .timeout(Duration::from_secs(8))
+                .json(&json!({
+                    "title": title,
+                    "message": message,
+                    "agent": agent,
+                    "kind": kind,
+                }))
+        };
+        if let Err(err) = req.send().await {
+            tracing::warn!(%err, "failed to deliver Zot webhook notification");
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -862,8 +1006,20 @@ pub async fn run_dream_now(
         .register(activity_id.clone(), user_id.to_owned())
         .await;
 
-    let user_input = render_dream_input(&memories, &conversations, &recent_activity, new_cursor);
-    let request = simple_request(model.clone(), custom_prompt, user_input, vec![]);
+    let user_input = render_dream_input(
+        &memories,
+        &conversations,
+        &recent_activity,
+        new_cursor,
+        i64::from(settings.utc_offset_minutes),
+    );
+    let request = simple_request(
+        model.clone(),
+        custom_prompt,
+        user_input,
+        vec![],
+        Some(false),
+    );
     let completion =
         run_bounded_completion(state, request, settings.max_run_seconds, cancel_rx).await;
     state.automations.unregister(&activity_id).await;
@@ -891,10 +1047,26 @@ pub async fn run_dream_now(
         }
     };
 
-    let proposal = extract_json_object(&outcome.text)
-        .filter(|obj| obj.get("nop").and_then(Value::as_bool) != Some(true))
-        .and_then(|obj| normalize_dream_proposal(&obj, &memories))
-        .unwrap_or_default();
+    let Some(obj) = extract_json_object(&outcome.text) else {
+        let msg = "Dreaming model did not return valid JSON; will retry later.";
+        let _ = state
+            .db
+            .finish_automation_activity(
+                &activity_id,
+                "failed",
+                msg,
+                None,
+                outcome.tokens,
+                Some(outcome.elapsed_ms),
+            )
+            .await;
+        bail!("{msg}");
+    };
+    let proposal = if obj.get("nop").and_then(Value::as_bool) == Some(true) {
+        ValidatedDreamProposal::default()
+    } else {
+        normalize_dream_proposal(&obj, &memories).unwrap_or_default()
+    };
 
     let applied = state
         .db
@@ -973,28 +1145,65 @@ pub async fn run_dream_now(
 const DEFAULT_CADENCE_MINUTES: i64 = 720;
 const MAX_CADENCE_MINUTES: i64 = 60 * 24 * 84; // 12 weeks
 
-const ZOT_GOAL_SYSTEM_PROMPT: &str = r#"You are Zot, a persistent background agent running on the user's Brazier host.
+fn build_goal_system_prompt(agent: &PersistentAgent) -> String {
+    let mut system = format!(
+        r#"You are {}, a persistent background agent running on the user's Brazier host.
 You have been woken for one bounded review of a single ongoing task (goal).
 Review the task instructions, success criteria, previous progress, any user steering note,
 and available context, then perform the work directly.
 
-Reply with a single JSON object with these fields:
-{
-  "status": "active" | "completed" | "needs_input",
-  "substantive_update": true | false,
+Reply with a single valid JSON object with these fields:
+{{
+  "status": "active",
+  "substantive_update": false,
   "progress_summary": "concise updated status of the task",
-  "report": "what the user should see in your chat window (empty if substantive_update is false)"
-}
+  "report": "what the user should see in your chat window (empty string if substantive_update is false)"
+}}
+
+Allowed values:
+- "status": one of "active", "completed", or "needs_input".
+- "substantive_update": boolean true or false.
 
 Rules:
 - Work on THIS task directly right now. Do NOT defer the work to a later check or invent sub-tasks.
-- If the task needs live information and you have enabled tools (such as `web_search` or `fetch_url`), call those tools FIRST before writing your final JSON response.
+- If the task needs live information and you have enabled tools, call those tools FIRST before writing your final JSON response.
 - Never write filler or placeholder replies such as "Initiated search", "Goal initialized", or "I will check later". Either report concrete findings (titles, key facts, dates, URLs) or set `"substantive_update": false` if nothing meaningful changed.
 - Stay quiet (`"substantive_update": false`) when nothing new or useful was found so the user is not spammed.
 - Whenever `"substantive_update": true` or `"status": "needs_input"`, write `"report"` as a clear, direct message to the user — it will be posted proactively into your chat window.
 - If the success criteria are fully met, set `"status": "completed"`.
 - If you genuinely need a user decision, clarification, or a disabled capability (such as web tools), set `"status": "needs_input"` and ask clearly in `"report"`.
-- The review schedule is managed automatically by the host. Return ONLY the JSON object."#;
+- The review schedule is managed automatically by the host. Return ONLY the JSON object."#,
+        agent.name
+    );
+    if !agent.role_description.trim().is_empty() {
+        system.push_str("\n\nRole: ");
+        system.push_str(agent.role_description.trim());
+    }
+    if !agent.allowed_tools.is_empty() {
+        system.push_str("\n\nEnabled tools you may call during this review: ");
+        system.push_str(&agent.allowed_tools.join(", "));
+        let has_web = agent
+            .allowed_tools
+            .iter()
+            .any(|t| t == "web_search" || t == "fetch_url");
+        if has_web {
+            system.push_str(
+                ". Actually call them (e.g. `web_search` / `fetch_url`) when the task needs live information.",
+            );
+        } else {
+            system.push_str(". Call them directly whenever they help complete this task.");
+        }
+    } else {
+        system.push_str(
+            "\n\nYou currently have NO web or external tools enabled. Never pretend to check the internet; if this task requires web access, set `\"status\": \"needs_input\"` and ask the user to enable Web search & Web fetch in your Settings tab.",
+        );
+    }
+    if !agent.instructions.trim().is_empty() {
+        system.push_str("\n\nAgent persona & instructions:\n");
+        system.push_str(agent.instructions.trim());
+    }
+    system
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalOutcome {
@@ -1003,11 +1212,20 @@ pub struct GoalOutcome {
     pub progress_summary: String,
     pub report: Option<String>,
     pub next_review_minutes: i64,
+    pub malformed_json: bool,
+}
+
+fn looks_like_malformed_json(trimmed: &str) -> bool {
+    trimmed.starts_with('{')
+        || trimmed.starts_with("```")
+        || trimmed.contains("\"status\"")
+        || trimmed.contains("\"substantive_update\"")
+        || trimmed.contains("\"progress_summary\"")
 }
 
 pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcome {
     if let Some(obj) = extract_json_object(raw) {
-        let status = match obj.get("status").and_then(Value::as_str) {
+        let status = match obj.get("status").and_then(Value::as_str).map(str::trim) {
             Some("completed") => "completed",
             Some("needs_input") => "needs_input",
             _ => "active",
@@ -1015,7 +1233,16 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
         .to_owned();
         let substantive = obj
             .get("substantive_update")
-            .and_then(Value::as_bool)
+            .and_then(|v| {
+                v.as_bool().or_else(|| {
+                    v.as_str()
+                        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                            "true" => Some(true),
+                            "false" => Some(false),
+                            _ => None,
+                        })
+                })
+            })
             .unwrap_or(true);
         let progress = obj
             .get("progress_summary")
@@ -1041,16 +1268,33 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
             progress_summary: progress,
             report,
             next_review_minutes: next_mins,
+            malformed_json: false,
         };
     }
 
-    let trimmed = raw.trim();
+    let stripped = brazier_runtime::tool_registry::strip_think_tags(raw);
+    let trimmed = stripped.trim();
+    let had_raw = !raw.trim().is_empty();
+    let malformed_json = (had_raw && trimmed.is_empty()) || looks_like_malformed_json(trimmed);
+    if malformed_json {
+        return GoalOutcome {
+            status: "active".to_owned(),
+            substantive_update: false,
+            progress_summary: "Goal review model did not return valid JSON; will retry later."
+                .to_owned(),
+            report: None,
+            next_review_minutes: default_cadence_minutes.clamp(15, MAX_CADENCE_MINUTES),
+            malformed_json: true,
+        };
+    }
+
     GoalOutcome {
         status: "active".to_owned(),
         substantive_update: !trimmed.is_empty(),
         progress_summary: trimmed.chars().take(240).collect(),
         report: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
         next_review_minutes: default_cadence_minutes.clamp(15, MAX_CADENCE_MINUTES),
+        malformed_json: false,
     }
 }
 
@@ -1107,26 +1351,11 @@ pub async fn run_goal_now(
         .register(activity_id.clone(), user_id.to_owned())
         .await;
 
-    let mut system = String::from(ZOT_GOAL_SYSTEM_PROMPT);
-    if !agent.allowed_tools.is_empty() {
-        system.push_str("\n\nEnabled tools you may call during this review: ");
-        system.push_str(&agent.allowed_tools.join(", "));
-        system.push_str(
-            ". Actually call them (e.g. `web_search` / `fetch_url`) when the task needs live information.",
-        );
-    } else {
-        system.push_str(
-            "\n\nYou currently have NO web or external tools enabled. Never pretend to check the internet; if this task requires web access, set `\"status\": \"needs_input\"` and ask the user to enable Web search & Web fetch in your Settings tab.",
-        );
-    }
-    if !agent.instructions.is_empty() {
-        system.push_str("\n\nAgent persona & instructions:\n");
-        system.push_str(&agent.instructions);
-    }
+    let system = build_goal_system_prompt(&agent);
 
     let mut user_msg = format!(
         "TODAY: {}\nAGENT: {}\nGOAL: {}\nINSTRUCTIONS:\n{}\nSUCCESS CRITERIA:\n{}\nPREVIOUS PROGRESS:\n{}",
-        format_utc_day(now_ms()),
+        format_local_day(now_ms(), i64::from(settings.utc_offset_minutes)),
         agent.name,
         goal.title,
         if goal.instructions.is_empty() {
@@ -1149,7 +1378,16 @@ pub async fn run_goal_now(
         user_msg.push_str("\n\nUSER STEERING NOTE (prioritize this):\n");
         user_msg.push_str(steering);
     }
-    if agent.use_shared_memory {
+    let global_memory_enabled = state
+        .db
+        .user(user_id)
+        .preference(MEMORY_PREFERENCE_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+        .unwrap_or(true);
+    if agent.use_shared_memory && global_memory_enabled {
         let memories = state
             .db
             .user(user_id)
@@ -1164,7 +1402,13 @@ pub async fn run_goal_now(
         }
     }
 
-    let request = simple_request(model.clone(), system, user_msg, agent.allowed_tools.clone());
+    let request = simple_request(
+        model.clone(),
+        system,
+        user_msg,
+        agent.allowed_tools.clone(),
+        Some(false),
+    );
     let completion =
         run_bounded_completion(state, request, settings.max_run_seconds, cancel_rx).await;
     state.automations.unregister(&activity_id).await;
@@ -1195,6 +1439,38 @@ pub async fn run_goal_now(
     let parsed = parse_goal_outcome(&outcome.text, goal.cadence_minutes);
     // Always honor the task's configured cadence so reviews stay on the user's chosen schedule.
     let next_review = now_ms() + goal.cadence_minutes.clamp(15, MAX_CADENCE_MINUTES) * 60 * 1000;
+    if parsed.malformed_json {
+        let _ = state
+            .db
+            .apply_goal_run_outcome(
+                user_id,
+                &goal.id,
+                goal.revision,
+                &goal.status,
+                &goal.progress_summary,
+                next_review,
+            )
+            .await;
+        state
+            .db
+            .finish_automation_activity(
+                &activity_id,
+                "failed",
+                &parsed.progress_summary,
+                None,
+                outcome.tokens,
+                Some(outcome.elapsed_ms),
+            )
+            .await?;
+        return state
+            .db
+            .list_automation_activity(user_id, 20)
+            .await?
+            .into_iter()
+            .find(|a| a.id == activity_id)
+            .context("recorded goal activity not found");
+    }
+
     let _ = state
         .db
         .apply_goal_run_outcome(
@@ -1260,6 +1536,14 @@ pub async fn run_goal_now(
                 false,
             )
             .await;
+        spawn_zot_webhook_notification(
+            state.http.clone(),
+            settings.notify_webhook_url.as_deref(),
+            format!("{}: {}", agent.name, goal.title),
+            body.to_owned(),
+            agent.name.clone(),
+            kind,
+        );
     }
 
     state
@@ -1401,17 +1685,27 @@ pub async fn run_job_now(
         .register(activity_id.clone(), user_id.to_owned())
         .await;
 
-    let mut system = format!(
-        "You are executing a scheduled Brazier task named \"{}\". Today is {}. Be accurate and concise.",
-        job.name,
-        format_utc_day(now)
-    );
-    if let Some(ref agent) = agent
-        && !agent.instructions.is_empty()
-    {
-        system.push_str("\n\nAgent instructions:\n");
-        system.push_str(&agent.instructions);
-    }
+    let today = format_local_day(now, i64::from(settings.utc_offset_minutes));
+    let system = if let Some(ref agent) = agent {
+        let mut s = format!(
+            "You are {}, executing a scheduled Brazier task named \"{}\". Today is {}. Be accurate and concise.",
+            agent.name, job.name, today
+        );
+        if !agent.role_description.trim().is_empty() {
+            s.push_str("\n\nRole: ");
+            s.push_str(agent.role_description.trim());
+        }
+        if !agent.instructions.trim().is_empty() {
+            s.push_str("\n\nAgent instructions:\n");
+            s.push_str(agent.instructions.trim());
+        }
+        s
+    } else {
+        format!(
+            "You are executing a scheduled Brazier task named \"{}\". Today is {}. Be accurate and concise.",
+            job.name, today
+        )
+    };
 
     let tools = if !job.allowed_tools.is_empty() {
         job.allowed_tools.clone()
@@ -1421,7 +1715,7 @@ pub async fn run_job_now(
             .map(|a| a.allowed_tools.clone())
             .unwrap_or_default()
     };
-    let request = simple_request(model.clone(), system, job.prompt.clone(), tools);
+    let request = simple_request(model.clone(), system, job.prompt.clone(), tools, None);
     let completion =
         run_bounded_completion(state, request, settings.max_run_seconds, cancel_rx).await;
     state.automations.unregister(&activity_id).await;
@@ -1477,6 +1771,18 @@ pub async fn run_job_now(
                         false,
                     )
                     .await;
+                let agent_name = agent
+                    .as_ref()
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| "Zot".to_owned());
+                spawn_zot_webhook_notification(
+                    state.http.clone(),
+                    settings.notify_webhook_url.as_deref(),
+                    format!("{agent_name}: {}", job.name),
+                    trimmed.to_owned(),
+                    agent_name,
+                    "proactive",
+                );
             }
         }
         Err(error) => {
@@ -1636,6 +1942,8 @@ pub fn zot_self_tools_schema() -> Value {
     ])
 }
 
+const ZOT_SELF_TOOLS: &[&str] = &["add_task", "list_tasks", "update_task", "remove_task"];
+
 /// Executes one Zot self-task tool call strictly scoped to `(user_id, agent.id)`.
 pub async fn execute_zot_tool_call(
     db: &brazier_storage::db::Database,
@@ -1644,7 +1952,9 @@ pub async fn execute_zot_tool_call(
     name: &str,
     raw_arguments: &str,
 ) -> (String, ZotToolEvent) {
-    let args: Value = serde_json::from_str(raw_arguments).unwrap_or_else(|_| json!({}));
+    let args: Value = brazier_runtime::tool_registry::parse_json_arguments(raw_arguments)
+        .map(brazier_runtime::tool_registry::unwrap_builtin_argument_wrappers)
+        .unwrap_or_else(|_| json!({}));
     match name {
         "add_task" => {
             let title = args
@@ -2002,6 +2312,8 @@ pub async fn send_zot_chat_message(
         agent.name
     );
 
+    let _turn_guard = state.automations.begin_zot_chat_turn(user_id, &agent.id);
+
     let settings = state.db.automation_settings(user_id).await?;
     let model = resolve_model_for_user(
         state,
@@ -2050,16 +2362,32 @@ pub async fn send_zot_chat_message(
         .await
         .unwrap_or_default();
 
+    let global_memory_enabled = state
+        .db
+        .user(user_id)
+        .preference(MEMORY_PREFERENCE_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+        .unwrap_or(true);
+    let memory_active = agent.use_shared_memory && global_memory_enabled;
+
     let mut system = format!(
         "You are {}, a persistent agent on the user's Brazier host. Today is {}.\n\
-         You are chatting directly with the user in your dedicated Zot window.\n\
+         You are chatting directly with the user in your dedicated chat window.\n\
          - Respond conversationally, accurately, and concisely.\n\
          - You have tools (`add_task`, `list_tasks`, `update_task`, `remove_task`) to add, inspect, modify, or remove your own ongoing background tasks.\n\
          - Whenever the user asks you to monitor, track, research, remind, change, or stop tracking something, call the appropriate task tool right away so your Tasks list stays in sync, and confirm what you changed.\n\
          - Background task updates will be posted proactively into this same chat window.",
         agent.name,
-        format_utc_day(now_ms())
+        format_local_day(now_ms(), i64::from(settings.utc_offset_minutes))
     );
+    if memory_active {
+        system.push_str(
+            "\n- Shared long-term memory is enabled: use `save_memory` to remember durable user facts or preferences, and `recall_memory` to search saved memories.",
+        );
+    }
     if !agent.role_description.trim().is_empty() {
         system.push_str("\n\nRole: ");
         system.push_str(agent.role_description.trim());
@@ -2102,7 +2430,7 @@ pub async fn send_zot_chat_message(
             );
         }
     }
-    if agent.use_shared_memory {
+    if memory_active {
         let memories = state
             .db
             .user(user_id)
@@ -2161,16 +2489,18 @@ pub async fn send_zot_chat_message(
             builtin_tools: use_builtin.then_some(true),
             builtin_tool_names: use_builtin.then(|| agent.allowed_tools.clone()),
             brazier_mode: Some("chat".to_owned()),
-            brazier_memory: agent.use_shared_memory.then(|| MemoryTurn {
+            brazier_memory: memory_active.then(|| MemoryTurn {
                 user_id: user_id.to_owned(),
                 source_conversation_id: None,
                 source_message_id: None,
             }),
             llama_slot: None,
+            skip_profile_system_prompt: false,
         };
 
         let mut stream = state.runtime.generate_stream(&request).await?;
         let mut round_text = String::new();
+        let mut round_reasoning = String::new();
         let mut client_calls = Vec::new();
 
         while let Some(event) = stream.recv().await {
@@ -2181,6 +2511,9 @@ pub async fn send_zot_chat_message(
                     if let Some(ref tx) = stream_tx {
                         let _ = tx.send(ZotChatStreamEvent::Delta { content: delta }).await;
                     }
+                }
+                Ok(StreamEvent::Reasoning(delta)) => {
+                    round_reasoning.push_str(&delta);
                 }
                 Ok(StreamEvent::Tool(inv)) => {
                     let ev = summarize_builtin_tool_invocation(&inv);
@@ -2211,6 +2544,20 @@ pub async fn send_zot_chat_message(
             }
         }
 
+        if client_calls.is_empty() && !round_text.is_empty() {
+            let (cleaned_text, extracted) =
+                crate::agent_harness::stream::extract(&round_text, ZOT_SELF_TOOLS);
+            if !extracted.is_empty() {
+                if collected_text.ends_with(&round_text) {
+                    let new_len = collected_text.len() - round_text.len();
+                    collected_text.truncate(new_len);
+                    collected_text.push_str(cleaned_text.trim_end());
+                }
+                round_text = cleaned_text;
+                client_calls = extracted;
+            }
+        }
+
         if client_calls.is_empty() {
             break;
         }
@@ -2235,7 +2582,7 @@ pub async fn send_zot_chat_message(
             } else {
                 Value::String(round_text)
             },
-            reasoning_content: None,
+            reasoning_content: (!round_reasoning.is_empty()).then_some(round_reasoning),
             tool_calls: Some(Value::Array(tool_calls_json)),
             tool_call_id: None,
         });
@@ -2325,6 +2672,10 @@ pub fn format_utc_day(epoch_ms: i64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
+pub fn format_local_day(epoch_ms: i64, utc_offset_minutes: i64) -> String {
+    format_utc_day(epoch_ms.saturating_add(utc_offset_minutes.saturating_mul(60_000)))
+}
+
 fn short_day(ts: &str) -> &str {
     let trimmed = ts.trim();
     if trimmed.len() >= 10 && trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-' {
@@ -2353,8 +2704,9 @@ pub fn render_dream_input(
     conversations: &[brazier_protocol::types::Conversation],
     recent_activity: &[AutomationActivity],
     now: i64,
+    utc_offset_minutes: i64,
 ) -> String {
-    let today = format_utc_day(now);
+    let today = format_local_day(now, utc_offset_minutes);
     let memory_lines = if memories.is_empty() {
         "(none)".to_owned()
     } else {
@@ -2415,12 +2767,12 @@ pub fn render_dream_input(
 }
 
 pub fn extract_json_object(raw: &str) -> Option<Value> {
-    let start = raw.find('{')?;
-    let end = raw.rfind('}')?;
-    if end <= start {
+    let stripped = brazier_runtime::tool_registry::strip_think_tags(raw);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let parsed: Value = serde_json::from_str(&raw[start..=end]).ok()?;
+    let parsed = brazier_runtime::tool_registry::parse_json_arguments(trimmed).ok()?;
     parsed.is_object().then_some(parsed)
 }
 
@@ -3155,5 +3507,145 @@ mod tests {
             .unwrap();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].kind, "proactive");
+
+        // Wrapped/fenced/think-tagged args from smaller models parse cleanly in execute_zot_tool_call.
+        let (wrapped_out, wrapped_ev) = execute_zot_tool_call(
+            &db,
+            ADMIN_USER_ID,
+            primary,
+            "add_task",
+            "<think>creating task</think>\n```json\n{\"parameters\":{\"title\":\"Wrapped task\",\"instructions\":\"Watch logs\"}}\n```",
+        )
+        .await;
+        assert!(wrapped_ev.ok, "{wrapped_out}");
+    }
+
+    #[test]
+    fn local_day_goal_prompt_malformed_json_and_webhook_helpers() {
+        // 2026-06-15 02:00:00 UTC
+        let epoch_ms = 1_781_488_800_000i64;
+        assert_eq!(format_utc_day(epoch_ms), "2026-06-15");
+        assert_eq!(format_local_day(epoch_ms, -360), "2026-06-14");
+        assert_eq!(format_local_day(epoch_ms, 180), "2026-06-15");
+
+        // extract_json_object strips <think> tags and returns None for think-only responses.
+        assert_eq!(
+            extract_json_object("<think>{\"wrong\":1}</think>\n```json\n{\"ok\":true}\n```")
+                .unwrap(),
+            json!({ "ok": true })
+        );
+        assert!(extract_json_object("<think>{\"only_thought\":true}</think>").is_none());
+
+        // String boolean coercion & malformed JSON handling in parse_goal_outcome.
+        let coerced = parse_goal_outcome(
+            r#"<think>checking</think>{"status":"active","substantive_update":"false","progress_summary":"No change","report":""}"#,
+            720,
+        );
+        assert!(!coerced.malformed_json);
+        assert!(!coerced.substantive_update);
+
+        let broken = parse_goal_outcome(r#"{"status":"active","substantive_update":"#, 720);
+        assert!(broken.malformed_json);
+        assert!(!broken.substantive_update);
+        assert!(broken.report.is_none());
+
+        let thought_only = parse_goal_outcome("<think>still thinking...", 720);
+        assert!(thought_only.malformed_json);
+        assert!(!thought_only.substantive_update);
+
+        // Goal prompt interpolates agent name, role_description, valid JSON, and gates web tool hints.
+        let agent = PersistentAgent {
+            id: "a1".into(),
+            user_id: ADMIN_USER_ID.into(),
+            name: "Atlas".into(),
+            is_primary: false,
+            role_description: "Tracks release notes".into(),
+            instructions: "Be thorough.".into(),
+            model: None,
+            status: "active".into(),
+            use_shared_memory: false,
+            allowed_tools: vec!["calculator".into()],
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let prompt = build_goal_system_prompt(&agent);
+        assert!(prompt.starts_with("You are Atlas,"));
+        assert!(prompt.contains("Role: Tracks release notes"));
+        assert!(!prompt.contains("web_search"));
+        assert!(!prompt.contains("\"active\" | \"completed\""));
+
+        let mut web_agent = agent.clone();
+        web_agent.allowed_tools = vec!["web_search".into(), "fetch_url".into()];
+        let web_prompt = build_goal_system_prompt(&web_agent);
+        assert!(web_prompt.contains("web_search"));
+
+        // ntfy detection.
+        assert!(is_ntfy_webhook("https://ntfy.sh/my-brazier-topic"));
+        assert!(is_ntfy_webhook("https://alerts.example.com/ntfy/zot"));
+        assert!(!is_ntfy_webhook("https://hooks.example.com/webhook/zot"));
+    }
+
+    #[tokio::test]
+    async fn zot_chat_turn_tracking_and_webhook_setting_persistence() {
+        let runtime = Arc::new(AutomationsRuntime::new());
+        assert!(!runtime.zot_chat_turn_active("u1", "a1"));
+        assert!(
+            !runtime
+                .wait_zot_chat_turn("u1", "a1", Duration::from_millis(5))
+                .await
+        );
+
+        let guard1 = runtime.begin_zot_chat_turn("u1", "a1");
+        let guard2 = runtime.begin_zot_chat_turn("u1", "a1");
+        assert!(runtime.zot_chat_turn_active("u1", "a1"));
+        assert!(
+            runtime
+                .wait_zot_chat_turn("u1", "a1", Duration::from_millis(5))
+                .await
+        );
+
+        let rt_wait = Arc::clone(&runtime);
+        let waiter = tokio::spawn(async move {
+            rt_wait
+                .wait_zot_chat_turn("u1", "a1", Duration::from_secs(2))
+                .await
+        });
+        tokio::task::yield_now().await;
+        drop(guard1);
+        assert!(runtime.zot_chat_turn_active("u1", "a1"));
+        drop(guard2);
+        assert!(!waiter.await.unwrap());
+        assert!(!runtime.zot_chat_turn_active("u1", "a1"));
+
+        // Webhook URL persists and validates scheme.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("webhook.db"))
+            .await
+            .unwrap();
+        let saved = db
+            .update_automation_settings(
+                ADMIN_USER_ID,
+                UpdateAutomationSettings {
+                    notify_webhook_url: Some(Some("https://ntfy.sh/brazier-alerts".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.notify_webhook_url.as_deref(),
+            Some("https://ntfy.sh/brazier-alerts")
+        );
+        assert!(
+            db.update_automation_settings(
+                ADMIN_USER_ID,
+                UpdateAutomationSettings {
+                    notify_webhook_url: Some(Some("ftp://invalid.example.com".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err()
+        );
     }
 }

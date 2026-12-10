@@ -53,7 +53,8 @@ function memoryDay(value: string | undefined): string {
 /** Render a memory store into the system message a turn is prefixed with. */
 export function buildMemoryContext(
   memories: Memory[],
-  budgetChars: number
+  budgetChars: number,
+  canUpdate = true
 ): string | null {
   if (memories.length === 0) return null
   const today = formatDay(new Date())
@@ -68,7 +69,9 @@ export function buildMemoryContext(
   if (lines.length === 0) return null
   return [
     `The user has a long-term memory of the following facts, drawn from past conversations (today is ${today}).`,
-    'Use them when they are relevant, and update them when the user corrects one.',
+    canUpdate
+      ? 'Use them when they are relevant, and update them when the user corrects one.'
+      : 'Use them when they are relevant.',
     ...lines
   ].join('\n')
 }
@@ -96,31 +99,26 @@ export type DreamResult = {
   deleted: number
 }
 
-export const DEFAULT_DREAM_PROMPT = `You are consolidating the user's long-term memory. Below are TODAY's date, the
-current saved memories with their created/updated dates, and recent conversation
-summaries. Produce a single JSON object with exactly these fields:
+export const DEFAULT_DREAM_PROMPT = `You are consolidating the user's long-term memory. Below are TODAY's date, the current saved memories with their created/updated dates, and recent conversation summaries and agent outcomes.
+
+Return ONLY a single JSON object with these three arrays (no surrounding text or markdown):
 {
-  "new_memories": [{"text": "sentence", "tags": ["tag"]}],
-  "updates": [{"id": "existing-id", "text": "rewritten sentence"}],
-  "deletes": ["existing-id"]
+  "new_memories": [],
+  "updates": [],
+  "deletes": []
 }
+- Each entry in "new_memories" is an object with "text" (one specific, self-contained sentence) and optional "tags" (array of short lowercase labels).
+- Each entry in "updates" is an object with "id" (from CURRENT MEMORIES) and "text" (the rewritten sentence).
+- Each entry in "deletes" is a memory id string from CURRENT MEMORIES.
 
 Rules:
-- Keep the store small and high-signal. Merge overlapping memories into one,
-  delete duplicates and facts the conversations contradict, and add anything new
-  the summaries reveal that is not already covered.
-- Use TODAY and the [created]/[updated] dates on each memory to judge freshness:
-  update memories the conversations have superseded, and drop memories that are
-  clearly outdated or contradicted. Pinned memories are exempt from pruning.
-- When adding a time-sensitive memory, say when it applies (for example
-  "As of June 2026, ..." or a specific date).
+- Keep the store small and high-signal. Merge overlapping memories into one, delete duplicates and facts that recent conversations or agent outcomes contradict, and add durable new facts not already covered.
+- Use TODAY and the [created]/[updated] dates on each memory to judge freshness: update memories that have been superseded, and delete memories that are clearly outdated or contradicted.
+- When adding a time-sensitive memory, include the relevant date or timeframe based on TODAY.
 - Do not invent facts that are not supported by the input.
 - Do not touch memories marked [pinned].
 - Every id in "updates" and "deletes" must appear in the CURRENT MEMORIES list.
-- Each new memory is one specific, self-contained sentence.
-- If the conversations reveal nothing new and the store is already accurate,
-  reply with exactly {"nop": true} instead of the object above.
-- Return ONLY the JSON object, with no surrounding text or markdown.`
+- If nothing needs to change, return {"new_memories": [], "updates": [], "deletes": []}.`
 
 export function renderDreamInput(
   memories: Memory[],
@@ -151,12 +149,16 @@ export function renderDreamInput(
   return `TODAY: ${today}\n\nCURRENT MEMORIES:\n${memoryLines}\n\nRECENT CONVERSATIONS:\n${conversationLines}`
 }
 
+const THINK_BLOCK_RE =
+  /<think>[\s\S]*?(?:<\/think>|$)|<thought>[\s\S]*?(?:<\/thought>|$)|<\|thought\|>[\s\S]*?(?:<\/\|thought\|>|<\|\/thought\|>|$)/gi
+
 /** Pull the first balanced JSON object out of a model's reply. */
 export function extractDreamProposal(raw: string): Record<string, unknown> | null {
-  const start = raw.indexOf('{')
-  const end = raw.lastIndexOf('}')
+  const cleaned = raw.replace(THINK_BLOCK_RE, '').trim()
+  const start = cleaned.indexOf('{')
+  const end = cleaned.lastIndexOf('}')
   if (start < 0 || end <= start) return null
-  const candidate = raw.slice(start, end + 1)
+  const candidate = cleaned.slice(start, end + 1)
   try {
     const parsed: unknown = JSON.parse(candidate)
     return typeof parsed === 'object' && parsed !== null
@@ -254,6 +256,7 @@ export async function dream(options: {
     {
       extraTools: [],
       toolChoice: 'none',
+      enableReasoning: false,
       onLoad: options.onLoad
     }
   )

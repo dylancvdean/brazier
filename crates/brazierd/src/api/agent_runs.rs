@@ -689,6 +689,8 @@ impl Runner<'_> {
             "llama_slot": 0,
             "max_tokens": max_tokens,
             "temperature": 0.2,
+            "enable_reasoning": false,
+            "skip_profile_system_prompt": true,
         }))?;
         let mut tokens = queued_model_stream(self.state, &self.auth.user_id, request, true)
             .await
@@ -1044,8 +1046,16 @@ impl Runner<'_> {
                 .agent_messages(&session_id)
                 .await
                 .map_err(ApiError::internal)?;
+            let system_prompt_value = if is_child {
+                let base = prompt["system_prompt"].as_str().unwrap_or_default();
+                json!(format!(
+                    "{base}\n\nYou are a delegated subagent executing a focused task for a parent agent. Report concise, concrete findings back to the parent agent.\nDo not ask the human user clarifying questions; state any assumptions or blockers in your final report."
+                ))
+            } else {
+                prompt["system_prompt"].clone()
+            };
             let messages = agent_harness::request_messages(
-                &prompt["system_prompt"],
+                &system_prompt_value,
                 transcript.iter().map(|entry| entry.payload.clone()),
                 settings.drop_reasoning_between_turns,
                 &self.tool_images,
@@ -1054,7 +1064,7 @@ impl Runner<'_> {
                 && let Some(context) = context
                 && compaction::should_compact(
                     &transcript,
-                    prompt["system_prompt"].as_str().map_or(0, str::len)
+                    system_prompt_value.as_str().map_or(0, str::len)
                         + definitions
                             .iter()
                             .map(|tool| tool.to_string().len())

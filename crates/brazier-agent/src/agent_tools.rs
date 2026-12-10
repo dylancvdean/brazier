@@ -1214,6 +1214,14 @@ fn prompt_rules(tool_names: &[String]) -> String {
         rules.push("Use bash for file operations like ls, rg, find");
     }
     for name in tool_names {
+        if name == "doc_read" && !has("web_fetch") {
+            let rule = "Use doc_read for PDF, RTF, DOC and DOCX files in the workspace, by path \
+                        and never by URL.";
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+            continue;
+        }
         for rule in prompt_guidelines(name) {
             if !rules.contains(rule) {
                 rules.push(rule);
@@ -1321,10 +1329,45 @@ pub fn system_prompt_components(
         .iter()
         .filter_map(|name| prompt_snippet(name).map(|snippet| format!("- {name}: {snippet}")))
         .collect();
+    let has_unlisted_tools = tool_names.iter().any(|name| prompt_snippet(name).is_none());
     let tool_list = if tool_lines.is_empty() {
         "(none)".to_owned()
     } else {
         tool_lines.join("\n")
+    };
+    let tool_list_section = if has_unlisted_tools {
+        format!("<tools>\n{tool_list}\n\nAdditional tools may be available.\n</tools>")
+    } else {
+        format!("<tools>\n{tool_list}\n</tools>")
+    };
+    let external_access_rule = match session.permission_mode {
+        AgentPermissionMode::SandboxOnly => {
+            "Paths outside the workspace and network access are refused outright in this mode. \
+             Credential files, ssh keys and Brazier's own data directory are always refused."
+        }
+        _ => {
+            "Paths outside the workspace and network access need the user's approval. \
+             Credential files, ssh keys and Brazier's own data directory are always refused."
+        }
+    };
+    let doc_read_rule = if tool_names.iter().any(|name| name == "web_fetch") {
+        "- Use doc_read for PDF/RTF/DOC/DOCX (by path, never a URL — fetch PDF links \
+            with web_fetch and pass the document id it returns); use read for \
+            ordinary text files.\n"
+    } else {
+        "- Use doc_read for PDF/RTF/DOC/DOCX in the workspace (by path, never a URL); \
+            use read for ordinary text files.\n"
+    };
+    let cwd_section = if let Some(info) = &worktree {
+        format!(
+            "<cwd>\n{}\nThis session is confined to a git worktree branched from {} on `{}`. \
+             Edit and run commands here; the user's original checkout is untouched.\n</cwd>",
+            workspace.replace('\\', "/"),
+            info.source_path.replace('\\', "/"),
+            info.branch
+        )
+    } else {
+        format!("<cwd>\n{}\n</cwd>", workspace.replace('\\', "/"))
     };
     let request_line = if tool_names.iter().any(|name| name == "request_permission") {
         " When you need access you do not have, call request_permission and say why."
@@ -1350,10 +1393,7 @@ pub fn system_prompt_components(
              users inspect files, run commands, and modify code."
                 .to_owned(),
         ),
-        (
-            "tool_list",
-            format!("<tools>\n{tool_list}\n\nAdditional tools may be available.\n</tools>"),
-        ),
+        ("tool_list", tool_list_section),
         (
             "rules",
             format!("<rules>\n{}\n</rules>", prompt_rules(tool_names)),
@@ -1366,19 +1406,14 @@ pub fn system_prompt_components(
                    different machine from the one the user is holding.\n\
                  - {sandbox_line}\n\
                  - {permission_line}{request_line}\n\
-                 - Paths outside the workspace and network access need the user's approval. \
-                   Credential files, ssh keys and Brazier's own data directory are always \
-                   refused.\n\
+                 - {external_access_rule}\n\
                  </permissions>",
                 std::env::consts::OS,
                 std::env::consts::ARCH
             ),
         ),
         ("project_context", project_context),
-        (
-            "cwd",
-            format!("<cwd>\n{}\n</cwd>", workspace.replace('\\', "/")),
-        ),
+        ("cwd", cwd_section),
         // The shortcuts below predate the pi-shaped prompt. The default no
         // longer uses them, but a stored workspace prompt may.
         (
@@ -1404,9 +1439,7 @@ pub fn system_prompt_components(
             format!(
                 "How to work:\n\
                  - Investigate before changing anything. Read the files you are about to edit.\n\
-                 - Use doc_read for PDF/RTF/DOC/DOCX (by path, never a URL — fetch PDF links \
-                    with web_fetch and pass the document id it returns); use read for \
-                    ordinary text files.\n\
+                 {doc_read_rule}\
                  - Prefer edit over write for existing files, and keep edits minimal.\n\
                  - Run the project's own checks when you change code, and report failures \
                    honestly instead of claiming success.\n\
@@ -1655,12 +1688,48 @@ mod tests {
             &names,
         );
         assert!(sandbox_only.contains("refused outright"));
+        assert!(!sandbox_only.contains("need the user's approval"));
         let skip = system_prompt(
             &session(AgentPermissionMode::SkipPermissions),
             &capabilities,
             &names,
         );
         assert!(skip.contains("disabled prompting"));
+    }
+
+    #[test]
+    fn prompt_includes_worktree_notice_and_gates_extra_tool_and_web_fetch_hints() {
+        let mut wt_session = session(AgentPermissionMode::Ask);
+        wt_session.runtime_metadata = Some(json!({
+            "worktree": {
+                "source_path": "/repo",
+                "path": "/repo-wt/s1",
+                "branch": "brazier/task-123"
+            }
+        }));
+        let prompt = system_prompt(
+            &wt_session,
+            &seatbelt(),
+            &["read".to_owned(), "doc_read".to_owned()],
+        );
+        assert!(
+            prompt.contains("confined to a git worktree branched from /repo on `brazier/task-123`")
+        );
+        assert!(!prompt.contains("Additional tools may be available."));
+        assert!(!prompt.contains("web_fetch"));
+
+        let with_mcp_and_web = system_prompt(
+            &wt_session,
+            &seatbelt(),
+            &[
+                "read".to_owned(),
+                "doc_read".to_owned(),
+                "web_fetch".to_owned(),
+                "mcp/github/list_issues".to_owned(),
+            ],
+        );
+        assert!(with_mcp_and_web.contains("Additional tools may be available."));
+        assert!(with_mcp_and_web.contains("fetch a PDF link with web_fetch"));
     }
 
     #[test]
@@ -1710,7 +1779,8 @@ mod tests {
              users inspect files, run commands, and modify code.\n\n<tools>\n- read: Read file \
              contents\n- bash: Execute bash commands (ls, grep, find, etc.)\n"
         ));
-        assert!(prompt.contains("\n\nAdditional tools may be available.\n</tools>\n\n<rules>\n"));
+        assert!(!prompt.contains("Additional tools may be available."));
+        assert!(prompt.contains("\n</tools>\n\n<rules>\n"));
         assert!(prompt.contains("- Use read to examine files instead of cat or sed.\n"));
         assert!(prompt.contains(
             "- Be concise in your responses\n- Show file paths clearly when working with \

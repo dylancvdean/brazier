@@ -24,24 +24,58 @@ public enum ComputerActionArguments {
     }
 
     public static func decode(_ input: String) -> JSONValue? {
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = MemoryDream.stripThinking(input).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
         if let exact = try? JSONDecoder().decode(JSONValue.self, from: Data(trimmed.utf8)) { return exact }
-        guard trimmed.hasPrefix("```"), trimmed.hasSuffix("```"), let newline = trimmed.firstIndex(of: "\n") else { return nil }
-        let start = trimmed.index(after: newline)
-        let end = trimmed.index(trimmed.endIndex, offsetBy: -3)
-        guard start <= end else { return nil }
-        return try? JSONDecoder().decode(JSONValue.self, from: Data(trimmed[start..<end].utf8))
+
+        // Extract JSON from any fenced code block (including prose-wrapped fences).
+        if let regex = try? NSRegularExpression(pattern: #"```[^\n`]*\n?([\s\S]*?)```"#) {
+            let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+            var fallback: JSONValue?
+            for match in regex.matches(in: trimmed, range: range) {
+                guard match.numberOfRanges > 1,
+                      let innerRange = Range(match.range(at: 1), in: trimmed) else { continue }
+                let block = trimmed[innerRange].trimmingCharacters(in: .whitespacesAndNewlines)
+                if let decoded = try? JSONDecoder().decode(JSONValue.self, from: Data(block.utf8)) {
+                    if decoded["type"]?.string != nil { return decoded }
+                    if fallback == nil { fallback = decoded }
+                }
+            }
+            if let fallback { return fallback }
+        }
+
+        // Fall back to balanced `{...}` JSON objects embedded in prose.
+        var fallbackObject: JSONValue?
+        for candidate in MemoryDream.balancedJSONObjects(in: trimmed) {
+            if let decoded = try? JSONDecoder().decode(JSONValue.self, from: Data(candidate.utf8)),
+               case .object = decoded {
+                if decoded["type"]?.string != nil { return decoded }
+                if fallbackObject == nil { fallbackObject = decoded }
+            }
+        }
+        return fallbackObject
     }
 
-    public static func shouldRepairMissingAction(hasToolCalls: Bool, expectsJSONAction: Bool, reply: String) -> Bool {
+    public static func shouldRepairMissingAction(
+        hasToolCalls: Bool,
+        expectsJSONAction: Bool,
+        expectsFaraXML: Bool = false,
+        reply: String
+    ) -> Bool {
         if hasToolCalls { return true }
-        if let type = decode(reply)?["type"]?.string, names(for: .browser).contains(type) { return true }
+        let cleaned = MemoryDream.stripThinking(reply).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let type = decode(cleaned)?["type"]?.string, names(for: .browser).contains(type) { return true }
+        if expectsFaraXML {
+            let lower = cleaned.lowercased()
+            if lower.contains("<tool_call") || lower.contains("</tool_call") || lower.contains("<action") {
+                return true
+            }
+        }
         guard expectsJSONAction else { return false }
-        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.hasPrefix("{") || trimmed.hasPrefix("```")
+        return cleaned.hasPrefix("{") || cleaned.hasPrefix("```") || cleaned.contains("```")
     }
 
-    public static func areValid(_ value: JSONValue) -> Bool {
+    public static func validationError(for value: JSONValue, target: ComputerTarget? = nil) -> String? {
         func numbers(_ keys: String...) -> Bool {
             keys.allSatisfy { key in
                 guard case .number(let number) = value[key] else { return false }
@@ -49,27 +83,59 @@ public enum ComputerActionArguments {
             }
         }
 
-        switch value["type"]?.string {
-        case "left_click", "right_click", "double_click", "triple_click", "mouse_move":
-            return numbers("x", "y")
-        case "left_click_drag": return numbers("start_x", "start_y", "end_x", "end_y")
-        case "scroll": return numbers("x", "y", "delta_x", "delta_y")
-        case "type": return value["text"]?.string != nil
-        case "keypress":
-            guard case .array(let keys) = value["keys"] else { return false }
-            return keys.allSatisfy { $0.string != nil }
-        case "wait":
-            guard let milliseconds = value["milliseconds"] else { return true }
-            guard case .number(let number) = milliseconds else { return false }
-            return UInt64(exactly: number) != nil
-        case "visit_url": return value["url"]?.string != nil
-        case "web_search": return value["query"]?.string != nil
-        case "memorize": return value["fact"]?.string != nil
-        case "ask_user": return value["question"]?.string != nil
-        case "terminate": return value["response"] == nil || value["response"] == .null || value["response"]?.string != nil
-        case "screenshot": return true
-        default: return false
+        let allowed = names(for: target ?? .browser)
+        guard let type = value["type"]?.string else {
+            return "Missing required \"type\" field. Allowed types: \(allowed.joined(separator: ", "))."
         }
+        guard allowed.contains(type) else {
+            return "Unsupported action type \"\(type)\". Allowed types: \(allowed.joined(separator: ", "))."
+        }
+
+        switch type {
+        case "left_click", "right_click", "double_click", "triple_click", "mouse_move":
+            return numbers("x", "y") ? nil : "Action \"\(type)\" requires numeric \"x\" and \"y\" coordinates (0-1000)."
+        case "left_click_drag":
+            return numbers("start_x", "start_y", "end_x", "end_y")
+                ? nil
+                : "Action \"left_click_drag\" requires numeric \"start_x\", \"start_y\", \"end_x\", and \"end_y\" coordinates."
+        case "scroll":
+            return numbers("x", "y", "delta_x", "delta_y")
+                ? nil
+                : "Action \"scroll\" requires numeric \"x\", \"y\", \"delta_x\", and \"delta_y\"."
+        case "type":
+            return value["text"]?.string != nil ? nil : "Action \"type\" requires a string \"text\" field."
+        case "keypress":
+            guard case .array(let keys) = value["keys"], keys.allSatisfy({ $0.string != nil }) else {
+                return "Action \"keypress\" requires a \"keys\" array of key name strings."
+            }
+            return nil
+        case "wait":
+            guard let milliseconds = value["milliseconds"] else { return nil }
+            guard case .number(let number) = milliseconds, UInt64(exactly: number) != nil else {
+                return "Action \"wait\" requires \"milliseconds\" to be a non-negative integer when provided."
+            }
+            return nil
+        case "visit_url":
+            return value["url"]?.string != nil ? nil : "Action \"visit_url\" requires a string \"url\" field."
+        case "web_search":
+            return value["query"]?.string != nil ? nil : "Action \"web_search\" requires a string \"query\" field."
+        case "memorize":
+            return value["fact"]?.string != nil ? nil : "Action \"memorize\" requires a string \"fact\" field."
+        case "ask_user":
+            return value["question"]?.string != nil ? nil : "Action \"ask_user\" requires a string \"question\" field."
+        case "terminate":
+            return (value["response"] == nil || value["response"] == .null || value["response"]?.string != nil)
+                ? nil
+                : "Action \"terminate\" expects \"response\" to be a string when provided."
+        case "screenshot":
+            return nil
+        default:
+            return "Unsupported action type \"\(type)\"."
+        }
+    }
+
+    public static func areValid(_ value: JSONValue) -> Bool {
+        validationError(for: value) == nil
     }
 }
 
@@ -90,6 +156,7 @@ public struct ComputerResult: Decodable, Sendable {
     public let url: String?
     public let approval_id: String?
     public let execution_location: JSONValue?
+    public let screen_changed: Bool?
 
     public var screenshot: Data? { screenshot_base64.flatMap { Data(base64Encoded: $0) } }
     public var imageURL: String? {
@@ -128,17 +195,34 @@ public enum ComputerPause: Sendable {
 }
 
 public enum ComputerHistory {
-    public static func messages(_ steps: [ComputerStep], system: String, screenshotLimit: Int) -> [JSONValue] {
+    public static func messages(
+        _ steps: [ComputerStep],
+        system: String,
+        screenshotLimit: Int,
+        screenChanged: Bool? = nil,
+        loopWarning: String? = nil
+    ) -> [JSONValue] {
         var budget = max(1, min(20, screenshotLimit))
-        let start = steps.lastIndex { $0.role == "user" }
-        let tail = steps.suffix(79)
-        var messages = tail.reversed().compactMap { step -> JSONValue? in
+        let firstGoal = steps.firstIndex { $0.role == "user" && !$0.content.isEmpty }
+        let tail = Array(steps.suffix(79))
+        let latestObservationIndex = tail.lastIndex { $0.role != "user" && $0.role != "assistant" && $0.result != nil }
+        let trimmedWarning = loopWarning?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var messages = tail.enumerated().reversed().compactMap { index, step -> JSONValue? in
             if step.role == "user" || step.role == "assistant" {
                 guard !step.content.isEmpty else { return nil }
                 return row(step.role, .string(step.content))
             }
             guard let result = step.result else { return nil }
-            let text = "Computer observation (\(result.status)): \(result.message ?? step.content)"
+            let isLatestObservation = (index == latestObservationIndex)
+            let changed = isLatestObservation ? (screenChanged ?? result.screen_changed) : result.screen_changed
+            var text = "Computer observation (\(result.status)): \(result.message ?? step.content)"
+            if changed == false {
+                text += "\nNote: The screen did not visibly change after this action."
+            }
+            if isLatestObservation, let warning = trimmedWarning, !warning.isEmpty {
+                text += "\nWarning: \(warning)"
+            }
             if budget > 0, let image = result.imageURL {
                 budget -= 1
                 return row("user", .array([
@@ -148,8 +232,8 @@ public enum ComputerHistory {
             }
             return row("user", .string(text))
         }.reversed().map { $0 }
-        if let start, start < steps.count - tail.count {
-            messages.insert(row("user", .string(steps[start].content)), at: 0)
+        if let firstGoal, firstGoal < steps.count - tail.count {
+            messages.insert(row("user", .string(steps[firstGoal].content)), at: 0)
         }
         return [row("system", .string(system))] + messages
     }

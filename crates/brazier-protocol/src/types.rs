@@ -301,6 +301,10 @@ pub struct ChatCompletionRequest {
     /// use 1..N when parallel subagents are enabled on the model profile.
     #[serde(default)]
     pub llama_slot: Option<u32>,
+    /// Skip prepending a model profile's custom `system_prompt` on internal
+    /// utility calls (dreaming, goal review, approval review, compaction).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_profile_system_prompt: bool,
 }
 
 /// A turn that uses the host's memory, and where a memory it saves came from.

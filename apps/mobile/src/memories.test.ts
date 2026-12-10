@@ -25,7 +25,11 @@ test('recalled memories are listed with their dates and kept within the budget',
   assert.equal(memoryContext([], 100, today), null);
   const context = memoryContext([memory('Lives in Lisbon'), { id: 'dog', text: 'Has a dog' }], 2400, today)!;
   assert.match(context, /today is 2026-03-04/);
+  assert.match(context, /Use them when they are relevant, and update them when the user corrects one\./);
   assert.match(context, /- Lives in Lisbon \(updated 2026-01-02\)\n- Has a dog \(updated unknown\)$/);
+  const readOnly = memoryContext([memory('Lives in Lisbon')], 2400, today, false)!;
+  assert.match(readOnly, /\nUse them when they are relevant\.\n/);
+  assert.doesNotMatch(readOnly, /update them when the user corrects one/);
   assert.doesNotMatch(memoryContext([memory('Lives in Lisbon'), memory('Has a dog')], 45, today)!, /dog/);
   assert.equal(memoryContext([memory('Lives in Lisbon')], 10, today), null);
 });
@@ -33,8 +37,12 @@ test('recalled memories are listed with their dates and kept within the budget',
 test('a turn recalls matching memories, or the most recent when none match', async () => {
   const stored = [memory('Lives in Lisbon'), memory('Has a dog')];
   const matching = source(stored);
-  assert.match((await recallMemories(matching, 'dog', today))!, /Has a dog/);
+  const withTools = (await recallMemories(matching, 'dog', today))!;
+  assert.match(withTools, /Has a dog/);
+  assert.match(withTools, /update them when the user corrects one/);
   assert.deepEqual(matching.asked, ['dog']);
+  const withoutTools = (await recallMemories(source(stored), 'dog', today, false))!;
+  assert.doesNotMatch(withoutTools, /update them when the user corrects one/);
   const recent = source(stored, { recall_count: 1 });
   const context = (await recallMemories(recent, 'What should I cook tonight?', today))!;
   assert.match(context, /Lisbon/);

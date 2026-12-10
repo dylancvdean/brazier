@@ -18,29 +18,30 @@ pub fn default_zot_tools() -> Vec<String> {
 }
 
 pub const DEFAULT_DREAM_PROMPT: &str = r#"You are consolidating the user's long-term memory. Below are TODAY's date, the
-current saved memories with their created/updated dates, and recent conversation
-summaries. Produce a single JSON object with exactly these fields:
+current saved memories with their created/updated dates, recent conversation
+summaries, and (when present) recent agent outcomes. Produce a single JSON
+object with exactly these three arrays:
 {
-  "new_memories": [{"text": "sentence", "tags": ["tag"]}],
-  "updates": [{"id": "existing-id", "text": "rewritten sentence"}],
-  "deletes": ["existing-id"]
+  "new_memories": [{"text": "<self-contained fact>", "tags": ["<short-tag>"]}],
+  "updates": [{"id": "<memory-id-from-list>", "text": "<updated fact>"}],
+  "deletes": ["<memory-id-from-list>"]
 }
 
 Rules:
 - Keep the store small and high-signal. Merge overlapping memories into one,
-  delete duplicates and facts the conversations contradict, and add anything new
-  the summaries reveal that is not already covered.
+  delete duplicates and facts the recent inputs contradict, and add anything new
+  from the conversations or recent agent outcomes that is not already covered.
 - Use TODAY and the [created]/[updated] dates on each memory to judge freshness:
-  update memories the conversations have superseded, and drop memories that are
-  clearly outdated or contradicted. Pinned memories are exempt from pruning.
-- When adding a time-sensitive memory, say when it applies (for example
-  "As of June 2026, ..." or a specific date).
+  update memories that have been superseded, and drop memories that are clearly
+  outdated or contradicted. Pinned memories are exempt from pruning.
+- When adding a time-sensitive memory, anchor it with the relevant date from
+  TODAY or the source (for example "As of <TODAY>, ..." or a specific date).
 - Do not invent facts that are not supported by the input.
 - Do not touch memories marked [pinned].
 - Every id in "updates" and "deletes" must appear in the CURRENT MEMORIES list.
 - Each new memory is one specific, self-contained sentence.
-- If the conversations reveal nothing new and the store is already accurate,
-  reply with exactly {"nop": true} instead of the object above.
+- If nothing new is revealed and the store is already accurate, return empty
+  arrays: {"new_memories": [], "updates": [], "deletes": []}.
 - Return ONLY the JSON object, with no surrounding text or markdown."#;
 
 // ---------------------------------------------------------------------------
@@ -160,6 +161,10 @@ pub struct AutomationSettings {
     /// and the configured model exceeds available host memory.
     #[serde(default)]
     pub fallback_model: Option<String>,
+    /// Optional HTTP(S) webhook URL notified when a Zot posts a proactive or
+    /// `needs_input` message (supports ntfy plain-text endpoints or generic JSON webhooks).
+    #[serde(default)]
+    pub notify_webhook_url: Option<String>,
     /// Maximum simultaneous background runs for this user across all agents/jobs.
     pub max_concurrent_runs: i64,
     /// Per-run wall-clock timeout in seconds.
@@ -196,6 +201,7 @@ impl Default for AutomationSettings {
             max_cpu_load_percent: None,
             model_selection_policy: default_model_selection_policy(),
             fallback_model: None,
+            notify_webhook_url: None,
             max_concurrent_runs: 1,
             max_run_seconds: 180,
             max_daily_runs: 24,
@@ -209,26 +215,44 @@ impl Default for AutomationSettings {
     }
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateAutomationSettings {
     pub enabled: Option<bool>,
     pub paused: Option<bool>,
     pub persistent_agent_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub dream_model: Option<Option<String>>,
     pub timezone: Option<String>,
     pub utc_offset_minutes: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub window_start_hour: Option<Option<u8>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub window_end_hour: Option<Option<u8>>,
     pub idle_only: Option<bool>,
     pub require_ac_power: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub min_free_memory_mb: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub max_background_memory_mb: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub max_cpu_load_percent: Option<Option<i64>>,
     pub model_selection_policy: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub fallback_model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub notify_webhook_url: Option<Option<String>>,
     pub max_concurrent_runs: Option<i64>,
     pub max_run_seconds: Option<i64>,
     pub max_daily_runs: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub max_daily_tokens: Option<Option<i64>>,
     pub onboarding_completed: Option<bool>,
 }
@@ -282,6 +306,7 @@ pub struct UpdatePersistentAgent {
     pub name: Option<String>,
     pub role_description: Option<String>,
     pub instructions: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub model: Option<Option<String>>,
     pub use_shared_memory: Option<bool>,
     pub allowed_tools: Option<Vec<String>>,
@@ -409,14 +434,20 @@ fn default_missed_policy() -> String {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateScheduledJob {
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub agent_id: Option<Option<String>>,
     pub prompt: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub model: Option<Option<String>>,
     pub allowed_tools: Option<Vec<String>>,
     pub schedule_kind: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub interval_minutes: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub daily_hour: Option<Option<u8>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub daily_minute: Option<Option<u8>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub run_at_ms: Option<Option<i64>>,
     pub missed_policy: Option<String>,
     pub enabled: Option<bool>,
@@ -576,4 +607,27 @@ pub struct AutomationsOverview {
     /// Count of unread proactive messages per agent ID.
     #[serde(default)]
     pub unread_counts: HashMap<String, i64>,
+    /// Canonical default dreaming prompt so clients share one source of truth.
+    #[serde(default)]
+    pub default_dream_prompt: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_option_distinguishes_absent_null_and_value() {
+        let cleared: UpdateAutomationSettings =
+            serde_json::from_str(r#"{"notify_webhook_url": null}"#).unwrap();
+        assert_eq!(cleared.notify_webhook_url, Some(None));
+        assert_eq!(cleared.fallback_model, None);
+
+        let set: UpdateAutomationSettings =
+            serde_json::from_str(r#"{"notify_webhook_url": "https://ntfy.sh/zot"}"#).unwrap();
+        assert_eq!(
+            set.notify_webhook_url,
+            Some(Some("https://ntfy.sh/zot".to_owned()))
+        );
+    }
 }

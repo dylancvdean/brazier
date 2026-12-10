@@ -127,6 +127,7 @@ export function AutomationsSection(props: Props): React.JSX.Element {
 
   // Dream prompt editor
   const [dreamPromptDraft, setDreamPromptDraft] = useState(DEFAULT_DREAM_PROMPT)
+  const [notifyWebhookDraft, setNotifyWebhookDraft] = useState('')
 
   // New scheduled job form
   const [jobName, setJobName] = useState('')
@@ -150,7 +151,9 @@ export function AutomationsSection(props: Props): React.JSX.Element {
     try {
       const data = await fetchAutomationsOverview()
       setOverview(data)
-      setDreamPromptDraft(data.memory_preference.dream_prompt?.trim() || DEFAULT_DREAM_PROMPT)
+      const defaultPrompt = data.default_dream_prompt?.trim() || DEFAULT_DREAM_PROMPT
+      setDreamPromptDraft(data.memory_preference.dream_prompt?.trim() || defaultPrompt)
+      setNotifyWebhookDraft(data.settings.notify_webhook_url ?? '')
       props.onMemoryPreferenceSaved?.(data.memory_preference)
     } catch (cause) {
       props.onError(errorText(cause))
@@ -204,6 +207,7 @@ export function AutomationsSection(props: Props): React.JSX.Element {
   }
 
   const { settings, access, memory_preference: memPref } = overview
+  const defaultDreamPrompt = overview.default_dream_prompt?.trim() || DEFAULT_DREAM_PROMPT
   const stopped = Boolean(settings.stopped_at)
   const statusLabel = stopped
     ? 'Stopped'
@@ -365,6 +369,47 @@ export function AutomationsSection(props: Props): React.JSX.Element {
                     {access.max_additional_agents} slots used.
                   </p>
                 )}
+                <div className="settings-grid" style={{ marginTop: 10 }}>
+                  <label className="span-2">
+                    <span>Notification webhook URL (optional)</span>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        type="url"
+                        style={{ flex: 1 }}
+                        value={notifyWebhookDraft}
+                        placeholder="https://ntfy.sh/my-brazier-zot"
+                        disabled={busy !== null}
+                        onChange={(e) => setNotifyWebhookDraft(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="secondary-action"
+                        disabled={
+                          busy !== null ||
+                          notifyWebhookDraft.trim() === (settings.notify_webhook_url ?? '')
+                        }
+                        onClick={() =>
+                          void mutate('notify-webhook', async () => {
+                            const trimmed = notifyWebhookDraft.trim()
+                            await updateAutomationSettings({
+                              notify_webhook_url: trimmed || null
+                            })
+                            setNotice(
+                              trimmed
+                                ? 'Saved notification webhook URL.'
+                                : 'Cleared notification webhook URL.'
+                            )
+                          })
+                        }
+                      >
+                        <Check size={13} /> Save
+                      </button>
+                    </div>
+                    <small className="model-help">
+                      Push notifications for unattended Zot runs via ntfy, Pushover, or a webhook.
+                    </small>
+                  </label>
+                </div>
               </>
             )}
           </div>
@@ -843,7 +888,7 @@ export function AutomationsSection(props: Props): React.JSX.Element {
                   className="secondary-action"
                   disabled={busy !== null}
                   onClick={() => {
-                    setDreamPromptDraft(DEFAULT_DREAM_PROMPT)
+                    setDreamPromptDraft(defaultDreamPrompt)
                     void saveMemPref({ dream_prompt: null })
                   }}
                 >
@@ -856,7 +901,7 @@ export function AutomationsSection(props: Props): React.JSX.Element {
                   onClick={() => {
                     const trimmed = dreamPromptDraft.trim()
                     void saveMemPref({
-                      dream_prompt: trimmed === '' || trimmed === DEFAULT_DREAM_PROMPT ? null : trimmed
+                      dream_prompt: trimmed === '' || trimmed === defaultDreamPrompt ? null : trimmed
                     })
                   }}
                 >

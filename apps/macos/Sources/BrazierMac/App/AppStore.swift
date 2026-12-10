@@ -84,6 +84,7 @@ final class AppStore {
     @ObservationIgnored private var connectionRevision = 0
     @ObservationIgnored private var downloadRefreshRevision = 0
     @ObservationIgnored private var unsavedBlobs: Set<String> = []
+    @ObservationIgnored private var manuallyRenamedConversations: Set<String> = []
     @ObservationIgnored private var draftBeforeEdit: String?
     @ObservationIgnored private var connectionDiscardDecision: CheckedContinuation<Bool, Never>?
 
@@ -172,6 +173,7 @@ final class AppStore {
             residency = nil
             loadedModelID = nil
             workspaceModes = [:]
+            manuallyRenamedConversations = []
         }
         issue = nil
         info = host
@@ -397,6 +399,11 @@ final class AppStore {
     }
 
     func rename(_ conversation: Conversation, to title: String) async {
+        manuallyRenamedConversations.insert(conversation.id)
+        await applyRename(conversation, to: title)
+    }
+
+    private func applyRename(_ conversation: Conversation, to title: String) async {
         do {
             try await client?.rename(conversation.id, title: title)
             await reloadConversations()
@@ -532,6 +539,7 @@ final class AppStore {
             do {
                 var user = prompt
                 var startedConversation = false
+                var initialConversationTitle: String?
                 var firstToken: ContinuousClock.Instant?
                 if persistPrompt {
                     if !incognito {
@@ -540,6 +548,7 @@ final class AppStore {
                             let created = try await client.createConversation(title: title.isEmpty ? "New conversation" : title)
                             selection = created.id
                             selectedConversation = created
+                            initialConversationTitle = created.title
                             startedConversation = true
                         }
                         if let selection { user = try await client.append(prompt, to: selection) }
@@ -562,8 +571,13 @@ final class AppStore {
                 var requestMessages = path
                 if memoryActive, let preference = memoryPreference,
                    !user.content.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let selectedModelInfo = models.first { $0.id == selectedModel }
                     let recalled = await client.loadRelevantMemories(query: user.content.text, count: preference.recall_count)
-                    if let context = MemoryDream.buildContext(memories: recalled, budgetChars: preference.recall_chars) {
+                    if let context = MemoryDream.buildContext(
+                        memories: recalled,
+                        budgetChars: preference.recall_chars,
+                        canUpdate: selectedModelInfo?.capabilities?.tools != false
+                    ) {
                         requestMessages.insert(Message(parent: nil, role: "system", content: .string(context)), at: 0)
                     }
                 }
@@ -600,8 +614,8 @@ final class AppStore {
                 if startedConversation, let selection, !incognito {
                     let seconds = firstToken.map { ContinuousClock.now - $0 }.map { Double($0.components.seconds) + Double($0.components.attoseconds) / 1e18 } ?? 0
                     let tokens = Double(max(partial.count, messages.last?.content.text.count ?? 0)) / 4
-                    suggestTitle(for: selection, prompt: prompt.content.text, model: selectedModel,
-                                 tokensPerSecond: seconds > 0 ? tokens / seconds : nil)
+                    suggestTitle(for: selection, expectedTitle: initialConversationTitle, prompt: prompt.content.text,
+                                 model: selectedModel, tokensPerSecond: seconds > 0 ? tokens / seconds : nil)
                 }
                 await reloadConversations()
                 scheduleDream()
@@ -744,26 +758,63 @@ final class AppStore {
         }
     }
 
+    static func cleanSuggestedTitle(_ raw: String) -> String? {
+        let stripped = MemoryDream.stripThinking(raw)
+        let lines = stripped.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("```") }
+        guard var title = lines.first else { return nil }
+
+        // Strip markdown bold/backticks first so "**Title:**" does not confuse bullet stripping.
+        title = title.replacingOccurrences(of: "**", with: "")
+        title = title.replacingOccurrences(of: "__", with: "")
+        title = title.replacingOccurrences(of: "`", with: "")
+        title = title.replacingOccurrences(of: #"^(?:#+\s*|[-*•]\s+)"#, with: "", options: .regularExpression)
+        // Strip leading "Title:" label if present.
+        title = title.replacingOccurrences(of: #"(?i)^title\s*:\s*"#, with: "", options: .regularExpression)
+
+        let quoteAndSpace = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'“”‘’*`"))
+        title = title.trimmingCharacters(in: quoteAndSpace)
+        while title.hasSuffix(".") {
+            title.removeLast()
+        }
+        title = title.trimmingCharacters(in: quoteAndSpace)
+        guard !title.isEmpty else { return nil }
+        let capped = String(title.prefix(72)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return capped.isEmpty ? nil : capped
+    }
+
     /// Asks the model for a short title once the first reply has finished.
-    private func suggestTitle(for conversation: String, prompt: String, model: String, tokensPerSecond: Double?) {
+    private func suggestTitle(for conversation: String, expectedTitle: String?, prompt: String, model: String, tokensPerSecond: Double?) {
         let mode = UserDefaults.standard.string(forKey: "chatTitleMode") ?? "always"
         guard mode != "never", mode != "fast" || (tokensPerSecond ?? 0) >= 20, let client else { return }
         let reply = messages.last { $0.role == "assistant" }?.content.text ?? ""
+        let revision = connectionRevision
         Task {
             let request = [
-                Message(parent: nil, role: "system", content: .string("Write a title of at most six words for this conversation. Reply with only the title, no quotes or punctuation at the end.")),
+                Message(parent: nil, role: "system", content: .string("Write a concise title (3 to 6 words) for this conversation. Reply with only the title — no quotes, labels, markdown, or trailing punctuation.")),
                 Message(parent: nil, role: "user", content: .string("User: \(prompt.prefix(600))\n\nAssistant: \(reply.prefix(600))"))
             ]
-            var title = ""
+            var rawTitle = ""
             do {
-                for try await event in client.chat(request, model: model, turn: nil) {
-                    if case .text(let token) = event { title += token }
-                    if title.count > 120 { break }
+                for try await event in client.chat(
+                    request,
+                    model: model,
+                    turn: nil,
+                    options: .init(toolChoice: "none", enableReasoning: false, maxTokens: 32)
+                ) {
+                    if case .text(let token) = event { rawTitle += token }
+                    if rawTitle.count >= 256 { break }
                 }
             } catch { return }
-            title = title.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
-            guard !title.isEmpty, title.count <= 120, let target = conversations.first(where: { $0.id == conversation }) else { return }
-            await rename(target, to: String(title.prefix(72)))
+            guard revision == connectionRevision,
+                  !manuallyRenamedConversations.contains(conversation),
+                  let cleaned = Self.cleanSuggestedTitle(rawTitle),
+                  let target = conversations.first(where: { $0.id == conversation }) else { return }
+            if let expectedTitle, target.title != expectedTitle { return }
+            if selection == conversation, let expectedTitle,
+               let currentTitle = selectedConversation?.title, currentTitle != expectedTitle { return }
+            await applyRename(target, to: cleaned)
         }
     }
 

@@ -37,8 +37,8 @@ export const DEFAULT_INTEGRATION_CONFIG: IntegrationConfig = {
   asrPreference: 'auto',
   showVoiceTranscripts: true,
   voiceSessionMaxDurationMs: 20 * 60 * 1000,
-  voiceContextRecentTurnLimit: 6,
-  voiceContextSummaryLimitChars: 1200,
+  voiceContextRecentTurnLimit: 4,
+  voiceContextSummaryLimitChars: 600,
   interruptCancelsAgent: false
 }
 

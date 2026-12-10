@@ -688,10 +688,15 @@ public struct BrazierClient: Sendable {
         public var tools: [String]
         public var memory: Bool
         public var toolChoice: String?
-        public init(tools: [String] = [], memory: Bool = false, toolChoice: String? = nil) {
+        public var enableReasoning: Bool?
+        public var maxTokens: Int?
+        public init(tools: [String] = [], memory: Bool = false, toolChoice: String? = nil,
+                    enableReasoning: Bool? = nil, maxTokens: Int? = nil) {
             self.tools = tools
             self.memory = memory
             self.toolChoice = toolChoice
+            self.enableReasoning = enableReasoning
+            self.maxTokens = maxTokens
         }
     }
 
@@ -725,6 +730,12 @@ public struct BrazierClient: Sendable {
                         fields["tool_choice"] = .string(choice)
                     } else if !options.tools.isEmpty || options.memory {
                         fields["tool_choice"] = .string("auto")
+                    }
+                    if let enableReasoning = options.enableReasoning {
+                        fields["enable_reasoning"] = .bool(enableReasoning)
+                    }
+                    if let maxTokens = options.maxTokens {
+                        fields["max_tokens"] = .number(Double(maxTokens))
                     }
                     let body: JSONValue = .object(fields)
                     let request = try urlRequest("/v1/chat/completions", method: "POST", body: body, headers: headers)

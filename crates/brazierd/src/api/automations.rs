@@ -74,6 +74,10 @@ pub(super) fn routes() -> Router<AppState> {
             post(mark_agent_messages_read),
         )
         .route(
+            "/api/v1/automations/agents/{agent_id}/turn",
+            get(agent_turn),
+        )
+        .route(
             "/api/v1/automations/goals/{goal_id}",
             patch(update_goal).delete(delete_goal),
         )
@@ -225,6 +229,7 @@ async fn overview(
         activity,
         usage_today,
         unread_counts,
+        default_dream_prompt: brazier_protocol::automations::DEFAULT_DREAM_PROMPT.to_owned(),
     }))
 }
 
@@ -760,7 +765,9 @@ async fn stream_agent_message(
     let (tx, rx) = tokio::sync::mpsc::channel::<worker::ZotChatStreamEvent>(64);
     let user_id = auth.user_id.clone();
     let model = body.model.clone();
+    let turn_guard = state.automations.begin_zot_chat_turn(&user_id, &agent_id);
     tokio::spawn(async move {
+        let _turn_guard = turn_guard;
         if let Err(err) = worker::send_zot_chat_message(
             &state,
             &user_id,
@@ -812,4 +819,38 @@ async fn clear_agent_messages(
         .await
         .map_err(map_store_error)?;
     Ok(Json(json!({ "deleted": deleted })))
+}
+
+/// Whether the host is still working on a chat reply for this Zot agent.
+/// With `wait`, holds the request until the turn finishes or the timeout elapses.
+async fn agent_turn(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(agent_id): Path<String>,
+    Query(query): Query<TurnQuery>,
+) -> Json<Value> {
+    if state
+        .db
+        .get_persistent_agent(&auth.user_id, &agent_id)
+        .await
+        .is_err()
+    {
+        return Json(json!({ "active": false }));
+    }
+    let active = match query.wait {
+        Some(seconds) => {
+            state
+                .automations
+                .wait_zot_chat_turn(
+                    &auth.user_id,
+                    &agent_id,
+                    Duration::from_secs(seconds.min(MAX_WAIT_SECS)),
+                )
+                .await
+        }
+        None => state
+            .automations
+            .zot_chat_turn_active(&auth.user_id, &agent_id),
+    };
+    Json(json!({ "active": active }))
 }

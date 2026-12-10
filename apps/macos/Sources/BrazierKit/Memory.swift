@@ -122,29 +122,26 @@ public enum MemoryDream {
     public static let defaultPrompt = """
     You are consolidating the user's long-term memory. Below are TODAY's date, the
     current saved memories with their created/updated dates, and recent conversation
-    summaries. Produce a single JSON object with exactly these fields:
-    {
-      "new_memories": [{"text": "sentence", "tags": ["tag"]}],
-      "updates": [{"id": "existing-id", "text": "rewritten sentence"}],
-      "deletes": ["existing-id"]
-    }
+    summaries and agent outcomes. Return a single JSON object with exactly three
+    arrays:
+    - "new_memories": objects with "text" (one specific, self-contained fact) and optional "tags" (short labels)
+    - "updates": objects with "id" (from CURRENT MEMORIES) and "text" (rewritten fact)
+    - "deletes": ids (from CURRENT MEMORIES) to remove
 
     Rules:
     - Keep the store small and high-signal. Merge overlapping memories into one,
-      delete duplicates and facts the conversations contradict, and add anything new
-      the summaries reveal that is not already covered.
+      delete duplicates and facts contradicted by recent conversations or agent
+      outcomes, and add durable facts not already covered.
     - Use TODAY and the [created]/[updated] dates on each memory to judge freshness:
-      update memories the conversations have superseded, and drop memories that are
-      clearly outdated or contradicted. Pinned memories are exempt from pruning.
-    - When adding a time-sensitive memory, say when it applies (for example
-      "As of June 2026, ..." or a specific date).
+      update memories that have been superseded, and drop memories that are clearly
+      outdated or contradicted. Pinned memories are exempt from pruning.
+    - When adding a time-sensitive memory, state when it applies using TODAY's date
+      or the specific date from the input.
     - Do not invent facts that are not supported by the input.
     - Do not touch memories marked [pinned].
     - Every id in "updates" and "deletes" must appear in the CURRENT MEMORIES list.
-    - Each new memory is one specific, self-contained sentence.
-    - If the conversations reveal nothing new and the store is already accurate,
-      reply with exactly {"nop": true} instead of the object above.
-    - Return ONLY the JSON object, with no surrounding text or markdown.
+    - If nothing needs to change, return {"new_memories": [], "updates": [], "deletes": []}.
+    - Return ONLY the JSON object, with no surrounding text, thinking, or markdown.
     """
 
     /// Short day for a SQLite or ISO timestamp: `YYYY-MM-DD`, or `unknown`.
@@ -168,7 +165,7 @@ public enum MemoryDream {
     }
 
     /// Render recalled memories into the system message a chat turn starts with.
-    public static func buildContext(memories: [Memory], budgetChars: Int, now: Date = .now) -> String? {
+    public static func buildContext(memories: [Memory], budgetChars: Int, now: Date = .now, canUpdate: Bool = true) -> String? {
         guard !memories.isEmpty, budgetChars > 0 else { return nil }
         let today = formatDay(now)
         var lines: [String] = []
@@ -180,9 +177,12 @@ public enum MemoryDream {
             used += line.count + 1
         }
         guard !lines.isEmpty else { return nil }
+        let guidance = canUpdate
+            ? "Use them when they are relevant, and update them when the user corrects one."
+            : "Use them when they are relevant."
         return ([
             "The user has a long-term memory of the following facts, drawn from past conversations (today is \(today)).",
-            "Use them when they are relevant, and update them when the user corrects one."
+            guidance
         ] + lines).joined(separator: "\n")
     }
 
@@ -199,15 +199,82 @@ public enum MemoryDream {
         return "TODAY: \(today)\n\nCURRENT MEMORIES:\n\(memoryLines)\n\nRECENT CONVERSATIONS:\n\(conversationLines)"
     }
 
+    /// Remove `<think>...</think>`, `<thought>...</thought>`, `<|thought|>...</|thought|>`
+    /// blocks, including any unclosed trailing think block.
+    public static func stripThinking(_ raw: String) -> String {
+        let patterns = [
+            #"(?is)<think>.*?</think>"#,
+            #"(?is)<thought>.*?</thought>"#,
+            #"(?is)<\|thought\|>.*?(?:</\|thought\|>|<\|\s*/thought\|>)"#,
+            #"(?is)<think>[\s\S]*$"#,
+            #"(?is)<thought>[\s\S]*$"#,
+            #"(?is)<\|thought\|>[\s\S]*$"#
+        ]
+        var cleaned = raw
+        for pattern in patterns {
+            cleaned = cleaned.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        }
+        return cleaned
+    }
+
     /// Pull the first balanced JSON object out of a model's reply.
     public static func extractProposal(from raw: String) -> JSONValue? {
-        guard let start = raw.firstIndex(of: "{"),
-              let end = raw.lastIndex(of: "}"),
-              end > start else { return nil }
-        let slice = String(raw[start...end])
-        guard let decoded = try? JSONDecoder().decode(JSONValue.self, from: Data(slice.utf8)),
-              case .object = decoded else { return nil }
-        return decoded
+        let cleaned = stripThinking(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        if let start = cleaned.firstIndex(of: "{"),
+           let end = cleaned.lastIndex(of: "}"),
+           end > start {
+            let slice = String(cleaned[start...end])
+            if let decoded = try? JSONDecoder().decode(JSONValue.self, from: Data(slice.utf8)),
+               case .object = decoded {
+                return decoded
+            }
+        }
+        for candidate in balancedJSONObjects(in: cleaned) {
+            if let decoded = try? JSONDecoder().decode(JSONValue.self, from: Data(candidate.utf8)),
+               case .object = decoded {
+                return decoded
+            }
+        }
+        return nil
+    }
+
+    /// Scan balanced `{...}` JSON object slices while respecting string literals and escapes.
+    static func balancedJSONObjects(in text: String) -> [String] {
+        var results: [String] = []
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var objectStart: String.Index?
+
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else {
+                if ch == "\"" {
+                    inString = true
+                } else if ch == "{" {
+                    if depth == 0 { objectStart = index }
+                    depth += 1
+                } else if ch == "}", depth > 0 {
+                    depth -= 1
+                    if depth == 0, let start = objectStart {
+                        results.append(String(text[start...index]))
+                        objectStart = nil
+                    }
+                }
+            }
+            index = text.index(after: index)
+        }
+        return results
     }
 
     /// Validate a parsed proposal against the current store, dropping anything
@@ -368,7 +435,8 @@ extension BrazierClient {
         let user = Message(parent: system.id, role: "user",
                            content: .string(MemoryDream.renderInput(memories: memories, conversations: conversations, now: now)))
         var responseText = ""
-        for try await event in chat([system, user], model: model, turn: nil, options: ChatOptions(toolChoice: "none")) {
+        for try await event in chat([system, user], model: model, turn: nil,
+                                    options: ChatOptions(toolChoice: "none", enableReasoning: false)) {
             switch event {
             case .text(let token): responseText += token
             case .status(let message, let phase): onStatus?(MemoryDream.statusForLoad(phase: phase, message: message))

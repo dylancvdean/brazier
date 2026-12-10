@@ -65,6 +65,7 @@ public struct AutomationSettings: Codable, Equatable, Sendable {
     public var dream_source_cursor_ms: Int64
     public var dream_last_attempt_ms: Int64?
     public var dream_last_success_ms: Int64?
+    public var notify_webhook_url: String?
 
     public var isStopped: Bool { stopped_at != nil }
 
@@ -75,7 +76,7 @@ public struct AutomationSettings: Codable, Equatable, Sendable {
         case max_cpu_load_percent, model_selection_policy, fallback_model
         case max_concurrent_runs, max_run_seconds, max_daily_runs, max_daily_tokens
         case onboarding_completed, memory_revision, dream_source_cursor_ms
-        case dream_last_attempt_ms, dream_last_success_ms
+        case dream_last_attempt_ms, dream_last_success_ms, notify_webhook_url
     }
 
     public init(from decoder: Decoder) throws {
@@ -105,6 +106,7 @@ public struct AutomationSettings: Codable, Equatable, Sendable {
         dream_source_cursor_ms = try c.decode(Int64.self, forKey: .dream_source_cursor_ms)
         dream_last_attempt_ms = try c.decodeIfPresent(Int64.self, forKey: .dream_last_attempt_ms)
         dream_last_success_ms = try c.decodeIfPresent(Int64.self, forKey: .dream_last_success_ms)
+        notify_webhook_url = try c.decodeIfPresent(String.self, forKey: .notify_webhook_url)
     }
 }
 
@@ -301,6 +303,7 @@ public struct AutomationsOverview: Decodable, Sendable {
     public let activity: [AutomationActivity]
     public let usage_today: AutomationUsageToday
     public let unread_counts: [String: Int]?
+    public let default_dream_prompt: String?
 }
 
 extension BrazierClient {

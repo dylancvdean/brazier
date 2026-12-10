@@ -7,6 +7,7 @@ const paired = { agentShown: false, onDevice: false, hasHost: true };
 test('back from a secondary screen returns to the screen that opened it', () => {
   assert.deepEqual(backStep({ ...paired, view: 'settings' }), { view: 'chat' });
   assert.deepEqual(backStep({ ...paired, view: 'generate' }), { view: 'chat' });
+  assert.deepEqual(backStep({ ...paired, view: 'zots' }), { view: 'chat' });
   assert.deepEqual(backStep({ ...paired, view: 'models' }), { view: 'settings' });
   assert.deepEqual(backStep({ ...paired, view: 'licenses', onDevice: true }), { view: 'settings' });
   assert.deepEqual(backStep({ ...paired, view: 'memory' }), { view: 'settings' });

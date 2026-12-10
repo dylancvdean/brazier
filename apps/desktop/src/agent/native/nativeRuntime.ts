@@ -25,6 +25,7 @@ import {
 import { accumulate, describeSummary, emptySummary } from '../core/runSummary'
 import {
   buildSubagentMetadata,
+  buildSubagentSystemPrompt,
   childEnabledTools,
   collectSpawnPrompts,
   isSubagentSession,
@@ -1803,7 +1804,7 @@ export class NativeAgentRuntime implements AgentRuntime {
         childSession = (await this.createSession({
           sessionId: childRecord.id,
           model: { id: modelId, name: modelId, contextWindow },
-          systemPrompt: promptPayload.system_prompt,
+          systemPrompt: buildSubagentSystemPrompt(promptPayload.system_prompt),
           tools: options.childTools,
           messages: [],
           capabilities: options.capabilities,

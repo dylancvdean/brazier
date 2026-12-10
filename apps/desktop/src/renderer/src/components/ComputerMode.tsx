@@ -829,7 +829,12 @@ export function ComputerMode(props: Props): React.JSX.Element {
           repairBudget.count += 1
           await appendComputerStep(active.id, {
             role: 'user',
-            content: `Your tool call could not be parsed (${computerActionLabel(parseError)}). Emit valid JSON arguments for a single computer_use action.`
+            content:
+              adapter.dialect === 'ui-tars'
+                ? `Your action could not be parsed (${computerActionLabel(parseError)}). Reply with \`Thought: ...\` on the first line and a valid \`Action: ...\` call on the second line.`
+                : adapter.dialect === 'openai-tools'
+                  ? `Your tool call could not be parsed (${computerActionLabel(parseError)}). Call \`computer_use\` with valid JSON arguments for a single action.`
+                  : `Your tool call could not be parsed (${computerActionLabel(parseError)}). Emit a single \`<tool_call>{"name":"computer_use","arguments":{"action":"..."}}</tool_call>\` with valid JSON arguments.`
           })
           continue
         }

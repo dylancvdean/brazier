@@ -43,8 +43,8 @@ pub fn definitions() -> Vec<Value> {
                     remembered across future conversations. Use for information the user states \
                     about themselves or asks you to remember; do not use for one-off trivia of the \
                     current conversation. Prefer a specific, self-contained sentence. When the fact \
-                    is time-sensitive, include the date or time frame it applies to (for example \
-                    \"As of June 2026, ...\") so dreaming can judge how fresh it is later.",
+                    is time-sensitive, include the specific date or time frame it applies to so \
+                    dreaming can judge how fresh it is later.",
                 "parameters": {
                     "type": "object",
                     "properties": {

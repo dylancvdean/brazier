@@ -26,10 +26,12 @@ const blank = (modality: Modality): GenerateForm => ({
 // Polls, a second apart, of a host that has gone idle before a request still open is given up for the host's history.
 const ORPHAN_POLLS = 15;
 
-export function Generate({ generator: api, hostName, visible, onClose, onUnauthorized, onOpenModels }: {
+export function Generate({ generator: api, hostName, visible, onClose, onUnauthorized, onOpenModels, onBackgroundComplete }: {
   generator: Generator; hostName: string; visible: boolean; onClose: () => void; onUnauthorized: (error: unknown) => void;
   /** On this device: where image models are added. */
   onOpenModels?: () => void;
+  /** Fires when a generation finishes in foreground while another tab is visible. */
+  onBackgroundComplete?: (notice: { title: string; body: string }) => void;
 }) {
   const styles = useStyles();
   const palette = useTheme();
@@ -50,6 +52,15 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   const [photos, setPhotos] = useState<Partial<Record<FrameSlot, { uri: string; sha256: string }>>>({});
   const [uploading, setUploading] = useState<FrameSlot | null>(null);
   const alive = useRef(true);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const notifyBackgroundDone = (entry: HistoryEntry) => {
+    if (!visibleRef.current && AppState.currentState === 'active') {
+      const labelText = entry.modality === 'video' ? 'Video ready' : 'Image ready';
+      const detail = entry.prompt.replace(/\s+/g, ' ').trim().slice(0, 100);
+      onBackgroundComplete?.({ title: labelText, body: detail || 'Your image or video is ready.' });
+    }
+  };
   // When a host job this screen is still owed the result of was started.
   const awaited = useRef<{ started: number; known: Set<string>; checked?: boolean } | null>(null);
   const [resumed, setResumed] = useState(0);
@@ -125,7 +136,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       const since = awaited.current;
       const made = since === null ? undefined : saved.find(({ id, createdAt }) =>
         !since.known.has(id) && Date.parse(createdAt) >= since.started);
-      if (made) { awaited.current = null; setError(''); setShown(made); return; }
+      if (made) { awaited.current = null; setError(''); setShown(made); notifyBackgroundDone(made); return; }
       if (since === null) return;
       // Nothing new, and the host is no longer working: the job failed or was stopped there.
       void api.active().then((found) => {
@@ -152,7 +163,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
   useEffect(() => {
     const listener = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
-        cancelCompletionNotice();
+        cancelCompletionNotice('generate:active');
         // A request open when the app was suspended can stay silent for good. If the host is no longer
         // working, stop waiting for it and read the result from the host's history.
         if (waiting.current && api.watch) {
@@ -161,7 +172,13 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
         }
         setResumed((count) => count + 1);
       } else if (state === 'background' && busyNow.current && api.watch) {
-        noticeWhenDone(api.watch, 'Generation finished', 'Your image or video is ready.');
+        noticeWhenDone(
+          'generate:active',
+          api.watch,
+          'Generation finished',
+          'Your image or video is ready.',
+          { screen: 'generate', targetId: 'active' },
+        );
       }
     });
     return () => listener.remove();
@@ -243,6 +260,7 @@ export function Generate({ generator: api, hostName, visible, onClose, onUnautho
       if (!alive.current) return;
       if (saved) setHistory(saved);
       setShown(entry);
+      notifyBackgroundDone(entry);
     } catch (cause) {
       if (!alive.current || waiting.current !== job) return;
       if (isCancellation(cause)) setError('Generation stopped.');

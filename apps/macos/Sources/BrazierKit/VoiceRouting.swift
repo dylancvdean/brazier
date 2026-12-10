@@ -41,12 +41,31 @@ public enum VoiceRouting: String, CaseIterable, Identifiable, Sendable {
         value.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" }
     }
 
-    public static func prompt(persona: String, summary: String?, messages: [Message]) -> String {
-        let prefix = persona.isEmpty ? "You are a helpful assistant." : persona
-        let rules = "Keep spoken replies brief. Do not invent tool results, file contents, or task progress. Stop speaking when interrupted."
-        let recent = messages.filter { ($0.status == nil || $0.status == "final") && ["user", "assistant"].contains($0.role) }
-            .suffix(4).map { "\($0.role): \($0.content.text.prefix(300))" }.joined(separator: "\n")
-        return [prefix, rules, summary.map { String($0.prefix(900)) } ?? "", recent]
-            .filter { !$0.isEmpty }.joined(separator: "\n\n")
+    public static func prompt(
+        persona: String,
+        summary: String?,
+        messages: [Message],
+        routesToBackground: Bool = false
+    ) -> String {
+        let trimmedPersona = persona.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = trimmedPersona.isEmpty ? "You are a helpful assistant." : trimmedPersona
+        let rules = routesToBackground
+            ? "Keep spoken replies brief and natural. When a request needs tools, files, or lookup, say briefly that you are checking rather than inventing tool results, file contents, or task progress. Never claim you saw background work or results you were not given. Stop speaking when interrupted."
+            : "Keep spoken replies brief and natural. Do not invent tool results, file contents, or task progress. Stop speaking when interrupted."
+        let trimmedSummary = summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let boundedSummary = trimmedSummary.isEmpty ? "" : String(trimmedSummary.prefix(600))
+        let recent = messages
+            .filter { ($0.status == nil || $0.status == "final") && ["user", "assistant"].contains($0.role) }
+            .suffix(4)
+            .compactMap { message -> String? in
+                let text = message.content.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return nil }
+                let speaker = message.role == "user" ? "User" : "You"
+                return "\(speaker): \(text.prefix(200))"
+            }
+            .joined(separator: "\n")
+        return [prefix, rules, boundedSummary, recent]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
     }
 }

@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 @testable import BrazierKit
+@testable import BrazierMac
 
 final class DreamingTests: XCTestCase {
     private func client() -> BrazierClient {
@@ -116,6 +117,89 @@ final class DreamingTests: XCTestCase {
         XCTAssertEqual(MemoryDream.statusForLoad(phase: "loading", message: "Loading model…"), "Dreaming: Loading model…")
     }
 
+    func testBuildContextRespectsCanUpdateFlag() throws {
+        let items = [memory("1", "User prefers Rust.")]
+        let writable = try XCTUnwrap(MemoryDream.buildContext(memories: items, budgetChars: 1000, canUpdate: true))
+        XCTAssertTrue(writable.contains("and update them when the user corrects one."))
+
+        let readOnly = try XCTUnwrap(MemoryDream.buildContext(memories: items, budgetChars: 1000, canUpdate: false))
+        XCTAssertTrue(readOnly.contains("Use them when they are relevant."))
+        XCTAssertFalse(readOnly.contains("update them when the user corrects one"))
+    }
+
+    func testDefaultPromptAvoidsStaleDateAndDummyPlaceholders() {
+        let prompt = MemoryDream.defaultPrompt
+        XCTAssertFalse(prompt.contains("June 2026"))
+        XCTAssertFalse(prompt.contains("existing-id"))
+        XCTAssertFalse(prompt.contains("\"sentence\""))
+        XCTAssertFalse(prompt.contains("\"tag\""))
+        XCTAssertTrue(prompt.contains("agent outcomes"))
+        XCTAssertTrue(prompt.contains(#"{"new_memories": [], "updates": [], "deletes": []}"#))
+    }
+
+    func testExtractProposalStripsThinkingBlocksIncludingUnclosedTrailingTags() throws {
+        let withThink = """
+        <think>Let me consider {"fake": true} first.</think>
+        {"new_memories":[{"text":"User uses Swift.","tags":["lang"]}],"updates":[],"deletes":[]}
+        """
+        let extracted1 = try XCTUnwrap(MemoryDream.extractProposal(from: withThink))
+        XCTAssertEqual(extracted1["new_memories"]?.elements.first?["text"], .string("User uses Swift."))
+
+        let withThought = """
+        <thought>Checking dates {2026}</thought>
+        {"nop": true}
+        <|thought|>unclosed trailing reasoning {"ignored": 1}
+        """
+        let extracted2 = try XCTUnwrap(MemoryDream.extractProposal(from: withThought))
+        XCTAssertEqual(extracted2["nop"], .bool(true))
+
+        let withPipeThought = """
+        <|thought|>Internal plan {"x": 1}</|thought|>
+        {"new_memories":[],"updates":[],"deletes":["old1"]}
+        """
+        let extracted3 = try XCTUnwrap(MemoryDream.extractProposal(from: withPipeThought))
+        XCTAssertEqual(extracted3["deletes"], .array([.string("old1")]))
+
+        XCTAssertNil(MemoryDream.extractProposal(from: "<think>unclosed reasoning only {\"new_memories\":[]}"))
+    }
+
+    func testChatOptionsSerializesEnableReasoningAndMaxTokens() async throws {
+        MockDaemon.reset([
+            "POST /v1/chat/completions": .init(body: sseStream(text: "Short Title"), contentType: "text/event-stream")
+        ])
+        let msg = Message(parent: nil, role: "user", content: .string("Hello"))
+        var collected = ""
+        for try await event in client().chat(
+            [msg],
+            model: "model-a",
+            turn: nil,
+            options: .init(toolChoice: "none", enableReasoning: false, maxTokens: 32)
+        ) {
+            if case .text(let token) = event { collected += token }
+        }
+        XCTAssertEqual(collected, "Short Title")
+        let req = try XCTUnwrap(MockDaemon.requests.first { $0.url?.path == "/v1/chat/completions" })
+        let body = try XCTUnwrap(MockDaemon.body(req))
+        XCTAssertEqual(body["tool_choice"], .string("none"))
+        XCTAssertEqual(body["enable_reasoning"], .bool(false))
+        XCTAssertEqual(body["max_tokens"], .number(32))
+    }
+
+    @MainActor
+    func testCleanSuggestedTitleStripsThinkingLabelsMarkdownAndCapsLength() {
+        XCTAssertEqual(
+            AppStore.cleanSuggestedTitle("<think>Let me think of a title.</think>\n**Title:** `Swift Concurrency Debugging`.\nExtra explanation line that exceeds 120 characters " + String(repeating: "x", count: 140)),
+            "Swift Concurrency Debugging"
+        )
+        XCTAssertEqual(
+            AppStore.cleanSuggestedTitle("<|thought|>reasoning</|thought|>\n\"Weekly Grocery Plan.\"<think>unclosed"),
+            "Weekly Grocery Plan"
+        )
+        let longLine = String(repeating: "a", count: 130)
+        XCTAssertEqual(AppStore.cleanSuggestedTitle(longLine)?.count, 72)
+        XCTAssertNil(AppStore.cleanSuggestedTitle("<think>only thinking"))
+    }
+
     func testDreamAppliesProposalEndToEndAndUsesCustomPrompt() async throws {
         let proposal = #"{"new_memories":[{"text":"User prefers tea.","tags":["drinks"]}],"updates":[{"id":"1","text":"User likes dark mode and tea."}],"deletes":["2","pinned"]}"#
         MockDaemon.reset([
@@ -142,6 +226,7 @@ final class DreamingTests: XCTestCase {
         let completionRequest = try XCTUnwrap(MockDaemon.requests.first { $0.url?.path == "/v1/chat/completions" })
         let completionBody = try XCTUnwrap(MockDaemon.body(completionRequest))
         XCTAssertEqual(completionBody["tool_choice"], .string("none"))
+        XCTAssertEqual(completionBody["enable_reasoning"], .bool(false))
         XCTAssertEqual(completionBody["messages"]?.elements.first?["content"], .string("Custom dream prompt."))
 
         let createRequest = try XCTUnwrap(MockDaemon.requests.first { $0.httpMethod == "POST" && $0.url?.path == "/api/v1/memories" })

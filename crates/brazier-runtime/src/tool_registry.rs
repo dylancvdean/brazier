@@ -217,14 +217,57 @@ pub fn can_execute(ctx: &ToolContext<'_>, name: &str) -> bool {
         || (ctx.memory.is_some() && memory_tools::is_memory_tool(&logical))
 }
 
+const THINK_TAG_PAIRS: &[(&str, &[&str])] = &[
+    ("<think>", &["</think>"]),
+    ("<thought>", &["</thought>"]),
+    ("<|thought|>", &["<|/thought|>", "</|thought|>"]),
+];
+
+/// Strip inline reasoning blocks (`<think>...</think>`, `<thought>...</thought>`,
+/// `<|thought|>...</|thought|>` / `<|/thought|>`) from model output, including
+/// an unclosed trailing reasoning block when generation stopped mid-thought.
+pub fn strip_think_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next = THINK_TAG_PAIRS
+            .iter()
+            .filter_map(|&(open, closes)| lower.find(open).map(|idx| (idx, open.len(), closes)))
+            .min_by_key(|&(idx, _, _)| idx);
+        let Some((start, open_len, closes)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + open_len..];
+        let after_open_lower = &lower[start + open_len..];
+        let close = closes
+            .iter()
+            .filter_map(|&c| after_open_lower.find(c).map(|idx| (idx, c.len())))
+            .min_by_key(|&(idx, _)| idx);
+        match close {
+            Some((close_idx, close_len)) => {
+                rest = &after_open[close_idx + close_len..];
+            }
+            None => {
+                // Unclosed trailing reasoning block: drop the remainder.
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Parse a tool-call arguments payload into JSON.
 ///
-/// Models wrap objects in Markdown fences, append commentary, double-encode a
-/// JSON string, or send a one-element array. Repairing that here keeps the
-/// executor from treating the call as `null` and then failing for a missing
-/// required field.
+/// Models wrap objects in Markdown fences, prepend `<think>` blocks, append
+/// commentary, double-encode a JSON string, or send a one-element array.
+/// Repairing that here keeps the executor from treating the call as `null` and
+/// then failing for a missing required field.
 pub fn parse_json_arguments(arguments: &str) -> anyhow::Result<Value> {
-    let trimmed = arguments.trim();
+    let stripped = strip_think_tags(arguments);
+    let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return Ok(json!({}));
     }
@@ -718,6 +761,35 @@ mod context_tests {
     }
 
     #[test]
+    fn strip_think_tags_removes_closed_and_unclosed_reasoning_blocks() {
+        assert_eq!(
+            strip_think_tags("<think>{\"wrong\":1}</think>\n{\"right\":2}").trim(),
+            "{\"right\":2}"
+        );
+        assert_eq!(
+            strip_think_tags("<thought>plan {brace}</thought> answer <THINK>extra</THINK>"),
+            " answer "
+        );
+        assert_eq!(
+            strip_think_tags("<|thought|>draft</|thought|>{\"ok\":true}"),
+            "{\"ok\":true}"
+        );
+        assert_eq!(
+            strip_think_tags("<|thought|>draft<|/thought|>{\"ok\":true}"),
+            "{\"ok\":true}"
+        );
+        assert_eq!(
+            strip_think_tags("prefix <think>truncated mid-sentence {\"a\":1}"),
+            "prefix "
+        );
+        assert_eq!(
+            parse_json_arguments("<think>{\"wrong\":true}</think>\n```json\n{\"ok\":true}\n```")
+                .unwrap(),
+            json!({ "ok": true })
+        );
+    }
+
+    #[test]
     fn conversation_documents_collect_supported_formats_only() {
         let request = request_with(serde_json::json!([
             { "type": "text", "text": "summarize" },
@@ -830,6 +902,7 @@ mod tests {
             llama_slot: None,
             brazier_mode: None,
             brazier_memory: None,
+            skip_profile_system_prompt: false,
         };
         assert!(merge_definitions(dir.path(), &request, false).is_none());
     }
@@ -909,6 +982,7 @@ mod tests {
             llama_slot: None,
             brazier_mode: None,
             brazier_memory: None,
+            skip_profile_system_prompt: false,
         };
         let merged = merge_definitions(dir.path(), &request, false).unwrap();
         let names: Vec<_> = merged
@@ -941,6 +1015,7 @@ mod tests {
             llama_slot: None,
             brazier_mode: None,
             brazier_memory: None,
+            skip_profile_system_prompt: false,
         };
         let merged = merge_definitions(dir.path(), &request, false).unwrap();
         let names: Vec<_> = merged
@@ -995,6 +1070,7 @@ mod tests {
             llama_slot: None,
             brazier_mode: None,
             brazier_memory: None,
+            skip_profile_system_prompt: false,
         };
         let merged = merge_definitions(dir.path(), &request, false).unwrap();
         let names: Vec<_> = merged

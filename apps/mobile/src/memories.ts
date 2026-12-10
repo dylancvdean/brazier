@@ -12,7 +12,12 @@ export type MemorySource = {
 const day = (value: string | undefined) => /^(\d{4}-\d{2}-\d{2})/.exec(value?.trim() ?? '')?.[1] ?? 'unknown';
 
 /** The system message a turn is prefixed with, worded as the desktop app words it; null when nothing fits. */
-export function memoryContext(memories: readonly Memory[], budgetChars: number, today: Date = new Date()): string | null {
+export function memoryContext(
+  memories: readonly Memory[],
+  budgetChars: number,
+  today: Date = new Date(),
+  canUpdate = true,
+): string | null {
   const lines: string[] = [];
   let used = 0;
   for (const memory of memories) {
@@ -22,9 +27,12 @@ export function memoryContext(memories: readonly Memory[], budgetChars: number, 
     used += line.length + 1;
   }
   if (!lines.length) return null;
+  const instruction = canUpdate
+    ? 'Use them when they are relevant, and update them when the user corrects one.'
+    : 'Use them when they are relevant.';
   return [
     `The user has a long-term memory of the following facts, drawn from past conversations (today is ${today.toISOString().slice(0, 10)}).`,
-    'Use them when they are relevant.',
+    instruction,
     ...lines,
   ].join('\n');
 }
@@ -33,7 +41,12 @@ export function memoryContext(memories: readonly Memory[], budgetChars: number, 
  * What the host remembers that a turn should see. Memory is an extra: a host that is older, unreachable or
  * refuses must not stop the chat, so every failure recalls nothing.
  */
-export async function recallMemories(source: MemorySource, prompt: string, today?: Date): Promise<string | null> {
+export async function recallMemories(
+  source: MemorySource,
+  prompt: string,
+  today?: Date,
+  canUpdate = true,
+): Promise<string | null> {
   try {
     // Each user has their own setting. Only a host before users refuses it to a phone without management
     // access, and there the host's defaults apply.
@@ -46,7 +59,7 @@ export async function recallMemories(source: MemorySource, prompt: string, today
     const matches = await source.memories(prompt.trim(), count);
     // The host matches the query as one substring, which a whole sentence rarely is.
     const recalled = matches.length ? matches : await source.memories(undefined, count);
-    return memoryContext(recalled.slice(0, count), preference.recall_chars, today);
+    return memoryContext(recalled.slice(0, count), preference.recall_chars, today, canUpdate);
   } catch {
     return null;
   }

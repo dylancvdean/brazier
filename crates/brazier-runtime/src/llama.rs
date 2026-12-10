@@ -654,10 +654,14 @@ pub fn translate_chat_request(
         .collect();
     // A model's own system prompt leads the conversation rather than replacing
     // whatever the caller sent, which may be a tool preamble it still needs.
-    if let Some(prompt) = profile
-        .and_then(|profile| profile.system_prompt.as_deref())
-        .map(str::trim)
-        .filter(|prompt| !prompt.is_empty())
+    // Internal utility calls (dreaming, goal review, approval review,
+    // compaction) opt out so a user-configured persona cannot corrupt strict
+    // JSON output contracts.
+    if !request.skip_profile_system_prompt
+        && let Some(prompt) = profile
+            .and_then(|profile| profile.system_prompt.as_deref())
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
     {
         messages.insert(
             0,
@@ -3204,6 +3208,7 @@ mod tests {
             llama_slot: None,
             brazier_mode: None,
             brazier_memory: None,
+            skip_profile_system_prompt: false,
         };
         let settings = RuntimeSettings::default();
         let body = translate_chat_request(&request, ChatContext::local(&settings, "local", false));
@@ -3252,7 +3257,47 @@ mod tests {
             llama_slot: None,
             brazier_mode: None,
             brazier_memory: None,
+            skip_profile_system_prompt: false,
         }
+    }
+
+    #[test]
+    fn skip_profile_system_prompt_omits_profile_prompt() {
+        let settings = RuntimeSettings::default();
+        let profile = TextProfile {
+            system_prompt: Some("Always talk like a pirate.".to_owned()),
+            ..TextProfile::default()
+        };
+        let mut request = plain_request();
+        request.messages.insert(
+            0,
+            OpenAiMessage {
+                role: "system".into(),
+                content: json!("Return ONLY valid JSON."),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+        );
+        let ctx = ChatContext {
+            settings: &settings,
+            profile: Some(&profile),
+            dialect: SamplerDialect::LlamaCpp,
+            model_alias: "local",
+            stream: false,
+            harmony: false,
+        };
+
+        let normal = translate_chat_request(&request, ctx);
+        let normal_system = normal["messages"][0]["content"].as_str().unwrap();
+        assert!(normal_system.contains("Always talk like a pirate."));
+        assert!(normal_system.contains("Return ONLY valid JSON."));
+
+        request.skip_profile_system_prompt = true;
+        let skipped = translate_chat_request(&request, ctx);
+        let skipped_system = skipped["messages"][0]["content"].as_str().unwrap();
+        assert!(!skipped_system.contains("Always talk like a pirate."));
+        assert_eq!(skipped_system, "Return ONLY valid JSON.");
     }
 
     /// A model's own sampling settings stand in for the global ones, and the
@@ -3500,6 +3545,7 @@ mod tests {
             llama_slot: None,
             brazier_mode: None,
             brazier_memory: None,
+            skip_profile_system_prompt: false,
         };
         let body = translate_chat_request(
             &request,
@@ -4118,6 +4164,7 @@ llama_kv_cache_init:   ROCm_Host KV buffer size = 2048.00 MiB
             llama_slot: None,
             brazier_mode: None,
             brazier_memory: None,
+            skip_profile_system_prompt: false,
         };
         let settings = RuntimeSettings {
             drop_reasoning_between_turns: true,
@@ -4181,6 +4228,7 @@ llama_kv_cache_init:   ROCm_Host KV buffer size = 2048.00 MiB
             llama_slot: None,
             brazier_mode: None,
             brazier_memory: None,
+            skip_profile_system_prompt: false,
         };
         let settings = RuntimeSettings {
             drop_reasoning_between_turns: true,

@@ -429,14 +429,37 @@ private struct ComputerWorkspaceContent: View {
         let chosen = session.model_id ?? effectiveModel
         let useFara = chosen.lowercased().contains("fara")
         let useTools = !useFara && store.models.first { $0.id == chosen }?.capabilities?.tools != false
+        var sessionMemories = session.memories
         var repairCount = 0
         var repairMessage: JSONValue?
+        var lastAction: JSONValue?
+        var lastScreenChanged: Bool?
+        var unchangedRepeatCount = 0
+
         for _ in 0..<24 {
             try Task.checkCancellation()
             try await sync(session.id)
-            let instructions = ComputerModel.instructions(target: session.target, memories: session.memories,
+            for step in steps {
+                if step.action?["type"]?.string == "memorize",
+                   step.result?.status == "ok",
+                   let fact = step.action?["fact"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !fact.isEmpty,
+                   !sessionMemories.contains(fact) {
+                    sessionMemories.append(fact)
+                }
+            }
+            let instructions = ComputerModel.instructions(target: session.target, memories: sessionMemories,
                                                           fara: useFara, useTools: useTools)
-            var history = ComputerHistory.messages(steps, system: instructions, screenshotLimit: screenshotLimit)
+            let loopWarning: String? = unchangedRepeatCount >= 2
+                ? "You repeated the same \(lastAction?["type"]?.string ?? "action") \(unchangedRepeatCount) times with no visible screen change. Try different coordinates, another action, or ask_user if blocked."
+                : nil
+            var history = ComputerHistory.messages(
+                steps,
+                system: instructions,
+                screenshotLimit: screenshotLimit,
+                screenChanged: lastScreenChanged,
+                loopWarning: loopWarning
+            )
             if let repairMessage { history.append(repairMessage) }
             var answer = ""
             var reasoning = ""
@@ -468,17 +491,23 @@ private struct ComputerWorkspaceContent: View {
                 try await client.appendComputerStep(session.id, role: "assistant", content: answer, thought: reasoning)
             }
             if actions.isEmpty {
-                if ComputerActionArguments.shouldRepairMissingAction(hasToolCalls: !calls.isEmpty,
-                    expectsJSONAction: !useTools && !useFara, reply: answer) {
+                if ComputerActionArguments.shouldRepairMissingAction(
+                    hasToolCalls: !calls.isEmpty,
+                    expectsJSONAction: !useTools && !useFara,
+                    expectsFaraXML: useFara,
+                    reply: answer
+                ) {
                     guard repairCount < 2 else {
                         throw BrazierError.response("The computer-use model did not produce a valid action. Try again or choose another model.")
                     }
                     repairCount += 1
-                    let format = useFara ? "Return one Fara XML tool call." :
-                        (useTools ? "Call computer_use with one action." : "Return one JSON action object.")
+                    let detail = invalidActionReason(calls: calls, answer: answer, target: session.target,
+                                                     useFara: useFara, useTools: useTools)
+                    let format = useFara ? "Return one valid Fara XML <tool_call>." :
+                        (useTools ? "Call computer_use with one valid action." : "Return one valid JSON action object.")
                     repairMessage = .object([
                         "role": .string("user"),
-                        "content": .string("Your computer action was invalid. \(format) Include every required field; clicks need numeric x and y coordinates.")
+                        "content": .string("Your computer action was invalid: \(detail) \(format)")
                     ])
                     continue
                 }
@@ -489,11 +518,67 @@ private struct ComputerWorkspaceContent: View {
             repairMessage = nil
             // Re-observe after each action; subsequent coordinates may refer to the previous frame.
             guard let action = actions.first else { return }
+            let previousScreenshot = steps.reversed().lazy.compactMap { $0.result?.screenshot_base64 }.first
             let result = try await client.executeComputerAction(session.id, action: action)
+            if result.status == "ok",
+               action["type"]?.string == "memorize",
+               let fact = action["fact"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !fact.isEmpty,
+               !sessionMemories.contains(fact) {
+                sessionMemories.append(fact)
+            }
+            let changed: Bool?
+            if let reported = result.screen_changed {
+                changed = reported
+            } else if let prev = previousScreenshot, let next = result.screenshot_base64 {
+                changed = (prev != next)
+            } else {
+                changed = nil
+            }
+            lastScreenChanged = changed
+            if action == lastAction && changed == false {
+                unchangedRepeatCount += 1
+            } else {
+                lastAction = action
+                unchangedRepeatCount = (changed == false) ? 1 : 0
+            }
             try await sync(session.id)
             if try apply(result, action: action) { return }
         }
         throw BrazierError.response("The session reached its action limit. Review the history before continuing.")
+    }
+
+    private func invalidActionReason(
+        calls: [Int: (name: String, arguments: String)],
+        answer: String,
+        target: ComputerTarget,
+        useFara: Bool,
+        useTools: Bool
+    ) -> String {
+        if !calls.isEmpty {
+            let sorted = calls.keys.sorted().compactMap { calls[$0] }
+            guard let call = sorted.first(where: { $0.name == "computer_use" }) else {
+                let names = sorted.map(\.name).filter { !$0.isEmpty }.joined(separator: ", ")
+                return names.isEmpty
+                    ? "Tool call name was missing; call \"computer_use\"."
+                    : "Unsupported tool \"\(names)\"; call \"computer_use\"."
+            }
+            guard let decoded = ComputerActionArguments.decode(call.arguments) else {
+                return "Tool arguments could not be parsed as valid JSON."
+            }
+            return ComputerActionArguments.validationError(for: decoded, target: target)
+                ?? "Tool arguments did not match the action schema."
+        }
+        if useFara {
+            return "Malformed or unrecognized Fara XML <tool_call>."
+        }
+        guard let decoded = ComputerActionArguments.decode(answer) else {
+            return useTools
+                ? "Response did not include a valid computer_use tool call or action JSON."
+                : "Response could not be parsed as a valid JSON action object."
+        }
+        return ComputerActionArguments.validationError(for: decoded, target: target)
+            ?? "Action JSON did not match the action schema."
     }
 
     private func apply(_ result: ComputerResult, action: JSONValue?) throws -> Bool {

@@ -80,7 +80,10 @@ export type AutomationSettings = {
   dream_source_cursor_ms: number
   dream_last_attempt_ms: number | null
   dream_last_success_ms: number | null
+  notify_webhook_url?: string | null
 }
+
+export type UpdateAutomationSettings = Partial<AutomationSettings>
 
 export type PersistentAgent = {
   id: string
@@ -248,6 +251,7 @@ export type AutomationsOverview = {
     active_runs: number
   }
   unread_counts?: Record<string, number>
+  default_dream_prompt?: string
 }
 
 export function fetchAutomationsOverview(): Promise<AutomationsOverview> {
@@ -255,7 +259,7 @@ export function fetchAutomationsOverview(): Promise<AutomationsOverview> {
 }
 
 export function updateAutomationSettings(
-  patch: Partial<AutomationSettings>
+  patch: UpdateAutomationSettings
 ): Promise<AutomationSettings> {
   return request('/api/v1/automations/settings', {
     method: 'PUT',

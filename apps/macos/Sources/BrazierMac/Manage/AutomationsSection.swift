@@ -46,6 +46,11 @@ struct AutomationsSection: View {
     // Dreaming prompt editor state
     @State private var dreamPromptDraft = MemoryDream.defaultPrompt
 
+    // Notification webhook draft state
+    @State private var notifyWebhookDraft = ""
+
+    private static let defaultWebTools: [String] = ["web_search", "fetch_url", "get_current_time", "calculator"]
+
     // New scheduled job state
     @State private var newJobName = ""
     @State private var newJobPrompt = ""
@@ -412,13 +417,14 @@ struct AutomationsSection: View {
                         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
                     HStack {
                         Button("Reset to Default") {
-                            dreamPromptDraft = MemoryDream.defaultPrompt
+                            dreamPromptDraft = defaultDreamPrompt(for: overview)
                             saveMemoryPref(pref) { $0.dream_prompt = nil }
                         }
                         Spacer()
                         Button("Save Prompt") {
                             let trimmed = dreamPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let custom = trimmed.isEmpty || trimmed == MemoryDream.defaultPrompt ? nil : trimmed
+                            let fallback = defaultDreamPrompt(for: overview)
+                            let custom = trimmed.isEmpty || trimmed == fallback ? nil : trimmed
                             saveMemoryPref(pref) { $0.dream_prompt = custom }
                         }.buttonStyle(.borderedProminent)
                     }
@@ -712,6 +718,31 @@ struct AutomationsSection: View {
             }
         }
 
+        Section("Notifications") {
+            TextField("Notification webhook URL", text: $notifyWebhookDraft,
+                      prompt: Text("https://ntfy.sh/my-brazier-zot"))
+                .textContentType(.URL)
+            Text("Optional. When set, unattended Zot updates notify this webhook (for example ntfy, Pushover, or a custom endpoint).")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                if s.notify_webhook_url?.isEmpty == false {
+                    Button("Clear") {
+                        notifyWebhookDraft = ""
+                        saveSettings(["notify_webhook_url": .null])
+                    }
+                    .controlSize(.small)
+                }
+                Spacer()
+                Button("Save Webhook") {
+                    let trimmed = notifyWebhookDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    saveSettings(["notify_webhook_url": trimmed.isEmpty ? .null : .string(trimmed)])
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(notifyWebhookDraft.trimmingCharacters(in: .whitespacesAndNewlines) == (s.notify_webhook_url ?? ""))
+            }
+        }
+
         Section("Recent Activity") {
             HStack {
                 Text("Background work recorded on \(overview.host_name).").font(.caption).foregroundStyle(.secondary)
@@ -827,7 +858,8 @@ struct AutomationsSection: View {
                         "is_primary": .bool(false),
                         "role_description": .string(newAgentRole),
                         "instructions": .string(newAgentInstructions),
-                        "use_shared_memory": .bool(newAgentSharedMemory)
+                        "use_shared_memory": .bool(newAgentSharedMemory),
+                        "allowed_tools": .array(Self.defaultWebTools.map(JSONValue.string))
                     ]
                     if !newAgentModel.isEmpty { body["model"] = .string(newAgentModel) }
                     creatingAgent = false
@@ -915,6 +947,11 @@ struct AutomationsSection: View {
 
     // MARK: - Helpers
 
+    private func defaultDreamPrompt(for overview: AutomationsOverview?) -> String {
+        let daemonDefault = overview?.default_dream_prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return daemonDefault?.isEmpty == false ? daemonDefault! : MemoryDream.defaultPrompt
+    }
+
     private func load() async {
         do {
             async let library = try? client.libraryModels()
@@ -922,7 +959,8 @@ struct AutomationsSection: View {
             overview = loaded
             models = await library ?? []
             let savedPrompt = loaded.memory_preference.dream_prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
-            dreamPromptDraft = savedPrompt?.isEmpty == false ? savedPrompt! : MemoryDream.defaultPrompt
+            dreamPromptDraft = savedPrompt?.isEmpty == false ? savedPrompt! : defaultDreamPrompt(for: loaded)
+            notifyWebhookDraft = loaded.settings.notify_webhook_url ?? ""
             store.memoryPreference = loaded.memory_preference
         } catch {
             activity.issue = error.localizedDescription

@@ -40,6 +40,9 @@ test('host ids are safe storage keys and preferences fall back to the system the
     { theme: 'system', disabledTools: ['web_search'], disabledLocalTools: ['fetch_url'] });
   assert.equal(parsePreferences('{"toolRounds":6}').toolRounds, 6);
   assert.equal(parsePreferences('{"toolRounds":0}').toolRounds, undefined);
+  assert.equal(parsePreferences('{"completionNotificationsEnabled":false}').completionNotificationsEnabled, false);
+  assert.equal(parsePreferences('{"completionNotificationsEnabled":true}').completionNotificationsEnabled, true);
+  assert.equal(parsePreferences('{"completionNotificationsEnabled":"no"}').completionNotificationsEnabled, undefined);
   assert.deepEqual(parsePreferences('not json'), { theme: 'system', disabledTools: [], disabledLocalTools: [] });
 });
 

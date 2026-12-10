@@ -91,6 +91,13 @@ describe('buildMemoryContext', () => {
     const context = buildMemoryContext([memory('1', 'User likes dark mode.')], 2000)
     expect(context).toContain('today is ')
     expect(context).toContain('(updated 2026-07-20)')
+    expect(context).toContain('and update them when the user corrects one')
+  })
+
+  it('omits update instructions when the model lacks tool support', () => {
+    const context = buildMemoryContext([memory('1', 'User likes dark mode.')], 2000, false)
+    expect(context).toContain('Use them when they are relevant.')
+    expect(context).not.toContain('update them when the user corrects one')
   })
 })
 
@@ -124,6 +131,31 @@ describe('dream proposal parsing', () => {
 
   it('returns null when no JSON is present', () => {
     expect(extractDreamProposal('no json here')).toBeNull()
+  })
+
+  it('strips think, thought, and <|thought|> blocks (including unclosed) before extracting JSON', () => {
+    expect(
+      extractDreamProposal(
+        '<think>consider {"new_memories":[{"text":"draft"}]}</think>\n{"new_memories":[],"updates":[],"deletes":[]}'
+      )
+    ).toEqual({ new_memories: [], updates: [], deletes: [] })
+
+    expect(
+      extractDreamProposal(
+        '<thought>reasoning {"fake":true}</thought>{"new_memories":[{"text":"Uses Vim."}]}'
+      )
+    ).toEqual({ new_memories: [{ text: 'Uses Vim.' }] })
+
+    expect(
+      extractDreamProposal(
+        '<|thought|>internal {"fake":true}</|thought|>{"deletes":["m1"]}'
+      )
+    ).toEqual({ deletes: ['m1'] })
+
+    expect(extractDreamProposal('<think>{"new_memories":[{"text":"unclosed"}]}')).toBeNull()
+    expect(
+      extractDreamProposal('{"new_memories":[]}<think>trailing unclosed thoughts')
+    ).toEqual({ new_memories: [] })
   })
 
   it('drops updates and deletes that target unknown or pinned memories', () => {
@@ -163,9 +195,45 @@ describe('dream pass', () => {
     daemon.memories = [memory('1', 'User likes dark mode.')]
   })
 
-  it('default prompt offers an explicit no-op reply', () => {
-    expect(DEFAULT_DREAM_PROMPT).toContain('{"nop": true}')
+  it('default prompt uses empty arrays for no-op and avoids stale examples or placeholders', () => {
+    expect(DEFAULT_DREAM_PROMPT).toContain('{"new_memories": [], "updates": [], "deletes": []}')
     expect(DEFAULT_DREAM_PROMPT).toContain('current saved memories')
+    expect(DEFAULT_DREAM_PROMPT).toContain('agent outcomes')
+    expect(DEFAULT_DREAM_PROMPT).not.toContain('As of June 2026')
+    expect(DEFAULT_DREAM_PROMPT).not.toContain('"existing-id"')
+    expect(DEFAULT_DREAM_PROMPT).not.toContain('"rewritten sentence"')
+  })
+
+  it('disables reasoning when requesting a dream consolidation', async () => {
+    let capturedOptions: Record<string, unknown> | undefined
+    const { streamCompletion } = await import('./api')
+    ;(streamCompletion as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+      async (
+        _messages: unknown,
+        _model: unknown,
+        _signal: unknown,
+        _onToken: unknown,
+        options?: Record<string, unknown>
+      ) => {
+        capturedOptions = options
+        return {
+          responseText: '{"new_memories": [], "updates": [], "deletes": []}',
+          reasoningText: '',
+          toolRecords: [],
+          clientToolCalls: [],
+          transcript: [],
+          generationStats: null
+        }
+      }
+    )
+    await dream({
+      model: 'model-a',
+      signal: new AbortController().signal,
+      memories: daemon.memories,
+      conversations: []
+    })
+    expect(capturedOptions?.enableReasoning).toBe(false)
+    expect(capturedOptions?.toolChoice).toBe('none')
   })
 
   it('uses a custom prompt when provided', async () => {

@@ -512,6 +512,18 @@ describe('AgentToolExecutor approve for me', () => {
     [
       'host-elevating',
       pendingApproval({ elevation: { reason: 'x', requested_host_execution: true } })
+    ],
+    [
+      'unisolated',
+      pendingApproval({ sandbox: { ...sandbox, isolated: false } })
+    ],
+    [
+      'network-requesting',
+      pendingApproval({ elevation: { reason: 'x', requested_network_access: true } })
+    ],
+    [
+      'oversized-args',
+      pendingApproval({ arguments: { blob: 'x'.repeat(4_001) } })
     ]
   ])('never lets the model decide a %s action', async (_label, approval) => {
     const broker = reviewBroker(approval)

@@ -1,4 +1,4 @@
-export type AppView = 'chat' | 'settings' | 'pairing' | 'generate' | 'models' | 'hostModels' | 'knowledge' | 'memory' | 'users' | 'licenses';
+export type AppView = 'chat' | 'settings' | 'pairing' | 'generate' | 'zots' | 'models' | 'hostModels' | 'knowledge' | 'memory' | 'users' | 'licenses';
 
 export type BackStep = { view: AppView } | { agent: 'hidden' };
 

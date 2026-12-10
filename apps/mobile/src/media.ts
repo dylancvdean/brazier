@@ -49,7 +49,7 @@ export type Generator = {
   /** On a host: stores a photo there and resolves to the id a request names it by. */
   upload?(photo: Photo): Promise<string>;
   /** On a host: a request that answers when the running job ends. The host finishes a job without this app. */
-  watch?: { url: string; apiKey: string };
+  watch?: { url: string; apiKey: string; pin?: string };
   /** URI of a local file holding the blob. */
   file(blob: MediaBlob): Promise<string>;
   /** Past generations, newest first: this device's, or the host's whichever client started them. */

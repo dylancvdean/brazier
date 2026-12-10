@@ -121,6 +121,47 @@ final class GenerationVoiceTests: XCTestCase {
         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
     }
 
+    func testVoicePromptTrimsWhitespacePersonaAddsBackgroundRulesAndEnforcesBudgets() {
+        let longSummary = String(repeating: "s", count: 800)
+        let longTurn = String(repeating: "m", count: 300)
+        let messages = [
+            Message(parent: nil, role: "user", content: .string("turn 1")),
+            Message(parent: nil, role: "assistant", content: .string("reply 1")),
+            Message(parent: nil, role: "user", content: .string("turn 2")),
+            Message(parent: nil, role: "assistant", content: .string("reply 2")),
+            Message(parent: nil, role: "user", content: .string(longTurn)),
+            Message(parent: nil, role: "assistant", content: .string("latest reply"))
+        ]
+
+        let bgPrompt = VoiceRouting.prompt(
+            persona: "   \n\t  ",
+            summary: longSummary,
+            messages: messages,
+            routesToBackground: true
+        )
+        XCTAssertTrue(bgPrompt.hasPrefix("You are a helpful assistant."))
+        XCTAssertTrue(bgPrompt.contains("checking"))
+        XCTAssertTrue(bgPrompt.contains("Never claim you saw background work"))
+        XCTAssertTrue(bgPrompt.contains("Stop speaking when interrupted."))
+        XCTAssertTrue(bgPrompt.contains(String(repeating: "s", count: 600)))
+        XCTAssertFalse(bgPrompt.contains(String(repeating: "s", count: 601)))
+        XCTAssertTrue(bgPrompt.contains("User: " + String(repeating: "m", count: 200)))
+        XCTAssertFalse(bgPrompt.contains(String(repeating: "m", count: 201)))
+        XCTAssertTrue(bgPrompt.contains("You: latest reply"))
+        XCTAssertFalse(bgPrompt.contains("user:"))
+        XCTAssertFalse(bgPrompt.contains("assistant:"))
+        XCTAssertFalse(bgPrompt.contains("turn 1"))
+
+        let localPrompt = VoiceRouting.prompt(
+            persona: "  Friendly guide  ",
+            summary: nil,
+            messages: [],
+            routesToBackground: false
+        )
+        XCTAssertTrue(localPrompt.hasPrefix("Friendly guide"))
+        XCTAssertFalse(localPrompt.contains("background work"))
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, _ payload: String) throws -> T {
         try JSONDecoder().decode(type, from: Data(payload.utf8))
     }

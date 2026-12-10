@@ -27,7 +27,8 @@ final class AutomationsTests: XCTestCase {
             "max_daily_runs": 24, "max_daily_tokens": null,
             "onboarding_completed": true, "memory_revision": 3,
             "dream_source_cursor_ms": 1000, "dream_last_attempt_ms": 1000,
-            "dream_last_success_ms": 1000
+            "dream_last_success_ms": 1000,
+            "notify_webhook_url": "https://ntfy.sh/my-brazier-zot"
           },
           "host_resources": {
             "total_memory_bytes": 68719476736,
@@ -78,7 +79,8 @@ final class AutomationsTests: XCTestCase {
           }],
           "activity": [],
           "usage_today": {"runs_today": 2, "tokens_today": 1400, "active_runs": 0},
-          "unread_counts": {"zot-1": 1}
+          "unread_counts": {"zot-1": 1},
+          "default_dream_prompt": "Daemon default dreaming prompt."
         }
         """
         MockDaemon.reset([
@@ -105,6 +107,8 @@ final class AutomationsTests: XCTestCase {
         XCTAssertEqual(overview.host_resources?.loaded_chat_model, "qwen-14b")
         XCTAssertEqual(overview.host_resources?.on_ac_power, true)
         XCTAssertEqual(overview.unread_counts?["zot-1"], 1)
+        XCTAssertEqual(overview.default_dream_prompt, "Daemon default dreaming prompt.")
+        XCTAssertEqual(overview.settings.notify_webhook_url, "https://ntfy.sh/my-brazier-zot")
 
         let msgs = try await client().zotMessages(agentID: "zot-1")
         XCTAssertEqual(msgs.count, 1)

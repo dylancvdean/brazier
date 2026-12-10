@@ -211,6 +211,27 @@ describe('inferModelCapabilities', () => {
     }
   })
 
+  it('keeps small parameter variants (<= 7B, E2B, E4B) single-tool even in strong families', () => {
+    for (const modelId of [
+      'gguf:qwen/qwen3-0.5b-instruct.gguf',
+      'gguf:qwen/qwen2.5-coder-1.5b.gguf',
+      'gguf:meta/llama-3.1-3b-instruct.gguf',
+      'gguf:qwen/qwen3-4b.gguf',
+      'mlx:qwen/qwen2.5-7b-instruct',
+      'gguf:google/gemma-4-e2b-it.gguf',
+      'gguf:google/gemma-4-e4b-it.gguf',
+      'gguf:qwen/qwen3-7b/model.gguf'
+    ]) {
+      const caps = inferModelCapabilities(modelId)
+      expect(caps.parallelToolCalling, modelId).toBe(false)
+      expect(caps.maxToolsPerTurn, modelId).toBe(1)
+    }
+
+    // Larger MoE variants with small active param tags (e.g. a3b/a4b) stay parallel.
+    expect(inferModelCapabilities('gguf:qwen/qwen3-30b-a3b.gguf').parallelToolCalling).toBe(true)
+    expect(inferModelCapabilities('gguf:google/gemma-4-26b-a4b.gguf').parallelToolCalling).toBe(true)
+  })
+
   it('always assumes native tool calling, since the daemon validates anyway', () => {
     expect(inferModelCapabilities('anything').nativeToolCalling).toBe(true)
   })

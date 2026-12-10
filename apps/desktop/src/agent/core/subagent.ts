@@ -12,6 +12,19 @@ export const SPAWN_SUBAGENT_TOOL = 'spawn_subagent'
 /** Default when the parent TextProfile leaves `max_subagents` unset. */
 export const DEFAULT_MAX_SUBAGENTS = 2
 
+/** Appended to a child subagent's system prompt so it reports back to the parent agent. */
+export const SUBAGENT_SYSTEM_PROMPT_ADDENDUM = [
+  'You are a subagent working on a focused subtask delegated by a parent agent. There is no human user in this session to answer clarifying questions.',
+  'Complete the subtask autonomously and return a concise, factual summary of your findings, changes, and any blockers directly to the parent agent.'
+].join('\n')
+
+export function buildSubagentSystemPrompt(basePrompt: string): string {
+  const trimmed = basePrompt.trim()
+  return trimmed
+    ? `${trimmed}\n\n${SUBAGENT_SYSTEM_PROMPT_ADDENDUM}`
+    : SUBAGENT_SYSTEM_PROMPT_ADDENDUM
+}
+
 export type SubagentProfileDefaults = {
   subagent_model?: string | null
   context_size?: number | null

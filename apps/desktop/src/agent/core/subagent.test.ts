@@ -5,6 +5,7 @@ import { inferModelCapabilities } from './modelCompat'
 import { NativeAgentRuntime } from '../native/nativeRuntime'
 import {
   buildSubagentMetadata,
+  buildSubagentSystemPrompt,
   childEnabledTools,
   collectSpawnPrompts,
   DEFAULT_MAX_SUBAGENTS,
@@ -14,6 +15,7 @@ import {
   resolveSubagentExecutionMode,
   resolveSubagentModel,
   SPAWN_SUBAGENT_TOOL,
+  SUBAGENT_SYSTEM_PROMPT_ADDENDUM,
   summarizeSubagentResult
 } from './subagent'
 import type { AgentEvent, AgentToolDefinition, SandboxDescription } from './types'
@@ -73,7 +75,12 @@ function makeSubagentTestBroker(options: {
 
   let inFlightChildren = 0
   let maxObservedConcurrentChildren = 0
-  const observedChildCalls: Array<{ model: string; slot: number; prompt: string }> = []
+  const observedChildCalls: Array<{
+    model: string
+    slot: number
+    prompt: string
+    systemPrompt: string
+  }> = []
   let parentTurn = 0
 
   const broker = {
@@ -185,10 +192,13 @@ function makeSubagentTestBroker(options: {
         typeof lastMsg?.content === 'string' ? lastMsg.content : JSON.stringify(lastMsg?.content)
       inFlightChildren += 1
       maxObservedConcurrentChildren = Math.max(maxObservedConcurrentChildren, inFlightChildren)
+      const systemMsg = req.messages.find((m) => m.role === 'system')
+      const systemPrompt = typeof systemMsg?.content === 'string' ? systemMsg.content : ''
       observedChildCalls.push({
         model: req.model,
         slot: req.slot ?? 0,
-        prompt: promptText
+        prompt: promptText,
+        systemPrompt
       })
       await new Promise((resolve) => setTimeout(resolve, options.childDelayMs ?? 15))
       inFlightChildren -= 1
@@ -327,6 +337,13 @@ describe('subagent helpers', () => {
       'Subagent failed: boom'
     )
   })
+
+  it('appends the subagent addendum to child system prompts', () => {
+    const prompt = buildSubagentSystemPrompt('Base prompt.')
+    expect(prompt).toContain('Base prompt.')
+    expect(prompt).toContain(SUBAGENT_SYSTEM_PROMPT_ADDENDUM)
+    expect(buildSubagentSystemPrompt('   ')).toBe(SUBAGENT_SYSTEM_PROMPT_ADDENDUM)
+  })
 })
 
 describe('NativeAgentRuntime spawn_subagent state machine', () => {
@@ -368,6 +385,9 @@ describe('NativeAgentRuntime spawn_subagent state machine', () => {
     expect(getMaxConcurrent()).toBe(1)
     expect(observedChildCalls).toHaveLength(3)
     expect(observedChildCalls.every((call) => call.slot === 0)).toBe(true)
+    expect(
+      observedChildCalls.every((call) => call.systemPrompt.includes(SUBAGENT_SYSTEM_PROMPT_ADDENDUM))
+    ).toBe(true)
     expect(events.filter((e) => e.type === 'tool-failed')).toHaveLength(0)
     expect(events.at(-1)?.type).toBe('run-completed')
   })

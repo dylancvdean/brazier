@@ -60,7 +60,8 @@ pub fn schema() -> Value {
             "delta_x": { "type": "number", "description": "Horizontal scroll amount for \"scroll\"." },
             "delta_y": { "type": "number", "description": "Vertical scroll amount for \"scroll\"; positive scrolls down." },
             "url": { "type": "string", "description": "Full URL for \"visit_url\"." },
-            "query": { "type": "string", "description": "Search text for \"web_search\"." }
+            "query": { "type": "string", "description": "Search text for \"web_search\"." },
+            "milliseconds": { "type": "integer", "minimum": 100, "maximum": 30000, "description": "Duration to wait in milliseconds for \"wait\" (default 1000)." }
         }
     })
 }
@@ -149,7 +150,13 @@ pub fn action(arguments: &Value) -> Result<ComputerAction> {
         "web_search" => ComputerAction::WebSearch {
             query: text(arguments, "query")?.to_owned(),
         },
-        "wait" => ComputerAction::Wait { milliseconds: 1000 },
+        "wait" => ComputerAction::Wait {
+            milliseconds: arguments
+                .get("milliseconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(1000)
+                .clamp(100, 30_000),
+        },
         other => bail!("`{other}` is not an action of this tool"),
     })
 }
@@ -341,6 +348,14 @@ mod tests {
         assert!(action(&json!({ "action": "left_click" })).is_err());
         assert!(action(&json!({ "action": "terminate" })).is_err());
         assert!(action(&json!({ "action": "type", "text": "" })).is_err());
+        assert_eq!(
+            action(&json!({ "action": "wait" })).unwrap(),
+            ComputerAction::Wait { milliseconds: 1000 }
+        );
+        assert_eq!(
+            action(&json!({ "action": "wait", "milliseconds": 2500 })).unwrap(),
+            ComputerAction::Wait { milliseconds: 2500 }
+        );
     }
 
     #[test]

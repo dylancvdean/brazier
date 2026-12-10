@@ -595,7 +595,7 @@ describe('session flows', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
 
     expect(voice.sessions).toHaveLength(2)
-    expect(voice.contexts.at(-1)?.behavioralRules.join(' ')).toContain('Lightweight turns')
+    expect(voice.contexts.at(-1)?.behavioralRules.join(' ')).toContain('lightweight turns')
   })
 
   it('renews the voice session at its limit without restarting the agent', async () => {

@@ -112,7 +112,12 @@ final class VoiceController {
             do {
                 try await VoiceEngine.authorize()
                 guard epoch == id else { try? await client.stopVoice(session); return }
-                let prompt = VoiceRouting.prompt(persona: persona, summary: store.selectedConversation?.summary, messages: store.path)
+                let prompt = VoiceRouting.prompt(
+                    persona: persona,
+                    summary: store.selectedConversation?.summary,
+                    messages: store.path,
+                    routesToBackground: destination != .local && (batchAvailable || streamingAvailable)
+                )
                 let transport = try Transport(session: session, socket: client.voiceSocket(session, prompt: prompt))
                 active = transport
                 transport.socket.resume()

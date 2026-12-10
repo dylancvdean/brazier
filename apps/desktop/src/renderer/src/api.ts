@@ -1787,6 +1787,8 @@ export async function streamCompletion(
     onPrefill?: (event: PrefillProgress) => void
     /** Override the runtime's default thinking mode for this completion. */
     enableReasoning?: boolean
+    /** Optional cap on generated tokens for short utility completions (e.g. titles). */
+    maxTokens?: number
     /** When set, overrides a live settings fetch for drop_reasoning_between_turns. */
     dropReasoningBetweenTurns?: boolean
     /**
@@ -1844,6 +1846,9 @@ export async function streamCompletion(
         : {}),
       ...(typeof options?.enableReasoning === 'boolean'
         ? { enable_reasoning: options.enableReasoning }
+        : {}),
+      ...(typeof options?.maxTokens === 'number'
+        ? { max_tokens: options.maxTokens }
         : {}),
       messages: messagesForCompletion(messages, {
         dropReasoningBetweenTurns,

@@ -79,6 +79,10 @@ const REASONING_FAMILIES = [
   'grok-'
 ]
 
+/** Small parameter variants (<= 7B, plus Gemma E2B/E4B) stay single-tool per turn. */
+const SMALL_PARAM_VARIANT_RE =
+  /(?:^|[-_:./])(0\.\d+|[1-6](?:\.\d+)?|7(?:\.0)?|e[24])b(?:$|[-_:./])/i
+
 /**
  * Conservative capability guess from a Brazier model id. Wrong guesses cost a
  * repair pass or an extra turn, never correctness: the daemon validates every
@@ -86,17 +90,19 @@ const REASONING_FAMILIES = [
  */
 export function inferModelCapabilities(modelId: string): AgentModelCapabilities {
   const id = modelId.toLowerCase()
+  const isSmall = SMALL_PARAM_VARIANT_RE.test(id)
   const strong = STRONG_TOOL_FAMILIES.some((family) => id.includes(family))
+  const canParallel = strong && !isSmall
   const reasoning = REASONING_FAMILIES.some((family) => id.includes(family))
   const harmony = id.includes('gpt-oss') || id.includes('gpt_oss') || id.includes('gptoss')
   return {
     nativeToolCalling: true,
-    parallelToolCalling: strong,
+    parallelToolCalling: canParallel,
     supportsReasoningStream: reasoning,
     harmony,
     reliableJson: strong,
-    // One call per turn keeps a weak model's mistakes cheap to recover from.
-    maxToolsPerTurn: strong ? undefined : 1
+    // One call per turn keeps a weak or small model's mistakes cheap to recover from.
+    maxToolsPerTurn: canParallel ? undefined : 1
   }
 }
 
