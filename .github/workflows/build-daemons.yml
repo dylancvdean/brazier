@@ -1,0 +1,60 @@
+name: Build release daemons
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+      os:
+        required: true
+        type: string
+      target:
+        required: true
+        type: string
+      experimental:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.os }}
+    continue-on-error: ${{ inputs.experimental }}
+    env:
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: ${{ inputs.target == 'macos-arm64' && '14.0' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ inputs.target }}-v1
+          cache-workspace-crates: true
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+      - name: Build release binaries
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cargo build --release --locked -p brazierd -p brazier-safety -p brazier-input-guard
+          else
+            cargo build --release --locked -p brazierd -p brazier-safety
+          fi
+      - name: Stage binaries with source identity
+        shell: bash
+        env:
+          DAEMON_REF: ${{ inputs.ref }}
+          DAEMON_TARGET: ${{ inputs.target }}
+        run: node scripts/daemon-artifact.mjs pack "$RUNNER_TEMP/daemon-artifact"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daemons-${{ inputs.target }}
+          path: ${{ runner.temp }}/daemon-artifact/*
+          retention-days: 3
+          if-no-files-found: error

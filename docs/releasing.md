@@ -6,14 +6,16 @@ Mobile builds use Xcode Cloud and are independent of the desktop release tags be
 
 Every desktop release is created by tagging the same version recorded in the
 root and desktop manifests, for example `v0.2.2`. The GitHub Actions release
-workflow builds three updateable artifacts:
+workflow builds platform distributions:
 
 - an Apple Silicon macOS DMG and ZIP, signed with the project's Developer ID
   certificate and notarized by Apple;
 - a Linux x86_64 AppImage, always named `Brazier.AppImage`, with
   `latest-linux.yml` update metadata;
-- a Windows x86_64 NSIS installer, always named `Brazier-Setup.exe`, signed
-  with the project's Authenticode certificate and accompanied by `latest.yml`.
+- a Windows x86_64 NSIS installer, always named `Brazier-Setup.exe`. With the
+  Windows signing secrets configured it is Authenticode-signed and accompanied
+  by `latest.yml`. Without those secrets it is unsigned, for manual installation
+  only, and no Windows updater metadata is published.
 
 The AppImage and macOS updater use the GitHub Releases feed configured in the
 desktop build. Electron's updater validates the SHA-512 recorded in the
@@ -46,9 +48,12 @@ tag:
   `CSC_LINK`, containing the Developer ID Application certificate;
 - `MACOS_CERTIFICATE_PASSWORD`;
 - `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID` for notarization.
-- `WINDOWS_CERTIFICATE_P12` and `WINDOWS_CERTIFICATE_PASSWORD` for the Windows
-  Authenticode signature. When both are unset, the workflow skips experimental
-  Windows packaging. Configuring either enables the job and requires both.
+- `WINDOWS_CERTIFICATE_P12` and `WINDOWS_CERTIFICATE_PASSWORD` for the optional
+  Windows Authenticode signature. Windows packaging always runs. Without either
+  secret it produces an unsigned installer for manual installation, which can
+  trigger Windows publisher/SmartScreen warnings. Configuring either requires
+  both, and signed builds enforce successful signing. Signature verification in
+  the updater remains enabled; unsigned builds do not publish `latest.yml`.
 
 GitHub's OIDC token signs each executable distribution, the macOS ZIP, the SPDX
 SBOM, and `SHA512SUMS` with Sigstore; no Linux private signing key is stored in
@@ -66,6 +71,30 @@ cosign verify-blob \
 The same command works with the matching bundle for the macOS DMG/ZIP, Windows
 installer, SPDX SBOM, and `SHA512SUMS`. The certificate identity pins the
 signature to this repository's tagged release workflow.
+
+## Build reuse and caches
+
+Every push to `master` warms the release Rust profiles for Linux, macOS and
+Windows. Release jobs use matching shared cache keys and restore those trusted
+branch caches; they do not rely on a previous tag's isolated cache. The first
+run after a toolchain or dependency change can still be cold. SwiftPM build
+products are also cached using the Xcode/Swift/SDK versions, dependencies and
+source files. Stale branch CI runs are canceled when a newer commit is pushed.
+
+Both macOS applications consume one daemon artifact built with a macOS 14
+deployment target. Consumers verify its exact source commit, target and file
+checksums before independently signing their bundles. Artifact compilation runs
+in parallel with verification. Linux and Windows retain their own cached builds.
+
+Release verification reuses the `rust`, Linux desktop and qualification-contract
+jobs from a `master` push of the **exact tagged commit**. It waits for those jobs
+without waiting for optional platform tests or cache warming. Failed, canceled or
+skipped required checks block publication. If no matching branch CI run exists,
+the release runs its full standalone verification suite. The helper tests are
+included in `pnpm qualification:test`.
+
+The Windows workspace test suite includes the AppContainer tests, so CI runs
+those tests once rather than repeating the entire module in a second step.
 
 ## Optional voice qualification
 

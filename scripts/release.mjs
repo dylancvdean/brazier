@@ -77,7 +77,7 @@ function prepare() {
   const commit = git(['rev-parse', 'HEAD'])
   console.log(
     `Prepared and pushed ${tag} candidate ${commit}.\n` +
-    'Run both exact-commit voice qualifications and upload their evidence, then run `pnpm release:publish`.'
+    'CI is running and warming release caches. Run `pnpm release:publish` to tag the candidate; release verification reuses its successful exact-commit CI checks.'
   )
 }
 

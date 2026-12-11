@@ -1,0 +1,16 @@
+name: Cache Swift build products
+description: Reuse SwiftPM dependencies and unsigned build products across CI and releases
+runs:
+  using: composite
+  steps:
+    - id: toolchain
+      shell: bash
+      run: |
+        fingerprint="$( { swift --version; xcodebuild -version; xcrun --sdk macosx --show-sdk-version; } | shasum -a 256 | cut -d ' ' -f 1)"
+        echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      with:
+        path: apps/macos/.build
+        key: swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('apps/macos/Package.resolved') }}-${{ hashFiles('apps/macos/Package.swift', 'apps/macos/Sources/**') }}
+        restore-keys: |
+          swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('apps/macos/Package.resolved') }}-

@@ -1,6 +1,6 @@
 {
   "name": "brazier",
-  "version": "0.5.1-beta.12",
+  "version": "0.5.1-beta.13",
   "private": true,
   "description": "A private, cross-platform workbench for local language models.",
   "license": "MIT",
@@ -15,7 +15,7 @@
     "check": "pnpm -r check && cargo check --workspace",
     "test": "pnpm -r test && pnpm qualification:test && pnpm qualification:voice-corpus && cargo test --workspace",
     "format:check": "cargo fmt --all --check",
-    "qualification:test": "node --test scripts/release-version.test.mjs scripts/verify-beta-qualification.test.mjs",
+    "qualification:test": "node --test scripts/release-version.test.mjs scripts/verify-beta-qualification.test.mjs scripts/reuse-ci.test.mjs scripts/daemon-artifact.test.mjs",
     "qualification:voice-corpus": "node scripts/qualify-silero-vad.mjs",
     "qualification:verify": "node scripts/verify-beta-qualification.mjs",
     "version:bump": "node scripts/bump-version.mjs",
