@@ -17,31 +17,7 @@ sign_update="$project/.build/artifacts/sparkle/Sparkle/bin/sign_update"
 : "${APPLE_TEAM_ID:?Apple team ID is required}"
 : "${NATIVE_BUILD_NUMBER:?The release workflow build number is required}"
 
-work="$(mktemp -d)"
-chmod 700 "$work"
-keychain="$work/BrazierNative.keychain-db"
-keychain_password="$(openssl rand -hex 24)"
-original_keychains=()
-while IFS= read -r line; do
-  line="${line#"${line%%[![:space:]]*}"}"
-  original_keychains+=("${line//\"/}")
-done < <(security list-keychains -d user)
-cleanup() {
-  security list-keychains -d user -s "${original_keychains[@]}" >/dev/null 2>&1 || true
-  security delete-keychain "$keychain" >/dev/null 2>&1 || true
-  rm -rf "$work"
-}
-trap cleanup EXIT
-printf '%s' "$CSC_LINK" | /usr/bin/base64 -D > "$work/certificate.p12"
-security create-keychain -p "$keychain_password" "$keychain"
-security set-keychain-settings -lut 21600 "$keychain"
-security unlock-keychain -p "$keychain_password" "$keychain"
-# codesign resolves identities through the user search list, even with --keychain.
-security list-keychains -d user -s "$keychain" "${original_keychains[@]}"
-security import "$work/certificate.p12" -k "$keychain" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign
-security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
-identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ && !id { id=$2 } END { print id }')"
-test -n "$identity"
+source "$project/../../scripts/apple-signing.sh"
 
 if [[ -n "${SPARKLE_PUBLIC_KEY:-}" && -n "${SPARKLE_PRIVATE_KEY:-}" ]]; then
   export SPARKLE_PUBLIC_KEY

@@ -72,7 +72,55 @@ fn local_origin(address: &str) -> bool {
         .is_some_and(|a| a.port() != 0 && a.ip().is_loopback() && address == format!("http://{a}"))
 }
 
+fn remote_origin(input: &str) -> Result<String> {
+    let url = reqwest::Url::parse(input)?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Enter a trusted HTTPS origin without a path or credentials"
+    );
+    Ok(url.origin().ascii_serialization())
+}
+
 impl Daemon {
+    pub async fn remote(input: &str, key: String) -> Result<Self> {
+        let origin = remote_origin(input)?;
+        ensure!(!key.is_empty(), "Enter the remote API key");
+        let client = Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .build()?;
+        let api = Self {
+            client,
+            origin,
+            key,
+            _owner: None,
+        };
+        let info = checked(
+            api.request(Method::GET, "/api/v1/daemon/info")
+                .timeout(Duration::from_secs(15)),
+        )
+        .await?
+        .json::<Value>()
+        .await?;
+        ensure!(
+            info["product"] == "brazier" && info["management_api"]["major"] == 1,
+            "Unsupported Brazier host"
+        );
+        Ok(api)
+    }
+    pub fn owns_child(&self) -> bool {
+        self._owner.is_some()
+    }
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
     pub async fn connect(dir: &Path, binary: &Path) -> Result<Self> {
         let client = Client::builder()
             .no_proxy()
@@ -171,6 +219,21 @@ pub async fn checked(request: RequestBuilder) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_must_be_https_origin() {
+        assert_eq!(
+            remote_origin("https://example.org:443/").unwrap(),
+            "https://example.org"
+        );
+        for bad in [
+            "http://example.org",
+            "https://evil@example.org",
+            "https://example.org/path",
+            "https://example.org/?key=x",
+        ] {
+            assert!(remote_origin(bad).is_err())
+        }
+    }
     #[test]
     fn accepts_only_local_origins() {
         assert!(local_origin("http://127.0.0.1:3344"));

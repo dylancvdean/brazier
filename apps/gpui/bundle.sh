@@ -4,25 +4,42 @@ cd "$(dirname "$0")/../.."
 profile="${1:-debug}"
 case "$profile" in
     debug) cargo build --locked -p brazier -p brazierd ;;
-    release) cargo build --locked --release -p brazier -p brazierd ;;
+    release)
+        if [[ -n "${BRAZIER_VERIFIED_DAEMON_DIR:-}" ]]; then
+            cargo build --locked --release -p brazier
+        else
+            cargo build --locked --release -p brazier -p brazierd -p brazier-safety
+        fi ;;
     *) echo "Expected debug or release" >&2; exit 1 ;;
 esac
 bin="${CARGO_TARGET_DIR:-target}/$profile"
-app="apps/gpui/dist/Brazier GPUI.app"
+name="Brazier GPUI"
+identifier=com.brazier.gpui
+if [[ "$profile" == release ]]; then
+    name=Brazier
+    identifier=com.brazier.desktop
+fi
+app="apps/gpui/dist/$name.app"
+daemons="${BRAZIER_VERIFIED_DAEMON_DIR:-$bin}"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-install -m 755 "$bin/brazier" "$bin/brazierd" "$app/Contents/MacOS/"
+install -m 755 "$bin/brazier" "$daemons/brazierd" "$app/Contents/MacOS/"
 install -m 644 LICENSE THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
+if [[ "$profile" == release ]]; then
+    install -m 755 "$daemons/brazier-safety" "$app/Contents/MacOS/"
+    codesign --force --sign - "$app/Contents/MacOS/brazier-safety"
+    node scripts/third-party-licenses.mjs gpui "$app/Contents/Resources/THIRD_PARTY_LICENSES.txt"
+fi
 version="$(awk -F '"' '/^version = / {print $2;exit}' Cargo.toml)"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>CFBundleName</key><string>Brazier GPUI</string>
+<key>CFBundleName</key><string>$name</string>
 <key>CFBundleExecutable</key><string>brazier</string>
-<key>CFBundleIdentifier</key><string>com.brazier.gpui</string>
+<key>CFBundleIdentifier</key><string>$identifier</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>Brazier.icns</string>
 <key>CFBundleShortVersionString</key><string>${version%%-*}</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleVersion</key><string>${GITHUB_RUN_NUMBER:-1}</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST

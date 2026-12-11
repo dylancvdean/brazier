@@ -16,7 +16,7 @@ models. It features LLMs with llama.cpp, mlx-lm, mlx-vlm, and vLLM backends; ima
 - [Download for Linux (AppImage)](https://github.com/dylancvdean/brazier/releases/latest/download/Brazier.AppImage)
 - [Download for Windows (NSIS)](https://github.com/dylancvdean/brazier/releases/latest/download/Brazier-Setup.exe)
 
-## Current features
+## Released client features
 
 | Feature | Status |
 | --- | --- |
@@ -47,7 +47,7 @@ managed runtime. stable-diffusion.cpp follows its upstream rolling release strea
 
 ## Development
 
-### GPUI desktop preview
+### GPUI desktop
 
 The default development client lives in [apps/gpui](apps/gpui). With Rust 1.100
 and the platform build tools installed, build both executables together.
@@ -67,9 +67,9 @@ by title, select a model, send with Cmd/Ctrl+Enter, stop a reply or branch
 from a message. Models & downloads can queue a GGUF by repository and filename.
 Use Refresh to update the model list and download progress.
 
-The preview covers local text chat. Use the released clients for runtime setup,
-remote connections, attachments, tools, agents, generation, voice and computer use.
-The release installers still use Electron and SwiftUI.
+The next desktop packages use GPUI for macOS, Linux and Windows. Brazier
+Native remains a separate SwiftUI build. See the [GPUI feature guide](apps/gpui/README.md)
+for supported workflows and remaining differences from the released clients.
 
 ### Electron development
 

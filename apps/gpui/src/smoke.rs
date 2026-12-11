@@ -1,0 +1,109 @@
+//! Installed-package probe. The qualification schema calls the session task
+//! the worker for compatibility with older desktop evidence.
+use crate::{
+    daemon::{Daemon, checked},
+    session::{self, Event, Job},
+};
+use anyhow::{Context, Result, ensure};
+use futures::StreamExt;
+use reqwest::Method;
+use serde_json::{Value, json};
+use std::{
+    env,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+pub async fn run() -> Result<()> {
+    let output = env::var("BRAZIER_PACKAGE_SMOKE_OUTPUT")?;
+    let commit = env::var("BRAZIER_BUILD_COMMIT")?;
+    let dir =
+        PathBuf::from(env::var_os("BRAZIER_DATA_DIR").context("Set an isolated smoke directory")?);
+    ensure!(dir.is_absolute(), "Expected absolute smoke data path");
+    let exe = env::current_exe()?;
+    let sibling = |name: &str| exe.with_file_name(format!("{name}{}", env::consts::EXE_SUFFIX));
+    ensure!(sibling("brazier-safety").is_file(), "Missing safety helper");
+    if cfg!(target_os = "linux") {
+        ensure!(
+            sibling("brazier-input-guard").is_file(),
+            "Missing input guard"
+        );
+    }
+    let api = Daemon::connect(&dir, &sibling("brazierd")).await?;
+    ensure!(
+        api.owns_child(),
+        "Refusing to smoke test an existing daemon"
+    );
+    let capabilities = checked(api.request(Method::GET, "/api/v1/agent/capabilities"))
+        .await?
+        .json::<Value>()
+        .await?;
+    if cfg!(windows) {
+        ensure!(
+            capabilities["sandbox"]["sandboxed_execution"] == true,
+            "AppContainer probe failed"
+        )
+    }
+    let start = Instant::now();
+    let (jobs, requests) = tokio::sync::mpsc::unbounded_channel();
+    let (events, mut responses) = futures::channel::mpsc::unbounded();
+    let worker = tokio::spawn(session::run(requests, events));
+    jobs.send(Job::Refresh)
+        .map_err(|_| anyhow::anyhow!("Session worker exited"))?;
+    ensure!(
+        matches!(responses.next().await, Some(Event::Library(..))),
+        "No library response"
+    );
+    ensure!(
+        matches!(responses.next().await, Some(Event::Finished(Ok(())))),
+        "Refresh failed"
+    );
+    let ready = start.elapsed().as_millis();
+    let start = Instant::now();
+    let sessions = "/api/v1/agent/sessions";
+    let created=checked(api.request(Method::POST,sessions).json(&json!({
+        "title":"Package smoke","workspace_path":null,"model":"smoke:no-model","runtime_id":"simple","permission_mode":"sandbox-only"
+    }))).await?.json::<Value>().await?;
+    let id = created["id"].as_str().context("Missing session id")?;
+    let opened = api.list(&format!("{sessions}/{id}/messages")).await;
+    let elapsed = start.elapsed().as_millis();
+    checked(api.request(Method::DELETE, &format!("{sessions}/{id}"))).await?;
+    opened?;
+    drop(jobs);
+    worker.await?;
+    let origin = api.origin().to_owned();
+    drop(api);
+    ensure!(
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()?
+            .get(format!("{origin}/health"))
+            .send()
+            .await
+            .is_err(),
+        "Daemon still listening"
+    );
+    let artifact = match env::consts::OS {
+        "windows" => "nsis",
+        "macos" => "dmg",
+        _ => "appimage",
+    };
+    let arch = match env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    std::fs::write(
+        output,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version":1,"kind":"package-smoke","commit":commit,"frontend":"gpui","passed":true,
+            "platform":env::consts::OS,"arch":arch,"artifact":artifact,
+            "checks":{"daemon_started":true,"safety_helper_present":true,"windows_sandbox_probe":cfg!(windows),
+            "worker_loaded":true,"session_opened":true,"worker_shutdown":true,"session_deleted":true,
+            "daemon_stopped":true,"clean_shutdown":true},
+            "metrics":{"agent_worker_ready_ms":ready,"agent_session_open_ms":elapsed}
+        }))?,
+    )?;
+    Ok(())
+}

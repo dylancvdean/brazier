@@ -1,0 +1,520 @@
+use crate::session::Job;
+use crate::{
+    daemon::{Daemon, checked},
+    session::{Event, text},
+};
+use anyhow::{Context, Result, ensure};
+use futures::channel::mpsc::UnboundedSender;
+use reqwest::Method;
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+#[derive(Clone, Default, PartialEq)]
+pub enum Page {
+    #[default]
+    Chat,
+    Models,
+    Host,
+    Archives(&'static str),
+    Agents,
+    Agent(String),
+    Generate,
+    Zots,
+    Computer,
+    Steps(String),
+    Tools,
+    Memories,
+    Knowledge,
+    Runtimes,
+    Discover,
+    Files(String),
+    Settings,
+}
+impl Page {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::Host => "Connection",
+            Self::Archives(_) => "Knowledge library",
+            Self::Models => "Models & downloads",
+            Self::Agents => "Agent",
+            Self::Agent(_) => "Agent session",
+            Self::Generate => "Generate",
+            Self::Zots => "Zots",
+            Self::Computer => "Computer use",
+            Self::Steps(_) => "Computer steps",
+            Self::Tools => "Chat tools",
+            Self::Memories => "Memory",
+            Self::Knowledge => "Knowledge",
+            Self::Runtimes => "Runtimes",
+            Self::Discover => "Discover",
+            Self::Files(_) => "Model files",
+            Self::Settings => "Chat settings",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Action {
+    Visit(Page),
+    Search(String),
+    FindKnowledge(String),
+    InstallArchive(&'static str, String),
+    Transcribe(std::path::PathBuf),
+    CreateAgent(String, String, String),
+    Decide(String, String, Value, bool),
+    Resume(String, String),
+    NewZot(String, String),
+    NewTask(String, String),
+    RunNow(&'static str, String),
+    ToggleTask(String, bool),
+    Run(String, String),
+    CancelRun(String, String),
+    Generate(String, String, String),
+    Preview(Value),
+    Save(Value),
+    Download(String, String),
+    Transfer(String, String),
+    Runtime(String, bool),
+    Install(String),
+    Load(String),
+    Unload,
+    Memory(String),
+    Pin(String, bool),
+    Schedule(bool),
+    StopComputer(String),
+    Rename(String, String),
+    Remove(String),
+    Export(String),
+    Import(String),
+}
+
+const AGENTS: &str = "/api/v1/agent/sessions";
+const COMPUTER: &str = "/api/v1/computer/sessions";
+const CHATS: &str = "/api/v1/conversations";
+
+async fn get(api: &Daemon, path: &str) -> Result<Value> {
+    Ok(checked(
+        api.request(Method::GET, path)
+            .timeout(Duration::from_secs(45)),
+    )
+    .await?
+    .json()
+    .await?)
+}
+async fn post(api: &Daemon, path: &str, body: Value) -> Result<()> {
+    checked(api.request(Method::POST, path).json(&body)).await?;
+    Ok(())
+}
+fn segment(s: &str) -> Result<&str> {
+    ensure!(
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+        "Invalid identifier"
+    );
+    Ok(s)
+}
+
+async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
+    Ok(match page {
+        Page::Agents => get(api, AGENTS).await?,
+        Page::Agent(id) => {
+            let path = format!("{AGENTS}/{}", segment(id)?);
+            let messages = api.list(&format!("{path}/messages")).await?;
+            let runs = api.list(&format!("{path}/runs")).await?;
+            let mut approvals = serde_json::Map::new();
+            for run in &runs {
+                if run["status"] == "awaiting-approval"
+                    && let Some(a) = run["approvalId"].as_str()
+                {
+                    let request =
+                        get(api, &format!("/api/v1/agent/approvals/{}", segment(a)?)).await?;
+                    if request["session_id"] == *id
+                        && request["status"] == "pending"
+                        && request["execution_location"]["kind"].is_string()
+                    {
+                        approvals.insert(a.into(), request);
+                    }
+                }
+            }
+            json!({"data":messages,"runs":runs,"approvals":approvals})
+        }
+        Page::Generate => get(api, "/api/v1/generate/history").await?,
+        Page::Zots => get(api, "/api/v1/automations/overview").await?,
+        Page::Computer => get(api, COMPUTER).await?,
+        Page::Steps(id) => get(api, &format!("{COMPUTER}/{}/steps", segment(id)?)).await?,
+        Page::Tools => get(api, "/api/v1/tools").await?,
+        Page::Memories => get(api, "/api/v1/memories").await?,
+        Page::Archives(source) => get(api, &format!("/api/v1/knowledge/{source}")).await?,
+        Page::Knowledge => get(api, "/api/v1/knowledge/sources").await?,
+        Page::Runtimes => {
+            let list = api.list("/api/v1/runtimes?include_system=true").await?;
+            let hw = get(api, "/api/v1/hardware").await?;
+            json!({"data":list,"hardware":hw})
+        }
+        Page::Files(repo) => {
+            let (owner, name) = repo.split_once('/').context("Expected owner/repo")?;
+            get(
+                api,
+                &format!(
+                    "/api/v1/huggingface/models/{}/{}/files",
+                    segment(owner)?,
+                    segment(name)?
+                ),
+            )
+            .await?
+        }
+        _ => Value::Null,
+    })
+}
+
+fn save(name: &str, bytes: &[u8]) -> Result<String> {
+    use std::io::Write;
+    let dir = std::env::home_dir()
+        .context("Missing home directory")?
+        .join("Downloads");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("Brazier-{}-{name}", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&path)?.write_all(bytes)?;
+    Ok(format!("Saved {}", path.display()))
+}
+
+pub async fn execute(
+    api: &Daemon,
+    action: Action,
+    events: &UnboundedSender<Event>,
+    jobs: &mut UnboundedReceiver<Job>,
+) -> Result<()> {
+    use Action::*;
+    let mut notice = String::new();
+    let page = match action {
+        Visit(p) => p,
+        Transcribe(file) => {
+            use base64::Engine;
+            let meta = tokio::fs::metadata(&file).await?;
+            ensure!(
+                meta.is_file() && meta.len() <= 32 * 1024 * 1024,
+                "Choose a WAV under 32 MB"
+            );
+            let bytes = tokio::fs::read(file).await?;
+            ensure!(
+                bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
+                "Expected WAV audio"
+            );
+            let transcript=checked(api.request(Method::POST,"/v1/audio/transcriptions").json(&json!({"file_base64":base64::engine::general_purpose::STANDARD.encode(bytes),"mime_type":"audio/wav","engine":"whisper.cpp","stream":false}))).await?.json::<Value>().await?;
+            events.unbounded_send(Event::Transcript(text(&transcript["text"])))?;
+            return Ok(());
+        }
+        FindKnowledge(q) => {
+            let found = checked(
+                api.request(Method::POST, "/api/v1/knowledge/search")
+                    .json(&json!({"query":q})),
+            )
+            .await?
+            .json::<Value>()
+            .await?;
+            events.unbounded_send(Event::Panel(Page::Knowledge, found, String::new()))?;
+            return Ok(());
+        }
+        InstallArchive(source, id) => {
+            post(
+                api,
+                &format!("/api/v1/knowledge/{source}/install"),
+                json!({"id":id}),
+            )
+            .await?;
+            Page::Archives(source)
+        }
+        Search(q) => {
+            ensure!(!q.trim().is_empty(), "Enter a model name");
+            let hits = checked(
+                api.request(Method::GET, "/api/v1/huggingface/models")
+                    .query(&[("q", q.as_str()), ("engine", "llama.cpp"), ("limit", "40")]),
+            )
+            .await?
+            .json()
+            .await?;
+            events.unbounded_send(Event::Panel(Page::Discover, hits, String::new()))?;
+            return Ok(());
+        }
+        Decide(id, run, approval, allow) => {
+            let approval_id = segment(approval["id"].as_str().context("Missing approval")?)?;
+            let path = format!(
+                "{AGENTS}/{}/runs/{}/approvals/{approval_id}",
+                segment(&id)?,
+                segment(&run)?
+            );
+            post(api,&path,json!({"decision":if allow{"approve"}else{"deny"},"scope":"once","expected_execution_location":approval["execution_location"]})).await?;
+            Page::Agent(id)
+        }
+        Resume(id, run) => {
+            post(
+                api,
+                &format!("{AGENTS}/{}/runs/{}/resume", segment(&id)?, segment(&run)?),
+                json!({}),
+            )
+            .await?;
+            Page::Agent(id)
+        }
+        NewZot(name, model) => {
+            ensure!(!model.is_empty(), "Select a model first");
+            post(
+                api,
+                "/api/v1/automations/agents",
+                json!({"name":name,"model":model,"use_shared_memory":false,"allowed_tools":[]}),
+            )
+            .await?;
+            Page::Zots
+        }
+        NewTask(prompt, model) => {
+            ensure!(!model.is_empty(), "Select a model first");
+            post(api,"/api/v1/automations/jobs",json!({"name":prompt.chars().take(60).collect::<String>(),"prompt":prompt,"model":model,"schedule_kind":"interval","interval_minutes":1440,"allowed_tools":[],"enabled":false})).await?;
+            Page::Zots
+        }
+        RunNow(kind, id) => {
+            post(
+                api,
+                &format!("/api/v1/automations/{kind}/{}/run", segment(&id)?),
+                json!({}),
+            )
+            .await?;
+            Page::Zots
+        }
+        ToggleTask(id, enabled) => {
+            checked(
+                api.request(
+                    Method::PATCH,
+                    &format!("/api/v1/automations/jobs/{}", segment(&id)?),
+                )
+                .json(&json!({"enabled":enabled})),
+            )
+            .await?;
+            Page::Zots
+        }
+        CreateAgent(model, prompt, folder) => {
+            ensure!(!model.is_empty(), "Select a chat model first");
+            let body = json!({"title":prompt.chars().take(64).collect::<String>(),"workspace_path":(!folder.is_empty()).then_some(folder),"model":model,"runtime_id":"simple","permission_mode":"sandbox-only"});
+            let created = checked(api.request(Method::POST, AGENTS).json(&body))
+                .await?
+                .json::<Value>()
+                .await?;
+            let id = text(&created["id"]);
+            events.unbounded_send(Event::Panel(
+                Page::Agent(id.clone()),
+                Value::Null,
+                String::new(),
+            ))?;
+            run_agent(api, &id, prompt).await?;
+            Page::Agent(id)
+        }
+        Run(id, prompt) => {
+            run_agent(api, &id, prompt).await?;
+            Page::Agent(id)
+        }
+        CancelRun(id, run) => {
+            post(
+                api,
+                &format!("{AGENTS}/{}/runs/{}/cancel", segment(&id)?, segment(&run)?),
+                json!({}),
+            )
+            .await?;
+            Page::Agent(id)
+        }
+        Generate(kind, model, prompt) => {
+            ensure!(
+                matches!(kind.as_str(), "image" | "video"),
+                "Invalid media type"
+            );
+            let mut body = json!({"prompt":prompt});
+            if !model.is_empty() {
+                body["model_id"] = json!(model)
+            }
+            let path = format!("/api/v1/generate/{kind}");
+            tokio::select! {
+                result=post(api,&path,body)=>result?,
+                stop=jobs.recv()=>if matches!(stop,Some(Job::Stop)){post(api,"/api/v1/generate/cancel",json!({})).await?;}
+            }
+            Page::Generate
+        }
+        Preview(ref blob) | Save(ref blob) => {
+            let hash = text(&blob["sha256"]);
+            ensure!(
+                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "Invalid blob"
+            );
+            let ext = match blob["mime_type"].as_str() {
+                Some("image/png") => "png",
+                Some("image/jpeg") => "jpg",
+                Some("image/webp") => "webp",
+                Some("video/mp4") => "mp4",
+                Some("video/webm") => "webm",
+                _ => "bin",
+            };
+            let mut response =
+                checked(api.request(Method::GET, &format!("/api/v1/blobs/{hash}"))).await?;
+            if matches!(action, Preview(_)) {
+                use gpui_kit::{Image, ImageFormat};
+                let format = match ext {
+                    "png" => ImageFormat::Png,
+                    "jpg" => ImageFormat::Jpeg,
+                    "webp" => ImageFormat::Webp,
+                    _ => anyhow::bail!("Unsupported image format"),
+                };
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await? {
+                    ensure!(
+                        bytes.len() + chunk.len() <= 32 * 1024 * 1024,
+                        "Preview exceeds 32 MB"
+                    );
+                    bytes.extend_from_slice(&chunk);
+                }
+                events.unbounded_send(Event::Preview(
+                    hash,
+                    std::sync::Arc::new(Image::from_bytes(format, bytes)),
+                ))?;
+                return Ok(());
+            }
+            let bytes = response.bytes().await?;
+            notice = save(&format!("output.{ext}"), &bytes)?;
+            Page::Generate
+        }
+        Download(repo, file) => {
+            post(
+                api,
+                "/api/v1/models/download/queue",
+                json!({"repo_id":repo,"filename":file,"revision":"main","engine":"llama.cpp"}),
+            )
+            .await?;
+            Page::Models
+        }
+        Transfer(id, op) => {
+            ensure!(
+                matches!(op.as_str(), "pause" | "resume" | "cancel" | "dismiss"),
+                "Invalid action"
+            );
+            post(
+                api,
+                &format!("/api/v1/models/download/{op}"),
+                json!({"job_id":id}),
+            )
+            .await?;
+            Page::Models
+        }
+        Load(id) => {
+            post(
+                api,
+                "/api/v1/models/prepare",
+                json!({"model_id":id,"mode":"chat"}),
+            )
+            .await?;
+            notice = "Model prepared".into();
+            Page::Models
+        }
+        Unload => {
+            checked(api.request(Method::DELETE, "/api/v1/models/loaded")).await?;
+            notice = "Models unloaded".into();
+            Page::Models
+        }
+        Runtime(id, active) => {
+            let op = if active { "deactivate" } else { "activate" };
+            post(api, &format!("/api/v1/runtimes/{op}"), json!({"id":id})).await?;
+            Page::Runtimes
+        }
+        Install(engine) => {
+            post(
+                api,
+                &format!("/api/v1/engines/{}/ensure", segment(&engine)?),
+                json!({}),
+            )
+            .await?;
+            Page::Runtimes
+        }
+        Memory(body) => {
+            post(api, "/api/v1/memories", json!({"text":body})).await?;
+            Page::Memories
+        }
+        Pin(id, pinned) => {
+            checked(
+                api.request(
+                    Method::PATCH,
+                    &format!("/api/v1/memories/{}", segment(&id)?),
+                )
+                .json(&json!({"pinned":pinned})),
+            )
+            .await?;
+            Page::Memories
+        }
+        Schedule(paused) => {
+            let op = if paused { "resume" } else { "pause" };
+            post(api, &format!("/api/v1/automations/{op}"), json!({})).await?;
+            Page::Zots
+        }
+        StopComputer(id) => {
+            post(
+                api,
+                &format!("{COMPUTER}/{}/stop", segment(&id)?),
+                json!({}),
+            )
+            .await?;
+            Page::Computer
+        }
+        Rename(id, title) => {
+            checked(
+                api.request(Method::PATCH, &format!("{CHATS}/{}", segment(&id)?))
+                    .json(&json!({"title":title})),
+            )
+            .await?;
+            Page::Chat
+        }
+        Remove(id) => {
+            checked(api.request(Method::DELETE, &format!("{CHATS}/{}", segment(&id)?))).await?;
+            events.unbounded_send(Event::Thread(String::new(), vec![]))?;
+            Page::Chat
+        }
+        Export(id) => {
+            let bundle = get(api, &format!("{CHATS}/{}/export", segment(&id)?)).await?;
+            notice = save("conversation.json", &serde_json::to_vec_pretty(&bundle)?)?;
+            Page::Settings
+        }
+        Import(path) => {
+            let file = std::fs::File::open(path)?;
+            ensure!(
+                file.metadata()?.is_file() && file.metadata()?.len() <= 64 * 1024 * 1024,
+                "Expected a JSON file up to 64 MB"
+            );
+            post(
+                api,
+                &format!("{CHATS}/import"),
+                serde_json::from_reader(file)?,
+            )
+            .await?;
+            Page::Chat
+        }
+    };
+    let data = visit(api, &page).await?;
+    if matches!(page, Page::Chat | Page::Models) {
+        crate::session::refresh(api, events).await?;
+    }
+    events.unbounded_send(Event::Panel(page, data, notice))?;
+    Ok(())
+}
+
+async fn run_agent(api: &Daemon, id: &str, prompt: String) -> Result<()> {
+    post(
+        api,
+        &format!("{AGENTS}/{}/runs", segment(id)?),
+        json!({"text":prompt,"runId":uuid::Uuid::new_v4(),"images":[]}),
+    )
+    .await
+}

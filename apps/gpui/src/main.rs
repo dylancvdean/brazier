@@ -1,3 +1,9 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod panels;
+mod smoke;
+mod workspace;
+use panels::{Fields, chat_model, task};
+use workspace::{Action as Command, Page};
 mod daemon;
 mod session;
 
@@ -24,7 +30,17 @@ struct Desktop {
     model: String,
     messages: Vec<Value>,
     leaf: Option<String>,
-    library: bool,
+    details: std::collections::HashSet<String>,
+    host: String,
+    page: Page,
+    panel: Value,
+    notice: String,
+    fields: Fields,
+    confirm_delete: bool,
+    options: session::Options,
+    generating: bool,
+    media_model: String,
+    preview: Option<(String, std::sync::Arc<Image>)>,
     busy: bool,
     streaming: bool,
     status: String,
@@ -60,6 +76,40 @@ impl Desktop {
             }
         })
         .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(3))
+                    .await;
+                if this
+                    .update(cx, |view, cx| {
+                        if view.busy || !view.status.is_empty() {
+                            return;
+                        }
+                        if matches!(view.page, Page::Agent(_))
+                            && view.panel["runs"].as_array().is_some_and(|runs| {
+                                runs.iter().any(|run| run["status"] == "running")
+                            })
+                        {
+                            view.start(Job::Work(Command::Visit(view.page.clone())));
+                            cx.notify();
+                        } else if view.page == Page::Models
+                            && view
+                                .downloads
+                                .iter()
+                                .any(|d| d["status"] == "downloading" || d["status"] == "queued")
+                        {
+                            view.start(Job::Refresh);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         let mut view = Self {
             jobs,
             chats: vec![],
@@ -69,7 +119,17 @@ impl Desktop {
             model: String::new(),
             messages: vec![],
             leaf: None,
-            library: false,
+            details: Default::default(),
+            host: "This computer".into(),
+            page: Page::Chat,
+            panel: Value::Null,
+            notice: String::new(),
+            confirm_delete: false,
+            options: Default::default(),
+            generating: false,
+            media_model: String::new(),
+            preview: None,
+            fields: Fields::new(window, cx),
             busy: false,
             streaming: false,
             status: String::new(),
@@ -92,9 +152,21 @@ impl Desktop {
         if self.busy {
             return;
         }
+        self.confirm_delete = false;
+        self.notice.clear();
+        self.preview = None;
+        if matches!(job, Job::Work(Command::Visit(Page::Host))) {
+            self.status.clear();
+            self.page = Page::Host;
+            self.panel = Value::Null;
+            return;
+        }
         self.status = match job {
             Job::Send { .. } => "Sending…",
-            Job::Download(..) => "Queuing…",
+            Job::Work(Command::Generate(..)) => {
+                self.generating = true;
+                "Generating media…"
+            }
             _ => "Loading…",
         }
         .into();
@@ -106,37 +178,63 @@ impl Desktop {
 
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            Event::Preview(hash, image) => self.preview = Some((hash, image)),
+            Event::Transcript(t) => {
+                self.draft.update(cx, |s, cx| {
+                    s.set_value(format!("{} {}", s.value(), t).trim().to_owned(), window, cx)
+                });
+                self.options.attachment = None;
+            }
+            Event::Host(host) => {
+                self.host = host;
+                self.options = Default::default();
+                self.fields = Fields::new(window, cx);
+                self.media_model.clear();
+                self.draft.update(cx, |s, cx| s.set_value("", window, cx));
+                self.search.update(cx, |s, cx| s.set_value("", window, cx));
+                self.repo.update(cx, |s, cx| s.set_value("", window, cx));
+                self.file.update(cx, |s, cx| s.set_value("", window, cx));
+                self.panel = Value::Null;
+                self.receive(Event::Thread(String::new(), vec![]), window, cx);
+            }
+            Event::Panel(page, data, notice) => {
+                self.page = page;
+                self.panel = data;
+                self.notice = notice;
+            }
             Event::Library(chats, models, downloads) => {
                 self.chats = chats
                     .into_iter()
                     .filter(|c| c["agent_session_id"].is_null())
                     .collect();
-                self.models = models
-                    .into_iter()
-                    .filter(|m| {
-                        m["operations"]
-                            .as_array()
-                            .is_none_or(|ops| ops.iter().any(|op| op == "chat"))
-                    })
-                    .collect();
+                self.models = models;
                 self.downloads = downloads;
-                if !self.models.iter().any(|m| m["id"] == self.model) {
+                if !self
+                    .models
+                    .iter()
+                    .any(|m| m["id"] == self.model && chat_model(m))
+                {
                     self.model = self
                         .models
-                        .first()
+                        .iter()
+                        .find(|m| chat_model(m))
                         .map(|m| text(&m["id"]))
                         .unwrap_or_default();
                 }
             }
             Event::Thread(id, messages) => {
+                if self.chat != id {
+                    self.details.clear()
+                }
                 self.chat = id;
                 self.messages = messages;
                 self.reply.clear();
                 self.leaf = None;
-                self.library = false;
+                self.page = Page::Chat;
                 self.scroll.scroll_to_bottom();
             }
             Event::Saved(prompt) => {
+                self.options.attachment = None;
                 if self.draft.read(cx).value().trim() == prompt {
                     self.draft
                         .update(cx, |state, cx| state.set_value("", window, cx));
@@ -154,6 +252,7 @@ impl Desktop {
             }
             Event::Finished(result) => {
                 self.busy = false;
+                self.generating = false;
                 self.streaming = false;
                 self.status = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
             }
@@ -161,11 +260,11 @@ impl Desktop {
     }
 
     fn send(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.library {
+        if self.busy || self.page != Page::Chat {
             return;
         }
         if self.model.is_empty() {
-            self.library = true;
+            self.page = Page::Models;
             cx.notify();
             return;
         }
@@ -177,6 +276,7 @@ impl Desktop {
             chat: self.chat.clone(),
             model: self.model.clone(),
             prompt,
+            options: self.options.clone(),
             history: branch(&self.messages, self.leaf.as_deref()),
         });
         cx.notify();
@@ -192,12 +292,16 @@ impl Desktop {
             }
             let id = text(&c["id"]);
             list = list.child(
-                control(("chat", i), title, !self.library && self.chat == id, cx).on_click(
-                    cx.listener(move |view, _, _, cx| {
-                        view.start(Job::Open(id.clone()));
-                        cx.notify()
-                    }),
-                ),
+                control(
+                    ("chat", i),
+                    title,
+                    self.page == Page::Chat && self.chat == id,
+                    cx,
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.start(Job::Open(id.clone()));
+                    cx.notify()
+                })),
             );
         }
         column()
@@ -229,7 +333,7 @@ impl Desktop {
                             view.messages.clear();
                             view.reply.clear();
                             view.leaf = None;
-                            view.library = false;
+                            view.page = Page::Chat;
                             cx.notify()
                         }
                     },
@@ -237,16 +341,7 @@ impl Desktop {
             )
             .child(Input::new(&self.search))
             .child(list)
-            .child(
-                control("library", "Models & downloads", self.library, cx).on_click(cx.listener(
-                    |view, _, _, cx| {
-                        if !view.busy {
-                            view.library = !view.library;
-                            cx.notify()
-                        }
-                    },
-                )),
-            )
+            .child(self.navigation(cx))
     }
 
     fn models(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -256,11 +351,36 @@ impl Desktop {
             .flex_1()
             .p_6()
             .gap_3()
-            .child(heading("Chat models"));
+            .child(heading("Chat models"))
+            .child(
+                row()
+                    .gap_2()
+                    .child(task(
+                        "discover",
+                        "Discover",
+                        Command::Visit(Page::Discover),
+                        cx,
+                    ))
+                    .child(task(
+                        "runtimes",
+                        "Runtimes",
+                        Command::Visit(Page::Runtimes),
+                        cx,
+                    ))
+                    .when(!self.model.is_empty(), |d| {
+                        d.child(task(
+                            "load",
+                            "Load selected",
+                            Command::Load(self.model.clone()),
+                            cx,
+                        ))
+                    })
+                    .child(task("unload", "Unload", Command::Unload, cx)),
+            );
         if self.models.is_empty() {
             panel=panel.child("No chat models found. Download a GGUF below or connect a model in the existing client.")
         }
-        for (i, m) in self.models.iter().enumerate() {
+        for (i, m) in self.models.iter().filter(|m| chat_model(m)).enumerate() {
             let id = text(&m["id"]);
             panel = panel.child(
                 control(
@@ -272,7 +392,7 @@ impl Desktop {
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if !view.busy {
                         view.model = id.clone();
-                        view.library = false;
+                        view.page = Page::Chat;
                         cx.notify()
                     }
                 })),
@@ -292,7 +412,7 @@ impl Desktop {
                             let repo = view.repo.read(cx).value().trim().to_owned();
                             let file = view.file.read(cx).value().trim().to_owned();
                             if repo.contains('/') && file.to_lowercase().ends_with(".gguf") {
-                                view.start(Job::Download(repo, file))
+                                view.start(Job::Work(Command::Download(repo, file)))
                             } else {
                                 view.status = "Enter an owner/repo and a .gguf filename.".into()
                             }
@@ -300,7 +420,8 @@ impl Desktop {
                         }),
                     )),
                 );
-        for job in &self.downloads {
+        for (i, job) in self.downloads.iter().enumerate() {
+            panel = panel.child(self.transfer(i, job, cx));
             let mb = job["bytes_downloaded"].as_u64().unwrap_or_default() / 1_000_000;
             panel = panel.child(format!(
                 "{}   ·   {}   ·   {mb} MB   {}",
@@ -348,6 +469,16 @@ impl Desktop {
             .enumerate()
         {
             let body = text(&m["content"]);
+            let mut extra = text(&m["metadata"]["reasoning_content"]);
+            if let Some(calls) = m["tool_calls"].as_array() {
+                for call in calls {
+                    extra.push_str(&format!(
+                        "\n{} · {}",
+                        text(&call["function"]["name"]),
+                        text(&call["function"]["arguments"])
+                    ))
+                }
+            }
             let user = m["role"] == "user";
             let id = text(&m["id"]);
             let label = if user {
@@ -359,11 +490,25 @@ impl Desktop {
                     .to_owned()
             };
             let copy = body.clone();
-            let header = row()
+            let show = self.details.contains(&id);
+            let details_id = id.clone();
+            let mut header = row()
                 .gap_2()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(div().flex_1().truncate().child(label))
+                .when(!extra.is_empty(), |d| {
+                    d.child(
+                        control(("details", i), "Details", show, cx).on_click(cx.listener(
+                            move |view, _, _, cx| {
+                                if !view.details.remove(&details_id) {
+                                    view.details.insert(details_id.clone());
+                                }
+                                cx.notify()
+                            },
+                        )),
+                    )
+                })
                 .child(
                     control(("fork", i), "Branch here", false, cx).on_click(cx.listener(
                         move |view, _, _, cx| {
@@ -379,6 +524,34 @@ impl Desktop {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                     }),
                 );
+            let siblings: Vec<_> = self
+                .messages
+                .iter()
+                .filter(|other| {
+                    other["parent_id"] == m["parent_id"]
+                        && other["role"] == m["role"]
+                        && other["status"] != "superseded"
+                })
+                .collect();
+            if siblings.len() > 1
+                && let Some(idx) = siblings.iter().position(|other| other["id"] == m["id"])
+            {
+                let next = text(&siblings[(idx + 1) % siblings.len()]["id"]);
+                header = header.child(
+                    control(
+                        ("sibling", i),
+                        format!("{} / {} →", idx + 1, siblings.len()),
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if !v.busy {
+                            v.leaf = Some(session::descendant(&v.messages, &next));
+                            cx.notify()
+                        }
+                    })),
+                );
+            }
             thread = thread.child(
                 column()
                     .flex_shrink_0()
@@ -388,11 +561,28 @@ impl Desktop {
                     .gap_1()
                     .when(user, |d| d.bg(cx.theme().tokens.accent))
                     .child(header)
-                    .child(body),
+                    .when(show, |d| {
+                        d.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(extra),
+                        )
+                    })
+                    .when_else(
+                        user,
+                        |d| d.child(body.clone()),
+                        |d| d.child(markdown(("message", i), &body)),
+                    ),
             );
         }
         if !self.reply.is_empty() {
-            thread = thread.child(div().px_4().flex_shrink_0().child(self.reply.clone()))
+            thread = thread.child(
+                div()
+                    .px_4()
+                    .flex_shrink_0()
+                    .child(markdown("reply", &self.reply)),
+            )
         }
         let button = if self.streaming {
             "Stop"
@@ -405,6 +595,7 @@ impl Desktop {
             column()
                 .p_4()
                 .gap_2()
+                .child(self.composer_tools(cx))
                 .child(Textarea::new(&self.draft))
                 .child(
                     row()
@@ -439,6 +630,19 @@ impl Desktop {
     }
 }
 
+fn markdown(id: impl Into<ElementId>, body: &str) -> impl IntoElement {
+    // Untrusted messages cannot fetch arbitrary images or launch custom URL schemes.
+    gpui_kit::component::text::TextView::markdown(id, body.to_owned())
+        .selectable(true)
+        .image_source(|_| ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
+        .on_link_click(|link, _, _, cx| {
+            if let Ok(url) = reqwest::Url::parse(link)
+                && matches!(url.scheme(), "https" | "http")
+            {
+                cx.open_url(url.as_str())
+            }
+        })
+}
 fn row() -> Div {
     div().flex().items_center()
 }
@@ -468,8 +672,8 @@ fn control(
 
 impl Render for Desktop {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = if self.library {
-            "Models & downloads".into()
+        let title = if self.page != Page::Chat {
+            self.page.label().to_owned()
         } else if self.model.is_empty() {
             "Select a model".into()
         } else {
@@ -483,14 +687,27 @@ impl Render for Desktop {
             .child(div().flex_1().min_w_0().overflow_hidden().child(
                 control("picker", title, false, cx).on_click(cx.listener(|view, _, _, cx| {
                     if !view.busy {
-                        view.library = !view.library;
+                        view.page = if view.page == Page::Chat {
+                            Page::Models
+                        } else {
+                            Page::Chat
+                        };
                         cx.notify()
                     }
                 })),
             ))
+            .child(task(
+                "host",
+                self.host.clone(),
+                Command::Visit(Page::Host),
+                cx,
+            ))
             .child(
                 control("refresh", "Refresh", false, cx).on_click(cx.listener(|view, _, _, cx| {
-                    view.start(Job::Refresh);
+                    view.start(match &view.page {
+                        Page::Chat | Page::Models => Job::Refresh,
+                        p => Job::Work(Command::Visit(p.clone())),
+                    });
                     cx.notify()
                 })),
             );
@@ -498,10 +715,27 @@ impl Render for Desktop {
         if !self.status.is_empty() {
             pane = pane.child(div().px_5().py_2().text_sm().child(self.status.clone()))
         }
-        pane = if self.library {
+        if !self.notice.is_empty() {
+            pane = pane.child(div().px_5().child(self.notice.clone()))
+        }
+        if self.generating {
+            pane = pane.child(
+                control("cancel-gen", "Cancel generation", false, cx).on_click(cx.listener(
+                    |view, _, _, cx| {
+                        let _ = view.jobs.send(Job::Stop);
+                        cx.notify()
+                    },
+                )),
+            )
+        }
+        pane = if self.page == Page::Models {
             pane.child(self.models(cx))
         } else {
-            pane.child(self.conversation(cx))
+            if self.page == Page::Chat {
+                pane.child(self.conversation(cx))
+            } else {
+                pane.child(self.workspace(cx))
+            }
         };
         row()
             .size_full()
@@ -521,6 +755,15 @@ impl Render for Desktop {
 
 fn main() {
     let runtime = tokio::runtime::Runtime::new().expect("Start session runtime");
+    if std::env::var("BRAZIER_PACKAGE_SMOKE").as_deref() == Ok("1") {
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(90), smoke::run())
+                .await
+                .expect("Smoke timeout")
+                .expect("Package smoke failed")
+        });
+        return;
+    }
     let (jobs, rx) = tokio::sync::mpsc::unbounded_channel();
     let (tx, events) = futures::channel::mpsc::unbounded();
     runtime.spawn(session::run(rx, tx));

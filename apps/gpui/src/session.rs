@@ -8,20 +8,61 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 const CHATS: &str = "/api/v1/conversations";
 
+#[derive(Clone, Default)]
+pub struct Options {
+    pub tools: std::collections::BTreeSet<String>,
+    pub memory: bool,
+    pub reasoning: Option<bool>,
+    pub temperature: Option<f32>,
+    pub tokens: Option<u32>,
+    pub attachment: Option<std::path::PathBuf>,
+}
+impl Options {
+    fn body(&self, model: &str, history: &[Value], id: &str, parent: &str) -> Value {
+        let mut body = json!({"model":model,"stream":true,"messages":completion(history)});
+        if !self.tools.is_empty() {
+            body["builtin_tools"] = json!(true);
+            body["builtin_tool_names"] = json!(self.tools);
+        }
+        if self.memory {
+            body["brazier_memory"] =
+                json!({"source_conversation_id":id,"source_message_id":parent});
+        }
+        if self.memory || !self.tools.is_empty() {
+            body["tool_choice"] = json!("auto");
+        }
+        if let Some(on) = self.reasoning {
+            body["enable_reasoning"] = json!(on)
+        }
+        if let Some(temp) = self.temperature {
+            body["temperature"] = json!(temp)
+        }
+        if let Some(tokens) = self.tokens {
+            body["max_tokens"] = json!(tokens)
+        }
+        body
+    }
+}
 pub enum Job {
     Refresh,
+    Connect(Option<(String, String)>),
     Open(String),
     Send {
         chat: String,
         model: String,
         prompt: String,
         history: Vec<Value>,
+        options: Options,
     },
-    Download(String, String),
+    Work(crate::workspace::Action),
     Stop,
 }
 
 pub enum Event {
+    Host(String),
+    Transcript(String),
+    Preview(String, std::sync::Arc<gpui_kit::Image>),
+    Panel(crate::workspace::Page, Value, String),
     Library(Vec<Value>, Vec<Value>, Vec<Value>),
     Thread(String, Vec<Value>),
     Delta(String),
@@ -43,6 +84,22 @@ pub fn text(v: &Value) -> String {
     } else {
         v.as_str().unwrap_or_default().into()
     }
+}
+
+pub fn descendant(items: &[Value], id: &str) -> String {
+    let children: HashMap<_, _> = items
+        .iter()
+        .filter(|m| m["status"] != "superseded")
+        .filter_map(|m| Some((m["parent_id"].as_str()?, m["id"].as_str()?)))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut current = id;
+    while seen.insert(current)
+        && let Some(&next) = children.get(current)
+    {
+        current = next;
+    }
+    current.to_owned()
 }
 
 // Follow one leaf back to the root so sibling replies never leak into the prompt.
@@ -85,13 +142,22 @@ fn completion(history: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
-    let (chats, models, jobs) = tokio::try_join!(
+pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
+    let (chats, models, jobs) = tokio::join!(
         api.list(CHATS),
         api.list("/v1/models"),
         api.list("/api/v1/models/downloads")
-    )?;
-    events.unbounded_send(Event::Library(chats, models, jobs))?;
+    );
+    let downloads = match jobs {
+        Err(e)
+            if e.downcast_ref::<reqwest::Error>().is_none()
+                && api.origin().starts_with("https:") =>
+        {
+            vec![]
+        }
+        other => other?,
+    };
+    events.unbounded_send(Event::Library(chats?, models?, downloads))?;
     Ok(())
 }
 
@@ -133,6 +199,7 @@ async fn stream(
     id: &str,
     model: &str,
     history: &[Value],
+    options: &Options,
     jobs: &mut UnboundedReceiver<Job>,
 ) -> Result<()> {
     let parent = history.last().context("Empty turn")?["id"]
@@ -144,7 +211,7 @@ async fn stream(
             .header("x-brazier-mode", "chat")
             .header("x-brazier-conversation", id)
             .header("x-brazier-parent-message", parent)
-            .json(&json!({"model":model,"stream":true,"messages":completion(history)})),
+            .json(&options.body(model, history, id, parent)),
     )
     .await?;
     events.unbounded_send(Event::Ready)?;
@@ -178,14 +245,13 @@ async fn execute(
 ) -> Result<()> {
     match job {
         Job::Open(id) => return open(api, events, &id).await,
-        Job::Download(repo, file) => {
-            checked(api.request(Method::POST,"/api/v1/models/download/queue").json(&json!({"repo_id":repo,"filename":file,"revision":"main","engine":"llama.cpp"}))).await?;
-        }
+        Job::Work(action) => return crate::workspace::execute(api, action, events, jobs).await,
         Job::Send {
             mut chat,
             model,
             prompt,
             mut history,
+            options,
         } => {
             if chat.is_empty() {
                 let title: String = prompt.chars().take(60).collect();
@@ -202,8 +268,27 @@ async fn execute(
                     .to_owned();
                 events.unbounded_send(Event::Thread(chat.clone(), vec![]))?;
             }
-            let body =
-                json!({"role":"user","content":prompt,"parent_id":history.last().map(|m|&m["id"])});
+            let content = if let Some(path) = options.attachment.as_ref() {
+                use base64::Engine;
+                let meta = tokio::fs::metadata(path).await?;
+                anyhow::ensure!(
+                    meta.is_file() && meta.len() <= 32 * 1024 * 1024,
+                    "Select a file up to 32 MB"
+                );
+                let bytes = tokio::fs::read(path).await?;
+                let name = path
+                    .file_name()
+                    .context("Missing file name")?
+                    .to_string_lossy();
+                let mime = mime_guess::from_path(path)
+                    .first_or_octet_stream()
+                    .to_string();
+                let blob=checked(api.request(Method::POST,"/api/v1/blobs").json(&json!({"filename":name,"mime_type":mime,"data_base64":base64::engine::general_purpose::STANDARD.encode(bytes)}))).await?.json::<Value>().await?;
+                json!([{"type":"text","text":prompt},{"type":"brazier_blob","brazier_blob":{"sha256":blob["sha256"],"mime_type":blob["mime_type"],"name":name}}])
+            } else {
+                json!(prompt)
+            };
+            let body = json!({"role":"user","content":content,"parent_id":history.last().map(|m|&m["id"])});
             let saved = checked(
                 api.request(Method::POST, &format!("{CHATS}/{chat}/messages"))
                     .json(&body),
@@ -214,12 +299,12 @@ async fn execute(
             history.push(saved);
             events.unbounded_send(Event::Saved(prompt))?;
             events.unbounded_send(Event::Thread(chat.clone(), history.clone()))?;
-            let result = stream(api, events, &chat, &model, &history, jobs).await;
+            let result = stream(api, events, &chat, &model, &history, &options, jobs).await;
             open(api, events, &chat).await?;
             refresh(api, events).await?;
             return result;
         }
-        Job::Stop => return Ok(()),
+        Job::Stop | Job::Connect(_) => return Ok(()),
         Job::Refresh => {}
     }
     refresh(api, events).await
@@ -227,11 +312,24 @@ async fn execute(
 
 pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
     let mut api = None;
+    let mut remote: Option<Daemon> = None;
     while let Some(job) = jobs.recv().await {
         if matches!(job, Job::Stop) {
             continue;
         }
         let result = async {
+            if let Job::Connect(Some((origin, key))) = job {
+                let candidate = Daemon::remote(&origin, key).await?;
+                refresh(&candidate, &events).await?;
+                events.unbounded_send(Event::Host(candidate.origin().to_owned()))?;
+                remote = Some(candidate);
+                return Ok(());
+            }
+            if let Some(host) = remote.as_ref()
+                && !matches!(job, Job::Connect(None))
+            {
+                return execute(host, job, &events, &mut jobs).await;
+            }
             if api.is_none() {
                 let binary = std::env::current_exe()?
                     .with_file_name(format!("brazierd{}", std::env::consts::EXE_SUFFIX));
@@ -240,13 +338,21 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                         .await?,
                 );
             }
+            if matches!(job, Job::Connect(None)) {
+                refresh(api.as_ref().unwrap(), &events).await?;
+                remote = None;
+                events.unbounded_send(Event::Host("This computer".into()))?;
+                return Ok(());
+            }
             execute(api.as_ref().unwrap(), job, &events, &mut jobs).await
         }
         .await;
-        if result.as_ref().is_err_and(|e| {
-            e.downcast_ref::<reqwest::Error>()
-                .is_some_and(|e| e.is_connect())
-        }) {
+        if remote.is_none()
+            && result.as_ref().is_err_and(|e| {
+                e.downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.is_connect())
+            })
+        {
             api = None
         }
         if events.unbounded_send(Event::Finished(result)).is_err() {
@@ -262,6 +368,7 @@ mod tests {
     fn separate_branches() {
         let rows = json!([{"id":"1"},{"id":"2","parent_id":"1"},{"id":"3","parent_id":"1"},{"id":"4","status":"superseded"}]);
         let items = rows.as_array().unwrap();
+        assert_eq!(descendant(items, "1"), "3");
         assert_eq!(branch(items, None), [items[0].clone(), items[2].clone()]);
         assert_eq!(branch(items, Some("2")), items[..2]);
     }
@@ -272,6 +379,19 @@ mod tests {
         assert!(matches!(rx.try_recv(),Ok(Event::Delta(s)) if s=="hello"));
         assert!(frame(b"data: [DONE]\r\n", &tx).unwrap());
         assert!(frame(br#"data: {"error":{"message":"failed"}}"#, &tx).is_err());
+    }
+    #[test]
+    fn options_are_opt_in_and_carry_turn_context() {
+        let mut options = Options::default();
+        let initial = options.body("m", &[], "c", "p");
+        assert!(initial.get("builtin_tools").is_none() && initial.get("brazier_memory").is_none());
+        options.tools.insert("knowledge_search".into());
+        options.memory = true;
+        options.tokens = Some(512);
+        let body = options.body("m", &[], "c", "p");
+        assert_eq!(body["builtin_tool_names"], json!(["knowledge_search"]));
+        assert_eq!(body["brazier_memory"]["source_message_id"], "p");
+        assert_eq!(body["max_tokens"], 512);
     }
     #[tokio::test]
     #[ignore = "requires adjacent built brazierd"]
@@ -287,6 +407,31 @@ mod tests {
         let (tx, _rx) = futures::channel::mpsc::unbounded();
         refresh(&second, &tx).await?;
         drop(second);
+        use crate::workspace::{Action, Page};
+        let (_send, mut jobs) = tokio::sync::mpsc::unbounded_channel();
+        for page in [
+            Page::Agents,
+            Page::Zots,
+            Page::Computer,
+            Page::Tools,
+            Page::Memories,
+            Page::Knowledge,
+            Page::Generate,
+            Page::Runtimes,
+        ] {
+            let name = page.label();
+            crate::workspace::execute(&api, Action::Visit(page), &tx, &mut jobs)
+                .await
+                .context(name)?;
+        }
+        crate::workspace::execute(&api, Action::Memory("Test memory".into()), &tx, &mut jobs)
+            .await?;
+        assert_eq!(
+            api.list("/api/v1/memories").await?[0]["text"],
+            "Test memory"
+        );
+        crate::workspace::execute(&api, Action::FindKnowledge("test".into()), &tx, &mut jobs)
+            .await?;
         let chat = checked(
             api.request(Method::POST, CHATS)
                 .json(&json!({"title":"Test"})),
@@ -302,6 +447,16 @@ mod tests {
         )
         .await?;
         assert_eq!(api.list(&path).await?[0]["content"], "Hello");
+        crate::workspace::execute(
+            &api,
+            Action::Rename(id.into(), "Changed".into()),
+            &tx,
+            &mut jobs,
+        )
+        .await?;
+        assert_eq!(api.list(CHATS).await?[0]["title"], "Changed");
+        crate::workspace::execute(&api, Action::Remove(id.into()), &tx, &mut jobs).await?;
+        assert!(api.list(CHATS).await?.is_empty());
         drop(api);
         assert!(!dir.path().join("desktop-ready.json").exists());
         Ok(())

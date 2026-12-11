@@ -4,39 +4,26 @@ For iOS TestFlight builds from `master`, see the
 [mobile cloud build setup](../apps/mobile/README.md#testflight-with-xcode-cloud).
 Mobile builds use Xcode Cloud and are independent of the desktop release tags below.
 
-Every desktop release is created by tagging the same version recorded in the
-root and desktop manifests, for example `v0.2.2`. The GitHub Actions release
-workflow builds platform distributions:
+Release tags must match the root package, Cargo workspace and native macOS
+versions. The workflow verifies the exact tagged commit and builds these packages.
 
-- an Apple Silicon macOS DMG and ZIP, signed with the project's Developer ID
-  certificate and notarized by Apple;
-- a Linux x86_64 AppImage, always named `Brazier.AppImage`, with
-  `latest-linux.yml` update metadata;
-- a Windows x86_64 NSIS installer, always named `Brazier-Setup.exe`. With the
-  Windows signing secrets configured it is Authenticode-signed and accompanied
-  by `latest.yml`. Without those secrets it is unsigned, for manual installation
-  only, and no Windows updater metadata is published.
+- **Brazier.dmg** contains the Apple Silicon GPUI app and the verified daemon and safety helper. Apple Developer ID signing and notarization are mandatory.
+- **BrazierNative-macOS-arm64.dmg** and the native ZIP retain the SwiftUI app and its independent Sparkle feed.
+- **Brazier.AppImage** contains the x86_64 GPUI client, daemon, safety helper and input guard.
+- **Brazier-Setup.exe** installs the x86_64 GPUI app, daemon and safety helper. Windows remains experimental.
 
-The AppImage and macOS updater use the GitHub Releases feed configured in the
-desktop build. Electron's updater validates the SHA-512 recorded in the
-platform metadata; macOS also validates the downloaded application's code
-signature. A network or update failure never blocks launching Brazier.
+Linux and Windows use electron-builder only to wrap a prepackaged directory.
+The directory comes from `apps/gpui/stage.mjs` and contains Rust executables and
+license files. The Arch source package installs the same binaries directly.
+GPUI updates currently require downloading a new installer or using the system
+package manager. The release omits Electron updater manifests so existing
+clients do not silently switch to GPUI.
 
-Arch users should install the `PKGBUILD`/AUR package instead. Pacman/AUR owns
-updates for that install and the application updater is not involved.
-
-## AppImage update behavior
-
-The AppImage is deliberately versionless. Download it once to a durable
-location such as `~/Applications/Brazier.AppImage` and create any desktop-file
-entry against that path. When the app offers an update and the user chooses
-**Restart and update**, electron-updater replaces the running `APPIMAGE` path
-in place. The desktop launcher therefore continues to point at the same file;
-releases do not leave old versioned AppImages behind.
-
-The Linux updater is disabled unless the process was launched as an AppImage.
-It is also disabled for `BRAZIER_INSTALLED=1`, which is how the PKGBUILD marks
-the pacman-managed installation.
+Build a local macOS candidate with `bash apps/gpui/bundle.sh release`. It uses
+ad hoc signing. The release workflow separately signs and notarizes the app
+and DMG. The installed-package probe starts a private daemon, runs the client
+session worker, opens and removes a temporary agent session and checks shutdown.
+It runs without a GPU and does not exercise window rendering or model inference.
 
 ## Release credentials
 
@@ -44,21 +31,18 @@ The `Release` workflow intentionally fails rather than produce an unsigned
 macOS application. Configure these repository Action secrets before the first
 tag:
 
-- `MACOS_CERTIFICATE_P12`: base64 or file URL accepted by electron-builder's
-  `CSC_LINK`, containing the Developer ID Application certificate;
-- `MACOS_CERTIFICATE_PASSWORD`;
+- `MACOS_CERTIFICATE_P12` containing the base64-encoded Developer ID Application certificate and private key,
+- `MACOS_CERTIFICATE_PASSWORD`,
 - `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID` for notarization.
 - `WINDOWS_CERTIFICATE_P12` and `WINDOWS_CERTIFICATE_PASSWORD` for the optional
-  Windows Authenticode signature. Windows packaging always runs. Without either
+  Windows Authenticode signature. Use a base64-encoded P12. Windows packaging always runs. Without either
   secret it produces an unsigned installer for manual installation, which can
   trigger Windows publisher/SmartScreen warnings. Configuring either requires
-  both, and signed builds enforce successful signing. Signature verification in
-  the updater remains enabled; unsigned builds do not publish `latest.yml`.
+  both, and signed builds enforce successful signing. The workflow verifies the signed payload before packaging.
 
 GitHub's OIDC token signs each executable distribution, the macOS ZIP, the SPDX
 SBOM, and `SHA512SUMS` with Sigstore; no Linux private signing key is stored in
-GitHub. Updater metadata is covered by `SHA512SUMS` but does not receive a
-separate Sigstore bundle. Verify the fixed-name AppImage (and its bundle) with:
+GitHub. Published appcasts also get a Sigstore bundle. Verify the fixed-name AppImage (and its bundle) with:
 
 ```sh
 cosign verify-blob \

@@ -1030,10 +1030,12 @@ name = "brazier"
 version = "0.5.1-beta.16"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "brazier-protocol",
  "futures",
  "gpui-kit",
  "libc",
+ "mime_guess",
  "reqwest 0.12.28",
  "serde_json",
  "tempfile",

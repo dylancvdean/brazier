@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, statSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, writeFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -18,3 +18,23 @@ test('artifact verifies platform and exact source, preserves executables, and re
   writeFileSync(join(output, 'brazierd'), 'corrupted')
   assert.throws(() => verify({ directory: output, sha, target }), /checksum mismatch/)
 })
+
+import { stageDesktop } from '../apps/gpui/stage.mjs'
+
+for (const [platform, binaries] of Object.entries({
+  linux: ['brazier', 'brazierd', 'brazier-safety', 'brazier-input-guard'],
+  win32: ['brazier.exe', 'brazierd.exe', 'brazier-safety.exe'],
+})) {
+  test(platform + ' installer stages only the GPUI application, helpers and licenses', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gpui staging '))
+    const release = join(root, 'target/release')
+    mkdirSync(release, { recursive: true })
+    for (const file of [...binaries, 'electron', 'app.asar']) writeFileSync(join(release, file), file)
+    const licenses = ['LICENSE', 'THIRD_PARTY_NOTICES.md']
+    for (const file of licenses) writeFileSync(join(root, file), file)
+    assert.throws(() => stageDesktop(root, platform), /THIRD_PARTY_LICENSES/)
+    writeFileSync(join(root, 'target/THIRD_PARTY_LICENSES.txt'), 'licenses')
+    const stage = stageDesktop(root, platform)
+    assert.deepEqual(readdirSync(stage).sort(), [...binaries, ...licenses, 'THIRD_PARTY_LICENSES.txt'].sort())
+  })
+}

@@ -19,7 +19,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  ELECTRON_CACHE: ${{ github.workspace }}/.cache/electron
 
 jobs:
   validate:
@@ -42,7 +41,7 @@ jobs:
           tag="${REQUESTED_TAG:-${GITHUB_REF_NAME}}"
           case "$tag" in v*) ;; *) echo "Release tags must start with v" >&2; exit 1;; esac
           root_version="$(node -p 'require("./package.json").version')"
-          desktop_version="$(node -p 'require("./apps/desktop/package.json").version')"
+          desktop_version="$(awk -F '"' '/^version = / {print $2;exit}' Cargo.toml)"
           native_version="$(cat apps/macos/version.txt)"
           expected_root="v$root_version"
           expected_desktop="v$desktop_version"
@@ -90,7 +89,7 @@ jobs:
       - name: Install test toolchains
         if: steps.ci.outputs.reused != 'true'
         run: |
-          sudo apt-get install -y poppler-utils
+          sudo apt-get install -y poppler-utils libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libwayland-dev libvulkan-dev
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
           bwrap --unshare-net --ro-bind / / --dev /dev --die-with-parent -- true
@@ -106,7 +105,7 @@ jobs:
         if: steps.ci.outputs.reused != 'true'
       - run: pnpm --filter @brazier/desktop test
         if: steps.ci.outputs.reused != 'true'
-      - run: pnpm --filter @brazier/desktop build
+      - run: cargo build --locked -p brazier -p brazierd
         if: steps.ci.outputs.reused != 'true'
       - run: pnpm qualification:test
         if: steps.ci.outputs.reused != 'true'
@@ -130,24 +129,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.0
       - uses: actions/download-artifact@v4
         with:
           name: daemons-macos-arm64
-          path: target/release
+          path: target/verified
       - name: Verify shared daemon artifact
         env:
           DAEMON_REF: ${{ needs.validate.outputs.commit }}
           DAEMON_TARGET: macos-arm64
-        run: node scripts/daemon-artifact.mjs verify target/release
-      - run: pnpm install --frozen-lockfile
+        run: node scripts/daemon-artifact.mjs verify target/verified
+      - name: Build GPUI with the verified daemon
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+          BRAZIER_VERIFIED_DAEMON_DIR: target/verified
+        run: bash apps/gpui/bundle.sh release
       - name: Require macOS signing credentials
         env:
           CSC_LINK: ${{ secrets.MACOS_CERTIFICATE_P12 }}
@@ -163,41 +164,27 @@ jobs:
           test -n "$APPLE_TEAM_ID"
       - name: Build signed and notarized Apple Silicon distribution
         env:
-          GH_TOKEN: ${{ github.token }}
           CSC_LINK: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          BRAZIER_BUILD_COMMIT: ${{ needs.validate.outputs.commit }}
-        run: |
-          pnpm --filter @brazier/desktop run build
-          pnpm --filter @brazier/desktop run licenses
-          # The final publish job creates exactly one GitHub Release after both
-          # platform builds and signatures are available. Publishing here would
-          # create a draft that races that final release creation.
-          pnpm --filter @brazier/desktop exec electron-builder --mac --arm64 --publish never
+        run: bash apps/gpui/release.sh
       - name: Smoke-test the application from the DMG
         env:
+          BRAZIER_BUILD_COMMIT: ${{ needs.validate.outputs.commit }}
           BRAZIER_PACKAGE_SMOKE: '1'
           BRAZIER_PACKAGE_SMOKE_OUTPUT: ${{ runner.temp }}/qualification-results/macos-arm64-dmg.json
           BRAZIER_DATA_DIR: ${{ runner.temp }}/brazier-smoke-data
         run: |
-          mkdir -p "$RUNNER_TEMP/qualification-results" "$RUNNER_TEMP/brazier-smoke-user"
-          hdiutil attach apps/desktop/dist/Brazier.dmg -mountpoint "$RUNNER_TEMP/brazier-dmg" -nobrowse
+          mkdir -p "$RUNNER_TEMP/qualification-results"
+          hdiutil attach apps/gpui/dist/Brazier.dmg -mountpoint "$RUNNER_TEMP/brazier-dmg" -nobrowse
           trap 'hdiutil detach "$RUNNER_TEMP/brazier-dmg" || hdiutil detach -force "$RUNNER_TEMP/brazier-dmg" || true' EXIT
-          "$RUNNER_TEMP/brazier-dmg/Brazier.app/Contents/MacOS/brazier" \
-            --user-data-dir="$RUNNER_TEMP/brazier-smoke-user"
+          "$RUNNER_TEMP/brazier-dmg/Brazier.app/Contents/MacOS/brazier"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-release
-          # Keep the installables and updater manifest. Blockmaps are only
-          # useful for differential updates and otherwise add release noise;
-          # builder-debug.yml is diagnostic output, not a release asset.
-          path: |
-            apps/desktop/dist/Brazier.dmg
-            apps/desktop/dist/Brazier-*-arm64-mac.zip
-            apps/desktop/dist/latest-mac.yml
+          path: apps/gpui/dist/Brazier.dmg
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -266,15 +253,17 @@ jobs:
           cache-workspace-crates: true
           save-if: false
       - run: pnpm install --frozen-lockfile
-      - name: Build AppImage distribution
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BRAZIER_BUILD_COMMIT: ${{ needs.validate.outputs.commit }}
+      - name: Install GPUI dependencies
         run: |
-          cargo build --release --locked -p brazierd -p brazier-safety -p brazier-input-guard
-          pnpm --filter @brazier/desktop run build
-          pnpm --filter @brazier/desktop run licenses
-          pnpm --filter @brazier/desktop exec electron-builder --linux AppImage --x64 --publish never
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libwayland-dev libvulkan-dev
+      - name: Stage GPUI binaries
+        run: |
+          cargo build --release --locked -p brazier -p brazierd -p brazier-safety -p brazier-input-guard
+          node scripts/third-party-licenses.mjs gpui target/THIRD_PARTY_LICENSES.txt
+          node apps/gpui/stage.mjs
+      - name: Wrap the native folder as an AppImage
+        run: pnpm --filter @brazier/desktop exec electron-builder --prepackaged "$GPUI_STAGE" --linux AppImage --x64 --publish never
       - name: Smoke-test the AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
@@ -285,21 +274,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb
-          mkdir -p "$RUNNER_TEMP/qualification-results" "$RUNNER_TEMP/brazier-smoke-user"
+          mkdir -p "$RUNNER_TEMP/qualification-results"
           chmod +x apps/desktop/dist/Brazier.AppImage
           # Exercise the same installed profile twice. The second process must
           # not overlap a daemon/worker left behind by the first clean quit.
           for launch in 1 2; do
             echo "AppImage package smoke launch $launch of 2"
-            xvfb-run -a apps/desktop/dist/Brazier.AppImage \
-              --user-data-dir="$RUNNER_TEMP/brazier-smoke-user"
+            xvfb-run -a apps/desktop/dist/Brazier.AppImage
           done
       - uses: actions/upload-artifact@v4
         with:
           name: appimage-release
           path: |
             apps/desktop/dist/Brazier.AppImage
-            apps/desktop/dist/latest-linux.yml
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -308,6 +295,8 @@ jobs:
           if-no-files-found: error
 
   windows:
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
     needs: [validate, verify]
     runs-on: windows-latest
     # Windows packaging is experimental. Preserve a failed job for diagnosis,
@@ -345,6 +334,11 @@ jobs:
           if (-not $hasCertificate) {
             Write-Output '::warning::Building an unsigned Windows installer for manual installation. Updater metadata will not be published.'
           }
+      - name: Stage GPUI binaries
+        run: |
+          cargo build --release --locked -p brazier -p brazierd -p brazier-safety
+          node scripts/third-party-licenses.mjs gpui target/THIRD_PARTY_LICENSES.txt
+          node apps/gpui/stage.mjs
       - name: Build NSIS distribution
         shell: pwsh
         env:
@@ -355,13 +349,11 @@ jobs:
           WINDOWS_SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo build --release --locked -p brazierd -p brazier-safety
-          pnpm --filter @brazier/desktop run build
-          pnpm --filter @brazier/desktop run licenses
           if ($env:WINDOWS_SIGNED -eq 'true') {
-            pnpm --filter @brazier/desktop exec electron-builder --win nsis --x64 --publish never --config.forceCodeSigning=true
+            ./apps/gpui/sign-windows.ps1
+            pnpm --filter @brazier/desktop exec electron-builder --prepackaged "$env:GPUI_STAGE" --win nsis --x64 --publish never --config.forceCodeSigning=true
           } else {
-            pnpm --filter @brazier/desktop exec electron-builder --win nsis --x64 --publish never
+            pnpm --filter @brazier/desktop exec electron-builder --prepackaged "$env:GPUI_STAGE" --win nsis --x64 --publish never
             if (Test-Path 'apps/desktop/dist/latest.yml') { Remove-Item 'apps/desktop/dist/latest.yml' }
           }
       - name: Install and smoke-test the NSIS package
@@ -371,10 +363,9 @@ jobs:
           BRAZIER_PACKAGE_SMOKE: '1'
         run: |
           $results = Join-Path $env:RUNNER_TEMP 'qualification-results'
-          $userData = Join-Path $env:RUNNER_TEMP 'brazier-smoke-user'
           $env:BRAZIER_PACKAGE_SMOKE_OUTPUT = Join-Path $results 'windows-x64-nsis.json'
           $env:BRAZIER_DATA_DIR = Join-Path $env:RUNNER_TEMP 'brazier-smoke-data'
-          New-Item -ItemType Directory -Force -Path $results, $userData | Out-Null
+          New-Item -ItemType Directory -Force -Path $results | Out-Null
           # One-click NSIS defaults to the sanitized package name, not the
           # product name. Choose an isolated install root instead of guessing
           # LocalAppData/Programs/Brazier. NSIS requires /D last and unquoted.
@@ -388,7 +379,7 @@ jobs:
           }
           $stdout = Join-Path $results 'windows-smoke.stdout.log'
           $stderr = Join-Path $results 'windows-smoke.stderr.log'
-          $process = Start-Process -PassThru -FilePath $installed -ArgumentList "--user-data-dir=`"$userData`"" -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          $process = Start-Process -PassThru -FilePath $installed -RedirectStandardOutput $stdout -RedirectStandardError $stderr
           if (-not $process.WaitForExit(120000)) {
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
             Get-Content $stdout, $stderr -ErrorAction SilentlyContinue
@@ -409,7 +400,6 @@ jobs:
           name: windows-release
           path: |
             apps/desktop/dist/Brazier-Setup.exe
-            apps/desktop/dist/latest.yml
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -458,10 +448,10 @@ jobs:
           mapfile -d '' assets < <(find . -maxdepth 1 -type f -printf '%f\0')
           test "${#assets[@]}" -gt 0
           sha512sum "${assets[@]}" > SHA512SUMS
-          # Updater manifests remain checksum-covered. Independently sign the
-          # every published artifact, including whichever platform manifests
-          # are available. Windows may be absent while that build is
-          # experimental, so do not require a hard-coded installer name.
+          # The experimental Windows build may be absent.
+          test -s Brazier.dmg
+          test -s Brazier.AppImage
+          test -s BrazierNative-macOS-arm64.dmg
           signed_assets=("${assets[@]}" SHA512SUMS)
           for asset in "${signed_assets[@]}"; do
             cosign sign-blob --yes --bundle "$asset.sigstore.json" "$asset"
@@ -469,7 +459,7 @@ jobs:
       - name: Describe Windows signing status
         run: |
           : > "$RUNNER_TEMP/release-notes.md"
-          if [[ -f release/Brazier-Setup.exe && ! -f release/latest.yml ]]; then
+          if [[ -f release/Brazier-Setup.exe && "${{ needs.windows.outputs.signed }}" != true ]]; then
             printf '%s\n' 'The Windows installer in this release is unsigned and available for manual installation. Windows may show a publisher or SmartScreen warning. Automatic Windows update metadata is not included.' > "$RUNNER_TEMP/release-notes.md"
           fi
       - name: Publish GitHub Release and updater metadata

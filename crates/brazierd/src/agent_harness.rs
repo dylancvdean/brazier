@@ -106,8 +106,16 @@ pub(crate) enum LoopDecision {
 }
 
 impl LoopGuard {
+    fn key(tool: &str, arguments: &Value) -> String {
+        // GPUI enables serde_json preserve_order in workspace builds. Nested
+        // object key order must never change a tool call identity.
+        let mut canonical = arguments.clone();
+        canonical.sort_all_objects();
+        format!("{tool}:{canonical}")
+    }
+
     pub fn before(&mut self, tool: &str, arguments: &Value) -> LoopDecision {
-        let key = format!("{tool}:{arguments}");
+        let key = Self::key(tool, arguments);
         if self.blocked.contains(&key) {
             return LoopDecision::Halt;
         }
@@ -124,7 +132,7 @@ impl LoopGuard {
     }
 
     pub fn after(&mut self, tool: &str, arguments: &Value, error: bool, output: &str) -> String {
-        let key = format!("{tool}:{arguments}");
+        let key = Self::key(tool, arguments);
         let digest = output.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
         });

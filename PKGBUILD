@@ -12,8 +12,8 @@ license=('MIT')
 # The daemon is built as a stripped Cargo release binary; makepkg's debug
 # package/index hook has no DWARF data to process.
 options=(!debug !lto)
-depends=('electron')
-makedepends=('cargo' 'git' 'nodejs' 'pnpm' 'rust')
+depends=('libxkbcommon-x11' 'libxcb' 'fontconfig' 'vulkan-icd-loader')
+makedepends=('cargo' 'git' 'nodejs' 'rust')
 # Host packages Brazier uses when building or preparing engine runtimes from
 # the app. None are required just to launch the UI against a prebuilt runtime.
 optdepends=(
@@ -38,14 +38,6 @@ optdepends=(
 source=("${pkgname}::git+file://${startdir}")
 b2sums=('SKIP')
 
-prepare() {
-  cd "${srcdir}/${pkgname}"
-  # electron-vite only needs Electron's Node typings to build. Do not fetch or
-  # install the upstream Electron binary: the launcher uses Arch's `electron`.
-  export ELECTRON_SKIP_BINARY_DOWNLOAD=1
-  pnpm install --frozen-lockfile --ignore-scripts
-}
-
 build() {
   cd "${srcdir}/${pkgname}"
   # sqlx builds bundled SQLite for its procedural macro. Arch's C-level LTO
@@ -54,17 +46,15 @@ build() {
   export CFLAGS="${CFLAGS//-flto=auto/}"
   export CXXFLAGS="${CXXFLAGS//-flto=auto/}"
   cargo clean
-  pnpm --filter @brazier/desktop run build
-  cargo build --release --locked -p brazierd -p brazier-safety -p brazier-input-guard
-  pnpm --filter @brazier/desktop run licenses
+  cargo build --release --locked -p brazier -p brazierd -p brazier-safety -p brazier-input-guard
+  node scripts/third-party-licenses.mjs gpui target/THIRD_PARTY_LICENSES.txt
 }
 
 package() {
   cd "${srcdir}/${pkgname}"
 
   install -dm755 "${pkgdir}/usr/lib/${pkgname}"
-  cp -a apps/desktop/out "${pkgdir}/usr/lib/${pkgname}/"
-  install -Dm644 apps/desktop/package.json "${pkgdir}/usr/lib/${pkgname}/package.json"
+  install -Dm755 target/release/brazier "${pkgdir}/usr/lib/${pkgname}/brazier"
   install -Dm755 target/release/brazierd "${pkgdir}/usr/lib/${pkgname}/brazierd"
   install -Dm755 target/release/brazier-safety "${pkgdir}/usr/lib/${pkgname}/brazier-safety"
   # Ship an ordinary source copy. Settings installs the explicitly authorized,
@@ -80,19 +70,7 @@ package() {
   cat > "${pkgdir}/usr/bin/${pkgname}" <<'EOF'
 #!/bin/sh
 export BRAZIER_INSTALLED=1
-# Prefer native Wayland. X11 software compositing on rootless XWayland
-# fails to paint. Override with ELECTRON_OZONE_PLATFORM_HINT=x11.
-if [ -z "${ELECTRON_OZONE_PLATFORM_HINT:-}" ]; then
-  if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-    export ELECTRON_OZONE_PLATFORM_HINT=wayland
-  else
-    export ELECTRON_OZONE_PLATFORM_HINT=x11
-  fi
-fi
-if [ "${ELECTRON_OZONE_PLATFORM_HINT}" = "x11" ]; then
-  unset WAYLAND_DISPLAY
-fi
-exec /usr/bin/electron --class=brazier /usr/lib/brazier "$@"
+exec /usr/lib/brazier/brazier "$@"
 EOF
   chmod 755 "${pkgdir}/usr/bin/${pkgname}"
 

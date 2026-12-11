@@ -28,7 +28,8 @@ function textIn(directory) {
 
 /** Crates the shipped binaries link, following normal dependencies only (not build or dev dependencies). */
 function crates(binaries) {
-  const metadata = JSON.parse(run('cargo', ['metadata', '--format-version', '1', '--locked']));
+  const host = run('rustc', ['-vV']).match(/^host: (\S+)/m)[1];
+  const metadata = JSON.parse(run('cargo', ['metadata', '--format-version', '1', '--locked', '--filter-platform', host]));
   const packages = new Map(metadata.packages.map((item) => [item.id, item]));
   const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node]));
   const seen = new Set();
@@ -83,11 +84,11 @@ function grouped(components) {
 }
 
 const [target, output] = process.argv.slice(2);
-if (!output || (target !== 'desktop' && target !== 'mobile')) {
-  console.error('usage: third-party-licenses.mjs desktop|mobile <output file>');
+if (!output || (target !== 'gpui' && target !== 'desktop' && target !== 'mobile')) {
+  console.error('usage: third-party-licenses.mjs gpui|desktop|mobile <output file>');
   process.exit(2);
 }
-const groups = grouped(target === 'desktop'
+const groups = grouped(target === 'gpui' ? crates(['brazier', 'brazierd', 'brazier-safety', 'brazier-input-guard']) : target === 'desktop'
   // The desktop bundler compiles devDependencies (React, KaTeX, Inter, ...) into the application, so they all count.
   ? [...crates(['brazierd', 'brazier-safety', 'brazier-input-guard']), ...packages('@brazier/desktop', 'all')]
   : [...packages('@brazier/mobile', 'runtime'), ...native()]);
@@ -98,7 +99,7 @@ if (target === 'mobile') {
   const rule = '='.repeat(78);
   writeFileSync(output, [
     `Third-party software distributed with Brazier or used to build it (${count} components).`,
-    'Electron and Chromium notices are in LICENSES.chromium.html beside the application.',
+    target === 'gpui' ? 'GPUI desktop' : 'Electron and Chromium notices are in LICENSES.chromium.html beside the application.',
     ...groups.map((group) => [rule, ...group.components.map((item) =>
       `${item.name} ${item.version} (${item.license})${item.source ? ` ${item.source}` : ''}`), rule, '', group.text].join('\n')),
   ].join('\n\n') + '\n');
