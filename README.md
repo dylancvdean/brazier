@@ -47,12 +47,38 @@ managed runtime. stable-diffusion.cpp follows its upstream rolling release strea
 
 ## Development
 
+### GPUI desktop preview
+
+The default development client lives in [apps/gpui](apps/gpui). With Rust 1.100
+and the platform build tools installed, build both executables together.
+
+```sh
+cargo build --locked -p brazier -p brazierd
+cargo run --locked -p brazier
+```
+
+The root `pnpm build` and `pnpm dev` commands also target GPUI. Keep the
+two binaries together. On macOS, `bash apps/gpui/bundle.sh` creates an
+ad hoc signed `apps/gpui/dist/Brazier GPUI.app`. Pass `release` for an optimized build.
+
+GPUI shares the local desktop daemon, models and conversation database.
+Set `BRAZIER_DATA_DIR` to an empty directory for an isolated run. Filter chats
+by title, select a model, send with Cmd/Ctrl+Enter, stop a reply or branch
+from a message. Models & downloads can queue a GGUF by repository and filename.
+Use Refresh to update the model list and download progress.
+
+The preview covers local text chat. Use the released clients for runtime setup,
+remote connections, attachments, tools, agents, generation, voice and computer use.
+The release installers still use Electron and SwiftUI.
+
+### Electron development
+
 Prerequisites are Node.js 24+, pnpm 11+, and Rust 1.100.
 
 ```sh
 pnpm install
 cargo test --workspace
-pnpm dev
+pnpm dev:electron
 ```
 
 The window has no menu bar, so development builds bind the two things a menu
@@ -66,7 +92,7 @@ you on macOS). To reopen it during development:
 
 ```sh
 pnpm dev:welcome
-# or: BRAZIER_FORCE_WELCOME=1 pnpm dev
+# or: BRAZIER_FORCE_WELCOME=1 pnpm dev:electron
 ```
 
 Run the daemon independently:

@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "apps/gpui",
     "crates/brazier-agent",
     "crates/brazier-formats",
     "crates/brazier-input-guard",

@@ -3,6 +3,7 @@
 pub mod agent_types;
 pub mod automations;
 pub mod computer_types;
+pub mod desktop;
 pub mod execution_location;
 pub mod knowledge_packs;
 pub mod message_format;

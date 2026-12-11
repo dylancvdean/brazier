@@ -33,7 +33,7 @@ jobs:
       - uses: ./.github/actions/install-bubblewrap
       - name: Install test tools and probe user namespaces
         run: |
-          sudo apt-get install -y poppler-utils
+          sudo apt-get install -y poppler-utils libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libwayland-dev libvulkan-dev
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
           bwrap --ro-bind / / --dev /dev --die-with-parent -- true
@@ -64,6 +64,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      - name: Build GPUI bundle and test local daemon sharing
+        if: runner.os == 'macOS'
+        run: |
+          bash apps/gpui/bundle.sh
+          cargo test --locked -p brazier desktop_round_trip -- --ignored
       # The workspace suite already runs the non-ignored AppContainer tests.
       # Running that module again used to add another ~11 minutes on Windows.
 
