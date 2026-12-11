@@ -375,12 +375,35 @@ jobs:
           $env:BRAZIER_PACKAGE_SMOKE_OUTPUT = Join-Path $results 'windows-x64-nsis.json'
           $env:BRAZIER_DATA_DIR = Join-Path $env:RUNNER_TEMP 'brazier-smoke-data'
           New-Item -ItemType Directory -Force -Path $results, $userData | Out-Null
-          $installer = Start-Process -Wait -PassThru -FilePath 'apps/desktop/dist/Brazier-Setup.exe' -ArgumentList '/S'
+          # One-click NSIS defaults to the sanitized package name, not the
+          # product name. Choose an isolated install root instead of guessing
+          # LocalAppData/Programs/Brazier. NSIS requires /D last and unquoted.
+          $installRoot = Join-Path $env:RUNNER_TEMP 'Brazier Installed Smoke'
+          $installer = Start-Process -Wait -PassThru -FilePath 'apps/desktop/dist/Brazier-Setup.exe' -ArgumentList "/S /D=$installRoot"
           if ($installer.ExitCode -ne 0) { throw "NSIS installer exited with $($installer.ExitCode)" }
-          $installed = Join-Path $env:LOCALAPPDATA 'Programs/Brazier/brazier.exe'
-          if (-not (Test-Path $installed)) { throw "Installed Brazier executable not found at $installed" }
-          $process = Start-Process -Wait -PassThru -FilePath $installed -ArgumentList "--user-data-dir=$userData"
+          $installed = Join-Path $installRoot 'brazier.exe'
+          if (-not (Test-Path $installed)) {
+            Get-ChildItem -Path $installRoot -Recurse -ErrorAction SilentlyContinue | Select-Object FullName
+            throw "Installed Brazier executable not found at $installed"
+          }
+          $stdout = Join-Path $results 'windows-smoke.stdout.log'
+          $stderr = Join-Path $results 'windows-smoke.stderr.log'
+          $process = Start-Process -PassThru -FilePath $installed -ArgumentList "--user-data-dir=`"$userData`"" -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          if (-not $process.WaitForExit(120000)) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            Get-Content $stdout, $stderr -ErrorAction SilentlyContinue
+            throw 'Installed Windows package smoke timed out after 120 seconds'
+          }
+          $process.WaitForExit()
+          Get-Content $stdout, $stderr -ErrorAction SilentlyContinue
           if ($process.ExitCode -ne 0) { throw "Package smoke exited with $($process.ExitCode)" }
+      - name: Upload Windows smoke diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke-diagnostics
+          path: ${{ runner.temp }}/qualification-results/*
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release
