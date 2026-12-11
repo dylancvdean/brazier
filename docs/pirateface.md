@@ -20,6 +20,9 @@ quantizations. Known fits precede unknown sizes and oversized models. The index
 does not publish popularity or file sizes: estimates from model parameter counts
 and quantization names are labelled, and GGUF families without a named quant are
 estimated at Q4. Choose files to check fit against actual download sizes.
+Curated picks respect pinned quants such as Bonsai's Q1_0; tier-selected families
+whose fitting quant cannot be established offline remain visible with unknown
+size rather than being incorrectly rejected using a Q4 assumption.
 
 Choose a model, its torrent variant, and its files. Select every shard of a split
 GGUF, or all weights, configuration, and tokenizer files for an MLX snapshot.

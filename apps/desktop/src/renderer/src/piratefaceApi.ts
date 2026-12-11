@@ -5,6 +5,7 @@ const base = '/api/v1/models/pirateface'
 export interface PirateEntry {
   repo: string; revision: string; infohash: string; build: string
   fit: QuantFit | 'unsupported'; fit_note: string; estimated_weight_bytes: number | null; recommended: boolean
+  recommended_quant?: string | null
 }
 export interface PirateCatalogue {
   build: string | null; updated_at: number | null; count: number; matches: number
@@ -51,7 +52,7 @@ export function pirateFilePath(name: string, selected: string[]): string {
 export function pirateStatus(torrent: PirateTorrent): string {
   if (torrent.http_fallback) return 'Downloading from Hugging Face'
   if (torrent.error || torrent.stats?.error) return 'Error'
-  if (torrent.seed_paused) return torrent.installed ? 'Ready · seeding off' : 'Waiting for seeding choice'
+  if (torrent.seed_paused) return torrent.installed ? 'Ready · seeding off' : torrent.stats?.finished ? 'Verifying' : 'Waiting for seeding choice'
   if (torrent.stats?.state === 'paused') return 'Paused'
   if (torrent.stats?.finished) return torrent.installed ? (torrent.engine === 'index' ? 'Index ready · seeding' : 'Ready · seeding') : 'Verifying'
   return torrent.stats?.state === 'live' ? 'Downloading' : 'Checking files'

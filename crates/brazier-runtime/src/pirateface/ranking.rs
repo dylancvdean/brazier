@@ -12,6 +12,7 @@ pub struct RankedEntry<'a> {
     pub fit: &'static str,
     pub estimated_weight_bytes: Option<u64>,
     pub recommended: bool,
+    pub recommended_quant: Option<String>,
     pub fit_note: &'static str,
     #[serde(skip)]
     fit_rank: u8,
@@ -45,7 +46,7 @@ fn weight_estimate(repo: &str) -> Option<(u64, &'static str)> {
     let lower = name.to_ascii_lowercase();
     static QUANT: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"(?:^|[-_.])(?:iq|q)([2-8])(?:$|[-_\.k])|(?:^|[-_])([248])-?bit(?:$|[-_])",
+            r"(?:^|[-_.])(?:iq|q)([1-8])(?:$|[-_\.k])|(?:^|[-_])([248])-?bit(?:$|[-_])",
         )
         .unwrap()
     });
@@ -112,7 +113,7 @@ pub fn rank<'a>(
     let catalog = recommendations::catalog(data_dir);
     let tier = crate::hardware::recommendation_memory_bytes(hardware)
         .and_then(|memory| catalog.tier_for(memory));
-    let recommended: Vec<_> =
+    let recommended: std::collections::BTreeMap<_, _> =
         tier.into_iter()
             .flat_map(|tier| {
                 tier.text
@@ -126,20 +127,53 @@ pub fn rank<'a>(
                     platform == &format!("{}-{}", hardware.os, hardware.architecture)
                 })
             })
-            .map(|item| identity(&item.repo_id))
+            .map(|item| (identity(&item.repo_id), item))
             .collect();
     let mut ranked: Vec<_> = entries
         .map(|entry| {
-            let estimate = weight_estimate(&entry.repo);
-            let (fit, fit_rank) = fit(estimate.map(|v| v.0), &entry.repo, hardware);
+            let recommendation = recommended.get(&identity(&entry.repo));
+            let pinned = recommendation
+                .and_then(|item| item.quant.as_deref())
+                .filter(|quant| *quant != "by_memory");
+            let mut estimate = if let Some(quant) = pinned {
+                weight_estimate(&format!("{}-{quant}", entry.repo)).map(|(bytes, _)| {
+                    (
+                        bytes,
+                        "Estimated for Brazier’s pinned quant; choose files to confirm",
+                    )
+                })
+            } else {
+                weight_estimate(&entry.repo)
+            };
+            let (mut fit, mut fit_rank) = fit(estimate.map(|v| v.0), &entry.repo, hardware);
+            // The HF tier selector may choose a lower quant than Q4. Without
+            // real file sizes, don't call that curated family oversized just
+            // because the generic Q4 estimate is too large.
+            if recommendation.is_some() && pinned.is_none() && fit == "none" {
+                estimate = None;
+                fit = "unknown";
+            }
+            // Curated tier picks without a parameter count (e.g. Inkling Mini)
+            // should still surface. Keep their size/fit explicitly unknown.
+            if recommendation.is_some() && fit == "unknown" {
+                fit_rank = 0;
+            }
             RankedEntry {
                 entry,
                 fit,
                 fit_rank,
                 preferred_quantizer: entry.repo.to_ascii_lowercase().starts_with("unsloth/"),
                 estimated_weight_bytes: estimate.map(|v| v.0),
-                recommended: recommended.contains(&identity(&entry.repo)),
-                fit_note: estimate.map_or("Memory estimate unavailable", |v| v.1),
+                recommended: recommendation.is_some(),
+                recommended_quant: pinned.map(str::to_owned),
+                fit_note: estimate.map_or(
+                    if recommendation.is_some() {
+                        "Brazier hardware-tier pick; choose files to confirm fit"
+                    } else {
+                        "Memory estimate unavailable"
+                    },
+                    |v| v.1,
+                ),
             }
         })
         .collect();
@@ -255,5 +289,63 @@ mod tests {
         assert!(ranked[0].recommended);
         assert!(ranked.iter().all(|entry| entry.fit == "system"));
         assert_eq!(ranked[1].entry.repo, "unsloth/Other-20B-GGUF");
+    }
+
+    #[test]
+    fn pinned_low_bit_and_unsized_tier_picks_are_not_demoted_by_q4_assumptions() {
+        let mut hardware = crate::hardware::detect();
+        hardware.os = "macos";
+        hardware.architecture = "aarch64";
+        hardware.gpu_offload_memory_bytes = None;
+        hardware.vram_bytes = None;
+        hardware.memory_bytes = Some(8 * 1024 * 1024 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let entries: Vec<_> = ["unsloth/Other-7B-GGUF", "prism-ml/Bonsai-27B-gguf"]
+            .into_iter()
+            .map(|repo| Entry {
+                repo: repo.into(),
+                revision: String::new(),
+                infohash: String::new(),
+                magnet: String::new(),
+                build: String::new(),
+            })
+            .collect();
+        let ranked = rank(entries.iter(), &hardware, dir.path());
+        assert_eq!(ranked[0].entry.repo, "prism-ml/Bonsai-27B-gguf");
+        assert_eq!(ranked[0].recommended_quant.as_deref(), Some("Q1_0"));
+        assert_eq!(ranked[0].fit, "system");
+        assert!(ranked[0].estimated_weight_bytes.unwrap() < 5_000_000_000);
+
+        let entries: Vec<_> = ["unsloth/Other-7B-GGUF", "bartowski/Inkling-2-Mini-GGUF"]
+            .into_iter()
+            .map(|repo| Entry {
+                repo: repo.into(),
+                revision: String::new(),
+                infohash: String::new(),
+                magnet: String::new(),
+                build: String::new(),
+            })
+            .collect();
+        hardware.memory_bytes = Some(32 * 1024 * 1024 * 1024);
+        let ranked = rank(entries.iter(), &hardware, dir.path());
+        assert_eq!(ranked[0].entry.repo, "bartowski/Inkling-2-Mini-GGUF");
+        assert_eq!(ranked[0].fit, "unknown");
+        assert_eq!(ranked[0].estimated_weight_bytes, None);
+
+        let entries: Vec<_> = ["unsloth/Other-7B-GGUF", "unsloth/gemma-4-26B-A4B-it-GGUF"]
+            .into_iter()
+            .map(|repo| Entry {
+                repo: repo.into(),
+                revision: String::new(),
+                infohash: String::new(),
+                magnet: String::new(),
+                build: String::new(),
+            })
+            .collect();
+        hardware.memory_bytes = Some(24 * 1024 * 1024 * 1024);
+        let ranked = rank(entries.iter(), &hardware, dir.path());
+        assert_eq!(ranked[0].entry.repo, "unsloth/gemma-4-26B-A4B-it-GGUF");
+        assert_eq!(ranked[0].fit, "unknown");
+        assert!(ranked[0].recommended);
     }
 }

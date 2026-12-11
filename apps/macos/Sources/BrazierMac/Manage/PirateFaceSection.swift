@@ -7,6 +7,7 @@ private struct PirateCatalogue: Decodable {
     struct Entry: Decodable, Identifiable {
         let repo: String; let infohash: String
         let fit: String; let fit_note: String; let estimated_weight_bytes: Int64?; let recommended: Bool
+        let recommended_quant: String?
         var id: String { infohash }
         var fitLabel: String {
             switch fit {
@@ -106,7 +107,7 @@ private struct PirateTorrent: Decodable, Identifiable {
     var status: String {
         if http_fallback { return "Downloading from Hugging Face" }
         if error != nil || stats?.error != nil { return "Error" }
-        if seed_paused { return installed ? "Ready · seeding off" : "Waiting for seeding choice" }
+        if seed_paused { return installed ? "Ready · seeding off" : stats?.finished == true ? "Verifying" : "Waiting for seeding choice" }
         if stats?.state == "paused" { return "Paused" }
         if stats?.finished == true { return installed ? "Ready · seeding" : "Verifying" }
         return stats?.state == "live" ? "Downloading" : "Checking files"
@@ -173,6 +174,7 @@ struct PirateFaceSection: View {
                                 Text("\(entry.recommended ? "Brazier pick · " : "")\(entry.fitLabel)\(entry.estimated_weight_bytes.map { " · ~\(bytes($0))" } ?? "")")
                                     .font(.caption).foregroundStyle(.secondary)
                                 Text(entry.fit_note).font(.caption2).foregroundStyle(.secondary)
+                                if let quant = entry.recommended_quant { Text("Recommended quant: \(quant)").font(.caption2).foregroundStyle(Theme.accent) }
                             }
                             Spacer()
                             Button("Choose Files") { open(entry.repo) }.disabled(busy)

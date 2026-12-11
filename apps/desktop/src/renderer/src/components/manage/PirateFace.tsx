@@ -103,7 +103,7 @@ export function PirateFace({ hardware }: { hardware: HardwareInfo | null }): Rea
       <div className="pirate-results">
         {catalogue?.models.map((entry) => <div key={entry.infohash} className="setting-row">
           <span>{entry.repo}<br /><small className="model-help">{entry.recommended ? 'Brazier pick · ' : ''}{entry.fit === 'unsupported' ? 'Requires Apple Silicon' : `Estimated: ${generationFitLabel(entry.fit)}`}
-            {entry.estimated_weight_bytes != null ? ` · ~${formatBytes(entry.estimated_weight_bytes)}` : ''}<br />{entry.fit_note}</small></span><button className="chip-button" disabled={busy} onClick={() => void open(entry.repo)}>Choose files</button>
+            {entry.estimated_weight_bytes != null ? ` · ~${formatBytes(entry.estimated_weight_bytes)}` : ''}{entry.recommended_quant ? ` · ${entry.recommended_quant}` : ''}<br />{entry.fit_note}</small></span><button className="chip-button" disabled={busy} onClick={() => void open(entry.repo)}>Choose files</button>
         </div>)}
       </div>
     </div>
