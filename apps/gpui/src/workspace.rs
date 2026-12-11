@@ -1,3 +1,4 @@
+mod browser;
 use crate::session::Job;
 use crate::{
     daemon::{Daemon, checked},
@@ -83,6 +84,11 @@ pub enum Action {
     Memory(String),
     Pin(String, bool),
     Schedule(bool),
+    StartBrowser(String, String),
+    BrowserTask(String, String),
+    Suggest(String),
+    Submit(String, Value),
+    Review(String, Value, bool),
     StopComputer(String),
     Rename(String, String),
     Remove(String),
@@ -146,7 +152,7 @@ async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
         Page::Generate => get(api, "/api/v1/generate/history").await?,
         Page::Zots => get(api, "/api/v1/automations/overview").await?,
         Page::Computer => get(api, COMPUTER).await?,
-        Page::Steps(id) => get(api, &format!("{COMPUTER}/{}/steps", segment(id)?)).await?,
+        Page::Steps(id) => browser::history(api, id).await?,
         Page::Tools => get(api, "/api/v1/tools").await?,
         Page::Memories => get(api, "/api/v1/memories").await?,
         Page::Archives(source) => get(api, &format!("/api/v1/knowledge/{source}")).await?,
@@ -459,6 +465,28 @@ pub async fn execute(
             let op = if paused { "resume" } else { "pause" };
             post(api, &format!("/api/v1/automations/{op}"), json!({})).await?;
             Page::Zots
+        }
+        StartBrowser(goal, model) => Page::Steps(browser::create(api, goal, model).await?),
+        BrowserTask(id, goal) => {
+            post(
+                api,
+                &format!("{COMPUTER}/{}/steps", segment(&id)?),
+                json!({"role":"user","content":goal}),
+            )
+            .await?;
+            Page::Steps(id)
+        }
+        Suggest(id) => return browser::suggest(api, id, events).await,
+        Submit(id, proposal) => return browser::submit(api, id, proposal, events).await,
+        Review(id, pending, approve) => {
+            let approval = segment(
+                pending["approval_id"]
+                    .as_str()
+                    .context("Missing approval")?,
+            )?;
+            let body = json!({"approve":approve,"expected_execution_location":pending["execution_location"]});
+            post(api, &format!("/api/v1/computer/approvals/{approval}"), body).await?;
+            Page::Steps(id)
         }
         StopComputer(id) => {
             post(

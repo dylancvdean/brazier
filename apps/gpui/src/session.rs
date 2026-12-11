@@ -47,6 +47,12 @@ pub enum Job {
     Refresh,
     Connect(Option<(String, String)>),
     Open(String),
+    Regenerate {
+        chat: String,
+        model: String,
+        history: Vec<Value>,
+        options: Options,
+    },
     Send {
         chat: String,
         model: String,
@@ -246,6 +252,20 @@ async fn execute(
     match job {
         Job::Open(id) => return open(api, events, &id).await,
         Job::Work(action) => return crate::workspace::execute(api, action, events, jobs).await,
+        Job::Regenerate {
+            chat,
+            model,
+            history,
+            options,
+        } => {
+            anyhow::ensure!(
+                history.last().is_some_and(|m| m["role"] == "user"),
+                "Choose a user message"
+            );
+            let result = stream(api, events, &chat, &model, &history, &options, jobs).await;
+            open(api, events, &chat).await?;
+            result?;
+        }
         Job::Send {
             mut chat,
             model,
@@ -423,6 +443,73 @@ mod tests {
             crate::workspace::execute(&api, Action::Visit(page), &tx, &mut jobs)
                 .await
                 .context(name)?;
+        }
+        if !cfg!(windows) && std::env::var_os("BRAZIER_CHROMIUM_PATH").is_some() {
+            crate::workspace::execute(
+                &api,
+                Action::StartBrowser("Read a page".into(), "test-vision".into()),
+                &tx,
+                &mut jobs,
+            )
+            .await?;
+            let sessions = checked(api.request(Method::GET, "/api/v1/computer/sessions"))
+                .await?
+                .json::<Value>()
+                .await?;
+            let session = &sessions["sessions"][0];
+            assert_eq!(session["permission_mode"], "ask");
+            assert_eq!(session["target"], "browser");
+            let id = text(&session["id"]);
+            let preview = checked(api.request(
+                Method::POST,
+                &format!("/api/v1/computer/sessions/{id}/preview"),
+            ))
+            .await?
+            .json::<Value>()
+            .await?;
+            assert!(
+                preview["screenshot_base64"].is_string(),
+                "{:?}",
+                preview["message"]
+            );
+            let (actions, mut feedback) = futures::channel::mpsc::unbounded();
+            crate::workspace::execute(
+                &api,
+                Action::Submit(id.clone(), json!({"type":"left_click","x":10,"y":10})),
+                &actions,
+                &mut jobs,
+            )
+            .await?;
+            let Event::Panel(_, data, _) = feedback.try_recv()? else {
+                panic!("Expected approval")
+            };
+            assert_eq!(data["pending"]["needs_approval"], true);
+            crate::workspace::execute(
+                &api,
+                Action::Review(id, data["pending"].clone(), false),
+                &actions,
+                &mut jobs,
+            )
+            .await?;
+            crate::workspace::execute(
+                &api,
+                Action::StopComputer(text(&session["id"])),
+                &tx,
+                &mut jobs,
+            )
+            .await?;
+            let id = text(&session["id"]);
+            let path = format!("/api/v1/computer/sessions/{id}/preview");
+            assert!(checked(api.request(Method::POST, &path)).await.is_err());
+            crate::workspace::execute(
+                &api,
+                Action::BrowserTask(id, "Resume".into()),
+                &tx,
+                &mut jobs,
+            )
+            .await?;
+            checked(api.request(Method::POST, &path)).await?;
+            // Leave Chromium open to exercise daemon shutdown.
         }
         crate::workspace::execute(&api, Action::Memory("Test memory".into()), &tx, &mut jobs)
             .await?;

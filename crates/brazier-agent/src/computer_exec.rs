@@ -268,6 +268,20 @@ impl ComputerBroker {
         Ok(())
     }
 
+    /// Close Chromium pipes before the daemon waits for blocking reader tasks.
+    pub async fn close_browsers(&self) {
+        let ids: Vec<_> = self
+            .sessions
+            .lock()
+            .await
+            .values_mut()
+            .filter_map(|s| s.browser_id.take())
+            .collect();
+        for id in ids {
+            self.browsers.close(&id).await;
+        }
+    }
+
     pub async fn list_sessions(&self) -> Vec<ComputerSession> {
         let sessions = self.sessions.lock().await;
         let mut out: Vec<_> = sessions.values().map(|s| s.record.clone()).collect();
@@ -496,13 +510,18 @@ impl ComputerBroker {
     }
 
     async fn ensure_browser(&self, session_id: &str) -> Result<String> {
-        if let Some(id) = self
-            .sessions
-            .lock()
-            .await
-            .get(session_id)
-            .and_then(|s| s.browser_id.clone())
-        {
+        let current = {
+            let sessions = self.sessions.lock().await;
+            let session = sessions
+                .get(session_id)
+                .context("Unknown browser session")?;
+            anyhow::ensure!(
+                !session.cancel.is_cancelled(),
+                "Session stopped. Send a new task to continue."
+            );
+            session.browser_id.clone()
+        };
+        if let Some(id) = current {
             if self.browsers.is_alive(&id).await {
                 return Ok(id);
             }
@@ -524,6 +543,11 @@ impl ComputerBroker {
             self.browsers.close(&id).await;
             bail!("session disappeared while starting browser");
         };
+        if session.cancel.is_cancelled() {
+            drop(sessions);
+            self.browsers.close(&id).await;
+            bail!("Session stopped while starting browser");
+        }
         if let Some(existing) = session.browser_id.clone() {
             drop(sessions);
             self.browsers.close(&id).await;
@@ -972,7 +996,7 @@ impl ComputerBroker {
     /// its global Escape hatch in addition to aborting the model request.
     pub async fn stop(&self, session_id: &str) -> Result<()> {
         let mut denied: Vec<(String, ComputerAction)> = Vec::new();
-        let target = {
+        let (target, browser) = {
             let mut sessions = self.sessions.lock().await;
             let session = sessions
                 .get_mut(session_id)
@@ -988,8 +1012,12 @@ impl ComputerBroker {
                     denied.push((pending.id.clone(), pending.action.clone()));
                 }
             }
-            session.record.target
+            (session.record.target, session.browser_id.take())
         };
+        if let Some(browser) = browser {
+            self.browsers.close(&browser).await;
+            self.screencasts.lock().await.remove(session_id);
+        }
         #[cfg(target_os = "linux")]
         if target == ComputerTarget::Desktop && std::env::var_os("WAYLAND_DISPLAY").is_some() {
             crate::computer_portal::close_session().await;

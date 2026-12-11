@@ -14,6 +14,7 @@ pub struct Fields {
     folder: Entity<InputState>,
     zot: Entity<InputState>,
     schedule: Entity<InputState>,
+    browser: Entity<InputState>,
     agent: Entity<InputState>,
     generate: Entity<InputState>,
     search: Entity<InputState>,
@@ -28,6 +29,7 @@ impl Fields {
             folder: field("Optional workspace folder on the selected host"),
             zot: field("New Zot name"),
             schedule: field("Daily task prompt"),
+            browser: field("What should the browser do?"),
             agent: field("Task for the sandboxed agent"),
             generate: field("Describe the scene"),
             search: field("Search Hugging Face for GGUF models"),
@@ -217,7 +219,7 @@ impl Desktop {
             Page::Generate => self.generate_panel(body, cx),
             Page::Zots => self.zots_panel(body, cx),
             Page::Computer => self.computer_panel(body, cx),
-            Page::Steps(_) => self.steps_panel(body),
+            Page::Steps(id) => self.steps_panel(body, id, cx),
             Page::Tools => self.tools_panel(body, cx),
             Page::Memories => self.memories_panel(body, cx),
             Page::Knowledge => self.knowledge_panel(body, cx),
@@ -552,7 +554,11 @@ impl Desktop {
     }
     fn computer_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;
-        body = body.child(heading("Computer sessions"));
+        body = body.child(heading("Supervised browser"))
+            .child(format!("Vision model · {} on {}",self.model,self.host))
+            .child("Each suggestion sends the browser screenshot to this model. Review one step at a time.")
+            .child(form(&self.fields.browser,"Start session",|v,goal,_|A::StartBrowser(goal,v.model.clone()),cx))
+            .child(heading("Computer sessions"));
         for (i, item) in entries(&data["sessions"]).iter().enumerate() {
             let id = text(&item["id"]);
             body = body.child(
@@ -571,8 +577,94 @@ impl Desktop {
         };
         body
     }
-    fn steps_panel(&self, mut body: Stateful<Div>) -> Stateful<Div> {
+    fn steps_panel(&self, mut body: Stateful<Div>, id: &str, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;
+        let session = &data["session"];
+        body = body.child(
+            row()
+                .gap_2()
+                .child(task(
+                    "sessions",
+                    "All sessions",
+                    A::Visit(Page::Computer),
+                    cx,
+                ))
+                .child(task(
+                    "stop-session",
+                    "Stop session",
+                    A::StopComputer(id.to_owned()),
+                    cx,
+                )),
+        );
+        if session["target"] == "browser" && session["permission_mode"] == "ask" {
+            body = body.child(format!(
+                "{} · {} on {}",
+                text(&session["title"]),
+                text(&session["model_id"]),
+                self.host
+            ));
+            if let Some((key, image)) = &self.preview
+                && key == id
+            {
+                body = body.child(text(&data["url"])).child(
+                    img(image.clone())
+                        .w_full()
+                        .h(px(320.))
+                        .flex_shrink_0()
+                        .object_fit(ObjectFit::Contain),
+                );
+            }
+            if !data["proposal"].is_null() {
+                body = body
+                    .child(heading("Proposed step"))
+                    .child(data["proposal"].to_string());
+            }
+            let pending = &data["pending"];
+            if !pending.is_null() {
+                body = body
+                    .child(heading("Execution location"))
+                    .child(pending["execution_location"].to_string())
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(task(
+                                "deny",
+                                "Deny",
+                                A::Review(id.to_owned(), pending.clone(), false),
+                                cx,
+                            ))
+                            .child(task(
+                                "approve",
+                                "Approve once",
+                                A::Review(id.to_owned(), pending.clone(), true),
+                                cx,
+                            )),
+                    );
+            } else {
+                if !data["proposal"].is_null() {
+                    body = body.child(task(
+                        "submit",
+                        "Submit step to host",
+                        A::Submit(id.to_owned(), data["proposal"].clone()),
+                        cx,
+                    ));
+                }
+                body = body.child(task(
+                    "suggest",
+                    "Capture and suggest next step",
+                    A::Suggest(id.to_owned()),
+                    cx,
+                ));
+                let session_id = id.to_owned();
+                body = body.child(form(
+                    &self.fields.browser,
+                    "Set new task",
+                    move |_, goal, _| A::BrowserTask(session_id.clone(), goal),
+                    cx,
+                ));
+            }
+        }
+        body = body.child(heading("History"));
         for step in entries(&data["steps"]) {
             body = body
                 .child(heading_role(text(&step["role"])))

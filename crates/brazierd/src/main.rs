@@ -475,7 +475,7 @@ async fn serve(
     tracing::info!(%address, data_dir = %data_dir.display(), "brazier daemon ready");
     let agent_runs = state.agent_runs.clone();
     let automations = state.automations.clone();
-    axum::serve(
+    let result = axum::serve(
         axum::serve::ListenerExt::tap_io(listener, |_| {}),
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
@@ -487,8 +487,9 @@ async fn serve(
         hf_access_shutdown,
         hf_access_checker,
     ))
-    .await
-    .context("serve daemon")
+    .await;
+    state.computer_broker.close_browsers().await;
+    result.context("serve daemon")
 }
 
 async fn shutdown_signal(

@@ -162,7 +162,7 @@ impl Desktop {
             return;
         }
         self.status = match job {
-            Job::Send { .. } => "Sending…",
+            Job::Send { .. } | Job::Regenerate { .. } => "Sending…",
             Job::Work(Command::Generate(..)) => {
                 self.generating = true;
                 "Generating media…"
@@ -524,6 +524,44 @@ impl Desktop {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                     }),
                 );
+            if user && !self.busy {
+                let turn = text(&m["id"]);
+                if let Some(original) = m["content"].as_str() {
+                    let original = original.to_owned();
+                    let parent = text(&m["parent_id"]);
+                    header = header.child(control(("edit", i), "Edit", false, cx).on_click(
+                        cx.listener(move |v, _, window, cx| {
+                            if !v.draft.read(cx).value().is_empty()
+                                || v.options.attachment.is_some()
+                            {
+                                v.status =
+                                    "Clear your draft and attachments before editing.".into();
+                            } else {
+                                // An empty parent selects a new root in the same conversation.
+                                v.leaf = Some(parent.clone());
+                                v.draft
+                                    .update(cx, |s, cx| s.set_value(original.clone(), window, cx));
+                                v.status.clear();
+                            }
+                            cx.notify()
+                        }),
+                    ));
+                }
+                if !self.model.is_empty() {
+                    header = header.child(control(("retry", i), "Regenerate", false, cx).on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            v.leaf = Some(turn.clone());
+                            v.start(Job::Regenerate {
+                                chat: v.chat.clone(),
+                                model: v.model.clone(),
+                                history: branch(&v.messages, Some(&turn)),
+                                options: v.options.clone(),
+                            });
+                            cx.notify()
+                        }),
+                    ));
+                }
+            }
             let siblings: Vec<_> = self
                 .messages
                 .iter()
