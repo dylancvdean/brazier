@@ -341,6 +341,8 @@ type ManagePanelProps = {
   section: ManageSection
   onSectionChange: (section: ManageSection) => void
   onClose: () => void
+  /** Use the app's main sidebar for navigation instead of a modal drawer. */
+  embeddedInSidebar?: boolean
   models: LocalModel[]
   modelsLoading: boolean
   refreshModels: () => Promise<void>
@@ -574,10 +576,42 @@ function JobProgressPanel({
   )
 }
 
+export function ManageSidebar({
+  section,
+  onSectionChange
+}: {
+  section: ManageSection
+  onSectionChange: (section: ManageSection) => void
+}): React.JSX.Element {
+  return (
+    <nav className="manage-nav manage-sidebar-nav" aria-label="Manage sections">
+      {MANAGE_NAV_GROUPS.map((group) => (
+        <div className="manage-nav-group" key={group.id}>
+          <div className="manage-nav-group-label">{group.label}</div>
+          {group.sections.map((sectionId) => {
+            const entry = SECTION_BY_ID.get(sectionId)
+            if (!entry) return null
+            return (
+              <button
+                key={entry.id}
+                className={section === entry.id ? 'active' : ''}
+                onClick={() => onSectionChange(entry.id)}
+              >
+                {entry.icon}
+                {entry.label}
+              </button>
+            )
+          })}
+        </div>
+      ))}
+    </nav>
+  )
+}
+
 /**
  * Full management surface: model library and downloads, runtime installs and
- * source builds, and engine launch configuration. Everything here is
- * management; day-to-day usage (model choice, sampling) lives in the topbar.
+ * source builds, and engine launch configuration. Day-to-day model choice and
+ * sampling live beside the workspace composer.
  */
 export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
   const [error, setError] = useState<string | null>(null)
@@ -594,6 +628,67 @@ export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
     }
   }, [])
 
+  useEffect(() => setError(null), [props.section])
+
+  const content = (
+    <div className="manage-content">
+      <div className="connection-location-strip">
+        <Globe size={13} />
+        <span>
+          Managing <strong>{connectionProfile.name}</strong> · {connectionProfile.hostLabel}
+        </span>
+      </div>
+      {error && (
+        <div className="error-banner">
+          <span>{error}</span>
+          <button onClick={() => setError(null)}>
+            <X size={14} />
+          </button>
+        </div>
+      )}
+      {props.section === 'connections' && <ConnectionsSection {...props} onError={setError} />}
+      {props.section === 'library' && <LibrarySection {...props} onError={setError} />}
+      {props.section === 'recommended' && <RecommendedSection {...props} onError={setError} />}
+      {props.section === 'discover' && <><ExtensionEngines downloads /><DiscoverSection {...props} onError={setError} /></>}
+      {props.section === 'runtimes' && <><ExtensionEngines /><RuntimesSection {...props} onError={setError} /></>}
+      {props.section === 'websearch' && <WebSearchSection {...props} onError={setError} />}
+      {props.section === 'knowledge' && <KnowledgeSection onError={setError} />}
+      {props.section === 'mcp' && <McpSection {...props} onError={setError} />}
+      {props.section === 'agent' && <AgentSection {...props} onError={setError} />}
+      {props.section === 'computer' && <ComputerUseSection {...props} onError={setError} />}
+      {props.section === 'generate' && <GenerateSection {...props} onError={setError} />}
+      {props.section === 'voice' && <VoiceSection {...props} onError={setError} />}
+      {props.section === 'remote' && <RemoteSection {...props} onError={setError} />}
+      {props.section === 'engine' && <EngineSection {...props} onError={setError} />}
+      {props.section === 'server' && <ServerSection {...props} onError={setError} />}
+      {props.section === 'automations' && (
+        <AutomationsSection
+          models={props.models}
+          onError={setError}
+          onMemoryPreferenceSaved={props.onMemoryPreferenceSaved}
+          onOpenChatSettings={() => props.onSectionChange('chat')}
+        />
+      )}
+      {props.section === 'chat' && <ChatSection {...props} onError={setError} />}
+      {props.section === 'customization' && <CustomizationSection {...props} onError={setError} />}
+      {props.section === 'support' && <SupportSection {...props} onError={setError} />}
+    </div>
+  )
+
+  if (props.embeddedInSidebar) {
+    return (
+      <aside
+        ref={panelRef}
+        className="manage-panel embedded"
+        role="region"
+        aria-label="Manage"
+        tabIndex={-1}
+      >
+        {content}
+      </aside>
+    )
+  }
+
   return (
     <div className="drawer-backdrop" onMouseDown={props.onClose}>
       <aside
@@ -605,10 +700,8 @@ export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
         tabIndex={-1}
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
-          // Tab stays inside the dialog while it is open.
           const panel = panelRef.current
           if (event.key !== 'Tab' || !panel) return
-          // A dialog opened on top of Manage keeps Tab to itself.
           if ([...document.querySelectorAll('[aria-modal="true"]')].some((dialog) => dialog !== panel)) return
           const stops = [
             ...panel.querySelectorAll<HTMLElement>(
@@ -633,88 +726,13 @@ export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
       >
         <header className="manage-header">
           <span className="manage-header-title">Manage</span>
-          <button
-            className="manage-close"
-            onClick={props.onClose}
-            title="Close"
-            aria-label="Close"
-          >
+          <button className="manage-close" onClick={props.onClose} title="Close" aria-label="Close">
             <X size={16} />
           </button>
         </header>
         <div className="manage-body">
-          <nav className="manage-nav" aria-label="Manage sections">
-            {MANAGE_NAV_GROUPS.map((group) => (
-              <div className="manage-nav-group" key={group.id}>
-                <div className="manage-nav-group-label">{group.label}</div>
-                {group.sections.map((sectionId) => {
-                  const entry = SECTION_BY_ID.get(sectionId)
-                  if (!entry) return null
-                  return (
-                    <button
-                      key={entry.id}
-                      className={props.section === entry.id ? 'active' : ''}
-                      onClick={() => {
-                        setError(null)
-                        props.onSectionChange(entry.id)
-                      }}
-                    >
-                      {entry.icon}
-                      {entry.label}
-                    </button>
-                  )
-                })}
-              </div>
-            ))}
-          </nav>
-          <div className="manage-content">
-            <div className="connection-location-strip">
-              <Globe size={13} />
-              <span>
-                Managing <strong>{connectionProfile.name}</strong> · {connectionProfile.hostLabel}
-              </span>
-            </div>
-            {error && (
-              <div className="error-banner">
-                <span>{error}</span>
-                <button onClick={() => setError(null)}>
-                  <X size={14} />
-                </button>
-              </div>
-            )}
-            {props.section === 'connections' && <ConnectionsSection {...props} onError={setError} />}
-            {props.section === 'library' && <LibrarySection {...props} onError={setError} />}
-            {props.section === 'recommended' && (
-              <RecommendedSection {...props} onError={setError} />
-            )}
-            {props.section === 'discover' && <><ExtensionEngines downloads /><DiscoverSection {...props} onError={setError} /></>}
-            {props.section === 'runtimes' && <><ExtensionEngines /><RuntimesSection {...props} onError={setError} /></>}
-            {props.section === 'websearch' && <WebSearchSection {...props} onError={setError} />}
-            {props.section === 'knowledge' && <KnowledgeSection onError={setError} />}
-            {props.section === 'mcp' && <McpSection {...props} onError={setError} />}
-            {props.section === 'agent' && <AgentSection {...props} onError={setError} />}
-            {props.section === 'computer' && (
-              <ComputerUseSection {...props} onError={setError} />
-            )}
-            {props.section === 'generate' && <GenerateSection {...props} onError={setError} />}
-            {props.section === 'voice' && <VoiceSection {...props} onError={setError} />}
-            {props.section === 'remote' && <RemoteSection {...props} onError={setError} />}
-            {props.section === 'engine' && <EngineSection {...props} onError={setError} />}
-            {props.section === 'server' && <ServerSection {...props} onError={setError} />}
-            {props.section === 'automations' && (
-              <AutomationsSection
-                models={props.models}
-                onError={setError}
-                onMemoryPreferenceSaved={props.onMemoryPreferenceSaved}
-                onOpenChatSettings={() => props.onSectionChange('chat')}
-              />
-            )}
-            {props.section === 'chat' && <ChatSection {...props} onError={setError} />}
-            {props.section === 'customization' && (
-              <CustomizationSection {...props} onError={setError} />
-            )}
-            {props.section === 'support' && <SupportSection {...props} onError={setError} />}
-          </div>
+          <ManageSidebar section={props.section} onSectionChange={props.onSectionChange} />
+          {content}
         </div>
       </aside>
     </div>

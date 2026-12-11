@@ -88,6 +88,7 @@ export type ComputerSidebarControls = {
 
 type Props = {
   modelId: string
+  onModelChange: (modelId: string) => void
   models: LocalModel[]
   onError: (message: string | null) => void
   onComposerChange?: (controls: AgentComposerControls | null) => void
@@ -1198,6 +1199,21 @@ export function ComputerMode(props: Props): React.JSX.Element {
     <div className="computer-mode" ref={setFullscreenRef}>
       <header className="computer-header">
         <div className="computer-controls">
+          <label>
+            <span>Model</span>
+            <select
+              value={modelId}
+              disabled={running}
+              onChange={(event) => props.onModelChange(event.target.value)}
+            >
+              <option value="">Choose a model…</option>
+              {models.map((model) => (
+                <option key={model.id} value={model.id}>
+                  {modelDisplayName(model.id, model).title}
+                </option>
+              ))}
+            </select>
+          </label>
           <label>
             <span>Target</span>
             <select

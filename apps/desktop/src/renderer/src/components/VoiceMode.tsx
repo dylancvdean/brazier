@@ -35,8 +35,9 @@ import { createBottomFollower } from '../stickToBottom'
 type Props = {
   models: LocalModel[]
   realtimeAvailable: boolean
-  /** Voice model chosen in the top bar; empty when none is installed. */
+  /** Voice model chosen in this workspace; empty when none is installed. */
   modelId: string
+  onModelChange: (modelId: string) => void
   /** Whether the browser can capture and encode audio at all. */
   audioSupported: boolean
   /**
@@ -698,6 +699,7 @@ export function VoiceMode(props: Props): React.JSX.Element {
               target={config.voiceSessionTarget}
               models={props.models}
               voiceModelId={props.modelId}
+              onVoiceModelChange={props.onModelChange}
               chatModelId={props.chatModelId}
               onChatModelChange={props.onChatModelChange}
               tools={props.tools}

@@ -39,6 +39,10 @@ import { inferenceLocationLabel, type ActiveConnectionProfile } from '../connect
 type Props = {
   profile: ActiveConnectionProfile
   daemonStatus: 'checking' | 'healthy' | 'offline'
+  /** Show the inference host selector. Agent/computer-only instances can hide it. */
+  inference?: boolean
+  /** Secondary connection text for the sidebar host card. */
+  detail?: string
   /** Why the selected daemon is unavailable, when the app knows. */
   problem: string | null
   agentMode: boolean
@@ -192,6 +196,7 @@ export function LocationPills(props: Props): React.JSX.Element {
 
   return (
     <>
+      {props.inference !== false && (
       <div className="location-pill-anchor" ref={inferenceRef}>
         <button
           type="button"
@@ -203,7 +208,10 @@ export function LocationPills(props: Props): React.JSX.Element {
         >
           <span className={`status-dot ${daemonStatus}`} />
           {remote ? <Server size={13} /> : <Cpu size={13} />}
-          <span className="location-pill-label">{label}</span>
+          <span className="location-pill-main">
+            <span className="location-pill-label">{label}</span>
+            {props.detail && <span className="location-pill-detail">{props.detail}</span>}
+          </span>
           {userLabel && <span className="location-pill-user">{userLabel}</span>}
           <ChevronDown size={12} />
         </button>
@@ -290,6 +298,7 @@ export function LocationPills(props: Props): React.JSX.Element {
           </div>
         )}
       </div>
+      )}
       {props.agentMode && remote && (
         <div className="location-pill-anchor" ref={agentRef}>
           <button

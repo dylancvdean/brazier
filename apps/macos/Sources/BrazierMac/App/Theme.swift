@@ -56,6 +56,16 @@ extension View {
             .groupBoxStyle(EmberGroupBoxStyle())
     }
 
+    /// Let Liquid Glass sample the window backdrop instead of painting an
+    /// opaque toolbar behind it. Older systems keep the exact ember color.
+    @ViewBuilder func emberToolbarBackground() -> some View {
+        if #available(macOS 26.0, *) {
+            toolbarBackground(.hidden, for: .windowToolbar)
+        } else {
+            toolbarBackground(Theme.bg, for: .windowToolbar)
+        }
+    }
+
     /// Popovers keep a flat panel rather than the window's radial glow.
     func emberPopover() -> some View {
         background(Theme.panel)
@@ -150,35 +160,100 @@ struct EmberPrimaryButtonStyle: ButtonStyle {
     }
 }
 
-/// The Electron app's pill of workspace modes.
-struct ModeSwitcher: View {
-    let surfaces: [Surface]
-    @Binding var selection: Surface
+struct EmberSegment<Value: Hashable & Sendable>: Identifiable {
+    let value: Value
+    let title: String
+    var systemImage: String? = nil
+    var id: Value { value }
+}
+
+/// One segmented-control treatment for workspace modes, Zot panes, and
+/// generation modalities. Liquid Glass needs transparent backgrounds; putting
+/// the old opaque card behind it makes the effect disappear.
+struct EmberSegmentedControl<Value: Hashable & Sendable>: View {
+    let items: [EmberSegment<Value>]
+    @Binding var selection: Value
     @Namespace private var pill
 
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(surfaces) { surface in
-                Button { selection = surface } label: {
-                    Text(surface.rawValue)
-                        .font(.system(size: 12.5, weight: selection == surface ? .semibold : .regular))
-                        .foregroundStyle(selection == surface ? Theme.accent : Theme.soft)
-                        .padding(.horizontal, 10).padding(.vertical, 4)
+        if #available(macOS 26.0, *) {
+            liquidGlass
+        } else {
+            fallback
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private var liquidGlass: some View {
+        GlassEffectContainer(spacing: 2) {
+            HStack(spacing: 2) {
+                ForEach(items) { item in
+                    Button { selection = item.value } label: { label(item) }
+                        .buttonStyle(.plain)
+                        .help(item.title)
+                        .accessibilityAddTraits(selection == item.value ? .isSelected : [])
                         .background {
-                            if selection == surface {
-                                RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.raised)
-                                    .matchedGeometryEffect(id: "pill", in: pill)
+                            if selection == item.value {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(.clear)
+                                    .glassEffect(.clear.tint(Theme.accent.opacity(0.18)).interactive(),
+                                                 in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .glassEffectID("selection", in: pill)
+                                    .matchedGeometryEffect(id: "selection", in: pill)
                             }
                         }
-                        .contentShape(Rectangle())
+                }
+            }
+            .padding(2)
+            .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .animation(.snappy(duration: 0.18), value: selection)
+    }
+
+    private var fallback: some View {
+        HStack(spacing: 2) {
+            ForEach(items) { item in
+                Button { selection = item.value } label: {
+                    label(item)
+                        .background {
+                            if selection == item.value {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.raised)
+                                    .matchedGeometryEffect(id: "selection", in: pill)
+                            }
+                        }
                 }
                 .buttonStyle(.plain)
-                .help(surface.rawValue)
+                .help(item.title)
+                .accessibilityAddTraits(selection == item.value ? .isSelected : [])
             }
         }
         .padding(2)
         .emberCard(8, fill: Theme.bg)
         .animation(.snappy(duration: 0.18), value: selection)
+    }
+
+    private func label(_ item: EmberSegment<Value>) -> some View {
+        HStack(spacing: 5) {
+            if let systemImage = item.systemImage {
+                Image(systemName: systemImage)
+            }
+            Text(item.title)
+        }
+        .font(.system(size: 12.5, weight: selection == item.value ? .semibold : .regular))
+        .foregroundStyle(selection == item.value ? Theme.accent : Theme.soft)
+        .padding(.horizontal, 10).padding(.vertical, 4)
+        .frame(minHeight: 22)
+        .contentShape(Rectangle())
+    }
+}
+
+struct ModeSwitcher: View {
+    let surfaces: [Surface]
+    @Binding var selection: Surface
+
+    var body: some View {
+        EmberSegmentedControl(items: surfaces.map { EmberSegment(value: $0, title: $0.rawValue) },
+                              selection: $selection)
     }
 }
 

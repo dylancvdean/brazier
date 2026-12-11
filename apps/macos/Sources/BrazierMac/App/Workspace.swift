@@ -44,7 +44,7 @@ struct WorkspaceRoot: View {
                     .help("Manage (⌘,)")
                 }
             }
-            .toolbarBackground(Theme.bg, for: .windowToolbar)
+            .emberToolbarBackground()
         .focusedSceneValue(\.workspace, store)
         .onReceive(store.workspaceWillClose) { store.resolveConnectionDiscard(false) }
         .onDisappear { store.resolveConnectionDiscard(false) }

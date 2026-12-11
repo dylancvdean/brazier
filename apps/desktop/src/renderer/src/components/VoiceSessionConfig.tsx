@@ -59,8 +59,9 @@ import { errorText } from '../errorText'
 type Props = {
   target: VoiceSessionTarget
   models: LocalModel[]
-  /** PersonaPlex model chosen in the top bar. */
+  /** PersonaPlex model chosen in this workspace. */
   voiceModelId: string
+  onVoiceModelChange: (modelId: string) => void
   /** Chat model, shared with the rest of the app. */
   chatModelId: string
   onChatModelChange: (modelId: string) => void
@@ -498,6 +499,23 @@ export function VoiceSessionConfig(props: Props): React.JSX.Element {
               </button>
             ))}
           </div>
+        )}
+        {voiceModels.length > 0 && (
+          <label className="voice-field">
+            <span>Voice model</span>
+            <select
+              value={props.voiceModelId}
+              disabled={busy}
+              onChange={(event) => props.onVoiceModelChange(event.target.value)}
+            >
+              <option value="">Host default</option>
+              {voiceModels.map((model) => (
+                <option key={model.id} value={model.id}>
+                  {modelDisplayName(model.id, model).title}
+                </option>
+              ))}
+            </select>
+          </label>
         )}
         {voiceModels.length === 0 ? (
           <>

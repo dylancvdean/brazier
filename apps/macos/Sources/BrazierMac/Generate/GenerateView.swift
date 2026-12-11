@@ -71,20 +71,10 @@ struct GenerateView: View {
                     HStack(alignment: .center) {
                         SectionHeader(title: "Generate",
                                       summary: "Create images and videos with stable-diffusion.cpp on \(store.profile.name).")
-                        HStack(spacing: 2) {
-                            ForEach(GenerationModality.allCases) { item in
-                                Button { modality = item } label: {
-                                    Label(item.rawValue.capitalized, systemImage: item == .image ? "photo" : "video")
-                                        .font(.system(size: 12, weight: modality == item ? .semibold : .regular))
-                                        .foregroundStyle(modality == item ? Theme.accent : Theme.soft)
-                                        .padding(.horizontal, 10).padding(.vertical, 4)
-                                        .background(modality == item ? Theme.raised : .clear,
-                                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                        .contentShape(Rectangle())
-                                }.buttonStyle(.plain)
-                            }
-                        }
-                        .padding(2).emberCard(8, fill: Theme.bg)
+                        EmberSegmentedControl(items: GenerationModality.allCases.map {
+                            EmberSegment(value: $0, title: $0.rawValue.capitalized,
+                                         systemImage: $0 == .image ? "photo" : "video")
+                        }, selection: $modality)
                         .disabled(submitting)
                     }
                     if let active { generationActivity(active) }

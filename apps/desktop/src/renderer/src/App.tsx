@@ -5,14 +5,13 @@ import {
   Brain,
   Check,
   CircleAlert,
+  Command as CommandIcon,
   Copy,
-  Cpu,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
   Ellipsis,
   EyeOff,
-  Gauge,
   Image,
   LoaderCircle,
   Menu,
@@ -44,7 +43,6 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type FormEvent,
-  Fragment,
   useCallback,
   useEffect,
   useMemo,
@@ -131,7 +129,7 @@ import { CommandPalette } from './components/CommandPalette'
 import { GenerateMode } from './components/GenerateMode'
 import { keepGenerated, readGenerateHistory, writeGenerateHistory } from './generateHistory'
 import { InferenceMenu } from './components/InferenceMenu'
-import { ManagePanel, buildServerCurlSnippet, type ManageSection } from './components/ManagePanel'
+import { ManagePanel, ManageSidebar, buildServerCurlSnippet, type ManageSection } from './components/ManagePanel'
 import { ModelMenu } from './components/ModelMenu'
 import { profileCount } from './components/ModelSettingsFields'
 import { ModelSettingsModal } from './components/ModelSettingsModal'
@@ -162,7 +160,6 @@ import {
   runtimeNoticeForModel,
   seededChatModel,
   sortComputerUseModels,
-  visionCapabilityTitle,
   withMergedCapabilities
 } from './model-utils'
 import {
@@ -246,38 +243,6 @@ function shortcutLabel(key: string, shift = false): string {
 
 function profileStorageKey(base: string, profileId: string): string {
   return `${base}.${encodeURIComponent(profileId)}`
-}
-
-/** "14:05" today, "Yesterday", a weekday within the week, otherwise "Sep 3". */
-/** Sidebar bucket for a chat's last activity. */
-function historyGroup(iso: string): string {
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return 'Older'
-  const today = new Date()
-  today.setHours(0, 0, 0, 0)
-  const days = Math.ceil((today.getTime() - date.getTime()) / 86_400_000)
-  if (days <= 0) return 'Today'
-  if (days === 1) return 'Yesterday'
-  if (days < 7) return 'Previous 7 days'
-  if (days < 30) return 'Previous 30 days'
-  return 'Older'
-}
-
-function shortDate(iso: string): string {
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return ''
-  const now = new Date()
-  const startOfDay = (value: Date): number =>
-    new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime()
-  const days = Math.round((startOfDay(now) - startOfDay(date)) / 86_400_000)
-  if (days <= 0) return date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
-  if (days === 1) return 'Yesterday'
-  if (days < 7) return date.toLocaleDateString(undefined, { weekday: 'short' })
-  return date.toLocaleDateString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    ...(date.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {})
-  })
 }
 
 export function titleFromCompletion(text: string): string | null {
@@ -1091,14 +1056,6 @@ export function App(): React.JSX.Element {
       }),
     [abortChatGeneration]
   )
-  const audioBadgeTitle = selectedNativeAudio
-    ? 'This model takes audio directly'
-    : pipelineFeatures.asr
-      ? 'Audio attachments are transcribed with whisper.cpp and sent as text'
-      : pipelineFeatures.streaming_asr
-        ? 'Audio attachments need whisper.cpp or a model that takes audio'
-        : 'Audio attachments need whisper.cpp with a Whisper model, or a model that takes audio'
-
   const updateEnabledTools = useCallback(
     (next: string[]): void => {
       setEnabledTools(next)
@@ -1238,6 +1195,7 @@ export function App(): React.JSX.Element {
 
   const switchAppMode = useCallback(
     (next: AppMode, options?: { skipModelPrepare?: boolean }): void => {
+      setManageOpen(false)
       if (next === appMode) return
       const draftKey = (mode: AppMode): 'chat' | 'agent' | 'computer' =>
         mode === 'agent' || mode === 'computer' ? mode : 'chat'
@@ -2422,9 +2380,21 @@ export function App(): React.JSX.Element {
   }
 
   function openManage(section: ManageSection): void {
+    setModelMenuOpen(false)
+    setInferenceMenuOpen(false)
+    setToolsMenuOpen(false)
+    setCommandPaletteOpen(false)
     setManageSection(section)
     setManageOpen(true)
   }
+
+  useEffect(() => {
+    if (!manageOpen) return
+    setModelMenuOpen(false)
+    setInferenceMenuOpen(false)
+    setToolsMenuOpen(false)
+    setCommandPaletteOpen(false)
+  }, [manageOpen])
 
   function startForkBuild(hint: RuntimeForkHint): void {
     setPendingBuild({
@@ -2468,6 +2438,7 @@ export function App(): React.JSX.Element {
   )
 
   const triggerNewForActiveMode = useCallback((): void => {
+    setManageOpen(false)
     if (appMode === 'zots') {
       zotsSidebar?.startNewAgent()
       return
@@ -3512,7 +3483,9 @@ export function App(): React.JSX.Element {
           </span>
           <ChevronUp className="handle-chevron" size={15} />
         </button>
-        {appMode === 'zots' ? (
+        {manageOpen ? (
+          <ManageSidebar section={manageSection} onSectionChange={setManageSection} />
+        ) : appMode === 'zots' ? (
           <ZotsSidebar controls={zotsSidebar} />
         ) : appMode === 'agent' ? (
           <AgentSessionSidebar controls={agentSidebar} />
@@ -3545,7 +3518,7 @@ export function App(): React.JSX.Element {
                 aria-label="Search chats"
                 value={conversationSearch}
                 onChange={(event) => setConversationSearch(event.target.value)}
-                placeholder="Search"
+                placeholder="Search conversations"
               />
             </label>
             <input
@@ -3561,7 +3534,7 @@ export function App(): React.JSX.Element {
             />
             <div className="conversation-list">
               <div className="section-label conversation-list-head">
-                Chats
+                Recent
                 <button
                   type="button"
                   className="conversation-import"
@@ -3572,16 +3545,9 @@ export function App(): React.JSX.Element {
                   <Upload size={12} />
                 </button>
               </div>
-              {conversations.map((conversation, index) => (
-                <Fragment key={conversation.id}>
-                  {index === 0 ||
-                  historyGroup(conversations[index - 1].updated_at) !==
-                    historyGroup(conversation.updated_at) ? (
-                    <div className="conversation-group-label">
-                      {historyGroup(conversation.updated_at)}
-                    </div>
-                  ) : null}
+              {conversations.map((conversation) => (
                 <div
+                  key={conversation.id}
                   className={conversation.id === conversationId ? 'conversation active' : 'conversation'}
                 >
                   {renaming?.id === conversation.id ? (
@@ -3630,9 +3596,6 @@ export function App(): React.JSX.Element {
                       onDoubleClick={() => startRename(conversation)}
                     >
                       <span>{conversation.title}</span>
-                      <time dateTime={conversation.updated_at}>
-                        {shortDate(conversation.updated_at)}
-                      </time>
                     </button>
                   )}
                   <button
@@ -3682,7 +3645,6 @@ export function App(): React.JSX.Element {
                     </>
                   ) : null}
                 </div>
-                </Fragment>
               ))}
               {conversations.length === 0 && (
                 <p className="empty-sidebar">
@@ -3697,26 +3659,30 @@ export function App(): React.JSX.Element {
             />
           </>
         )}
-        <button
-          type="button"
-          className="privacy-note"
-          title="Connections"
-          onClick={() => openManage('connections')}
-        >
-          <span className={`status-dot ${daemonStatus}`} />
-          <span>
-            {connectionProfile?.kind === 'remote'
-              ? `${connectionProfile.name} · ${connectionProfile.hostLabel}`
-              : 'This computer'}
-            {daemonStatus === 'healthy'
-              ? daemonVersion
-                ? ` · v${daemonVersion}`
-                : ''
-              : daemonStatus === 'offline'
-                ? connectionProblem ? ' · access unavailable' : ' · offline'
-                : ' · connecting…'}
-          </span>
-        </button>
+        <div className="sidebar-connection">
+          <LocationPills
+            profile={connectionProfile ?? LOCAL_CONNECTION_PROFILE}
+            daemonStatus={daemonStatus}
+            detail={
+              daemonStatus === 'healthy'
+                ? daemonVersion ? `Connected · v${daemonVersion}` : 'Connected'
+                : daemonStatus === 'offline'
+                  ? connectionProblem ? 'Access unavailable' : 'Offline'
+                  : 'Connecting…'
+            }
+            problem={connectionProblem}
+            agentMode={false}
+            computerMode={false}
+            busy={busy || coordinatorWorking || Boolean(shellComposer?.running)}
+            discards={incognito && messages.length > 0 ? 'the incognito chat' : null}
+            scopes={daemonClient?.scopes}
+            owner={daemonClient?.owner}
+            user={daemonUser}
+            onReconnect={() => void reconnectDaemon()}
+            onManage={() => openManage('connections')}
+            onError={setError}
+          />
+        </div>
       </aside>
 
       <section
@@ -3753,115 +3719,44 @@ export function App(): React.JSX.Element {
                 key={id}
                 type="button"
                 role="tab"
-                className={appMode === id ? 'active' : ''}
-                aria-selected={appMode === id}
+                className={!manageOpen && appMode === id ? 'active' : ''}
+                aria-selected={!manageOpen && appMode === id}
                 onClick={() => switchAppMode(id)}
               >
                 {label}
               </button>
             ))}
           </div>
-          {(appMode === 'chat' || appMode === 'agent') &&
-            selectedModel &&
-            (modelPrepareState === 'ready' ||
-              modelPrepareState === 'idle' ||
-              modelUnloading) && (
-              <button
-                type="button"
-                className="model-unload-button"
-                disabled={modelUnloading || busy || Boolean(shellComposer?.running)}
-                title={
-                  busy || shellComposer?.running ? 'Stop the response to unload' : 'Unload model'
-                }
-                aria-label="Unload model"
-                onClick={() => void unloadSelectedModel()}
-              >
-                {modelUnloading ? (
-                  <LoaderCircle className="spin" size={14} />
-                ) : (
-                  <X size={14} />
-                )}
-              </button>
-            )}
-          <button
-            className="model-picker"
-            disabled={modelUnloading}
-            title={`Choose model (${shortcutLabel('M', true)})`}
-            onClick={() => setModelMenuOpen(true)}
-          >
-            <div className="model-icon">
-              <Box size={16} />
-            </div>
-            <div>
-              <div className="model-title-row">
-                <strong>{selectedMeta.title}</strong>
-                {(appMode === 'chat' || appMode === 'agent') &&
-                  modelPrepareState === 'ready' &&
-                  modelResidency && (
-                    <i
-                      className={`model-residency-dot ${modelResidency.placement}`}
-                      role="img"
-                      aria-label={modelResidency.description}
-                      title={modelResidency.description}
-                    />
-                  )}
-              </div>
-              <span>{selectedMeta.subtitle}</span>
-            </div>
-          </button>
-          <button
-            className="icon-button"
-            disabled={appMode !== 'chat' && appMode !== 'agent' && !modeModel.selected}
-            title={
-              appMode === 'chat' || appMode === 'agent'
-                ? 'Generation settings'
-                : modeModel.selected
-                  ? 'Model settings'
-                  : 'Select a model to configure settings'
-            }
-            aria-label={
-              appMode === 'chat' || appMode === 'agent' ? 'Generation settings' : 'Model settings'
-            }
-            onClick={openActiveModelSettings}
-          >
-            <SlidersHorizontal size={17} />
-          </button>
-          <LocationPills
-            profile={connectionProfile ?? LOCAL_CONNECTION_PROFILE}
-            daemonStatus={daemonStatus}
-            problem={connectionProblem}
-            agentMode={appMode === 'agent'}
-            computerMode={appMode === 'computer'}
-            busy={busy || coordinatorWorking || Boolean(shellComposer?.running)}
-        discards={incognito && messages.length > 0 ? 'the incognito chat' : null}
-            scopes={daemonClient?.scopes}
-            owner={daemonClient?.owner}
-            user={daemonUser}
-            onReconnect={() => void reconnectDaemon()}
-            onManage={() => openManage('connections')}
-            onError={setError}
-          />
-          {appMode === 'chat' && (
+          <div className="topbar-actions">
             <button
-              className={`icon-button incognito-toggle${incognito ? ' active' : ''}`}
-              title={`${incognito ? 'Leave incognito' : 'Incognito chat'} (${shortcutLabel('I', true)})`}
-              aria-label={incognito ? 'Leave incognito' : 'Incognito chat'}
-              aria-pressed={incognito}
-              onClick={toggleIncognito}
+              className="icon-button"
+              title={`Command Palette (${shortcutLabel('K')})`}
+              aria-label="Command Palette"
+              onClick={() => setCommandPaletteOpen(true)}
             >
-              <EyeOff size={17} />
+              <CommandIcon size={17} />
             </button>
-          )}
-          <button
-            className="icon-button manage-button"
-            title={`Manage (${shortcutLabel(',')})`}
-            aria-label="Manage"
-            onClick={() => openManage('library')}
-          >
-            <Settings2 size={18} />
-          </button>
+            <button
+              className="icon-button"
+              title="Downloads"
+              aria-label="Downloads"
+              onClick={() => openManage('discover')}
+            >
+              <Download size={17} />
+            </button>
+            <button
+              className={`icon-button manage-button${manageOpen ? ' active' : ''}`}
+              title={`Manage (${shortcutLabel(',')})`}
+              aria-label="Manage"
+              aria-pressed={manageOpen}
+              onClick={() => setManageOpen((open) => !open)}
+            >
+              <Settings2 size={18} />
+            </button>
+          </div>
         </header>
 
+        <div className="workspace-body" hidden={manageOpen}>
         {daemonStatus === 'offline' && (
           <div className="runtime-notice connection-offline-notice" role="status">
             <CircleAlert size={15} />
@@ -3970,6 +3865,7 @@ export function App(): React.JSX.Element {
             modality={generateModality}
             onModalityChange={setGenerateModality}
             modelId={generateModel}
+            onModelChange={setGenerateModel}
             settings={runtime}
             hardware={hardware}
             modelProfiles={modelProfiles}
@@ -4002,6 +3898,7 @@ export function App(): React.JSX.Element {
             models={effectiveLocalModels}
             realtimeAvailable={realtimeVoiceAvailable}
             modelId={voiceModel}
+            onModelChange={setVoiceModel}
             audioSupported={audioSupported}
             asrAvailable={{
               batch: Boolean(pipelineFeatures.asr),
@@ -4070,6 +3967,7 @@ export function App(): React.JSX.Element {
           <ComputerMode
             key={computerExecution}
             modelId={computerModel}
+            onModelChange={setComputerModel}
             models={computerModels}
             onComposerChange={setComputerComposer}
             onSidebarChange={setComputerSidebar}
@@ -4112,7 +4010,7 @@ export function App(): React.JSX.Element {
                           ? 'The model didn’t load'
                           : incognito
                             ? 'Incognito chat'
-                            : 'What are we exploring?'}
+                            : 'What’s on your mind?'}
               </h1>
               <p>
                 {modelsLoading
@@ -4129,7 +4027,7 @@ export function App(): React.JSX.Element {
                           ? 'See the error below, or try another model.'
                           : incognito
                             ? 'Nothing here is saved, and memory is off.'
-                            : 'Ask a question, or attach a file.'}
+                            : 'Chat with your models on this computer or a connected host.'}
               </p>
               {!modelsLoading &&
               !selectedModel &&
@@ -4488,6 +4386,26 @@ export function App(): React.JSX.Element {
               </div>
             </div>
           ) : null}
+          {shellComposerMode && connectionProfile?.kind === 'remote' && (
+            <div className="execution-location-controls">
+              <LocationPills
+                inference={false}
+                profile={connectionProfile}
+                daemonStatus={daemonStatus}
+                problem={connectionProblem}
+                agentMode={agentMode}
+                computerMode={computerMode}
+                busy={busy || coordinatorWorking || Boolean(shellComposer?.running)}
+                discards={incognito && messages.length > 0 ? 'the incognito chat' : null}
+                scopes={daemonClient?.scopes}
+                owner={daemonClient?.owner}
+                user={daemonUser}
+                onReconnect={() => void reconnectDaemon()}
+                onManage={() => openManage('connections')}
+                onError={setError}
+              />
+            </div>
+          )}
           {/* One composer, for the modes that take typed input. Voice owns its
               whole screen and has no text box, and Generate carries its own
               prompt form: in both cases a second input would be a second,
@@ -4693,6 +4611,73 @@ export function App(): React.JSX.Element {
               >
                 <Paperclip size={18} />
               </button>
+              {!computerMode && (
+                <>
+                  <button
+                    className="model-picker composer-model-picker"
+                    type="button"
+                    disabled={modelUnloading}
+                    title={`Choose model (${shortcutLabel('M', true)})`}
+                    onClick={() => setModelMenuOpen(true)}
+                  >
+                    <div className="model-icon">
+                      <Box size={15} />
+                    </div>
+                    <div>
+                      <div className="model-title-row">
+                        <strong>{selectedMeta.title}</strong>
+                        {modelPrepareState === 'ready' && modelResidency && (
+                          <i
+                            className={`model-residency-dot ${modelResidency.placement}`}
+                            role="img"
+                            aria-label={modelResidency.description}
+                            title={modelResidency.description}
+                          />
+                        )}
+                      </div>
+                      <span>{selectedMeta.subtitle}</span>
+                    </div>
+                  </button>
+                  <button
+                    className="attach-button"
+                    type="button"
+                    disabled={!modeModel.selected}
+                    title={modeModel.selected ? 'Generation settings' : 'Select a model to configure settings'}
+                    aria-label="Generation settings"
+                    onClick={openActiveModelSettings}
+                  >
+                    <SlidersHorizontal size={17} />
+                  </button>
+                  {selectedModel &&
+                    (modelPrepareState === 'ready' ||
+                      modelPrepareState === 'idle' ||
+                      modelUnloading) && (
+                      <button
+                        type="button"
+                        className="model-unload-button"
+                        disabled={modelUnloading || busy || Boolean(shellComposer?.running)}
+                        title={busy || shellComposer?.running ? 'Stop the response to unload' : 'Unload model'}
+                        aria-label="Unload model"
+                        onClick={() => void unloadSelectedModel()}
+                      >
+                        {modelUnloading ? <LoaderCircle className="spin" size={14} /> : <X size={14} />}
+                      </button>
+                    )}
+                </>
+              )}
+              <span className="composer-spacer" />
+              {appMode === 'chat' && (
+                <button
+                  type="button"
+                  className={`attach-button incognito-toggle${incognito ? ' active' : ''}`}
+                  title={`${incognito ? 'Leave incognito' : 'Incognito chat'} (${shortcutLabel('I', true)})`}
+                  aria-label={incognito ? 'Leave incognito' : 'Incognito chat'}
+                  aria-pressed={incognito}
+                  onClick={toggleIncognito}
+                >
+                  <EyeOff size={17} />
+                </button>
+              )}
               {agentMode && agentComposer?.running && draft.trim() ? (
                 <>
                   <button
@@ -4766,103 +4751,65 @@ export function App(): React.JSX.Element {
             </div>
           </form>
           <p className="composer-hint" hidden={appMode !== 'chat' || !selectedModel}>
-            {
-              <>
-                {generationRate != null ? (
-                  <span
-                    className="generation-rate"
-                    title="Local engine decode rate, measured from its token stream."
-                  >
-                    {generationRate.toFixed(1)} tok/s
-                  </span>
-                ) : null}
-                {generationTokens ? (
-                  <span className="generation-tokens" title="Token usage reported by the inference server.">
-                    {generationTokens.prompt != null
-                      ? `${generationTokens.prompt.toLocaleString()} prompt · `
-                      : ''}
-                    {generationTokens.completion.toLocaleString()} output tokens
-                  </span>
-                ) : null}
-                <span className="capabilities" aria-label="Model capabilities">
-                  <span
-                    title={`Acceleration target: ${runtime?.target ?? 'auto'}`}
-                    aria-label={`Acceleration target: ${runtime?.target ?? 'auto'}`}
-                  >
-                    <Cpu size={14} />
-                  </span>
-                  <span
-                    title={`Context window: ${runtime?.context_size?.toLocaleString() ?? '4,096'} tokens${
-                      selectedCapabilities?.max_context_length
-                        ? ` · ${selectedCapabilities.max_context_length.toLocaleString()} supported by this model`
-                        : ''
-                    }`}
-                    aria-label="Context window"
-                  >
-                    <Gauge size={14} />
-                  </span>
-                  <span
-                    className={
-                      (selectedCapabilities?.reasoning_modes?.length ??
-                        (selectedCapabilities?.reasoning ? 1 : 0)) > 0
-                        ? ''
-                        : 'unavailable'
-                    }
-                    title={
-                      (selectedCapabilities?.reasoning_modes?.length ??
-                        (selectedCapabilities?.reasoning ? 1 : 0)) > 0
-                        ? 'Reasoning: this model can think before answering'
-                        : 'Reasoning: not advertised by this model'
-                    }
-                    aria-label="Reasoning"
-                  >
-                    <Brain size={14} />
-                  </span>
-                  <span
-                    className={canAttachImage ? '' : 'unavailable'}
-                    title={`Vision — ${visionCapabilityTitle(selectedModel, effectiveLocalModels, canAttachImage)}`}
-                    aria-label="Vision"
-                  >
-                    <Image size={14} />
-                  </span>
-                  <span
-                    className={canAttachAudio ? '' : 'unavailable'}
-                    title={`${
-                      selectedNativeAudio ? 'Native audio' : pipelineFeatures.asr ? 'ASR' : 'Audio'
-                    } — ${audioBadgeTitle}`}
-                    aria-label={
-                      selectedNativeAudio ? 'Native audio' : pipelineFeatures.asr ? 'ASR' : 'Audio'
-                    }
-                  >
-                    <AudioLines size={14} />
-                  </span>
-                  <span
-                    className={canAttachVideo ? '' : 'unavailable'}
-                    title={
-                      canAttachVideo
-                        ? 'Video: sampled with ffmpeg and transcribed when ASR is available'
-                        : 'Video: needs ffmpeg plus a vision model (and whisper.cpp for the soundtrack)'
-                    }
-                    aria-label="Video"
-                  >
-                    <Video size={14} />
-                  </span>
-                  <span
-                    className={selectedCapabilities?.tools ? '' : 'unavailable'}
-                    title={
-                      selectedCapabilities?.tools
-                        ? 'Tools: this model advertises tool calling'
-                        : 'Tools: not advertised by this model'
-                    }
-                    aria-label="Tools"
-                  >
-                    <Wrench size={14} />
-                  </span>
-                </span>
-              </>
-            }
+            <span>
+              {incognito
+                ? 'Incognito: this chat is not saved to history.'
+                : 'Local models can be inaccurate. Verify important information.'}
+            </span>
+            {generationRate != null && (
+              <span className="generation-rate" title="Local engine decode rate, measured from its token stream.">
+                {generationRate.toFixed(1)} tok/s
+              </span>
+            )}
+            {generationTokens && (
+              <span className="generation-tokens" title="Token usage reported by the inference server.">
+                {generationTokens.completion.toLocaleString()} output tokens
+              </span>
+            )}
           </p>
         </div>
+        </div>
+
+        {manageOpen && (
+          <ManagePanel
+            embeddedInSidebar
+            section={manageSection}
+            onSectionChange={setManageSection}
+            onClose={() => {
+              setManageOpen(false)
+              void prefetchRuntimes()
+              void refreshTools()
+            }}
+            pendingBuild={pendingBuild}
+            onPendingBuildConsumed={() => setPendingBuild(null)}
+            models={effectiveLocalModels}
+            modelsLoading={modelsLoading}
+            refreshModels={refreshLocalModels}
+            initialRuntimes={prefetchedRuntimes}
+            selectedModel={selectedModel}
+            onSelectModel={(modelId) => {
+              const found = effectiveLocalModels.find((entry) => entry.id === modelId)
+              if (found) selectModelFromAnySurface(found)
+              else selectModel(modelId)
+              setManageOpen(false)
+            }}
+            modelBindings={modelBindings}
+            onSetModelBinding={(modelId, runtimeId) => void updateModelBinding(modelId, runtimeId)}
+            onRuntimesChanged={() => {
+              void prefetchRuntimes()
+              void fetchModelBindings().then(setModelBindings).catch(reportBackgroundFailure)
+            }}
+            settings={runtime}
+            onSettingsSaved={setRuntime}
+            hardware={hardware}
+            dataDir={daemonDataDir}
+            onConfigureModel={setConfiguringModel}
+            profileCounts={profileCounts}
+            onWorkspaceModesChange={setWorkspaceModes}
+            onMemoryPreferenceSaved={setMemoryPreference}
+            onDreamRequest={() => void runDream()}
+          />
+        )}
       </section>
 
       {modelMenuOpen && (
@@ -5041,44 +4988,6 @@ export function App(): React.JSX.Element {
         }}
       />
 
-      {manageOpen && (
-        <ManagePanel
-          section={manageSection}
-          onSectionChange={setManageSection}
-          onClose={() => {
-            setManageOpen(false)
-            void prefetchRuntimes()
-            void refreshTools()
-          }}
-          pendingBuild={pendingBuild}
-          onPendingBuildConsumed={() => setPendingBuild(null)}
-          models={effectiveLocalModels}
-          modelsLoading={modelsLoading}
-          refreshModels={refreshLocalModels}
-          initialRuntimes={prefetchedRuntimes}
-          selectedModel={selectedModel}
-          onSelectModel={(modelId) => {
-            const found = effectiveLocalModels.find((entry) => entry.id === modelId)
-            if (found) selectModelFromAnySurface(found)
-            else selectModel(modelId)
-          }}
-          modelBindings={modelBindings}
-          onSetModelBinding={(modelId, runtimeId) => void updateModelBinding(modelId, runtimeId)}
-          onRuntimesChanged={() => {
-            void prefetchRuntimes()
-            void fetchModelBindings().then(setModelBindings).catch(reportBackgroundFailure)
-          }}
-          settings={runtime}
-          onSettingsSaved={setRuntime}
-          hardware={hardware}
-          dataDir={daemonDataDir}
-          onConfigureModel={setConfiguringModel}
-          profileCounts={profileCounts}
-          onWorkspaceModesChange={setWorkspaceModes}
-          onMemoryPreferenceSaved={setMemoryPreference}
-          onDreamRequest={() => void runDream()}
-        />
-      )}
     </main>
     </ConnectionProfileContext.Provider>
   )

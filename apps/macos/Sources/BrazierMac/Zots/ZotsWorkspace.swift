@@ -26,7 +26,7 @@ struct ZotsWorkspace: View {
 }
 
 private struct ZotsWorkspaceContent: View {
-    private enum Pane: String, CaseIterable, Identifiable {
+    private enum Pane: String, CaseIterable, Identifiable, Sendable {
         case chat = "Chat", tasks = "Tasks", settings = "Settings"
         var id: Self { self }
     }
@@ -379,21 +379,12 @@ private struct ZotsWorkspaceContent: View {
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
-                HStack(spacing: 2) {
-                    ForEach([(Pane.chat, "Chat"), (Pane.tasks, activeGoalCount > 0 ? "Tasks (\(activeGoalCount))" : "Tasks"),
-                             (Pane.settings, "Settings")], id: \.1) { item, title in
-                        Button { pane = item } label: {
-                            Text(title)
-                                .font(.system(size: 12, weight: pane == item ? .semibold : .regular))
-                                .foregroundStyle(pane == item ? Theme.accent : Theme.soft)
-                                .padding(.horizontal, 10).padding(.vertical, 4)
-                                .background(pane == item ? Theme.raised : .clear,
-                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                    }
-                }
-                .padding(2).emberCard(8, fill: Theme.bg)
+                EmberSegmentedControl(items: [
+                    EmberSegment(value: Pane.chat, title: "Chat"),
+                    EmberSegment(value: Pane.tasks,
+                                 title: activeGoalCount > 0 ? "Tasks (\(activeGoalCount))" : "Tasks"),
+                    EmberSegment(value: Pane.settings, title: "Settings")
+                ], selection: $pane)
             }
             .padding(.horizontal, 16).padding(.vertical, 10)
             .background(Theme.bg.opacity(0.6))

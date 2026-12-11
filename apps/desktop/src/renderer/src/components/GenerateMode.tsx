@@ -39,6 +39,7 @@ import type { ManageSection } from './ManagePanel'
 import { useBlobUrls } from '../useBlobUrls'
 import { errorText } from '../errorText'
 import { GenerationDraft } from './generationDraft'
+import { modelDisplayName } from '../model-utils'
 
 type Modality = 'image' | 'video'
 
@@ -47,8 +48,9 @@ type Props = {
   models: LocalModel[]
   modality: Modality
   onModalityChange: (modality: Modality) => void
-  /** Model chosen in the top bar; empty when none is installed. */
+  /** Model chosen for this workspace; empty when none is installed. */
   modelId: string
+  onModelChange: (modelId: string) => void
   settings: RuntimeSettings | null
   hardware: HardwareInfo | null
   /** Live per-model overrides from App state (replaces stale one-shot fetch). */
@@ -557,12 +559,13 @@ export function GenerateMode(props: Props): React.JSX.Element {
 
   return (
     <section className="mode-panel generate-mode">
-      <header className="mode-panel-header">
-        <h2>Generate</h2>
-        <p>Run local image and video models through stable-diffusion.cpp.</p>
-      </header>
+      <div className="generate-heading-row">
+        <header className="mode-panel-header">
+          <h2>Generate</h2>
+          <p>Run local image and video models through stable-diffusion.cpp.</p>
+        </header>
 
-      <div className="mode-toggle" role="tablist">
+        <div className="mode-switch mode-toggle" role="tablist" aria-label="Generation modality">
         <button
           type="button"
           role="tab"
@@ -583,6 +586,7 @@ export function GenerateMode(props: Props): React.JSX.Element {
         >
           <Video size={16} /> Video
         </button>
+        </div>
       </div>
 
       {available.length === 0 ? (
@@ -619,6 +623,21 @@ export function GenerateMode(props: Props): React.JSX.Element {
         </div>
       ) : (
         <form className="generate-form" onSubmit={(event) => void onSubmit(event)}>
+          <label className="generate-model-field">
+            Model
+            <select
+              value={props.modelId}
+              disabled={busy}
+              onChange={(event) => props.onModelChange(event.target.value)}
+            >
+              <option value="">Choose a model…</option>
+              {props.models.map((model) => (
+                <option key={model.id} value={model.id}>
+                  {modelDisplayName(model.id, model).title}
+                </option>
+              ))}
+            </select>
+          </label>
           <label>
             Prompt
             <textarea
