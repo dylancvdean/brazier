@@ -3415,23 +3415,33 @@ a.inline-link {
   animation: drop-in 140ms ease;
 }
 
+.composer-model-picker {
+  anchor-name: --composer-model;
+}
+
+.composer-generation-settings {
+  anchor-name: --composer-settings;
+}
+
 .popover.model-menu {
-  left: clamp(16px, 300px, calc(100vw - 360px));
+  position-anchor: --composer-model;
 }
 
 .popover.inference-menu {
-  left: clamp(16px, 356px, calc(100vw - 360px));
+  position-anchor: --composer-settings;
 }
 
-/* The preferred left offsets above assume the 258px sidebar is open; when it
-   is collapsed the popovers hug their topbar anchors instead of floating in
-   the middle of the transcript. */
-.sidebar:not(.open) ~ .menu-backdrop .popover.model-menu {
-  left: clamp(16px, 52px, calc(100vw - 360px));
-}
-
-.sidebar:not(.open) ~ .menu-backdrop .popover.inference-menu {
-  left: clamp(16px, 108px, calc(100vw - 360px));
+/* Other workspaces can open these dialogs without a chat composer. */
+.popover.model-menu,
+.popover.inference-menu {
+  position: fixed;
+  top: auto;
+  position-area: top span-all;
+  bottom: 0;
+  margin-bottom: 8px;
+  left: clamp(16px, anchor(left, calc(50vw - 170px)), calc(100vw - 356px));
+  max-height: min(480px, 100% - 24px);
+  animation: rise-in 140ms ease;
 }
 
 .popover-title {

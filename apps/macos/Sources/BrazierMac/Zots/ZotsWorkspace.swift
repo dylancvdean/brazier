@@ -41,6 +41,7 @@ private struct ZotsWorkspaceContent: View {
     @State private var availableTools: [HostTool] = []
     @State private var selectedAgentID: String?
     @State private var pane: Pane = .chat
+    @State private var showQuietReviews = false
     @State private var activity = Activity()
 
     // Chat state for the currently selected Zot
@@ -351,7 +352,9 @@ private struct ZotsWorkspaceContent: View {
     private func agentDetailView(_ agent: PersistentAgent, overview: AutomationsOverview) -> some View {
         let goals = overview.goals.filter { $0.agent_id == agent.id }
         let activeGoalCount = goals.filter { $0.status == "active" || $0.status == "needs_input" }.count
-        let entries = overview.activity.filter { $0.agent_id == agent.id }
+        let entries = overview.activity.filter {
+            $0.agent_id == agent.id && (showQuietReviews || $0.status != "no_change")
+        }
 
         return VStack(spacing: 0) {
             // Header with Chat | Tasks | Settings switcher
@@ -678,7 +681,7 @@ private struct ZotsWorkspaceContent: View {
                                     "status": .string("active"),
                                     "expected_revision": .number(Double(goal.revision))
                                 ]))
-                                _ = try await client.runPersistentGoal(goal.id)
+                                let review = try await client.runPersistentGoal(goal.id)
                                 await loadMessages(markRead: true)
                             }
                         }
@@ -768,13 +771,14 @@ private struct ZotsWorkspaceContent: View {
 
             Section {
                 if entries.isEmpty {
-                    Text("No background runs recorded for \(agent.name) yet.").foregroundStyle(.secondary)
+                    Text("No recent activity to show.").foregroundStyle(.secondary)
                 } else {
                     ForEach(entries) { entry in activityRow(entry) }
                 }
             } header: {
                 HStack {
                     Text("Background Activity")
+                    Toggle("Show quiet checks", isOn: $showQuietReviews).toggleStyle(.checkbox)
                     Spacer()
                     Button("Refresh") { Task { await load() } }.controlSize(.small)
                 }
@@ -944,9 +948,9 @@ private struct ZotsWorkspaceContent: View {
                 }
                 Button("Run Now") {
                     mutate {
-                        _ = try await client.runPersistentGoal(goal.id)
+                        let review = try await client.runPersistentGoal(goal.id)
                         await loadMessages(markRead: pane == .chat)
-                        activity.notice = "Completed review for “\(goal.title)”."
+                        activity.notice = review.summary
                     }
                 }
                 .controlSize(.small)
@@ -973,6 +977,11 @@ private struct ZotsWorkspaceContent: View {
             if let note = goal.steering_note, !note.isEmpty {
                 Label("Steering: \(note)", systemImage: "arrow.turn.down.right")
                     .font(.caption).foregroundStyle(Theme.accent)
+            }
+            if goal.status == "active", let next = goal.next_review_at_ms {
+                let date = Date(timeIntervalSince1970: Double(next) / 1000)
+                Text(date <= Date() ? "Review due" : "Next review · \(date.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption).foregroundStyle(Theme.soft)
             }
             Text("Reviews every \(cadenceLabel(goal.cadence_minutes))")
                 .font(.caption2).foregroundStyle(.tertiary)

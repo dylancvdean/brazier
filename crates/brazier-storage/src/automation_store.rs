@@ -745,6 +745,19 @@ pub fn within_execution_window(settings: &AutomationSettings, now: i64) -> bool 
     }
 }
 
+/// A bounded goal review. Only a committed report may trigger a webhook.
+pub struct GoalReview<'a> {
+    pub goal: &'a PersistentGoal,
+    pub activity_id: &'a str,
+    pub status: &'a str,
+    pub progress: &'a str,
+    pub report: Option<&'a str>,
+    pub next_review_at_ms: i64,
+    pub tokens: Option<i64>,
+    pub elapsed_ms: i64,
+    pub tool_events: &'a [ZotToolEvent],
+}
+
 impl Database {
     async fn ensure_automation_settings_row_tx(
         tx: &mut Transaction<'_, Sqlite>,
@@ -1736,38 +1749,112 @@ impl Database {
         self.get_persistent_goal(user_id, goal_id).await
     }
 
-    /// Serialized goal update: only applies the worker's progress & clears the
-    /// consumed steering note if no newer user edit bumped `revision`.
-    pub async fn apply_goal_run_outcome(
+    /// Reserve this occurrence and leave a future check scheduled even if the
+    /// worker exits before it can commit a result. Never consume steering here.
+    pub async fn claim_due_goal(
         &self,
         user_id: &str,
-        goal_id: &str,
-        expected_revision: i64,
-        next_status: &str,
-        progress_summary: &str,
-        next_review_at_ms: i64,
+        goal: &PersistentGoal,
+        now: i64,
+        max_run_seconds: i64,
     ) -> anyhow::Result<bool> {
-        let res = sqlx::query(
-            "UPDATE persistent_goals SET
-               status = ?,
-               progress_summary = ?,
-               steering_note = NULL,
-               last_review_at_ms = ?,
-               next_review_at_ms = ?,
-               revision = revision + 1,
-               updated_at = datetime('now')
-             WHERE id = ? AND user_id = ? AND revision = ?",
+        let delay = (goal.cadence_minutes * 60).max(max_run_seconds + 60);
+        let result = sqlx::query(
+            "UPDATE persistent_goals SET next_review_at_ms = ?, revision = revision + 1
+             WHERE user_id = ? AND id = ? AND revision = ?
+               AND status = 'active' AND next_review_at_ms <= ?",
         )
-        .bind(next_status)
-        .bind(progress_summary)
-        .bind(now_ms())
-        .bind(next_review_at_ms)
-        .bind(goal_id)
+        .bind(now + delay * 1000)
         .bind(user_id)
-        .bind(expected_revision)
+        .bind(&goal.id)
+        .bind(goal.revision)
+        .bind(now)
         .execute(&self.pool)
         .await?;
-        Ok(res.rows_affected() == 1)
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Commit the new goal revision, its activity and any unread message together.
+    /// A superseded review can only close its own activity.
+    pub async fn finish_goal_review(
+        &self,
+        review: GoalReview<'_>,
+    ) -> anyhow::Result<AutomationActivity> {
+        let goal = review.goal;
+        let mut tx = self.pool.begin().await?;
+        let applied = sqlx::query(
+            "UPDATE persistent_goals SET
+               status = ?, progress_summary = ?, steering_note = NULL,
+               last_review_at_ms = ?, next_review_at_ms = ?,
+               revision = revision + 1, updated_at = datetime('now')
+             WHERE id = ? AND user_id = ? AND agent_id = ? AND revision = ?",
+        )
+        .bind(review.status)
+        .bind(review.progress)
+        .bind(now_ms())
+        .bind(review.next_review_at_ms)
+        .bind(&goal.id)
+        .bind(&goal.user_id)
+        .bind(&goal.agent_id)
+        .bind(goal.revision)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+
+        let report = review.report.filter(|_| applied);
+        let (status, summary) = if !applied {
+            ("cancelled", "Task changed during review.")
+        } else if review.status == "needs_input" {
+            ("awaiting_approval", review.progress)
+        } else if report.is_some() || review.status == "completed" {
+            ("completed", review.progress)
+        } else {
+            ("no_change", "No new findings.")
+        };
+        let activity = sqlx::query_as::<_, ActivityRow>(
+            "UPDATE automation_activity SET
+               status = ?, summary = ?, detail = ?, tokens_used = ?, elapsed_ms = ?,
+               finished_at = datetime('now')
+             WHERE id = ? AND user_id = ? AND goal_id = ? AND agent_id = ?
+               AND kind = 'zot_goal' AND status = 'running'
+             RETURNING id, user_id, agent_id, goal_id, job_id, kind, title, status, summary,
+                       detail, model, tokens_used, elapsed_ms, created_at, finished_at",
+        )
+        .bind(status)
+        .bind(summary)
+        .bind(report)
+        .bind(review.tokens)
+        .bind(review.elapsed_ms)
+        .bind(review.activity_id)
+        .bind(&goal.user_id)
+        .bind(&goal.id)
+        .bind(&goal.agent_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Some(body) = report {
+            let kind = if review.status == "needs_input" {
+                "needs_input"
+            } else {
+                "proactive"
+            };
+            Self::insert_zot_message(
+                &mut *tx,
+                &goal.user_id,
+                &goal.agent_id,
+                "assistant",
+                kind,
+                &format!("**{}**\n\n{}", goal.title, body),
+                Some(&goal.id),
+                Some(review.activity_id),
+                review.tool_events,
+                activity.model.as_deref(),
+                false,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(activity.into())
     }
 
     pub async fn delete_persistent_goal(
@@ -2636,16 +2723,48 @@ impl Database {
         model: Option<&str>,
         mark_read: bool,
     ) -> anyhow::Result<ZotMessage> {
+        Self::insert_zot_message(
+            &self.pool,
+            user_id,
+            agent_id,
+            role,
+            kind,
+            content,
+            goal_id,
+            activity_id,
+            tool_events,
+            model,
+            mark_read,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_zot_message<'e>(
+        executor: impl sqlx::Executor<'e, Database = Sqlite>,
+        user_id: &str,
+        agent_id: &str,
+        role: &str,
+        kind: &str,
+        content: &str,
+        goal_id: Option<&str>,
+        activity_id: Option<&str>,
+        tool_events: &[ZotToolEvent],
+        model: Option<&str>,
+        mark_read: bool,
+    ) -> anyhow::Result<ZotMessage> {
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
         let read_at = mark_read.then_some(now);
         let tool_events_json = serde_json::to_string(tool_events)?;
 
-        sqlx::query(
+        let row = sqlx::query_as::<_, ZotMessageRow>(
             "INSERT INTO persistent_agent_messages
              (id, agent_id, user_id, role, kind, content, goal_id, activity_id,
               tool_events_json, model, read_at_ms, created_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             RETURNING id, agent_id, user_id, role, kind, content, goal_id, activity_id,
+                       tool_events_json, model, read_at_ms, created_at_ms, created_at",
         )
         .bind(&id)
         .bind(agent_id)
@@ -2659,18 +2778,27 @@ impl Database {
         .bind(model)
         .bind(read_at)
         .bind(now)
-        .execute(&self.pool)
-        .await?;
-
-        let row = sqlx::query_as::<_, ZotMessageRow>(
-            "SELECT id, agent_id, user_id, role, kind, content, goal_id, activity_id,
-                    tool_events_json, model, read_at_ms, created_at_ms, created_at
-             FROM persistent_agent_messages WHERE id = ?",
-        )
-        .bind(&id)
-        .fetch_one(&self.pool)
+        .fetch_one(executor)
         .await?;
         Ok(row.into())
+    }
+
+    pub async fn latest_goal_report(
+        &self,
+        user_id: &str,
+        agent_id: &str,
+        goal_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT content FROM persistent_agent_messages
+             WHERE user_id = ? AND agent_id = ? AND goal_id = ? AND kind = 'proactive'
+             ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(agent_id)
+        .bind(goal_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     pub async fn list_zot_messages(

@@ -12,6 +12,14 @@ Agent identity is decided: each eligible user can have one primary personal agen
 
 Execution runs on a chosen Brazier host, either local or remotely paired. That host owns the user's agent identities, administrator policy, schedules, durable state, and dreaming. Clients configure and observe that host through its authenticated API. The initial scope uses existing Brazier hosts, with the daemon executing background work independently of the client UI.
 
+## Using a Zot
+
+In **Zots**, choose an agent and describe what to monitor, how often to check, and what merits a message. For example, “Check this project’s releases daily. Tell me when a new stable version ships. Include a link and summarize breaking changes.” Enable the web tools for tasks that require live pages.
+
+Open **Tasks** to see the next review, run a check now, pause a task, or change its direction. A review can run later than shown if the host is offline, busy, or outside its execution window. Use **Respond & Resume** when a Zot asks for input.
+
+Routine checks stay out of chat and webhooks. On desktop, **Show quiet checks** includes them in recent background activity. Ongoing tasks compare findings with the last delivered report, and the host suppresses repeats that differ only in spacing, case, or surrounding punctuation. A completion or a request for input can still generate a message. Use a scheduled reminder for deliveries you want repeated even when the content stays the same.
+
 ## Agent access and administration
 
 Add host-level defaults and per-user overrides for persistent-agent access, permission to create additional agents, and a maximum additional-agent count. The primary agent has a unique identity per user on the owning host. Provision it when the user enables the feature, subject to administrator policy; an administrator's grant makes the feature available without replacing the user's onboarding choice.

@@ -529,7 +529,7 @@ async fn run_goal(
     Extension(auth): Extension<AuthContext>,
     Path(goal_id): Path<String>,
 ) -> ApiResult<Json<AutomationActivity>> {
-    let activity = worker::run_goal_now(&state, &auth.user_id, &goal_id, true)
+    let activity = worker::run_goal_now(&state, &auth.user_id, &goal_id, None)
         .await
         .map_err(map_store_error)?;
     Ok(Json(activity))

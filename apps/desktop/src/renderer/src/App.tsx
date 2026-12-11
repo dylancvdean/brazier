@@ -4640,7 +4640,7 @@ export function App(): React.JSX.Element {
                     </div>
                   </button>
                   <button
-                    className="attach-button"
+                    className="attach-button composer-generation-settings"
                     type="button"
                     disabled={!modeModel.selected}
                     title={modeModel.selected ? 'Generation settings' : 'Select a model to configure settings'}

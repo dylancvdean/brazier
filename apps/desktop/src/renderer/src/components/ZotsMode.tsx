@@ -313,6 +313,7 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
   const [steeringNote, setSteeringNote] = useState('')
   const [respondingMsgId, setRespondingMsgId] = useState<string | null>(null)
   const [respondingNote, setRespondingNote] = useState('')
+  const [showQuietReviews, setShowQuietReviews] = useState(false)
   const [expandedActivity, setExpandedActivity] = useState<Record<string, boolean>>({})
 
   const chatModels = useMemo(
@@ -729,7 +730,9 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
   const activeGoalCount = goals.filter(
     (g) => g.status === 'active' || g.status === 'needs_input'
   ).length
-  const entries = overview.activity.filter((a) => a.agent_id === selectedAgent.id)
+  const entries = overview.activity.filter(
+    (a) => a.agent_id === selectedAgent.id && (showQuietReviews || a.status !== 'no_change')
+  )
   const hostStopped = Boolean(overview.settings.stopped_at)
   const hostBanner = hostStopped
     ? `All background work is stopped on ${overview.host_name}. You can still chat, or re-enable to resume proactive tasks.`
@@ -1315,6 +1318,7 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                   <span>Success criteria (optional)</span>
                   <input
                     value={goalCriteria}
+                    placeholder="What should trigger an update? For example, a new stable release"
                     onChange={(e) => setGoalCriteria(e.target.value)}
                   />
                 </label>
@@ -1363,6 +1367,10 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                         <span className="installed-badge">{goal.status}</span>{' '}
                         <small className="model-help">
                           Every {formatCadence(goal.cadence_minutes)}
+                          {goal.status === 'active' && goal.next_review_at_ms != null &&
+                            (goal.next_review_at_ms <= Date.now()
+                              ? ' · Review due'
+                              : ` · Next review ${formatLocalTimestamp(goal.next_review_at_ms)}`)}
                         </small>
                       </div>
                       <div style={{ display: 'flex', gap: 6 }}>
@@ -1477,13 +1485,20 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
               <div className="section-label" style={{ margin: 0 }}>
                 Background activity
               </div>
+              <label className="model-help">
+                <input
+                  type="checkbox"
+                  checked={showQuietReviews}
+                  onChange={(event) => setShowQuietReviews(event.target.checked)}
+                /> Show quiet checks
+              </label>
               <button type="button" className="chip-button subtle" onClick={() => void reload()}>
                 <RefreshCw size={13} /> Refresh
               </button>
             </div>
             {entries.length === 0 ? (
               <p className="model-help" style={{ margin: 0 }}>
-                No background runs recorded for {selectedAgent.name} yet.
+                No recent activity to show.
               </p>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

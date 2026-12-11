@@ -18,7 +18,8 @@ use brazier_protocol::{
 };
 use brazier_runtime::engine::StreamEvent;
 use brazier_storage::automation_store::{
-    EnqueueOutcome, ValidatedDreamProposal, compute_next_run_ms, now_ms, within_execution_window,
+    EnqueueOutcome, GoalReview, ValidatedDreamProposal, compute_next_run_ms, now_ms,
+    within_execution_window,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, watch};
@@ -312,26 +313,18 @@ async fn tick_user(state: &AppState, user_id: &str) -> anyhow::Result<()> {
                 if due > now {
                     continue;
                 }
-                let occurrence_key = format!("goal:{}:{}:{due}", goal.id, goal.revision);
-                if matches!(
-                    state
-                        .db
-                        .enqueue_automation_task(
-                            user_id,
-                            &occurrence_key,
-                            "zot_goal",
-                            Some(&goal.agent_id),
-                            Some(&goal.id),
-                            None,
-                        )
-                        .await?,
-                    EnqueueOutcome::Created(_)
-                ) {
+                if state
+                    .db
+                    .claim_due_goal(user_id, &goal, now, settings.max_run_seconds)
+                    .await?
+                {
                     let state = state.clone();
                     let user_id = user_id.to_owned();
                     let goal_id = goal.id.clone();
                     tokio::spawn(async move {
-                        if let Err(error) = run_goal_now(&state, &user_id, &goal_id, false).await {
+                        if let Err(error) =
+                            run_goal_now(&state, &user_id, &goal_id, Some(goal.revision + 1)).await
+                        {
                             tracing::warn!(%user_id, %goal_id, %error, "Zot goal review failed");
                         }
                     });
@@ -1157,7 +1150,7 @@ Reply with a single valid JSON object with these fields:
   "status": "active",
   "substantive_update": false,
   "progress_summary": "concise updated status of the task",
-  "report": "what the user should see in your chat window (empty string if substantive_update is false)"
+  "report": ""
 }}
 
 Allowed values:
@@ -1169,8 +1162,9 @@ Rules:
 - If the task needs live information and you have enabled tools, call those tools FIRST before writing your final JSON response.
 - Never write filler or placeholder replies such as "Initiated search", "Goal initialized", or "I will check later". Either report concrete findings (titles, key facts, dates, URLs) or set `"substantive_update": false` if nothing meaningful changed.
 - Stay quiet (`"substantive_update": false`) when nothing new or useful was found so the user is not spammed.
-- Whenever `"substantive_update": true` or `"status": "needs_input"`, write `"report"` as a clear, direct message to the user — it will be posted proactively into your chat window.
-- If the success criteria are fully met, set `"status": "completed"`.
+- Whenever you have a substantive update, complete a task, or need input, write `"report"` as a clear, direct message to the user — it will be posted proactively into your chat window.
+- Compare against the last delivered report. A repeated finding, a successful check, and a promise to keep monitoring are all silent reviews. Keep the last useful facts in progress_summary.
+- Keep recurring tasks active after each delivery. For a one-time task, if the success criteria are fully met, set `"status": "completed"`.
 - If you genuinely need a user decision, clarification, or a disabled capability (such as web tools), set `"status": "needs_input"` and ask clearly in `"report"`.
 - The review schedule is managed automatically by the host. Return ONLY the JSON object."#,
         agent.name
@@ -1215,12 +1209,69 @@ pub struct GoalOutcome {
     pub malformed_json: bool,
 }
 
-fn looks_like_malformed_json(trimmed: &str) -> bool {
-    trimmed.starts_with('{')
-        || trimmed.starts_with("```")
-        || trimmed.contains("\"status\"")
-        || trimmed.contains("\"substantive_update\"")
-        || trimmed.contains("\"progress_summary\"")
+fn report_key(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(['*', '.', '!', ' '])
+        .to_lowercase()
+}
+
+fn quiet_check_in(key: &str) -> bool {
+    // Some smaller models mark their own routine check-ins as substantive.
+    if key.is_empty() || key == "no_update" {
+        return true;
+    }
+    let first = key.split(['.', '!', ';']).next().unwrap_or_default();
+    let first = first
+        .strip_suffix(" since the last check")
+        .or_else(|| first.strip_suffix(" since last check"))
+        .or_else(|| first.strip_suffix(" at this time"))
+        .or_else(|| first.strip_suffix(" today"))
+        .unwrap_or(first);
+    matches!(
+        first,
+        "no change"
+            | "no changes"
+            | "no updates"
+            | "no new updates"
+            | "nothing new"
+            | "nothing new to report"
+            | "no news"
+            | "no changes detected"
+            | "no significant changes"
+            | "no significant updates"
+            | "no new findings"
+            | "no new developments"
+            | "no new information"
+            | "no changes to report"
+            | "no updates to report"
+            | "still monitoring"
+            | "goal initialized"
+            | "initiated search"
+            | "reviewed goal"
+    ) && (!key.contains(['.', '!', ';'])
+        || key.contains("continue monitoring")
+        || key.contains("keep checking"))
+}
+
+impl GoalOutcome {
+    fn notification(&self, previous: Option<&str>) -> Option<&str> {
+        if self.status == "needs_input" || self.status == "completed" {
+            return self.report.as_deref().or_else(|| {
+                (!self.progress_summary.is_empty()).then_some(self.progress_summary.as_str())
+            });
+        }
+        let body = self.report.as_deref().filter(|_| self.substantive_update)?;
+        let key = report_key(body);
+        if previous.is_some_and(|last| report_key(last) == key) {
+            return None;
+        }
+        if quiet_check_in(&key) {
+            return None;
+        }
+        Some(body)
+    }
 }
 
 pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcome {
@@ -1231,25 +1282,22 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
             _ => "active",
         }
         .to_owned();
-        let substantive = obj
-            .get("substantive_update")
-            .and_then(|v| {
-                v.as_bool().or_else(|| {
-                    v.as_str()
-                        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
-                            "true" => Some(true),
-                            "false" => Some(false),
-                            _ => None,
-                        })
-                })
+        let substantive = obj.get("substantive_update").and_then(|v| {
+            v.as_bool().or_else(|| {
+                v.as_str()
+                    .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => None,
+                    })
             })
-            .unwrap_or(true);
+        });
         let progress = obj
             .get("progress_summary")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Reviewed goal.")
+            .unwrap_or_default()
             .to_owned();
         let report = obj
             .get("report")
@@ -1257,6 +1305,14 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let valid = if status == "active" {
+            substantive.is_some() && (substantive != Some(true) || report.is_some())
+        } else {
+            report.is_some() || !progress.is_empty()
+        };
+        if !valid {
+            return invalid_goal_response(default_cadence_minutes);
+        }
         let next_mins = obj
             .get("next_review_minutes")
             .and_then(Value::as_i64)
@@ -1264,7 +1320,7 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
             .clamp(15, MAX_CADENCE_MINUTES);
         return GoalOutcome {
             status,
-            substantive_update: substantive,
+            substantive_update: substantive.unwrap_or(false),
             progress_summary: progress,
             report,
             next_review_minutes: next_mins,
@@ -1272,29 +1328,17 @@ pub fn parse_goal_outcome(raw: &str, default_cadence_minutes: i64) -> GoalOutcom
         };
     }
 
-    let stripped = brazier_runtime::tool_registry::strip_think_tags(raw);
-    let trimmed = stripped.trim();
-    let had_raw = !raw.trim().is_empty();
-    let malformed_json = (had_raw && trimmed.is_empty()) || looks_like_malformed_json(trimmed);
-    if malformed_json {
-        return GoalOutcome {
-            status: "active".to_owned(),
-            substantive_update: false,
-            progress_summary: "Goal review model did not return valid JSON; will retry later."
-                .to_owned(),
-            report: None,
-            next_review_minutes: default_cadence_minutes.clamp(15, MAX_CADENCE_MINUTES),
-            malformed_json: true,
-        };
-    }
+    invalid_goal_response(default_cadence_minutes)
+}
 
+fn invalid_goal_response(default_cadence_minutes: i64) -> GoalOutcome {
     GoalOutcome {
         status: "active".to_owned(),
-        substantive_update: !trimmed.is_empty(),
-        progress_summary: trimmed.chars().take(240).collect(),
-        report: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+        substantive_update: false,
+        progress_summary: "Invalid goal review response. Will retry later.".to_owned(),
+        report: None,
         next_review_minutes: default_cadence_minutes.clamp(15, MAX_CADENCE_MINUTES),
-        malformed_json: false,
+        malformed_json: true,
     }
 }
 
@@ -1302,7 +1346,7 @@ pub async fn run_goal_now(
     state: &AppState,
     user_id: &str,
     goal_id: &str,
-    manual: bool,
+    claimed_revision: Option<i64>,
 ) -> anyhow::Result<AutomationActivity> {
     let settings = state.db.automation_settings(user_id).await?;
     let access = state.db.effective_agent_access(user_id).await?;
@@ -1310,14 +1354,25 @@ pub async fn run_goal_now(
         access.persistent_agent_allowed,
         "Persistent agent access is not enabled for this account."
     );
+    let manual = claimed_revision.is_none();
     if !manual {
         ensure!(
-            settings.enabled && !settings.paused && settings.stopped_at.is_none(),
+            settings.enabled
+                && settings.persistent_agent_enabled
+                && !access.over_quota
+                && !settings.paused
+                && settings.stopped_at.is_none(),
             "Automations are paused or stopped."
         );
     }
 
     let goal: PersistentGoal = state.db.get_persistent_goal(user_id, goal_id).await?;
+    if let Some(revision) = claimed_revision {
+        ensure!(
+            goal.revision == revision && goal.status == "active",
+            "Task changed before review."
+        );
+    }
     let agent: PersistentAgent = state
         .db
         .get_persistent_agent(user_id, &goal.agent_id)
@@ -1330,6 +1385,13 @@ pub async fn run_goal_now(
 
     let model =
         resolve_model_for_user(state, &settings, agent.model.as_deref(), None, manual).await?;
+    let last_message = state
+        .db
+        .latest_goal_report(user_id, &agent.id, &goal.id)
+        .await?;
+    let previous = last_message
+        .as_deref()
+        .map(|message| message.split_once("\n\n").map_or(message, |(_, body)| body));
     let title = format!("{}: {}", agent.name, goal.title);
     let activity_id = state
         .db
@@ -1374,6 +1436,10 @@ pub async fn run_goal_now(
             &goal.progress_summary
         }
     );
+    if let Some(body) = previous {
+        user_msg.push_str("\n\nLAST DELIVERED REPORT:\n");
+        user_msg.extend(body.chars().take(3000));
+    }
     if let Some(ref steering) = goal.steering_note {
         user_msg.push_str("\n\nUSER STEERING NOTE (prioritize this):\n");
         user_msg.push_str(steering);
@@ -1440,17 +1506,8 @@ pub async fn run_goal_now(
     // Always honor the task's configured cadence so reviews stay on the user's chosen schedule.
     let next_review = now_ms() + goal.cadence_minutes.clamp(15, MAX_CADENCE_MINUTES) * 60 * 1000;
     if parsed.malformed_json {
-        let _ = state
-            .db
-            .apply_goal_run_outcome(
-                user_id,
-                &goal.id,
-                goal.revision,
-                &goal.status,
-                &goal.progress_summary,
-                next_review,
-            )
-            .await;
+        // A scheduled review already has its next occurrence reserved. Leave
+        // progress and pending steering intact until a valid review succeeds.
         state
             .db
             .finish_automation_activity(
@@ -1471,71 +1528,33 @@ pub async fn run_goal_now(
             .context("recorded goal activity not found");
     }
 
-    let _ = state
+    let notification = parsed.notification(previous);
+    let progress = match notification {
+        None => goal.progress_summary.as_str(),
+        Some(body) if parsed.progress_summary.is_empty() => body,
+        Some(_) => parsed.progress_summary.as_str(),
+    };
+    let activity = state
         .db
-        .apply_goal_run_outcome(
-            user_id,
-            &goal.id,
-            goal.revision,
-            &parsed.status,
-            &parsed.progress_summary,
-            next_review,
-        )
+        .finish_goal_review(GoalReview {
+            goal: &goal,
+            activity_id: &activity_id,
+            status: &parsed.status,
+            progress,
+            report: notification,
+            next_review_at_ms: next_review,
+            tokens: outcome.tokens,
+            elapsed_ms: outcome.elapsed_ms,
+            tool_events: &outcome.tool_events,
+        })
         .await?;
 
-    let activity_status = if parsed.status == "needs_input" {
-        "awaiting_approval"
-    } else if !parsed.substantive_update {
-        "no_change"
-    } else {
-        "completed"
-    };
-    let summary = if parsed.substantive_update || parsed.status == "needs_input" {
-        parsed.progress_summary.clone()
-    } else {
-        "Checked responsibility — nothing new to report.".to_owned()
-    };
-    state
-        .db
-        .finish_automation_activity(
-            &activity_id,
-            activity_status,
-            &summary,
-            parsed.report.as_deref(),
-            outcome.tokens,
-            Some(outcome.elapsed_ms),
-        )
-        .await?;
-
-    // Proactively message the user in this Zot's chat window whenever there is
-    // a substantive update, completion, or request for input.
-    if parsed.substantive_update || parsed.status == "needs_input" || parsed.status == "completed" {
-        let body = parsed
-            .report
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&parsed.progress_summary);
-        let proactive_content = format!("**{}**\n\n{}", goal.title, body);
+    if let Some(body) = activity.detail.as_deref() {
         let kind = if parsed.status == "needs_input" {
             "needs_input"
         } else {
             "proactive"
         };
-        let _ = state
-            .db
-            .append_zot_message(
-                user_id,
-                &agent.id,
-                "assistant",
-                kind,
-                &proactive_content,
-                Some(&goal.id),
-                Some(&activity_id),
-                &outcome.tool_events,
-                Some(&model),
-                false,
-            )
-            .await;
         spawn_zot_webhook_notification(
             state.http.clone(),
             settings.notify_webhook_url.as_deref(),
@@ -1546,13 +1565,7 @@ pub async fn run_goal_now(
         );
     }
 
-    state
-        .db
-        .list_automation_activity(user_id, 20)
-        .await?
-        .into_iter()
-        .find(|a| a.id == activity_id)
-        .context("recorded goal activity not found")
+    Ok(activity)
 }
 
 // ---------------------------------------------------------------------------
@@ -1691,6 +1704,7 @@ pub async fn run_job_now(
             "You are {}, executing a scheduled Brazier task named \"{}\". Today is {}. Be accurate and concise.",
             agent.name, job.name, today
         );
+        s.push_str("\nFor monitoring tasks, reply only NO_UPDATE when there is no new finding. Always deliver explicitly requested reminders and scheduled briefings.");
         if !agent.role_description.trim().is_empty() {
             s.push_str("\n\nRole: ");
             s.push_str(agent.role_description.trim());
@@ -1722,19 +1736,26 @@ pub async fn run_job_now(
 
     match completion {
         Ok(outcome) => {
-            let trimmed = outcome.text.trim();
-            let summary: String = trimmed.chars().take(240).collect();
+            let visible = brazier_runtime::tool_registry::strip_think_tags(&outcome.text);
+            let trimmed = visible.trim();
+            let quiet = job.agent_id.is_some() && quiet_check_in(&report_key(trimmed));
+            let status = if quiet { "no_change" } else { "completed" };
+            let summary: String = if quiet {
+                "No new findings.".to_owned()
+            } else {
+                trimmed.chars().take(240).collect()
+            };
             state
                 .db
                 .finish_automation_activity(
                     &activity_id,
-                    "completed",
+                    status,
                     if summary.is_empty() {
                         "Completed."
                     } else {
                         &summary
                     },
-                    (!trimmed.is_empty()).then_some(trimmed),
+                    (!quiet && !trimmed.is_empty()).then_some(trimmed),
                     outcome.tokens,
                     Some(outcome.elapsed_ms),
                 )
@@ -1744,7 +1765,7 @@ pub async fn run_job_now(
                 .record_scheduled_job_outcome(
                     user_id,
                     &job.id,
-                    "completed",
+                    status,
                     Some(&summary),
                     None,
                     next_run,
@@ -1753,10 +1774,10 @@ pub async fn run_job_now(
                 .await?;
             // If this scheduled job belongs to a Zot, post its result proactively into that Zot's chat.
             if let Some(ref agent_id) = job.agent_id
-                && !trimmed.is_empty()
+                && !quiet
             {
                 let proactive_content = format!("**{}**\n\n{}", job.name, trimmed);
-                let _ = state
+                state
                     .db
                     .append_zot_message(
                         user_id,
@@ -1770,7 +1791,7 @@ pub async fn run_job_now(
                         Some(&model),
                         false,
                     )
-                    .await;
+                    .await?;
                 let agent_name = agent
                     .as_ref()
                     .map(|a| a.name.clone())
@@ -2866,6 +2887,54 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn goal_delivery_requires_new_findings_or_a_user_action() {
+        for text in [
+            "NO_UPDATE",
+            "No changes since the last check.",
+            "Nothing new today.",
+        ] {
+            assert!(quiet_check_in(&report_key(text)));
+        }
+        assert!(!quiet_check_in(&report_key(
+            "No changes. The next release is now confirmed for Friday."
+        )));
+        for raw in [
+            "Nothing new today.",
+            r#"{"substantive_update":true,"report":"No significant updates today."}"#,
+            r#"{"report":"Checking in"}"#,
+            r#"{"substantive_update":true,"progress_summary":"Checked"}"#,
+            r#"{"substantive_update":false,"report":"Ignored"}"#,
+            r#"{"substantive_update":true,"report":"Nothing new to report. I will continue monitoring."}"#,
+        ] {
+            assert_eq!(parse_goal_outcome(raw, 60).notification(None), None);
+        }
+        for raw in [
+            "{}",
+            r#"{"status":"needs_input"}"#,
+            r#"{"status":"completed"}"#,
+        ] {
+            assert!(parse_goal_outcome(raw, 60).malformed_json);
+        }
+        let finding = parse_goal_outcome(
+            r#"{"substantive_update":true,"report":"Release 2.1 shipped."}"#,
+            60,
+        );
+        assert_eq!(
+            finding.notification(Some("Release 2.0 shipped.")),
+            Some("Release 2.1 shipped.")
+        );
+        assert_eq!(finding.notification(Some("Release  2.1 shipped")), None);
+        for status in ["completed", "needs_input"] {
+            let raw =
+                serde_json::json!({"status":status, "substantive_update":false, "report":"Result"});
+            assert_eq!(
+                parse_goal_outcome(&raw.to_string(), 60).notification(None),
+                Some("Result")
+            );
+        }
+    }
+
+    #[test]
     fn occurrence_window_and_goal_parsing() {
         let settings = AutomationSettings {
             window_start_hour: Some(22),
@@ -2895,6 +2964,126 @@ mod tests {
         );
         assert!(!quiet.substantive_update);
         assert_eq!(quiet.next_review_minutes, 360);
+    }
+
+    async fn start_review(db: &Database, goal: &PersistentGoal) -> String {
+        db.record_automation_activity(
+            &goal.user_id,
+            Some(&goal.agent_id),
+            Some(&goal.id),
+            None,
+            "zot_goal",
+            &goal.title,
+            "running",
+            "Reviewing",
+            None,
+            Some("test-model"),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn review<'a>(
+        goal: &'a PersistentGoal,
+        activity_id: &'a str,
+        report: Option<&'a str>,
+    ) -> GoalReview<'a> {
+        GoalReview {
+            goal,
+            activity_id,
+            status: "active",
+            progress: report.unwrap_or(&goal.progress_summary),
+            report,
+            next_review_at_ms: now_ms() + 60_000,
+            tokens: Some(5),
+            elapsed_ms: 20,
+            tool_events: &[],
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_review_commits_activity_progress_and_unread_message_together() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("brazier.sqlite"))
+            .await
+            .unwrap();
+        db.update_automation_settings(
+            ADMIN_USER_ID,
+            UpdateAutomationSettings {
+                enabled: Some(true),
+                persistent_agent_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let agent = db
+            .list_persistent_agents(ADMIN_USER_ID)
+            .await
+            .unwrap()
+            .remove(0);
+        let goal = db
+            .create_persistent_goal(
+                ADMIN_USER_ID,
+                &agent.id,
+                CreatePersistentGoal {
+                    title: "Release watch".into(),
+                    instructions: String::new(),
+                    success_criteria: String::new(),
+                    cadence_minutes: 60,
+                },
+            )
+            .await
+            .unwrap();
+        // Failure after the revision update must roll back the transaction.
+        assert!(
+            db.finish_goal_review(review(&goal, "missing", Some("Lost result")))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.get_persistent_goal(ADMIN_USER_ID, &goal.id)
+                .await
+                .unwrap(),
+            goal
+        );
+
+        let id = start_review(&db, &goal).await;
+        let activity = db
+            .finish_goal_review(review(&goal, &id, Some("Version 2 is live")))
+            .await
+            .unwrap();
+        assert_eq!(activity.detail.as_deref(), Some("Version 2 is live"));
+        let goal = db
+            .get_persistent_goal(ADMIN_USER_ID, &goal.id)
+            .await
+            .unwrap();
+        assert_eq!(goal.progress_summary, "Version 2 is live");
+
+        let id2 = start_review(&db, &goal).await;
+        let quiet = db
+            .finish_goal_review(review(&goal, &id2, None))
+            .await
+            .unwrap();
+        assert_eq!(quiet.status, "no_change");
+        assert!(quiet.detail.is_none());
+        let messages = db
+            .list_zot_messages(ADMIN_USER_ID, &agent.id, 10)
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].activity_id.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            messages[0].content,
+            "**Release watch**\n\nVersion 2 is live"
+        );
+        assert_eq!(
+            db.zot_unread_counts(ADMIN_USER_ID)
+                .await
+                .unwrap()
+                .get(&agent.id),
+            Some(&1)
+        );
     }
 
     #[tokio::test]
@@ -3042,17 +3231,18 @@ mod tests {
             .await
             .unwrap();
         assert!(steered.revision > stale_rev);
-        assert!(
-            !db.apply_goal_run_outcome(
-                ADMIN_USER_ID,
-                &goal.id,
-                stale_rev,
-                "active",
-                "Old worker summary",
-                now_ms() + 60_000,
-            )
+        let activity_id = start_review(&db, &goal).await;
+        let result = db
+            .finish_goal_review(review(&goal, &activity_id, Some("Obsolete report")))
             .await
-            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, "cancelled");
+        assert!(result.detail.is_none());
+        assert!(
+            db.list_zot_messages(ADMIN_USER_ID, &goal.agent_id, 10)
+                .await
+                .unwrap()
+                .is_empty()
         );
         let after = db
             .get_persistent_goal(ADMIN_USER_ID, &goal.id)
@@ -3061,6 +3251,66 @@ mod tests {
         assert_eq!(
             after.steering_note.as_deref(),
             Some("Focus on Rust releases")
+        );
+
+        // Simulate a worker disappearing after dispatch. A second tick cannot
+        // claim the same occurrence, but the next interval remains runnable.
+        let due = steered.next_review_at_ms.unwrap();
+        assert!(
+            db.claim_due_goal(ADMIN_USER_ID, &steered, due, 180)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.claim_due_goal(ADMIN_USER_ID, &steered, due, 180)
+                .await
+                .unwrap()
+        );
+        let reserved = db
+            .get_persistent_goal(ADMIN_USER_ID, &goal.id)
+            .await
+            .unwrap();
+        assert_eq!(reserved.steering_note, steered.steering_note);
+        assert_eq!(reserved.next_review_at_ms, Some(due + 3_600_000));
+        assert!(
+            !db.claim_due_goal(ADMIN_USER_ID, &reserved, due, 180)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.claim_due_goal(ADMIN_USER_ID, &reserved, due + 3_600_000, 180)
+                .await
+                .unwrap()
+        );
+
+        for body in ["Earlier result", "Latest result"] {
+            db.append_zot_message(
+                ADMIN_USER_ID,
+                &agents[0].id,
+                "assistant",
+                "proactive",
+                body,
+                Some(&goal.id),
+                None,
+                &[],
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            db.latest_goal_report(ADMIN_USER_ID, &agents[0].id, &goal.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Latest result")
+        );
+        assert_eq!(
+            db.latest_goal_report(ADMIN_USER_ID, &agents[0].id, "unrelated")
+                .await
+                .unwrap(),
+            None
         );
 
         // Revoking access pauses all active agents for that user.

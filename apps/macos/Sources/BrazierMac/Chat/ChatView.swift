@@ -320,15 +320,12 @@ struct ChatView: View {
                 if store.models.isEmpty {
                     Button("No Model Selected", action: openDownloads)
                 } else {
-                    ViewThatFits(in: .horizontal) {
-                        modelPickerButton(store.model).fixedSize()
-                        modelPickerButton("Choose Model…")
-                    }
-                    .popover(isPresented: $choosingModel) {
-                        ChatModelPicker(store: store) { choosingModel = false }
-                    }
-                    .frame(maxWidth: 280)
-                    .disabled(store.busy)
+                    modelPickerButton
+                        .popover(isPresented: $choosingModel) {
+                            ChatModelPicker(store: store) { choosingModel = false }
+                        }
+                        .frame(maxWidth: 280, alignment: .leading)
+                        .disabled(store.busy || store.unloadingModel)
                 }
                 if let client = store.client {
                     Button { tuning.toggle() } label: { Image(systemName: "slider.horizontal.3") }
@@ -378,8 +375,9 @@ struct ChatView: View {
         .padding(.bottom, 26)
     }
 
-    private func modelPickerButton(_ title: String) -> some View {
-        Button { choosingModel.toggle() } label: {
+    private var modelPickerButton: some View {
+        let model = store.models.first { $0.id == store.model }
+        return Button { choosingModel.toggle() } label: {
             HStack(spacing: 6) {
                 Image(systemName: "cube").foregroundStyle(Theme.accent)
                 if store.preparingModel {
@@ -389,11 +387,19 @@ struct ChatView: View {
                         .fill(residency.placement == "gpu" ? Color.green : residency.placement == "cpu_offload" ? .orange : .secondary)
                         .frame(width: 7, height: 7)
                 }
-                Text(title).lineLimit(1).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.text)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model?.pickerTitle ?? "Choose Model…")
+                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.text)
+                        .lineLimit(1).truncationMode(.middle)
+                    if let model {
+                        Text(model.pickerDetail).font(.system(size: 10)).foregroundStyle(Theme.soft).lineLimit(1)
+                    }
+                }
                 Image(systemName: "chevron.up.chevron.down").font(.system(size: 9)).foregroundStyle(Theme.muted)
             }
-            .padding(.horizontal, 9).frame(height: 28)
-            .emberCard(7, fill: choosingModel ? Theme.raised : Theme.panel)
+            .padding(.horizontal, 10).frame(height: 38)
+            .emberCard(9, fill: choosingModel ? Theme.hover : Theme.raised,
+                       stroke: choosingModel ? Theme.accent.opacity(0.5) : Theme.lineStrong)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -481,71 +487,6 @@ private struct ToolsPopover: View {
             }
         }
         .padding(14).frame(width: 340, height: min(CGFloat(120 + store.hostTools.count * 38), 420))
-        .emberPopover()
-    }
-}
-
-private struct ChatModelPicker: View {
-    let store: AppStore
-    let dismiss: () -> Void
-    @State private var query = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TextField("Search models", text: $query).textFieldStyle(.roundedBorder)
-            List(store.models.filter { query.isEmpty || $0.id.localizedCaseInsensitiveContains(query) ||
-                $0.engine?.localizedCaseInsensitiveContains(query) == true }) { model in
-                Button {
-                    store.model = model.id
-                    dismiss()
-                } label: {
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(model.id).lineLimit(1)
-                            HStack(spacing: 6) {
-                                if let engine = model.engine { Text(engine).font(.caption).foregroundStyle(.secondary) }
-                                ForEach(model.capabilities?.capabilityBadges ?? [], id: \.self) { badge in
-                                    Image(systemName: CapabilityBadges.icon(badge))
-                                        .font(.caption2).foregroundStyle(.secondary)
-                                        .help(badge.capitalized)
-                                }
-                            }
-                        }
-                        Spacer()
-                        if store.loadedModelID == model.id && store.residency != nil {
-                            Circle().fill(store.residency?.placement == "gpu" ? Color.green : .orange)
-                                .frame(width: 6, height: 6)
-                                .help(store.residency?.description ?? "Loaded")
-                        }
-                        if store.model == model.id { Image(systemName: "checkmark") }
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain)
-            }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            if !store.model.isEmpty {
-                Divider()
-                HStack {
-                    if store.activeResidency != nil {
-                        Button("Unload Model", systemImage: "eject") {
-                            store.unloadCurrentModel()
-                            dismiss()
-                        }
-                        .controlSize(.small)
-                        .disabled(store.busy || store.unloadingModel)
-                    } else {
-                        Button("Load Now", systemImage: "bolt") {
-                            store.prepareCurrentModel()
-                            dismiss()
-                        }
-                        .controlSize(.small)
-                        .disabled(store.busy || store.preparingModel)
-                    }
-                    Spacer()
-                    Text("\(store.models.count) available").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }.padding(12).frame(width: 410, height: 290)
         .emberPopover()
     }
 }

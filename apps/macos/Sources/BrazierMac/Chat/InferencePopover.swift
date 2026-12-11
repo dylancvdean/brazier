@@ -53,7 +53,11 @@ struct InferencePopover: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Generation").font(.headline)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Generation settings").font(.headline)
+                    Text(store.model).font(.caption).foregroundStyle(Theme.soft)
+                        .lineLimit(1).truncationMode(.middle)
+                }
                 Spacer()
                 if !store.model.isEmpty {
                     if store.preparingModel {
@@ -73,21 +77,28 @@ struct InferencePopover: View {
             if !loaded {
                 if let issue { Text(issue).foregroundStyle(.orange) } else { ProgressView().controlSize(.small) }
             } else {
-                Form {
-                    Picker("Context length", selection: Binding(get: { contextSize }, set: { save("context_size", .number(Double($0))) })) {
-                        ForEach(contextOptions, id: \.self) { Text($0.formatted()).tag($0) }
-                    }
-                    Picker("Sampling", selection: Binding(get: { preset }, set: { name in
+                settingsGroup("Sampling") {
+                    Picker("Preset", selection: Binding(get: { preset }, set: { name in
                         guard let chosen = Self.presets.first(where: { $0.name == name }) else { return }
                         save(["temperature": .number(chosen.temperature), "top_p": .number(chosen.topP)])
                     })) {
                         ForEach(Self.presets, id: \.name) { Text($0.name).tag($0.name) }
                         if preset == "Custom" { Text("Custom").tag("Custom") }
                     }
+                    .pickerStyle(.segmented)
                     slider("Temperature", value: temperature, range: 0...2, key: "temperature")
                     slider("Top P", value: topP, range: 0...1, key: "top_p")
+                }
+                settingsGroup("Limits") {
+                    Picker("Context length", selection: Binding(get: { contextSize }, set: { save("context_size", .number(Double($0))) })) {
+                        ForEach(contextOptions, id: \.self) { Text($0.formatted()).tag($0) }
+                    }
                     TextField("Max tokens", text: $maxTokens, prompt: Text("No limit"))
-                        .onSubmit { save("max_tokens", Int(maxTokens).map { .number(Double($0)) } ?? .null) }
+                        .onSubmit { saveLimit("max_tokens", input: maxTokens) }
+                    TextField("Tool round limit", text: $toolRounds, prompt: Text("No limit"))
+                        .onSubmit { saveLimit("max_tool_rounds", input: toolRounds) }
+                }
+                settingsGroup("Reasoning") {
                     if capabilities?.canReason == true {
                         Picker("Reasoning", selection: Binding(get: { reasoningMode }, set: setReasoning)) {
                             Text("Off").tag("off")
@@ -102,13 +113,10 @@ struct InferencePopover: View {
                             }
                         }
                     }
-                    TextField("Tool round limit", text: $toolRounds, prompt: Text("No limit"))
-                        .onSubmit { save("max_tool_rounds", Int(toolRounds).map { .number(Double($0)) } ?? .null) }
                     Toggle("Drop earlier reasoning from new requests",
                            isOn: Binding(get: { settings["drop_reasoning_between_turns"]?.bool ?? false },
                                          set: { save("drop_reasoning_between_turns", .bool($0)) }))
                 }
-                .formStyle(.columns)
                 HStack {
                     Text("Applies to every reply on \(store.profile.name).").font(.caption).foregroundStyle(.secondary)
                     Spacer()
@@ -119,7 +127,7 @@ struct InferencePopover: View {
                 if let issue { Label(issue, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange) }
             }
         }
-        .padding(14).frame(width: 360)
+        .padding(14).frame(width: 414)
         .emberPopover()
         .task {
             do {
@@ -129,6 +137,16 @@ struct InferencePopover: View {
                 loaded = true
             } catch { issue = error.localizedDescription }
         }
+    }
+
+    private func settingsGroup<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased()).font(.system(size: 10, weight: .semibold))
+                .tracking(0.8).foregroundStyle(Theme.soft)
+            Form { content() }.formStyle(.columns).controlSize(.small)
+        }
+        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+        .emberCard(9, fill: Theme.raised)
     }
 
     @ViewBuilder private var residencyCard: some View {
@@ -187,6 +205,17 @@ struct InferencePopover: View {
                 }
                 Text(value.formatted(.number.precision(.fractionLength(2)))).monospacedDigit().frame(width: 36)
             }
+        }
+    }
+
+    private func saveLimit(_ key: String, input: String) {
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty {
+            save(key, .null)
+        } else if let limit = Int(value), limit > 0 {
+            save(key, .number(Double(limit)))
+        } else {
+            issue = "Enter a positive whole number or clear the field for no limit."
         }
     }
 

@@ -686,6 +686,13 @@ export function Zots({
           <Text style={styles.listMeta}>
             {[formatCadence(goal.cadence_minutes), lastReview ? `Last check ${lastReview}` : 'Not checked yet'].join(' · ')}
           </Text>
+          {goal.status === 'active' && goal.next_review_at_ms != null ? (
+            <Text style={styles.listMeta}>
+              {goal.next_review_at_ms <= Date.now()
+                ? 'Review due'
+                : `Next review ${formatLocalTimestamp(goal.next_review_at_ms)}`}
+            </Text>
+          ) : null}
           {!isCompleted ? <View style={styles.row}>
             <Action
               label={respondingId === steerKey ? 'Cancel' : needsInput ? 'Respond & Resume' : 'Steer'}

@@ -354,6 +354,8 @@ export function InferenceMenu({
     <div className="menu-backdrop" onMouseDown={onClose}>
       <div
         className="popover inference-menu"
+        role="dialog"
+        aria-label="Generation settings"
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
           if (event.key === 'Escape') {
