@@ -45,7 +45,7 @@ enum ManageSection: String, CaseIterable, Identifiable {
         ("Integrations & API", [.websearch, .knowledge, .mcp, .remote, .server]),
         ("Access", [.pairing, .users, .connections]),
         ("App", [.customization, .support])
-    ]
+    ].map { ($0.0, $0.1.filter { $0 != .voice || BuildFeatures.voice }) }
 }
 
 @MainActor enum UpdaterHolder {
@@ -133,7 +133,12 @@ struct ManageView: View {
         case .agent: AgentSettingsSection(client: client)
         case .computer: ComputerSettingsSection(client: client)
         case .generate: GenerateSettingsSection(client: client)
-        case .voice: VoiceSettingsSection(client: client)
+        case .voice:
+            #if BRAZIER_VOICE
+            VoiceSettingsSection(client: client)
+            #else
+            ChatMemorySection(store: store, client: client) { section = .automations }
+            #endif
         case .customization: CustomizationSection(updater: UpdaterHolder.updater)
         case .support: SupportSection(store: store)
         case .server: ServerSection(store: store)

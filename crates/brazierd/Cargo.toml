@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+voice = []
+
 [dependencies]
 base64 = "0.22.1"
 anyhow.workspace = true

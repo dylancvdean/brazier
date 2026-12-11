@@ -8,7 +8,7 @@ enum Surface: String, CaseIterable, Identifiable {
     case chat = "Chat", zots = "Zots", generate = "Generate", voice = "Voice", agent = "Agent", computer = "Computer", manage = "Manage"
 
     var id: Self { self }
-    static let shortcutOrder: [Self] = [.chat, .zots, .agent, .generate, .voice, .computer]
+    static let shortcutOrder: [Self] = [.chat, .zots, .agent, .generate, .voice, .computer].filter { $0 != .voice || BuildFeatures.voice }
     var icon: String {
         switch self {
         case .chat: "bubble.left.and.bubble.right"
@@ -24,7 +24,9 @@ enum Surface: String, CaseIterable, Identifiable {
 
 @MainActor @Observable
 final class AppStore {
-    var surface: Surface = .chat
+    var surface: Surface = .chat {
+        didSet { if surface == .voice && !BuildFeatures.voice { surface = .chat } }
+    }
     let workspaceWillClose = PassthroughSubject<Void, Never>()
     var query = ""
     var sidebarRevision = 0

@@ -87,6 +87,11 @@ Arch users can use
 the PKGBUILD, which is an easy way to test release performance. See [the release
 guide](docs/releasing.md) for release credentials and signature verification.
 
+The desktop download page supports [Pirate Face model torrents](docs/pirateface.md),
+including an offline catalogue and seeding verified Hugging Face downloads.
+Experimental Voice mode is disabled by default behind build-time flags; the
+same guide documents how to enable development builds.
+
 ## Security
 
 Brazier collects no telemetry. Non-upstream forks,

@@ -23,6 +23,9 @@ export default defineConfig({
     }
   },
   renderer: {
+    define: {
+      __BRAZIER_VOICE_ENABLED__: process.env.BRAZIER_ENABLE_VOICE === '1'
+    },
     root: resolve(__dirname, 'src/renderer'),
     plugins: [react()],
     build: {

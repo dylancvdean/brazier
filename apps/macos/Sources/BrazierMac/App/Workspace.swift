@@ -217,9 +217,13 @@ struct WorkspaceRoot: View {
                 switch store.surface {
                 case .chat: ChatView(store: store) { showingDownloads = true }
                 case .voice:
+                    #if BRAZIER_VOICE
                     if let client = store.client {
                         VoiceView(store: store, client: client) { showingDownloads = true }.id(store.profile.id)
                     } else { disconnected }
+                    #else
+                    ChatView(store: store) { showingDownloads = true }
+                    #endif
                 default: ManageView(store: store, embeddedInSidebar: columns != .detailOnly)
                 }
             }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { HardwareInfo, HubFile } from '../api'
+import { voiceModeAvailable } from '../buildFeatures'
 import {
   MANAGE_NAV_GROUPS,
   appendBuildDiagnostics,
@@ -170,7 +171,7 @@ describe('sortQuantGroups', () => {
 })
 
 describe('MANAGE_NAV_GROUPS', () => {
-  it('groups all 19 Manage sections into 4 logical groups without duplicates', () => {
+  it('groups available Manage sections into 4 logical groups without duplicates', () => {
     expect(MANAGE_NAV_GROUPS.map((group) => group.label)).toEqual([
       'Models & Engine',
       'Workspace Modes',
@@ -200,7 +201,7 @@ describe('MANAGE_NAV_GROUPS', () => {
       'support'
     ]
     expect(new Set(flattened).size).toBe(flattened.length)
-    expect(flattened).toEqual(expected)
+    expect(flattened).toEqual(expected.filter(voiceModeAvailable))
   })
 })
 

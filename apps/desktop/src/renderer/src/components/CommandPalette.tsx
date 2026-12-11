@@ -1,3 +1,4 @@
+import { voiceModeAvailable } from '../buildFeatures'
 import {
   Box,
   Compass,
@@ -500,7 +501,7 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element | 
       ['voice', 'Voice'],
       ['computer', 'Computer']
     ]
-    const enabledModes = orderedModes.filter(([id]) => props.workspaceModes[id])
+    const enabledModes = orderedModes.filter(([id]) => props.workspaceModes[id] && voiceModeAvailable(id))
     enabledModes.forEach(([modeId, label], idx) => {
       actions.push({
         id: `mode:${modeId}`,
@@ -571,7 +572,7 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element | 
       onSelect: run(() => props.onSelectConversation(conv.id))
     }))
 
-    const manageItems: CommandPaletteItem[] = MANAGE_PALETTE_ENTRIES.map((entry) => ({
+    const manageItems: CommandPaletteItem[] = MANAGE_PALETTE_ENTRIES.filter((entry) => voiceModeAvailable(entry.section)).map((entry) => ({
       id: `manage:${entry.section}`,
       category: 'manage',
       title: entry.title,

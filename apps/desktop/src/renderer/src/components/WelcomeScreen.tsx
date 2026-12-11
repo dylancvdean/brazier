@@ -29,6 +29,7 @@ import {
 import { CATEGORY_LABELS, RecommendedModels } from './RecommendedModels'
 import { InlineCode } from './InlineCode'
 import { errorText } from '../errorText'
+import { voiceModeAvailable } from '../buildFeatures'
 
 type WelcomeScreenProps = {
   onContinue: () => void
@@ -38,7 +39,7 @@ type WelcomeScreenProps = {
 }
 
 /** The order features are offered and then walked through. */
-const FEATURES: RecommendationCategory[] = ['text', 'agent', 'image', 'video', 'voice']
+const FEATURES = (['text', 'agent', 'image', 'video', 'voice'] as RecommendationCategory[]).filter(voiceModeAvailable)
 
 const FEATURE_BLURBS: Record<RecommendationCategory, string> = {
   text: 'Talk with a model running on this machine.',

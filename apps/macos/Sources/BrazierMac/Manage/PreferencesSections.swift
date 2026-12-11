@@ -14,7 +14,7 @@ struct WorkspaceModesSection: View {
                         ("zots", "Zots", "Manage your primary Zot and any named persistent agents."),
                         ("agent", "Agent", "Let a model edit files and run commands in a folder you choose."),
                         ("computer", "Computer", "Let a model operate a browser or desktop (beta)."),
-                        ("generate", "Generate", "Make images and short clips."), ("voice", "Voice", "Speak with a model in real time (alpha).")]
+                        ("generate", "Generate", "Make images and short clips."), ("voice", "Voice", "Speak with a model in real time (alpha).")].filter { $0.0 != "voice" || BuildFeatures.voice }
 
     var body: some View {
         Form {

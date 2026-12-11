@@ -218,6 +218,7 @@ import {
 import { cacheVerifiedConnection, connection } from './daemonClient'
 import { selectedConversationWasRemoved, startConversationSync } from './conversationSync'
 import { errorText, UNREACHABLE_TEXT } from './errorText'
+import { VOICE_ENABLED, voiceModeAvailable } from './buildFeatures'
 import { messagesAddedUnder, savedAnswer, waitForHostTurn } from './hostTurn'
 
 const ENABLED_TOOLS_KEY = 'brazier.enabledTools'
@@ -231,7 +232,7 @@ const DEFAULT_WORKSPACE_MODES: WorkspaceModesPreference = {
   zots: true,
   agent: true,
   generate: true,
-  voice: true,
+  voice: VOICE_ENABLED,
   computer: false
 }
 
@@ -912,8 +913,8 @@ export function App(): React.JSX.Element {
 
   useEffect(() => {
     const order: AppMode[] = ['chat', 'zots', 'agent', 'generate', 'voice', 'computer']
-    if (workspaceModes[appMode]) return
-    const fallback = order.find((mode) => workspaceModes[mode])
+    if (workspaceModes[appMode] && voiceModeAvailable(appMode)) return
+    const fallback = order.find((mode) => workspaceModes[mode] && voiceModeAvailable(mode))
     if (fallback) setAppMode(fallback)
   }, [workspaceModes, appMode])
 
@@ -2421,7 +2422,7 @@ export function App(): React.JSX.Element {
       }
       if (isVoiceModel(model)) {
         setVoiceModel(model.id)
-        if (workspaceModes.voice && appMode !== 'voice') switchAppMode('voice')
+        if (VOICE_ENABLED && workspaceModes.voice && appMode !== 'voice') switchAppMode('voice')
         return
       }
       if (appMode === 'computer' && isComputerUseModel(model, modelProfiles[model.id])) {
@@ -2552,7 +2553,7 @@ export function App(): React.JSX.Element {
       }
       if (mod && !event.altKey && !event.shiftKey && /^[1-5]$/.test(event.key)) {
         const ordered: AppMode[] = ['chat', 'agent', 'generate', 'voice', 'computer']
-        const enabled = ordered.filter((mode) => workspaceModes[mode])
+        const enabled = ordered.filter((mode) => workspaceModes[mode] && voiceModeAvailable(mode))
         const target = enabled[Number(event.key) - 1]
         if (target) {
           event.preventDefault()
@@ -3713,7 +3714,7 @@ export function App(): React.JSX.Element {
                 ['computer', 'Computer']
               ] as const
             )
-              .filter(([id]) => workspaceModes[id])
+              .filter(([id]) => workspaceModes[id] && voiceModeAvailable(id))
               .map(([id, label]) => (
               <button
                 key={id}
@@ -3892,7 +3893,7 @@ export function App(): React.JSX.Element {
           />
           </ErrorBoundary>
         </div>
-        {appMode === 'voice' ? (
+        {VOICE_ENABLED && appMode === 'voice' ? (
           <ErrorBoundary label="Voice workspace" resetKey={profileId}>
           <VoiceMode
             models={effectiveLocalModels}

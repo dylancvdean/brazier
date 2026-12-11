@@ -9420,3 +9420,12 @@ input[type='range']:focus-visible {
 .info-tip-bubble code {
   font-size: 11px;
 }
+
+.pirate-results, .pirate-files { max-height: 320px; overflow: auto; }
+.pirate-search { display: grid; gap: 8px; margin: 12px 0; }
+.pirate-torrent { display: grid; gap: 10px; margin-top: 12px; }
+.pirate-torrent progress { width: 100%; accent-color: var(--accent); }
+.pirate-torrent details { overflow-wrap: anywhere; }
+.pirate-torrent summary { cursor: pointer; }
+.pirate-error { color: #e89875; overflow-wrap: anywhere; }
+.chip-button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }

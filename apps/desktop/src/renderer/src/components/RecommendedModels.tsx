@@ -1,3 +1,4 @@
+import { voiceModeAvailable } from '../buildFeatures'
 /**
  * One recommended model per thing you might want to do, sized for this machine.
  *
@@ -208,7 +209,7 @@ export function RecommendedModels(props: Props): React.JSX.Element {
   const [savingHfToken, setSavingHfToken] = useState(false)
   const announcedSetups = useRef(new Set<string>())
 
-  const categories = props.categories ?? (Object.keys(recommendations.categories) as RecommendationCategory[])
+  const categories = (props.categories ?? (Object.keys(recommendations.categories) as RecommendationCategory[])).filter(voiceModeAvailable)
   const hasGatedCategory = categories.some((category) => {
     const entry = recommendations.categories[category as keyof typeof recommendations.categories]
     return entry?.gated === true
@@ -602,7 +603,7 @@ export function RecommendedModels(props: Props): React.JSX.Element {
     )
   }
 
-  const wanted = props.categories ?? (['text', 'agent', 'image', 'video', 'voice', 'computer_use'] as const)
+  const wanted = (props.categories ?? (['text', 'agent', 'image', 'video', 'voice', 'computer_use'] as const)).filter(voiceModeAvailable)
   const cards: React.JSX.Element[] = []
   const wantsText = wanted.includes('text')
   const wantsAgent = wanted.includes('agent')

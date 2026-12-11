@@ -51,7 +51,7 @@ struct RecommendedSection: View {
 
 /// One card per feature, shared with onboarding.
 struct RecommendationList: View {
-    static let allCategories = ["text", "agent", "image", "video", "voice", "computer_use"]
+    static let allCategories = ["text", "agent", "image", "video", "voice", "computer_use"].filter { $0 != "voice" || BuildFeatures.voice }
     static let labels = ["text": "Chat", "agent": "Agent", "image": "Image", "video": "Video",
                          "voice": "Voice (alpha)", "computer_use": "Computer use (beta)"]
     let store: AppStore

@@ -58,6 +58,7 @@ type ApiResult<T> = Result<T, ApiError>;
 mod agent_runs;
 mod automations;
 mod extensions;
+mod pirateface;
 pub use agent_runs::AgentRuns;
 
 /// A direct download still needs a durable job row: the HTTP response is only
@@ -283,6 +284,27 @@ pub fn router(state: AppState) -> Router {
 /// The router, with the set of browser origins allowed to call it.
 pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router {
     let protected = Router::new()
+        .route(
+            "/api/v1/models/pirateface/key",
+            get(pirateface::key_status).put(pirateface::save_key),
+        )
+        .route(
+            "/api/v1/models/pirateface/catalogue",
+            get(pirateface::catalogue).post(pirateface::update),
+        )
+        .route("/api/v1/models/pirateface/model", get(pirateface::model))
+        .route(
+            "/api/v1/models/pirateface/torrents",
+            get(pirateface::torrents).post(pirateface::add),
+        )
+        .route(
+            "/api/v1/models/pirateface/torrents/{hash}",
+            post(pirateface::action),
+        )
+        .route(
+            "/api/v1/models/pirateface/settings",
+            axum::routing::put(pirateface::settings),
+        )
         .route("/api/v1/daemon/info", get(daemon_info))
         .route("/api/v1/daemon/name", axum::routing::put(rename_daemon))
         .route(
@@ -946,6 +968,13 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
 }
 
 async fn require_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
+    if !cfg!(feature = "voice") && request.uri().path().starts_with("/api/v1/voice/") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "message": "Voice is disabled in this build." } })),
+        )
+            .into_response();
+    }
     let requirement = match auth_requirement(request.uri().path()) {
         Some(AuthRequirement::Public) => return next.run(request).await,
         Some(requirement) => requirement,
@@ -1775,8 +1804,8 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let voice_python = voice::resolve_python(&state.data_dir, settings.voice_python.as_deref());
     let voice_model =
         voice::resolve_model_path(&state.data_dir, settings.default_voice_model.as_deref());
-    let realtime_voice_available =
-        voice::realtime_voice_available(voice_python.as_deref(), voice_model.as_deref());
+    let realtime_voice_available = cfg!(feature = "voice")
+        && voice::realtime_voice_available(voice_python.as_deref(), voice_model.as_deref());
     Ok(Json(json!({
         "schema_version": 1,
         "models": models,
@@ -1788,7 +1817,8 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             "whisper_cpp_engine": true,
             "streaming_asr_engine": true,
             "stable_diffusion_cpp_engine": true,
-            "personaplex_engine": true,
+            "personaplex_engine": cfg!(feature = "voice"),
+            "voice_enabled": cfg!(feature = "voice"),
             "openai_chat_completions": true,
             "openai_responses": true,
             "openai_audio_transcriptions": true,
@@ -1821,7 +1851,7 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                 "realtime_voice": {
                     "id": "realtime_voice",
                     "available": realtime_voice_available,
-                    "planned": !realtime_voice_available,
+                    "planned": cfg!(feature = "voice") && !realtime_voice_available,
                     "engine": "personaplex",
                     "summary": "Full-duplex speech-to-speech via Moshi protocol (PersonaPlex). Dedicated Voice mode; not file-attach chat."
                 }
@@ -2624,13 +2654,21 @@ pub fn spawn_hf_access_checker(
     shutdown: std::sync::Arc<tokio::sync::Notify>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        if let Err(error) =
+            brazier_runtime::pirateface::restore_if_configured(&state.data_dir).await
+        {
+            tracing::warn!(%error, "restore Pirate Face client");
+        }
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
             crate::hf_access::CHECK_INTERVAL_SECS,
         ));
         loop {
             tokio::select! {
                 biased;
-                () = shutdown.notified() => break,
+                () = shutdown.notified() => {
+                    brazier_runtime::pirateface::stop(&state.data_dir).await;
+                    break;
+                },
                 _ = ticker.tick() => check_hf_access(&state).await,
             }
         }
@@ -3363,7 +3401,7 @@ fn validate_agent_runtime_id(runtime_id: &str) -> ApiResult<Value> {
 const WORKSPACE_PREFERENCE_KEY: &str = "workspace";
 
 async fn workspace_preference(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let modes = state
+    let mut modes = state
         .db
         .application_preference(WORKSPACE_PREFERENCE_KEY)
         .await
@@ -3376,7 +3414,8 @@ async fn workspace_preference(State(state): State<AppState>) -> ApiResult<Json<V
         })
         .unwrap_or_default()
         .normalize();
-    Ok(Json(json!({ "modes": modes })))
+    modes.voice &= cfg!(feature = "voice");
+    Ok(Json(json!({ "modes": modes.normalize() })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3388,7 +3427,9 @@ async fn update_workspace_preference(
     State(state): State<AppState>,
     Json(preference): Json<UpdateWorkspacePreference>,
 ) -> ApiResult<Json<Value>> {
-    let modes = preference.modes.normalize();
+    let mut modes = preference.modes;
+    modes.voice &= cfg!(feature = "voice");
+    let modes = modes.normalize();
     state
         .db
         .set_application_preference(WORKSPACE_PREFERENCE_KEY, &json!({ "modes": modes }))
@@ -4934,7 +4975,7 @@ async fn model_recommendations(State(state): State<AppState>) -> ApiResult<Json<
     // PersonaPlex is the only voice family Brazier runs and it is gated, so
     // without a token voice is shut out entirely rather than offering a
     // recogniser that has nothing to transcribe for.
-    let voice = if has_token {
+    let voice = if cfg!(feature = "voice") && has_token {
         catalog.voice.clone()
     } else {
         None
@@ -11802,6 +11843,30 @@ mod tests {
     use zip::ZipArchive;
 
     const ADMIN: &str = crate::users::ADMIN_USER_ID;
+
+    #[tokio::test]
+    async fn voice_build_flag_overrides_saved_preferences_and_session_routes() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        state.db.set_application_preference(WORKSPACE_PREFERENCE_KEY, &json!({ "modes": {
+            "chat": false, "zots": false, "agent": false, "generate": false, "voice": true, "computer": false
+        }})).await.unwrap();
+        let app = router(state);
+        let (_, preference) = get_request(&app, "/api/v1/preferences/workspace").await;
+        assert_eq!(preference["modes"]["voice"], cfg!(feature = "voice"));
+        assert_eq!(preference["modes"]["chat"], !cfg!(feature = "voice"));
+        if !cfg!(feature = "voice") {
+            let (status, _) = json_request(&app, "POST", "/api/v1/voice/sessions", json!({})).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        // Every new torrent endpoint remains a management operation.
+        assert!(matches!(
+            auth_requirement("/api/v1/models/pirateface/torrents"),
+            Some(AuthRequirement::Scoped(
+                crate::client_auth::ClientScope::Management
+            ))
+        ));
+    }
 
     #[test]
     fn allows_the_ui_and_whatever_else_was_named() {

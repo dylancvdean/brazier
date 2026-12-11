@@ -5,6 +5,23 @@ import SwiftUI
 struct DiscoverSection: View {
     let store: AppStore
     let client: BrazierClient
+    @State private var source = "huggingface"
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("Model source", selection: $source) {
+                Text("Hugging Face").tag("huggingface")
+                Text("Pirate Face").tag("pirateface")
+            }.pickerStyle(.segmented).padding()
+            if source == "pirateface" { PirateFaceSection(client: client, store: store) }
+            else { HuggingFaceDiscoverSection(store: store, client: client) }
+        }
+    }
+}
+
+private struct HuggingFaceDiscoverSection: View {
+    let store: AppStore
+    let client: BrazierClient
     @State private var activity = Activity()
     @State private var engine: DiscoverEngine = .llama
     @State private var query = ""

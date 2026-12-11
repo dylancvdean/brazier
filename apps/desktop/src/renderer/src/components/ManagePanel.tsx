@@ -1,5 +1,7 @@
 import { ExtensionEngines } from "./ExtensionEngines"
 import { AutomationsSection } from './manage/AutomationsSection'
+import { PirateFace } from './manage/PirateFace'
+import { VOICE_ENABLED, voiceModeAvailable } from '../buildFeatures'
 import {
   BookOpen,
   Bot,
@@ -409,7 +411,7 @@ export const MANAGE_NAV_GROUPS: ManageNavGroup[] = [
   {
     id: 'workspace-modes',
     label: 'Workspace Modes',
-    sections: ['automations', 'chat', 'agent', 'computer', 'generate', 'voice']
+    sections: (['automations', 'chat', 'agent', 'computer', 'generate', 'voice'] as ManageSection[]).filter(voiceModeAvailable)
   },
   {
     id: 'integrations-api',
@@ -657,7 +659,7 @@ export function ManagePanel(props: ManagePanelProps): React.JSX.Element {
       {props.section === 'agent' && <AgentSection {...props} onError={setError} />}
       {props.section === 'computer' && <ComputerUseSection {...props} onError={setError} />}
       {props.section === 'generate' && <GenerateSection {...props} onError={setError} />}
-      {props.section === 'voice' && <VoiceSection {...props} onError={setError} />}
+      {VOICE_ENABLED && props.section === 'voice' && <VoiceSection {...props} onError={setError} />}
       {props.section === 'remote' && <RemoteSection {...props} onError={setError} />}
       {props.section === 'engine' && <EngineSection {...props} onError={setError} />}
       {props.section === 'server' && <ServerSection {...props} onError={setError} />}
@@ -1576,7 +1578,7 @@ function CustomizationSection(props: SectionProps): React.JSX.Element {
           <p className="model-help">Loading preferences…</p>
         ) : (
           <div className="toggle-list">
-            {(Object.keys(MODE_DESCRIPTIONS) as Array<keyof WorkspaceModesPreference>).map(
+            {(Object.keys(MODE_DESCRIPTIONS) as Array<keyof WorkspaceModesPreference>).filter(voiceModeAvailable).map(
               (key) => (
                 <label key={key}>
                   <div>
@@ -2894,6 +2896,20 @@ function VllmServedModels({ settings, onSaved, onError }: { settings: RuntimeSet
 }
 
 function DiscoverSection(props: SectionProps): React.JSX.Element {
+  const [source, setSource] = useState('huggingface')
+  const profile = useConnectionProfile()
+  return <>
+    <div className="settings-group" role="group" aria-label="Model source">
+      <div className="build-form-actions">
+        <button className="chip-button" aria-pressed={source === 'huggingface'} onClick={() => setSource('huggingface')}>Hugging Face</button>
+        <button className="chip-button" aria-pressed={source === 'pirateface'} onClick={() => setSource('pirateface')}>Pirate Face</button>
+      </div>
+    </div>
+    {source === 'pirateface' ? <PirateFace key={profile.id} /> : <HuggingFaceDiscoverSection {...props} />}
+  </>
+}
+
+function HuggingFaceDiscoverSection(props: SectionProps): React.JSX.Element {
   const [query, setQuery] = useState('')
   const [bundles, setBundles] = useState<SdcppBundle[]>([])
   const [bundlesLoading, setBundlesLoading] = useState(false)

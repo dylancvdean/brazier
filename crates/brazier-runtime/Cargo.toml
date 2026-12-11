@@ -17,8 +17,10 @@ brazier-knowledge = { path = "../brazier-knowledge" }
 brazier-protocol = { path = "../brazier-protocol" }
 brazier-storage = { path = "../brazier-storage" }
 flate2 = "1.1"
+fs2 = "0.4"
 futures.workspace = true
 hex.workspace = true
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 memmap2 = "0.9"
 quick-xml = "0.37"
 regex.workspace = true

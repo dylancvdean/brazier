@@ -27,7 +27,7 @@ struct WelcomeView: View {
                            ("agent", "Agent", "Let a model edit files and run commands in a folder you choose."),
                            ("image", "Image", "Make images from a prompt."),
                            ("video", "Video", "Make short clips from a prompt."),
-                           ("voice", "Voice (alpha)", "Speak with a model in real time.")]
+                           ("voice", "Voice (alpha)", "Speak with a model in real time.")].filter { $0.0 != "voice" || BuildFeatures.voice }
 
     private var computerUseUnavailable: Bool { hardware?.os == "windows" }
     private var needs: [String: Bool] {
@@ -50,7 +50,7 @@ struct WelcomeView: View {
                 }
             }
             Text(["What do you want to use it for? You can change this later.",
-                  "Optional. A free token unlocks license-gated models, including the voice model and the best image models.",
+                  "Optional. A free token unlocks license-gated models, including image models.",
                   "Only the tools your choices need.", "Downloads run in the background."][stage.rawValue])
                 .font(.system(size: 12.5)).foregroundStyle(Theme.muted)
             Group {
