@@ -1,6 +1,6 @@
 // Only the installer formats use electron-builder. Its prepackaged input is
 // a fresh directory containing native binaries and their license notices.
-import { chmodSync, copyFileSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { basename, resolve, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { binaryNames } from '../../scripts/daemon-artifact.mjs'
@@ -10,6 +10,8 @@ export function stageDesktop(root, platform) {
   const windows = platform === 'win32'
   const target = windows ? 'windows-x64' : 'linux-x64'
   const stage = mkdtempSync(resolve(root, 'target/gpui-'))
+  // NSIS finalization copies elevate.exe here even for a prepackaged app.
+  if (windows) mkdirSync(join(stage, 'resources'))
   for (const name of [windows ? 'brazier.exe' : 'brazier', ...binaryNames(target)]) {
     const file = join(stage, name)
     copyFileSync(resolve(root, 'target/release', name), file)

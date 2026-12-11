@@ -35,6 +35,13 @@ for (const [platform, binaries] of Object.entries({
     assert.throws(() => stageDesktop(root, platform), /THIRD_PARTY_LICENSES/)
     writeFileSync(join(root, 'target/THIRD_PARTY_LICENSES.txt'), 'licenses')
     const stage = stageDesktop(root, platform)
-    assert.deepEqual(readdirSync(stage).sort(), [...binaries, ...licenses, 'THIRD_PARTY_LICENSES.txt'].sort())
+    const expected = [...binaries, ...licenses, 'THIRD_PARTY_LICENSES.txt']
+    if (platform === 'win32') {
+      expected.push('resources')
+      const helper = join(stage, 'resources/elevate.exe')
+      writeFileSync(helper, 'NSIS helper')
+      assert.deepEqual(readdirSync(join(stage, 'resources')), ['elevate.exe'])
+    }
+    assert.deepEqual(readdirSync(stage).sort(), expected.sort())
   })
 }
