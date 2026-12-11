@@ -8,6 +8,7 @@ Release tags must match the root package, Cargo workspace and native macOS
 versions. The workflow verifies the exact tagged commit and builds these packages.
 
 - **Brazier.dmg** contains the Apple Silicon GPUI app and the verified daemon and safety helper. Apple Developer ID signing and notarization are mandatory.
+- **latest-mac.yml** points existing Electron installations to **Brazier-<version>-arm64-mac.zip**, made from the same stapled GPUI app. Keep the bundle identifier `com.brazier.desktop` and Developer ID team unchanged. The separate SwiftUI ZIP is for Sparkle.
 - **BrazierNative-macOS-arm64.dmg** and the native ZIP retain the SwiftUI app and its independent Sparkle feed.
 - **Brazier.AppImage** contains the x86_64 GPUI client, daemon, safety helper and input guard.
 - **Brazier-Setup.exe** installs the x86_64 GPUI app, daemon and safety helper. Windows remains experimental.
@@ -18,7 +19,15 @@ license files. The Arch source package installs the same binaries directly.
 The GPUI client checks for a newer compatible release with a `gpui.json` marker
 and verifies the downloaded installer against `SHA512SUMS`. The user launches
 the installer. Unsigned Windows packages require a manual download. Arch source
-installs use the system package manager. No Electron update manifests are published.
+installs use the system package manager. Linux and Windows Electron installations
+require a manual migration.
+
+After publishing, check the first public release containing `latest-mac.yml`
+in the GitHub releases API (`?per_page=100`). The shipped Electron client uses
+the first match, even if another version is marked latest. Verify the ZIP against
+the manifest's base64 SHA-512 digest. For a manual Mac migration, quit Brazier
+and replace the Electron app in Applications with the app from Brazier.dmg.
+Both clients use `~/Library/Application Support/Brazier` for daemon data.
 A push to master builds and smoke-tests unsigned Linux and Windows installers on
 the CI runners without invoking the release workflow. Windows remains experimental.
 

@@ -186,7 +186,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: macos-release
-          path: apps/gpui/dist/Brazier.dmg
+          path: |
+            apps/gpui/dist/Brazier.dmg
+            apps/gpui/dist/Brazier-*-arm64-mac.zip
+            apps/gpui/dist/latest-mac.yml
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -417,6 +420,8 @@ jobs:
           sha512sum "${assets[@]}" > SHA512SUMS
           # The experimental Windows build may be absent.
           test -s Brazier.dmg
+          test -s latest-mac.yml
+          test -s "Brazier-$(node -p 'require("../package.json").version')-arm64-mac.zip"
           test -s Brazier.AppImage
           test -s BrazierNative-macOS-arm64.dmg
           signed_assets=("${assets[@]}" SHA512SUMS)

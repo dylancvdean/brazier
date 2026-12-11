@@ -16,6 +16,7 @@ notarize() {
 ditto -c -k --keepParent "$app" "$work/notarization.zip"
 notarize "$work/notarization.zip"
 xcrun stapler staple "$app"
+node apps/gpui/mac-update.mjs "$app" apps/gpui/dist
 
 mkdir -p "$work/dmg"
 ditto "$app" "$work/dmg/Brazier.app"
