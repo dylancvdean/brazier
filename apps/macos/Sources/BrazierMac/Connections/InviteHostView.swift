@@ -140,7 +140,7 @@ struct InviteHostView: View {
                 if let issue { Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled) }
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .disabled(working || store.client == nil)
         .task {
             if let client = store.client {

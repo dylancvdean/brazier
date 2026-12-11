@@ -66,6 +66,7 @@ struct ConnectionsView: View {
         .padding(20)
         .frame(width: embedded ? nil : 600, height: embedded ? nil : 500)
         .frame(maxWidth: embedded ? 640 : nil, maxHeight: embedded ? .infinity : nil, alignment: .top)
+        .emberModal()
         .interactiveDismissDisabled(working)
         .alert("Discard this incognito chat?", isPresented: Bindable(store).confirmingConnectionDiscard) {
             Button("Keep Chat", role: .cancel) { store.resolveConnectionDiscard(false) }
@@ -139,7 +140,7 @@ struct ConnectionsView: View {
             .disabled(address.isEmpty)
             if editing != nil { Button("Cancel Edit", action: resetProfileForm) }
         }
-        .formStyle(.grouped)
+        .emberForm()
     }
 
     private var pairForm: some View {
@@ -165,7 +166,7 @@ struct ConnectionsView: View {
                             invitation = ""
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(EmberPrimaryButtonStyle())
                 }
             } else {
                 Text("Scan or paste a pairing invitation from a Brazier host. Review its identity and permissions before pairing.")
@@ -176,7 +177,7 @@ struct ConnectionsView: View {
                 .disabled(invitation.isEmpty)
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
     }
 
     private func reviewInvitation(_ text: String) {

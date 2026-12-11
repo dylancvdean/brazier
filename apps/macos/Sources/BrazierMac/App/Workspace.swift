@@ -21,17 +21,30 @@ struct WorkspaceRoot: View {
             dreamBanner
             workspace
         }
+            .background(Theme.glow)
             .toolbar {
+                ToolbarItem(placement: .navigation) {
+                    ModeSwitcher(surfaces: store.enabledSurfaces, selection: Binding(
+                        get: { store.surface }, set: { store.surface = $0 }))
+                }
                 ToolbarItemGroup(placement: .primaryAction) {
+                    let downloading = store.downloads.contains { ["pending", "queued", "running", "downloading"].contains($0.status) }
                     Button { showingPalette = true } label: { Image(systemName: "command") }
+                        .buttonStyle(EmberIconButtonStyle())
                         .help("Command Palette (⌘K)")
                     Button { showingDownloads = true } label: {
-                        Image(systemName: store.downloads.contains { ["pending", "queued", "running", "downloading"].contains($0.status) }
-                              ? "arrow.down.circle.fill" : "arrow.down.circle")
+                        Image(systemName: downloading ? "arrow.down.circle.fill" : "arrow.down.circle")
                     }
+                    .buttonStyle(EmberIconButtonStyle(active: downloading))
                     .help("Downloads (⌘J)")
+                    Button { store.surface = store.surface == .manage ? .chat : .manage } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .buttonStyle(EmberIconButtonStyle(active: store.surface == .manage))
+                    .help("Manage (⌘,)")
                 }
             }
+            .toolbarBackground(Theme.bg, for: .windowToolbar)
         .focusedSceneValue(\.workspace, store)
         .onReceive(store.workspaceWillClose) { store.resolveConnectionDiscard(false) }
         .onDisappear { store.resolveConnectionDiscard(false) }
@@ -144,14 +157,14 @@ struct WorkspaceRoot: View {
                     .lineLimit(2)
                 Spacer()
                 Button("Dream") { store.runDream() }
-                    .buttonStyle(.borderedProminent).controlSize(.small)
+                    .buttonStyle(EmberPrimaryButtonStyle()).controlSize(.small)
                 Button("Not Now") { store.declineDream() }
                     .controlSize(.small)
             }
             .font(.callout)
             .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(.bar)
-            Divider()
+            .background(Theme.accentDark.opacity(0.6))
+            Rectangle().fill(Theme.line).frame(height: 1)
         } else if let status = store.dreamStatus {
             HStack(spacing: 10) {
                 if store.dreaming {
@@ -171,8 +184,8 @@ struct WorkspaceRoot: View {
             }
             .font(.callout)
             .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(.bar)
-            Divider()
+            .background(Theme.panel)
+            Rectangle().fill(Theme.line).frame(height: 1)
         }
     }
 
@@ -199,7 +212,7 @@ struct WorkspaceRoot: View {
             }
         case .chat, .voice, .manage:
             WorkspaceSplitView(store: store, columns: $columns, showingConnections: $showingConnections) {
-                if store.surface != .manage { conversationHistory }
+                if store.surface == .manage { ManageSidebarSections() } else { conversationHistory }
             } content: {
                 switch store.surface {
                 case .chat: ChatView(store: store) { showingDownloads = true }
@@ -207,7 +220,7 @@ struct WorkspaceRoot: View {
                     if let client = store.client {
                         VoiceView(store: store, client: client) { showingDownloads = true }.id(store.profile.id)
                     } else { disconnected }
-                default: ManageView(store: store)
+                default: ManageView(store: store, embeddedInSidebar: columns != .detailOnly)
                 }
             }
         }
@@ -233,9 +246,9 @@ struct WorkspaceRoot: View {
                     .font(.subheadline).foregroundStyle(.secondary)
             }
             ForEach(store.conversations) { conversation in
-                Label(conversation.title, systemImage: "bubble.left")
+                Text(conversation.title)
                     .lineLimit(1)
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 1)
                     .tag("chat:\(conversation.id)")
                     .selectionDisabled(store.busy)
                     .contextMenu {
@@ -247,7 +260,7 @@ struct WorkspaceRoot: View {
             }
         } header: {
             HStack {
-                Text("Conversations")
+                Text("Recent")
                 Spacer()
                 Button("Import Chat", systemImage: "square.and.arrow.up") { importing = true }
                     .labelStyle(.iconOnly).buttonStyle(.plain)
@@ -317,8 +330,9 @@ private struct CommandPalette: View {
                                     Spacer()
                                     Text(entry.detail).foregroundStyle(.secondary).fixedSize()
                                 }
-                                .padding(6).contentShape(Rectangle())
-                                .background(index == selected ? Color.accentColor.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                                .padding(.horizontal, 8).padding(.vertical, 6).contentShape(Rectangle())
+                                .background(index == selected ? Theme.accentDark : .clear, in: RoundedRectangle(cornerRadius: 6))
+                                .foregroundStyle(index == selected ? Theme.accent : Theme.text)
                             }.buttonStyle(.plain)
                         }
                     }
@@ -329,6 +343,7 @@ private struct CommandPalette: View {
         }
         .padding(20)
         .frame(width: 460)
+        .emberPopover()
         .onAppear { searchFocused = true }
         .onChange(of: query) { selected = 0 }
     }

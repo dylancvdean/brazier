@@ -118,7 +118,7 @@ struct LibrarySection: View {
                 ActivityFooter(activity: activity)
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task { activity { try await reload() } }
         .sheet(item: $editing) { model in
             ModelSettingsSheet(client: client, model: model, kind: kinds[model.id] ?? model.kind,
@@ -301,7 +301,7 @@ struct ModelSettingsSheet: View {
                     }
                 }
                 if activity.issue != nil { Section { ActivityFooter(activity: activity) } }
-            }.formStyle(.grouped)
+            }.emberForm()
             HStack {
                 Button("Reset to Defaults", role: .destructive) {
                     activity { try await client.resetModelProfile(model.id); saved(); dismiss() }
@@ -320,6 +320,7 @@ struct ModelSettingsSheet: View {
             }.padding(16)
         }
         .frame(width: 600, height: 500)
+        .emberModal()
         .disabled(activity.running != nil)
     }
 }

@@ -110,7 +110,7 @@ struct MCPSection: View {
             }
             Section { ActivityFooter(activity: activity) }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task { activity { try await reload() } }
     }
 
@@ -223,7 +223,7 @@ struct RemoteServersSection: View {
             }
             Section { ActivityFooter(activity: activity) }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task { activity { try await reload() } }
     }
 
@@ -321,7 +321,7 @@ struct UsersSection: View {
             }
             Section { ActivityFooter(activity: activity) }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task { hostName = store.info?.daemon.display_name ?? ""; activity { try await reload() } }
         .confirmationDialog("Remove \(deleting?.name ?? "user")?", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {

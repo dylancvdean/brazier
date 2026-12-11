@@ -47,7 +47,7 @@ struct MessageContentView: View {
                             Text(highlight(code, language: language)).font(.system(.body, design: .monospaced))
                         }
                     }
-                    .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                    .padding(10).emberCard(9, fill: Theme.panel)
                 }
             }
         }
@@ -102,8 +102,10 @@ private struct MarkdownBlock: View {
     @State private var height: CGFloat = 20
 
     var body: some View {
+        let accent = AccentSettings.shared.option
         if let url = Bundle.main.url(forResource: "math", withExtension: "html", subdirectory: "Math") {
-            MarkdownDocument(source: source, page: url, height: $height)
+            MarkdownDocument(source: source, page: url, height: $height,
+                             accent: accent.cssColor, accentDark: accent.cssDarkColor)
                 .frame(maxWidth: .infinity)
                 .frame(height: height)
         } else {
@@ -116,6 +118,8 @@ private struct MarkdownDocument: NSViewRepresentable {
     let source: String
     let page: URL
     @Binding var height: CGFloat
+    let accent: String
+    let accentDark: String
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -168,10 +172,15 @@ private struct MarkdownDocument: NSViewRepresentable {
 
         func update(_ view: WKWebView) {
             let value = parent.source
-            guard loaded, rendered != value else { return }
-            rendered = value
+            let accent = parent.accent
+            let accentDark = parent.accentDark
+            let key = "\(accent)\u{0}\(accentDark)\u{0}\(value)"
+            guard loaded, rendered != key else { return }
+            rendered = key
             Task {
                 let result = try? await view.callAsyncJavaScript("""
+                    document.documentElement.style.setProperty('--accent', accent);
+                    document.documentElement.style.setProperty('--accent-dark', accentDark);
                     try {
                         return await window.renderMarkdown(source);
                     } catch {
@@ -179,8 +188,9 @@ private struct MarkdownDocument: NSViewRepresentable {
                         target.textContent = source;
                         return target.getBoundingClientRect().height;
                     }
-                    """, arguments: ["source": value], in: nil, contentWorld: .page)
-                if self.rendered == value, let measured = result as? Double {
+                    """, arguments: ["source": value, "accent": accent, "accentDark": accentDark],
+                    in: nil, contentWorld: .page)
+                if self.rendered == key, let measured = result as? Double {
                     self.parent.height = max(2, ceil(measured))
                 }
             }

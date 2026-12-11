@@ -209,7 +209,7 @@ private struct ZotsWorkspaceContent: View {
                                         Text("Primary")
                                             .font(.caption2)
                                             .padding(.horizontal, 5).padding(.vertical, 1)
-                                            .background(Color.accentColor.opacity(0.16), in: Capsule())
+                                            .background(Theme.accent.opacity(0.16), in: Capsule())
                                     }
                                 }
                                 Text(goalCount == 0
@@ -223,16 +223,17 @@ private struct ZotsWorkspaceContent: View {
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(Color.accentColor, in: Capsule())
+                                    .background(Theme.accent, in: Capsule())
                             }
                         }
                         .padding(.vertical, 3)
                         .padding(.horizontal, 4)
-                        .background(isSelected ? Color.accentColor.opacity(0.14) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 6))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .foregroundStyle(isSelected ? Theme.accent : Theme.text)
+                    .listRowBackground(isSelected
+                        ? RoundedRectangle(cornerRadius: 6).fill(Theme.accentDark).padding(.horizontal, 6) : nil)
                     .contextMenu {
                         Button("Rename…") { renamingAgent = agent; renameDraft = agent.name }
                         if agent.status == "active" {
@@ -314,9 +315,9 @@ private struct ZotsWorkspaceContent: View {
         VStack(spacing: 18) {
             Image(systemName: "bolt.circle.fill")
                 .font(.system(size: 46))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(Theme.accent)
             Text("Meet Zot")
-                .font(.title.weight(.semibold))
+                .font(.system(size: 24, weight: .semibold)).foregroundStyle(Theme.text)
             Text("Chat directly with your personal persistent agent on \(overview.host_name). Ask Zot to track ongoing tasks, and it will follow up proactively right in this window whenever something matters.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
@@ -333,7 +334,7 @@ private struct ZotsWorkspaceContent: View {
                 Button("Enable Zot on \(overview.host_name)") {
                     enablePrimaryZot()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(EmberPrimaryButtonStyle())
                 .controlSize(.large)
             } else {
                 WarningBox(text: overview.access.reason ?? "An administrator has not enabled Zot for this account.")
@@ -360,11 +361,11 @@ private struct ZotsWorkspaceContent: View {
                     .frame(width: 9, height: 9)
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
-                        Text(agent.name).font(.headline)
+                        Text(agent.name).font(.system(size: 14, weight: .semibold))
                         if agent.is_primary {
                             Text("Primary")
                                 .font(.caption2).padding(.horizontal, 6).padding(.vertical, 1)
-                                .background(Color.accentColor.opacity(0.16), in: Capsule())
+                                .background(Theme.accent.opacity(0.16), in: Capsule())
                         }
                         if agent.status != "active" {
                             Text(agent.status.capitalized)
@@ -378,17 +379,24 @@ private struct ZotsWorkspaceContent: View {
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
-                Picker("View", selection: $pane) {
-                    Text("Chat").tag(Pane.chat)
-                    Text(activeGoalCount > 0 ? "Tasks (\(activeGoalCount))" : "Tasks").tag(Pane.tasks)
-                    Text("Settings").tag(Pane.settings)
+                HStack(spacing: 2) {
+                    ForEach([(Pane.chat, "Chat"), (Pane.tasks, activeGoalCount > 0 ? "Tasks (\(activeGoalCount))" : "Tasks"),
+                             (Pane.settings, "Settings")], id: \.1) { item, title in
+                        Button { pane = item } label: {
+                            Text(title)
+                                .font(.system(size: 12, weight: pane == item ? .semibold : .regular))
+                                .foregroundStyle(pane == item ? Theme.accent : Theme.soft)
+                                .padding(.horizontal, 10).padding(.vertical, 4)
+                                .background(pane == item ? Theme.raised : .clear,
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 260)
+                .padding(2).emberCard(8, fill: Theme.bg)
             }
             .padding(.horizontal, 16).padding(.vertical, 10)
-            .background(.bar)
+            .background(Theme.bg.opacity(0.6))
             Divider()
 
             if let banner = hostBanner(overview) {
@@ -418,19 +426,19 @@ private struct ZotsWorkspaceContent: View {
 
             if agent.allowed_tools.isEmpty && pane != .settings {
                 HStack(spacing: 10) {
-                    Image(systemName: "globe").foregroundStyle(Color.accentColor)
+                    Image(systemName: "globe").foregroundStyle(Theme.accent)
                     Text("\(agent.name) currently has no web or host tools enabled, so it cannot search the internet.")
                         .font(.caption).lineLimit(2)
                     Spacer()
                     Button("Enable Web Access") {
                         grantDefaultWebTools(for: agent)
                     }
-                    .buttonStyle(.borderedProminent).controlSize(.small)
+                    .buttonStyle(EmberPrimaryButtonStyle()).controlSize(.small)
                     Button("Choose Tools…") { pane = .settings }
                         .controlSize(.small)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 7)
-                .background(Color.accentColor.opacity(0.08))
+                .background(Theme.accent.opacity(0.08))
                 Divider()
             }
 
@@ -478,7 +486,9 @@ private struct ZotsWorkspaceContent: View {
                             }
                         }
                     }
-                    .padding(18)
+                    .frame(maxWidth: 820)
+                    .padding(.horizontal, 24).padding(.vertical, 18)
+                    .frame(maxWidth: .infinity)
                 }
                 .onChange(of: messages.count) {
                     if let last = messages.last {
@@ -506,13 +516,12 @@ private struct ZotsWorkspaceContent: View {
                 .background(Color.orange.opacity(0.08))
             }
 
-            Divider()
             HStack(alignment: .bottom, spacing: 10) {
                 TextField("Message \(agent.name)… (ask to add, modify, or remove tasks)", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
+                    .font(.system(size: 14))
                     .lineLimit(1...6)
-                    .padding(10)
-                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+                    .padding(.vertical, 5)
                     .onSubmit {
                         if !sending { sendCurrentDraft(to: agent) }
                     }
@@ -524,38 +533,37 @@ private struct ZotsWorkspaceContent: View {
                         streamingText = ""
                         streamingTools = []
                     } label: {
-                        Image(systemName: "stop.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(.red)
+                        Image(systemName: "stop.fill")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(EmberIconButtonStyle(active: true))
                     .help("Stop")
                 } else {
                     Button {
                         sendCurrentDraft(to: agent)
                     } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                             ? Color.secondary : Color.accentColor)
+                        Image(systemName: "arrow.up")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(EmberPrimaryButtonStyle())
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .help("Send")
                 }
             }
-            .padding(14)
-            .background(.bar)
+            .emberComposer()
+            .frame(maxWidth: 820)
+            .padding(.horizontal, 22).padding(.top, 6).padding(.bottom, 16)
         }
     }
 
     private func chatEmptyState(_ agent: PersistentAgent, goals: [PersistentGoal]) -> some View {
         VStack(spacing: 14) {
-            Image(systemName: "bolt.circle.fill")
-                .font(.system(size: 38))
-                .foregroundStyle(Color.accentColor)
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 22, weight: .medium))
+                .foregroundStyle(Theme.accent)
+                .frame(width: 54, height: 54)
+                .emberCard(14, fill: Theme.accentDark, stroke: Theme.accent.opacity(0.3))
+                .shadow(color: Theme.accent.opacity(0.18), radius: 22)
             Text("Chat with \(agent.name)")
-                .font(.title3.weight(.semibold))
+                .font(.system(size: 18, weight: .semibold)).foregroundStyle(Theme.text)
             Text("Message \(agent.name) directly, ask it to create or adjust ongoing tasks, and receive proactive updates right here whenever something changes.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
@@ -579,9 +587,10 @@ private struct ZotsWorkspaceContent: View {
             sendCurrentDraft(to: agent)
         } label: {
             Text(prompt)
-                .font(.callout)
+                .font(.system(size: 12.5))
+                .foregroundStyle(Theme.soft)
                 .padding(.horizontal, 12).padding(.vertical, 7)
-                .background(.quaternary.opacity(0.6), in: Capsule())
+                .emberCard(8)
         }
         .buttonStyle(.plain)
     }
@@ -598,7 +607,7 @@ private struct ZotsWorkspaceContent: View {
                     HStack(spacing: 6) {
                         Image(systemName: message.isProactive ? "sparkles" : "bolt.circle.fill")
                             .font(.caption)
-                            .foregroundStyle(isPendingInput ? Color.orange : Color.accentColor)
+                            .foregroundStyle(isPendingInput ? Color.orange : Theme.accent)
                         Text(agentName).font(.caption.weight(.semibold))
                         if isPendingInput {
                             Text("Needs your input")
@@ -610,14 +619,14 @@ private struct ZotsWorkspaceContent: View {
                             Text("Input resolved")
                                 .font(.caption2.weight(.medium))
                                 .padding(.horizontal, 6).padding(.vertical, 1)
-                                .background(.quaternary, in: Capsule())
+                                .background(Theme.raised, in: Capsule())
                                 .foregroundStyle(.secondary)
                         } else if message.isProactive {
                             Text("Proactive update")
                                 .font(.caption2.weight(.medium))
                                 .padding(.horizontal, 6).padding(.vertical, 1)
-                                .background(Color.accentColor.opacity(0.16), in: Capsule())
-                                .foregroundStyle(Color.accentColor)
+                                .background(Theme.accent.opacity(0.16), in: Capsule())
+                                .foregroundStyle(Theme.accent)
                         }
                     }
                 }
@@ -632,7 +641,7 @@ private struct ZotsWorkspaceContent: View {
                             }
                             .font(.caption)
                             .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                            .background(Theme.raised, in: RoundedRectangle(cornerRadius: 6))
                         }
                     }
                 }
@@ -642,12 +651,12 @@ private struct ZotsWorkspaceContent: View {
                     .padding(.horizontal, 12).padding(.vertical, 9)
                     .background(
                         isUser
-                            ? Color.accentColor.opacity(0.18)
+                            ? Theme.accentDark
                             : (isPendingInput
                                ? Color.orange.opacity(0.08)
                                : (message.isProactive
-                                  ? Color.accentColor.opacity(0.08)
-                                  : Color.primary.opacity(0.06))),
+                                  ? Theme.accent.opacity(0.08)
+                                  : Theme.panel)),
                         in: RoundedRectangle(cornerRadius: 12)
                     )
                     .overlay(
@@ -657,7 +666,8 @@ private struct ZotsWorkspaceContent: View {
                                     ? Color.orange.opacity(0.55)
                                     : (isResolvedInput
                                        ? Color.secondary.opacity(0.22)
-                                       : (message.isProactive ? Color.accentColor.opacity(0.35) : .clear)),
+                                       : (message.isProactive ? Theme.accent.opacity(0.35)
+                                          : isUser ? Theme.accent.opacity(0.25) : Theme.line)),
                                 lineWidth: 1
                             )
                     )
@@ -668,7 +678,7 @@ private struct ZotsWorkspaceContent: View {
                             steeringGoal = goal
                             steeringNote = goal.steering_note ?? ""
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(EmberPrimaryButtonStyle())
                         .controlSize(.small)
 
                         Button("Resume & Run Now") {
@@ -715,14 +725,14 @@ private struct ZotsWorkspaceContent: View {
                             }
                             .font(.caption)
                             .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                            .background(Theme.raised, in: RoundedRectangle(cornerRadius: 6))
                         }
                     }
                 }
                 if !streamingText.isEmpty {
                     markdownText(streamingText)
                         .padding(.horizontal, 12).padding(.vertical, 9)
-                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                        .emberCard(12)
                 }
             }
             Spacer(minLength: 40)
@@ -750,7 +760,7 @@ private struct ZotsWorkspaceContent: View {
                         }
                         Spacer()
                         Button("Add Task…") { addingGoalFor = agent }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(EmberPrimaryButtonStyle())
                     }
                     .padding(.vertical, 4)
                 } else {
@@ -783,7 +793,7 @@ private struct ZotsWorkspaceContent: View {
                 Section { ActivityFooter(activity: activity) }
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
     }
 
     // MARK: - Settings Pane
@@ -825,7 +835,7 @@ private struct ZotsWorkspaceContent: View {
                             activity.notice = "Saved \(agent.name) settings."
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(EmberPrimaryButtonStyle())
                 }
             }
 
@@ -866,13 +876,13 @@ private struct ZotsWorkspaceContent: View {
                                         Text("Web")
                                             .font(.caption2)
                                             .padding(.horizontal, 5).padding(.vertical, 1)
-                                            .background(Color.accentColor.opacity(0.15), in: Capsule())
+                                            .background(Theme.accent.opacity(0.15), in: Capsule())
                                     }
                                     if tool.isMCP {
                                         Text(tool.group)
                                             .font(.caption2)
                                             .padding(.horizontal, 5).padding(.vertical, 1)
-                                            .background(.quaternary, in: Capsule())
+                                            .background(Theme.raised, in: Capsule())
                                     }
                                 }
                                 if let desc = tool.description, !desc.isEmpty {
@@ -896,7 +906,7 @@ private struct ZotsWorkspaceContent: View {
                         Button("Resume \(agent.name)") {
                             mutate { _ = try await client.transitionPersistentAgent(agent.id, action: "resume") }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(EmberPrimaryButtonStyle())
                     }
                     if !agent.is_primary {
                         Button("Retire \(agent.name)", role: .destructive) {
@@ -913,7 +923,7 @@ private struct ZotsWorkspaceContent: View {
                 Section { ActivityFooter(activity: activity) }
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
     }
 
     // MARK: - Cards
@@ -932,7 +942,7 @@ private struct ZotsWorkspaceContent: View {
                         steeringGoal = goal
                         steeringNote = goal.steering_note ?? ""
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(EmberPrimaryButtonStyle())
                     .controlSize(.small)
                 } else {
                     Button("Steer…") {
@@ -971,7 +981,7 @@ private struct ZotsWorkspaceContent: View {
             }
             if let note = goal.steering_note, !note.isEmpty {
                 Label("Steering: \(note)", systemImage: "arrow.turn.down.right")
-                    .font(.caption).foregroundStyle(Color.accentColor)
+                    .font(.caption).foregroundStyle(Theme.accent)
             }
             Text("Reviews every \(cadenceLabel(goal.cadence_minutes))")
                 .font(.caption2).foregroundStyle(.tertiary)
@@ -986,7 +996,7 @@ private struct ZotsWorkspaceContent: View {
                 Text(entry.title).font(.subheadline.weight(.medium))
                 Text(entry.status.replacingOccurrences(of: "_", with: " ").capitalized)
                     .font(.caption2).padding(.horizontal, 6).padding(.vertical, 1)
-                    .background(.quaternary, in: Capsule())
+                    .background(Theme.raised, in: Capsule())
                 Spacer()
                 if entry.detail != nil {
                     Button(expanded ? "Hide Report" : "View Report") {
@@ -1011,7 +1021,7 @@ private struct ZotsWorkspaceContent: View {
                     .textSelection(.enabled)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
+                    .background(Theme.raised, in: RoundedRectangle(cornerRadius: 6))
             }
             Text([entry.model, entry.tokens_used.map { "\($0) tok" },
                   entry.elapsed_ms.map { String(format: "%.1fs", Double($0) / 1000) },
@@ -1037,7 +1047,7 @@ private struct ZotsWorkspaceContent: View {
                 }
                 Toggle("Allow reading shared chat memories", isOn: $newAgentSharedMemory)
             }
-            .formStyle(.grouped)
+            .emberForm()
             HStack {
                 Spacer()
                 Button("Cancel") { creatingAgent = false }
@@ -1059,11 +1069,12 @@ private struct ZotsWorkspaceContent: View {
                         newAgentName = ""; newAgentRole = ""; newAgentInstructions = ""; newAgentModel = ""
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(EmberPrimaryButtonStyle())
                 .disabled(newAgentName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(18).frame(width: 460)
+        .emberModal()
     }
 
     private func newGoalSheet(for agent: PersistentAgent) -> some View {
@@ -1093,7 +1104,7 @@ private struct ZotsWorkspaceContent: View {
                     .labelsHidden()
                 }
             }
-            .formStyle(.grouped)
+            .emberForm()
             HStack {
                 Spacer()
                 Button("Cancel") { addingGoalFor = nil }
@@ -1110,11 +1121,12 @@ private struct ZotsWorkspaceContent: View {
                         newGoalTitle = ""; newGoalInstructions = ""; newGoalCriteria = ""
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(EmberPrimaryButtonStyle())
                 .disabled(newGoalTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(18).frame(width: 480)
+        .emberModal()
     }
 
     private func steerGoalSheet(for goal: PersistentGoal) -> some View {
@@ -1143,11 +1155,12 @@ private struct ZotsWorkspaceContent: View {
                             : "Saved steering note for “\(goal.title)”."
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(EmberPrimaryButtonStyle())
                 .disabled(steeringNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(18).frame(width: 440)
+        .emberModal()
     }
 
     // MARK: - Actions & Loading

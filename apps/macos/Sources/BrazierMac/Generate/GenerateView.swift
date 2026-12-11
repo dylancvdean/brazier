@@ -68,14 +68,25 @@ struct GenerateView: View {
         } content: {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    Text("Generate").font(.largeTitle.bold())
-                    Text("Create images and videos with stable-diffusion.cpp on this host.")
-                        .foregroundStyle(.secondary)
-                    Picker("Media", selection: $modality) {
-                        ForEach(GenerationModality.allCases) { Text($0.rawValue.capitalized).tag($0) }
+                    HStack(alignment: .center) {
+                        SectionHeader(title: "Generate",
+                                      summary: "Create images and videos with stable-diffusion.cpp on \(store.profile.name).")
+                        HStack(spacing: 2) {
+                            ForEach(GenerationModality.allCases) { item in
+                                Button { modality = item } label: {
+                                    Label(item.rawValue.capitalized, systemImage: item == .image ? "photo" : "video")
+                                        .font(.system(size: 12, weight: modality == item ? .semibold : .regular))
+                                        .foregroundStyle(modality == item ? Theme.accent : Theme.soft)
+                                        .padding(.horizontal, 10).padding(.vertical, 4)
+                                        .background(modality == item ? Theme.raised : .clear,
+                                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        .contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                        .padding(2).emberCard(8, fill: Theme.bg)
+                        .disabled(submitting)
                     }
-                    .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 260)
-                    .disabled(submitting)
                     if let active { generationActivity(active) }
                     else if activity?.waiting_for_other_user == true {
                         HStack {
@@ -165,7 +176,9 @@ struct GenerateView: View {
                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).disabled(submitting)
-                .listRowBackground(selected == entry.id ? Color.accentColor.opacity(0.15) : Color.clear)
+                .foregroundStyle(selected == entry.id ? Theme.accent : Theme.text)
+                .listRowBackground(selected == entry.id
+                    ? RoundedRectangle(cornerRadius: 6).fill(Theme.accentDark).padding(.horizontal, 6) : nil)
                 .contextMenu {
                     Button("Save…") { Task { await save(entry.blob) } }
                     Button("Remove from History…", role: .destructive) { deleting = entry }
@@ -186,11 +199,11 @@ struct GenerateView: View {
             Picker("Model", selection: $model) {
                 ForEach(available) { Text($0.id).tag($0.id) }
             }
-            Text("Prompt").font(.headline)
-            TextEditor(text: $prompt).font(.body)
-                .frame(minHeight: 75).padding(4)
-                .background(.background, in: RoundedRectangle(cornerRadius: 5))
-                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary) }
+            Text("Prompt").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted).textCase(.uppercase)
+            TextEditor(text: $prompt).font(.system(size: 14))
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: 75).padding(8)
+                .emberCard(10, fill: Theme.bg, stroke: Theme.lineStrong)
                 .accessibilityLabel("Prompt")
             TextField("Negative prompt (optional)", text: $negative)
             conditioning
@@ -202,7 +215,8 @@ struct GenerateView: View {
                 ForEach(resolutions.indices, id: \.self) { index in
                     let preset = resolutions[index]
                     Button("\(preset.0)×\(preset.1)") { values.width = preset.0; values.height = preset.1 }
-                        .tint(values.width == preset.0 && values.height == preset.1 ? .accentColor : .secondary)
+                        .buttonStyle(EmberIconButtonStyle(active: values.width == preset.0 && values.height == preset.1, size: 22))
+                        .font(.system(size: 11, design: .monospaced))
                 }
             }.controlSize(.small)
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
@@ -250,12 +264,14 @@ struct GenerateView: View {
                 Button("Generate \(modality.rawValue.capitalized)", systemImage: "sparkles") {
                     Task { await generate() }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(EmberPrimaryButtonStyle())
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isEmpty)
                 if submitting && active == nil { ProgressView().controlSize(.small) }
             }
         }
+        .padding(16)
+        .emberCard(12)
         .disabled(submitting)
     }
 

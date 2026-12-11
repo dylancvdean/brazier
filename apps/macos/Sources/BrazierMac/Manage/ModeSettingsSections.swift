@@ -68,7 +68,7 @@ struct GenerateSettingsSection: View {
             }
             Section { ActivityFooter(activity: activity) }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task {
             activity {
                 try await model.load(client)
@@ -105,7 +105,7 @@ struct VoiceSettingsSection: View {
             }
             Section { ActivityFooter(activity: activity) }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task {
             activity {
                 try await model.load(client)
@@ -186,7 +186,7 @@ struct AgentSettingsSection: View {
             }
             Section { ActivityFooter(activity: activity) }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task {
             activity {
                 async let capabilities: JSONValue = client.request("/api/v1/agent/capabilities")
@@ -256,7 +256,7 @@ struct ComputerSettingsSection: View {
             }
             Section { ActivityFooter(activity: activity) }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task {
             permissions = try? await client.request("/api/v1/computer/permissions")
             activity {
@@ -297,8 +297,36 @@ struct CustomizationSection: View {
     }
 
     var body: some View {
+        @Bindable var accents = AccentSettings.shared
         Form {
-            Section { SectionHeader(title: "Customization", summary: "Chat naming and app updates for Brazier Native.") }
+            Section { SectionHeader(title: "Customization", summary: "Appearance, chat naming, and app updates for Brazier Native.") }
+            Section("Appearance") {
+                HStack(spacing: 10) {
+                    Text("Accent color")
+                    Spacer()
+                    ForEach(AccentColorOption.all) { option in
+                        Button { accents.selection = option.id } label: {
+                            ZStack {
+                                Circle().fill(Color(hex: option.color))
+                                if accents.selection == option.id {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(Color(hex: option.onColor))
+                                }
+                            }
+                            .frame(width: 24, height: 24)
+                            .overlay(Circle().strokeBorder(accents.selection == option.id ? Color(hex: option.color) : Theme.line))
+                            .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(option.name)
+                        .accessibilityLabel(option.name)
+                        .accessibilityAddTraits(accents.selection == option.id ? .isSelected : [])
+                    }
+                }
+                Text("\(accents.option.name) is used for buttons, selections, links, and active indicators. Ember is the default.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Chats") {
                 Picker("Name chats automatically", selection: $titleMode) {
                     Text("Always").tag("always")
@@ -330,7 +358,7 @@ struct CustomizationSection: View {
                 }
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .onAppear {
             checksAutomatically = updater?.automaticallyChecksForUpdates ?? false
             downloadsAutomatically = updater?.automaticallyDownloadsUpdates ?? false

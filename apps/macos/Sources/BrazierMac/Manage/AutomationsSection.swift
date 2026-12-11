@@ -80,7 +80,7 @@ struct AutomationsSection: View {
                 Section { ActivityFooter(activity: activity) }
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task { await load() }
         .confirmationDialog("Stop all background work on \(overview?.host_name ?? store.profile.name)?",
                             isPresented: $confirmingStopAll, titleVisibility: .visible) {
@@ -848,7 +848,7 @@ struct AutomationsSection: View {
                     ForEach(chatModels) { Text($0.displayName).tag($0.id) }
                 }
                 Toggle("Allow access to shared chat memory", isOn: $newAgentSharedMemory)
-            }.formStyle(.grouped)
+            }.emberForm()
             HStack {
                 Spacer()
                 Button("Cancel") { creatingAgent = false }.keyboardShortcut(.cancelAction)
@@ -870,6 +870,7 @@ struct AutomationsSection: View {
             }
         }
         .padding(20).frame(width: 460, height: 400)
+        .emberModal()
     }
 
     private func newGoalSheet(for agent: PersistentAgent) -> some View {
@@ -896,7 +897,7 @@ struct AutomationsSection: View {
                     })
                     .labelsHidden()
                 }
-            }.formStyle(.grouped)
+            }.emberForm()
             HStack {
                 Spacer()
                 Button("Cancel") { addingGoalFor = nil }.keyboardShortcut(.cancelAction)
@@ -915,6 +916,7 @@ struct AutomationsSection: View {
             }
         }
         .padding(20).frame(width: 460, height: 390)
+        .emberModal()
     }
 
     private func steerGoalSheet(for goal: PersistentGoal) -> some View {
@@ -923,10 +925,10 @@ struct AutomationsSection: View {
             Text("Your note is saved immediately and prioritized on the next review boundary.")
                 .font(.callout).foregroundStyle(.secondary)
             TextEditor(text: $steeringNote)
+                .scrollContentBackground(.hidden)
                 .frame(minHeight: 90)
                 .padding(6)
-                .background(.background, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
+                .emberCard(8, fill: Theme.bg, stroke: Theme.lineStrong)
             HStack {
                 Spacer()
                 Button("Cancel") { steeringGoal = nil }.keyboardShortcut(.cancelAction)
@@ -943,6 +945,7 @@ struct AutomationsSection: View {
             }
         }
         .padding(20).frame(width: 440)
+        .emberModal()
     }
 
     // MARK: - Helpers

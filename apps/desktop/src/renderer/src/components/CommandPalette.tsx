@@ -205,8 +205,20 @@ export const MANAGE_PALETTE_ENTRIES: readonly ManagePaletteDescriptor[] = [
   {
     section: 'customization',
     title: 'Manage · Customization',
-    subtitle: 'Visible workspace modes, automatic chat titles, and app updates',
-    keywords: ['customization', 'modes', 'tabs', 'updates', 'auto title', 'preferences']
+    subtitle: 'Accent color, visible workspace modes, automatic chat titles, and app updates',
+    keywords: [
+      'customization',
+      'appearance',
+      'accent',
+      'color',
+      'theme',
+      'ember',
+      'modes',
+      'tabs',
+      'updates',
+      'auto title',
+      'preferences'
+    ]
   },
   {
     section: 'support',

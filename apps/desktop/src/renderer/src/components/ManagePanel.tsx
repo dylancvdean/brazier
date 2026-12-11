@@ -202,6 +202,13 @@ import {
   type LibrarySort
 } from './manage/library'
 import { readChatTitleMode, writeChatTitleMode, type ChatTitleMode } from '../chatTitleMode'
+import {
+  ACCENT_PRESETS,
+  isAccentPreset,
+  readAccentPreset,
+  setAccentPreset,
+  type AccentPreset
+} from '../appearance'
 import { useDialogOverlay } from '../hooks/useDialogOverlay'
 import { errorText } from '../errorText'
 import { ConfirmDelete } from './ConfirmDelete'
@@ -1393,6 +1400,7 @@ function VoiceSection(props: SectionProps): React.JSX.Element {
 
 function CustomizationSection(props: SectionProps): React.JSX.Element {
   const [modes, setModes] = useState<WorkspaceModesPreference>(DEFAULT_WORKSPACE_MODES)
+  const [accentPreset, setAccentPresetState] = useState<AccentPreset>(() => readAccentPreset())
   const [chatTitleMode, setChatTitleMode] = useState<ChatTitleMode>(() => readChatTitleMode())
   const [modesLoading, setModesLoading] = useState(true)
   const [savingModes, setSavingModes] = useState(false)
@@ -1512,8 +1520,36 @@ function CustomizationSection(props: SectionProps): React.JSX.Element {
     <section>
       <header className="manage-heading">
         <h2>Customization</h2>
-        <p>Workspace modes, chat naming, and app updates.</p>
+        <p>Accent color, workspace modes, chat naming, and app updates.</p>
       </header>
+
+      <div className="settings-group">
+        <div className="section-label">Appearance</div>
+        <div className="toggle-list">
+          <label>
+            <div>
+              <strong>Accent color</strong>
+              <span>Used for buttons, selections, and highlights throughout Brazier.</span>
+            </div>
+            <select
+              aria-label="Accent color"
+              value={accentPreset}
+              onChange={(event) => {
+                const preset = event.target.value
+                if (!isAccentPreset(preset)) return
+                setAccentPresetState(preset)
+                setAccentPreset(preset)
+              }}
+            >
+              {(Object.keys(ACCENT_PRESETS) as AccentPreset[]).map((preset) => (
+                <option key={preset} value={preset}>
+                  {preset.charAt(0).toUpperCase() + preset.slice(1)}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+      </div>
 
       <div className="settings-group">
         <div className="section-label">Workspace modes</div>

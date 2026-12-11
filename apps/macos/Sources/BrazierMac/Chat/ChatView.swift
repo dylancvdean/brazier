@@ -65,16 +65,20 @@ struct ChatView: View {
 
     private var emptyChat: some View {
         VStack(spacing: 14) {
-            Image(systemName: store.incognito ? "eye.slash" : "bubble.left.and.sparkles")
-                .font(.system(size: 44, weight: .light))
-                .foregroundStyle(Color.accentColor)
+            Image(systemName: store.incognito ? "eye.slash" : "flame")
+                .font(.system(size: 26, weight: .medium))
+                .foregroundStyle(Theme.accent)
+                .frame(width: 58, height: 58)
+                .emberCard(14, fill: Theme.accentDark, stroke: Theme.accent.opacity(0.3))
+                .shadow(color: Theme.accent.opacity(0.18), radius: 22)
             Text(store.incognito ? "Incognito chat" : "What’s on your mind?")
-                .font(.system(.largeTitle, design: .rounded, weight: .semibold))
+                .font(.system(size: 24, weight: .semibold))
             Text(store.incognito ? "This conversation won’t appear in your history."
                  : "Chat with your models on this Mac or a connected host.")
                 .foregroundStyle(.secondary)
             if store.models.isEmpty && store.client != nil {
-                Button("Set Up a Model…", action: openDownloads).controlSize(.large).padding(.top, 5)
+                Button("Set Up a Model…", action: openDownloads)
+                    .buttonStyle(EmberPrimaryButtonStyle()).controlSize(.large).padding(.top, 5)
             }
         }
         .multilineTextAlignment(.center)
@@ -86,14 +90,15 @@ struct ChatView: View {
         let path = store.path
         return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
+                LazyVStack(alignment: .leading, spacing: 26) {
                     ForEach(ChatDisplayItem.build(path: path, graph: graph)) { item in
                         message(item, graph: graph, canRetry: path.last?.id == item.id)
                     }
                     if store.busy {
-                        VStack(alignment: .leading, spacing: 9) {
-                            Label("Brazier", systemImage: "sparkle")
-                                .font(.headline).foregroundStyle(Color.accentColor)
+                        HStack(alignment: .top, spacing: 12) {
+                        ChatAvatar(user: false, active: true)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Brazier").font(.system(size: 13, weight: .semibold)).frame(height: 26)
                             if !store.trace.isEmpty {
                                 traceView(store.trace + (store.reasoning.isEmpty ? [] : [.reasoning(store.reasoning)]), streaming: true)
                             } else if !store.reasoning.isEmpty {
@@ -105,15 +110,16 @@ struct ChatView: View {
                             } else {
                                 HStack {
                                     ProgressView().controlSize(.small)
-                                    Text(store.loadingMessage).foregroundStyle(.secondary)
+                                    Text(store.loadingMessage).foregroundStyle(Theme.muted)
                                 }
                             }
+                        }
                         }
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
-                .frame(maxWidth: 740)
-                .padding(28)
+                .frame(maxWidth: 780)
+                .padding(.horizontal, 28).padding(.vertical, 22)
                 .frame(maxWidth: .infinity)
             }
             .onChange(of: store.leaf, initial: true) { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -126,16 +132,21 @@ struct ChatView: View {
         let root = graph.turnRoot(of: item)
         let siblings = graph.siblings(of: root)
         let index = siblings.firstIndex(where: { $0.id == root.id })
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Label(item.role == "user" ? "You" : "Brazier", systemImage: item.role == "user" ? "person.crop.circle" : "sparkle")
-                    .font(.headline)
+        return HStack(alignment: .top, spacing: 12) {
+          ChatAvatar(user: item.role == "user")
+          VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(item.role == "user" ? "You" : "Brazier").font(.system(size: 13, weight: .semibold))
+                if let model = item.model, item.role != "user", !model.isEmpty {
+                    Text(model).font(.system(size: 11)).foregroundStyle(Theme.muted).lineLimit(1)
+                }
                 Spacer()
                 if let index, siblings.count > 1 {
                     Button { store.follow(siblings[index - 1]) } label: { Image(systemName: "chevron.left") }
                         .disabled(index == 0 || store.busy)
                         .help("Previous branch")
                     Text("\(index + 1) of \(siblings.count)").monospacedDigit()
+                        .font(.system(size: 11)).foregroundStyle(Theme.muted)
                     Button { store.follow(siblings[index + 1]) } label: { Image(systemName: "chevron.right") }
                         .disabled(index + 1 >= siblings.count || store.busy)
                         .help("Next branch")
@@ -167,6 +178,8 @@ struct ChatView: View {
                 .opacity(hovering == item.id || canRetry ? 1 : 0)
             }
             .buttonStyle(.borderless)
+            .foregroundStyle(Theme.muted)
+            .frame(minHeight: 26)
             if displayed.trace.count == 1, case .reasoning(let reasoning) = displayed.trace[0] {
                 ReasoningView(text: reasoning)
                     .foregroundStyle(.secondary)
@@ -175,9 +188,8 @@ struct ChatView: View {
             }
             MessageContentView(text: displayed.answer)
             if item.role == "user" { attachmentViews(item.attachments) }
+          }
         }
-        .padding(item.role == "user" ? 14 : 0)
-        .background(item.role == "user" ? Color.secondary.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
         .contentShape(Rectangle())
         .onHover { inside in
             if inside { hovering = item.id } else if hovering == item.id { hovering = nil }
@@ -207,7 +219,11 @@ struct ChatView: View {
                                 }
                             }
                         } label: {
-                            Label(call.name, systemImage: call.is_error ? "exclamationmark.triangle" : "wrench.and.screwdriver")
+                            Label(call.name, systemImage: call.is_error ? "exclamationmark.triangle" : "wrench.adjustable")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(call.is_error ? Color.orange : Theme.text)
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .emberCard(7, fill: Theme.raised)
                         }
                     case .media(let files): attachmentViews(files)
                     }
@@ -215,8 +231,11 @@ struct ChatView: View {
             }.padding(.top, 4)
         } label: {
             Label(streaming ? "Working…" : "Reasoning and tool activity", systemImage: "list.bullet.rectangle")
-                .foregroundStyle(.secondary)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.soft)
         }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .emberCard(9)
     }
 
     private func attachmentViews(_ files: [JSONValue]) -> some View {
@@ -246,7 +265,9 @@ struct ChatView: View {
                                 Button { store.detach(file) } label: { Image(systemName: "xmark") }
                                     .buttonStyle(.plain).help("Remove attachment").disabled(store.savingPrompt)
                             }
-                            .padding(6).background(.quaternary, in: Capsule())
+                            .font(.system(size: 12))
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .emberCard(7, fill: Theme.raised)
                         }
                     }
                 }.scrollIndicators(.hidden)
@@ -254,7 +275,7 @@ struct ChatView: View {
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $store.draft)
                     .disabled(store.savingPrompt)
-                    .font(.body)
+                    .font(.system(size: 14))
                     .scrollContentBackground(.hidden)
                     .focused($composerFocused)
                     .frame(minHeight: 53, maxHeight: 98)
@@ -264,7 +285,7 @@ struct ChatView: View {
                         return .handled
                     }
                 if store.draft.isEmpty {
-                    Text("Message Brazier…").foregroundStyle(.tertiary)
+                    Text(store.path.isEmpty ? "Message Brazier…" : "Continue this branch…").foregroundStyle(Theme.muted)
                         .padding(.leading, 5).padding(.top, 2).allowsHitTesting(false)
                 }
             }
@@ -278,14 +299,20 @@ struct ChatView: View {
                         Task { await store.pasteImage(bytes) }
                     }
                 } label: { Image(systemName: "paperclip") }
+                .menuStyle(.button)
+                .buttonStyle(EmberIconButtonStyle())
                 .menuIndicator(.hidden)
+                .fixedSize()
                 .help("Attach files").disabled(store.busy || store.client == nil)
                 if !store.hostTools.isEmpty || store.memoryPreference != nil {
                     Button { choosingTools.toggle() } label: {
-                        Label(store.enabledTools.isEmpty ? "Tools" : "\(store.enabledTools.count)", systemImage: "wrench.and.screwdriver")
-                            .labelStyle(.titleAndIcon)
-                            .foregroundStyle(store.enabledTools.isEmpty ? Color.secondary : Color.accentColor)
+                        HStack(spacing: 4) {
+                            Image(systemName: "wrench.adjustable")
+                            Text(store.enabledTools.isEmpty ? "Tools" : "\(store.enabledTools.count)")
+                                .font(.system(size: 11.5, weight: .semibold)).monospacedDigit()
+                        }.padding(.horizontal, 7)
                     }
+                    .buttonStyle(EmberIconButtonStyle(active: !store.enabledTools.isEmpty))
                     .help("Tools and memory")
                     .popover(isPresented: $choosingTools) { ToolsPopover(store: store) }
                     .disabled(store.busy)
@@ -305,6 +332,7 @@ struct ChatView: View {
                 }
                 if let client = store.client {
                     Button { tuning.toggle() } label: { Image(systemName: "slider.horizontal.3") }
+                        .buttonStyle(EmberIconButtonStyle(active: tuning))
                         .help("Generation settings")
                         .popover(isPresented: $tuning) {
                             InferencePopover(store: store, client: client) {
@@ -318,13 +346,17 @@ struct ChatView: View {
                     store.newChat(privateMode: !store.incognito)
                 } label: {
                     Image(systemName: store.incognito ? "eye.slash.fill" : "eye.slash")
-                        .foregroundStyle(store.incognito ? Color.accentColor : Color.secondary)
-                }.help(store.incognito ? "Exit incognito" : "New incognito chat").disabled(store.busy)
+                }
+                .buttonStyle(EmberIconButtonStyle(active: store.incognito))
+                .help(store.incognito ? "Exit incognito" : "New incognito chat").disabled(store.busy)
                 if store.busy {
-                    Button("Stop", systemImage: "stop.fill") { store.stop() }
+                    Button { store.stop() } label: { Image(systemName: "stop.fill") }
+                        .buttonStyle(EmberIconButtonStyle(active: true))
+                        .help("Stop (⌘.)")
                 } else {
-                    Button("Send", systemImage: "arrow.up", action: store.send)
-                        .buttonStyle(.borderedProminent)
+                    Button(action: store.send) { Image(systemName: "arrow.up") }
+                        .buttonStyle(EmberPrimaryButtonStyle())
+                        .help("Send (⏎)")
                         .keyboardShortcut(.return, modifiers: .command)
                         .disabled(store.client == nil || store.connecting || store.selecting || store.model.isEmpty ||
                                   (store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
@@ -332,16 +364,24 @@ struct ChatView: View {
                 }
             }
         }
-        .padding(12)
-        .background(.background, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary))
-        .frame(maxWidth: 740)
-        .padding(.horizontal, 22).padding(.bottom, 18).padding(.top, 8)
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .emberCard(14, fill: Theme.panel, stroke: composerFocused ? Theme.accent.opacity(0.45) : Theme.lineStrong)
+        .shadow(color: .black.opacity(0.5), radius: 18, y: 6)
+        .frame(maxWidth: 780)
+        .padding(.horizontal, 22).padding(.top, 8)
+        .overlay(alignment: .bottom) {
+            Text(store.incognito ? "Incognito: this chat is not saved to history."
+                 : "Local models can be inaccurate. Verify important information.")
+                .font(.system(size: 10.5)).foregroundStyle(Theme.muted)
+                .offset(y: 17)
+        }
+        .padding(.bottom, 26)
     }
 
     private func modelPickerButton(_ title: String) -> some View {
         Button { choosingModel.toggle() } label: {
             HStack(spacing: 6) {
+                Image(systemName: "cube").foregroundStyle(Theme.accent)
                 if store.preparingModel {
                     ProgressView().controlSize(.mini)
                 } else if let residency = store.activeResidency {
@@ -349,10 +389,14 @@ struct ChatView: View {
                         .fill(residency.placement == "gpu" ? Color.green : residency.placement == "cpu_offload" ? .orange : .secondary)
                         .frame(width: 7, height: 7)
                 }
-                Text(title).lineLimit(1)
-                Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
+                Text(title).lineLimit(1).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.text)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 9)).foregroundStyle(Theme.muted)
             }
+            .padding(.horizontal, 9).frame(height: 28)
+            .emberCard(7, fill: choosingModel ? Theme.raised : Theme.panel)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .help(store.activeResidency?.description ?? store.model)
         .accessibilityLabel("Choose Model")
         .accessibilityValue(store.model)
@@ -436,6 +480,7 @@ private struct ToolsPopover: View {
             }
         }
         .padding(14).frame(width: 340, height: min(CGFloat(120 + store.hostTools.count * 38), 420))
+        .emberPopover()
     }
 }
 
@@ -474,7 +519,9 @@ private struct ChatModelPicker: View {
                         if store.model == model.id { Image(systemName: "checkmark") }
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
-            }.listStyle(.plain)
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
             if !store.model.isEmpty {
                 Divider()
                 HStack {
@@ -498,6 +545,7 @@ private struct ChatModelPicker: View {
                 }
             }
         }.padding(12).frame(width: 410, height: 290)
+        .emberPopover()
     }
 }
 
@@ -510,13 +558,17 @@ private struct ReasoningView: View {
         DisclosureGroup(isExpanded: Binding(get: { expanded ?? streaming }, set: { expanded = $0 })) {
             MessageContentView(text: text)
         } label: {
-            VStack(alignment: .leading) {
-                Text(streaming ? "Thinking…" : "Reasoning")
+            VStack(alignment: .leading, spacing: 3) {
+                Text(streaming ? "Thinking…" : "Reasoning").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(streaming ? Theme.accent : Theme.soft)
                 if !(expanded ?? streaming) {
-                    Text(text).lineLimit(1).font(.caption).foregroundStyle(.secondary)
+                    Text(text).lineLimit(2).font(.system(size: 12)).foregroundStyle(Theme.muted)
                 }
             }
         }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .emberCard(9)
     }
 }
 
@@ -528,9 +580,9 @@ private struct AttachmentView: View {
     @State private var thumbnail: NSImage?
 
     var body: some View {
-        VStack(alignment: .leading) {
+        VStack(alignment: .leading, spacing: 0) {
             if let thumbnail {
-                Image(nsImage: thumbnail).resizable().scaledToFit().frame(maxWidth: 340, maxHeight: 220)
+                Image(nsImage: thumbnail).resizable().scaledToFit().frame(maxWidth: 340, maxHeight: 260)
             }
             Button {
                 Task {
@@ -542,9 +594,14 @@ private struct AttachmentView: View {
                 }
             } label: {
                 Label(name, systemImage: "arrow.down.to.line")
+                    .font(.system(size: 12)).foregroundStyle(Theme.soft).lineLimit(1)
+                    .padding(.horizontal, 10).padding(.vertical, 7)
             }
             .buttonStyle(.borderless)
         }
+        .fixedSize()
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .emberCard(10, fill: Theme.panel)
         .task(id: hash) {
             guard image, let bytes = try? await client.blob(hash) else { return }
             thumbnail = NSImage(data: bytes)

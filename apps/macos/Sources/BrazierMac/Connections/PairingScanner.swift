@@ -23,6 +23,7 @@ struct PairingScanner: View {
             HStack { Spacer(); Button("Cancel Scan") { dismiss() }.keyboardShortcut(.cancelAction) }
         }
         .padding(20).frame(width: 520)
+        .emberModal()
         .task { await camera.start(onCode: onCode) }
         .onDisappear { camera.stop() }
     }

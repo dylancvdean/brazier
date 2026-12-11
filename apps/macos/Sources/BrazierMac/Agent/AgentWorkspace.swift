@@ -119,9 +119,9 @@ private struct AgentWorkspaceContent: View {
     private var detail: some View {
         VStack(spacing: 0) {
             header
-            Divider()
+                .background(Theme.bg.opacity(0.6))
+            Rectangle().fill(Theme.line).frame(height: 1)
             transcript
-            Divider()
             composer
         }
     }
@@ -148,7 +148,9 @@ private struct AgentWorkspaceContent: View {
                     .padding(.vertical, 3).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).disabled(updating)
-                .listRowBackground(selected?.id == session.id ? Color.accentColor.opacity(0.14) : .clear)
+                .foregroundStyle(selected?.id == session.id ? Theme.accent : Theme.text)
+                .listRowBackground(selected?.id == session.id
+                    ? RoundedRectangle(cornerRadius: 6).fill(Theme.accentDark).padding(.horizontal, 6) : nil)
             }
         } header: {
             HStack {
@@ -163,7 +165,11 @@ private struct AgentWorkspaceContent: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label(selected?.title ?? "New Agent Session", systemImage: "cpu")
-                    .font(.headline).lineLimit(1)
+                    .font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                if let run {
+                    EmberTag(text: run.status.replacingOccurrences(of: "-", with: " ").capitalized,
+                             tint: run.live ? Theme.accent : Theme.muted)
+                }
                 Spacer()
                 if let selected {
                     Menu {
@@ -187,7 +193,7 @@ private struct AgentWorkspaceContent: View {
             if let selected {
                 Text([selected.model, selected.runtime_id.capitalized, selected.permission_mode,
                       selected.workspace_path].compactMap { $0 }.joined(separator: "  •  "))
-                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.muted).textSelection(.enabled)
             } else {
                 HStack {
                     Picker("Model", selection: $model) {
@@ -310,14 +316,16 @@ private struct AgentWorkspaceContent: View {
                     .disabled(blocked || updating)
                 }
             }
+            .scrollContentBackground(.hidden)
         }
         .padding(12).frame(width: 370, height: 340)
+        .emberPopover()
     }
 
     private var transcript: some View {
         ScrollViewReader { scroll in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 18) {
                     if messages.isEmpty && run == nil {
                         ContentUnavailableView("What should the agent work on?", systemImage: "sparkles",
                                                description: Text("Choose a model and enter a task. The agent runs on \(store.profile.name)."))
@@ -344,7 +352,9 @@ private struct AgentWorkspaceContent: View {
                     if let error = run?.error { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red) }
                     Color.clear.frame(height: 1).id("bottom")
                 }
-                .padding(16)
+                .frame(maxWidth: 820)
+                .padding(.horizontal, 24).padding(.vertical, 20)
+                .frame(maxWidth: .infinity)
             }
             .onChange(of: messages.count) { scroll.scrollTo("bottom", anchor: .bottom) }
             .onChange(of: activeActivity?.cursor) {
@@ -358,19 +368,20 @@ private struct AgentWorkspaceContent: View {
         let payload = message.payload
         let content = payload["text"]?.text ?? payload["content"]?.text ?? payload["output"]?.text ?? ""
         if !content.isEmpty || payload["reasoning"]?.string != nil {
-            VStack(alignment: .leading, spacing: 6) {
-                Label(message.role == "user" ? "You" : message.role.capitalized,
-                      systemImage: message.role == "user" ? "person.crop.circle" : "cpu")
-                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                if let reasoning = payload["reasoning"]?.string, !reasoning.isEmpty {
-                    DisclosureGroup("Reasoning") { Text(reasoning).textSelection(.enabled) }
+            HStack(alignment: .top, spacing: 12) {
+                ChatAvatar(user: message.role == "user", symbol: "cpu")
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(message.role == "user" ? "You" : message.role == "assistant" ? "Agent" : message.role.capitalized)
+                        .font(.system(size: 13, weight: .semibold)).frame(minHeight: 26)
+                    if let reasoning = payload["reasoning"]?.string, !reasoning.isEmpty {
+                        DisclosureGroup("Reasoning") { Text(reasoning).foregroundStyle(Theme.soft).textSelection(.enabled) }
+                            .font(.system(size: 12)).padding(.horizontal, 10).padding(.vertical, 7).emberCard(9)
+                    }
+                    if message.role == "assistant" { MessageContentView(text: content) }
+                    else { Text(content).font(.system(size: 14)).textSelection(.enabled) }
                 }
-                if message.role == "assistant" { MessageContentView(text: content) }
-                else { Text(content).textSelection(.enabled) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
-            .background(.quaternary.opacity(message.role == "user" ? 0.6 : 0.25), in: RoundedRectangle(cornerRadius: 8))
         }
     }
 
@@ -380,7 +391,7 @@ private struct AgentWorkspaceContent: View {
             Label(progress, systemImage: "hourglass").font(.caption).foregroundStyle(.secondary)
         }
         if !state.tools.isEmpty {
-            DisclosureGroup("Run Activity · \(state.tools.count) events") {
+            DisclosureGroup {
                 ForEach(state.tools, id: \.sequence) { event in
                     VStack(alignment: .leading, spacing: 3) {
                         Text([event.payload["tool"]?.string, event.type].compactMap { $0 }
@@ -391,10 +402,15 @@ private struct AgentWorkspaceContent: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 2)
                 }
+            } label: {
+                Label("Run activity · \(state.tools.count) events", systemImage: "wrench.adjustable")
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.soft)
             }
+            .padding(.horizontal, 10).padding(.vertical, 7).emberCard(9)
         }
         if !state.reasoning.isEmpty {
-            DisclosureGroup("Reasoning") { Text(state.reasoning).textSelection(.enabled) }
+            DisclosureGroup("Reasoning") { Text(state.reasoning).foregroundStyle(Theme.soft).textSelection(.enabled) }
+                .font(.system(size: 12)).padding(.horizontal, 10).padding(.vertical, 7).emberCard(9)
         }
         if !state.text.isEmpty { MessageContentView(text: state.text) }
         if let approval = state.approval, state.outcome == nil {
@@ -403,8 +419,8 @@ private struct AgentWorkspaceContent: View {
     }
 
     private func approvalCard(_ approval: RunApproval, run key: AgentRunKey) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Label("Approval Required", systemImage: "exclamationmark.shield").font(.headline)
+        EmberNotice {
+            Label("Approval Required", systemImage: "exclamationmark.shield").font(.headline).foregroundStyle(.orange)
             Text(approval.summary).textSelection(.enabled)
             Text(executionHostLabel(approval.location)).font(.caption).textSelection(.enabled)
             if let environment = approval.details["environment"]?.string,
@@ -424,10 +440,9 @@ private struct AgentWorkspaceContent: View {
                     Button("Allow for Session") { decide(key, approval: approval, approve: true, forSession: true) }
                 }
                 Button("Allow Once") { decide(key, approval: approval, approve: true) }
+                    .buttonStyle(EmberPrimaryButtonStyle())
             }.disabled(approvalInFlight || !blocked)
         }
-        .padding(12)
-        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
     }
 
     private var composer: some View {
@@ -444,16 +459,21 @@ private struct AgentWorkspaceContent: View {
             }
             HStack(alignment: .bottom) {
                 TextField("Describe a task…", text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain).font(.system(size: 14))
                     .lineLimit(2...7)
                 Button { chooseImages = true } label: { Image(systemName: "paperclip") }
+                    .buttonStyle(EmberIconButtonStyle())
                     .help("Attach an image").disabled(updating || blocked)
-                Button("Run", systemImage: "arrow.up.circle") { perform(send) }
-                    .buttonStyle(.borderedProminent)
+                Button { perform(send) } label: { Label("Run", systemImage: "arrow.up") }
+                    .buttonStyle(EmberPrimaryButtonStyle())
                     .keyboardShortcut(.return, modifiers: [.command])
                     .disabled(blocked || updating || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                               (selected == nil && effectiveModel.isEmpty))
             }
-        }.padding(12)
+        }
+        .emberComposer()
+        .frame(maxWidth: 820)
+        .padding(.horizontal, 22).padding(.top, 6).padding(.bottom, 16)
     }
 
     private func refreshSessions() async {

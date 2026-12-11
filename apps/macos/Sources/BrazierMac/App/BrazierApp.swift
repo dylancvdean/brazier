@@ -16,6 +16,11 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // The ember palette is designed for true black; sheets and popovers follow.
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -80,6 +85,9 @@ struct BrazierApp: App {
             WorkspaceRoot(store: delegate.store, showingPalette: $showingPalette, showingWelcome: $showingWelcome,
                           showingConnections: $showingConnections, showingDownloads: $showingDownloads)
                 .frame(minWidth: 820, minHeight: 560)
+                .preferredColorScheme(.dark)
+                .tint(Theme.accent)
+                .groupBoxStyle(EmberGroupBoxStyle())
                 .background(WorkspaceWindowReader(workspace: delegate.workspaceWindow))
                 .onAppear {
                     UpdaterHolder.updater = updater?.updater

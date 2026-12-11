@@ -120,6 +120,7 @@ struct InferencePopover: View {
             }
         }
         .padding(14).frame(width: 360)
+        .emberPopover()
         .task {
             do {
                 settings = try await client.runtimeSettings()
@@ -138,7 +139,7 @@ struct InferencePopover: View {
             }
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+            .emberCard(8, fill: Theme.raised)
         } else if let residency = store.activeResidency {
             let summary = residency.summary
             VStack(alignment: .leading, spacing: 5) {
@@ -149,7 +150,7 @@ struct InferencePopover: View {
                 if let weights = summary.weightsFraction, let kv = summary.kvFraction {
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
-                            Capsule().fill(.quaternary)
+                            Capsule().fill(Theme.raised)
                             HStack(spacing: 0) {
                                 Rectangle().fill(Color.accentColor).frame(width: geo.size.width * weights)
                                 Rectangle().fill(Color.accentColor.opacity(0.45)).frame(width: geo.size.width * kv)
@@ -165,7 +166,7 @@ struct InferencePopover: View {
             }
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+            .emberCard(8, fill: Theme.raised)
         }
     }
 

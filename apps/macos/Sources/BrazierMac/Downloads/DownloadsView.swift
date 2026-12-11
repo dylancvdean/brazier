@@ -36,7 +36,7 @@ struct DownloadsView: View {
                 }
                 .frame(minHeight: 100, maxHeight: 300)
             }
-            Divider()
+            Rectangle().fill(Theme.line).frame(height: 1)
             Text("Download a GGUF model from Hugging Face").font(.headline)
             TextField("Repository (owner/name)", text: $repository)
             TextField("GGUF filename", text: $filename)
@@ -58,13 +58,14 @@ struct DownloadsView: View {
                         } catch { issue = error.localizedDescription }
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(EmberPrimaryButtonStyle())
                 .disabled(queueing || store.client == nil || repository.isEmpty || !filename.lowercased().hasSuffix(".gguf"))
             }
             if let issue { Label(issue, systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
         }
         .padding(20)
         .frame(width: 475)
+        .emberModal()
         .task { await store.refreshDownloads() }
     }
 
@@ -127,7 +128,7 @@ struct DownloadsView: View {
                 }
             }
         }
-        .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+        .padding(10).emberCard(10)
     }
 
     private func action(_ title: String, _ action: BrazierClient.DownloadAction, _ job: DownloadJob) -> some View {

@@ -89,7 +89,7 @@ struct SupportSection: View {
                 Section { ActivityFooter(activity: activity) }
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
     }
 
     private func downloadBundle() {

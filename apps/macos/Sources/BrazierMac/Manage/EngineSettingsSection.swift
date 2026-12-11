@@ -82,7 +82,7 @@ struct EngineSettingsSection: View {
                 ActivityFooter(activity: activity)
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task {
             activity {
                 async let system = try? client.hardware()

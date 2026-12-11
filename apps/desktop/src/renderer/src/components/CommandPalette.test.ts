@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  MANAGE_PALETTE_ENTRIES,
   filterAndRankPaletteItems,
   scorePaletteItem,
   type CommandPaletteItem
@@ -15,6 +16,22 @@ describe('CommandPalette search and ranking', () => {
     ]
     expect(filterAndRankPaletteItems(items, 'kv cache').map((entry) => entry.id)).toEqual(['settings'])
   })
+
+  it.each(['appearance', 'accent', 'color', 'theme', 'ember'])(
+    'finds accent appearance settings with the %s keyword',
+    (query) => {
+      const entry = MANAGE_PALETTE_ENTRIES.find((item) => item.section === 'customization')!
+      const item: CommandPaletteItem = {
+        id: `manage:${entry.section}`,
+        category: 'manage',
+        title: entry.title,
+        subtitle: entry.subtitle,
+        keywords: entry.keywords,
+        onSelect: noop
+      }
+      expect(scorePaletteItem(item, query)).toBeGreaterThan(0)
+    }
+  )
 
   it('prefers exact and prefix title matches over distant substring or fuzzy matches', () => {
     const items: CommandPaletteItem[] = [

@@ -2,8 +2,11 @@ import '@fontsource-variable/inter'
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { App } from './App'
+import { applyAccentPreset, readAccentPreset } from './appearance'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import './styles.css'
+
+applyAccentPreset(readAccentPreset())
 
 if (window.brazier.platform === 'darwin') {
   document.documentElement.classList.add('platform-darwin')

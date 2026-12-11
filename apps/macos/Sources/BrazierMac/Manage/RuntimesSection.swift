@@ -94,7 +94,7 @@ struct RuntimesSection: View {
                 ActivityFooter(activity: activity)
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task { activity { try await reload() } }
         .onDisappear { buildTask?.cancel() }
         .confirmationDialog("Delete \(deleting?.label ?? "runtime")?", isPresented: Binding(

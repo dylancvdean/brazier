@@ -39,7 +39,7 @@ struct WorkspaceModesSection: View {
             }
             Section { ActivityFooter(activity: activity) }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task {
             activity {
                 async let library = try? client.libraryModels()
@@ -125,7 +125,7 @@ struct WebSearchSection: View {
                 ActivityFooter(activity: activity)
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task { activity { apply(try await client.runtimeSettings()) } }
     }
 

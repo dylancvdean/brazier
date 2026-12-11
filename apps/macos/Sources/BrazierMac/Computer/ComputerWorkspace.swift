@@ -95,12 +95,12 @@ private struct ComputerWorkspaceContent: View {
     private var detail: some View {
         VStack(spacing: 0) {
             header
-            Divider()
-            if activeTarget == .desktop && !desktopReady { permissionBanner }
+                .background(Theme.bg.opacity(0.6))
+            Rectangle().fill(Theme.line).frame(height: 1)
+            if activeTarget == .desktop && !desktopReady { permissionBanner.padding([.horizontal, .top], 14) }
             viewport
-            Divider()
+                .padding(.horizontal, 14).padding(.top, 12)
             history
-            Divider()
             composer
         }
     }
@@ -123,7 +123,9 @@ private struct ComputerWorkspaceContent: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 3).contentShape(Rectangle())
                 }.buttonStyle(.plain).disabled(busy)
-                    .listRowBackground(selected?.id == session.id ? Color.accentColor.opacity(0.14) : .clear)
+                    .foregroundStyle(selected?.id == session.id ? Theme.accent : Theme.text)
+                    .listRowBackground(selected?.id == session.id
+                        ? RoundedRectangle(cornerRadius: 6).fill(Theme.accentDark).padding(.horizontal, 6) : nil)
             }
         } header: {
             HStack {
@@ -138,7 +140,8 @@ private struct ComputerWorkspaceContent: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label(selected?.title ?? "New Computer Session", systemImage: "desktopcomputer")
-                    .font(.headline).lineLimit(1)
+                    .font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                if busy { EmberTag(text: "Running", tint: Theme.accent) }
                 Spacer()
                 if busy || pause != nil { Button("Stop", role: .destructive) { stop() } }
                 if selected != nil {
@@ -160,7 +163,7 @@ private struct ComputerWorkspaceContent: View {
                     }
                 } else {
                     Text([effectiveModel, activeTarget == .browser ? "Browser" : "Desktop", store.profile.name]
-                        .joined(separator: "  •  ")).font(.caption).foregroundStyle(.secondary)
+                        .joined(separator: "  •  ")).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.muted)
                 }
                 Spacer()
                 if activeTarget == .desktop, client.hasLocalControl {
@@ -172,8 +175,8 @@ private struct ComputerWorkspaceContent: View {
     }
 
     private var permissionBanner: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Label("Desktop permissions", systemImage: "lock.shield").font(.headline)
+        EmberNotice {
+            Label("Desktop permissions", systemImage: "lock.shield").font(.headline).foregroundStyle(.orange)
             if client.hasLocalControl {
                 Text("Screen Recording: \(permissions?.screen_capture ?? "checking")  ·  Accessibility: \(permissions?.input_injection ?? "checking")")
                     .font(.caption)
@@ -192,19 +195,21 @@ private struct ComputerWorkspaceContent: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-        .background(Color.orange.opacity(0.13))
     }
 
     private var viewport: some View {
         VStack(spacing: 5) {
             if activeTarget == .browser, selected != nil {
-                HStack {
-                    Image(systemName: "globe").foregroundStyle(.secondary)
-                    TextField("https://", text: $browserAddress).onSubmit(navigate)
-                    Button("Go", action: navigate)
+                HStack(spacing: 8) {
+                    Image(systemName: "globe").foregroundStyle(Theme.muted)
+                    TextField("https://", text: $browserAddress).textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced)).onSubmit(navigate)
+                    Button(action: navigate) { Image(systemName: "arrow.right") }
+                        .buttonStyle(EmberIconButtonStyle(size: 22))
                 }
-                .disabled(!canInteractWithBrowser).padding(.horizontal, 12).padding(.top, 6)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Theme.raised)
+                .disabled(!canInteractWithBrowser)
             }
             if let preview {
                 GeometryReader { proxy in
@@ -224,7 +229,10 @@ private struct ComputerWorkspaceContent: View {
                 }
             } else {
                 VStack(spacing: 7) {
-                    Image(systemName: activeTarget == .browser ? "globe" : "desktopcomputer").font(.system(size: 30))
+                    Image(systemName: activeTarget == .browser ? "globe" : "desktopcomputer")
+                        .font(.system(size: 22)).foregroundStyle(Theme.accent)
+                        .frame(width: 50, height: 50)
+                        .emberCard(12, fill: Theme.accentDark, stroke: Theme.accent.opacity(0.3))
                     Text(activeTarget == .browser ? "Isolated browser on \(store.profile.name)" : "Desktop on \(store.profile.name)")
                         .font(.headline)
                     Text(selected == nil ? "Send a request to start a session." : "Waiting for a screenshot.")
@@ -233,7 +241,9 @@ private struct ComputerWorkspaceContent: View {
             }
         }
         .frame(minHeight: 155, idealHeight: 240, maxHeight: 330)
-        .background(.quaternary.opacity(0.32))
+        .background(Theme.panel)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.line))
     }
 
     private var history: some View {
@@ -242,8 +252,12 @@ private struct ComputerWorkspaceContent: View {
                 LazyVStack(alignment: .leading, spacing: 8) {
                     ForEach(steps) { step in
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(step.role == "user" ? "You" : (step.action?["type"]?.string ?? step.role).capitalized)
-                                .font(.caption.bold()).foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                Circle().fill(step.role == "user" ? Theme.soft : Theme.accent).frame(width: 5, height: 5)
+                                Text(step.role == "user" ? "You" : (step.action?["type"]?.string ?? step.role).capitalized)
+                                    .font(.system(size: 11, weight: .semibold, design: step.role == "user" ? .default : .monospaced))
+                                    .foregroundStyle(step.role == "user" ? Theme.text : Theme.accent)
+                            }
                             if let text = step.result?.message ?? (step.content.isEmpty ? nil : step.content) {
                                 Text(text).textSelection(.enabled)
                             }
@@ -256,7 +270,7 @@ private struct ComputerWorkspaceContent: View {
                         DisclosureGroup("Model activity") { Text(thinking).textSelection(.enabled) }
                     }
                     Color.clear.frame(height: 1).id("bottom")
-                }.padding(12)
+                }.padding(.horizontal, 18).padding(.vertical, 12)
             }.onChange(of: steps.count) { scroll.scrollTo("bottom", anchor: .bottom) }
         }.frame(minHeight: 90)
     }
@@ -271,12 +285,15 @@ private struct ComputerWorkspaceContent: View {
                 approvalCard(pending, action: action)
             }
             HStack {
-                TextField("What should the computer do?", text: $draft, axis: .vertical).lineLimit(2...5)
-                Button("Run", systemImage: "arrow.up.circle") { send() }
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: [.command])
+                TextField("What should the computer do?", text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain).font(.system(size: 14)).lineLimit(2...5)
+                Button { send() } label: { Label("Run", systemImage: "arrow.up") }
+                    .buttonStyle(EmberPrimaryButtonStyle()).keyboardShortcut(.return, modifiers: [.command])
                     .disabled(!canSend)
             }
-        }.padding(12)
+        }
+        .emberComposer()
+        .padding(.horizontal, 14).padding(.top, 4).padding(.bottom, 14)
     }
 
     private var canSend: Bool {
@@ -286,8 +303,8 @@ private struct ComputerWorkspaceContent: View {
     }
 
     private func approvalCard(_ pending: ComputerResult, action: JSONValue?) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Label("Approval Required", systemImage: "exclamationmark.shield").font(.headline)
+        EmberNotice {
+            Label("Approval Required", systemImage: "exclamationmark.shield").font(.headline).foregroundStyle(.orange)
             Text(pending.message ?? "The model requested a computer action.")
             if let action, let data = try? JSONEncoder().encode(action) {
                 Text(String(decoding: data, as: UTF8.self)).font(.caption.monospaced()).textSelection(.enabled)
@@ -299,10 +316,10 @@ private struct ComputerWorkspaceContent: View {
                 Button("Deny") { decide(pending, approve: false) }
                 Spacer()
                 Button("Allow Once") { decide(pending, approve: true) }
+                    .buttonStyle(EmberPrimaryButtonStyle())
                     .disabled(activeTarget == .desktop && !desktopReady)
             }.disabled(busy || pending.execution_location == nil)
         }
-        .padding(10).background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func reload() async {

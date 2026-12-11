@@ -34,7 +34,7 @@ struct RecommendedSection: View {
                 ActivityFooter(activity: activity)
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task { load() }
     }
 

@@ -15,6 +15,9 @@ final class WorkspaceWindow: NSObject, NSWindowDelegate {
         self.window = window
         originalDelegate = window.delegate
         window.delegate = self
+        window.titlebarAppearsTransparent = true
+        window.backgroundColor = .black
+        window.titleVisibility = .hidden
     }
 
     func show() {

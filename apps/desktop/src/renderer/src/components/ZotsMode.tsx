@@ -208,8 +208,8 @@ export function ZotsSidebar({ controls }: SidebarProps): React.JSX.Element {
                           fontWeight: 600,
                           padding: '1px 6px',
                           borderRadius: 999,
-                          background: 'var(--accent, #d97706)',
-                          color: '#fff'
+                          background: 'var(--accent)',
+                          color: 'var(--on-accent)'
                         }}
                       >
                         {unread}
@@ -865,7 +865,7 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
             alignItems: 'center',
             gap: 10,
             fontSize: 12,
-            background: 'var(--accent-soft, rgba(217,119,6,0.1))',
+            background: 'color-mix(in srgb, var(--accent) 10%, transparent)',
             borderBottom: '1px solid var(--border, rgba(127,127,127,0.2))',
             flexShrink: 0
           }}
@@ -1046,18 +1046,18 @@ export function ZotsMode(props: ModeProps): React.JSX.Element {
                           fontSize: 14,
                           lineHeight: 1.5,
                           background: isUser
-                            ? 'var(--accent-soft, rgba(217,119,6,0.18))'
+                            ? 'color-mix(in srgb, var(--accent) 18%, transparent)'
                             : isPendingInput
                               ? 'rgba(245,158,11,0.1)'
                               : isProactive
-                                ? 'var(--accent-soft, rgba(217,119,6,0.09))'
+                                ? 'color-mix(in srgb, var(--accent) 9%, transparent)'
                                 : 'var(--bg-subtle, rgba(127,127,127,0.1))',
                           border: isPendingInput
                             ? '1px solid var(--warn, #f59e0b)'
                             : isResolvedInput
                               ? '1px solid var(--border, rgba(127,127,127,0.25))'
                               : isProactive
-                                ? '1px solid var(--accent, rgba(217,119,6,0.4))'
+                                ? '1px solid var(--accent)'
                                 : '1px solid transparent'
                         }}
                       >

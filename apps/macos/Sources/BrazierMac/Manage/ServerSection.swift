@@ -50,7 +50,7 @@ struct ServerSection: View {
                 }
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .onChange(of: settings.localhostOnly) { _, local in
             if local { settings.allowInsecureRemote = false } else { settings.apiKeyEnabled = true }
         }

@@ -86,7 +86,7 @@ struct ChatMemorySection: View {
                 Section { ActivityFooter(activity: activity) }
             }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task { await load() }
         .onChange(of: store.memoriesRevision) {
             Task { try? await reload() }

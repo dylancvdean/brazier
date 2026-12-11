@@ -13,17 +13,23 @@ struct VoiceView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("Voice").font(.largeTitle.bold())
-                    Text("Talk to PersonaPlex and optionally send recognized speech to a background model.")
-                        .foregroundStyle(.secondary)
+                    SectionHeader(title: "Voice",
+                                  summary: "Talk to PersonaPlex and optionally send recognized speech to a background model.")
                     status
+                        .padding(14)
+                        .emberCard(12, stroke: voice.live ? Theme.accent.opacity(0.4) : Theme.line)
                     if let error = voice.error {
                         Label(error, systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.red).textSelection(.enabled)
                     }
-                    DisclosureGroup("Session Configuration", isExpanded: $configuring) {
+                    DisclosureGroup(isExpanded: $configuring) {
                         settings
+                    } label: {
+                        Label("Session configuration", systemImage: "slider.horizontal.3")
+                            .font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.soft)
                     }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .emberCard(10)
                     if voice.live || voice.starting {
                         meters
                     }
@@ -58,25 +64,31 @@ struct VoiceView: View {
 
     private var status: some View {
         HStack(spacing: 10) {
+            Image(systemName: voice.live ? "waveform" : "mic")
+                .font(.system(size: 16, weight: .semibold)).foregroundStyle(Theme.accent)
+                .symbolEffect(.variableColor.iterative, isActive: voice.live)
+                .frame(width: 40, height: 40)
+                .emberCard(10, fill: Theme.accentDark, stroke: Theme.accent.opacity(0.3))
             if voice.live || voice.starting {
                 Button(voice.starting ? "Cancel Start" : "End Session", systemImage: "phone.down.fill") {
                     Task { await voice.stop(client) }
                 }
+                .buttonStyle(EmberPrimaryButtonStyle())
                 Button(voice.muted ? "Unmute Microphone" : "Mute Microphone",
                        systemImage: voice.muted ? "mic.slash.fill" : "mic.fill") {
                     voice.mute(client, store: store)
-                }.disabled(!voice.live)
+                }.labelStyle(.iconOnly).buttonStyle(EmberIconButtonStyle(active: voice.muted)).disabled(!voice.live)
                 Button(voice.audioEnabled ? "Stop Audio" : "Resume Audio",
                        systemImage: voice.audioEnabled ? "speaker.slash" : "speaker.wave.2") {
                     if voice.audioEnabled { voice.stopAudio() } else { voice.audioEnabled = true }
-                }.disabled(!voice.live)
+                }.labelStyle(.iconOnly).buttonStyle(EmberIconButtonStyle(active: !voice.audioEnabled)).disabled(!voice.live)
             } else {
                 Button("Start Voice", systemImage: "mic.fill") { Task { await voice.start(client, store: store) } }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(EmberPrimaryButtonStyle())
                     .disabled(voice.realtimeAvailable && voice.destination != .local && !voice.batchAvailable && !voice.streamingAvailable)
             }
             if voice.starting { ProgressView().controlSize(.small) }
-            if !voice.status.isEmpty { Text(voice.status).foregroundStyle(.secondary) }
+            if !voice.status.isEmpty { Text(voice.status).font(.system(size: 12)).foregroundStyle(Theme.muted) }
             Spacer()
         }
     }
@@ -165,6 +177,7 @@ struct VoiceView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
+        .tint(Theme.accent)
     }
 
     private var sharedConversation: some View {
@@ -174,10 +187,14 @@ struct VoiceView: View {
                     Text("Routed turns appear here and in the shared conversation.").foregroundStyle(.secondary)
                 }
                 ForEach(store.path.filter { ["user", "assistant"].contains($0.role) }) { message in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(message.role == "user" ? "You" : message.source == "assistant_agent" ? "Agent" : "Chat")
-                            .font(.caption.bold()).foregroundStyle(.secondary)
-                        Text(message.content.text).textSelection(.enabled)
+                    HStack(alignment: .top, spacing: 10) {
+                        ChatAvatar(user: message.role == "user",
+                                   symbol: message.source == "assistant_agent" ? "cpu" : "flame")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(message.role == "user" ? "You" : message.source == "assistant_agent" ? "Agent" : "Brazier")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(message.content.text).textSelection(.enabled)
+                        }
                     }
                 }
                 if store.busy {

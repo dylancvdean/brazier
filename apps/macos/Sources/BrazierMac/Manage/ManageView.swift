@@ -54,6 +54,8 @@ enum ManageSection: String, CaseIterable, Identifiable {
 
 struct ManageView: View {
     let store: AppStore
+    /// When the workspace sidebar already lists the sections, show only the detail.
+    var embeddedInSidebar = false
     @AppStorage("manageSection") private var section: ManageSection = .library
 
     var body: some View {
@@ -61,12 +63,16 @@ struct ManageView: View {
             let compact = geometry.size.width < 780
             let layout = compact ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
             layout {
-                if compact { sectionPicker } else { sidebar }
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor))
-                    .frame(width: compact ? nil : 1, height: compact ? 1 : nil)
+                if !embeddedInSidebar {
+                    if compact { sectionPicker } else { sidebar }
+                    Rectangle()
+                        .fill(Theme.line)
+                        .frame(width: compact ? nil : 1, height: compact ? 1 : nil)
+                }
                 Group {
-                    if let client = store.client {
+                    if section == .customization {
+                        CustomizationSection(updater: UpdaterHolder.updater)
+                    } else if let client = store.client {
                         detail(client).id("\(store.profile.id)-\(section.rawValue)")
                     } else {
                         ContentUnavailableView("Not Connected", systemImage: "bolt.horizontal.circle",
@@ -82,11 +88,18 @@ struct ManageView: View {
         List(selection: Binding(get: { section }, set: { if let next = $0 { section = next } })) {
             ForEach(ManageSection.groups, id: \.0) { title, sections in
                 Section(title) {
-                    ForEach(sections) { item in Label(item.rawValue, systemImage: item.icon).tag(item) }
+                    ForEach(sections) { item in
+                        Label(item.rawValue, systemImage: item.icon).tag(item)
+                            .foregroundStyle(section == item ? Theme.accent : Theme.text)
+                            .listRowBackground(section == item
+                                ? RoundedRectangle(cornerRadius: 6).fill(Theme.accentDark).padding(.horizontal, 6) : nil)
+                    }
                 }
             }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
+        .background(Theme.sidebar)
         .frame(width: 210)
     }
 
@@ -173,11 +186,29 @@ struct SectionHeader: View {
     let title: String
     let summary: String
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.title2.bold())
-            Text(summary).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.system(size: 18, weight: .semibold)).foregroundStyle(Theme.text)
+            Text(summary).font(.system(size: 12)).foregroundStyle(Theme.muted)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Manage's section list, shown in the workspace sidebar instead of a second column.
+struct ManageSidebarSections: View {
+    @AppStorage("manageSection") private var section: ManageSection = .library
+
+    var body: some View {
+        ForEach(ManageSection.groups, id: \.0) { title, sections in
+            Section(title) {
+                ForEach(sections) { item in
+                    Label(item.rawValue, systemImage: item.icon).tag("manage:\(item.rawValue)")
+                        .foregroundStyle(section == item ? Theme.accent : Theme.text)
+                        .listRowBackground(section == item
+                            ? RoundedRectangle(cornerRadius: 6).fill(Theme.accentDark).padding(.horizontal, 6) : nil)
+                }
+            }
+        }
     }
 }
 
@@ -198,7 +229,8 @@ struct WarningBox: View {
         Label { Text(text) } icon: { Image(systemName: "exclamationmark.shield").foregroundStyle(.orange) }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.orange.opacity(0.25)))
     }
 }
 

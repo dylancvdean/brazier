@@ -81,7 +81,7 @@ struct DiscoverSection: View {
             Section("Download Queue") { DownloadQueue(store: store) }
             Section { ActivityFooter(activity: activity) }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task {
             activity {
                 try await loadAccount()
@@ -413,5 +413,6 @@ private struct BundleConsentSheet: View {
         }
         .padding(20)
         .frame(width: 440)
+        .emberModal()
     }
 }

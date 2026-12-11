@@ -37,18 +37,22 @@ struct WelcomeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(systemName: "flame.fill").font(.largeTitle).foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading) {
-                    Text("Step \(stage.rawValue + 1) of 4").font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                Image(systemName: "flame.fill")
+                    .font(.system(size: 20, weight: .semibold)).foregroundStyle(Theme.accent)
+                    .frame(width: 46, height: 46)
+                    .emberCard(12, fill: Theme.accentDark, stroke: Theme.accent.opacity(0.3))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Step \(stage.rawValue + 1) of 4")
+                        .font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Theme.muted)
                     Text(["Welcome to Brazier", "Connect Hugging Face", "Check this machine", "Recommended for this machine"][stage.rawValue])
-                        .font(.largeTitle.bold())
+                        .font(.system(size: 24, weight: .semibold)).foregroundStyle(Theme.text)
                 }
             }
             Text(["What do you want to use it for? You can change this later.",
                   "Optional. A free token unlocks license-gated models, including the voice model and the best image models.",
                   "Only the tools your choices need.", "Downloads run in the background."][stage.rawValue])
-                .foregroundStyle(.secondary)
+                .font(.system(size: 12.5)).foregroundStyle(Theme.muted)
             Group {
                 switch stage {
                 case .features: features
@@ -59,11 +63,12 @@ struct WelcomeView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             ActivityFooter(activity: activity)
-            Divider()
+            Rectangle().fill(Theme.line).frame(height: 1)
             footer
         }
-        .padding(26)
+        .padding(24)
         .frame(width: 640, height: 500)
+        .emberModal()
         .interactiveDismissDisabled(activity.running != nil)
         .task {
             guard let client = store.client else { return }
@@ -93,18 +98,20 @@ struct WelcomeView: View {
     private func choice(_ title: String, _ blurb: String, on: Bool, toggle: @escaping () -> Void) -> some View {
         Button(action: toggle) {
             HStack(spacing: 12) {
-                Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.title3)
-                    .foregroundStyle(on ? Color.accentColor : .secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.headline)
-                    Text(blurb).foregroundStyle(.secondary)
+                Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(on ? Theme.accent : Theme.muted)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                    Text(blurb).font(.system(size: 12)).foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
             }
-            .padding(10)
+            .padding(11)
             .contentShape(Rectangle())
-            .background(on ? Color.accentColor.opacity(0.1) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(on ? Color.accentColor.opacity(0.5) : Color.secondary.opacity(0.2)))
+            .emberCard(9, fill: on ? Theme.accentDark : Theme.panel,
+                       stroke: on ? Theme.accent.opacity(0.45) : Theme.line)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(on ? .isSelected : [])
@@ -130,7 +137,7 @@ struct WelcomeView: View {
             if tokenSource == "environment" { Label("Using HF_TOKEN from your environment", systemImage: "checkmark.circle").foregroundStyle(.green) }
             Text("You can change this later in Manage → Download Models.").font(.caption).foregroundStyle(.secondary)
         }
-        .formStyle(.grouped)
+        .emberForm()
     }
 
     private var checklist: some View {
@@ -171,7 +178,7 @@ struct WelcomeView: View {
             }
             if let setupOutput { Section { Text(setupOutput).font(.caption.monospaced()).textSelection(.enabled) } }
         }
-        .formStyle(.grouped)
+        .emberForm()
         .task { check() }
     }
 
@@ -186,7 +193,7 @@ struct WelcomeView: View {
                 }
                 Text("Find more in Manage → Recommended.").font(.caption).foregroundStyle(.secondary)
             }
-            .formStyle(.grouped)
+            .emberForm()
         } else if activity.running != nil {
             ProgressView("Finding models that fit…").frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -211,10 +218,10 @@ struct WelcomeView: View {
             case .features:
                 Button("Continue") { stage = .token }
                     .disabled(wanted.isEmpty || store.client == nil)
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .buttonStyle(EmberPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
             case .token:
                 Button(tokenSource == "none" ? "Skip for Now" : "Continue") { stage = .checklist }
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .buttonStyle(EmberPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
             case .checklist:
                 if toolchain?.canInstallPrerequisites == true {
                     Button("Set Up for Me") {
@@ -228,11 +235,11 @@ struct WelcomeView: View {
                 }
                 Button("Open Runtimes") { openManage(.runtimes) }
                 Button("Choose Models") { stage = .models; if recommendations == nil { loadRecommendations() } }
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .buttonStyle(EmberPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
             case .models:
                 if !store.downloads.isEmpty { Button("View Activity…") { complete(showActivity: true) } }
                 Button("Start Using Brazier") { complete() }
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .buttonStyle(EmberPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
             }
         }
         .disabled(activity.running != nil)
