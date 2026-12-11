@@ -72,6 +72,66 @@ extension View {
             .preferredColorScheme(.dark)
             .tint(Theme.accent)
     }
+
+    /// A single outline for a control group, shared by the mode selector and
+    /// toolbar actions. The toolbar's own shared background is hidden below.
+    @ViewBuilder func emberControlGroup() -> some View {
+        if #available(macOS 26.0, *) {
+            glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        } else {
+            emberCard(8, fill: Theme.bg)
+        }
+    }
+}
+
+extension ToolbarContent {
+    @ToolbarContentBuilder func emberToolbarItemBackground() -> some ToolbarContent {
+        if #available(macOS 26.0, *) {
+            sharedBackgroundVisibility(.hidden)
+        } else {
+            self
+        }
+    }
+}
+
+/// Toolbar actions sit inside one glass group, so individual icons need no
+/// second card or stroke. Their hit targets match the segmented control height.
+struct EmberToolbarIconButtonStyle: ButtonStyle {
+    var active = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(active ? Theme.accent : Theme.soft)
+            .frame(width: 28, height: 28)
+            .background(active ? Theme.accentDark.opacity(0.65) : configuration.isPressed ? Theme.hover : .clear,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(Rectangle())
+    }
+}
+
+/// The backdrop owns outside clicks; content stays interactive above it.
+struct DismissibleCommandOverlay<Content: View>: View {
+    @Binding var isPresented: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ZStack {
+            Button { isPresented = false } label: {
+                Color.black.opacity(0.38)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss command palette")
+            content()
+                .contentShape(Rectangle())
+                .onTapGesture {} // Empty space inside the palette isn't its backdrop.
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
+        .onExitCommand { isPresented = false }
+    }
 }
 
 /// Square, bordered icon button like the Electron toolbar's.
@@ -205,7 +265,7 @@ struct EmberSegmentedControl<Value: Hashable & Sendable>: View {
                 }
             }
             .padding(2)
-            .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .emberControlGroup()
         }
         .animation(.snappy(duration: 0.18), value: selection)
     }
@@ -228,7 +288,7 @@ struct EmberSegmentedControl<Value: Hashable & Sendable>: View {
             }
         }
         .padding(2)
-        .emberCard(8, fill: Theme.bg)
+        .emberControlGroup()
         .animation(.snappy(duration: 0.18), value: selection)
     }
 
@@ -241,8 +301,8 @@ struct EmberSegmentedControl<Value: Hashable & Sendable>: View {
         }
         .font(.system(size: 12.5, weight: selection == item.value ? .semibold : .regular))
         .foregroundStyle(selection == item.value ? Theme.accent : Theme.soft)
-        .padding(.horizontal, 10).padding(.vertical, 4)
-        .frame(minHeight: 22)
+        .padding(.horizontal, 10)
+        .frame(height: 28)
         .contentShape(Rectangle())
     }
 }

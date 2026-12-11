@@ -27,22 +27,28 @@ struct WorkspaceRoot: View {
                     ModeSwitcher(surfaces: store.enabledSurfaces, selection: Binding(
                         get: { store.surface }, set: { store.surface = $0 }))
                 }
-                ToolbarItemGroup(placement: .primaryAction) {
-                    let downloading = store.downloads.contains { ["pending", "queued", "running", "downloading"].contains($0.status) }
-                    Button { showingPalette = true } label: { Image(systemName: "command") }
-                        .buttonStyle(EmberIconButtonStyle())
-                        .help("Command Palette (⌘K)")
-                    Button { showingDownloads = true } label: {
-                        Image(systemName: downloading ? "arrow.down.circle.fill" : "arrow.down.circle")
+                .emberToolbarItemBackground()
+                ToolbarItem(placement: .primaryAction) {
+                    HStack(spacing: 2) {
+                        let downloading = store.downloads.contains { ["pending", "queued", "running", "downloading"].contains($0.status) }
+                        Button { showingPalette = true } label: { Image(systemName: "command") }
+                            .buttonStyle(EmberToolbarIconButtonStyle())
+                            .help("Command Palette (⌘K)")
+                        Button { showingDownloads = true } label: {
+                            Image(systemName: downloading ? "arrow.down.circle.fill" : "arrow.down.circle")
+                        }
+                        .buttonStyle(EmberToolbarIconButtonStyle(active: downloading))
+                        .help("Downloads (⌘J)")
+                        Button { store.surface = store.surface == .manage ? .chat : .manage } label: {
+                            Image(systemName: "slider.horizontal.3")
+                        }
+                        .buttonStyle(EmberToolbarIconButtonStyle(active: store.surface == .manage))
+                        .help("Manage (⌘,)")
                     }
-                    .buttonStyle(EmberIconButtonStyle(active: downloading))
-                    .help("Downloads (⌘J)")
-                    Button { store.surface = store.surface == .manage ? .chat : .manage } label: {
-                        Image(systemName: "slider.horizontal.3")
-                    }
-                    .buttonStyle(EmberIconButtonStyle(active: store.surface == .manage))
-                    .help("Manage (⌘,)")
+                    .padding(2)
+                    .emberControlGroup()
                 }
+                .emberToolbarItemBackground()
             }
             .emberToolbarBackground()
         .focusedSceneValue(\.workspace, store)
@@ -66,31 +72,9 @@ struct WorkspaceRoot: View {
                 await store.refreshDownloads()
             }
         }
-        .sheet(isPresented: $showingPalette) {
-            CommandPalette(store: store) { entry in
-                showingPalette = false
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(220))
-                    entry.action()
-                }
-            } extra: {
-                [
-                    .init(title: "Search Conversations", detail: "⌘F") { store.searchRevision += 1 },
-                    .init(title: "Toggle Sidebar", detail: "⌘B", action: toggleSidebar),
-                    .init(title: "Choose Model…", detail: "⇧⌘M") { store.openModelPicker() },
-                    .init(title: "Manage", detail: "⌘,") { store.surface = .manage },
-                    .init(title: "Connections…", detail: "Host profiles and pairing") { showingConnections = true },
-                    .init(title: "Downloads…", detail: "⌘J") { showingDownloads = true },
-                    .init(title: "Export Conversation…", detail: "Current Chat") {
-                        if let chat = store.selectedConversation { export(chat) }
-                    },
-                    .init(title: "Run Dreaming Now", detail: "Consolidate chat memories") {
-                        store.runDream()
-                    },
-                    .init(title: "Unload Loaded Model", detail: "Free GPU / system memory") {
-                        store.unloadCurrentModel()
-                    }
-                ]
+        .overlay {
+            if showingPalette {
+                DismissibleCommandOverlay(isPresented: $showingPalette) { commandPalette }
             }
         }
         .sheet(isPresented: $showingWelcome) {
@@ -273,6 +257,27 @@ struct WorkspaceRoot: View {
         }
     }
 
+    private var commandPalette: some View {
+        CommandPalette(store: store) { entry in
+            showingPalette = false
+            entry.action()
+        } extra: {
+            [
+                .init(title: "Search Conversations", detail: "⌘F") { store.searchRevision += 1 },
+                .init(title: "Toggle Sidebar", detail: "⌘B", action: toggleSidebar),
+                .init(title: "Choose Model…", detail: "⇧⌘M") { store.openModelPicker() },
+                .init(title: "Manage", detail: "⌘,") { store.surface = .manage },
+                .init(title: "Connections…", detail: "Host profiles and pairing") { showingConnections = true },
+                .init(title: "Downloads…", detail: "⌘J") { showingDownloads = true },
+                .init(title: "Export Conversation…", detail: "Current Chat") {
+                    if let chat = store.selectedConversation { export(chat) }
+                },
+                .init(title: "Run Dreaming Now", detail: "Consolidate chat memories") { store.runDream() },
+                .init(title: "Unload Loaded Model", detail: "Free GPU / system memory") { store.unloadCurrentModel() }
+            ]
+        }
+    }
+
     private func export(_ conversation: Conversation) {
         guard let client = store.client else { return }
         let panel = NSSavePanel()
@@ -348,6 +353,9 @@ private struct CommandPalette: View {
         .padding(20)
         .frame(width: 460)
         .emberPopover()
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.lineStrong))
+        .shadow(color: .black.opacity(0.5), radius: 24, y: 10)
         .onAppear { searchFocused = true }
         .onChange(of: query) { selected = 0 }
     }
