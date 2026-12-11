@@ -141,8 +141,7 @@ bash apps/mobile/scripts/smoke-ios.sh <simulator-udid> <path-to-Brazier.app>
 ## Models on this device
 
 **This device** sits next to the paired hosts in Settings and works with no
-host paired. Its chats are text; Agent, video and voice need a host and are
-not shown. **Generate** makes images on the phone. Conversations are saved in the app's
+host paired. It supports text chat, **Agent** tasks and local media generation. Conversations are saved in the app's
 documents on the phone, and so are the models.
 
 Open **Models** to add one. **Recommended** lists models chosen for the
@@ -161,6 +160,43 @@ The recommendations are the catalogue in `src/local/catalogue.ts`. After
 changing it, run `pnpm --filter @brazier/mobile catalogue:verify`, which checks
 each entry against Hugging Face: the repository is public, the file exists,
 the size matches, and a GGUF's architecture is one the bundled llama.cpp loads.
+
+### Agent on this device
+
+Choose **This device**, then open the chat drawer and tap **Agent**. Pick a
+GGUF model trained for function calling. Agent lists models by runtime, so
+a model without a tool-capable chat template can still appear. Apple
+Intelligence and MLX models are available in ordinary chat.
+
+Start a task with a message, or tap **Files & terminal** to create a workspace
+before choosing a model. For example, run these commands one at a time.
+
+```sh
+printf 'pear\napple\npear\n' > fruit
+sort fruit | uniq > distinct
+cat distinct
+```
+
+The agent can read these files and use the same commands. Try asking it to
+count the unique lines in `fruit` and save the answer in `summary.txt`. Tap a
+tool call to see what ran. Open **Files & terminal** to inspect files or share
+selected text. The task drawer lets you reopen, rename or delete a task.
+
+- Each task has a private virtual text filesystem shared by its branches.
+  The app saves files and the working directory on the phone. Deleting a
+  task removes its files. Ordinary chats have no access to the shell.
+- The shell understands quotes, pipelines, output redirects and a small set
+  of built-ins. Run `help` for a list. It cannot start processes, install
+  packages, read device paths or open network connections. A workspace holds
+  64 entries including the root, 32,768 characters per file and 131,072 total.
+- The calculator, clock and shell are enabled by default. In **Tools**,
+  enable **Web search** or **Web fetch** for online tasks. Starting or
+  reopening a task turns web access off. Enabled web tools can send task
+  details and file contents in searches and URLs. Only enable them for
+  trusted tasks.
+- A reply gets up to six successful tool rounds, or fewer if configured in
+  Settings, plus two retries and up to four calls per round. Stopping during
+  inference discards pending file changes. It cannot retract web requests.
 
 ### Tools on this device
 
@@ -185,8 +221,8 @@ The tools menu in the composer turns each one on or off; the choice is kept
 apart from the host tools of the same name. With every tool off, nothing but
 the model runs. A search query or page address leaves the phone only when the
 model calls a tool. Tool calls and results show in the conversation and are
-saved with it, as with a host. A reply makes at most three rounds of calls,
-and results from earlier turns are sent back to the model shortened. A page
+saved with it, as with a host. Settings lets you limit tool rounds. The model receives shortened results
+from earlier turns. A page
 can contain text written to steer the model; turn the web tools off for a
 conversation that should stay on the phone.
 Apple Intelligence and MLX models chat without tools, and the menu is hidden

@@ -12,6 +12,8 @@ import {
 } from './api.ts';
 import { acceptAttachments, attachmentGlyph } from './attachments.ts';
 import { allowCompletionNotice, cancelCompletionNotice, noticeWhenDone } from './backgroundWait.ts';
+import { AgentWorkspaceSheet } from './AgentWorkspace.tsx';
+import { WEB_TOOLS, type AgentWorkspace } from './local/agent.ts';
 import { Conversations } from './Conversations.tsx';
 import type { ChatBackend } from './local/engine.ts';
 import type { NewMessage } from './local/conversations.ts';
@@ -88,13 +90,13 @@ function BranchSwitch({ messages, id, disabled, onSelect }: {
 
 /**
  * `backend` is a paired host or this device. With `onOpenModels` set the chat is on this device: its tools
- * run on the phone, and the host-only entry point (Agent) is not shown.
+ * run on the phone. A device agent has an isolated workspace for each task.
  */
 export function Chat({
-  backend: api, credential, hostName, modelsRevision = 0, disabledTools, onDisabledTools, onUnauthorized, onOpenSettings,
+  backend: api, workspace, credential, hostName, modelsRevision = 0, disabledTools, onDisabledTools, onUnauthorized, onOpenSettings,
   onOpenGenerate, onOpenAgent, onOpenZots, zotUnreadCount = 0, requestedConversation = null, onOpenModels, location,
 }: {
-  backend: ChatBackend; credential: Credential | null; hostName: string; modelsRevision?: number;
+  backend: ChatBackend; workspace?: AgentWorkspace; credential: Credential | null; hostName: string; modelsRevision?: number;
   disabledTools: readonly string[];
   onDisabledTools: (names: string[]) => void; onUnauthorized: (error: unknown) => void; onOpenSettings: () => void;
   onOpenGenerate: () => void; onOpenAgent: () => void; onOpenZots?: () => void; zotUnreadCount?: number;
@@ -106,6 +108,10 @@ export function Chat({
   const styles = useStyles();
   const palette = useTheme();
   const local = !!onOpenModels;
+  const [showWorkspace, setShowWorkspace] = useState(false);
+  const resetWeb = () => {
+    if (workspace) onDisabledTools([...new Set([...disabledTools, ...WEB_TOOLS])]);
+  };
   const [models, setModels] = useState<Model[]>([]);
   const [model, setModel] = useState('');
   const [showModels, setShowModels] = useState(false);
@@ -444,6 +450,7 @@ export function Chat({
       const saved = chatBranch(all);
       setEditing(null);
       show(saved, all);
+      resetWeb();
       setSelected(conversation);
       shownChat.current = conversation;
       setBusy('');
@@ -457,8 +464,26 @@ export function Chat({
   }
 
   function newChat(private_ = false) {
+    resetWeb();
     setQueue([]); setSelected(private_ ? INCOGNITO : null); shownChat.current = private_ ? INCOGNITO : null;
     show([], []); setEditing(null); setDraft(''); setAttachments([]); setError(''); setShowDrawer(false);
+  }
+
+  async function openWorkspace() {
+    if (!workspace || busy) return;
+    if (selected) return setShowWorkspace(true);
+    setBusy('Creating workspace…');
+    try {
+      const task = await api.createConversation(draft.trim() || 'Workspace');
+      setSelected(task);
+      shownChat.current = task;
+      setConversations((previous) => [task, ...previous]);
+      setShowWorkspace(true);
+    } catch (cause) {
+      report(cause);
+    } finally {
+      setBusy('');
+    }
   }
 
   function submit() {
@@ -644,7 +669,7 @@ export function Chat({
               ?.map(({ name }) => name).join(', ') ?? 'a tool'}…`);
           } else transcript.push(message);
         },
-      }, enabledTools.map(({ name }) => name), saving);
+      }, enabledTools.map(({ name }) => name), workspace ? { conversation: chat.id, parent: user.id } : saving);
       if (hostSaved) {
         answered = true;
         show([...history, ...hostSaved as Message[]]);
@@ -730,13 +755,25 @@ export function Chat({
     <View style={styles.topBar}>
       <IconButton glyph="☰" label="Conversations" onPress={() => { Keyboard.dismiss(); setShowDrawer(true); }} />
       {location?.(selected?.title ?? 'New chat', !!busy)
-        ?? <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{selected?.title ?? 'New chat'}</Text>}
+        ?? <Text accessibilityRole="header" numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.topTitle}>{selected?.title ?? (workspace ? 'New task' : 'New chat')}</Text>}
       <Pressable accessibilityRole="button" accessibilityLabel="Choose model" disabled={!!busy}
         hitSlop={6} style={[styles.chip, !!busy && styles.disabled]} onPress={() => setShowModels(true)}>
         <Text numberOfLines={1} maxFontSizeMultiplier={barTextScale} style={styles.chipText}>{modelName(model) || 'Choose model'} ▾</Text>
       </Pressable>
-      <IconButton glyph="＋" label="New chat" disabled={!!busy} onPress={() => discardThen(newChat)} />
+      <IconButton glyph="＋" label={workspace ? 'New task' : 'New chat'} disabled={!!busy} onPress={() => discardThen(newChat)} />
     </View>
+    {workspace ? <View style={[styles.row, { paddingHorizontal: 14, paddingVertical: 6 }]}>
+      <Pressable accessibilityRole="button" hitSlop={6} onPress={onOpenAgent}>
+        <Text style={[styles.chipText, { color: palette.accent }]}>‹ Chat</Text>
+      </Pressable>
+      <Text style={[styles.listMeta, styles.flex]}>Device agent · Web {enabledTools.some((tool) => tool.network) ? 'on' : 'off'}</Text>
+      <Pressable style={[styles.chip, !!busy && styles.disabled]} accessibilityRole="button"
+        disabled={!!busy} onPress={() => void openWorkspace()}>
+        <Text style={styles.chipText}>Files & terminal</Text>
+      </Pressable>
+    </View> : null}
+    {workspace && selected && showWorkspace ? <AgentWorkspaceSheet key={selected.id} api={workspace} id={selected.id}
+      close={() => setShowWorkspace(false)} /> : null}
     {incognito ? <View style={[styles.row, { paddingHorizontal: 14, paddingVertical: 6, borderBottomWidth: 1, borderColor: palette.line }]}>
       <Text accessibilityLiveRegion="polite" style={[styles.listMeta, styles.flex]}>Incognito. Nothing is saved, and memory is off.</Text>
       <Pressable accessibilityRole="button" accessibilityLabel="Leave incognito" accessibilityState={{ disabled: !!busy }} disabled={!!busy}
@@ -746,8 +783,11 @@ export function Chat({
     </View> : null}
     {error ? <ErrorText message={error} style={{ margin: 10 }} /> : null}
     {blank && !streamed && !thinking && !running.length && !queued.length ? <Pressable accessible={false} style={styles.empty} onPress={Keyboard.dismiss}>
-      <Text style={styles.brand}>{incognito ? 'Incognito chat' : 'Brazier'}</Text>
-      <Text style={styles.emptyText}>{model ? (incognito ? 'Nothing here is saved, and memory is off.'
+      <Text style={styles.brand}>{workspace ? 'Device agent' : incognito ? 'Incognito chat' : 'Brazier'}</Text>
+      <Text style={styles.emptyText}>{workspace
+        ? (model ? 'Give the agent a task. It can calculate and work with text files. Choose Tools to allow web requests.'
+          : 'Choose a tool-calling GGUF model. Tasks and workspace files stay on this device.')
+        : model ? (incognito ? 'Nothing here is saved, and memory is off.'
         : local ? 'Replies are generated on this device.' : `Connected to ${hostName}.`)
         : local && !models.length && !busy ? 'Add a model to chat on this device.' : 'Choose a chat model to start.'}</Text>
       {!model && !busy ? (local && !models.length
@@ -834,8 +874,8 @@ export function Chat({
     <View style={styles.composer}>
       {api.uploadAttachment || local ? <IconButton glyph="📎" label="Attach files" disabled={!!attaching} onPress={() => setShowAttach(true)} /> : null}
       {offeredTools.length ? <IconButton glyph={enabledTools.length ? '⚙' : '⊘'}
-        label={`Tools, ${enabledTools.length} of ${offeredTools.length} on`} onPress={() => setShowTools(true)} /> : null}
-      <TextInput accessibilityLabel="Message" placeholder={local ? 'Message a model on this device' : `Message ${hostName}`} placeholderTextColor={palette.muted}
+        disabled={!!workspace && !!busy} label={`Tools, ${enabledTools.length} of ${offeredTools.length} on`} onPress={() => setShowTools(true)} /> : null}
+      <TextInput accessibilityLabel="Message" placeholder={workspace ? 'Describe a task' : local ? 'Message a model on this device' : `Message ${hostName}`} placeholderTextColor={palette.muted}
         style={styles.composeInput} keyboardAppearance={palette.dark ? 'dark' : 'light'} value={draft} onChangeText={setDraft} multiline />
       {generating ? <Pressable accessibilityRole="button" accessibilityLabel="Stop" hitSlop={6} style={styles.send}
         onPress={stop}><Text style={styles.sendText}>■</Text></Pressable> : null}
@@ -847,7 +887,7 @@ export function Chat({
     <Sheet title="Chat models" visible={showModels} onClose={() => setShowModels(false)} onDismiss={dismissed}>
       <ScrollView>
         {models.length === 0 ? <Text style={[styles.emptyText, { padding: 18 }]}>
-          {local ? 'No models on this device yet.' : 'No chat models on this host. Add one on the host, then refresh.'}</Text> : null}
+          {workspace ? 'Add a GGUF model that supports tool calling.' : local ? 'No models on this device yet.' : 'No chat models on this host. Add one on the host, then refresh.'}</Text> : null}
         {models.map(({ id }) => <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected: id === model }}
           style={[styles.listItem, id === model && styles.listItemOn]} onPress={() => void chooseModel(id)}>
           <Text style={styles.check}>{id === model ? '✓' : ''}</Text>
@@ -881,6 +921,7 @@ export function Chat({
     <Sheet title={`Tools · ${enabledTools.length} of ${offeredTools.length} on`} visible={showTools} onClose={() => setShowTools(false)}>
       <ScrollView>
         {local ? <Text style={[styles.listMeta, { paddingHorizontal: 18, paddingBottom: 8 }]}>
+          {workspace ? 'Enabling web access allows the agent to include task and file contents in requests. Only enable it for trusted tasks. ' : ''}
           These run on this phone. Tools marked 🌐 send the search or the address to the web when the model uses them.</Text> : null}
         <View style={[styles.row, { paddingHorizontal: 18, paddingBottom: 8 }]}>
           <Action label="All" quiet onPress={() => onDisabledTools([])} />
@@ -911,12 +952,12 @@ export function Chat({
             <Text numberOfLines={1} style={styles.subtitle}>{hostName}</Text>
           </View>
           <View style={{ paddingHorizontal: 18, gap: 8 }}>
-            <Action label="New chat" disabled={!!busy} onPress={() => discardThen(newChat)} />
-            <Action label={incognito ? 'Leave incognito' : 'Incognito chat'} quiet disabled={!!busy}
-              onPress={() => incognito ? discardThen(newChat) : newChat(true)} />
+            <Action label={workspace ? 'New task' : 'New chat'} disabled={!!busy} onPress={() => discardThen(newChat)} />
+            {workspace ? null : <Action label={incognito ? 'Leave incognito' : 'Incognito chat'} quiet disabled={!!busy}
+              onPress={() => incognito ? discardThen(newChat) : newChat(true)} />}
           </View>
-          <Text style={[styles.section, { paddingHorizontal: 18 }]}>Conversations</Text>
-          <Conversations api={api} conversations={conversations} selectedId={selected?.id} disabled={!!busy}
+          <Text style={[styles.section, { paddingHorizontal: 18 }]}>{workspace ? 'Tasks' : 'Conversations'}</Text>
+          <Conversations task={!!workspace} api={api} conversations={conversations} selectedId={selected?.id} disabled={!!busy}
             loading={busy === 'Refreshing…'} onOpen={(chat) => discardThen(() => void openConversation(chat))}
             onRenamed={(chat) => {
               setConversations((current) => current.map((entry) => entry.id === chat.id ? chat : entry));
@@ -924,7 +965,7 @@ export function Chat({
             }}
             onDeleted={(id) => {
               setConversations((current) => current.filter((entry) => entry.id !== id));
-              if (selected?.id === id) { setSelected(null); setEditing(null); show([], []); }
+              if (selected?.id === id) { resetWeb(); setSelected(null); setEditing(null); show([], []); }
             }}
             onUnauthorized={(cause) => {
               if (!(cause instanceof DaemonError && cause.status === 401)) return false;
@@ -937,21 +978,19 @@ export function Chat({
           <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenGenerate)}>
             <Text style={styles.iconText}>✦</Text><Text style={styles.listText}>Generate</Text>
           </Pressable>
-          {local ? null : <>
-            {onOpenZots ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenZots)}>
-              <Text style={styles.iconText}>◎</Text>
-              <Text style={styles.listText}>Zots</Text>
-              {zotUnreadCount > 0 ? <View style={{
-                minWidth: 20, height: 20, borderRadius: 10, paddingHorizontal: 6,
-                backgroundColor: palette.accent, alignItems: 'center', justifyContent: 'center',
-              }}>
-                <Text style={{ color: palette.onAccent, fontSize: 11, fontWeight: '700' }}>{zotUnreadCount}</Text>
-              </View> : null}
-            </Pressable> : null}
-            <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenAgent)}>
-              <Text style={styles.iconText}>🛠</Text><Text style={styles.listText}>Agent</Text>
-            </Pressable>
-          </>}
+          {onOpenZots ? <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenZots)}>
+            <Text style={styles.iconText}>◎</Text>
+            <Text style={styles.listText}>Zots</Text>
+            {zotUnreadCount > 0 ? <View style={{
+              minWidth: 20, height: 20, borderRadius: 10, paddingHorizontal: 6,
+              backgroundColor: palette.accent, alignItems: 'center', justifyContent: 'center',
+            }}>
+              <Text style={{ color: palette.onAccent, fontSize: 11, fontWeight: '700' }}>{zotUnreadCount}</Text>
+            </View> : null}
+          </Pressable> : null}
+          <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenAgent)}>
+            <Text style={styles.iconText}>🛠</Text><Text style={styles.listText}>{workspace ? 'Chat' : 'Agent'}</Text>
+          </Pressable>
           <Pressable accessibilityRole="button" style={styles.listItem} onPress={() => leave(onOpenSettings)}>
             <Text style={styles.iconText}>⚙</Text><Text style={styles.listText}>Settings</Text>
           </Pressable>

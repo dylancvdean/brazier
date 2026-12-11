@@ -1,3 +1,4 @@
+import { deviceAgent } from './agent.ts';
 import * as Device from 'expo-device';
 import { fetch } from 'expo/fetch';
 import { Directory, File, Paths } from 'expo-file-system';
@@ -6,7 +7,7 @@ import { createDownloadResumable } from 'expo-file-system/legacy';
 import { conversationStore } from './conversations.ts';
 import { historyStore } from '../history.ts';
 import { blobFileName, parseHistory, type Generator } from '../media.ts';
-import { availableRuntimes, localEngine, type ChatBackend, type LocalEngine, type Runtime } from './engine.ts';
+import { availableRuntimes, localEngine, type ChatBackend, type ChatEngine, type LocalTools, type LocalEngine, type Runtime } from './engine.ts';
 import { imageEngine } from './images.ts';
 import {
   fileUrl, listRepoFiles, modelChoices, parseSlug, readRepoInfo, repoInfo, type ModelChoice, type RepoLicense, type RuntimeId,
@@ -46,8 +47,10 @@ const textFiles = {
     next.move(file);
   },
   async remove(name: string) {
-    const file = new File(root(), name);
-    if (file.exists) file.delete();
+    for (const path of [name, name + '.next']) {
+      const file = new File(root(), path);
+      if (file.exists) file.delete();
+    }
   },
 };
 
@@ -143,11 +146,12 @@ const searchState = { blockedUntil: 0 };
 let toolRoundLimit: number | null = null;
 /** Sets how many rounds of tool calls a reply written on this device may take; none when null. */
 export function setToolRoundLimit(limit: number | null): void { toolRoundLimit = limit; }
-const chatEngine = localEngine(runtimes, installedModels, {
+const localTools: LocalTools = {
   roundLimit: () => toolRoundLimit,
   definitions: toolDefinitions,
   run: (name, args, signal) => runLocalTool(name, args, { fetch: fetch as unknown as ToolFetch, search: searchState }, signal),
-});
+};
+const chatEngine = localEngine(runtimes, installedModels, localTools);
 const imageRuntime = traced(sdcppRuntime((model, file) => filePath(new File(modelDirectory(model.id), file))));
 
 // Generated images and videos are kept under their hash, like a host's blobs, so history entries have the same shape.
@@ -179,18 +183,22 @@ const images = imageEngine(imageRuntime, {
 });
 
 /** Chat models on this device. Loading one frees the image model, and the other way round. */
-export const deviceEngine: LocalEngine = {
-  ...chatEngine,
-  async prepare(modelId, signal) { await images.unload(); return chatEngine.prepare(modelId, signal); },
-  async chat(...request) {
+function textOnly(chat: ChatEngine['chat']): ChatEngine['chat'] {
+  return async (...request) => {
     replying += 1;
     try {
       await images.unload();
-      return await chatEngine.chat(...request);
+      return await chat(...request);
     } finally {
       replying -= 1;
     }
-  },
+  };
+}
+
+export const deviceEngine: LocalEngine = {
+  ...chatEngine,
+  async prepare(modelId, signal) { await images.unload(); return chatEngine.prepare(modelId, signal); },
+  chat: textOnly(chatEngine.chat),
   async unload(modelId) { await Promise.all([chatEngine.unload(modelId), images.unload(modelId)]); },
 };
 
@@ -258,6 +266,9 @@ export const deviceBackend: ChatBackend = {
     return model ? memoryWarning(model.peak ?? model.size, await deviceMemory(), await contextMemory(model)) : null;
   },
 };
+
+export const agentBackend = deviceAgent(deviceBackend, textFiles, newId, localTools,
+  (tools) => textOnly(chatEngine.chatUsing(tools)));
 
 /**
  * Space a download can use. What a failed download left staged counts: the next download either carries on

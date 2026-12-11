@@ -14,7 +14,7 @@ export function backStep({ view, agentShown, onDevice, hasHost }: {
   if (view === 'licenses' || view === 'memory' || view === 'users' || view === 'hostModels') return { view: 'settings' };
   if (view === 'models' || view === 'knowledge') return { view: onDevice ? 'chat' : 'settings' };
   if (view !== 'chat') return { view: 'chat' };
-  return agentShown && !onDevice ? { agent: 'hidden' } : null;
+  return agentShown ? { agent: 'hidden' } : null;
 }
 
 const scopeNames: Record<string, string> = {

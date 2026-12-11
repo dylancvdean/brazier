@@ -85,6 +85,7 @@ export type ToolTurn =
 
 /** The tools a chat on this device can run, and how to run one. */
 export type LocalTools = {
+  maxCallsPerRound?: number;
   definitions(names: readonly string[]): object[];
   run(name: string, args: string, signal: AbortSignal): Promise<ToolResult>;
   /** Most rounds of tool calls one reply may take; the last is asked without tools so it ends in an answer. None when unset. */
@@ -237,7 +238,7 @@ export type LocalEngine = ChatEngine & {
 
 export function localEngine(
   runtimes: readonly Runtime[], installed: () => Promise<InstalledModel[]>, localTools?: LocalTools,
-): LocalEngine & { supportsTools(modelId: string): Promise<boolean> } {
+): LocalEngine & { chatUsing(tools?: LocalTools): ChatEngine['chat']; supportsTools(modelId: string): Promise<boolean> } {
   let loaded: { id: string; runtime: Runtime } | null = null;
   let loading: Promise<unknown> = Promise.resolve();
 
@@ -272,19 +273,10 @@ export function localEngine(
     loaded = { id: modelId, runtime };
   }
 
-  return {
-    async models() {
-      const usable = await availableRuntimes(runtimes);
-      const builtIn = (await Promise.all(usable.map((runtime) => runtime.builtIn?.() ?? []))).flat();
-      const downloaded = (await installed()).filter((model) => usable.some(({ id }) => id === model.runtime))
-        .map((model): Model => ({ id: model.id, name: model.name, engine: model.runtime }));
-      return [...builtIn, ...downloaded];
-    },
-    prepare: (modelId, signal) => queued(() => load(modelId, signal)),
-    async supportsTools(modelId) {
-      return !!localTools && !!(await resolve(modelId).catch(() => null))?.runtime.generateWithTools;
-    },
-    chat(model, messages, signal, events, tools = []) {
+  // Capture the tool implementation per request. Ordinary chat and agent tasks share the
+  // same model and serialization queue, but never share a workspace.
+  function chatUsing(localTools?: LocalTools): ChatEngine['chat'] {
+    return (model, messages, signal, events, tools = []) => {
       const { onToken, onReasoning, onToolCall, onTranscript } = typeof events === 'function' ? { onToken: events } as ChatEvents : events;
       const stopped = () => { if (signal.aborted) throw new DaemonError('Chat stopped.'); };
       return queued(async () => {
@@ -306,6 +298,9 @@ export function localEngine(
             turns, last ? [] : definitions, signal, onToken, onReasoning);
           stopped();
           if (!calls.length || last) return content;
+          if (localTools!.maxCallsPerRound && calls.length > localTools!.maxCallsPerRound) {
+            throw new DaemonError('Too many tool calls in one step. Try a smaller task.');
+          }
           let worked = false;
           const wire = calls.map((call): WireCall => ({
             id: callId(), type: 'function',
@@ -328,7 +323,22 @@ export function localEngine(
           if (worked) spent += 1;
         }
       });
+    };
+  }
+
+  return {
+    async models() {
+      const usable = await availableRuntimes(runtimes);
+      const builtIn = (await Promise.all(usable.map((runtime) => runtime.builtIn?.() ?? []))).flat();
+      const downloaded = (await installed()).filter((model) => usable.some(({ id }) => id === model.runtime))
+        .map((model): Model => ({ id: model.id, name: model.name, engine: model.runtime }));
+      return [...builtIn, ...downloaded];
     },
+    prepare: (modelId, signal) => queued(() => load(modelId, signal)),
+    async supportsTools(modelId) {
+      return !!localTools && !!(await resolve(modelId).catch(() => null))?.runtime.generateWithTools;
+    },
+    chat: chatUsing(localTools), chatUsing,
     unload(modelId) {
       return queued(async () => {
         if (!loaded || (modelId && loaded.id !== modelId)) return;
