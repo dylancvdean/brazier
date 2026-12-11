@@ -15,7 +15,8 @@ import { Zots } from './Zots.tsx';
 import { HostModels } from './HostModels.tsx';
 import { HostSwitch } from './HostSwitch.tsx';
 import { defaultPreferences, DEVICE_ID, hostId, followHostName, identifyHost, renameHost, unnameHost, userKey, selectHost, type Preferences } from './hosts.ts';
-import { deviceBackend, deviceEngine, deviceGenerator, interruptedLoadReport, setToolRoundLimit } from './local/device.ts';
+import { WEB_TOOLS } from './local/agent.ts';
+import { agentBackend, deviceBackend, deviceEngine, deviceGenerator, interruptedLoadReport, setToolRoundLimit } from './local/device.ts';
 import { Knowledge } from './Knowledge.tsx';
 import { Licenses } from './Licenses.tsx';
 import { Users } from './Users.tsx';
@@ -86,6 +87,7 @@ function Shell({ preferences, onPreferences }: {
   const [requestedZot, setRequestedZot] = useState<{ id: string; nonce: number } | null>(null);
   const [banner, setBanner] = useState<{ title: string; body: string; target: NotificationTarget } | null>(null);
   // Agent is mounted on first use and then kept, so a running task survives a visit to Chat.
+  const [disabledAgentTools, setDisabledAgentTools] = useState<string[]>(WEB_TOOLS);
   const [agent, setAgent] = useState<'unopened' | 'shown' | 'hidden'>('unopened');
   const [access, setAccess] = useState<Access | null>(null);
   const [storageError, setStorageError] = useState('');
@@ -99,6 +101,11 @@ function Shell({ preferences, onPreferences }: {
   const hostBackend = useMemo(() => credential ? daemonClient(fetch, credential) : null, [credential]);
   const generator = useMemo(() => credential ? hostGenerator(credential) : null, [credential]);
   const [modelsRevision, setModelsRevision] = useState(0);
+
+  useEffect(() => {
+    setAgent('unopened');
+    setDisabledAgentTools(WEB_TOOLS);
+  }, [activeId]);
 
   // A model loaded for "This device" is not kept in memory while a host is in use.
   useEffect(() => {
@@ -397,13 +404,21 @@ function Shell({ preferences, onPreferences }: {
           onBackgroundComplete={(notice) => setBanner({ ...notice, target: { screen: 'generate', targetId: 'active' } })}
           onUnauthorized={() => undefined} onClose={() => setView('chat')} onOpenModels={() => setView('models')} />
       </View> : null}
-      <View style={view === 'chat' ? styles.flex : { display: 'none' }}>
+      {agent === 'unopened' ? null : <View style={view === 'chat' && agentShown ? styles.flex : { display: 'none' }}>
+        <Chat key="device-agent" backend={agentBackend} workspace={agentBackend.workspace} credential={null}
+          hostName="This device · Agent" modelsRevision={modelsRevision} disabledTools={disabledAgentTools}
+          onDisabledTools={setDisabledAgentTools} onUnauthorized={() => undefined}
+          onOpenSettings={() => setView('settings')} onOpenModels={() => setView('models')}
+          onOpenGenerate={() => { setAgent('hidden'); setGenerateOpened(true); setView('generate'); }}
+          onOpenAgent={() => setAgent('hidden')} />
+      </View>}
+      <View style={view === 'chat' && !agentShown ? styles.flex : { display: 'none' }}>
         <Chat key={DEVICE_ID} backend={deviceBackend} credential={null} hostName="This device" modelsRevision={modelsRevision}
           disabledTools={preferences.disabledLocalTools}
           onDisabledTools={(disabledLocalTools) => onPreferences({ disabledLocalTools })} onUnauthorized={() => undefined}
           requestedConversation={requestedChat}
           onOpenSettings={() => setView('settings')} onOpenModels={() => setView('models')}
-          onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} onOpenAgent={() => undefined} location={location} />
+          onOpenGenerate={() => { setGenerateOpened(true); setView('generate'); }} onOpenAgent={() => setAgent('shown')} location={location} />
       </View>
     </>;
   }

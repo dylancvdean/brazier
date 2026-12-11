@@ -10,7 +10,8 @@ import { dragDismiss, errorText, IconButton, useStyles } from './ui.tsx';
  * The drawer's conversations: search by title or message text, open, rename and delete. The same for a host's
  * conversations and this device's.
  */
-export function Conversations({ api, conversations, selectedId, disabled, loading, onOpen, onRenamed, onDeleted, onUnauthorized }: {
+export function Conversations({ task, api, conversations, selectedId, disabled, loading, onOpen, onRenamed, onDeleted, onUnauthorized }: {
+  task?: boolean;
   api: Pick<ChatBackend, 'conversations' | 'renameConversation' | 'deleteConversation'>;
   /** Everything saved, newest first; what is listed when nothing is searched for. */
   conversations: readonly Conversation[]; selectedId?: string; disabled?: boolean; loading?: boolean;
@@ -67,7 +68,8 @@ export function Conversations({ api, conversations, selectedId, disabled, loadin
   }
 
   function remove(chat: Conversation) {
-    Alert.alert('Delete this conversation?', `“${chat.title}” and its messages are deleted. This cannot be undone.`, [
+    Alert.alert(task ? 'Delete this task?' : 'Delete this conversation?',
+      `“${chat.title}” and its ${task ? 'messages and workspace files' : 'messages'} are deleted. This cannot be undone.`, [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Delete', style: 'destructive', onPress: () => {

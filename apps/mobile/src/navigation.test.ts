@@ -27,7 +27,7 @@ test('back closes the agent before it leaves the app', () => {
 
 test('back leaves the app from the root screens', () => {
   assert.equal(backStep({ view: 'chat', agentShown: false, onDevice: true, hasHost: false }), null);
-  assert.equal(backStep({ view: 'chat', agentShown: true, onDevice: true, hasHost: false }), null);
+  assert.deepEqual(backStep({ view: 'chat', agentShown: true, onDevice: true, hasHost: false }), { agent: 'hidden' });
   assert.equal(backStep({ view: 'chat', agentShown: false, onDevice: false, hasHost: false }), null);
   assert.equal(backStep({ view: 'pairing', agentShown: false, onDevice: false, hasHost: false }), null);
   assert.equal(backStep({ view: 'settings', agentShown: false, onDevice: false, hasHost: false }), null);
