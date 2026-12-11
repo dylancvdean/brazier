@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 const SITE: &str = "https://pirateface.co";
 const INDEX: &str = "pirateface/magnet-index";
 const MAX_METADATA: usize = 32 * 1024 * 1024;
+pub mod ranking;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
@@ -37,6 +38,9 @@ pub struct Catalogue {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
+    /// None means neither UI has asked yet. Applies to models and the index.
+    #[serde(default)]
+    pub seeding_enabled: Option<bool>,
     /// Zero means unlimited, matching the UI. Limits apply to the whole session.
     pub download_kib: u32,
     pub upload_kib: u32,
@@ -46,6 +50,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            seeding_enabled: None,
             download_kib: 0,
             upload_kib: 1024,
             seed_ratio: 1.0,
@@ -83,6 +88,9 @@ struct Job {
     files: Vec<String>,
     engine: String,
     paused: bool,
+    /// Automatic completion pause, distinct from a user's explicit Pause.
+    #[serde(default)]
+    seed_paused: bool,
     installed: bool,
     error: Option<String>,
 }
@@ -385,7 +393,7 @@ impl Client {
         }
     }
 
-    pub async fn save_settings(&self, settings: Settings) -> anyhow::Result<()> {
+    pub async fn save_settings(&self, mut settings: Settings) -> anyhow::Result<()> {
         ensure!(
             settings.download_kib <= 4_000_000 && settings.upload_kib <= 4_000_000,
             "bandwidth limit is too large"
@@ -394,7 +402,9 @@ impl Client {
             settings.seed_ratio.is_finite() && (0.0..=1000.0).contains(&settings.seed_ratio),
             "invalid seeding ratio"
         );
+        let _guard = self.mutation.lock().await;
         let mut saved = self.saved.lock().await;
+        settings.seeding_enabled = settings.seeding_enabled.or(saved.settings.seeding_enabled);
         let limits = limits(&settings);
         saved.settings = settings;
         self.persist(&saved).await?;
@@ -406,6 +416,51 @@ impl Client {
             .session()
             .ratelimits
             .set_upload_bps(limits.upload_bps);
+        drop(saved);
+        self.apply_seeding_policy().await?;
+        Ok(())
+    }
+
+    async fn require_seeding_choice(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.saved.lock().await.settings.seeding_enabled.is_some(),
+            "Choose whether to seed completed Pirate Face downloads before starting a transfer."
+        );
+        Ok(())
+    }
+
+    /// Caller holds mutation. Never resume a manually paused or ratio-limited job.
+    async fn apply_seeding_policy(&self) -> anyhow::Result<()> {
+        let mut saved = self.saved.lock().await;
+        let enabled = saved.settings.seeding_enabled == Some(true);
+        let chosen = saved.settings.seeding_enabled.is_some();
+        let ratio = saved.settings.seed_ratio;
+        let mut changed = false;
+        for (hash, job) in &mut saved.jobs {
+            let Ok(stats) = self.api.api_stats_v1(id(hash)?) else {
+                continue;
+            };
+            let ratio_met = ratio > 0.0
+                && stats.total_bytes > 0
+                && stats.uploaded_bytes as f64 / stats.total_bytes as f64 >= ratio;
+            if (!chosen || (!enabled && stats.finished)) && !job.paused && !job.seed_paused {
+                self.api.api_torrent_action_pause(id(hash)?).await?;
+                job.seed_paused = true;
+                changed = true;
+            } else if chosen
+                && (enabled || !stats.finished)
+                && job.seed_paused
+                && !job.paused
+                && !ratio_met
+            {
+                self.api.api_torrent_action_start(id(hash)?).await?;
+                job.seed_paused = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist(&saved).await?;
+        }
         Ok(())
     }
 
@@ -523,13 +578,18 @@ impl Client {
     }
 
     pub async fn add(
-        &self,
+        self: &Arc<Self>,
         listing: Listing,
         files: Vec<String>,
         engine: String,
         seed_local: bool,
     ) -> anyhow::Result<String> {
         let _guard = self.mutation.lock().await;
+        self.require_seeding_choice().await?;
+        ensure!(
+            !seed_local || self.saved.lock().await.settings.seeding_enabled == Some(true),
+            "Enable seeding before adding existing HF files."
+        );
         ensure!(
             matches!(
                 engine.as_str(),
@@ -548,6 +608,7 @@ impl Client {
             files,
             engine,
             paused: false,
+            seed_paused: false,
             installed: false,
             error: None,
         };
@@ -651,7 +712,7 @@ impl Client {
         Ok(())
     }
 
-    async fn restore(&self, hash: &str, job: &Job) -> anyhow::Result<()> {
+    async fn restore(self: &Arc<Self>, hash: &str, job: &Job) -> anyhow::Result<()> {
         let bytes = self.metadata(&job.listing).await?;
         let preview = self
             .api
@@ -701,22 +762,45 @@ impl Client {
                     .saturating_add(self.reserve_bytes),
             "not enough disk space (20 GiB reserve and installation copy required)"
         );
+        let seeding = self.saved.lock().await.settings.seeding_enabled;
         self.api
             .api_add_torrent(
                 AddTorrent::from_bytes(bytes),
                 Some(AddTorrentOptions {
                     only_files: Some(selected),
-                    paused: job.paused,
+                    paused: job.paused
+                        || job.seed_paused
+                        || seeding.is_none()
+                        || (job.installed && seeding != Some(true)),
                     overwrite: true,
                     output_folder: Some(output.to_string_lossy().into_owned()),
                     ..Default::default()
                 }),
             )
             .await?;
+        // Stop at completion rather than waiting for the periodic install/ratio
+        // maintenance pass. Installation still verifies the finished files.
+        if let Some(handle) = self.api.session().get(id(hash)?) {
+            let client = self.clone();
+            tokio::spawn(async move {
+                let token = client.api.session().cancellation_token();
+                let completed = tokio::select! {
+                    _ = token.cancelled() => false,
+                    result = handle.wait_until_completed() => result.is_ok(),
+                };
+                if completed {
+                    let _guard = client.mutation.lock().await;
+                    if let Err(error) = client.apply_seeding_policy().await {
+                        tracing::warn!(%error, "apply Pirate Face seeding choice at completion");
+                    }
+                }
+            });
+        }
         Ok(())
     }
 
     pub async fn update_index(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.require_seeding_choice().await?;
         let mut updating = self.updating.lock().await;
         ensure!(!*updating, "index update already in progress");
         *updating = true;
@@ -732,7 +816,7 @@ impl Client {
         Ok(())
     }
 
-    async fn start_index(&self) -> anyhow::Result<()> {
+    async fn start_index(self: &Arc<Self>) -> anyhow::Result<()> {
         let listing = self.lookup(INDEX, None).await?;
         let hash = listing.infohash.clone();
         let files = listing
@@ -752,6 +836,7 @@ impl Client {
             files,
             engine: "index".into(),
             paused: false,
+            seed_paused: false,
             installed: false,
             error: None,
         };
@@ -780,7 +865,7 @@ impl Client {
             torrents.push(
                 json!({ "hash": hash, "repo": job.listing.repo, "revision": job.listing.revision,
                 "engine": job.engine, "installed": job.installed, "error": job.error,
-                "stats": stats, "details": details, "selected": job.files,
+                "stats": stats, "details": details, "selected": job.files, "seed_paused": job.seed_paused,
                 "http_fallback": self.fallbacks.lock().await.contains_key(hash) }),
             );
         }
@@ -804,6 +889,9 @@ impl Client {
             flag.request(crate::active_downloads::StopReason::Pause);
         }
         let _guard = self.mutation.lock().await;
+        if matches!(action, "resume" | "recheck" | "files") {
+            self.require_seeding_choice().await?;
+        }
         let mut job = self
             .saved
             .lock()
@@ -818,8 +906,15 @@ impl Client {
                     self.api.api_torrent_action_pause(id(hash)?).await?;
                 }
                 job.paused = true;
+                job.seed_paused = false;
             }
             "resume" => {
+                ensure!(
+                    !job.installed
+                        || self.saved.lock().await.settings.seeding_enabled == Some(true),
+                    "Enable seeding to resume a completed torrent."
+                );
+                job.seed_paused = false;
                 if self.api.session().get(id(hash)?).is_none() {
                     self.restore(hash, &job).await?;
                 }
@@ -856,6 +951,7 @@ impl Client {
                 }
                 job.installed = false;
                 job.error = None;
+                job.seed_paused = false;
                 self.restore(hash, &job).await?;
             }
             "remove" => {
@@ -882,6 +978,7 @@ impl Client {
 
     async fn start_fallback(self: &Arc<Self>, hash: &str) -> anyhow::Result<()> {
         let _guard = self.mutation.lock().await;
+        self.require_seeding_choice().await?;
         ensure!(
             !self.fallbacks.lock().await.contains_key(hash),
             "HTTP fallback is already running"
@@ -1054,7 +1151,7 @@ impl Client {
         Ok(())
     }
 
-    async fn tick(&self) -> anyhow::Result<()> {
+    async fn tick(self: &Arc<Self>) -> anyhow::Result<()> {
         let _guard = self.mutation.lock().await;
         let jobs = self.saved.lock().await.jobs.clone();
         for (hash, mut job) in jobs {
@@ -1111,6 +1208,7 @@ impl Client {
                 self.persist(&saved).await?;
             }
         }
+        self.apply_seeding_policy().await?;
         Ok(())
     }
 
@@ -1272,6 +1370,13 @@ mod tests {
         .unwrap();
         let hash = torrent.info_hash().as_string();
         let client = test_client(dir.path()).await;
+        client
+            .save_settings(Settings {
+                seeding_enabled: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         persistence::write(
             &client.root.join("metadata").join(format!("{hash}.torrent")),
             &torrent.as_bytes().unwrap(),
@@ -1349,6 +1454,121 @@ mod tests {
         restored.action(&hash, "remove", None).await.unwrap();
         assert!(path.exists());
         restored.api.session().stop().await;
+    }
+
+    #[tokio::test]
+    async fn transfers_require_a_choice_even_for_the_index() {
+        let (dir, client, listing) = fixture().await;
+        client.saved.lock().await.settings.seeding_enabled = None;
+        assert!(
+            client
+                .update_index()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Choose whether")
+        );
+        assert!(
+            client
+                .add(listing, vec!["weights.gguf".into()], "files".into(), false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Choose whether")
+        );
+        assert!(client.saved.lock().await.jobs.is_empty());
+        client
+            .save_settings(Settings {
+                seeding_enabled: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let saved: Saved = read_json(&dir.path().join("pirateface/state.json"))
+            .await
+            .unwrap();
+        assert_eq!(saved.settings.seeding_enabled, Some(false));
+        client.api.session().stop().await;
+    }
+
+    #[tokio::test]
+    async fn opting_out_still_allows_incomplete_downloads_but_rejects_seed_only_jobs() {
+        let (_dir, client, listing) = fixture().await;
+        let mut settings = client.settings().await;
+        settings.seeding_enabled = Some(false);
+        settings.seed_ratio = 0.0;
+        client.save_settings(settings.clone()).await.unwrap();
+        assert!(
+            client
+                .add(
+                    listing.clone(),
+                    vec!["weights.gguf".into()],
+                    "files".into(),
+                    true
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Enable seeding")
+        );
+        let hash = client
+            .add(listing, vec!["weights.gguf".into()], "files".into(), false)
+            .await
+            .unwrap();
+        client.save_settings(settings).await.unwrap();
+        assert!(!client.saved.lock().await.jobs[&hash].seed_paused);
+        assert!(!client.saved.lock().await.jobs[&hash].paused);
+        assert_ne!(
+            client
+                .api
+                .api_stats_v1(id(&hash).unwrap())
+                .unwrap()
+                .state
+                .to_string(),
+            "paused"
+        );
+        client.api.session().stop().await;
+    }
+
+    #[tokio::test]
+    async fn completed_models_and_index_obey_toggle_without_resuming_manual_pauses() {
+        for engine in ["files", "index"] {
+            let (_dir, client, listing) = fixture().await;
+            let hash = client
+                .add(listing, vec!["weights.gguf".into()], "files".into(), true)
+                .await
+                .unwrap();
+            let handle = client.api.session().get(id(&hash).unwrap()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), handle.wait_until_completed())
+                .await
+                .unwrap()
+                .unwrap();
+            client.tick().await.unwrap();
+            client
+                .saved
+                .lock()
+                .await
+                .jobs
+                .get_mut(&hash)
+                .unwrap()
+                .engine = engine.into();
+            let mut settings = client.settings().await;
+            settings.seeding_enabled = Some(false);
+            client.save_settings(settings.clone()).await.unwrap();
+            assert!(client.saved.lock().await.jobs[&hash].seed_paused);
+            assert!(!client.saved.lock().await.jobs[&hash].paused);
+            assert!(client.action(&hash, "resume", None).await.is_err());
+            settings.seeding_enabled = Some(true);
+            client.save_settings(settings.clone()).await.unwrap();
+            assert!(!client.saved.lock().await.jobs[&hash].seed_paused);
+            client.action(&hash, "pause", None).await.unwrap();
+            settings.seeding_enabled = Some(false);
+            client.save_settings(settings.clone()).await.unwrap();
+            settings.seeding_enabled = Some(true);
+            client.save_settings(settings).await.unwrap();
+            assert!(client.saved.lock().await.jobs[&hash].paused);
+            client.api.session().stop().await;
+        }
     }
 
     #[tokio::test]

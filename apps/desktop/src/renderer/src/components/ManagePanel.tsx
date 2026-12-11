@@ -2906,7 +2906,7 @@ function DiscoverSection(props: SectionProps): React.JSX.Element {
         <button className="chip-button" aria-pressed={source === 'pirateface'} onClick={() => setSource('pirateface')}>Pirate Face</button>
       </div>
     </div>
-    {source === 'pirateface' ? <PirateFace key={profile.id} /> : <HuggingFaceDiscoverSection {...props} />}
+      {source === 'pirateface' ? <PirateFace key={profile.id} hardware={props.hardware} /> : <HuggingFaceDiscoverSection {...props} />}
   </>
 }
 

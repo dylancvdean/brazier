@@ -6,6 +6,21 @@ to fetch a newer build. The daemon downloads the official
 `pirateface/magnet-index` torrent. Dated additions and removal lists are applied
 in order; failed verification leaves the previous catalogue intact.
 
+Before the first model or index download, choose whether to seed completed
+downloads. The **Seed completed downloads** toggle saves that choice on the host
+and covers both models and index torrents. Turning it off stops completed
+torrents; turning it on resumes only torrents stopped by that toggle, preserving
+manual pauses and ratio limits. While downloading, torrents still upload pieces
+to peers. Existing installations ask too, rather than assuming consent.
+
+The offline list ranks all matching entries before applying the display limit.
+It uses the selected host's GPU/RAM budget, platform compatibility, the same
+hardware-tier recommendations as Hugging Face discovery, and preferred Unsloth
+quantizations. Known fits precede unknown sizes and oversized models. The index
+does not publish popularity or file sizes: estimates from model parameter counts
+and quantization names are labelled, and GGUF families without a named quant are
+estimated at Q4. Choose files to check fit against actual download sizes.
+
 Choose a model, its torrent variant, and its files. Select every shard of a split
 GGUF, or all weights, configuration, and tokenizer files for an MLX snapshot.
 Downloads stay separate from the library until torrent verification and published

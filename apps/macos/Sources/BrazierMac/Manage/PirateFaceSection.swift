@@ -4,7 +4,21 @@ import SwiftUI
 private let pirateBase = "/api/v1/models/pirateface"
 
 private struct PirateCatalogue: Decodable {
-    struct Entry: Decodable, Identifiable { let repo: String; let infohash: String; var id: String { infohash } }
+    struct Entry: Decodable, Identifiable {
+        let repo: String; let infohash: String
+        let fit: String; let fit_note: String; let estimated_weight_bytes: Int64?; let recommended: Bool
+        var id: String { infohash }
+        var fitLabel: String {
+            switch fit {
+            case "gpu": "Estimated to fit GPU memory"
+            case "system": "Estimated to fit system memory"
+            case "offload": "Estimated to fit with offload"
+            case "none": "Likely too large for this host"
+            case "unsupported": "Requires Apple Silicon"
+            default: "Memory estimate unavailable"
+            }
+        }
+    }
     let build: String?
     let count: Int
     let matches: Int
@@ -33,10 +47,11 @@ private struct PiratePreview: Decodable {
 }
 
 private struct PirateSettings: Decodable {
+    var seeding_enabled: Bool?
     var download_kib = 0
     var upload_kib = 1024
     var seed_ratio = 1.0
-    var body: JSONValue { .object(["download_kib": .number(Double(download_kib)), "upload_kib": .number(Double(upload_kib)), "seed_ratio": .number(seed_ratio)]) }
+    var body: JSONValue { .object(["download_kib": .number(Double(download_kib)), "upload_kib": .number(Double(upload_kib)), "seed_ratio": .number(seed_ratio), "seeding_enabled": seeding_enabled.map(JSONValue.bool) ?? .null]) }
 }
 
 private struct PirateSnapshot: Decodable {
@@ -81,6 +96,7 @@ private struct PirateTorrent: Decodable, Identifiable {
     let revision: String
     let engine: String
     let installed: Bool
+    let seed_paused: Bool
     let http_fallback: Bool
     let error: String?
     let selected: [String]
@@ -90,6 +106,7 @@ private struct PirateTorrent: Decodable, Identifiable {
     var status: String {
         if http_fallback { return "Downloading from Hugging Face" }
         if error != nil || stats?.error != nil { return "Error" }
+        if seed_paused { return installed ? "Ready · seeding off" : "Waiting for seeding choice" }
         if stats?.state == "paused" { return "Paused" }
         if stats?.finished == true { return installed ? "Ready · seeding" : "Verifying" }
         return stats?.state == "live" ? "Downloading" : "Checking files"
@@ -120,6 +137,9 @@ struct PirateFaceSection: View {
     @State private var notice: String?
     @State private var key = ""
     @State private var fileEdits: [String: Set<String>] = [:]
+    @State private var pendingDownload: (@MainActor () async throws -> Void)?
+    @State private var showingSeedingChoice = false
+    @State private var memory: Int64?
 
     var body: some View {
         Form {
@@ -133,22 +153,27 @@ struct PirateFaceSection: View {
                     Text("\(catalogue?.count ?? 0) models · \(catalogue?.build ?? "No index downloaded")")
                     Spacer()
                     Button(catalogue?.updating == true ? "Updating…" : catalogue?.build == nil ? "Download Model List" : "Update Model List") {
-                        run { try await client.data("\(pirateBase)/catalogue", method: "POST") }
-                    }.disabled(busy || catalogue?.updating == true)
+                        download { try await client.data("\(pirateBase)/catalogue", method: "POST") }
+                    }.disabled(busy || !loadedSettings || catalogue?.updating == true)
                 }
                 if let error = catalogue?.error { Text("\(error) Previous catalogue retained.").foregroundStyle(.orange) }
                 TextField("Search cached models or enter owner/model", text: $query)
                 if query.split(separator: "/").count == 2 {
                     Button("Look Up \(query)") { open(query.trimmingCharacters(in: .whitespacesAndNewlines)) }.disabled(busy)
                 }
-                Text("\(catalogue?.matches ?? 0) matches. Showing up to 100. The list works offline after its first download.")
+                Text("\(catalogue?.matches ?? 0) matches. Best hardware fits first, with Brazier’s recommended models prioritized. Showing up to 100. Confirm size estimates when choosing files.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let catalogue, !catalogue.models.isEmpty {
                 Section("Models") {
                     ForEach(catalogue.models) { entry in
                         HStack {
-                            Text(entry.repo).textSelection(.enabled)
+                            VStack(alignment: .leading) {
+                                Text(entry.repo).textSelection(.enabled)
+                                Text("\(entry.recommended ? "Brazier pick · " : "")\(entry.fitLabel)\(entry.estimated_weight_bytes.map { " · ~\(bytes($0))" } ?? "")")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Text(entry.fit_note).font(.caption2).foregroundStyle(.secondary)
+                            }
                             Spacer()
                             Button("Choose Files") { open(entry.repo) }.disabled(busy)
                         }
@@ -157,6 +182,16 @@ struct PirateFaceSection: View {
             }
             if let preview { modelSection(preview) }
             Section("Torrent Limits") {
+                Toggle("Seed completed downloads, including the model index", isOn: Binding(
+                    get: { settings.seeding_enabled == true }, set: { enabled in
+                        run {
+                            var next = settings; next.seeding_enabled = enabled
+                            try await client.data("\(pirateBase)/settings", method: "PUT", body: next.body)
+                            settings = next
+                        }
+                    })).disabled(busy || !loadedSettings)
+                Text("Turning this off stops sharing completed torrents. Torrent downloads still share pieces while downloading. This choice is saved on this host.")
+                    .font(.caption).foregroundStyle(.secondary)
                 TextField("Download KiB/s", value: $settings.download_kib, format: .number)
                 TextField("Upload KiB/s", value: $settings.upload_kib, format: .number)
                 TextField("Stop Seeding at Ratio", value: $settings.seed_ratio, format: .number)
@@ -183,6 +218,18 @@ struct PirateFaceSection: View {
             }
         }
         .emberForm()
+        .task {
+            if let hardware = try? await client.hardware() {
+                memory = hardware.usable_model_memory_bytes ?? hardware.memory_bytes
+            }
+        }
+        .alert("Seed completed Pirate Face downloads?", isPresented: $showingSeedingChoice) {
+            Button("Enable Seeding") { chooseSeeding(true) }
+            Button("Don’t Seed After Download") { chooseSeeding(false) }
+            Button("Cancel", role: .cancel) { pendingDownload = nil }
+        } message: {
+            Text("Help others download by continuing to share models and the index after they finish. Seeding uses upload bandwidth and peers can see your public IP address. Torrent downloads still share pieces while downloading. You can change this with the seeding toggle anytime.")
+        }
         .task(id: query) {
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             while !Task.isCancelled {
@@ -221,11 +268,17 @@ struct PirateFaceSection: View {
             }
             Text("Select all split GGUF shards. MLX needs all weights, configuration and tokenizer files. Installed models use a separate copy.")
                 .font(.caption).foregroundStyle(.secondary)
+            if !selected.isEmpty {
+                let size = preview.files.filter { selected.contains($0.path) }.reduce(Int64(0)) { $0 + $1.size }
+                let fit = QuantChoice.fit(size, memoryBytes: memory)
+                Text("Selected files: \(fit == .comfortable ? "Fits" : fit == .tight ? "Tight fit" : fit == .tooLarge ? "Too large for this host" : "Memory estimate unavailable")")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Toggle("I have reviewed the license and agree to download and share these files with peers.", isOn: $acknowledged)
             HStack {
-                Button("Download & Seed") { add(seedLocal: false) }.buttonStyle(.borderedProminent)
-                Button("Seed Existing HF Files") { add(seedLocal: true) }
-            }.disabled(busy || selected.isEmpty || !acknowledged)
+                Button("Download") { add(seedLocal: false) }.buttonStyle(.borderedProminent)
+                Button("Seed Existing HF Files") { add(seedLocal: true) }.disabled(settings.seeding_enabled != true)
+            }.disabled(busy || !loadedSettings || selected.isEmpty || !acknowledged)
         }
     }
 
@@ -244,7 +297,8 @@ struct PirateFaceSection: View {
             if let error = torrent.error ?? torrent.stats?.error { Text(error).foregroundStyle(.orange).font(.caption) }
             HStack {
                 let paused = !torrent.http_fallback && (torrent.stats?.state == "paused" || torrent.stats == nil)
-                Button(paused ? "Resume" : "Pause") { action(torrent, paused ? "resume" : "pause") }
+                let seedingOff = torrent.seed_paused && torrent.installed && settings.seeding_enabled != true
+                Button(seedingOff ? "Seeding Off" : paused ? "Resume" : "Pause") { action(torrent, paused ? "resume" : "pause") }.disabled(seedingOff)
                 Button("Recheck") { action(torrent, "recheck") }.disabled(torrent.http_fallback)
                 if torrent.engine != "index" {
                     Button("HTTP Fallback") { action(torrent, "fallback") }.disabled(torrent.http_fallback)
@@ -278,6 +332,7 @@ struct PirateFaceSection: View {
         try Task.checkCancellation()
         catalogue = found; torrents = current.torrents
         if !loadedSettings { settings = current.settings; loadedSettings = true }
+        else { settings.seeding_enabled = current.settings.seeding_enabled }
     }
 
     private func run(_ work: @escaping @MainActor () async throws -> Void) {
@@ -302,7 +357,7 @@ struct PirateFaceSection: View {
     }
 
     private func add(seedLocal: Bool) {
-        run {
+        download {
             try await client.data("\(pirateBase)/torrents", method: "POST", body: .object([
                 "repo": .string(repo), "quant": quant.isEmpty ? .null : .string(quant),
                 "files": .array(selected.sorted().map(JSONValue.string)), "engine": .string(seedLocal ? "files" : engine),
@@ -312,13 +367,33 @@ struct PirateFaceSection: View {
         }
     }
 
-    private func action(_ torrent: PirateTorrent, _ name: String, files: [String]? = nil) {
+    private func download(_ work: @escaping @MainActor () async throws -> Void) {
+        guard loadedSettings else { return }
+        if settings.seeding_enabled == nil {
+            pendingDownload = work; showingSeedingChoice = true
+        } else { run(work) }
+    }
+
+    private func chooseSeeding(_ enabled: Bool) {
+        guard let work = pendingDownload else { return }
+        pendingDownload = nil
         run {
+            var next = settings; next.seeding_enabled = enabled
+            try await client.data("\(pirateBase)/settings", method: "PUT", body: next.body)
+            settings = next
+            try await work()
+        }
+    }
+
+    private func action(_ torrent: PirateTorrent, _ name: String, files: [String]? = nil) {
+        let work: @MainActor () async throws -> Void = {
             var body: [String: JSONValue] = ["action": .string(name)]
             if let files { body["files"] = .array(files.map(JSONValue.string)) }
             try await client.data("\(pirateBase)/torrents/\(torrent.hash)", method: "POST", body: .object(body))
             fileEdits[torrent.hash] = nil
         }
+        if ["resume", "recheck", "files", "fallback"].contains(name) { download(work) }
+        else { run(work) }
     }
 
     private func encoded(_ value: String) -> String {

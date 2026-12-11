@@ -59,6 +59,23 @@ const HELPER_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const INTERNET_CLIENT_CAPABILITY: &str = "internetClient";
 const PRIVATE_NETWORK_CLIENT_SERVER_CAPABILITY: &str = "privateNetworkClientServer";
 
+fn helper_probe_command(executable: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .arg(PROBE_ARGUMENT)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    // The probe runs only cmd.exe builtins, mklink and icacls. Inheriting every
+    // developer tool on PATH made it recursively grant/revoke large toolchain
+    // trees, exhausting the 15-second startup budget. Actual agent commands
+    // retain their original PATH and their normal scoped toolchain grants.
+    if let Some(windows) = std::env::var_os("SystemRoot") {
+        command.env("PATH", PathBuf::from(windows).join("System32"));
+    }
+    command
+}
+
 /// Return the current executable only after its hidden launcher mode has
 /// demonstrated an actual AppContainer boundary. Cached because policy tests
 /// and capability endpoints may construct several brokers in one process.
@@ -67,22 +84,27 @@ pub fn usable_launcher() -> Option<PathBuf> {
     PROBE
         .get_or_init(|| {
             let executable = std::env::current_exe().ok()?;
-            let mut child = Command::new(&executable)
-                .arg(PROBE_ARGUMENT)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
+            let mut child = helper_probe_command(&executable).spawn().ok()?;
             let deadline = Instant::now() + HELPER_PROBE_TIMEOUT;
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) if status.success() => return Some(executable),
-                    Ok(Some(_)) | Err(_) => return None,
+                    Ok(Some(status)) => {
+                        eprintln!("Brazier AppContainer startup probe failed: {status}");
+                        return None;
+                    }
+                    Err(error) => {
+                        eprintln!("Brazier AppContainer startup probe wait failed: {error}");
+                        return None;
+                    }
                     Ok(None) if Instant::now() < deadline => {
                         std::thread::sleep(Duration::from_millis(25));
                     }
                     Ok(None) => {
+                        eprintln!(
+                            "Brazier AppContainer startup probe timed out after {} seconds",
+                            HELPER_PROBE_TIMEOUT.as_secs()
+                        );
                         let _ = child.kill();
                         let _ = child.wait();
                         return None;
@@ -1310,6 +1332,25 @@ fn probe_full_isolation() -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_probe_uses_only_system_tools_without_changing_the_parent_path() {
+        let before = std::env::var_os("PATH");
+        let command = helper_probe_command(Path::new("brazierd.exe"));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [OsStr::new(PROBE_ARGUMENT)]
+        );
+        if let Some(windows) = std::env::var_os("SystemRoot") {
+            let expected = PathBuf::from(windows).join("System32");
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == "PATH" && value == Some(expected.as_os_str()))
+            );
+        }
+        assert_eq!(std::env::var_os("PATH"), before);
+    }
 
     #[test]
     fn launcher_arguments_preserve_profile_paths_and_command() {

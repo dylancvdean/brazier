@@ -42,11 +42,14 @@ pub(super) async fn catalogue(
         .map_err(ApiError::internal)?;
     let catalogue = client.catalogue.lock().await;
     let q = query.q.unwrap_or_default().to_ascii_lowercase();
-    let matches = catalogue
-        .models
-        .iter()
-        .filter(|entry| entry.repo.to_ascii_lowercase().contains(&q))
-        .collect::<Vec<_>>();
+    let matches = pirateface::ranking::rank(
+        catalogue
+            .models
+            .iter()
+            .filter(|entry| entry.repo.to_ascii_lowercase().contains(&q)),
+        &crate::hardware::detect(),
+        &state.data_dir,
+    );
     Ok(Json(
         json!({ "build": catalogue.build, "updated_at": catalogue.updated_at,
         "count": catalogue.models.len(), "matches": matches.len(),

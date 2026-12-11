@@ -1,18 +1,23 @@
 import { request } from './daemonClient'
+import type { QuantFit } from './components/manage/quant'
 
 const base = '/api/v1/models/pirateface'
-export interface PirateEntry { repo: string; revision: string; infohash: string; build: string }
+export interface PirateEntry {
+  repo: string; revision: string; infohash: string; build: string
+  fit: QuantFit | 'unsupported'; fit_note: string; estimated_weight_bytes: number | null; recommended: boolean
+}
 export interface PirateCatalogue {
   build: string | null; updated_at: number | null; count: number; matches: number
   models: PirateEntry[]; updating: boolean; error: string | null
 }
-export interface PirateSettings { download_kib: number; upload_kib: number; seed_ratio: number }
+export interface PirateSettings { download_kib: number; upload_kib: number; seed_ratio: number; seeding_enabled: boolean | null }
 export interface PiratePreview {
   listing: { repoId: string; revision: string; infohash: string; seeders: number | null
     quants: { quant: string; revision: string; files?: { path: string }[] }[] }
   files: { index: number; path: string; size: number }[]
 }
 export interface PirateTorrent {
+  seed_paused: boolean
   http_fallback: boolean
   hash: string; repo: string; revision: string; engine: string; installed: boolean; error: string | null
   selected: string[]
@@ -46,6 +51,7 @@ export function pirateFilePath(name: string, selected: string[]): string {
 export function pirateStatus(torrent: PirateTorrent): string {
   if (torrent.http_fallback) return 'Downloading from Hugging Face'
   if (torrent.error || torrent.stats?.error) return 'Error'
+  if (torrent.seed_paused) return torrent.installed ? 'Ready · seeding off' : 'Waiting for seeding choice'
   if (torrent.stats?.state === 'paused') return 'Paused'
   if (torrent.stats?.finished) return torrent.installed ? (torrent.engine === 'index' ? 'Index ready · seeding' : 'Ready · seeding') : 'Verifying'
   return torrent.stats?.state === 'live' ? 'Downloading' : 'Checking files'
