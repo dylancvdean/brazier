@@ -14,9 +14,9 @@ enum Theme {
     static let text = Color(hex: 0xEDEDEF)
     static let soft = Color(hex: 0xC8C8CD)
     static let muted = Color(hex: 0x7C7C82)
-    static var accent: Color { Color(hex: AccentSettings.shared.option.color) }
-    static var accentDark: Color { Color(hex: AccentSettings.shared.option.darkColor) }
-    static var onAccent: Color { Color(hex: AccentSettings.shared.option.onColor) }
+    static var accent: Color { AccentSettings.shared.option.dynamicColor(\.color) }
+    static var accentDark: Color { AccentSettings.shared.option.dynamicColor(\.darkColor) }
+    static var onAccent: Color { AccentSettings.shared.option.dynamicColor(\.onColor) }
 
     /// One ember glow at the top edge, as if the light source sits just off-screen.
     static var glow: some View {
@@ -37,6 +37,9 @@ extension Color {
 }
 
 extension View {
+    func emberAccent() -> some View { modifier(EmberAccentModifier()) }
+
+    func pointingHandCursor() -> some View { modifier(PointingHandCursor()) }
     /// A bordered panel, the Electron app's basic card.
     func emberCard(_ radius: CGFloat = 10, fill: Color = Theme.panel, stroke: Color = Theme.line) -> some View {
         background(fill, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
@@ -52,7 +55,7 @@ extension View {
     func emberModal() -> some View {
         background(Theme.glow)
             .preferredColorScheme(.dark)
-            .tint(Theme.accent)
+            .emberAccent()
             .groupBoxStyle(EmberGroupBoxStyle())
     }
 
@@ -70,7 +73,7 @@ extension View {
     func emberPopover() -> some View {
         background(Theme.panel)
             .preferredColorScheme(.dark)
-            .tint(Theme.accent)
+            .emberAccent()
     }
 
     /// A single outline for a control group, shared by the mode selector and
@@ -80,6 +83,44 @@ extension View {
             glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         } else {
             emberCard(8, fill: Theme.bg)
+        }
+    }
+}
+
+/// Observe in a View body so native control tint updates along with the custom
+/// colors. Computing tint only in App's Scene body left existing sidebars stale.
+private struct EmberAccentModifier: ViewModifier {
+    @State private var accents = AccentSettings.shared
+
+    func body(content: Content) -> some View {
+        let accent = accents.option.dynamicColor(\.color)
+        content.tint(accent).accentColor(accent)
+    }
+}
+
+/// SwiftUI can replace AppKit cursor rectangles while moving within a control.
+/// Continuous hover reapplies the hand without unbalanced cursor stack pushes.
+private struct PointingHandCursor: ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        content.onContinuousHover { phase in
+            switch phase {
+            case .active:
+                hovering = true
+                if enabled { NSCursor.pointingHand.set() }
+            case .ended:
+                if hovering && enabled { NSCursor.arrow.set() }
+                hovering = false
+            }
+        }
+        .onChange(of: enabled) { _, value in
+            if hovering { (value ? NSCursor.pointingHand : NSCursor.arrow).set() }
+        }
+        .onDisappear {
+            if hovering && enabled { NSCursor.arrow.set() }
+            hovering = false
         }
     }
 }
@@ -107,6 +148,7 @@ struct EmberToolbarIconButtonStyle: ButtonStyle {
             .background(active ? Theme.accentDark.opacity(0.65) : configuration.isPressed ? Theme.hover : .clear,
                         in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .contentShape(Rectangle())
+            .pointingHandCursor()
     }
 }
 
@@ -161,6 +203,7 @@ struct EmberIconButtonStyle: ButtonStyle {
                     .strokeBorder(active ? Theme.accent.opacity(0.35) : Theme.line))
                 .opacity(enabled ? 1 : 0.4)
                 .contentShape(Rectangle())
+                .pointingHandCursor()
                 .onHover { hovering = $0 }
         }
     }
@@ -184,6 +227,7 @@ struct EmberSidebarButtonStyle: ButtonStyle {
                 .padding(.horizontal, 10).frame(minHeight: 30)
                 .emberCard(8, fill: configuration.isPressed ? Theme.hover : hovering ? Theme.raised : Theme.panel)
                 .contentShape(Rectangle())
+                .pointingHandCursor()
                 .onHover { hovering = $0 }
         }
     }
@@ -216,6 +260,7 @@ struct EmberPrimaryButtonStyle: ButtonStyle {
                 .background(enabled ? Theme.accent.opacity(configuration.isPressed ? 0.8 : 1) : Theme.raised,
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .contentShape(Rectangle())
+                .pointingHandCursor()
         }
     }
 }
@@ -250,6 +295,7 @@ struct EmberSegmentedControl<Value: Hashable & Sendable>: View {
                 ForEach(items) { item in
                     Button { selection = item.value } label: { label(item) }
                         .buttonStyle(.plain)
+                        .pointingHandCursor()
                         .help(item.title)
                         .accessibilityAddTraits(selection == item.value ? .isSelected : [])
                         .background {
@@ -283,6 +329,7 @@ struct EmberSegmentedControl<Value: Hashable & Sendable>: View {
                         }
                 }
                 .buttonStyle(.plain)
+                .pointingHandCursor()
                 .help(item.title)
                 .accessibilityAddTraits(selection == item.value ? .isSelected : [])
             }

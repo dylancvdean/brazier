@@ -400,6 +400,7 @@ struct ChatView: View {
         .help(store.activeResidency?.description ?? store.model)
         .accessibilityLabel("Choose Model")
         .accessibilityValue(store.model)
+        .pointingHandCursor()
     }
 
     private func openActiveModelSettings(client: BrazierClient) {

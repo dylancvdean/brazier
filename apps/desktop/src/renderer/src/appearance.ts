@@ -4,10 +4,21 @@ export const ACCENT_PRESETS = {
   green: { accent: '#63d68b', dark: '#102a1b', onAccent: '#07190f' },
   violet: { accent: '#b59aff', dark: '#211738', onAccent: '#120c20' },
   rose: { accent: '#ff7fae', dark: '#331322', onAccent: '#200a12' },
-  gold: { accent: '#e8bc58', dark: '#2b220d', onAccent: '#1b1506' }
+  gold: { accent: '#e8bc58', dark: '#2b220d', onAccent: '#1b1506' },
+  // Resolve against the actual canvas color scheme, even if the OS preference
+  // differs. CSS updates these automatically when the canvas scheme changes.
+  monochrome: {
+    accent: 'light-dark(#000000, #ffffff)',
+    dark: 'light-dark(#e6e6e6, #222222)',
+    onAccent: 'light-dark(#ffffff, #000000)'
+  }
 } as const
 
 export type AccentPreset = keyof typeof ACCENT_PRESETS
+
+export const ACCENT_PRESET_LABELS: Record<AccentPreset, string> = {
+  ember: 'Ember', blue: 'Blue', green: 'Green', violet: 'Violet', rose: 'Rose', gold: 'Gold', monochrome: 'Black / White'
+}
 
 export const DEFAULT_ACCENT_PRESET: AccentPreset = 'ember'
 

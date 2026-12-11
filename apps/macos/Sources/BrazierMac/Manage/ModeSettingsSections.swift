@@ -307,18 +307,19 @@ struct CustomizationSection: View {
                     ForEach(AccentColorOption.all) { option in
                         Button { accents.selection = option.id } label: {
                             ZStack {
-                                Circle().fill(Color(hex: option.color))
+                                Circle().fill(option.dynamicColor(\.color))
                                 if accents.selection == option.id {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(Color(hex: option.onColor))
+                                        .foregroundStyle(option.dynamicColor(\.onColor))
                                 }
                             }
                             .frame(width: 24, height: 24)
-                            .overlay(Circle().strokeBorder(accents.selection == option.id ? Color(hex: option.color) : Theme.line))
+                            .overlay(Circle().strokeBorder(accents.selection == option.id ? option.dynamicColor(\.color) : Theme.line))
                             .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
+                        .pointingHandCursor()
                         .help(option.name)
                         .accessibilityLabel(option.name)
                         .accessibilityAddTraits(accents.selection == option.id ? .isSelected : [])

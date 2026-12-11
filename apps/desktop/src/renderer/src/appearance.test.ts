@@ -53,7 +53,8 @@ describe('accent appearance', () => {
       green: { accent: '#63d68b', dark: '#102a1b', onAccent: '#07190f' },
       violet: { accent: '#b59aff', dark: '#211738', onAccent: '#120c20' },
       rose: { accent: '#ff7fae', dark: '#331322', onAccent: '#200a12' },
-      gold: { accent: '#e8bc58', dark: '#2b220d', onAccent: '#1b1506' }
+      gold: { accent: '#e8bc58', dark: '#2b220d', onAccent: '#1b1506' },
+      monochrome: { accent: 'light-dark(#000000, #ffffff)', dark: 'light-dark(#e6e6e6, #222222)', onAccent: 'light-dark(#ffffff, #000000)' }
     })
     expect(Object.keys(ACCENT_PRESETS).every(isAccentPreset)).toBe(true)
     expect(isAccentPreset('unknown')).toBe(false)

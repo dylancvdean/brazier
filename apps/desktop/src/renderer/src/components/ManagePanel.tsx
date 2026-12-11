@@ -206,6 +206,7 @@ import {
 import { readChatTitleMode, writeChatTitleMode, type ChatTitleMode } from '../chatTitleMode'
 import {
   ACCENT_PRESETS,
+  ACCENT_PRESET_LABELS,
   isAccentPreset,
   readAccentPreset,
   setAccentPreset,
@@ -1563,7 +1564,7 @@ function CustomizationSection(props: SectionProps): React.JSX.Element {
             >
               {(Object.keys(ACCENT_PRESETS) as AccentPreset[]).map((preset) => (
                 <option key={preset} value={preset}>
-                  {preset.charAt(0).toUpperCase() + preset.slice(1)}
+                  {ACCENT_PRESET_LABELS[preset]}
                 </option>
               ))}
             </select>

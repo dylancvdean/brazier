@@ -85,14 +85,11 @@ struct ManageView: View {
     }
 
     private var sidebar: some View {
-        List(selection: Binding(get: { section }, set: { if let next = $0 { section = next } })) {
+        List {
             ForEach(ManageSection.groups, id: \.0) { title, sections in
                 Section(title) {
                     ForEach(sections) { item in
-                        Label(item.rawValue, systemImage: item.icon).tag(item)
-                            .foregroundStyle(section == item ? Theme.accent : Theme.text)
-                            .listRowBackground(section == item
-                                ? RoundedRectangle(cornerRadius: 6).fill(Theme.accentDark).padding(.horizontal, 6) : nil)
+                        ManageSidebarRow(item: item, selection: $section)
                     }
                 }
             }
@@ -207,13 +204,42 @@ struct ManageSidebarSections: View {
         ForEach(ManageSection.groups, id: \.0) { title, sections in
             Section(title) {
                 ForEach(sections) { item in
-                    Label(item.rawValue, systemImage: item.icon).tag("manage:\(item.rawValue)")
-                        .foregroundStyle(section == item ? Theme.accent : Theme.text)
-                        .listRowBackground(section == item
-                            ? RoundedRectangle(cornerRadius: 6).fill(Theme.accentDark).padding(.horizontal, 6) : nil)
+                    ManageSidebarRow(item: item, selection: $section)
                 }
             }
         }
+    }
+}
+
+/// Draw the selection ourselves: AppKit's sidebar selection material otherwise
+/// paints over listRowBackground using the system accent rather than our choice.
+private struct ManageSidebarRow: View {
+    let item: ManageSection
+    @Binding var selection: ManageSection
+    @State private var hovering = false
+
+    var body: some View {
+        let active = selection == item
+        Button { selection = item } label: {
+            HStack(spacing: 9) {
+                Image(systemName: item.icon).frame(width: 16).foregroundStyle(Theme.accent)
+                Text(item.rawValue).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .font(.system(size: 12.5, weight: active ? .semibold : .regular))
+            .foregroundStyle(active ? Theme.accent : hovering ? Theme.text : Theme.soft)
+            .padding(.horizontal, 9).padding(.vertical, 7)
+            .background(active ? Theme.accentDark : hovering ? Theme.hover : .clear,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .pointingHandCursor()
+        .onHover { hovering = $0 }
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .selectionDisabled()
+        .listRowInsets(EdgeInsets(top: 1, leading: 6, bottom: 1, trailing: 6))
+        .listRowBackground(Color.clear)
     }
 }
 

@@ -8,6 +8,7 @@
   /* True black, so an OLED panel switches those pixels off. Surfaces lift
      from it in small steps instead of washing the window grey. */
   --bg: #000000;
+  --sidebar: #060606;
   --panel: #0b0b0c;
   --panel-raised: #131315;
   --line: #1e1e20;
@@ -116,9 +117,9 @@ code {
 .welcome-mark {
   display: grid;
   place-items: center;
-  color: #24150b;
-  background: linear-gradient(145deg, #ff893b, #f67b29);
-  box-shadow: 0 6px 24px rgba(255, 146, 74, 0.12);
+  color: var(--on-accent);
+  background: linear-gradient(145deg, var(--accent), color-mix(in srgb, var(--accent) 85%, black));
+  box-shadow: 0 6px 24px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 /* The logo carries its own dark ground, so it sits on the sidebar without a
@@ -2341,7 +2342,7 @@ code {
   padding: 14px 10px;
   overflow-y: auto;
   border-right: 1px solid var(--line);
-  background: #060606;
+  background: var(--sidebar);
 }
 
 .manage-nav-group {
@@ -2375,12 +2376,13 @@ code {
 
 .manage-nav button:hover {
   color: var(--accent);
-  background: #090909;
+  background: color-mix(in srgb, var(--accent) 5%, var(--sidebar));
 }
 
 .manage-nav button.active {
   color: var(--accent);
-  background: #1a1a1a;
+  background: var(--accent-dark);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
 .manage-content {

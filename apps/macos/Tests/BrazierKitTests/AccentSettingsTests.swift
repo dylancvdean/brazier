@@ -58,6 +58,23 @@ final class AccentSettingsTests: XCTestCase {
         XCTAssertTrue(invalidated.value)
     }
 
+    func testMonochromeTracksCanvasAppearanceWithContrastingButtonText() {
+        let option = AccentColorOption.monochrome
+        XCTAssertEqual(option.resolved(for: .dark).color, 0xFFFFFF)
+        XCTAssertEqual(option.resolved(for: .dark).onColor, 0x000000)
+        XCTAssertEqual(option.resolved(for: .light).color, 0x000000)
+        XCTAssertEqual(option.resolved(for: .light).onColor, 0xFFFFFF)
+        XCTAssertEqual(AccentColorOption.ember.resolved(for: .light).color, AccentColorOption.ember.color)
+    }
+
+    func testMonochromeSelectionPersists() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AccentSettings(defaults: defaults)
+        settings.selection = "monochrome"
+        XCTAssertEqual(AccentSettings(defaults: defaults).option.id, "monochrome")
+    }
+
     private func isolatedDefaults() throws -> (UserDefaults, String) {
         let suite = "AccentSettingsTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

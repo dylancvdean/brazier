@@ -86,7 +86,7 @@ struct BrazierApp: App {
                           showingConnections: $showingConnections, showingDownloads: $showingDownloads)
                 .frame(minWidth: 820, minHeight: 560)
                 .preferredColorScheme(.dark)
-                .tint(Theme.accent)
+                .emberAccent()
                 .groupBoxStyle(EmberGroupBoxStyle())
                 .background(WorkspaceWindowReader(workspace: delegate.workspaceWindow))
                 .onAppear {
