@@ -14,7 +14,7 @@ mod session;
 use futures::StreamExt;
 use gpui_kit::{
     component::{
-        ActiveTheme,
+        ActiveTheme, Theme,
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
     },
@@ -22,7 +22,7 @@ use gpui_kit::{
     *,
 };
 use serde_json::Value;
-use session::{Event, Job, branch, text};
+use session::{Event, Job, TranscriptTarget, branch, text};
 use tokio::sync::mpsc::UnboundedSender;
 
 struct Desktop {
@@ -49,7 +49,8 @@ struct Desktop {
     muted: bool,
     voice_text: String,
     voice_model: String,
-    generating: bool,
+    dictating: bool,
+    media_cancel: Option<&'static str>,
     media_model: String,
     preview: Option<(String, std::sync::Arc<Image>)>,
     busy: bool,
@@ -144,7 +145,8 @@ impl Desktop {
             muted: false,
             voice_text: String::new(),
             voice_model: String::new(),
-            generating: false,
+            dictating: false,
+            media_cancel: None,
             media_model: String::new(),
             preview: None,
             editor: Default::default(),
@@ -194,8 +196,18 @@ impl Desktop {
                 self.voice_text.clear();
                 "Starting voice…"
             }
+            Job::Work(Command::Dictate(_)) => {
+                self.dictating = true;
+                "Opening microphone…"
+            }
+            Job::Work(Command::Preview(ref blob))
+                if matches!(blob["mime_type"].as_str(), Some("video/mp4" | "video/webm")) =>
+            {
+                self.media_cancel = Some("Cancel preview");
+                "Preparing video preview…"
+            }
             Job::Work(Command::Generate(..)) => {
-                self.generating = true;
+                self.media_cancel = Some("Cancel generation");
                 "Generating media…"
             }
             _ => "Loading…",
@@ -223,11 +235,18 @@ impl Desktop {
                 }
             }
             Event::Preview(hash, image) => self.preview = Some((hash, image)),
-            Event::Transcript(t) => {
+            Event::Transcript(t, TranscriptTarget::Agent) => {
+                self.fields.agent.update(cx, |s, cx| {
+                    s.set_value(format!("{} {}", s.value(), t).trim().to_owned(), window, cx)
+                });
+            }
+            Event::Transcript(t, target) => {
                 self.draft.update(cx, |s, cx| {
                     s.set_value(format!("{} {}", s.value(), t).trim().to_owned(), window, cx)
                 });
-                self.options.attachment = None;
+                if matches!(target, TranscriptTarget::Attachment) {
+                    self.options.attachment = None;
+                }
             }
             Event::Host(host) => {
                 self.host = host;
@@ -316,7 +335,8 @@ impl Desktop {
                     self.preview = None
                 }
                 self.voice_live = false;
-                self.generating = false;
+                self.dictating = false;
+                self.media_cancel = None;
                 self.streaming = false;
                 self.status = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
             }
@@ -774,6 +794,12 @@ impl Desktop {
                                     "Ctrl Enter to send"
                                 }),
                         )
+                        .child(task(
+                            "dictate",
+                            "Dictate",
+                            Command::Dictate(TranscriptTarget::Chat),
+                            cx,
+                        ))
                         .child(control("send", button, true, cx).on_click(cx.listener(
                             |view, _, window, cx| {
                                 if view.streaming {
@@ -879,9 +905,37 @@ impl Render for Desktop {
         if !self.notice.is_empty() {
             pane = pane.child(div().px_5().child(self.notice.clone()))
         }
-        if self.generating {
+        if self.dictating {
+            pane =
+                pane.child(
+                    row()
+                        .px_5()
+                        .gap_2()
+                        .child(control("discard-audio", "Discard", false, cx).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                let _ = v.jobs.send(Job::Stop);
+                                v.dictating = false;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            control(
+                                "send-audio",
+                                format!("Transcribe on {}", self.host),
+                                true,
+                                cx,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let _ = v.jobs.send(Job::UseRecording);
+                                v.dictating = false;
+                                cx.notify();
+                            })),
+                        ),
+                );
+        }
+        if let Some(label) = self.media_cancel {
             pane = pane.child(
-                control("cancel-gen", "Cancel generation", false, cx).on_click(cx.listener(
+                control("cancel-media", label, false, cx).on_click(cx.listener(
                     |view, _, _, cx| {
                         let _ = view.jobs.send(Job::Stop);
                         cx.notify()
@@ -942,6 +996,17 @@ fn main() {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
+                Theme::sync_system_appearance(Some(window), cx);
+                window
+                    .observe_window_appearance(|window, cx| {
+                        Theme::sync_system_appearance(Some(window), cx);
+                        cx.refresh_windows();
+                    })
+                    .detach();
+                #[cfg(target_os = "macos")]
+                if std::env::var("BRAZIER_APPEARANCE_SMOKE").as_deref() == Ok("1") {
+                    smoke::appearance(window, cx);
+                }
                 cx.new(|cx| Desktop::new(window, cx, jobs, events))
             })
             .detach_and_log_err(cx);

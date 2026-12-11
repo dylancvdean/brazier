@@ -107,3 +107,47 @@ pub async fn run() -> Result<()> {
     )?;
     Ok(())
 }
+
+// Exercise real AppKit appearance notifications without changing system preferences.
+#[cfg(target_os = "macos")]
+pub fn appearance(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    use gpui_kit::{
+        WindowAppearance::{Dark, Light},
+        component::{ActiveTheme, ThemeMode},
+    };
+    let initial = cx.window_appearance();
+    let opposite = if ThemeMode::from(initial) == ThemeMode::Dark {
+        Light
+    } else {
+        Dark
+    };
+    window
+        .spawn(cx, async move |cx| {
+            for (expected, next) in [
+                (initial, Some(Light)),
+                (Light, Some(Dark)),
+                (Dark, Some(opposite)),
+                (opposite, None),
+                (initial, None),
+            ] {
+                cx.background_executor()
+                    .timer(Duration::from_millis(600))
+                    .await;
+                cx.update(|window, cx| {
+                    let mode = ThemeMode::from(expected);
+                    eprintln!(
+                        "expected {mode:?}, window {:?}, theme {:?}",
+                        window.appearance(),
+                        cx.theme().mode
+                    );
+                    if ThemeMode::from(window.appearance()) != mode || cx.theme().mode != mode {
+                        std::process::exit(1);
+                    }
+                    cx.set_window_appearance(next);
+                })
+                .expect("appearance probe window closed");
+            }
+            cx.update(|_, cx| cx.quit()).expect("quit appearance probe");
+        })
+        .detach();
+}

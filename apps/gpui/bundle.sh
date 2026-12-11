@@ -40,7 +40,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleIconFile</key><string>Brazier.icns</string>
 <key>CFBundleShortVersionString</key><string>${version%%-*}</string>
 <key>CFBundleVersion</key><string>${GITHUB_RUN_NUMBER:-1}</string>
-<key>NSMicrophoneUsageDescription</key><string>Brazier uses your microphone during voice calls with your selected model.</string>
+<key>NSMicrophoneUsageDescription</key><string>Brazier uses your microphone when you dictate a message or start a voice call.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Brazier connects to paired devices and model hosts on your network.</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

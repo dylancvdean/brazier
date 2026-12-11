@@ -61,8 +61,16 @@ pub enum Job {
         options: Options,
     },
     Work(crate::workspace::Action),
+    UseRecording,
     Mute(bool),
     Stop,
+}
+
+#[derive(Clone, Copy)]
+pub enum TranscriptTarget {
+    Chat,
+    Agent,
+    Attachment,
 }
 
 pub enum Event {
@@ -73,7 +81,7 @@ pub enum Event {
         tokio::sync::oneshot::Sender<bool>,
     ),
     VoiceText(String),
-    Transcript(String),
+    Transcript(String, TranscriptTarget),
     Preview(String, std::sync::Arc<gpui_kit::Image>),
     Panel(crate::workspace::Page, Value, String),
     Library(Vec<Value>, Vec<Value>, Vec<Value>),
@@ -331,7 +339,7 @@ async fn execute(
             refresh(api, events).await?;
             return result;
         }
-        Job::Mute(_) | Job::Stop | Job::Connect(_) => return Ok(()),
+        Job::UseRecording | Job::Mute(_) | Job::Stop | Job::Connect(_) => return Ok(()),
         Job::Refresh => {}
     }
     refresh(api, events).await
@@ -341,7 +349,7 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
     let mut api = None;
     let mut remote: Option<Daemon> = None;
     while let Some(job) = jobs.recv().await {
-        if matches!(job, Job::Stop | Job::Mute(_)) {
+        if matches!(job, Job::UseRecording | Job::Stop | Job::Mute(_)) {
             continue;
         }
         let result = async {

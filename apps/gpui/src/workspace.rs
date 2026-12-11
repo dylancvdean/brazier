@@ -1,6 +1,7 @@
 mod browser;
 mod control;
-use crate::session::Job;
+mod video;
+use crate::session::{Job, TranscriptTarget};
 use crate::{
     daemon::{Daemon, checked},
     session::{Event, text},
@@ -92,6 +93,7 @@ pub enum Action {
     Search(String),
     FindKnowledge(String),
     InstallArchive(&'static str, String),
+    Dictate(TranscriptTarget),
     Transcribe(std::path::PathBuf),
     CreateAgent(String, String, String),
     Decide(String, String, Value, bool),
@@ -239,6 +241,16 @@ fn save(name: &str, bytes: &[u8]) -> Result<String> {
     Ok(format!("Saved {}", path.display()))
 }
 
+async fn transcribe(api: &Daemon, bytes: Vec<u8>) -> Result<String> {
+    use base64::Engine;
+    let transcript=checked(api.request(Method::POST,"/v1/audio/transcriptions")
+        .timeout(std::time::Duration::from_secs(120))
+        .json(&json!({"file_base64":base64::engine::general_purpose::STANDARD.encode(bytes),"mime_type":"audio/wav","engine":"whisper.cpp","stream":false}))).await?.json::<Value>().await?;
+    let result = text(&transcript["text"]);
+    ensure!(!result.trim().is_empty(), "No speech detected");
+    Ok(result)
+}
+
 pub async fn execute(
     api: &Daemon,
     action: Action,
@@ -349,8 +361,14 @@ pub async fn execute(
             Page::Models
         }
         Visit(p) => p,
+        Dictate(target) => {
+            if let Some(bytes) = crate::voice::dictate(events, jobs).await? {
+                events.unbounded_send(Event::Status("Transcribing…".into()))?;
+                events.unbounded_send(Event::Transcript(transcribe(api, bytes).await?, target))?;
+            }
+            return Ok(());
+        }
         Transcribe(file) => {
-            use base64::Engine;
             let meta = tokio::fs::metadata(&file).await?;
             ensure!(
                 meta.is_file() && meta.len() <= 32 * 1024 * 1024,
@@ -361,8 +379,10 @@ pub async fn execute(
                 bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
                 "Expected WAV audio"
             );
-            let transcript=checked(api.request(Method::POST,"/v1/audio/transcriptions").json(&json!({"file_base64":base64::engine::general_purpose::STANDARD.encode(bytes),"mime_type":"audio/wav","engine":"whisper.cpp","stream":false}))).await?.json::<Value>().await?;
-            events.unbounded_send(Event::Transcript(text(&transcript["text"])))?;
+            events.unbounded_send(Event::Transcript(
+                transcribe(api, bytes).await?,
+                TranscriptTarget::Attachment,
+            ))?;
             return Ok(());
         }
         FindKnowledge(q) => {
@@ -510,10 +530,24 @@ pub async fn execute(
                 Some("video/webm") => "webm",
                 _ => "bin",
             };
-            let mut response =
-                checked(api.request(Method::GET, &format!("/api/v1/blobs/{hash}"))).await?;
+            let download = checked(api.request(Method::GET, &format!("/api/v1/blobs/{hash}")));
+            let mut response = tokio::select! {
+                result = download => result?,
+                _ = jobs.recv() => return Ok(()),
+            };
             if matches!(action, Preview(_)) {
                 use gpui_kit::{Image, ImageFormat};
+                if matches!(ext, "mp4" | "webm") {
+                    let bytes = tokio::select! {
+                        result = video::preview(response, ext) => result?,
+                        _ = jobs.recv() => return Ok(()),
+                    };
+                    events.unbounded_send(Event::Preview(
+                        hash,
+                        std::sync::Arc::new(Image::from_bytes(ImageFormat::Gif, bytes)),
+                    ))?;
+                    return Ok(());
+                }
                 let format = match ext {
                     "png" => ImageFormat::Png,
                     "jpg" => ImageFormat::Jpeg,

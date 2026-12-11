@@ -20,7 +20,7 @@ pub struct Fields {
     schedule: Entity<InputState>,
     desktop: Entity<InputState>,
     browser: Entity<InputState>,
-    agent: Entity<InputState>,
+    pub(super) agent: Entity<InputState>,
     generate: Entity<InputState>,
     search: Entity<InputState>,
     memory: Entity<InputState>,
@@ -727,17 +727,30 @@ impl Desktop {
                     });
             }
             let id = id.clone();
-            body = body.child(form(
-                &self.fields.agent,
-                "Continue",
-                move |_, p, _| A::Run(id.clone(), p),
-                cx,
-            ));
+            body = body
+                .child(task(
+                    "dictate-task",
+                    "Dictate follow-up",
+                    A::Dictate(TranscriptTarget::Agent),
+                    cx,
+                ))
+                .child(form(
+                    &self.fields.agent,
+                    "Continue",
+                    move |_, p, _| A::Run(id.clone(), p),
+                    cx,
+                ));
         } else {
             body = body
                 .child(heading("New sandboxed session"))
                 .child(format!("Model · {}   /   {}", self.model, self.host))
                 .child(Input::new(&self.fields.folder))
+                .child(task(
+                    "dictate-task",
+                    "Dictate task",
+                    A::Dictate(TranscriptTarget::Agent),
+                    cx,
+                ))
                 .child(form(
                     &self.fields.agent,
                     "Run task",
@@ -824,12 +837,25 @@ impl Desktop {
                     .when(
                         matches!(
                             item["blob"]["mime_type"].as_str(),
-                            Some("image/png" | "image/jpeg" | "image/webp")
+                            Some(
+                                "image/png"
+                                    | "image/jpeg"
+                                    | "image/webp"
+                                    | "video/mp4"
+                                    | "video/webm"
+                            )
                         ),
                         |d| {
                             d.child(task(
                                 ("preview", i),
-                                "Preview",
+                                if item["blob"]["mime_type"]
+                                    .as_str()
+                                    .is_some_and(|m| m.starts_with("video/"))
+                                {
+                                    "Preview 6 s"
+                                } else {
+                                    "Preview"
+                                },
                                 A::Preview(item["blob"].clone()),
                                 cx,
                             ))
@@ -847,6 +873,7 @@ impl Desktop {
             {
                 body = body.child(
                     img(image.clone())
+                        .id(("media-preview", i))
                         .w_full()
                         .h(px(360.))
                         .flex_shrink_0()

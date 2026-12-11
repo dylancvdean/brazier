@@ -112,26 +112,33 @@ fn playback<T: SizedSample + FromSample<f32>>(
     )?)
 }
 
-fn devices(tx: Mic, rx: Receiver<Vec<f32>>, mute: Arc<AtomicBool>) -> Result<(Stream, Stream)> {
-    let host = cpal::default_host();
-    let mic = host
+macro_rules! stream {
+    ($func:ident, $dev:expr, $conf:expr, $($a:expr),+) => {
+        match $conf.sample_format() {
+            SampleFormat::F32 => $func::<f32>($dev, $conf, $($a),+),
+            SampleFormat::I16 => $func::<i16>($dev, $conf, $($a),+),
+            SampleFormat::U16 => $func::<u16>($dev, $conf, $($a),+),
+            SampleFormat::I32 => $func::<i32>($dev, $conf, $($a),+),
+            _ => bail!("Unsupported audio device format"),
+        }
+    }
+}
+
+fn microphone(tx: Mic, mute: Arc<AtomicBool>) -> Result<Stream> {
+    let mic = cpal::default_host()
         .default_input_device()
         .context("No microphone available")?;
+    let input = mic.default_input_config()?;
+    stream!(capture, mic, input, tx, mute)
+}
+
+fn devices(tx: Mic, rx: Receiver<Vec<f32>>, mute: Arc<AtomicBool>) -> Result<(Stream, Stream)> {
+    let host = cpal::default_host();
     let speaker = host
         .default_output_device()
         .context("No speaker available")?;
-    let input = mic.default_input_config()?;
     let output = speaker.default_output_config()?;
-    macro_rules! stream {($func:ident,$dev:expr,$conf:expr,$($a:expr),+) => {
- match $conf.sample_format(){
- SampleFormat::F32=>$func::<f32>($dev,$conf,$($a),+),
- SampleFormat::I16=>$func::<i16>($dev,$conf,$($a),+),
- SampleFormat::U16=>$func::<u16>($dev,$conf,$($a),+),
- SampleFormat::I32=>$func::<i32>($dev,$conf,$($a),+),
- _=>bail!("Unsupported audio device format")
- }
- }}
-    let input = stream!(capture, mic, input, tx, mute)?;
+    let input = microphone(tx, mute)?;
     let output = stream!(playback, speaker, output, rx)?;
     output.play()?;
     input.play()?;
@@ -382,9 +389,103 @@ pub async fn run(
     Ok(())
 }
 
+// whisper.cpp accepts mono 16 kHz signed PCM. Store only the downsampled audio.
+fn append_pcm(pcm: &mut Vec<u8>, frame: &Audio) {
+    for samples in frame.as_chunks::<3>().0 {
+        let mono = samples.iter().sum::<f32>() / 3.;
+        pcm.extend_from_slice(&((mono * 32767.) as i16).to_le_bytes());
+    }
+}
+
+fn wav(pcm: Vec<u8>) -> Vec<u8> {
+    let len = pcm.len() as u32;
+    let mut bytes = Vec::with_capacity(44 + pcm.len());
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    for value in [16u32, 0x00010001, 16000, 32000] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&len.to_le_bytes());
+    bytes.extend(pcm);
+    bytes
+}
+
+pub async fn dictate(
+    events: &UnboundedSender<Event>,
+    jobs: &mut UnboundedReceiver<Job>,
+) -> Result<Option<Vec<u8>>> {
+    let (tx, mut frames) = mpsc::channel(25);
+    let (shutdown, stop) = std::sync::mpsc::channel::<()>();
+    let (ready, started) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("Brazier dictation".into())
+        .spawn(move || {
+            let stream = microphone(tx, Arc::default()).and_then(|stream| {
+                stream.play()?;
+                Ok(stream)
+            });
+            match stream {
+                Ok(_input) => {
+                    let _ = ready.send(Ok(()));
+                    let _ = stop.recv();
+                }
+                Err(err) => {
+                    let _ = ready.send(Err(err));
+                }
+            }
+        })?;
+    tokio::select! {
+        result = started => result??,
+        _ = jobs.recv() => return Ok(None),
+    }
+    let mut pcm = Vec::new();
+    let limit = tokio::time::sleep(Duration::from_secs(60));
+    tokio::pin!(limit);
+    let mut seconds = 0;
+    let mut approved = false;
+    while pcm.len() < 60 * 32000 {
+        if pcm.len() >= seconds * 32000 {
+            events.unbounded_send(Event::Status(format!("Recording · {seconds} / 60 s")))?;
+            seconds += 1;
+        }
+        tokio::select! {
+            _ = &mut limit => break,
+            job = jobs.recv() => match job {
+                Some(Job::UseRecording) => {approved=true;break},
+                _ => return Ok(None),
+            },
+            frame = frames.recv() => append_pcm(&mut pcm, &frame.context("Microphone disconnected")?),
+        }
+    }
+    drop(shutdown);
+    ensure!(!pcm.is_empty(), "No audio captured");
+    if !approved {
+        events.unbounded_send(Event::Status("Recording stopped at 60 s".into()))?;
+        if !matches!(jobs.recv().await, Some(Job::UseRecording)) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(wav(pcm)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dictation_wave_format() {
+        let mut pcm = Vec::new();
+        append_pcm(&mut pcm, &[1.; FRAME]);
+        let bytes = wav(pcm);
+        assert_eq!(bytes.len(), 44 + 640);
+        assert_eq!(&bytes[24..28], &16000u32.to_le_bytes());
+        assert_eq!(&bytes[40..44], &640u32.to_le_bytes());
+        assert_eq!(&bytes[44..46], &i16::MAX.to_le_bytes());
+    }
+
     #[test]
     fn fragmented_ogg_round_trip() -> Result<()> {
         let mut encoder = Outgoing::new()?;
