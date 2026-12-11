@@ -347,6 +347,10 @@ async fn events(
             if current_auth(&state, &auth).await.is_err() {
                 break;
             }
+            // Only close on an empty batch read after shutdown signalled closure.
+            // If shutdown races this query, the registered waiter wakes us to
+            // read again, including any cancellation committed in the meantime.
+            let closing = state.agent_runs.close_streams.load(Ordering::Acquire);
             // Read the status before the batch: once terminal, the transaction
             // which wrote the status also made the terminal event visible.
             let Ok(Some(run)) = state.db.agent_run(&session_id, &run_id).await else { break };
@@ -358,7 +362,7 @@ async fn events(
                 }
             };
             if rows.is_empty() {
-                if !run.is_live() || state.agent_runs.close_streams.load(Ordering::Acquire) {
+                if !run.is_live() || closing {
                     break;
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(1), changed).await;

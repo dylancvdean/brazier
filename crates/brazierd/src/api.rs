@@ -12939,7 +12939,16 @@ mod tests {
             .await
             .unwrap();
             let sse = std::str::from_utf8(&collected).unwrap();
-            assert!(sse.contains("event: run-cancelled"), "{sse}");
+            let events: Vec<_> = sse
+                .lines()
+                .filter_map(|line| line.strip_prefix("event: "))
+                .collect();
+            assert_eq!(events.last(), Some(&"run-cancelled"), "{sse}");
+            assert_eq!(
+                events.iter().filter(|&&e| e == "run-cancelled").count(),
+                1,
+                "{sse}"
+            );
             let (_, expired) =
                 get_request(&app, &format!("/api/v1/agent/approvals/{approval}")).await;
             assert_eq!(expired["status"], "expired");
