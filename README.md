@@ -21,7 +21,7 @@ models. It features LLMs with llama.cpp, mlx-lm, mlx-vlm, and vLLM backends; ima
 | Feature | Status |
 | --- | --- |
 | Platforms | 🟨 Beta candidates for macOS Apple Silicon, Linux x64, and Windows x64; Windows packaging is experimental |
-| Desktop app | ✅ Electron workspaces for chat, generation, voice, agents, computer use, and model management |
+| Desktop app | GPUI is the default for development and upcoming desktop packages. The earlier Electron and separate SwiftUI clients remain available. |
 | Customization | ✅ Manage → Customization toggles workspace modes and app update preferences |
 | Engines | ✅ llama.cpp, MLX-LM/VLM, stable-diffusion.cpp, whisper.cpp, WhisperKit, Nemotron ASR, PersonaPlex, and remote OpenAI-compatible servers |
 | Custom engine builds | ✅ Build llama.cpp, MLX, whisper.cpp, stable-diffusion.cpp, and PersonaPlex forks from a repository URL on supported platforms |
@@ -50,15 +50,15 @@ managed runtime. stable-diffusion.cpp follows its upstream rolling release strea
 ### GPUI desktop
 
 The default development client lives in [apps/gpui](apps/gpui). With Rust 1.100
-and the platform build tools installed, build both executables together.
+and the platform build tools installed, build the client, daemon and safety helper together. Linux builds also need ALSA and Opus development headers.
 
 ```sh
-cargo build --locked -p brazier -p brazierd
+cargo build --locked -p brazier -p brazierd -p brazier-safety --features brazierd/voice
 cargo run --locked -p brazier
 ```
 
 The root `pnpm build` and `pnpm dev` commands also target GPUI. Keep the
-two binaries together. On macOS, `bash apps/gpui/bundle.sh` creates an
+three binaries together. On macOS, `bash apps/gpui/bundle.sh` creates an
 ad hoc signed `apps/gpui/dist/Brazier GPUI.app`. Pass `release` for an optimized build.
 
 GPUI shares the local desktop daemon, models and conversation database.

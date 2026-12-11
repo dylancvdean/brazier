@@ -12,6 +12,7 @@ pub struct Daemon {
     client: Client,
     origin: String,
     key: String,
+    local_control: Option<String>,
     _owner: Option<Owner>,
 }
 
@@ -72,7 +73,7 @@ fn local_origin(address: &str) -> bool {
         .is_some_and(|a| a.port() != 0 && a.ip().is_loopback() && address == format!("http://{a}"))
 }
 
-fn remote_origin(input: &str) -> Result<String> {
+pub(crate) fn remote_origin(input: &str) -> Result<String> {
     let url = reqwest::Url::parse(input)?;
     ensure!(
         url.scheme() == "https"
@@ -96,7 +97,17 @@ impl Daemon {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()?;
+        Self::verified(client, origin, key, None).await
+    }
+    pub(crate) async fn verified(
+        client: Client,
+        origin: String,
+        key: String,
+        expected: Option<&str>,
+    ) -> Result<Self> {
+        ensure!(!key.is_empty(), "Missing credential");
         let api = Self {
+            local_control: None,
             client,
             origin,
             key,
@@ -113,6 +124,12 @@ impl Daemon {
             info["product"] == "brazier" && info["management_api"]["major"] == 1,
             "Unsupported Brazier host"
         );
+        if let Some(instance) = expected {
+            ensure!(
+                info["daemon"]["instance_id"] == instance,
+                "Unexpected host identity"
+            );
+        }
         Ok(api)
     }
     pub fn owns_child(&self) -> bool {
@@ -157,6 +174,7 @@ impl Daemon {
                     client,
                     origin: origin.to_owned(),
                     key,
+                    local_control: info["local_control_key"].as_str().map(str::to_owned),
                     _owner: owner,
                 });
             }
@@ -183,6 +201,28 @@ impl Daemon {
         bail!("No verified desktop daemon. Check the data directory and quit incompatible hosts.")
     }
 
+    pub fn local_request(&self, path: &str) -> Result<RequestBuilder> {
+        let proof = self
+            .local_control
+            .as_ref()
+            .context("Desktop control requires a local daemon")?;
+        Ok(self
+            .request(Method::POST, path)
+            .header("x-brazier-local-control", proof))
+    }
+    pub async fn access(&self, enabled: bool) -> Result<()> {
+        let proof = self
+            .local_control
+            .as_ref()
+            .context("Requires this computer")?;
+        checked(
+            self.request(Method::PUT, "/api/v1/daemon/remote-access")
+                .header("x-brazier-local-control", proof)
+                .json(&serde_json::json!({"enabled":enabled,"port":7614})),
+        )
+        .await?;
+        Ok(())
+    }
     pub fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.client
             .request(method, format!("{}{path}", self.origin))

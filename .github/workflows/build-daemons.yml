@@ -42,9 +42,9 @@ jobs:
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
-            cargo build --release --locked -p brazierd -p brazier-safety -p brazier-input-guard
+            cargo build --release --locked -p brazierd --features brazierd/voice -p brazier-safety -p brazier-input-guard
           else
-            cargo build --release --locked -p brazierd -p brazier-safety
+            cargo build --release --locked -p brazierd --features brazierd/voice -p brazier-safety
           fi
       - name: Stage binaries with source identity
         shell: bash
@@ -58,3 +58,45 @@ jobs:
           path: ${{ runner.temp }}/daemon-artifact/*
           retention-days: 3
           if-no-files-found: error
+
+      # Test the real installer on branch builds without publishing or using
+      # signing credentials. Tags use the signed packaging steps in release.yml.
+      - name: Prepare installer check
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && runner.os != 'macOS'
+        shell: bash
+        run: |
+          echo 'CHECK_INSTALLER=1' >> "$GITHUB_ENV"
+          echo 'OPUS_STATIC=1' >> "$GITHUB_ENV"
+          echo 'CMAKE_POLICY_VERSION_MINIMUM=3.5' >> "$GITHUB_ENV"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y libasound2-dev libopus-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libwayland-dev libvulkan-dev
+          fi
+      - uses: pnpm/action-setup@v4
+        if: env.CHECK_INSTALLER == '1'
+      - uses: actions/setup-node@v4
+        if: env.CHECK_INSTALLER == '1'
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Assemble unsigned GPUI test package
+        if: env.CHECK_INSTALLER == '1'
+        shell: bash
+        run: |
+          cargo build --release --locked -p brazier
+          pnpm install --frozen-lockfile
+          node scripts/third-party-licenses.mjs gpui target/THIRD_PARTY_LICENSES.txt
+          node apps/gpui/stage.mjs
+      - name: Package without publishing
+        if: env.CHECK_INSTALLER == '1'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            pnpm --filter @brazier/desktop exec electron-builder --prepackaged "$GPUI_STAGE" --linux AppImage --x64 --publish never
+          else
+            pnpm --filter @brazier/desktop exec electron-builder --prepackaged "$GPUI_STAGE" --win nsis --x64 --publish never
+          fi
+      - uses: ./.github/actions/check-gpui-installers
+        if: env.CHECK_INSTALLER == '1'
+        with:
+          commit: ${{ inputs.ref }}

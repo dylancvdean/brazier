@@ -47,7 +47,9 @@ function crates(binaries) {
     const item = packages.get(id);
     return {
       name: item.name, version: item.version, license: item.license ?? 'see text', source: item.repository ?? '',
-      text: textIn(dirname(item.manifest_path)),
+      // audiopus_sys may link its bundled libopus into the native executable.
+      text: [textIn(dirname(item.manifest_path)), item.name === 'audiopus_sys'
+        ? readFileSync(join(dirname(item.manifest_path), 'opus/COPYING'), 'utf8') : ''].filter(Boolean).join('\n\n'),
     };
   });
 }

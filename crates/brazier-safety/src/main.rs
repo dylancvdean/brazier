@@ -13,7 +13,20 @@ async fn main() -> anyhow::Result<()> {
     linux::run().await
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
-    anyhow::bail!("the native safety helper is currently used only on Linux")
+    unsafe extern "C" {
+        fn brazier_overlay() -> i32;
+    }
+    // Called on the main thread, which owns AppKit for this helper's lifetime.
+    anyhow::ensure!(
+        unsafe { brazier_overlay() } == 0,
+        "Could not register the native indicator and Escape shortcut"
+    );
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("the native safety helper is unavailable on this platform")
 }

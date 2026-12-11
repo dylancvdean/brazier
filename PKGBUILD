@@ -12,7 +12,7 @@ license=('MIT')
 # The daemon is built as a stripped Cargo release binary; makepkg's debug
 # package/index hook has no DWARF data to process.
 options=(!debug !lto)
-depends=('libxkbcommon-x11' 'libxcb' 'fontconfig' 'vulkan-icd-loader')
+depends=('alsa-lib' 'opus' 'libxkbcommon-x11' 'libxcb' 'fontconfig' 'vulkan-icd-loader')
 makedepends=('cargo' 'git' 'nodejs' 'rust')
 # Host packages Brazier uses when building or preparing engine runtimes from
 # the app. None are required just to launch the UI against a prebuilt runtime.
@@ -46,7 +46,7 @@ build() {
   export CFLAGS="${CFLAGS//-flto=auto/}"
   export CXXFLAGS="${CXXFLAGS//-flto=auto/}"
   cargo clean
-  cargo build --release --locked -p brazier -p brazierd -p brazier-safety -p brazier-input-guard
+  cargo build --release --locked -p brazier -p brazierd --features brazierd/voice -p brazier-safety -p brazier-input-guard
   node scripts/third-party-licenses.mjs gpui target/THIRD_PARTY_LICENSES.txt
 }
 

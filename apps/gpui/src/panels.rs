@@ -8,12 +8,17 @@ pub fn chat_model(m: &Value) -> bool {
 }
 
 pub struct Fields {
+    persona: Entity<InputState>,
+    speaker: Entity<InputState>,
+    invite: Entity<InputState>,
+    share: Entity<InputState>,
     origin: Entity<InputState>,
     key: Entity<InputState>,
     knowledge: Entity<InputState>,
     folder: Entity<InputState>,
     zot: Entity<InputState>,
     schedule: Entity<InputState>,
+    desktop: Entity<InputState>,
     browser: Entity<InputState>,
     agent: Entity<InputState>,
     generate: Entity<InputState>,
@@ -26,9 +31,12 @@ impl Fields {
         let mut field =
             |label: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(label));
         Self {
+            persona: field("Optional persona or instructions"),
+            speaker: field("Optional voice prompt path on host"),
             folder: field("Optional workspace folder on the selected host"),
             zot: field("New Zot name"),
             schedule: field("Daily task prompt"),
+            desktop: field("Task for this computer"),
             browser: field("What should the browser do?"),
             agent: field("Task for the sandboxed agent"),
             generate: field("Describe the scene"),
@@ -36,7 +44,13 @@ impl Fields {
             memory: field("A fact to remember"),
             title: field("Conversation title"),
             knowledge: field("Search installed sources"),
+            share: field("This computer’s HTTPS address, e.g. https://192.168.1.10:7614"),
             origin: field("https://host.example"),
+            invite: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("Paste one-time invitation")
+            }),
             key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
@@ -89,7 +103,8 @@ impl Desktop {
         for (i, pair) in [
             [Page::Chat, Page::Agents],
             [Page::Generate, Page::Zots],
-            [Page::Computer, Page::Knowledge],
+            [Page::Voice, Page::Computer],
+            [Page::Knowledge, Page::Tools],
             [Page::Memories, Page::Runtimes],
         ]
         .into_iter()
@@ -114,6 +129,19 @@ impl Desktop {
     }
 
     pub fn transfer(&self, i: usize, job: &Value, cx: &Context<Self>) -> Div {
+        if job["kind"] == "runtime-build"
+            && matches!(
+                job["status"].as_str(),
+                Some("pending" | "running" | "downloading" | "queued")
+            )
+        {
+            return row().child(task(
+                ("cancel-build", i),
+                "Cancel build",
+                A::CancelBuild(text(&job["id"])),
+                cx,
+            ));
+        }
         let ops: &[&str] = match job["status"].as_str() {
             Some("paused" | "failed") => &["resume", "cancel"],
             Some("completed" | "cancelled" | "canceled") => &["dismiss"],
@@ -213,11 +241,18 @@ impl Desktop {
             .gap_3();
 
         match &self.page {
+            Page::Recommendations => self.recommendations_panel(body, cx),
+            Page::Updates => self.updates_panel(body, cx),
+            Page::Voice => self.voice_panel(body, cx),
+            Page::Devices => self.devices_panel(body, cx),
+            Page::Build => self.build_panel(body, cx),
+            Page::Profile(id) => self.profile_panel(body, id, cx),
             Page::Host => self.host_panel(body, cx),
             Page::Archives(source) => self.archives_panel(body, source, cx),
             Page::Agents | Page::Agent(_) => self.agents_panel(body, cx),
             Page::Generate => self.generate_panel(body, cx),
             Page::Zots => self.zots_panel(body, cx),
+            Page::Control => self.control_panel(body, cx),
             Page::Computer => self.computer_panel(body, cx),
             Page::Steps(id) => self.steps_panel(body, id, cx),
             Page::Tools => self.tools_panel(body, cx),
@@ -250,9 +285,346 @@ impl Desktop {
             .child(heading("Inference host"))
             .child(format!("Current · {}", self.host))
             .child(local);
+        if self.host == "This computer" {
+            body = body.child(task(
+                "paired",
+                "Share this computer and manage devices",
+                A::Visit(Page::Devices),
+                cx,
+            ));
+        }
+        if cfg!(target_os = "macos") {
+            body = body.child(task(
+                "saved",
+                "Load saved hosts from Keychain",
+                A::Saved,
+                cx,
+            ));
+            for (i, p) in entries(&self.panel["profiles"]).iter().enumerate() {
+                body = body.child(task(
+                    ("saved-host", i),
+                    format!("{} · {}", text(&p["name"]), text(&p["origin"])),
+                    A::Reconnect(text(&p["id"])),
+                    cx,
+                ));
+            }
+        }
+        body=body.child(heading("Pair with another host"))
+            .child("Only preview invites from a trusted source. The host receives the one-time code. Unsaved credentials last until you disconnect or quit.")
+            .child(form(&self.fields.invite,"Preview invitation",|_,s,_|A::CheckInvite(s),cx));
+        let review = &self.panel["preview"];
+        if review.is_object() {
+            body = body
+                .child(format!(
+                    "{} · {} · account {}",
+                    text(&review["daemon"]["display_name"]),
+                    text(&self.panel["origin"]),
+                    text(&review["user"]["name"])
+                ))
+                .child(format!("Access · {}", review["pairing"]["scopes"]))
+                .child(format!(
+                    "Certificate · {}",
+                    self.panel["invite"]["certificateSha256"]
+                        .as_str()
+                        .unwrap_or("System trust")
+                ))
+                .child(task(
+                    "claim",
+                    "Pair and switch host",
+                    A::Claim(self.panel.clone(), false),
+                    cx,
+                ));
+            if cfg!(target_os = "macos") {
+                body = body.child(task(
+                    "save-invite",
+                    "Pair and save in Keychain",
+                    A::Claim(self.panel.clone(), true),
+                    cx,
+                ));
+            }
+        }
         body.child(heading("Remote HTTPS"))
             .child("Only connect to a trusted host. Switching hosts clears the current draft, file and tool selection.")
             .child(Input::new(&self.fields.origin)).child(Input::new(&self.fields.key)).child(connect)
+    }
+    fn updates_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        body = body
+            .child(heading("Brazier desktop"))
+            .child(format!("Installed · {}", env!("CARGO_PKG_VERSION")));
+        if let Some(path) = self.panel["path"].as_str() {
+            let path = std::path::PathBuf::from(path);
+            return body
+                .child("Quit Brazier before installing the new version.")
+                .child(
+                    control("reveal", "Show installer", true, cx)
+                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                );
+        }
+        if let Some(version) = self.panel["version"].as_str() {
+            body = body.child(format!(
+                "Available · {version} · {}",
+                text(&self.panel["file"])
+            ));
+            if self.busy {
+                body = body.child(
+                    control("cancel-update", "Cancel download", false, cx).on_click(cx.listener(
+                        |v, _, _, _| {
+                            let _ = v.jobs.send(Job::Stop);
+                        },
+                    )),
+                );
+            } else {
+                body = body.child(task(
+                    "download-update",
+                    "Download and verify installer",
+                    A::Update(version.to_owned()),
+                    cx,
+                ));
+            }
+        } else {
+            body = body.child("No newer compatible GPUI release found.")
+        }
+        body
+    }
+    fn recommendations_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        let data = &self.panel;
+        body=body.child(heading("Set up your workspace")).child(format!("Selected host · {}",self.host))
+         .child("Choose a model below, then select it in Models & downloads. Use Runtimes to install the matching engine.")
+         .child(row().gap_2().child(task("models-back","Models & downloads",A::Visit(Page::Models),cx)).child(task("runtime","Runtimes",A::Visit(Page::Runtimes),cx)));
+        if let Some(reason) = data["reason"].as_str() {
+            body = body.child(reason.to_owned())
+        }
+        for (key, title) in [
+            ("text", "Chat"),
+            ("agent", "Agent"),
+            ("computer_use", "Computer use"),
+            ("image", "Images"),
+            ("video", "Video"),
+        ] {
+            let entry = &data["categories"][key];
+            if entry.is_null() {
+                continue;
+            }
+            body = body
+                .child(heading(title))
+                .child(text(&entry["label"]))
+                .child(text(&entry["summary"]));
+            if let Some(problem) = entry["unresolved"].as_str() {
+                body = body.child(problem.to_owned());
+                continue;
+            }
+            if entry["tight"] == true {
+                body = body.child("This model may exceed your available memory.")
+            }
+            if !entries(&entry["files"]).is_empty() {
+                let gb = entry["bytes"].as_u64().unwrap_or_default() as f64 / 1e9;
+                body = body.child(task(
+                    key,
+                    format!(
+                        "Queue {} · {gb:.1} GB plus companion files",
+                        text(&entry["quant"])
+                    ),
+                    A::Recommended(entry.clone()),
+                    cx,
+                ));
+            }
+            for (i, part) in entries(&entry["parts"])
+                .iter()
+                .chain(std::iter::once(entry))
+                .enumerate()
+            {
+                if let Some(id) = part["bundle_id"].as_str() {
+                    body = body.child(task(
+                        (key, i),
+                        format!("Queue {id}"),
+                        A::Bundle(id.into()),
+                        cx,
+                    ));
+                }
+            }
+        }
+        for (i, entry) in entries(&data["voice"]["models"]).iter().enumerate() {
+            if entry["kind"] == "personaplex" || entry["kind"] == "streaming-asr" {
+                body = body
+                    .child(heading("Voice"))
+                    .child(text(&entry["summary"]))
+                    .child(task(
+                        ("voice", i),
+                        format!("Queue {}", text(&entry["label"])),
+                        A::Snapshot(text(&entry["kind"]), text(&entry["repo_id"])),
+                        cx,
+                    ));
+            }
+        }
+        body
+    }
+    fn voice_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        body = body.child(heading("PersonaPlex")).child(format!(
+            "Microphone audio goes to {} while connected. Use headphones to prevent feedback.",
+            self.host
+        ));
+        if self.voice_live {
+            body = body.child(
+                row()
+                    .gap_2()
+                    .child(
+                        control(
+                            "mute",
+                            if self.muted {
+                                "Unmute microphone"
+                            } else {
+                                "Mute microphone"
+                            },
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.muted = !v.muted;
+                            let _ = v.jobs.send(Job::Mute(v.muted));
+                            cx.notify()
+                        })),
+                    )
+                    .child(
+                        control("hangup", "End call", true, cx).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                let _ = v.jobs.send(Job::Stop);
+                                v.status = "Ending call…".into();
+                                cx.notify()
+                            },
+                        )),
+                    ),
+            );
+        } else if self.panel["features"]["voice_enabled"] != true {
+            body = body.child("This host needs a voice-enabled daemon.");
+        } else {
+            if self.panel["features"]["audio_interfaces"]["realtime_voice"]["available"] != true {
+                body=body.child("Voice is not ready. Install a PersonaPlex runtime and choose a voice model on the host.");
+            }
+            for (i, m) in self
+                .models
+                .iter()
+                .filter(|m| {
+                    text(&m["id"]).starts_with("personaplex:")
+                        || entries(&m["operations"])
+                            .iter()
+                            .any(|o| o == "realtime-voice")
+                })
+                .enumerate()
+            {
+                let id = text(&m["id"]);
+                body = body.child(
+                    control(("voice-model", i), id.clone(), self.voice_model == id, cx).on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            v.voice_model = id.clone();
+                            cx.notify()
+                        }),
+                    ),
+                );
+            }
+            body = body
+                .child(Input::new(&self.fields.persona))
+                .child(Input::new(&self.fields.speaker))
+                .child(
+                    control("call", "Start voice call", true, cx).on_click(cx.listener(
+                        |v, _, _, cx| {
+                            v.start(Job::Work(A::Live(
+                                v.voice_model.clone(),
+                                v.fields.persona.read(cx).value().trim().into(),
+                                v.fields.speaker.read(cx).value().trim().into(),
+                            )));
+                            cx.notify()
+                        },
+                    )),
+                );
+        }
+        if !self.voice_text.is_empty() {
+            body = body
+                .child(heading("Model transcript"))
+                .child(self.voice_text.clone());
+        }
+        body
+    }
+    fn devices_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        let active = self.panel["access"]["listening"] == true;
+        body = body
+            .child(task("back", "Connections", A::Visit(Page::Host), cx))
+            .child(heading("Share this computer"))
+            .child(
+                "HTTPS listens on all network interfaces. Only enable access on a trusted network.",
+            )
+            .child(task(
+                "access",
+                if active {
+                    "Disable network access"
+                } else {
+                    "Enable HTTPS on port 7614"
+                },
+                A::Access(!active),
+                cx,
+            ));
+        if active {
+            body = body
+                .child(format!(
+                    "Listening on port {} · Single-use invites expire after five minutes.",
+                    self.panel["access"]["port"]
+                ))
+                .child(Input::new(&self.fields.share));
+            for (name, manage) in [
+                ("Invite for inference", false),
+                ("Invite for inference and management", true),
+            ] {
+                body = body.child(control(name, name, false, cx).on_click(cx.listener(
+                    move |v, _, _, cx| {
+                        v.start(Job::Work(A::Invite(
+                            v.fields.share.read(cx).value().trim().to_string(),
+                            manage,
+                        )));
+                        cx.notify()
+                    },
+                )));
+            }
+        }
+        if let Some((key, qr)) = &self.preview
+            && key == "invite"
+        {
+            let raw = text(&self.panel["encoded"]);
+            body = body
+                .child(img(qr.clone()).size(px(310.)).flex_shrink_0())
+                .child(
+                    control("copy-invite", "Copy private invite", true, cx).on_click(
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(raw.clone()))
+                        },
+                    ),
+                );
+        }
+        for (key, kind, label, op) in [
+            ("clients", "clients", "Paired devices", "Revoke"),
+            ("invites", "pairings", "Invitations", "Cancel invite"),
+        ] {
+            body = body.child(heading(label));
+            for (i, d) in entries(&self.panel[key]).iter().enumerate() {
+                if !d["revoked_at"].is_null() || !d["consumed_at"].is_null() {
+                    continue;
+                }
+                let name = d["name"]
+                    .as_str()
+                    .or(d["client_name"].as_str())
+                    .unwrap_or("Device");
+                body = body.child(
+                    row()
+                        .gap_2()
+                        .child(div().flex_1().child(format!(
+                            "{} · {} · {}",
+                            name,
+                            d["scopes"],
+                            text(&d["id"])
+                        )))
+                        .child(task((key, i), op, A::Revoke(kind, text(&d["id"])), cx)),
+                );
+            }
+        }
+        body
     }
     fn archives_panel(
         &self,
@@ -552,13 +924,88 @@ impl Desktop {
         }
         body
     }
+    fn control_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        body = body.child(
+            control("end-control", "Stop desktop control", true, cx).on_click(cx.listener(
+                |v, _, _, cx| {
+                    v.decision = None;
+                    let _ = v.jobs.send(Job::Stop);
+                    cx.notify()
+                },
+            )),
+        );
+        if self.decision.is_some() {
+            body = body
+                .child(text(&self.panel["goal"]))
+                .child(format!("Execution host · {}", self.panel["location"]))
+                .child(self.panel["action"].to_string());
+            if let Some((_, image)) = &self.preview {
+                body = body.child(
+                    img(image.clone())
+                        .w_full()
+                        .h(px(280.))
+                        .flex_shrink_0()
+                        .object_fit(ObjectFit::Contain),
+                );
+            }
+            body=body.child("After approving, switch to the intended window within four seconds. The action uses the current screen and focus.");
+            let mut line = row().gap_2();
+            for (label, allow) in [("Deny and stop", false), ("Approve once", true)] {
+                line = line.child(control(label, label, false, cx).on_click(cx.listener(
+                    move |v, _, _, cx| {
+                        if let Some(sender) = v.decision.take() {
+                            let _ = sender.send(allow);
+                        }
+                        v.preview = None;
+                        cx.notify()
+                    },
+                )));
+            }
+            body = body.child(line);
+        }
+        body
+    }
     fn computer_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;
-        body = body.child(heading("Supervised browser"))
-            .child(format!("Vision model · {} on {}",self.model,self.host))
-            .child("Each suggestion sends the browser screenshot to this model. Review one step at a time.")
-            .child(form(&self.fields.browser,"Start session",|v,goal,_|A::StartBrowser(goal,v.model.clone()),cx))
-            .child(heading("Computer sessions"));
+        let start_browser = form(
+            &self.fields.browser,
+            "Start session",
+            |v, goal, _| A::StartBrowser(goal, v.model.clone()),
+            cx,
+        );
+        let help = "Each suggestion sends a screenshot to the selected vision model. Review one step at a time.";
+        body = body
+            .child(heading("Supervised browser"))
+            .child(format!("Vision model · {} on {}", self.model, self.host))
+            .child(help)
+            .child(start_browser);
+        let permissions = &data["permissions"];
+        if permissions.is_object() {
+            let start_desktop = form(
+                &self.fields.desktop,
+                "Start desktop task",
+                |v, goal, _| A::Desktop(goal, v.model.clone()),
+                cx,
+            );
+            let warning = "Your model receives screenshots of the whole desktop. Hide sensitive windows. Review each input. Esc stops the run. Limit of 12 steps or 10 minutes.";
+            body = body
+                .child(heading("Control this desktop"))
+                .child(format!(
+                    "Screen capture · {}    Input · {}",
+                    text(&permissions["screen_capture"]),
+                    text(&permissions["input_injection"])
+                ))
+                .child(text(&permissions["detail"]))
+                .child(task(
+                    "permissions",
+                    "Request OS permissions",
+                    A::Permissions,
+                    cx,
+                ))
+                .child(warning)
+                .child(start_desktop);
+        }
+        body = body.child(heading("Computer sessions"));
         for (i, item) in entries(&data["sessions"]).iter().enumerate() {
             let id = text(&item["id"]);
             body = body.child(
@@ -770,6 +1217,12 @@ impl Desktop {
                 text(&hw["architecture"]),
                 text(&hw["gpu"])
             ))
+            .child(task(
+                "build",
+                "Build from source",
+                A::Visit(Page::Build),
+                cx,
+            ))
             .child(heading("Managed installs"));
         for engine in ["llama.cpp", "whisper.cpp", "stable-diffusion.cpp"] {
             body = body.child(task(
@@ -832,6 +1285,12 @@ impl Desktop {
         body
     }
     fn settings_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        body = body.child(task(
+            "updates",
+            "Check for GPUI updates",
+            A::Visit(Page::Updates),
+            cx,
+        ));
         body = body.child(heading("Reasoning"));
         let mut line = row().gap_2();
         for (label, value) in [

@@ -7,11 +7,11 @@
   "packageManager": "pnpm@11.17.0+sha512.cca3cea332ad254bb84145f966d19f4879615210346fc92c79a047f23a0d7b3cca3c3792f0076ba1f1831d277efbcf0a9119b31a9a60eca7fb3d6231f331ef72",
   "scripts": {
     "postinstall": "node scripts/ensure-electron.mjs",
-    "dev": "cargo build --locked -p brazierd && cargo run --locked -p brazier",
+    "dev": "cargo build --locked -p brazierd --features brazierd/voice -p brazier-safety && cargo run --locked -p brazier",
     "dev:welcome": "pnpm --filter @brazier/desktop dev:welcome",
     "dev:x11": "pnpm --filter @brazier/desktop dev:x11",
     "dev:wayland": "pnpm --filter @brazier/desktop exec env ELECTRON_OZONE_PLATFORM_HINT=wayland electron-vite dev",
-    "build": "cargo build --locked -p brazier -p brazierd",
+    "build": "cargo build --locked -p brazier -p brazierd --features brazierd/voice -p brazier-safety",
     "check": "pnpm -r check && cargo check --workspace",
     "test": "pnpm -r test && pnpm qualification:test && pnpm qualification:voice-corpus && cargo test --workspace",
     "format:check": "cargo fmt --all --check",

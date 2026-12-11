@@ -61,11 +61,18 @@ pub enum Job {
         options: Options,
     },
     Work(crate::workspace::Action),
+    Mute(bool),
     Stop,
 }
 
 pub enum Event {
     Host(String),
+    DesktopReview(
+        Value,
+        std::sync::Arc<gpui_kit::Image>,
+        tokio::sync::oneshot::Sender<bool>,
+    ),
+    VoiceText(String),
     Transcript(String),
     Preview(String, std::sync::Arc<gpui_kit::Image>),
     Panel(crate::workspace::Page, Value, String),
@@ -324,7 +331,7 @@ async fn execute(
             refresh(api, events).await?;
             return result;
         }
-        Job::Stop | Job::Connect(_) => return Ok(()),
+        Job::Mute(_) | Job::Stop | Job::Connect(_) => return Ok(()),
         Job::Refresh => {}
     }
     refresh(api, events).await
@@ -334,12 +341,51 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
     let mut api = None;
     let mut remote: Option<Daemon> = None;
     while let Some(job) = jobs.recv().await {
-        if matches!(job, Job::Stop) {
+        if matches!(job, Job::Stop | Job::Mute(_)) {
             continue;
         }
         let result = async {
-            if let Job::Connect(Some((origin, key))) = job {
-                let candidate = Daemon::remote(&origin, key).await?;
+            use crate::workspace::{Action, Page};
+            let candidate = match &job {
+                Job::Work(Action::Visit(Page::Updates))=>{
+                   let data=crate::updates::check().await?;
+                   events.unbounded_send(Event::Panel(Page::Updates,data,String::new()))?;
+                   return Ok(())
+                }
+                Job::Work(Action::Update(version))=>{
+                   let download=crate::updates::download(version);
+                   tokio::select!{
+                      result=download=>{
+                         let path=result?;
+                         events.unbounded_send(Event::Panel(Page::Updates,json!({"path":path}),"SHA-512 checksum verified".into()))?;
+                      }
+                      _=jobs.recv()=>{}
+                   }
+                   return Ok(())
+                }
+                Job::Connect(Some((origin, key))) => {
+                    Some(Daemon::remote(origin, key.clone()).await?)
+                }
+                Job::Work(Action::CheckInvite(raw)) => {
+                    let data = crate::pairing::preview(raw).await?;
+                    events.unbounded_send(Event::Panel(Page::Host, data, String::new()))?;
+                    return Ok(());
+                }
+                Job::Work(Action::Claim(data, save)) => {
+                    Some(crate::pairing::claim(data.clone(), *save).await?)
+                }
+                Job::Work(Action::Saved) => {
+                    events.unbounded_send(Event::Panel(
+                        Page::Host,
+                        crate::pairing::saved().await?,
+                        String::new(),
+                    ))?;
+                    return Ok(());
+                }
+                Job::Work(Action::Reconnect(id)) => Some(crate::pairing::reconnect(id).await?),
+                _ => None,
+            };
+            if let Some(candidate) = candidate {
                 refresh(&candidate, &events).await?;
                 events.unbounded_send(Event::Host(candidate.origin().to_owned()))?;
                 remote = Some(candidate);
@@ -432,6 +478,9 @@ mod tests {
         for page in [
             Page::Agents,
             Page::Zots,
+            Page::Devices,
+            Page::Voice,
+            Page::Profile("test".into()),
             Page::Computer,
             Page::Tools,
             Page::Memories,
@@ -444,6 +493,31 @@ mod tests {
                 .await
                 .context(name)?;
         }
+        let initial = json!({"kind":"text"});
+        let update = Action::Profile(
+            "test".into(),
+            json!({"kind":"text","temperature":0.7,"context_size":4096}),
+            initial,
+        );
+        crate::workspace::execute(&api, update.clone(), &tx, &mut jobs).await?;
+        assert!(
+            crate::workspace::execute(&api, update, &tx, &mut jobs)
+                .await
+                .is_err()
+        );
+        let profile = checked(api.request(Method::GET, "/api/v1/models/settings"))
+            .await?
+            .json::<Value>()
+            .await?["models"]["test"]
+            .take();
+        assert_eq!(profile["context_size"], 4096);
+        crate::workspace::execute(
+            &api,
+            Action::Profile("test".into(), Value::Null, profile),
+            &tx,
+            &mut jobs,
+        )
+        .await?;
         if !cfg!(windows) && std::env::var_os("BRAZIER_CHROMIUM_PATH").is_some() {
             crate::workspace::execute(
                 &api,

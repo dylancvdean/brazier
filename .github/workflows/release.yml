@@ -19,6 +19,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  OPUS_STATIC: "1"
 
 jobs:
   validate:
@@ -89,7 +91,7 @@ jobs:
       - name: Install test toolchains
         if: steps.ci.outputs.reused != 'true'
         run: |
-          sudo apt-get install -y poppler-utils libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libwayland-dev libvulkan-dev
+          sudo apt-get install -y poppler-utils libasound2-dev libopus-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libwayland-dev libvulkan-dev
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
           bwrap --unshare-net --ro-bind / / --dev /dev --die-with-parent -- true
@@ -105,7 +107,7 @@ jobs:
         if: steps.ci.outputs.reused != 'true'
       - run: pnpm --filter @brazier/desktop test
         if: steps.ci.outputs.reused != 'true'
-      - run: cargo build --locked -p brazier -p brazierd
+      - run: cargo build --locked -p brazier -p brazierd --features brazierd/voice
         if: steps.ci.outputs.reused != 'true'
       - run: pnpm qualification:test
         if: steps.ci.outputs.reused != 'true'
@@ -256,32 +258,17 @@ jobs:
       - name: Install GPUI dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libwayland-dev libvulkan-dev
+          sudo apt-get install -y libasound2-dev libopus-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libwayland-dev libvulkan-dev
       - name: Stage GPUI binaries
         run: |
-          cargo build --release --locked -p brazier -p brazierd -p brazier-safety -p brazier-input-guard
+          cargo build --release --locked -p brazier -p brazierd --features brazierd/voice -p brazier-safety -p brazier-input-guard
           node scripts/third-party-licenses.mjs gpui target/THIRD_PARTY_LICENSES.txt
           node apps/gpui/stage.mjs
       - name: Wrap the native folder as an AppImage
         run: pnpm --filter @brazier/desktop exec electron-builder --prepackaged "$GPUI_STAGE" --linux AppImage --x64 --publish never
-      - name: Smoke-test the AppImage
-        env:
-          APPIMAGE_EXTRACT_AND_RUN: '1'
-          BRAZIER_BUILD_COMMIT: ${{ needs.validate.outputs.commit }}
-          BRAZIER_PACKAGE_SMOKE: '1'
-          BRAZIER_PACKAGE_SMOKE_OUTPUT: ${{ runner.temp }}/qualification-results/linux-x64-appimage.json
-          BRAZIER_DATA_DIR: ${{ runner.temp }}/brazier-smoke-data
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb
-          mkdir -p "$RUNNER_TEMP/qualification-results"
-          chmod +x apps/desktop/dist/Brazier.AppImage
-          # Exercise the same installed profile twice. The second process must
-          # not overlap a daemon/worker left behind by the first clean quit.
-          for launch in 1 2; do
-            echo "AppImage package smoke launch $launch of 2"
-            xvfb-run -a apps/desktop/dist/Brazier.AppImage
-          done
+      - uses: ./.github/actions/check-gpui-installers
+        with:
+          commit: ${{ needs.validate.outputs.commit }}
       - uses: actions/upload-artifact@v4
         with:
           name: appimage-release
@@ -336,7 +323,7 @@ jobs:
           }
       - name: Stage GPUI binaries
         run: |
-          cargo build --release --locked -p brazier -p brazierd -p brazier-safety
+          cargo build --release --locked -p brazier -p brazierd --features brazierd/voice -p brazier-safety
           node scripts/third-party-licenses.mjs gpui target/THIRD_PARTY_LICENSES.txt
           node apps/gpui/stage.mjs
       - name: Build NSIS distribution
@@ -356,38 +343,9 @@ jobs:
             pnpm --filter @brazier/desktop exec electron-builder --prepackaged "$env:GPUI_STAGE" --win nsis --x64 --publish never
             if (Test-Path 'apps/desktop/dist/latest.yml') { Remove-Item 'apps/desktop/dist/latest.yml' }
           }
-      - name: Install and smoke-test the NSIS package
-        shell: pwsh
-        env:
-          BRAZIER_BUILD_COMMIT: ${{ needs.validate.outputs.commit }}
-          BRAZIER_PACKAGE_SMOKE: '1'
-        run: |
-          $results = Join-Path $env:RUNNER_TEMP 'qualification-results'
-          $env:BRAZIER_PACKAGE_SMOKE_OUTPUT = Join-Path $results 'windows-x64-nsis.json'
-          $env:BRAZIER_DATA_DIR = Join-Path $env:RUNNER_TEMP 'brazier-smoke-data'
-          New-Item -ItemType Directory -Force -Path $results | Out-Null
-          # One-click NSIS defaults to the sanitized package name, not the
-          # product name. Choose an isolated install root instead of guessing
-          # LocalAppData/Programs/Brazier. NSIS requires /D last and unquoted.
-          $installRoot = Join-Path $env:RUNNER_TEMP 'Brazier Installed Smoke'
-          $installer = Start-Process -Wait -PassThru -FilePath 'apps/desktop/dist/Brazier-Setup.exe' -ArgumentList "/S /D=$installRoot"
-          if ($installer.ExitCode -ne 0) { throw "NSIS installer exited with $($installer.ExitCode)" }
-          $installed = Join-Path $installRoot 'brazier.exe'
-          if (-not (Test-Path $installed)) {
-            Get-ChildItem -Path $installRoot -Recurse -ErrorAction SilentlyContinue | Select-Object FullName
-            throw "Installed Brazier executable not found at $installed"
-          }
-          $stdout = Join-Path $results 'windows-smoke.stdout.log'
-          $stderr = Join-Path $results 'windows-smoke.stderr.log'
-          $process = Start-Process -PassThru -FilePath $installed -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-          if (-not $process.WaitForExit(120000)) {
-            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-            Get-Content $stdout, $stderr -ErrorAction SilentlyContinue
-            throw 'Installed Windows package smoke timed out after 120 seconds'
-          }
-          $process.WaitForExit()
-          Get-Content $stdout, $stderr -ErrorAction SilentlyContinue
-          if ($process.ExitCode -ne 0) { throw "Package smoke exited with $($process.ExitCode)" }
+      - uses: ./.github/actions/check-gpui-installers
+        with:
+          commit: ${{ needs.validate.outputs.commit }}
       - name: Upload Windows smoke diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -442,6 +400,15 @@ jobs:
           output-file: release/Brazier.spdx.json
           upload-artifact: false
       - uses: sigstore/cosign-installer@v3
+      - name: Mark native GPUI installers for desktop update checks
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
+        run: |
+          node -e 'require("node:fs").writeFileSync("release/gpui.json", JSON.stringify({
+            frontend: "gpui", version: process.env.RELEASE_TAG.slice(1),
+            windows_signed: process.env.WINDOWS_SIGNED === "true"
+          }))'
       - name: Create checksums and Sigstore bundles
         run: |
           cd release

@@ -1,0 +1,62 @@
+name: Test installed GPUI app
+description: Exercise the native desktop and daemon from the actual installer
+inputs:
+  commit:
+    required: true
+    description: Exact build commit
+runs:
+  using: composite
+  steps:
+    - name: Smoke-test the AppImage
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        APPIMAGE_EXTRACT_AND_RUN: '1'
+        BRAZIER_BUILD_COMMIT: ${{ inputs.commit }}
+        BRAZIER_PACKAGE_SMOKE: '1'
+        BRAZIER_PACKAGE_SMOKE_OUTPUT: ${{ runner.temp }}/qualification-results/linux-x64-appimage.json
+        BRAZIER_DATA_DIR: ${{ runner.temp }}/brazier-smoke-data
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y xvfb
+        mkdir -p "$RUNNER_TEMP/qualification-results"
+        chmod +x apps/desktop/dist/Brazier.AppImage
+        # Exercise the same installed profile twice. The second process must
+        # not overlap a daemon/worker left behind by the first clean quit.
+        for launch in 1 2; do
+          echo "AppImage package smoke launch $launch of 2"
+          xvfb-run -a apps/desktop/dist/Brazier.AppImage
+        done
+    - name: Install and smoke-test the NSIS package
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        BRAZIER_BUILD_COMMIT: ${{ inputs.commit }}
+        BRAZIER_PACKAGE_SMOKE: '1'
+      run: |
+        $results = Join-Path $env:RUNNER_TEMP 'qualification-results'
+        $env:BRAZIER_PACKAGE_SMOKE_OUTPUT = Join-Path $results 'windows-x64-nsis.json'
+        $env:BRAZIER_DATA_DIR = Join-Path $env:RUNNER_TEMP 'brazier-smoke-data'
+        New-Item -ItemType Directory -Force -Path $results | Out-Null
+        # One-click NSIS defaults to the sanitized package name, not the
+        # product name. Choose an isolated install root instead of guessing
+        # LocalAppData/Programs/Brazier. NSIS requires /D last and unquoted.
+        $installRoot = Join-Path $env:RUNNER_TEMP 'Brazier Installed Smoke'
+        $installer = Start-Process -Wait -PassThru -FilePath 'apps/desktop/dist/Brazier-Setup.exe' -ArgumentList "/S /D=$installRoot"
+        if ($installer.ExitCode -ne 0) { throw "NSIS installer exited with $($installer.ExitCode)" }
+        $installed = Join-Path $installRoot 'brazier.exe'
+        if (-not (Test-Path $installed)) {
+          Get-ChildItem -Path $installRoot -Recurse -ErrorAction SilentlyContinue | Select-Object FullName
+          throw "Installed Brazier executable not found at $installed"
+        }
+        $stdout = Join-Path $results 'windows-smoke.stdout.log'
+        $stderr = Join-Path $results 'windows-smoke.stderr.log'
+        $process = Start-Process -PassThru -FilePath $installed -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        if (-not $process.WaitForExit(120000)) {
+          Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+          Get-Content $stdout, $stderr -ErrorAction SilentlyContinue
+          throw 'Installed Windows package smoke timed out after 120 seconds'
+        }
+        $process.WaitForExit()
+        Get-Content $stdout, $stderr -ErrorAction SilentlyContinue
+        if ($process.ExitCode -ne 0) { throw "Package smoke exited with $($process.ExitCode)" }

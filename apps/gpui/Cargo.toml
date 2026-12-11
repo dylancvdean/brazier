@@ -6,6 +6,17 @@ license.workspace = true
 publish = false
 
 [dependencies]
+cpal = "0.16"
+opus = "0.3"
+ogg = "0.9"
+tokio-tungstenite = "0.29"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+sha2.workspace = true
+hex.workspace = true
+tempfile = "3"
+semver = "1"
+qrcode = { version = "0.14", default-features = false }
+png.workspace = true
 base64 = "0.22"
 mime_guess = "2"
 anyhow.workspace = true
@@ -19,6 +30,3 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-tempfile = "3"

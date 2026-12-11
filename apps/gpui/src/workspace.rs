@@ -1,4 +1,5 @@
 mod browser;
+mod control;
 use crate::session::Job;
 use crate::{
     daemon::{Daemon, checked},
@@ -16,19 +17,26 @@ pub enum Page {
     #[default]
     Chat,
     Models,
+    Build,
+    Profile(String),
     Host,
+    Devices,
+    Voice,
     Archives(&'static str),
     Agents,
     Agent(String),
     Generate,
     Zots,
     Computer,
+    Control,
     Steps(String),
     Tools,
     Memories,
     Knowledge,
     Runtimes,
     Discover,
+    Recommendations,
+    Updates,
     Files(String),
     Settings,
 }
@@ -36,19 +44,26 @@ impl Page {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Chat => "Chat",
+            Self::Voice => "Voice",
+            Self::Devices => "Paired devices",
             Self::Host => "Connection",
             Self::Archives(_) => "Knowledge library",
+            Self::Build => "Build from source",
+            Self::Profile(_) => "Model settings",
             Self::Models => "Models & downloads",
             Self::Agents => "Agent",
             Self::Agent(_) => "Agent session",
             Self::Generate => "Generate",
             Self::Zots => "Zots",
+            Self::Control => "Desktop control",
             Self::Computer => "Computer use",
             Self::Steps(_) => "Computer steps",
             Self::Tools => "Chat tools",
             Self::Memories => "Memory",
             Self::Knowledge => "Knowledge",
             Self::Runtimes => "Runtimes",
+            Self::Recommendations => "Recommended models",
+            Self::Updates => "Desktop updates",
             Self::Discover => "Discover",
             Self::Files(_) => "Model files",
             Self::Settings => "Chat settings",
@@ -59,6 +74,21 @@ impl Page {
 #[derive(Clone)]
 pub enum Action {
     Visit(Page),
+    Recommended(Value),
+    Snapshot(String, String),
+    Bundle(String),
+    Update(String),
+    Build(Value),
+    CancelBuild(String),
+    Profile(String, Value, Value),
+    Live(String, String, String),
+    CheckInvite(String),
+    Claim(Value, bool),
+    Saved,
+    Reconnect(String),
+    Access(bool),
+    Invite(String, bool),
+    Revoke(&'static str, String),
     Search(String),
     FindKnowledge(String),
     InstallArchive(&'static str, String),
@@ -85,6 +115,8 @@ pub enum Action {
     Pin(String, bool),
     Schedule(bool),
     StartBrowser(String, String),
+    Desktop(String, String),
+    Permissions,
     BrowserTask(String, String),
     Suggest(String),
     Submit(String, Value),
@@ -98,6 +130,7 @@ pub enum Action {
 
 const AGENTS: &str = "/api/v1/agent/sessions";
 const COMPUTER: &str = "/api/v1/computer/sessions";
+const PROFILES: &str = "/api/v1/models/settings";
 const CHATS: &str = "/api/v1/conversations";
 
 async fn get(api: &Daemon, path: &str) -> Result<Value> {
@@ -127,6 +160,10 @@ fn segment(s: &str) -> Result<&str> {
 
 async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
+        Page::Voice => get(api, "/api/v1/capabilities").await?,
+        Page::Devices => crate::pairing::devices(api).await?,
+        Page::Profile(id) => get(api, PROFILES).await?["models"][id].take(),
+        Page::Recommendations => get(api, "/api/v1/recommendations").await?,
         Page::Agents => get(api, AGENTS).await?,
         Page::Agent(id) => {
             let path = format!("{AGENTS}/{}", segment(id)?);
@@ -151,7 +188,13 @@ async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
         }
         Page::Generate => get(api, "/api/v1/generate/history").await?,
         Page::Zots => get(api, "/api/v1/automations/overview").await?,
-        Page::Computer => get(api, COMPUTER).await?,
+        Page::Computer => {
+            let mut data = get(api, COMPUTER).await?;
+            if !cfg!(windows) && api.origin().starts_with("http://") {
+                data["permissions"] = get(api, "/api/v1/computer/permissions").await?;
+            }
+            data
+        }
         Page::Steps(id) => browser::history(api, id).await?,
         Page::Tools => get(api, "/api/v1/tools").await?,
         Page::Memories => get(api, "/api/v1/memories").await?,
@@ -205,6 +248,106 @@ pub async fn execute(
     use Action::*;
     let mut notice = String::new();
     let page = match action {
+        CheckInvite(_) | Claim(..) | Saved | Reconnect(_) => {
+            anyhow::bail!("Use the connection worker")
+        }
+        Access(on) => {
+            api.access(on).await?;
+            Page::Devices
+        }
+        Invite(address, manage) => {
+            let encoded = crate::pairing::invite(api, address, manage).await?;
+            let qr = crate::pairing::qr(&encoded)?;
+            let mut data = crate::pairing::devices(api).await?;
+            data["encoded"] = json!(encoded);
+            events.unbounded_send(Event::Panel(Page::Devices, data, String::new()))?;
+            events.unbounded_send(Event::Preview("invite".into(), qr))?;
+            return Ok(());
+        }
+        Revoke(kind, id) => {
+            checked(api.request(
+                Method::DELETE,
+                &format!("/api/v1/auth/{kind}/{}", segment(&id)?),
+            ))
+            .await?;
+            Page::Devices
+        }
+        Live(model, prompt, speaker) => {
+            return crate::voice::run(api, model, prompt, speaker, events, jobs).await;
+        }
+        Profile(id, profile, original) => {
+            let current = get(api, PROFILES).await?["models"][&id].take();
+            ensure!(
+                current == original
+                    || (current.is_null()
+                        && original
+                            .as_object()
+                            .is_some_and(|p| p.len() == 1 && p.contains_key("kind"))),
+                "Settings changed on the host. Refresh before saving."
+            );
+            if profile.is_null() {
+                post(api, &format!("{PROFILES}/reset"), json!({"model_id":id})).await?;
+                notice = "Profile reset".into();
+            } else {
+                checked(
+                    api.request(Method::PUT, PROFILES)
+                        .json(&json!({"model_id":id,"profile":profile})),
+                )
+                .await?;
+                notice = "Model settings saved".into();
+            }
+            Page::Profile(id)
+        }
+        Build(plan) => {
+            // Streaming requests create durable queue entries before returning
+            // headers. The daemon continues the build after this client detaches.
+            checked(
+                api.request(Method::POST, "/api/v1/runtimes/build?stream=true")
+                    .json(&plan),
+            )
+            .await?;
+            notice = "Build queued".into();
+            Page::Models
+        }
+        CancelBuild(id) => {
+            post(
+                api,
+                "/api/v1/runtimes/build/cancel-job",
+                json!({"job_id":id}),
+            )
+            .await?;
+            Page::Models
+        }
+        Update(_) => anyhow::bail!("Updates are client-side"),
+        Bundle(id) => {
+            post(api, "/api/v1/models/sdcpp/install/queue", json!({"id":id})).await?;
+            Page::Models
+        }
+        Snapshot(kind, repo) => {
+            ensure!(
+                matches!(kind.as_str(), "mlx" | "streaming-asr" | "personaplex"),
+                "Unknown snapshot"
+            );
+            post(
+                api,
+                &format!("/api/v1/models/download/queue/snapshot/{kind}"),
+                json!({"repo_id":repo,"revision":"main"}),
+            )
+            .await?;
+            Page::Models
+        }
+        Recommended(entry) => {
+            let files = entry["files"]
+                .as_array()
+                .context("No compatible model files")?;
+            for file in files
+                .iter()
+                .chain(entry["companion_files"].as_array().into_iter().flatten())
+            {
+                post(api,"/api/v1/models/download/queue",json!({"repo_id":entry["repo_id"],"filename":file,"revision":"main","engine":"llama.cpp"})).await?;
+            }
+            Page::Models
+        }
         Visit(p) => p,
         Transcribe(file) => {
             use base64::Engine;
@@ -466,7 +609,17 @@ pub async fn execute(
             post(api, &format!("/api/v1/automations/{op}"), json!({})).await?;
             Page::Zots
         }
-        StartBrowser(goal, model) => Page::Steps(browser::create(api, goal, model).await?),
+        Permissions => {
+            checked(api.local_request("/api/v1/computer/permissions")?).await?;
+            Page::Computer
+        }
+        Desktop(goal, model) => {
+            notice = control::run(api, goal, model, events, jobs).await?;
+            Page::Computer
+        }
+        StartBrowser(goal, model) => {
+            Page::Steps(browser::create(api, goal, model, "browser").await?)
+        }
         BrowserTask(id, goal) => {
             post(
                 api,

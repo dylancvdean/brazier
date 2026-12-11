@@ -15,9 +15,12 @@ versions. The workflow verifies the exact tagged commit and builds these package
 Linux and Windows use electron-builder only to wrap a prepackaged directory.
 The directory comes from `apps/gpui/stage.mjs` and contains Rust executables and
 license files. The Arch source package installs the same binaries directly.
-GPUI updates currently require downloading a new installer or using the system
-package manager. The release omits Electron updater manifests so existing
-clients do not silently switch to GPUI.
+The GPUI client checks for a newer compatible release with a `gpui.json` marker
+and verifies the downloaded installer against `SHA512SUMS`. The user launches
+the installer. Unsigned Windows packages require a manual download. Arch source
+installs use the system package manager. No Electron update manifests are published.
+A push to master builds and smoke-tests unsigned Linux and Windows installers on
+the CI runners without invoking the release workflow. Windows remains experimental.
 
 Build a local macOS candidate with `bash apps/gpui/bundle.sh release`. It uses
 ad hoc signing. The release workflow separately signs and notarizes the app

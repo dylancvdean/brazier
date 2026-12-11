@@ -1,6 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod configure;
+mod pairing;
 mod panels;
 mod smoke;
+mod updates;
+mod voice;
 mod workspace;
 use panels::{Fields, chat_model, task};
 use workspace::{Action as Command, Page};
@@ -35,9 +39,16 @@ struct Desktop {
     page: Page,
     panel: Value,
     notice: String,
+    editor: configure::Editor,
+    build: configure::Build,
     fields: Fields,
     confirm_delete: bool,
     options: session::Options,
+    decision: Option<tokio::sync::oneshot::Sender<bool>>,
+    voice_live: bool,
+    muted: bool,
+    voice_text: String,
+    voice_model: String,
     generating: bool,
     media_model: String,
     preview: Option<(String, std::sync::Arc<Image>)>,
@@ -94,10 +105,12 @@ impl Desktop {
                             view.start(Job::Work(Command::Visit(view.page.clone())));
                             cx.notify();
                         } else if view.page == Page::Models
-                            && view
-                                .downloads
-                                .iter()
-                                .any(|d| d["status"] == "downloading" || d["status"] == "queued")
+                            && view.downloads.iter().any(|d| {
+                                d["status"] == "downloading"
+                                    || d["status"] == "queued"
+                                    || d["status"] == "pending"
+                                    || d["status"] == "running"
+                            })
                         {
                             view.start(Job::Refresh);
                             cx.notify();
@@ -126,9 +139,16 @@ impl Desktop {
             notice: String::new(),
             confirm_delete: false,
             options: Default::default(),
+            decision: None,
+            voice_live: false,
+            muted: false,
+            voice_text: String::new(),
+            voice_model: String::new(),
             generating: false,
             media_model: String::new(),
             preview: None,
+            editor: Default::default(),
+            build: configure::Build::new(window, cx),
             fields: Fields::new(window, cx),
             busy: false,
             streaming: false,
@@ -163,6 +183,17 @@ impl Desktop {
         }
         self.status = match job {
             Job::Send { .. } | Job::Regenerate { .. } => "Sending…",
+            Job::Work(Command::Desktop(..)) => {
+                self.page = Page::Control;
+                self.panel = Value::Null;
+                "Starting safety indicator and Escape shortcut…"
+            }
+            Job::Work(Command::Live(..)) => {
+                self.voice_live = true;
+                self.muted = false;
+                self.voice_text.clear();
+                "Starting voice…"
+            }
             Job::Work(Command::Generate(..)) => {
                 self.generating = true;
                 "Generating media…"
@@ -178,6 +209,19 @@ impl Desktop {
 
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            Event::DesktopReview(data, image, decision) => {
+                self.status = "Review the exact desktop input. Escape stops the session.".into();
+                self.decision = Some(decision);
+                self.panel = data;
+                self.preview = Some(("desktop".into(), image));
+            }
+            Event::VoiceText(t) => {
+                self.voice_text.push_str(&t);
+                if self.voice_text.len() > 20000 {
+                    let cut = self.voice_text.ceil_char_boundary(4000);
+                    self.voice_text.drain(..cut);
+                }
+            }
             Event::Preview(hash, image) => self.preview = Some((hash, image)),
             Event::Transcript(t) => {
                 self.draft.update(cx, |s, cx| {
@@ -188,8 +232,12 @@ impl Desktop {
             Event::Host(host) => {
                 self.host = host;
                 self.options = Default::default();
+                self.editor = Default::default();
+                self.build = configure::Build::new(window, cx);
                 self.fields = Fields::new(window, cx);
                 self.media_model.clear();
+                self.voice_model.clear();
+                self.voice_text.clear();
                 self.draft.update(cx, |s, cx| s.set_value("", window, cx));
                 self.search.update(cx, |s, cx| s.set_value("", window, cx));
                 self.repo.update(cx, |s, cx| s.set_value("", window, cx));
@@ -198,6 +246,9 @@ impl Desktop {
                 self.receive(Event::Thread(String::new(), vec![]), window, cx);
             }
             Event::Panel(page, data, notice) => {
+                if let Page::Profile(id) = &page {
+                    self.editor = configure::Editor::open(id, &data, window, cx);
+                }
                 self.page = page;
                 self.panel = data;
                 self.notice = notice;
@@ -252,6 +303,19 @@ impl Desktop {
             }
             Event::Finished(result) => {
                 self.busy = false;
+                self.decision = None;
+                if self.page == Page::Control {
+                    self.page = Page::Computer;
+                    self.panel = Value::Null;
+                }
+                if self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|(key, _)| key == "desktop")
+                {
+                    self.preview = None
+                }
+                self.voice_live = false;
                 self.generating = false;
                 self.streaming = false;
                 self.status = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
@@ -351,7 +415,23 @@ impl Desktop {
             .flex_1()
             .p_6()
             .gap_3()
-            .child(heading("Chat models"))
+            .child(
+                row()
+                    .gap_2()
+                    .child(task(
+                        "recommendations",
+                        "Recommendations",
+                        Command::Visit(Page::Recommendations),
+                        cx,
+                    ))
+                    .child(task(
+                        "updates",
+                        "Check for updates",
+                        Command::Visit(Page::Updates),
+                        cx,
+                    )),
+            )
+            .child(heading("Installed models"))
             .child(
                 row()
                     .gap_2()
@@ -378,25 +458,39 @@ impl Desktop {
                     .child(task("unload", "Unload", Command::Unload, cx)),
             );
         if self.models.is_empty() {
-            panel=panel.child("No chat models found. Download a GGUF below or connect a model in the existing client.")
+            panel = panel.child("No installed models. Discover a model or connect to a host.")
         }
-        for (i, m) in self.models.iter().filter(|m| chat_model(m)).enumerate() {
+        for (i, m) in self.models.iter().enumerate() {
             let id = text(&m["id"]);
-            panel = panel.child(
-                control(
-                    ("model", i),
-                    format!("{}   ·   {}", id, text(&m["engine"])),
-                    id == self.model,
-                    cx,
-                )
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if !view.busy {
-                        view.model = id.clone();
-                        view.page = Page::Chat;
-                        cx.notify()
-                    }
-                })),
+            let configure = task(
+                ("configure", i),
+                "Configure",
+                Command::Visit(Page::Profile(id.clone())),
+                cx,
             );
+            let mut line = row().gap_2();
+            if !chat_model(m) {
+                line = line.child(div().flex_1().child(id));
+            } else {
+                line = line.child(
+                    div().flex_1().min_w_0().child(
+                        control(
+                            ("model", i),
+                            format!("{}   ·   {}", id, text(&m["engine"])),
+                            id == self.model,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if !view.busy {
+                                view.model = id.clone();
+                                view.page = Page::Chat;
+                                cx.notify()
+                            }
+                        })),
+                    ),
+                );
+            }
+            panel = panel.child(line.child(configure));
         }
         panel =
             panel
@@ -427,7 +521,10 @@ impl Desktop {
                 "{}   ·   {}   ·   {mb} MB   {}",
                 text(&job["filename"]),
                 text(&job["status"]),
-                text(&job["error"])
+                job["error"]
+                    .as_str()
+                    .or(job["message"].as_str())
+                    .unwrap_or_default()
             ));
         }
         panel
@@ -449,15 +546,41 @@ impl Desktop {
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Start a conversation"),
-                    )
+                    .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(
+                        if self.model.is_empty() {
+                            "Welcome to Brazier"
+                        } else {
+                            "Start a conversation"
+                        },
+                    ))
+                    .when(self.model.is_empty(), |d| {
+                        d.child("Run a model here or connect to an existing Brazier host.")
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(task(
+                                        "start-local",
+                                        "Find a model for this computer",
+                                        Command::Visit(Page::Recommendations),
+                                        cx,
+                                    ))
+                                    .child(task(
+                                        "start-remote",
+                                        "Connect to a host",
+                                        Command::Visit(Page::Host),
+                                        cx,
+                                    )),
+                            )
+                            .child(task(
+                                "setup-engine",
+                                "Set up a runtime",
+                                Command::Visit(Page::Runtimes),
+                                cx,
+                            ))
+                    })
                     .child(div().text_color(cx.theme().muted_foreground).child(
                         if self.model.is_empty() {
-                            "Choose a chat model in Models & downloads."
+                            "Recommendations look up compatible model files on Hugging Face."
                         } else {
                             "Enter a message below to begin."
                         },
@@ -804,7 +927,7 @@ fn main() {
     }
     let (jobs, rx) = tokio::sync::mpsc::unbounded_channel();
     let (tx, events) = futures::channel::mpsc::unbounded();
-    runtime.spawn(session::run(rx, tx));
+    let worker = runtime.spawn(session::run(rx, tx));
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -824,4 +947,7 @@ fn main() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+    runtime.block_on(async {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(8), worker).await;
+    });
 }
