@@ -1,3 +1,3 @@
 """Brazier streaming ASR worker using Transformers."""
 
-__version__ = "0.5.1-beta.17"
+__version__ = "0.5.2-beta.1"
