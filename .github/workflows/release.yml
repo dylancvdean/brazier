@@ -150,6 +150,7 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: '14.0'
           BRAZIER_VERIFIED_DAEMON_DIR: target/verified
+          SPARKLE_PUBLIC_KEY: ${{ vars.MACOS_NATIVE_SPARKLE_PUBLIC_KEY }}
         run: bash apps/gpui/bundle.sh release
       - name: Require macOS signing credentials
         env:
@@ -166,6 +167,7 @@ jobs:
           test -n "$APPLE_TEAM_ID"
       - name: Build signed and notarized Apple Silicon distribution
         env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.MACOS_NATIVE_SPARKLE_PRIVATE_KEY }}
           CSC_LINK: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -190,6 +192,7 @@ jobs:
             apps/gpui/dist/Brazier.dmg
             apps/gpui/dist/Brazier-*-arm64-mac.zip
             apps/gpui/dist/latest-mac.yml
+            apps/gpui/dist/Brazier-appcast.xml
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:

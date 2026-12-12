@@ -134,7 +134,35 @@ pub async fn preview(input: &str) -> Result<Value> {
     Ok(json!({"invite":invite,"preview":data,"origin":origin}))
 }
 
-pub async fn claim(review: Value, save: bool) -> Result<Daemon> {
+/// Only public profile information crosses into GPUI. The ID distinguishes
+/// accounts that share an origin, including when a profile is renamed.
+#[derive(Clone)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub origin: String,
+    pub pin: String,
+}
+
+impl Profile {
+    fn from_shared(p: &Value) -> Option<Self> {
+        let origin = remote_origin(p["baseUrl"].as_str()?).ok()?;
+        let id = p["id"].as_str()?.trim();
+        let name = p["name"].as_str().unwrap_or_default().trim();
+        (!id.is_empty()).then(|| Self {
+            id: id.to_owned(),
+            name: if name.is_empty() {
+                origin.clone()
+            } else {
+                name.to_owned()
+            },
+            origin,
+            pin: text(&p["certificateSha256"]),
+        })
+    }
+}
+
+pub async fn claim(review: Value, save: bool) -> Result<(Daemon, Option<Profile>)> {
     let invite = &review["invite"];
     let origin = validate(invite)?;
     let id = text(&invite["pairingId"]);
@@ -153,7 +181,8 @@ pub async fn claim(review: Value, save: bool) -> Result<Daemon> {
     .json::<Value>()
     .await?;
     let key = text(&data["api_key"]);
-    let candidate = Daemon::verified(client, origin.clone(), key.clone(), Some(instance)).await?;
+    let (candidate, _) =
+        Daemon::verified(client, origin.clone(), key.clone(), Some(instance)).await?;
     if save {
         let name = text(&review["preview"]["daemon"]["display_name"]);
         let profile = json!({"id":uuid::Uuid::new_v4(),"name":name,"baseUrl":origin,
@@ -163,8 +192,9 @@ pub async fn claim(review: Value, save: bool) -> Result<Daemon> {
             .context(
                 "Paired but could not save. Revoke this device on the host before pairing again",
             )?;
+        return Ok((candidate, Profile::from_shared(&profile)));
     }
-    Ok(candidate)
+    Ok((candidate, None))
 }
 
 // The existing daemon helper owns Keychain access. Never forward the raw
@@ -197,67 +227,258 @@ async fn shared(request: Value) -> Result<Vec<Value>> {
     let mut response: Value = serde_json::from_slice(&result.stdout)?;
     Ok(serde_json::from_value(response["profiles"].take())?)
 }
-pub async fn saved() -> Result<Value> {
-    let mut profiles = vec![];
-    for p in shared(json!({"operation":"list"})).await? {
-        if remote_origin(&text(&p["baseUrl"])).is_ok() {
-            profiles.push(json!({"id":p["id"],"name":p["name"],"origin":p["baseUrl"]}));
-        }
-    }
-    Ok(json!({"profiles":profiles}))
+pub async fn saved() -> Result<Vec<Profile>> {
+    Ok(shared(json!({"operation":"list"}))
+        .await?
+        .iter()
+        .filter_map(Profile::from_shared)
+        .collect())
 }
-pub async fn reconnect(id: &str) -> Result<Daemon> {
-    let p = shared(json!({"operation":"list"}))
+async fn lookup(id: &str) -> Result<Value> {
+    shared(json!({"operation":"list"}))
         .await?
         .into_iter()
         .find(|p| p["id"] == id)
-        .context("Profile no longer exists")?;
-    let origin = remote_origin(&text(&p["baseUrl"]))?;
-    Daemon::verified(
+        .context("Profile no longer exists")
+}
+
+pub async fn forget(id: &str) -> Result<()> {
+    shared(json!({"operation":"delete","id":id})).await?;
+    Ok(())
+}
+
+pub struct Connection {
+    pub id: Option<String>,
+    pub name: String,
+    pub address: String,
+    pub pin: String,
+    pub key: String,
+    pub save: bool,
+}
+
+fn certificate_pin(input: &str) -> Result<Value> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(Value::Null);
+    }
+    ensure!(
+        input.len() == 64 && input.bytes().all(|c| c.is_ascii_hexdigit()),
+        "Enter a 64-character SHA-256 certificate fingerprint"
+    );
+    Ok(json!(input.to_ascii_lowercase()))
+}
+
+pub async fn connect(form: &Connection) -> Result<(Daemon, Option<Profile>)> {
+    let origin = remote_origin(&form.address)?;
+    let pin = certificate_pin(&form.pin)?;
+    let old = match &form.id {
+        Some(id) => lookup(id).await?,
+        None => Value::Null,
+    };
+    let key = if form.key.is_empty() {
+        ensure!(
+            remote_origin(&text(&old["baseUrl"]))? == origin && old["certificateSha256"] == pin,
+            "Enter the API key again when changing the address or certificate"
+        );
+        text(&old["apiKey"])
+    } else {
+        form.key.clone()
+    };
+    let (candidate, identity) = Daemon::verified(
+        client(&pin)?,
+        origin.clone(),
+        key.clone(),
+        old["daemonInstanceId"].as_str(),
+    )
+    .await?;
+    if !form.save {
+        return Ok((candidate, None));
+    }
+    ensure!(
+        identity["instance_id"].is_string(),
+        "Host did not return an identity"
+    );
+    let name = if form.name.is_empty() {
+        text(&identity["display_name"])
+    } else {
+        form.name.clone()
+    };
+    let profile = json!({
+        "id": form.id.clone().unwrap_or_else(||uuid::Uuid::new_v4().to_string()),
+        "name": name, "baseUrl": origin, "apiKey": key, "certificateSha256": pin,
+        "daemonInstanceId": identity["instance_id"], "followsHostName":form.name.is_empty(),
+        "agentOnThisComputer": old["agentOnThisComputer"] == true
+    });
+    shared(json!({"operation":"upsert", "profile":profile})).await?;
+    Ok((candidate, Profile::from_shared(&profile)))
+}
+
+pub async fn reconnect(id: &str) -> Result<(Daemon, Option<Profile>)> {
+    let p = lookup(id).await?;
+    let profile = Profile::from_shared(&p).context("Invalid host profile")?;
+    let (candidate, _) = Daemon::verified(
         client(&p["certificateSha256"])?,
-        origin,
+        profile.origin.clone(),
         text(&p["apiKey"]),
         p["daemonInstanceId"].as_str(),
     )
-    .await
+    .await?;
+    Ok((candidate, Some(profile)))
+}
+
+pub const USERS: &str = "/api/v1/auth/users";
+
+async fn access_status(api: &Daemon) -> Result<Value> {
+    Ok(checked(
+        api.request(Method::GET, "/api/v1/daemon/remote-access")
+            .timeout(Duration::from_secs(15)),
+    )
+    .await?
+    .json()
+    .await?)
 }
 
 pub async fn devices(api: &Daemon) -> Result<Value> {
-    let status = checked(api.request(Method::GET, "/api/v1/daemon/remote-access"))
-        .await?
-        .json::<Value>()
-        .await?;
-    let clients = api.list("/api/v1/auth/clients").await?;
-    let invites = api.list(PAIRS).await?;
-    Ok(json!({"access":status,"clients":clients,"invites":invites}))
+    let status = if api.origin().starts_with("http://") {
+        access_status(api).await?
+    } else {
+        Value::Null
+    };
+    let (clients, invites, users) = tokio::join!(
+        api.list("/api/v1/auth/clients"),
+        api.list(PAIRS),
+        api.list(USERS)
+    );
+    // Only administrators can enumerate accounts.
+    Ok(json!({"access":status, "clients":clients?, "invites":invites?, "users":users.ok()}))
 }
 
-pub async fn invite(api: &Daemon, address: String, management: bool) -> Result<String> {
-    let origin = remote_origin(&address)?;
-    let host = reqwest::Url::parse(&origin)?;
+pub fn remaining(invite: &Value) -> Option<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let seconds = invite["expires_at"].as_u64()?.checked_sub(now)?;
+    (seconds > 0
+        && invite["consumed_at"].is_null()
+        && invite["revoked_at"].is_null()
+        && invite["attempts"].as_u64().unwrap_or(0)
+            < invite["max_attempts"].as_u64().unwrap_or(u64::MAX))
+    .then_some(seconds)
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Route {
+    #[default]
+    Automatic,
+    Lan,
+    Tailscale,
+}
+
+impl Route {
+    fn address(
+        self,
+        interfaces: impl Iterator<Item = (String, std::net::IpAddr)>,
+    ) -> Result<std::net::Ipv4Addr> {
+        let mut lan = None;
+        let mut tailnet = None;
+        for (name, ip) in interfaces {
+            let std::net::IpAddr::V4(ip) = ip else {
+                continue;
+            };
+            let physical = if cfg!(windows) {
+                ["Ethernet", "Wi-Fi"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+            } else {
+                ["en", "eth", "wl"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+            };
+            if physical && ip.is_private() {
+                lan.get_or_insert(ip);
+            }
+            if matches!(ip.octets(), [100, 64..=127, _, _]) {
+                tailnet.get_or_insert(ip);
+            }
+        }
+        match self {
+            Self::Automatic => lan.or(tailnet).context(
+                "Connect to a local network or Tailscale, or enter an HTTPS address in Advanced",
+            ),
+            Self::Lan => lan.context("Connect to Wi-Fi or Ethernet first"),
+            Self::Tailscale => {
+                tailnet.context("Connect both devices to the same Tailscale network first")
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Invitation {
+    pub address: String,
+    pub pin: String,
+    pub route: Route,
+    pub name: String,
+    pub scopes: Vec<&'static str>,
+    pub user: Option<String>,
+}
+
+fn shareable(address: &str) -> Result<String> {
+    let origin = remote_origin(address)?;
+    let url = reqwest::Url::parse(&origin)?;
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']', '.']);
     ensure!(
-        !matches!(
-            host.host_str(),
-            None | Some("localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0")
-        ),
-        "Enter this computer’s network address"
+        !host.is_empty()
+            && host != "localhost"
+            && !host.ends_with(".localhost")
+            && !host.starts_with("::ffff:")
+            && !host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified()),
+        "Enter an HTTPS address reachable from the other device"
     );
+    Ok(origin)
+}
+
+pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
+    ensure!(!form.scopes.is_empty(), "Select at least one permission");
+    let mut pin = certificate_pin(&form.pin)?;
     let info = checked(api.request(Method::GET, "/api/v1/daemon/info"))
         .await?
         .json::<Value>()
         .await?;
     let daemon = &info["daemon"];
-    let status = checked(api.request(Method::GET, "/api/v1/daemon/remote-access"))
-        .await?
-        .json::<Value>()
-        .await?;
-    let pin = &status["tls_certificate_sha256"];
-    ensure!(
-        status["listening"] == true && pin.is_string(),
-        "Enable HTTPS access first"
-    );
+    let origin = if !form.address.is_empty() {
+        shareable(&form.address)?
+    } else if api.origin().starts_with("https://") {
+        shareable(api.origin())?
+    } else {
+        let ip = form.route.address(
+            if_addrs::get_if_addrs()?
+                .into_iter()
+                .filter(|i| i.is_oper_up())
+                .map(|i| (i.name.clone(), i.ip())),
+        )?;
+        let mut access = access_status(api).await?;
+        if access["listening"] != true {
+            api.access(true).await?;
+            access = access_status(api).await?;
+        }
+        ensure!(
+            access["listening"] == true,
+            "Could not open the HTTPS listener"
+        );
+        let port = access["port"].as_u64().context("Missing HTTPS port")?;
+        if pin.is_null() {
+            pin = access["tls_certificate_sha256"].clone();
+            ensure!(pin.is_string(), "Missing host certificate fingerprint");
+        }
+        format!("https://{ip}:{port}")
+    };
+    // Prove the advertised endpoint reaches this daemon before issuing any code.
     let probe = checked(
-        client(pin)?
+        client(&pin)?
             .post(format!(
                 "{origin}{PAIRS}/00000000-0000-0000-0000-000000000000/preview"
             ))
@@ -271,22 +492,28 @@ pub async fn invite(api: &Daemon, address: String, management: bool) -> Result<S
         probe["instance_id"].is_string() && probe["instance_id"] == daemon["instance_id"],
         "Address belongs to a different daemon"
     );
-    let scopes = if management {
-        json!(["inference", "management"])
-    } else {
-        json!(["inference"])
-    };
+    let request = json!({
+        "client_name": form.name,
+        "scopes": form.scopes,
+        "user_id": form.user,
+        "ttl_seconds": 300
+    });
     let created = checked(
         api.request(Method::POST, PAIRS)
-            .json(&json!({"client_name":"Paired device","scopes":scopes,"ttl_seconds":300})),
+            .timeout(Duration::from_secs(15))
+            .json(&request),
     )
     .await?
     .json::<Value>()
     .await?;
     let p = &created["pairing"];
-    let invite = json!({"version":1,"origin":origin,"hostName":daemon["display_name"],"pairingId":p["id"],"code":created["code"],"scopes":p["scopes"],"expiresAt":p["expires_at"],"certificateSha256":pin});
+    let invite = json!({
+        "version": 1, "origin": origin, "hostName": daemon["display_name"],
+        "pairingId": p["id"], "code": created["code"], "scopes": p["scopes"],
+        "expiresAt": p["expires_at"], "certificateSha256": pin
+    });
     validate(&invite)?;
-    Ok(format!("brazier-pairing:{invite}"))
+    Ok(invite)
 }
 
 pub fn qr(input: &str) -> Result<Arc<gpui_kit::Image>> {
@@ -312,6 +539,61 @@ pub fn qr(input: &str) -> Result<Arc<gpui_kit::Image>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn routes_follow_the_host_network_preference() {
+        let interfaces = [
+            ("utun1".to_string(), "100.100.1.1".parse().unwrap()),
+            ("bridge0".to_string(), "192.168.1.3".parse().unwrap()),
+            (
+                if cfg!(windows) { "Wi-Fi" } else { "en0" }.to_string(),
+                "10.1.2.3".parse().unwrap(),
+            ),
+        ];
+        assert_eq!(
+            Route::Automatic
+                .address(interfaces.clone().into_iter())
+                .unwrap()
+                .octets(),
+            [10, 1, 2, 3]
+        );
+        assert_eq!(
+            Route::Tailscale
+                .address(interfaces.clone().into_iter())
+                .unwrap()
+                .octets(),
+            [100, 100, 1, 1]
+        );
+        assert!(Route::Lan.address(interfaces.into_iter().take(2)).is_err());
+        for host in [
+            "localhost.",
+            "app.localhost",
+            "127.0.1.3",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "0.0.0.0",
+        ] {
+            assert!(shareable(&format!("https://{host}")).is_err());
+        }
+        assert!(certificate_pin("aa").is_err());
+        assert_eq!(certificate_pin(&"AB".repeat(32)).unwrap(), "ab".repeat(32));
+    }
+
+    #[test]
+    fn inactive_invitations_cannot_be_shared() {
+        let mut pairing = json!({"expires_at":4102444800u64,"attempts":1,"max_attempts":2});
+        assert!(remaining(&pairing).is_some());
+        for (key, bad) in [
+            ("attempts", json!(2)),
+            ("consumed_at", json!("yesterday")),
+            ("expires_at", json!(1)),
+        ] {
+            let old = pairing[key].take();
+            pairing[key] = bad;
+            assert!(remaining(&pairing).is_none());
+            pairing[key] = old;
+        }
+    }
+
     #[test]
     fn reject_unsafe_invites() {
         let mut i = json!({"version":1,"origin":"https://example.com:7614","code":"123","pairingId":"a","expiresAt":4102444800u64});

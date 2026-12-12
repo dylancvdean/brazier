@@ -4,6 +4,7 @@ import Vision
 
 /// Frames stay on this Mac. Only the decoded invitation leaves the scanner.
 struct PairingScanner: View {
+    var onCancel: (() -> Void)? = nil
     let onCode: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @StateObject private var camera = PairingCamera()
@@ -20,10 +21,14 @@ struct PairingScanner: View {
                     .frame(height: 300).clipShape(RoundedRectangle(cornerRadius: 10))
                     .accessibilityLabel("Webcam preview for pairing QR code")
             }
-            HStack { Spacer(); Button("Cancel Scan") { dismiss() }.keyboardShortcut(.cancelAction) }
+            HStack {
+                Spacer()
+                Button("Cancel Scan") {
+                    if let onCancel { onCancel() } else { dismiss() }
+                }.keyboardShortcut(.cancelAction)
+            }
         }
         .padding(20).frame(width: 520)
-        .emberModal()
         .task { await camera.start(onCode: onCode) }
         .onDisappear { camera.stop() }
     }

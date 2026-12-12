@@ -12,7 +12,9 @@ launch a test bundle with `BRAZIER_APPEARANCE_SMOKE=1` and a temporary
 
 Use the top bar to switch workspaces. The sidebar shows history for the active
 workspace and the host selector at the bottom. The sliders at the top right
-open **Manage**. The sliders inside the composer open **Chat settings**.
+open **Manage**, which remembers the last section during the session.
+**Workspace Modes** controls the toolbar and numbered shortcuts for the current host.
+The sliders inside the composer open **Chat settings**.
 Choose **Tools** in the composer to toggle tools and memory recall.
 
 | Action | macOS | Windows and Linux |
@@ -22,7 +24,12 @@ Choose **Tools** in the composer to toggle tools and memory recall.
 | Search conversations | ⌘F | Ctrl+F |
 | Toggle sidebar | ⌘B | Ctrl+B |
 | Choose model | ⇧⌘M | Ctrl+Shift+M |
-| Send chat message | ⌘Return | Ctrl+Enter |
+| Send chat message | Return or ⌘Return | Enter or Ctrl+Enter |
+| Insert a new line | Shift+Return | Shift+Enter |
+| Stop response | ⌘. | Ctrl+. |
+| New incognito chat | ⇧⌘N | Ctrl+Shift+N |
+| Toggle incognito | ⇧⌘I | Ctrl+Shift+I |
+| Switch to a visible workspace | ⌘1–6 | Ctrl+1–6 |
 | Downloads | ⌘J | Ctrl+J |
 | Manage | ⌘, | Ctrl+, |
 | Refresh | ⌘R | Ctrl+R |
@@ -30,24 +37,36 @@ Choose **Tools** in the composer to toggle tools and memory recall.
 Search filters conversation titles as you type. Press Return in the search
 field to search message content on the host.
 
+## Connections and invitations
+
+Click the current host at the bottom left to switch between this computer and
+saved profiles. **Manage Connections…** opens a sheet over the workspace.
+Escape or Done returns to your draft. Switching hosts clears the current draft
+and attachments. An incognito chat requires confirmation before switching.
+
+- **Add Host** accepts an HTTPS origin, API key and optional certificate fingerprint. Connect once or verify and save to the shared macOS Keychain. Edit and forget saved hosts here.
+- **Pair** lets you paste a one-time invitation. Bundled Mac builds also support **Scan QR Code**. Review the address, account and permissions before connecting.
+- **Invite Devices** is also available under **Manage → Pairing**. Chat and generation are selected by default. Choose additional permissions only for trusted devices. Automatic prefers a local network address, then Tailscale. Use Advanced for a custom HTTPS endpoint.
+- Creating a local invitation with automatic addressing opens the HTTPS listener on all interfaces. Invitations expire after five minutes or a single use. The listener stays open until you disable network access. Cancel a pending invite or revoke a paired device separately.
+- **Users & Devices** lets host administrators rename the host, add users and review or revoke devices.
+
 ## Workspaces
 
-- **Chat** streams Markdown, shows saved reasoning and tool details, and follows the selected branch. Edit a text prompt or regenerate from any user message to create another branch. Click the branch counter to switch replies. Chat settings include temperature, response limits, reasoning, rename, delete and JSON import/export. Attach one file up to 32 MB per turn. **Dictate** records up to 60 seconds in memory. Choose Discard or transcribe on the displayed host. Review the draft before sending a message or running an agent task. A WAV attachment can be transcribed into the draft with whisper.cpp.
+- **Chat** streams Markdown, shows saved reasoning and tool details, and follows the selected branch. Edit a text prompt or regenerate from any user message to create another branch. Use the arrows beside the branch counter to switch replies. Chat settings include temperature, response limits, reasoning, rename, delete and JSON import/export. Attach one file up to 32 MB per turn. **Dictate** records up to 60 seconds in memory. Choose Discard or transcribe on the displayed host. Review the draft before sending a message or running an agent task. A WAV attachment can be transcribed into the draft with whisper.cpp.
 - **Manage** includes the **Model Library** for selecting and loading chat models, **Download Models** for searching Hugging Face and **Downloads** for the queue. Use **Recommended** for hardware-specific model suggestions. **Configure** edits the selected model’s persistent overrides on the host. Blank fields inherit defaults. Runtimes offers managed installs and custom source builds with a repository, revision, accelerator and job count. Successful builds activate automatically.
 - **Agent** creates sandboxed tasks on the selected host. Specify a host workspace path if needed. Open an existing session to continue, review single-use approvals, resume or cancel a run.
 - **Generate** submits image and video prompts. Configure a default model on the host or select an available media model. Preview images inline or play a silent loop of the first six seconds of MP4 and WebM outputs with an installed FFmpeg. Save the original to Downloads for full playback.
 - **Zots** lists persistent agents, goals and schedules. New daily jobs start disabled with no tools. Review them before enabling.
 - **Memory and Knowledge** manage saved facts, search installed sources and install archives. Chat tools and memory recall are opt-in.
 - **Computer use** starts supervised browser tasks on hosts with Chromium and a vision model. Capture a screenshot, review one proposed action, then submit it to the host. Check the execution location before approving. Stop closes the browser and keeps the history. Set a new task to continue in a fresh browser. On a local Mac or Linux host, request OS permissions to start a supervised desktop task. The independent overlay reserves Escape. Every input needs approval. Switch to the target window during each countdown. A task ends after 12 steps or 10 minutes.
-- The **host selector** switches between local and remote sessions. Use a trusted HTTPS origin and API key. You can also preview a one-time invitation, verify the host and scopes, then pair. Credentials are session-only unless you explicitly save a pairing to the shared macOS Keychain. Use **Share this computer** to enable HTTPS, enter this computer’s network origin with its port, create a QR invite or revoke a device. Disable network access when you no longer need it.
 - **Voice** connects your microphone and speakers to PersonaPlex after you start a call. Use a voice-enabled host with a compatible runtime and weights. Model speech appears in the transcript. Use headphones to avoid feedback.
-- **Desktop Updates** in Manage looks for compatible GPUI installers on GitHub. Download and verify the package, then quit and run the installer yourself.
+- **Desktop Updates** in Manage offers Sparkle update checks, automatic downloads and installation with relaunch in configured macOS releases. Other builds can check and download compatible installers in the background. After checksum verification, reveal and run the installer.
+- **Support** shows the host and client versions. Copy a version summary or save a redacted diagnostic ZIP to Downloads for inspection.
 
 ## Remaining differences
 
 The GPUI client processes one interactive request at a time. It uses prompted
-JSON for computer actions and requires manual approval for input. Automatic submission of spoken tasks, automatic installer execution, persistent non-Mac
-credentials and some advanced management workflows still differ from older clients.
+JSON for computer actions and requires manual approval for input. Persistent credentials are macOS-only. Swift still has more controls for engine defaults, automations, individual workspace settings, web search, MCP and remote servers, the OpenAI server and appearance. GPUI has a separate Desktop Updates page.
 
 ## Checks
 

@@ -30,14 +30,7 @@ fi
 
 bash "$project/scripts/bundle.sh"
 sign() { codesign --force --sign "$identity" --keychain "$keychain" --timestamp --options runtime "$1"; }
-sparkle="$app/Contents/Frameworks/Sparkle.framework"
-version_dir="$sparkle/Versions/Current"
-sign "$version_dir/Autoupdate"
-sign "$version_dir/Updater.app"
-for service in "$version_dir"/XPCServices/*.xpc; do
-  if [[ -d "$service" ]]; then sign "$service"; fi
-done
-sign "$sparkle"
+sign_sparkle "$app/Contents/Frameworks/Sparkle.framework"
 sign "$app/Contents/MacOS/brazierd"
 codesign --force --sign "$identity" --keychain "$keychain" --timestamp --options runtime \
   --entitlements "$project/Microphone.entitlements" "$app"

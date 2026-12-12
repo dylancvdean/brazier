@@ -1,11 +1,157 @@
 //! GitHub publishes both legacy and native installers. Only consider releases
 //! with the GPUI marker, a matching architecture and a complete checksum set.
+use super::{Desktop, control};
 use anyhow::{Context, Result, bail, ensure};
+use futures::{StreamExt, channel::mpsc};
+use gpui_kit::{Context as ViewContext, Div, Stateful, prelude::*};
 use semver::Version;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha512};
 use std::{path::PathBuf, time::Duration};
 use tokio::io::AsyncWriteExt;
+
+enum State {
+    Idle,
+    Checking,
+    Current,
+    Available(Version),
+    Downloading(u64, Option<u64>),
+    Verified(PathBuf),
+    Failed(String),
+}
+
+/// Installer requests have their own lifetime. Changing host or starting a chat
+/// must neither cancel a download nor route its result to the active workspace.
+pub struct Updater {
+    runtime: tokio::runtime::Handle,
+    sender: mpsc::UnboundedSender<State>,
+    state: State,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Updater {
+    pub fn new(runtime: tokio::runtime::Handle, cx: &mut ViewContext<Desktop>) -> Self {
+        let (sender, mut events) = mpsc::unbounded();
+        cx.spawn(async move |this, cx| {
+            while let Some(state) = events.next().await {
+                if this
+                    .update(cx, |v, cx| {
+                        if !matches!(state, State::Downloading(..)) {
+                            v.updater.cancel = None;
+                        }
+                        v.updater.state = state;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            runtime,
+            sender,
+            state: State::Idle,
+            cancel: None,
+        }
+    }
+
+    pub fn check_if_idle(&mut self) {
+        if matches!(self.state, State::Idle) {
+            self.check();
+        }
+    }
+
+    pub fn check(&mut self) {
+        if matches!(self.state, State::Checking | State::Downloading(..)) {
+            return;
+        }
+        self.state = State::Checking;
+        let sender = self.sender.clone();
+        self.runtime.spawn(async move {
+            let state = match check().await {
+                Ok(Some(version)) => State::Available(version),
+                Ok(None) => State::Current,
+                Err(e) => State::Failed(format!("{e:#}")),
+            };
+            let _ = sender.unbounded_send(state);
+        });
+    }
+
+    fn download(&mut self) {
+        let State::Available(version) = &self.state else {
+            return;
+        };
+        let version = version.clone();
+        let sender = self.sender.clone();
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        self.cancel = Some(cancel);
+        self.state = State::Downloading(0, None);
+        self.runtime.spawn(async move {
+            let state = tokio::select! {
+                result = download(&version, &sender) => match result {
+                    Ok(path) => State::Verified(path),
+                    Err(e) => State::Failed(format!("{e:#}")),
+                },
+                _ = cancelled => State::Available(version),
+            };
+            let _ = sender.unbounded_send(state);
+        });
+    }
+
+    pub fn panel(&self, mut body: Stateful<Div>, cx: &ViewContext<Desktop>) -> Stateful<Div> {
+        match &self.state {
+            State::Idle => {}
+            State::Checking => return body.child("Checking for updates…"),
+            State::Current => body = body.child("No newer compatible release found."),
+            State::Failed(error) => body = body.child(error.clone()),
+            State::Available(version) => {
+                body = body
+                    .child(format!("Brazier {version} is available."))
+                    .child(
+                        control("download-update", "Download and verify installer", true, cx)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.updater.download();
+                                cx.notify();
+                            })),
+                    );
+            }
+            State::Downloading(bytes, size) => {
+                let progress = match size {
+                    Some(total) => format!("{} of {} MB", bytes / 1_000_000, total / 1_000_000),
+                    None => format!("{} MB", bytes / 1_000_000),
+                };
+                return body.child(format!("Downloading · {progress}")).child(
+                    control("cancel-update", "Cancel download", false, cx).on_click(cx.listener(
+                        |v, _, _, _| {
+                            if let Some(cancel) = v.updater.cancel.take() {
+                                let _ = cancel.send(());
+                            }
+                        },
+                    )),
+                );
+            }
+            State::Verified(path) => {
+                let path = path.clone();
+                body = body
+                    .child("SHA-512 checksum verified. Quit Brazier before installing.")
+                    .child(
+                        control("reveal", "Show installer", true, cx)
+                            .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                    );
+            }
+        }
+        body.child(
+            control("check-updates", "Check for Updates…", true, cx).on_click(cx.listener(
+                |v, _, _, cx| {
+                    v.updater.check();
+                    cx.notify();
+                },
+            )),
+        )
+    }
+}
 
 const REPO: &str = "dylancvdean/brazier";
 fn asset() -> Result<&'static str> {
@@ -48,7 +194,7 @@ fn client() -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(10))
         .build()?)
 }
-pub async fn check() -> Result<Value> {
+async fn check() -> Result<Option<Version>> {
     let file = asset()?;
     let releases = client()?
         .get(format!(
@@ -60,8 +206,11 @@ pub async fn check() -> Result<Value> {
         .error_for_status()?
         .json::<Value>()
         .await?;
-    let version = select(&releases, &Version::parse(env!("CARGO_PKG_VERSION"))?, file);
-    Ok(json!({"version":version.map(|v|v.to_string()),"file":file}))
+    Ok(select(
+        &releases,
+        &Version::parse(env!("CARGO_PKG_VERSION"))?,
+        file,
+    ))
 }
 fn digest(sums: &str, file: &str) -> Result<Vec<u8>> {
     let hash = sums
@@ -73,8 +222,7 @@ fn digest(sums: &str, file: &str) -> Result<Vec<u8>> {
     ensure!(hash.len() == 128, "Invalid SHA-512 digest");
     Ok(hex::decode(hash)?)
 }
-pub async fn download(raw: &str) -> Result<PathBuf> {
-    let version = Version::parse(raw)?;
+async fn download(version: &Version, sender: &mpsc::UnboundedSender<State>) -> Result<PathBuf> {
     ensure!(
         version
             .cmp_precedence(&Version::parse(env!("CARGO_PKG_VERSION"))?)
@@ -93,7 +241,7 @@ pub async fn download(raw: &str) -> Result<PathBuf> {
         .json::<Value>()
         .await?;
     ensure!(
-        manifest["version"] == raw && manifest["frontend"] == "gpui",
+        manifest["version"] == version.to_string() && manifest["frontend"] == "gpui",
         "Wrong update package"
     );
     ensure!(
@@ -126,12 +274,18 @@ pub async fn download(raw: &str) -> Result<PathBuf> {
     let temp = tempfile::NamedTempFile::new_in(&dir)?;
     let mut writer = tokio::fs::File::from_std(temp.reopen()?);
     let mut hash = Sha512::new();
-    let mut total = 0;
+    let mut total = 0u64;
+    let size = source.content_length();
+    let mut mark = 0;
     while let Some(bytes) = source.chunk().await? {
-        total += bytes.len();
+        total += bytes.len() as u64;
         ensure!(total < 1024 * 1024 * 1024, "Installer too large");
         hash.update(&bytes);
         writer.write_all(&bytes).await?;
+        if total >= mark {
+            let _ = sender.unbounded_send(State::Downloading(total, size));
+            mark = total + 1_000_000;
+        }
     }
     writer.flush().await?;
     drop(writer);
@@ -152,6 +306,7 @@ pub async fn download(raw: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[test]
     fn choose_native_only() {
         let mut release = json!({"tag_name":"v1.1.0-beta.3","draft":false,"prerelease":false,"assets":[{"name":"Brazier.dmg"},{"name":"SHA512SUMS"}]});

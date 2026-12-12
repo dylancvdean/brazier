@@ -1,0 +1,370 @@
+//! Exercise real GPUI controls without launching a daemon or accessing user profiles.
+use super::{Command, Desktop, Event, Job, Page, Picker, pairing::Profile, shell::Entry};
+use gpui_kit::{
+    App, AppContext, Entity, Focusable, TestAppContext, Window, WindowOptions, test::TestWindowExt,
+};
+use serde_json::json;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+async fn in_workspace(
+    cx: &mut TestAppContext,
+    test: impl FnOnce(&Entity<Desktop>, &mut UnboundedReceiver<Job>, &mut Window, &mut App),
+) -> UnboundedReceiver<Job> {
+    // A current-thread runtime left idle keeps the Keychain and network out of the test.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let handle = runtime.handle().clone();
+    let (jobs, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let (_tx, events) = futures::channel::mpsc::unbounded();
+    let (window, view) = cx
+        .update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, move |w, cx| {
+                cx.new(|cx| {
+                    let mut view = Desktop::new(w, cx, handle, jobs, events);
+                    view.busy = false;
+                    view.status.clear();
+                    view.hosts.saved.push(Profile {
+                        id: "lab".into(),
+                        name: "Lab".into(),
+                        pin: String::new(),
+                        origin: "https://lab.example".into(),
+                    });
+                    view
+                })
+            })
+        })
+        .await
+        .unwrap();
+    assert!(matches!(requests.try_recv(), Ok(Job::Refresh)));
+
+    cx.update_window(window, |_, w, cx| test(&view, &mut requests, w, cx))
+        .unwrap();
+    requests
+}
+
+#[gpui_kit::test]
+async fn quick_switch_preserves_the_workspace(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        w.input("draft", cx);
+        w.press("shift-enter", cx);
+        w.input("line", cx);
+        w.click("host", cx);
+        assert!(view.read(cx).picker == Some(Picker::Hosts));
+        assert!(view.read(cx).page == Page::Chat);
+        assert!(w.find("manage-hosts").bounds().left() >= w.find("host").bounds().right());
+        w.press("escape", cx);
+        assert!(view.read(cx).picker.is_none());
+        assert!(view.read(cx).draft.read(cx).focus_handle(cx).is_focused(w));
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "draft\nline");
+        w.click("host", cx);
+        w.click(("host-option", 0usize), cx);
+        assert!(view.read(cx).picker.is_none());
+        assert!(requests.try_recv().is_err());
+        w.click("host", cx);
+        w.click(("host-option", 2usize), cx);
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Work(Command::Reconnect(id))) if id == "lab")
+        );
+        view.update(cx, |v, cx| {
+            v.receive(Event::Finished(Err(anyhow::anyhow!("Offline"))), w, cx)
+        });
+        assert_eq!(view.read(cx).hosts.error.as_deref(), Some("Offline"));
+        assert!(view.read(cx).picker == Some(Picker::Hosts));
+        w.click("manage-hosts", cx);
+        assert!(view.read(cx).picker == Some(Picker::Connections));
+        w.click("Pair", cx);
+        assert!(w.try_find("review-invite").is_some());
+        w.click("done-connections", cx);
+        assert!(view.read(cx).page == Page::Chat);
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "draft\nline");
+        assert!(view.read(cx).draft.read(cx).focus_handle(cx).is_focused(w));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn downloads_stay_over_the_workspace(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        w.input("keep", cx);
+        w.click("downloads", cx);
+        assert!(view.read(cx).picker == Some(Picker::Downloads));
+        assert!(view.read(cx).page == Page::Chat);
+        assert!(matches!(requests.try_recv(), Ok(Job::Poll(_))));
+        w.click("done-downloads", cx);
+        assert!(view.read(cx).picker.is_none());
+        assert!(view.read(cx).draft.read(cx).focus_handle(cx).is_focused(w));
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-j"
+            } else {
+                "ctrl-j"
+            },
+            cx,
+        );
+        assert!(view.read(cx).picker == Some(Picker::Downloads));
+        w.press("escape", cx);
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "keep");
+        assert!(w.is_action_available(&Entry::CheckUpdates, cx));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn composer_popovers_and_return(cx: &mut TestAppContext) {
+    let mut requests = in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.models = vec![
+                json!({"id":"first","engine":"mlx","capabilities":{"input_modalities":["image"]}}),
+                json!({"id":"second","engine":"llama.cpp","capabilities":{"tools":true}}),
+            ];
+            v.model = "second".into();
+            cx.notify();
+        });
+        w.click("settings", cx);
+        assert!(view.read(cx).picker == Some(Picker::Settings));
+        assert!(w.find("close-panel").bounds().top() < w.find("settings").bounds().top());
+        w.click("close-panel", cx);
+        w.click("picker", cx);
+        assert_eq!(view.read(cx).selected_index, 1);
+        w.press("down", cx);
+        assert_eq!(view.read(cx).selected_index, 0);
+        w.press("up", cx);
+        assert_eq!(view.read(cx).selected_index, 1);
+        w.input("mlx vision", cx);
+        assert!(w.try_find(("entry", 1usize)).is_none());
+        w.press("enter", cx);
+        assert_eq!(view.read(cx).model, "first");
+        w.input("hello", cx);
+        w.press("enter", cx);
+    })
+    .await;
+    assert!(matches!(requests.try_recv(), Ok(Job::Send{prompt, ..}) if prompt == "hello"));
+}
+
+#[gpui_kit::test]
+async fn invite_sheet_limits_access_and_retires_claimed_codes(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        w.input("unsent", cx);
+        w.click("host", cx);
+        w.click("manage-hosts", cx);
+        w.click("Invite Devices", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Devices)))
+        ));
+        let mut data = json!({
+            "access":{"listening":false}, "invites":[], "clients":[],
+            "users":[{"id":"member","role":"member","name":"Taylor","agent_allowed":false}]
+        });
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(Page::Devices, data.clone(), String::new()),
+                w,
+                cx,
+            );
+            v.receive(Event::Finished(Ok(())), w, cx);
+            cx.notify()
+        });
+        assert!(view.read(cx).showing_invitations());
+        assert!(view.read(cx).page == Page::Chat);
+        w.click("create-invite", cx);
+        let Ok(Job::Work(Command::Invite(form))) = requests.try_recv() else {
+            panic!("missing invitation")
+        };
+        assert_eq!(form.scopes, ["inference"]);
+        assert!(form.user.is_none() && form.address.is_empty());
+        assert!(matches!(form.route, super::pairing::Route::Automatic));
+        view.update(cx, |v, cx| {
+            v.receive(Event::Finished(Ok(())), w, cx);
+            cx.notify()
+        });
+        w.click(("member", 0usize), cx);
+        w.click("management", cx);
+        w.click("Tailscale", cx);
+        w.click("create-invite", cx);
+        let Ok(Job::Work(Command::Invite(form))) = requests.try_recv() else {
+            panic!("missing invitation")
+        };
+        assert_eq!(form.scopes, ["inference", "management"]);
+        assert_eq!(form.user.as_deref(), Some("member"));
+        assert!(matches!(form.route, super::pairing::Route::Tailscale));
+        data["invites"] =
+            json!([{"id":"pending","expires_at":4102444800u64,"scopes":["inference"]}]);
+        view.update(cx, |v, cx| {
+            let invite = json!({"pairingId":"pending","expiresAt":4102444800u64});
+            let qr = super::pairing::qr("test").unwrap();
+            v.receive(Event::Invitation(invite, qr), w, cx);
+            v.receive(
+                Event::Panel(Page::Devices, data.clone(), String::new()),
+                w,
+                cx,
+            );
+            v.receive(Event::Finished(Ok(())), w, cx);
+            cx.notify()
+        });
+        assert!(view.read(cx).connections.pending());
+        w.render_frame(cx);
+        assert!(w.try_find("copy-invite").is_some());
+        data["invites"][0]["consumed_at"] = json!("today");
+        view.update(cx, |v, cx| {
+            v.receive(Event::Devices(data), w, cx);
+            cx.notify()
+        });
+        assert!(!view.read(cx).connections.pending());
+        w.render_frame(cx);
+        assert!(w.try_find("copy-invite").is_none());
+        w.press("escape", cx);
+        assert!(view.read(cx).picker.is_none());
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "unsent");
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn manage_remembers_access_page_and_revocation_requires_confirmation(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| v.execute(&Entry::Visit(Page::Users), w, cx));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Users)))
+        ));
+        let users = json!({
+            "daemon":{"display_name":"Test"},
+            "clients":[{"id":"a","name":"Phone","scopes":["inference"]}]
+        });
+        view.update(cx, |v, cx| {
+            v.receive(Event::Panel(Page::Users, users, String::new()), w, cx);
+            v.receive(Event::Finished(Ok(())), w, cx);
+            cx.notify()
+        });
+        w.click(("revoke-device", 0usize), cx);
+        assert!(requests.try_recv().is_err());
+        w.click(("cancel-revoke", 0usize), cx);
+        w.click("manage", cx);
+        assert!(view.read(cx).page == Page::Chat);
+        w.click("manage", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Users)))
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn workspace_shortcuts_follow_visible_modes(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            let modes = json!({
+                "chat":true, "zots":false, "agent":false,
+                "generate":true, "voice":false, "computer":false
+            });
+            v.set_modes(modes, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("mode", 2usize)).is_none());
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-2"
+            } else {
+                "ctrl-2"
+            },
+            cx,
+        );
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Generate)))
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn dismissing_tools_ignores_a_late_response(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        w.click("tools", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Tools)))
+        ));
+        assert!(view.read(cx).picker == Some(Picker::Tools));
+        w.press("escape", cx);
+        view.update(cx, |v, cx| {
+            v.receive(Event::Panel(Page::Tools, json!({}), String::new()), w, cx);
+            v.receive(Event::Finished(Ok(())), w, cx);
+        });
+        assert!(view.read(cx).picker.is_none());
+        assert!(view.read(cx).page == Page::Chat);
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn checking_for_updates_does_not_occupy_the_session(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        w.input("keep this", cx);
+        view.update(cx, |v, cx| v.execute(&Entry::CheckUpdates, w, cx));
+        assert!(view.read(cx).page == Page::Updates);
+        assert!(!view.read(cx).busy);
+        w.click(("mode", 0usize), cx);
+        assert!(view.read(cx).page == Page::Chat);
+        assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "keep this");
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn invitation_review_can_be_backed_out_without_pairing(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| v.execute(&Entry::Connections, w, cx));
+        w.click("Pair", cx);
+        w.input("example-invitation", cx);
+        w.click("review-invite", cx);
+        assert!(matches!(requests.try_recv(),
+            Ok(Job::Work(Command::CheckInvite(code))) if code=="example-invitation"));
+        let data = json!({
+            "origin":"https://lab.example",
+            "preview":{
+                "daemon":{"display_name":"Lab"},
+                "user":{"name":"Taylor"},
+                "pairing":{"scopes":["inference"]}
+            }
+        });
+        view.update(cx, |v, cx| {
+            v.receive(Event::Panel(Page::Host, data, String::new()), w, cx);
+            v.receive(Event::Finished(Ok(())), w, cx);
+            cx.notify()
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("claim").is_some());
+        w.click("back-invite", cx);
+        assert!(w.try_find("claim").is_none());
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn switching_from_incognito_waits_for_confirmation(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        w.click("private", cx);
+        w.input("private draft", cx);
+        w.click("host", cx);
+        w.click(("host-option", 2usize), cx);
+        assert!(requests.try_recv().is_err());
+        w.click("keep", cx);
+        assert!(view.read(cx).options.private);
+        assert_eq!(
+            view.read(cx).draft.read(cx).value().as_ref(),
+            "private draft"
+        );
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}

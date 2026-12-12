@@ -25,3 +25,12 @@ security import "$work/certificate.p12" -k "$keychain" -P "$CSC_KEY_PASSWORD" -T
 security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
 identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ && !id { id=$2 } END { print id }')"
 test -n "$identity"
+
+sign_sparkle() {
+  local framework="$1" component
+  local current="$framework/Versions/Current"
+  for component in "$current/Autoupdate" "$current/Updater.app" "$current"/XPCServices/*.xpc "$framework"; do
+    [[ -e "$component" ]] || { echo "Missing Sparkle component $component" >&2; return 1; }
+    codesign --force --sign "$identity" --keychain "$keychain" --timestamp --options runtime "$component"
+  done
+}

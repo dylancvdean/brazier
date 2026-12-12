@@ -5,9 +5,9 @@ const MODES: [Page; 6] = [
     Page::Chat,
     Page::Zots,
     Page::Agents,
-    Page::Computer,
     Page::Generate,
     Page::Voice,
+    Page::Computer,
 ];
 const MANAGE: &[(&str, Glyph, Page)] = &[
     ("Model Library", Glyph::Library, Page::Models),
@@ -15,12 +15,16 @@ const MANAGE: &[(&str, Glyph, Page)] = &[
     ("Download Models", Glyph::CircleArrowDown, Page::Discover),
     ("Runtimes", Glyph::Box, Page::Runtimes),
     ("Downloads", Glyph::Download, Page::Downloads),
+    ("Workspace Modes", Glyph::SlidersHorizontal, Page::Modes),
     ("Chat Settings", Glyph::MessagesSquare, Page::Settings),
     ("Chat Tools", Glyph::Wrench, Page::Tools),
     ("Memory", Glyph::Brain, Page::Memories),
     ("Knowledge", Glyph::BookOpen, Page::Knowledge),
+    ("Pairing", Glyph::Monitor, Page::Devices),
+    ("Users & Devices", Glyph::MessagesSquare, Page::Users),
     ("Connections", Glyph::Cloud, Page::Host),
     ("Desktop Updates", Glyph::RefreshCw, Page::Updates),
+    ("Support", Glyph::Settings, Page::Support),
 ];
 
 impl Page {
@@ -31,39 +35,257 @@ impl Page {
             Page::Build => Page::Runtimes,
             Page::Profile(_) => Page::Models,
             Page::Files(_) => Page::Discover,
-            Page::Devices => Page::Host,
             Page::Archives(_) => Page::Knowledge,
             other => other.clone(),
         }
     }
 }
 
-#[derive(Clone)]
-enum Entry {
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = brazier, no_json)]
+pub(super) enum Entry {
     New,
+    Incognito,
     Privacy,
     Sidebar,
     Search,
     Refresh,
+    Palette,
+    ChooseModel,
+    Downloads,
+    Manage,
+    CheckUpdates,
+    Stop,
     Visit(Page),
+    Mode(usize),
+    Connections,
     Model(String),
     Chat(String),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+const SHORTCUTS: &[(&str, bool, Entry)] = &[
+    ("n", false, Entry::New),
+    ("n", true, Entry::Incognito),
+    ("i", true, Entry::Privacy),
+    ("f", false, Entry::Search),
+    ("b", false, Entry::Sidebar),
+    ("k", false, Entry::Palette),
+    ("m", true, Entry::ChooseModel),
+    ("r", false, Entry::Refresh),
+    (",", false, Entry::Manage),
+    ("j", false, Entry::Downloads),
+    (".", false, Entry::Stop),
+];
+
+fn shortcut(key: &str, shift: bool) -> Option<Entry> {
+    if !shift && let Ok(number) = key.parse::<usize>() {
+        return (1..=MODES.len())
+            .contains(&number)
+            .then(|| Entry::Mode(number - 1));
+    }
+    SHORTCUTS
+        .iter()
+        .find(|(k, s, _)| *k == key && *s == shift)
+        .map(|(_, _, e)| e.clone())
+}
+
+fn mode_key(page: &Page) -> &'static str {
+    match page {
+        Page::Chat => "chat",
+        Page::Zots => "zots",
+        Page::Agents => "agent",
+        Page::Generate => "generate",
+        Page::Voice => "voice",
+        Page::Computer => "computer",
+        _ => unreachable!("Expected a workspace"),
+    }
+}
+
+fn enabled_modes(modes: &Value) -> impl Iterator<Item = Page> {
+    MODES
+        .into_iter()
+        .filter(move |page| modes[mode_key(page)] != false)
+}
+
+#[cfg(target_os = "macos")]
+gpui_kit::actions!(brazier, [Quit, Hide]);
+
+#[cfg(target_os = "macos")]
+pub fn menus(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    let mut keys = vec![
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-h", Hide, None),
+    ];
+    let mut bind = |key: &str, entry: Entry| {
+        keys.push(
+            KeyBinding::load(key, Box::new(entry), None, false, None, cx)
+                .expect("Workspace shortcut"),
+        );
+    };
+    for (key, shift, entry) in SHORTCUTS {
+        bind(
+            &format!("cmd-{}{key}", if *shift { "shift-" } else { "" }),
+            entry.clone(),
+        );
+    }
+    for i in 0..MODES.len() {
+        bind(&format!("cmd-{}", i + 1), Entry::Mode(i));
+    }
+    cx.bind_keys(keys);
+    set_menu(&Value::Null, cx);
+}
+
+#[cfg(target_os = "macos")]
+fn set_menu(modes: &Value, cx: &mut App) {
+    use gpui_kit::component::input;
+    let mut workspace = vec![
+        MenuItem::action("Find Conversations", Entry::Search),
+        MenuItem::action("Toggle Sidebar", Entry::Sidebar),
+        MenuItem::action("Choose Model…", Entry::ChooseModel),
+        MenuItem::action("Toggle Incognito", Entry::Privacy),
+        MenuItem::action("Command Palette…", Entry::Palette),
+        MenuItem::action("Manage", Entry::Manage),
+        MenuItem::action("Connections…", Entry::Connections),
+        MenuItem::action("Downloads…", Entry::Downloads),
+        MenuItem::action("Stop Response", Entry::Stop),
+        MenuItem::action("Refresh", Entry::Refresh),
+        MenuItem::separator(),
+    ];
+    for (i, page) in enabled_modes(modes).enumerate() {
+        workspace.push(MenuItem::action(page.label(), Entry::Mode(i)));
+    }
+    cx.set_menus([
+        Menu::new("Brazier").items([
+            MenuItem::action("Check for Updates…", Entry::CheckUpdates),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::action("Hide Brazier", Hide),
+            MenuItem::separator(),
+            MenuItem::action("Quit Brazier", Quit),
+        ]),
+        Menu::new("File").items([
+            MenuItem::action("New Chat", Entry::New),
+            MenuItem::action("New Incognito Chat", Entry::Incognito),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", input::Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", input::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", input::Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("Workspace").items(workspace),
+    ]);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Picker {
+    Hosts,
+    Connections,
+    Downloads,
     Commands,
     Models,
     Settings,
     Tools,
 }
 
+fn model_detail(model: &Value) -> String {
+    let id = text(&model["id"]);
+    let caps = &model["capabilities"];
+    let mut parts = vec![];
+    if let Some(engine) = model["engine"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(engine.to_owned());
+    }
+    if let Some(tokens) = caps["max_context_length"].as_u64() {
+        parts.push(format!("{tokens} context"));
+    }
+    if id.starts_with("remote:") {
+        parts.push("Remote".into());
+    } else if id.contains("-ext:") {
+        parts.push("External library".into());
+    } else if let Some((source, _)) = id.rsplit_once('/') {
+        parts.push(source.rsplit(':').next().unwrap_or(source).to_owned());
+    }
+    let accepts = |kind: &str| {
+        caps["input_modalities"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == kind))
+    };
+    for (enabled, label) in [
+        (accepts("image"), "Vision"),
+        (caps["tools"] == true, "Tools"),
+        (
+            caps["reasoning"] == true
+                || caps["reasoning_modes"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty()),
+            "Reasoning",
+        ),
+        (accepts("audio") || !caps["audio_input"].is_null(), "Audio"),
+        (caps["computer_use"] == true, "Computer use"),
+    ] {
+        if enabled {
+            parts.push(label.into());
+        }
+    }
+    if parts.is_empty() {
+        return "Local library".into();
+    }
+    parts.join(" · ")
+}
+
+fn move_highlight(index: usize, count: usize, up: bool, wrap: bool) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let last = count - 1;
+    match (up, index.min(last)) {
+        (true, 0) if wrap => last,
+        (false, i) if i == last && wrap => 0,
+        (true, i) => i.saturating_sub(1),
+        (false, i) => (i + 1).min(last),
+    }
+}
+
 impl Desktop {
-    fn navigate(&mut self, page: Page) {
+    pub fn reset_highlight(&mut self, cx: &App) {
+        self.selected_index =
+            if self.picker == Some(Picker::Models) && self.filter.read(cx).value().is_empty() {
+                self.models
+                    .iter()
+                    .filter(|m| chat_model(m))
+                    .position(|m| m["id"] == self.model)
+                    .unwrap_or_default()
+            } else {
+                0
+            };
+        self.picker_scroll.set_offset(Point::default());
+        if self.selected_index != 0 {
+            self.picker_scroll.scroll_to_item(self.selected_index);
+        }
+    }
+
+    fn open_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker_return = window.focused(cx);
+        self.picker = Some(Picker::Downloads);
+        self.download_error = None;
+        self.overlay_focus.focus(window, cx);
+        if !self.busy && !self.polling {
+            self.polling = self.jobs.send(Job::Poll(session::Poll::Downloads)).is_ok();
+        }
+        cx.notify();
+    }
+
+    pub fn navigate(&mut self, page: Page) {
         if self.busy || self.page == page {
             return;
         }
         if !MODES.contains(&page.section()) {
+            self.manage_page = page.section();
             self.sidebar_visible = true;
         }
         if matches!(page, Page::Models | Page::Downloads) && !self.options.private {
@@ -83,8 +305,7 @@ impl Desktop {
             return;
         }
         if self.options.private {
-            self.after_discard = None;
-            self.discard = true;
+            self.after_discard = Some(AfterDiscard::New(private));
         } else {
             self.reset_chat(private, window, cx);
             self.draft.read(cx).focus_handle(cx).focus(window, cx);
@@ -97,12 +318,10 @@ impl Desktop {
             return;
         }
         self.picker = Some(picker);
-        self.selected_index = 0;
-        self.picker_scroll.set_offset(Point::default());
         self.filter.update(cx, |s, cx| {
             s.set_placeholder(
                 if picker == Picker::Models {
-                    "Search models"
+                    "Search models, engines or capabilities"
                 } else {
                     "Find a command"
                 },
@@ -112,33 +331,71 @@ impl Desktop {
             s.set_value("", window, cx);
             s.focus(window, cx);
         });
+        self.reset_highlight(cx);
         cx.notify();
     }
 
     pub fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker == Some(Picker::Connections) {
+            if self.busy {
+                return;
+            }
+            self.restore_connections();
+        }
         self.picker = None;
         self.confirm_delete = false;
-        if self.page == Page::Chat {
+        if let Some(focus) = self.picker_return.take() {
+            focus.focus(window, cx);
+        } else if self.page == Page::Chat {
             self.draft.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
     }
 
-    fn execute(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn execute(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker == Some(Picker::Connections) && self.busy {
+            return;
+        }
         let picking_model = self.picker == Some(Picker::Models);
         if self.picker.is_some() {
             self.dismiss_picker(window, cx);
         }
         match entry {
+            Entry::Stop => self.stop_response(),
             Entry::Sidebar => self.sidebar_visible = !self.sidebar_visible,
+            Entry::Downloads => self.open_downloads(window, cx),
+            Entry::CheckUpdates if cfg!(sparkle) => self.updater.check(),
             _ if self.busy => return,
+            Entry::Palette => self.show_picker(Picker::Commands, window, cx),
+            Entry::CheckUpdates => {
+                self.updater.check();
+                self.navigate(Page::Updates);
+            }
+            Entry::ChooseModel => {
+                self.navigate(Page::Chat);
+                self.show_picker(Picker::Models, window, cx)
+            }
+            Entry::Connections => {
+                self.picker_return = window.focused(cx);
+                self.refresh_hosts(cx);
+                self.open_connections(window, cx);
+            }
+            Entry::Mode(i) => {
+                let page = enabled_modes(&self.modes).nth(*i);
+                if let Some(page) = page {
+                    self.execute(&Entry::Visit(page), window, cx);
+                }
+            }
+            Entry::Manage => self.toggle_manage(cx),
             Entry::New => self.new_chat(false, window, cx),
+            Entry::Incognito => self.new_chat(true, window, cx),
             Entry::Privacy => self.new_chat(!self.options.private, window, cx),
             Entry::Search => {
                 self.navigate(Page::Chat);
                 self.sidebar_visible = true;
                 self.search.read(cx).focus_handle(cx).focus(window, cx);
             }
+            Entry::Refresh if self.page == Page::Host => self.refresh_hosts(cx),
             Entry::Refresh => self.start(match &self.page {
                 Page::Chat if !self.chat.is_empty() && !self.options.private => {
                     Job::Sync(self.chat.clone())
@@ -146,7 +403,15 @@ impl Desktop {
                 Page::Chat | Page::Models | Page::Downloads => Job::Refresh,
                 p => Job::Work(Command::Visit(p.clone())),
             }),
-            Entry::Visit(p) => self.navigate(p.clone()),
+            Entry::Visit(p) => {
+                if *p == Page::Host {
+                    self.refresh_hosts(cx);
+                }
+                self.navigate(p.clone());
+                if *p == Page::Chat {
+                    self.draft.read(cx).focus_handle(cx).focus(window, cx);
+                }
+            }
             Entry::Chat(id) => self.start(Job::Open(id.clone())),
             Entry::Model(id) => {
                 self.model = id.clone();
@@ -159,18 +424,22 @@ impl Desktop {
         cx.notify();
     }
 
-    fn entries(&self, cx: &App) -> Vec<(String, &'static str, Entry)> {
+    fn entries(&self, cx: &App) -> Vec<(String, String, Entry)> {
         let mut items = vec![];
         let query = self.filter.read(cx).value().to_lowercase();
-        let mut add = |label: &str, detail, entry| {
-            let haystack = label.to_lowercase();
+        let mut add = |label: &str, detail: &str, entry| {
+            let haystack = format!("{label} {detail}").to_lowercase();
             if query.split_whitespace().all(|word| haystack.contains(word)) {
-                items.push((label.to_owned(), detail, entry));
+                items.push((label.to_owned(), detail.to_owned(), entry));
             }
         };
         let commands = self.picker == Some(Picker::Commands);
         if commands {
             add("New Chat", "Chat", Entry::New);
+            add("Manage Connections…", "Switch host", Entry::Connections);
+            add("New Incognito Chat", "Chat", Entry::Incognito);
+            add("Choose Model…", "Chat", Entry::ChooseModel);
+            add("Check for Updates…", "Brazier", Entry::CheckUpdates);
             add(
                 if self.options.private {
                     "Leave Incognito"
@@ -183,24 +452,24 @@ impl Desktop {
             add("Search Conversations", "Chat", Entry::Search);
             add("Toggle Sidebar", "View", Entry::Sidebar);
             add("Refresh", "View", Entry::Refresh);
-            for page in MODES {
+            for page in enabled_modes(&self.modes) {
                 add(page.label(), "Workspace", Entry::Visit(page));
             }
             for (label, _, page) in MANAGE {
-                add(label, "Manage", Entry::Visit(page.clone()));
+                add(
+                    label,
+                    "Manage",
+                    if *page == Page::Downloads {
+                        Entry::Downloads
+                    } else {
+                        Entry::Visit(page.clone())
+                    },
+                );
             }
         }
         for model in self.models.iter().filter(|m| chat_model(m)) {
             let id = text(&model["id"]);
-            add(
-                &id,
-                if id == self.model {
-                    "Selected"
-                } else {
-                    "Model"
-                },
-                Entry::Model(id.clone()),
-            );
+            add(&id, &model_detail(model), Entry::Model(id.clone()));
         }
         if commands {
             for chat in &self.chats {
@@ -210,8 +479,6 @@ impl Desktop {
                     Entry::Chat(text(&chat["id"])),
                 );
             }
-        } else {
-            add("Manage Models…", "Library", Entry::Visit(Page::Models));
         }
         items
     }
@@ -219,38 +486,49 @@ impl Desktop {
     pub fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         if self.picker.is_some() {
+            if matches!(self.picker, Some(Picker::Models | Picker::Commands))
+                && self.filter.read(cx).is_composing()
+            {
+                return;
+            }
             match key.key.as_str() {
                 "escape" => self.dismiss_picker(window, cx),
-                _ if matches!(self.picker, Some(Picker::Settings | Picker::Tools)) => return,
+                _ if !matches!(self.picker, Some(Picker::Commands | Picker::Models)) => return,
                 "enter" => {
-                    if let Some((_, _, entry)) = self.entries(cx).get(self.selected_index) {
+                    let items = self.entries(cx);
+                    if let Some((_, _, entry)) =
+                        items.get(self.selected_index).or_else(|| items.first())
+                    {
                         self.execute(entry, window, cx);
                     }
                 }
                 "up" | "down" => {
-                    let last = self.entries(cx).len().saturating_sub(1);
-                    self.selected_index = if key.key == "up" {
-                        self.selected_index.saturating_sub(1)
-                    } else {
-                        (self.selected_index + 1).min(last)
-                    };
+                    self.selected_index = move_highlight(
+                        self.selected_index,
+                        self.entries(cx).len(),
+                        key.key == "up",
+                        self.picker == Some(Picker::Models),
+                    );
                     self.picker_scroll.scroll_to_item(self.selected_index);
                     cx.notify();
                 }
                 _ => return,
             }
-        } else if key.modifiers.platform || key.modifiers.control {
-            match key.key.as_str() {
-                "k" => self.show_picker(Picker::Commands, window, cx),
-                "m" if key.modifiers.shift => self.show_picker(Picker::Models, window, cx),
-                "n" => self.execute(&Entry::New, window, cx),
-                "b" => self.execute(&Entry::Sidebar, window, cx),
-                "f" => self.execute(&Entry::Search, window, cx),
-                "r" => self.execute(&Entry::Refresh, window, cx),
-                "j" => self.navigate(Page::Downloads),
-                "," => self.toggle_manage(),
-                "enter" => self.send(window, cx),
-                _ => return,
+        } else if key.key == "escape" && self.after_discard.is_some() {
+            self.after_discard = None;
+        } else if !key.modifiers.alt
+            && (if cfg!(target_os = "macos") {
+                key.modifiers.platform
+            } else {
+                key.modifiers.control
+            })
+        {
+            if key.key == "enter" && !key.modifiers.shift && self.page == Page::Chat {
+                self.send(window, cx);
+            } else if let Some(entry) = shortcut(&key.key, key.modifiers.shift) {
+                self.execute(&entry, window, cx);
+            } else {
+                return;
             }
         } else {
             return;
@@ -261,6 +539,22 @@ impl Desktop {
     }
 
     pub fn picker_overlay(&self, cx: &Context<Self>) -> impl IntoElement {
+        let trigger = self
+            .picker
+            .and_then(|picker| self.composer_bounds.borrow().get(&picker).copied());
+        let place = |popup: Div| {
+            if let Some(bounds) = trigger {
+                anchored()
+                    .attach(bounds, Anchor::TopCenter)
+                    .anchor(Anchor::BottomCenter)
+                    .offset(point(px(0.), px(-7.)))
+                    .snap_to_window_with_margin(px(10.))
+                    .child(popup)
+                    .into_any_element()
+            } else {
+                popup.into_any_element()
+            }
+        };
         let backdrop = div()
             .absolute()
             .inset_0()
@@ -273,9 +567,18 @@ impl Desktop {
                     .id("dismiss")
                     .absolute()
                     .inset_0()
-                    .bg(black().opacity(0.38))
+                    .when(
+                        matches!(
+                            self.picker,
+                            Some(Picker::Commands | Picker::Downloads | Picker::Connections)
+                        ),
+                        |d| d.bg(black().opacity(0.38)),
+                    )
                     .on_click(cx.listener(|v, _, w, cx| v.dismiss_picker(w, cx))),
             );
+        if self.picker == Some(Picker::Hosts) {
+            return backdrop.child(self.host_popover(cx));
+        }
         let popup = card(cx, 12.)
             .occlude()
             .flex()
@@ -284,6 +587,62 @@ impl Desktop {
             .p_5()
             .gap_3()
             .shadow_xl();
+        if self.picker == Some(Picker::Connections) {
+            return backdrop.child(
+                popup
+                    .w(px(600.))
+                    .max_h(relative(0.88))
+                    .track_focus(&self.overlay_focus)
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(page_title("Connections"))
+                            .child(
+                                control("done-connections", "Done", false, cx)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|v, _, w, cx| v.dismiss_picker(w, cx))),
+                            ),
+                    )
+                    .child(
+                        column()
+                            .id("connection-scroll")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(self.connections_panel(cx)),
+                    )
+                    .when(self.busy, |d| d.child(caption(self.status.clone(), cx)))
+                    .when_some(self.connections.error.as_ref(), |d, err| {
+                        d.child(notice(err, cx))
+                    }),
+            );
+        }
+        if self.picker == Some(Picker::Downloads) {
+            return backdrop.child(
+                popup
+                    .w(px(510.))
+                    .max_h(relative(0.86))
+                    .track_focus(&self.overlay_focus)
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(page_title("Downloads & Setup"))
+                            .child(
+                                control("done-downloads", "Done", false, cx)
+                                    .on_click(cx.listener(|v, _, w, cx| v.dismiss_picker(w, cx))),
+                            ),
+                    )
+                    .child(
+                        column()
+                            .id("download-scroll")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(self.download_content(cx)),
+                    )
+                    .when_some(self.download_error.as_ref(), |d, err| {
+                        d.child(notice(err, cx))
+                    }),
+            );
+        }
         if let Some(picker @ (Picker::Settings | Picker::Tools)) = self.picker {
             let tools = picker == Picker::Tools;
             let title = if tools {
@@ -292,15 +651,19 @@ impl Desktop {
                 "Chat settings"
             };
             let body = column().id(title).gap_3().flex_shrink_0();
-            let contents = if tools {
+            let contents = if tools && self.tools_request {
+                body.child(caption("Loading tools…", cx))
+            } else if tools {
                 self.tools_panel(body, cx)
             } else {
                 self.settings_panel(body, cx)
             };
-            return backdrop.child(
+            return backdrop.child(place(
                 popup
+                    .w(px(392.))
+                    .p_3()
                     .track_focus(&self.overlay_focus)
-                    .max_h(relative(0.78))
+                    .max_h(px(410.))
                     .child(
                         row().justify_between().child(page_title(title)).child(
                             icon_button("close-panel", Glyph::X, "Close")
@@ -315,20 +678,34 @@ impl Desktop {
                             .overflow_y_scroll()
                             .child(contents),
                     ),
-            );
+            ));
         }
         let entries = self.entries(cx);
+        let models = self.picker == Some(Picker::Models);
+        let count = entries.len();
         let mut list = column()
             .id("matches")
             .track_scroll(&self.picker_scroll)
-            .h(px(285.))
+            .h(px(if models { 254. } else { 285. }))
             .overflow_y_scroll()
             .gap(px(3.));
         if entries.is_empty() {
-            list = list.child(caption("No matches", cx));
+            list = list.child(caption(
+                if models {
+                    "No matching models"
+                } else {
+                    "No matches"
+                },
+                cx,
+            ));
         }
         for (i, (label, detail, entry)) in entries.into_iter().enumerate() {
-            let highlighted = i == self.selected_index;
+            let highlighted = i
+                == if self.selected_index < count {
+                    self.selected_index
+                } else {
+                    0
+                };
             let button = if let Entry::Model(id) = &entry {
                 let selected = id == &self.model;
                 Button::new(("entry", i))
@@ -359,7 +736,7 @@ impl Desktop {
                                     .truncate()
                                     .text_size(px(11.))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(id.clone()),
+                                    .child(detail),
                             ),
                     )
                     .when(selected, |b| {
@@ -373,30 +750,102 @@ impl Desktop {
                 list_button(("entry", i), label.clone(), highlighted, cx).child(caption(detail, cx))
             };
             list = list.child(
-                button
-                    .tooltip(label)
-                    .on_click(cx.listener(move |v, _, w, cx| v.execute(&entry, w, cx))),
+                div()
+                    .flex_shrink_0()
+                    .on_mouse_move(cx.listener(move |v, _, _, cx| {
+                        if v.selected_index != i {
+                            v.selected_index = i;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        button
+                            .tooltip(label)
+                            .on_click(cx.listener(move |v, _, w, cx| v.execute(&entry, w, cx))),
+                    ),
             );
         }
-        backdrop.child(
+        backdrop.child(place(
             popup
-                .when(self.picker == Some(Picker::Models), |d| {
-                    d.child(page_title("Choose a model"))
+                .when(models, |d| {
+                    d.w(px(412.)).p(px(14.)).gap_2().child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Choose a model"),
+                    )
                 })
                 .child(
                     Input::new(&self.filter)
                         .prefix(Icon::new(Glyph::Search))
                         .cleanable(true),
                 )
-                .child(list),
-        )
+                .child(list)
+                .when(models, |d| {
+                    d.child(
+                        row()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .justify_between()
+                            .child(
+                                control("manage-models", "Manage Models…", false, cx).on_click(
+                                    cx.listener(|v, _, w, cx| {
+                                        v.execute(&Entry::Visit(Page::Models), w, cx)
+                                    }),
+                                ),
+                            )
+                            .child(caption(
+                                format!(
+                                    "{count} of {} models",
+                                    self.models.iter().filter(|m| chat_model(m)).count()
+                                ),
+                                cx,
+                            )),
+                    )
+                }),
+        ))
     }
 
-    fn toggle_manage(&mut self) {
+    pub fn set_modes(&mut self, modes: Value, _cx: &mut Context<Self>) {
+        if self.modes != modes {
+            self.modes = modes;
+            #[cfg(target_os = "macos")]
+            set_menu(&self.modes, _cx);
+        }
+    }
+
+    pub fn modes_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        use gpui_kit::component::switch::Switch;
+        body =
+            body.child("Choose which workspaces appear in the toolbar. Keep at least one enabled.");
+        let count = enabled_modes(&self.modes).count();
+        for page in MODES {
+            let key = mode_key(&page);
+            let on = self.modes[key] != false;
+            body = body.child(
+                Switch::new(key)
+                    .label(page.label())
+                    .checked(on)
+                    .disabled(self.busy || (on && count == 1))
+                    .on_change(cx.listener(move |v, on, _, cx| {
+                        let mut modes = v.modes.clone();
+                        modes[key] = Value::Bool(*on);
+                        v.start(Job::Work(Command::SetModes(modes)));
+                        cx.notify()
+                    })),
+            );
+        }
+        body
+    }
+
+    fn toggle_manage(&mut self, cx: &mut Context<Self>) {
+        if MODES.contains(&self.page.section()) && self.manage_page == Page::Host {
+            self.refresh_hosts(cx);
+        }
         self.navigate(if MODES.contains(&self.page.section()) {
-            Page::Models
+            self.manage_page.clone()
         } else {
-            Page::Chat
+            enabled_modes(&self.modes).next().unwrap_or(Page::Chat)
         });
     }
 
@@ -411,7 +860,7 @@ impl Desktop {
             52.
         };
         let mut modes = group(cx);
-        for (i, page) in MODES.into_iter().enumerate() {
+        for (i, page) in enabled_modes(&self.modes).enumerate() {
             let label = if page == Page::Computer {
                 "Computer"
             } else {
@@ -426,12 +875,7 @@ impl Desktop {
                     })),
             );
         }
-        let downloading = self.downloads.iter().any(|d| {
-            matches!(
-                d["status"].as_str(),
-                Some("pending" | "running" | "downloading" | "queued")
-            )
-        });
+        let downloading = self.downloads.iter().any(session::downloading);
         let actions = group(cx)
             .child(
                 icon_button("commands", Glyph::Command, "Command Palette")
@@ -444,10 +888,7 @@ impl Desktop {
                     .when(downloading || section == Page::Downloads, |b| {
                         b.text_color(cx.theme().primary)
                     })
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.navigate(Page::Downloads);
-                        cx.notify()
-                    })),
+                    .on_click(cx.listener(|v, _, w, cx| v.open_downloads(w, cx))),
             )
             .child(
                 icon_button("manage", Glyph::SlidersHorizontal, "Manage")
@@ -456,7 +897,7 @@ impl Desktop {
                         b.text_color(cx.theme().primary).bg(cx.theme().accent)
                     })
                     .on_click(cx.listener(|v, _, _, cx| {
-                        v.toggle_manage();
+                        v.toggle_manage(cx);
                         cx.notify()
                     })),
             );
@@ -645,8 +1086,10 @@ impl Desktop {
         for (i, (label, glyph, page)) in MANAGE.iter().enumerate() {
             if let Some(header) = match page {
                 Page::Models => Some("Models & Engine"),
-                Page::Settings => Some("Chat"),
-                Page::Host => Some("System"),
+                Page::Modes => Some("Workspace Modes"),
+                Page::Knowledge => Some("Integrations & API"),
+                Page::Devices => Some("Access"),
+                Page::Updates => Some("App"),
                 _ => None,
             } {
                 nav = nav.child(caption(header, cx).mt_2().mb_1());
@@ -655,20 +1098,15 @@ impl Desktop {
                 list_button(("manage", i), label.to_string(), section == *page, cx)
                     .icon(Icon::new(*glyph).text_color(cx.theme().primary))
                     .on_click(cx.listener(move |v, _, _, cx| {
+                        if *page == Page::Host {
+                            v.refresh_hosts(cx);
+                        }
                         v.navigate(page.clone());
                         cx.notify()
                     })),
             );
         }
         nav
-    }
-
-    pub fn host_name(&self) -> &str {
-        if cfg!(target_os = "macos") && self.host == "This computer" {
-            "This Mac"
-        } else {
-            &self.host
-        }
     }
 
     pub fn sidebar(&self, cx: &Context<Self>) -> Div {
@@ -737,10 +1175,7 @@ impl Desktop {
                                     .with_size(px(13.))
                                     .text_color(cx.theme().muted_foreground),
                             )
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.navigate(Page::Host);
-                                cx.notify()
-                            })),
+                            .on_click(cx.listener(|v, _, w, cx| v.open_hosts(w, cx))),
                     ),
             )
     }
@@ -758,7 +1193,6 @@ mod tests {
             (Page::Control, Page::Computer),
             (Page::Files("org/repo".into()), Page::Discover),
             (Page::Profile("model".into()), Page::Models),
-            (Page::Devices, Page::Host),
             (Page::Build, Page::Runtimes),
             (Page::Archives("kiwix"), Page::Knowledge),
         ] {

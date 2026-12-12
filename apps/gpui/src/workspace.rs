@@ -23,6 +23,7 @@ pub enum Page {
     Profile(String),
     Host,
     Devices,
+    Users,
     Voice,
     Archives(&'static str),
     Agents,
@@ -39,6 +40,8 @@ pub enum Page {
     Discover,
     Recommendations,
     Updates,
+    Modes,
+    Support,
     Files(String),
     Settings,
 }
@@ -47,8 +50,9 @@ impl Page {
         match self {
             Self::Chat => "Chat",
             Self::Voice => "Voice",
-            Self::Devices => "Paired devices",
-            Self::Host => "Connection",
+            Self::Devices => "Pairing",
+            Self::Users => "Users & Devices",
+            Self::Host => "Connections",
             Self::Archives(_) => "Knowledge library",
             Self::Build => "Build from source",
             Self::Profile(_) => "Model settings",
@@ -67,6 +71,8 @@ impl Page {
             Self::Runtimes => "Runtimes",
             Self::Recommendations => "Recommended models",
             Self::Updates => "Desktop updates",
+            Self::Modes => "Workspace Modes",
+            Self::Support => "Support",
             Self::Discover => "Discover",
             Self::Files(_) => "Model files",
             Self::Settings => "Chat settings",
@@ -84,21 +90,24 @@ pub struct AgentSettings {
 #[derive(Clone)]
 pub enum Action {
     Visit(Page),
+    SetModes(Value),
+    SupportBundle,
     Recommended(&'static str, Value),
     Snapshot(String, String),
     Bundle(String),
-    Update(String),
     Build(Value),
     CancelBuild(String),
     Profile(String, Value, Value),
     Live(String, String, String),
     CheckInvite(String),
     Claim(Value, bool),
-    Saved,
     Reconnect(String),
     Access(bool),
-    Invite(String, bool),
-    Revoke(&'static str, String),
+    Invite(crate::pairing::Invitation),
+    Revoke(&'static str, String, Page),
+    Forget(String),
+    AddUser(String),
+    RenameHost(String),
     Search(String),
     FindKnowledge(String),
     InstallArchive(&'static str, String),
@@ -147,6 +156,7 @@ pub enum Action {
 const AGENTS: &str = "/api/v1/agent/sessions";
 const COMPUTER: &str = "/api/v1/computer/sessions";
 const PROFILES: &str = "/api/v1/models/settings";
+const MODES: &str = "/api/v1/preferences/workspace";
 const CHATS: &str = "/api/v1/conversations";
 
 fn setup(category: &str, entry: &Value) -> Result<Value> {
@@ -192,8 +202,16 @@ fn segment(s: &str) -> Result<&str> {
 
 pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
+        Page::Modes => get(api, MODES).await?["modes"].take(),
+        Page::Support => get(api, "/api/v1/daemon/info").await?,
         Page::Voice => get(api, "/api/v1/capabilities").await?,
         Page::Devices => crate::pairing::devices(api).await?,
+        Page::Users => {
+            let info = get(api, "/api/v1/daemon/info").await?;
+            let users = api.list(crate::pairing::USERS).await?;
+            let clients = api.list("/api/v1/auth/clients").await?;
+            json!({"daemon":info["daemon"], "users":users, "clients":clients})
+        }
         Page::Profile(id) => get(api, PROFILES).await?["models"][id].take(),
         Page::Recommendations => get(api, "/api/v1/recommendations").await?,
         Page::Agents => get(api, AGENTS).await?,
@@ -297,29 +315,66 @@ pub async fn execute(
     use Action::*;
     let mut notice = String::new();
     let page = match action {
-        CheckInvite(_) | Claim(..) | Saved | Reconnect(_) => {
+        CheckInvite(_) | Claim(..) | Reconnect(_) | Forget(_) => {
             anyhow::bail!("Use the connection worker")
+        }
+        SetModes(modes) => {
+            checked(
+                api.request(Method::PUT, MODES)
+                    .json(&json!({"modes": modes})),
+            )
+            .await?;
+            Page::Modes
+        }
+        SupportBundle => {
+            let response = checked(
+                api.request(Method::GET, "/api/v1/support/bundle")
+                    .timeout(Duration::from_secs(60)),
+            )
+            .await?;
+            notice = save("support.zip", &response.bytes().await?)?;
+            Page::Support
         }
         Access(on) => {
             api.access(on).await?;
             Page::Devices
         }
-        Invite(address, manage) => {
-            let encoded = crate::pairing::invite(api, address, manage).await?;
+        Invite(form) => {
+            let invite = match crate::pairing::invite(api, form).await {
+                Ok(invite) => invite,
+                Err(error) => {
+                    // The listener may already be open even if endpoint verification failed.
+                    // Keep the control for closing it available in that case.
+                    if let Ok(data) = crate::pairing::devices(api).await {
+                        events.unbounded_send(Event::Devices(data))?;
+                    }
+                    return Err(error);
+                }
+            };
+            let encoded = format!("brazier-pairing:{invite}");
             let qr = crate::pairing::qr(&encoded)?;
-            let mut data = crate::pairing::devices(api).await?;
-            data["encoded"] = json!(encoded);
-            events.unbounded_send(Event::Panel(Page::Devices, data, String::new()))?;
-            events.unbounded_send(Event::Preview("invite".into(), qr))?;
-            return Ok(());
+            events.unbounded_send(Event::Invitation(invite, qr))?;
+            Page::Devices
         }
-        Revoke(kind, id) => {
+        Revoke(kind, id, page) => {
             checked(api.request(
                 Method::DELETE,
                 &format!("/api/v1/auth/{kind}/{}", segment(&id)?),
             ))
             .await?;
-            Page::Devices
+            page
+        }
+        AddUser(name) => {
+            post(api, crate::pairing::USERS, json!({"name":name})).await?;
+            Page::Users
+        }
+        RenameHost(name) => {
+            checked(
+                api.request(Method::PUT, "/api/v1/daemon/name")
+                    .json(&json!({"name":name})),
+            )
+            .await?;
+            Page::Users
         }
         Live(model, prompt, speaker) => {
             return crate::voice::run(api, model, prompt, speaker, events, jobs).await;
@@ -367,7 +422,6 @@ pub async fn execute(
             .await?;
             Page::Downloads
         }
-        Update(_) => anyhow::bail!("Updates are client-side"),
         Bundle(id) => {
             post(api, "/api/v1/models/sdcpp/install/queue", json!({"id":id})).await?;
             Page::Downloads

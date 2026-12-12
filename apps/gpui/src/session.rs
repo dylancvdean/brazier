@@ -53,11 +53,13 @@ pub enum Poll {
     Chat(String),
     Agent(String),
     Models,
+    Downloads,
+    Devices,
 }
 
 pub enum Job {
     Refresh,
-    Connect(Option<(String, String)>),
+    Connect(Option<crate::pairing::Connection>),
     Open(String),
     Sync(String),
     Poll(Poll),
@@ -91,7 +93,11 @@ pub enum TranscriptTarget {
 }
 
 pub enum Event {
-    Host(String),
+    Downloads(Vec<Value>),
+    Invitation(Value, std::sync::Arc<gpui_kit::Image>),
+    Devices(Value),
+    Forgotten(String),
+    Host(String, Option<crate::pairing::Profile>),
     DesktopReview(
         Value,
         std::sync::Arc<gpui_kit::Image>,
@@ -101,7 +107,14 @@ pub enum Event {
     Transcript(String, TranscriptTarget),
     Preview(String, std::sync::Arc<gpui_kit::Image>),
     Panel(crate::workspace::Page, Value, String),
-    Library(Vec<Value>, Vec<Value>, Vec<Value>, String, Box<QueueClient>),
+    Library(
+        Vec<Value>,
+        Vec<Value>,
+        Vec<Value>,
+        Value,
+        String,
+        Box<QueueClient>,
+    ),
     Followup(String, uuid::Uuid, Result<Option<Value>>),
     Thread(String, Vec<Value>),
     Created(String),
@@ -154,6 +167,12 @@ pub fn active_run(run: &Value) -> bool {
     matches!(
         run["status"].as_str(),
         Some("running" | "awaiting-approval")
+    )
+}
+pub fn downloading(job: &Value) -> bool {
+    matches!(
+        job["status"].as_str(),
+        Some("pending" | "running" | "downloading" | "queued")
     )
 }
 pub fn edit_content(content: &Value) -> (String, Vec<Value>) {
@@ -288,24 +307,18 @@ fn completion(history: &[Value], private: bool) -> Vec<Value> {
 }
 
 pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
-    let (chats, models, jobs) = tokio::join!(
+    let (chats, models, jobs, modes) = tokio::join!(
         api.list(CHATS),
         api.list("/v1/models"),
-        api.list("/api/v1/models/downloads")
+        api.list("/api/v1/models/downloads"),
+        crate::workspace::visit(api, &crate::workspace::Page::Modes)
     );
-    let downloads = match jobs {
-        Err(e)
-            if e.downcast_ref::<reqwest::Error>().is_none()
-                && api.origin().starts_with("https:") =>
-        {
-            vec![]
-        }
-        other => other?,
-    };
+    let downloads = download_list(api, jobs)?;
     events.unbounded_send(Event::Library(
         chats?,
         models?,
         downloads,
+        modes.unwrap_or_default(),
         api.preference_scope(),
         Box::new(QueueClient {
             api: std::sync::Arc::new(api.background_client()),
@@ -314,6 +327,18 @@ pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
         }),
     ))?;
     Ok(())
+}
+
+fn download_list(api: &Daemon, jobs: Result<Vec<Value>>) -> Result<Vec<Value>> {
+    match jobs {
+        Err(e)
+            if e.downcast_ref::<reqwest::Error>().is_none()
+                && api.origin().starts_with("https:") =>
+        {
+            Ok(vec![])
+        }
+        other => other,
+    }
 }
 
 pub async fn open(api: &Daemon, events: &Events, id: &str) -> Result<()> {
@@ -659,6 +684,17 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                     .or(api.as_ref())
                     .context("Host unavailable")?;
                 match poll {
+                    Poll::Devices => {
+                        events
+                            .unbounded_send(Event::Devices(crate::pairing::devices(host).await?))?;
+                        Ok(())
+                    }
+                    Poll::Downloads => {
+                        let downloads =
+                            download_list(host, host.list("/api/v1/models/downloads").await)?;
+                        events.unbounded_send(Event::Downloads(downloads))?;
+                        Ok(())
+                    }
                     Poll::Chat(id) => sync(host, &events, &id).await,
                     Poll::Models => refresh(host, &events).await,
                     Poll::Agent(id) => {
@@ -700,27 +736,24 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             next = jobs.recv().await;
             continue;
         }
+        // A rejected remote connection must not tear down the working local daemon.
+        let connecting = matches!(
+            job,
+            Job::Connect(Some(_))
+                | Job::Work(
+                    crate::workspace::Action::Claim(..)
+                        | crate::workspace::Action::Reconnect(_)
+                        | crate::workspace::Action::CheckInvite(_)
+                )
+        );
         let result = async {
             use crate::workspace::{Action, Page};
             let candidate = match &job {
-                Job::Work(Action::Visit(Page::Updates))=>{
-                   let data=crate::updates::check().await?;
-                   events.unbounded_send(Event::Panel(Page::Updates,data,String::new()))?;
-                   return Ok(())
-                }
-                Job::Work(Action::Update(version))=>{
-                   let download=crate::updates::download(version);
-                   tokio::select!{
-                      result=download=>{
-                         let path=result?;
-                         events.unbounded_send(Event::Panel(Page::Updates,json!({"path":path}),"SHA-512 checksum verified".into()))?;
-                      }
-                      _=jobs.recv()=>{}
-                   }
-                   return Ok(())
-                }
-                Job::Connect(Some((origin, key))) => {
-                    Some(Daemon::remote(origin, key.clone()).await?)
+                Job::Connect(Some(form)) => Some(crate::pairing::connect(form).await?),
+                Job::Work(Action::Forget(id)) => {
+                    crate::pairing::forget(id).await?;
+                    events.unbounded_send(Event::Forgotten(id.clone()))?;
+                    return Ok(());
                 }
                 Job::Work(Action::CheckInvite(raw)) => {
                     let data = crate::pairing::preview(raw).await?;
@@ -730,20 +763,12 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                 Job::Work(Action::Claim(data, save)) => {
                     Some(crate::pairing::claim(data.clone(), *save).await?)
                 }
-                Job::Work(Action::Saved) => {
-                    events.unbounded_send(Event::Panel(
-                        Page::Host,
-                        crate::pairing::saved().await?,
-                        String::new(),
-                    ))?;
-                    return Ok(());
-                }
                 Job::Work(Action::Reconnect(id)) => Some(crate::pairing::reconnect(id).await?),
                 _ => None,
             };
-            if let Some(candidate) = candidate {
+            if let Some((candidate, profile)) = candidate {
                 refresh(&candidate, &events).await?;
-                events.unbounded_send(Event::Host(candidate.origin().to_owned()))?;
+                events.unbounded_send(Event::Host(candidate.origin().to_owned(), profile))?;
                 remote = Some(candidate);
                 return Ok(());
             }
@@ -753,18 +778,19 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                 return execute(host, job, &events, &mut jobs).await;
             }
             if api.is_none() {
-                api=Some(local().await?);
+                api = Some(local().await?);
             }
             if matches!(job, Job::Connect(None)) {
                 refresh(api.as_ref().unwrap(), &events).await?;
                 remote = None;
-                events.unbounded_send(Event::Host("This computer".into()))?;
+                events.unbounded_send(Event::Host("This computer".into(), None))?;
                 return Ok(());
             }
             execute(api.as_ref().unwrap(), job, &events, &mut jobs).await
         }
         .await;
-        if remote.is_none()
+        if !connecting
+            && remote.is_none()
             && result.as_ref().is_err_and(|e| {
                 e.downcast_ref::<reqwest::Error>()
                     .is_some_and(|e| e.is_connect())
@@ -889,6 +915,9 @@ mod tests {
             Page::Agents,
             Page::Zots,
             Page::Devices,
+            Page::Users,
+            Page::Modes,
+            Page::Support,
             Page::Voice,
             Page::Profile("test".into()),
             Page::Computer,
@@ -1049,7 +1078,7 @@ mod tests {
         .await??;
         let (queue_tx, mut queue_rx) = futures::channel::mpsc::unbounded();
         refresh(&api, &queue_tx).await?;
-        let Event::Library(_, _, _, _, client) = queue_rx.try_recv()? else {
+        let Event::Library(_, _, _, _, _, client) = queue_rx.try_recv()? else {
             panic!("Missing background client")
         };
         let token = uuid::Uuid::new_v4();

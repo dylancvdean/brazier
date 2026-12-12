@@ -63,9 +63,9 @@ ad hoc signed `apps/gpui/dist/Brazier GPUI.app`. Pass `release` for an optimized
 
 GPUI shares the local desktop daemon, models and conversation database.
 Set `BRAZIER_DATA_DIR` to an empty directory for an isolated run. Filter chats
-by title, select a model, send with Cmd/Ctrl+Enter, stop a reply or branch
-from a message. Models & downloads can queue a GGUF by repository and filename.
-Use Refresh to update the model list and download progress.
+by title, select a model, send with Return or Enter, or use Shift+Enter for a new line.
+Click the current host in the sidebar to switch hosts or manage connections.
+Open Downloads with Cmd/Ctrl+J to follow the queue without leaving chat.
 
 The next desktop packages use GPUI for macOS, Linux and Windows. Brazier
 Native remains a separate SwiftUI build. See the [GPUI feature guide](apps/gpui/README.md)

@@ -1,18 +1,25 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod configure;
+mod connections;
 mod daemon;
 mod ember;
+mod hosts;
+#[cfg(all(test, not(sparkle)))]
+mod interactions;
 mod pairing;
 mod panels;
+#[cfg(mac_bundle)]
+mod scanner;
 mod session;
 mod shell;
 mod smoke;
+#[cfg_attr(sparkle, path = "sparkle.rs")]
 mod updates;
 mod voice;
 mod workspace;
 
 use ember::*;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use gpui_kit::{
     assets::IconName as Glyph,
     component::{
@@ -30,9 +37,25 @@ use shell::Picker;
 use tokio::sync::mpsc::UnboundedSender;
 use workspace::{Action as Command, Page};
 
+enum AfterDiscard {
+    New(bool),
+    Start(Box<Job>),
+}
+
 struct Desktop {
+    updater: updates::Updater,
+    runtime: tokio::runtime::Handle,
+    hosts: hosts::Hosts,
+    connections: connections::Connections,
+    manage_page: Page,
+    modes: Value,
+    tools_request: bool,
+    underlying_connections: Option<connections::Connections>,
     sidebar_visible: bool,
     picker: Option<Picker>,
+    picker_return: Option<FocusHandle>,
+    composer_bounds:
+        std::rc::Rc<std::cell::RefCell<std::collections::HashMap<Picker, Bounds<Pixels>>>>,
     overlay_focus: FocusHandle,
     filter: Entity<InputState>,
     picker_scroll: ScrollHandle,
@@ -42,13 +65,14 @@ struct Desktop {
     chats: Vec<Value>,
     models: Vec<Value>,
     downloads: Vec<Value>,
+    download_action: bool,
+    download_error: Option<String>,
     pending_browser: std::collections::HashMap<String, (Value, Value)>,
     followups: std::collections::HashMap<String, std::collections::VecDeque<(uuid::Uuid, String)>>,
     queue_client: Option<Box<session::QueueClient>>,
     matches: Option<(String, Vec<Value>)>,
     watching: bool,
-    discard: bool,
-    after_discard: Option<Job>,
+    after_discard: Option<AfterDiscard>,
     sync_error: Option<String>,
     paused_queues: std::collections::HashSet<String>,
     reasoning: String,
@@ -95,6 +119,7 @@ impl Desktop {
     fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
+        runtime: tokio::runtime::Handle,
         jobs: UnboundedSender<Job>,
         mut events: futures::channel::mpsc::UnboundedReceiver<Event>,
     ) -> Self {
@@ -114,8 +139,7 @@ impl Desktop {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
         cx.subscribe(&filter, |v, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                v.selected_index = 0;
-                v.picker_scroll.set_offset(Point::default());
+                v.reset_highlight(cx);
                 cx.notify();
             }
         })
@@ -123,10 +147,19 @@ impl Desktop {
         let draft = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(4)
+                .submit_on_enter(true)
                 .placeholder("Message Brazier…")
         });
-        cx.subscribe(&draft, |_, _, _: &InputEvent, cx| cx.notify())
-            .detach();
+        cx.subscribe_in(&draft, window, |v, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. })
+                && v.picker.is_none()
+                && v.after_discard.is_none()
+            {
+                v.send(window, cx);
+            }
+            cx.notify();
+        })
+        .detach();
         draft.read(cx).focus_handle(cx).focus(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -149,14 +182,23 @@ impl Desktop {
                     .timer(std::time::Duration::from_secs(3))
                     .await;
                 if this
-                    .update(cx, |view, _| {
+                    .update(cx, |view, cx| {
                         tick = tick.wrapping_add(1);
                         view.advance_queues();
+                        let invites = view.showing_invitations();
+                        if view.connections.invite.is_some()
+                            || invites && view.connections.pending()
+                        {
+                            view.connections.expire();
+                            cx.notify();
+                        }
                         if view.busy || view.polling {
                             return;
                         }
                         use session::Poll;
                         let poll = match &view.page {
+                            _ if invites && view.connections.pending() => Poll::Devices,
+                            _ if view.picker == Some(Picker::Downloads) => Poll::Downloads,
                             Page::Chat
                                 if !view.options.private
                                     && !view.chat.is_empty()
@@ -174,15 +216,11 @@ impl Desktop {
                             }
                             Page::Models | Page::Downloads
                                 if tick.is_multiple_of(5)
-                                    || view.downloads.iter().any(|d| {
-                                        matches!(
-                                            d["status"].as_str(),
-                                            Some("downloading" | "queued" | "pending" | "running")
-                                        )
-                                    }) =>
+                                    || view.downloads.iter().any(session::downloading) =>
                             {
                                 Poll::Models
                             }
+                            _ if view.downloads.iter().any(session::downloading) => Poll::Downloads,
                             _ => return,
                         };
                         view.polling = view.jobs.send(Job::Poll(poll)).is_ok();
@@ -195,15 +233,24 @@ impl Desktop {
         })
         .detach();
         let mut view = Self {
+            updater: updates::Updater::new(runtime.clone(), cx),
+            runtime,
+            hosts: hosts::Hosts::default(),
+            connections: connections::Connections::new(window, cx),
+            manage_page: Page::Models,
+            modes: Value::Null,
+            tools_request: false,
+            underlying_connections: None,
             jobs,
             chats: vec![],
             models: vec![],
             downloads: vec![],
+            download_action: false,
+            download_error: None,
             pending_browser: Default::default(),
             followups: Default::default(),
             matches: None,
             watching: false,
-            discard: false,
             after_discard: None,
             sync_error: None,
             paused_queues: Default::default(),
@@ -246,6 +293,8 @@ impl Desktop {
             file: cx.new(|cx| InputState::new(window, cx).placeholder("Filename.gguf")),
             sidebar_visible: true,
             picker: None,
+            picker_return: None,
+            composer_bounds: Default::default(),
             overlay_focus: cx.focus_handle(),
             filter,
             selected_index: 0,
@@ -284,6 +333,7 @@ impl Desktop {
     }
     fn reset_chat(&mut self, private: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
+        self.picker_return = None;
         self.chat_revision = self.chat_revision.wrapping_add(1);
         self.chat.clear();
         self.messages.clear();
@@ -296,7 +346,6 @@ impl Desktop {
         self.preview = None;
         self.status.clear();
         self.notice.clear();
-        self.discard = false;
         self.after_discard = None;
         self.sync_error = None;
         self.options.private = private;
@@ -313,8 +362,33 @@ impl Desktop {
         if self.busy {
             return;
         }
-        self.picker = None;
-        if self.options.private
+        if self.picker == Some(Picker::Downloads)
+            && matches!(
+                job,
+                Job::Work(Command::Download(..) | Command::Transfer(..) | Command::CancelBuild(_))
+            )
+        {
+            self.download_error = None;
+            self.busy = self.jobs.send(job).is_ok();
+            self.download_action = self.busy;
+            if !self.busy {
+                self.download_error = Some("Session ended. Restart Brazier.".into());
+            }
+            return;
+        }
+        let switching = matches!(
+            job,
+            Job::Connect(_) | Job::Work(Command::Reconnect(_) | Command::Claim(..))
+        );
+        let sheet = self.picker == Some(Picker::Connections);
+        if sheet && switching && self.options.private {
+            self.restore_connections();
+        }
+        if !sheet || (switching && self.options.private) {
+            self.picker = None;
+        }
+        if (!sheet || switching)
+            && self.options.private
             && !matches!(
                 job,
                 Job::Send { .. }
@@ -323,8 +397,7 @@ impl Desktop {
                     | Job::Work(Command::Dictate(_))
             )
         {
-            self.after_discard = Some(job);
-            self.discard = true;
+            self.after_discard = Some(AfterDiscard::Start(Box::new(job)));
             return;
         }
         if matches!(
@@ -335,10 +408,39 @@ impl Desktop {
             self.reasoning.clear();
             self.reply.clear();
         }
+        self.hosts.switching = switching;
+        if sheet {
+            self.connections.error = None;
+            self.status = if switching {
+                "Connecting…"
+            } else {
+                "Working…"
+            }
+            .into();
+            self.busy = self.jobs.send(job).is_ok();
+            if !self.busy {
+                self.hosts.switching = false;
+                self.status.clear();
+                self.connections.error = Some("Session ended. Restart Brazier.".into());
+            }
+            return;
+        }
         self.confirm_delete = false;
         self.sync_error = None;
         self.notice.clear();
         self.preview = None;
+        if matches!(job, Job::Work(Command::Visit(Page::Updates))) {
+            if self.page == Page::Updates {
+                self.updater.check();
+            }
+            #[cfg(not(sparkle))]
+            self.updater.check_if_idle();
+            self.page = Page::Updates;
+            self.sidebar_visible = true;
+            self.status.clear();
+            self.panel = Value::Null;
+            return;
+        }
         if matches!(job, Job::Work(Command::Visit(Page::Host))) {
             self.status.clear();
             self.page = Page::Host;
@@ -346,6 +448,9 @@ impl Desktop {
             return;
         }
         self.status = match job {
+            Job::Connect(_) | Job::Work(Command::Reconnect(_) | Command::Claim(..)) => {
+                "Connecting…"
+            }
             Job::Send { .. } | Job::Regenerate { .. } => "Sending…",
             Job::Work(Command::Desktop(..)) => {
                 self.page = Page::Control;
@@ -383,6 +488,21 @@ impl Desktop {
 
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            Event::Downloads(downloads) => self.downloads = downloads,
+            Event::Devices(data) => {
+                if self.showing_invitations() {
+                    self.connections.update_devices(data);
+                }
+            }
+            Event::Invitation(invite, qr) => {
+                self.connections.copied = false;
+                self.connections.invite = Some((invite, qr));
+            }
+            Event::Forgotten(id) => {
+                self.connections.clear_edit(&id, window, cx);
+                self.hosts.saved.retain(|p| p.id != id);
+                self.connections.confirm = None;
+            }
             Event::Polled(error) => {
                 self.polling = false;
                 if !self.busy {
@@ -480,7 +600,7 @@ impl Desktop {
                     self.options.files.retain(|p| p != &file);
                 }
             }
-            Event::Host(host) => {
+            Event::Host(host, profile) => {
                 for (_, (_, task)) in self.queued_in_flight.drain() {
                     task.abort();
                 }
@@ -490,6 +610,11 @@ impl Desktop {
                 self.matches = None;
                 self.reset_chat(false, window, cx);
                 self.host = host;
+                self.hosts.current = profile;
+                self.underlying_connections = None;
+                self.hosts.error = None;
+                self.connections = connections::Connections::new(window, cx);
+                self.draft.read(cx).focus_handle(cx).focus(window, cx);
                 self.agent_sessions.clear();
                 let tools = std::mem::take(&mut self.options.tools);
                 self.options = session::Options {
@@ -510,17 +635,29 @@ impl Desktop {
                 self.receive(Event::Thread(String::new(), vec![]), window, cx);
             }
             Event::Panel(page, mut data, notice) => {
-                if self.page == Page::Chat
-                    && matches!(page, Page::Tools | Page::Settings)
-                    && notice.is_empty()
-                {
-                    self.panel = data;
-                    self.picker = Some(if page == Page::Tools {
-                        Picker::Tools
-                    } else {
-                        Picker::Settings
-                    });
-                    self.overlay_focus.focus(window, cx);
+                if page == Page::Host {
+                    self.connections.review = data;
+                    return;
+                }
+                if page == Page::Devices {
+                    self.connections.update_devices(data.take());
+                    if self.picker == Some(Picker::Connections) {
+                        return;
+                    }
+                }
+                if page == Page::Users {
+                    self.connections.update_users(&data, window, cx);
+                }
+                if self.download_action && page == Page::Downloads {
+                    return;
+                }
+                if page == Page::Modes {
+                    self.set_modes(data.clone(), cx);
+                }
+                if page == Page::Tools && self.tools_request {
+                    if self.picker == Some(Picker::Tools) {
+                        self.panel = data;
+                    }
                     return;
                 }
                 if let Page::Steps(id) = &page {
@@ -566,7 +703,10 @@ impl Desktop {
                 self.panel = data;
                 self.notice = notice;
             }
-            Event::Library(chats, models, downloads, scope, client) => {
+            Event::Library(chats, models, downloads, modes, scope, client) => {
+                if modes.is_object() || scope != self.preference_scope {
+                    self.set_modes(modes, cx);
+                }
                 self.queue_client = Some(client);
                 if self.preference_scope != scope {
                     self.preference_scope = scope;
@@ -657,6 +797,21 @@ impl Desktop {
             }
             Event::Finished(result) => {
                 self.busy = false;
+                if std::mem::take(&mut self.tools_request)
+                    && result.is_err()
+                    && self.picker == Some(Picker::Tools)
+                {
+                    self.dismiss_picker(window, cx);
+                }
+                if std::mem::take(&mut self.download_action) {
+                    self.download_error = result.err().map(|e| format!("{e:#}"));
+                    if self.picker != Some(Picker::Downloads)
+                        && let Some(error) = self.download_error.take()
+                    {
+                        self.status = error;
+                    }
+                    return;
+                }
                 self.decision = None;
                 if self.page == Page::Control {
                     self.page = Page::Computer;
@@ -674,6 +829,13 @@ impl Desktop {
                 self.media_cancel = None;
                 self.streaming = false;
                 self.status = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                let switching = std::mem::take(&mut self.hosts.switching);
+                if self.picker == Some(Picker::Connections) && !self.status.is_empty() {
+                    self.connections.error = Some(std::mem::take(&mut self.status));
+                } else if switching && self.picker == Some(Picker::Hosts) && !self.status.is_empty()
+                {
+                    self.hosts.error = Some(std::mem::take(&mut self.status));
+                }
             }
             Event::Followup(id, run, result) => {
                 if self
@@ -721,8 +883,18 @@ impl Desktop {
         }
     }
 
+    fn stop_response(&mut self) {
+        if self.streaming {
+            let _ = self.jobs.send(Job::Stop);
+            self.streaming = false;
+            self.status = "Stopping…".into();
+        } else if self.watching && self.page == Page::Chat {
+            self.start(Job::Cancel(self.chat.clone()));
+        }
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.watching || self.page != Page::Chat {
+        if self.busy || self.watching || self.page != Page::Chat || self.after_discard.is_some() {
             return;
         }
         if self.model.is_empty() {
@@ -872,44 +1044,68 @@ impl Desktop {
             }
             panel = panel.child(library);
         } else {
-            let mut queue = section_card(cx).child(
+            panel = panel.child(self.download_content(cx));
+        }
+        column()
+            .id(self.page.label())
+            .items_center()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_6()
+            .child(panel)
+    }
+
+    fn download_content(&self, cx: &Context<Self>) -> Div {
+        let mut queue = section_card(cx).child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Download Queue"),
+        );
+        if self.downloads.is_empty() {
+            queue = queue.child(
                 div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Download Queue"),
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No downloads"),
             );
-            if self.downloads.is_empty() {
-                queue = queue.child(
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("No downloads"),
-                );
-            }
-            for (i, job) in self.downloads.iter().enumerate() {
-                let mb = job["bytes_downloaded"].as_u64().unwrap_or_default() / 1_000_000;
-                let detail = job["error"]
-                    .as_str()
-                    .or(job["message"].as_str())
-                    .unwrap_or_default();
-                queue = queue.child(
-                    row()
-                        .gap_2()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            column()
-                                .min_w_0()
-                                .flex_1()
-                                .child(div().truncate().child(text(&job["filename"])))
-                                .child(caption(
-                                    format!("{} · {mb} MB  {detail}", text(&job["status"])),
-                                    cx,
+        }
+        for (i, job) in self.downloads.iter().enumerate() {
+            let mb = job["bytes_downloaded"].as_u64().unwrap_or_default() / 1_000_000;
+            let detail = job["error"]
+                .as_str()
+                .or(job["message"].as_str())
+                .unwrap_or_default();
+            queue = queue.child(
+                row()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        column()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div().truncate().child(text(
+                                    job.get("label")
+                                        .filter(|v| v.is_string())
+                                        .unwrap_or(&job["filename"]),
                                 )),
-                        )
-                        .child(self.transfer(i, job, cx)),
-                );
-            }
-            panel = panel.child(queue).child(
+                            )
+                            .child(caption(
+                                format!("{} · {mb} MB  {detail}", text(&job["status"])),
+                                cx,
+                            )),
+                    )
+                    .child(self.transfer(i, job, cx)),
+            );
+        }
+        column()
+            .w_full()
+            .gap_3()
+            .flex_shrink_0()
+            .child(queue)
+            .child(
                 section_card(cx)
                     .child(heading("Download from Hugging Face"))
                     .child(Input::new(&self.repo))
@@ -925,22 +1121,19 @@ impl Desktop {
                                 if repo.contains('/') && file.to_lowercase().ends_with(".gguf") {
                                     view.start(Job::Work(Command::Download(repo, file)))
                                 } else {
-                                    view.status = "Enter an owner/repo and a .gguf filename.".into()
+                                    let error =
+                                        "Enter an owner/repo and a .gguf filename.".to_owned();
+                                    if view.picker == Some(Picker::Downloads) {
+                                        view.download_error = Some(error);
+                                    } else {
+                                        view.status = error;
+                                    }
                                 }
                                 cx.notify()
                             }),
                         )),
                     ),
-            );
-        }
-        column()
-            .id(self.page.label())
-            .items_center()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_6()
-            .child(panel)
+            )
     }
 
     fn conversation(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
@@ -1119,6 +1312,7 @@ impl Desktop {
                                     v.draft.update(cx, |s, cx| {
                                         s.set_value(original.clone(), window, cx)
                                     });
+                                    v.draft.read(cx).focus_handle(cx).focus(window, cx);
                                     v.status.clear();
                                 }
                                 cx.notify()
@@ -1156,21 +1350,33 @@ impl Desktop {
             if siblings.len() > 1
                 && let Some(idx) = siblings.iter().position(|other| other["id"] == m["id"])
             {
-                let next = text(&siblings[(idx + 1) % siblings.len()]["id"]);
-                header = header.child(
-                    control(
-                        ("sibling", i),
-                        format!("{} / {} →", idx + 1, siblings.len()),
-                        false,
-                        cx,
-                    )
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if !v.busy {
-                            v.leaf = Some(session::descendant(&v.messages, &next));
-                            cx.notify()
-                        }
-                    })),
-                );
+                let step = |id: &'static str, glyph, label, target: Option<usize>| {
+                    let next = target.and_then(|n| siblings.get(n)).map(|m| text(&m["id"]));
+                    icon_button((id, i), glyph, label)
+                        .ghost()
+                        .size(px(22.))
+                        .disabled(self.busy || self.watching || next.is_none())
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(next) = &next {
+                                v.leaf = Some(session::descendant(&v.messages, next));
+                                cx.notify()
+                            }
+                        }))
+                };
+                header = header
+                    .child(step(
+                        "previous",
+                        Glyph::ChevronLeft,
+                        "Previous branch",
+                        idx.checked_sub(1),
+                    ))
+                    .child(caption(format!("{} / {}", idx + 1, siblings.len()), cx))
+                    .child(step(
+                        "next",
+                        Glyph::ChevronRight,
+                        "Next branch",
+                        Some(idx + 1),
+                    ));
             }
             thread = thread.child(
                 row()
@@ -1259,6 +1465,19 @@ impl Desktop {
             .child(self.composer(window, cx))
     }
 
+    fn composer_trigger(&self, picker: Picker, button: Button) -> Div {
+        let bounds = self.composer_bounds.clone();
+        div()
+            .max_w_full()
+            .min_w_0()
+            .child(button)
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(child) = children.first() {
+                    bounds.borrow_mut().insert(picker, *child);
+                }
+            })
+    }
+
     fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
         let private = self.options.private;
         let attached = !self.options.files.is_empty() || !self.options.restored.is_empty();
@@ -1279,20 +1498,29 @@ impl Desktop {
             )
             .when(!private, |d| {
                 d.child(
-                    icon_button("tools", Glyph::Wrench, "Tools and memory")
-                        .w_auto()
-                        .label(if tools > 0 {
-                            tools.to_string()
-                        } else {
-                            "Tools".to_owned()
-                        })
-                        .when(tools > 0 || self.options.memory, |b| {
-                            b.bg(cx.theme().accent).text_color(cx.theme().primary)
-                        })
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.start(Job::Work(Command::Visit(Page::Tools)));
-                            cx.notify()
-                        })),
+                    self.composer_trigger(
+                        Picker::Tools,
+                        icon_button("tools", Glyph::Wrench, "Tools and memory")
+                            .disabled(self.busy)
+                            .w_auto()
+                            .label(if tools > 0 {
+                                tools.to_string()
+                            } else {
+                                "Tools".to_owned()
+                            })
+                            .when(tools > 0 || self.options.memory, |b| {
+                                b.bg(cx.theme().accent).text_color(cx.theme().primary)
+                            })
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.start(Job::Work(Command::Visit(Page::Tools)));
+                                if v.busy {
+                                    v.tools_request = true;
+                                    v.picker = Some(Picker::Tools);
+                                    v.overlay_focus.focus(w, cx);
+                                }
+                                cx.notify()
+                            })),
+                    ),
                 )
             })
             .child(
@@ -1302,15 +1530,19 @@ impl Desktop {
                     .max_w(px(280.))
                     .flex()
                     .justify_center()
-                    .child(self.model_button(cx)),
+                    .child(self.composer_trigger(Picker::Models, self.model_button(cx))),
             )
             .when(!private, |d| {
                 d.child(
-                    icon_button("settings", Glyph::SlidersHorizontal, "Chat settings").on_click(
-                        cx.listener(|v, _, _, cx| {
-                            v.start(Job::Work(Command::Visit(Page::Settings)));
-                            cx.notify()
-                        }),
+                    self.composer_trigger(
+                        Picker::Settings,
+                        icon_button("settings", Glyph::SlidersHorizontal, "Chat settings")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.picker = Some(Picker::Settings);
+                                v.overlay_focus.focus(w, cx);
+                                cx.notify()
+                            })),
                     ),
                 )
             })
@@ -1351,11 +1583,7 @@ impl Desktop {
                 )
                 .primary()
                 .when(!stopping, |b| {
-                    b.tooltip(if cfg!(target_os = "macos") {
-                        "Send (⌘ Return)"
-                    } else {
-                        "Send (Ctrl Enter)"
-                    })
+                    b.tooltip("Send (Return) · Shift+Return for a new line")
                 })
                 .disabled(disabled)
                 .when(disabled, |b| {
@@ -1363,12 +1591,8 @@ impl Desktop {
                         .text_color(cx.theme().muted_foreground)
                 })
                 .on_click(cx.listener(|v, _, w, cx| {
-                    if v.watching {
-                        v.start(Job::Cancel(v.chat.clone()));
-                    } else if v.streaming {
-                        let _ = v.jobs.send(Job::Stop);
-                        v.streaming = false;
-                        v.status = "Stopping…".into();
+                    if v.watching || v.streaming {
+                        v.stop_response();
                     } else {
                         v.send(w, cx);
                     }
@@ -1434,6 +1658,7 @@ impl Desktop {
     fn model_button(&self, cx: &Context<Self>) -> Button {
         let name = model_name(&self.model);
         Button::new("picker")
+            .disabled(self.busy)
             .max_w_full()
             .min_w_0()
             .cursor_pointer()
@@ -1491,17 +1716,17 @@ fn row() -> Div {
 fn column() -> Div {
     div().flex().flex_col()
 }
-fn heading(label: &'static str) -> Div {
+fn heading(label: impl Into<SharedString>) -> Div {
     div()
         .mt_3()
         .text_size(px(15.))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(label)
+        .child(label.into())
 }
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut pane = column().flex_1().min_w_0().h_full();
-        if self.options.private && self.discard {
+        if self.options.private && self.after_discard.is_some() {
             pane = pane.child(
                 row()
                     .bg(cx.theme().accent)
@@ -1513,10 +1738,16 @@ impl Render for Desktop {
                         control("discard", "Discard", false, cx).on_click(cx.listener(
                             |v, _, w, cx| {
                                 if !v.busy {
-                                    let next = v.after_discard.take();
-                                    v.reset_chat(false, w, cx);
-                                    if let Some(job) = next {
-                                        v.start(job)
+                                    match v.after_discard.take() {
+                                        Some(AfterDiscard::Start(job)) => {
+                                            v.reset_chat(false, w, cx);
+                                            v.start(*job);
+                                        }
+                                        Some(AfterDiscard::New(private)) => {
+                                            v.reset_chat(private, w, cx);
+                                            v.draft.read(cx).focus_handle(cx).focus(w, cx);
+                                        }
+                                        None => {}
                                     }
                                     cx.notify()
                                 }
@@ -1526,7 +1757,6 @@ impl Render for Desktop {
                     .child(control("keep", "Keep", true, cx).on_click(cx.listener(
                         |v, _, _, cx| {
                             v.after_discard = None;
-                            v.discard = false;
                             cx.notify()
                         },
                     ))),
@@ -1593,6 +1823,7 @@ impl Render for Desktop {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .capture_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(Self::execute))
             .child(
                 div()
                     .absolute()
@@ -1632,11 +1863,18 @@ fn main() {
     }
     let (jobs, rx) = tokio::sync::mpsc::unbounded_channel();
     let (tx, events) = futures::channel::mpsc::unbounded();
-    let worker = runtime.spawn(session::run(rx, tx));
+    let worker = runtime.spawn(session::run(rx, tx)).map(|_| ()).shared();
+    let shutdown = worker.clone();
+    let handle = runtime.handle().clone();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            #[cfg(target_os = "macos")]
+            shell::menus(cx);
+            // On macOS an updater relaunch may terminate AppKit without returning
+            // from run(). Wait for the session to release any daemon it owns.
+            cx.on_app_quit(move |_| shutdown.clone()).detach();
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
@@ -1666,7 +1904,7 @@ fn main() {
                 if std::env::var("BRAZIER_APPEARANCE_SMOKE").as_deref() == Ok("1") {
                     smoke::appearance(window, cx);
                 }
-                cx.new(|cx| Desktop::new(window, cx, jobs, events))
+                cx.new(|cx| Desktop::new(window, cx, handle, jobs, events))
             })
             .detach_and_log_err(cx);
             cx.activate(true);

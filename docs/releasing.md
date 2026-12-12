@@ -8,7 +8,8 @@ Release tags must match the root package, Cargo workspace and native macOS
 versions. The workflow verifies the exact tagged commit and builds these packages.
 
 - **Brazier.dmg** contains the Apple Silicon GPUI app and the verified daemon and safety helper. Apple Developer ID signing and notarization are mandatory.
-- **latest-mac.yml** points existing Electron installations to **Brazier-<version>-arm64-mac.zip**, made from the same stapled GPUI app. Keep the bundle identifier `com.brazier.desktop` and Developer ID team unchanged. The separate SwiftUI ZIP is for Sparkle.
+- **latest-mac.yml** points existing Electron installations to **Brazier-<version>-arm64-mac.zip**, made from the same stapled GPUI app. Keep the bundle identifier `com.brazier.desktop` and Developer ID team unchanged. The GPUI Sparkle feed uses this same ZIP.
+- **Brazier-appcast.xml** is the GPUI application’s Sparkle feed when update signing is configured. It uses the workflow run number for the build and keeps beta releases on the beta channel.
 - **BrazierNative-macOS-arm64.dmg** and the native ZIP retain the SwiftUI app and its independent Sparkle feed.
 - **Brazier.AppImage** contains the x86_64 GPUI client, daemon, safety helper and input guard.
 - **Brazier-Setup.exe** installs the x86_64 GPUI app, daemon and safety helper. Windows remains experimental.
@@ -16,8 +17,8 @@ versions. The workflow verifies the exact tagged commit and builds these package
 Linux and Windows use electron-builder only to wrap a prepackaged directory.
 The directory comes from `apps/gpui/stage.mjs` and contains Rust executables and
 license files. The Arch source package installs the same binaries directly.
-The GPUI client checks for a newer compatible release with a `gpui.json` marker
-and verifies the downloaded installer against `SHA512SUMS`. The user launches
+GPUI builds without Sparkle check for a newer compatible release with a `gpui.json` marker
+and verify the downloaded installer against `SHA512SUMS`. The user launches
 the installer. Unsigned Windows packages require a manual download. Arch source
 installs use the system package manager. Linux and Windows Electron installations
 require a manual migration.
@@ -36,6 +37,15 @@ ad hoc signing. The release workflow separately signs and notarizes the app
 and DMG. The installed-package probe starts a private daemon, runs the client
 session worker, opens and removes a temporary agent session and checks shutdown.
 It runs without a GPU and does not exercise window rendering or model inference.
+
+For macOS in-app updates, configure the repository variable `MACOS_NATIVE_SPARKLE_PUBLIC_KEY`
+and the secret `MACOS_NATIVE_SPARKLE_PRIVATE_KEY`. Both macOS apps use that signing
+pair with separate feeds. The GPUI bundle step reads `SPARKLE_PUBLIC_KEY` and the release
+step reads `SPARKLE_PRIVATE_KEY`. The release step verifies the archive signature
+against the embedded public key before writing the appcast. A partial key pair
+fails the release. With neither key configured, GPUI keeps manual installer checks.
+For a local build with Sparkle, supply the public key when running the release bundle
+script. Test installation and relaunch with two signed builds and increasing build numbers.
 
 ## Release credentials
 

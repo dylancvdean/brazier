@@ -81,7 +81,7 @@ struct ConnectionsView: View {
                 scanning = false
                 invitation = code
                 reviewInvitation(code)
-            }
+            }.emberModal()
         }
     }
 

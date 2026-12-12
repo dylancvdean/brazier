@@ -2,6 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 profile="${1:-debug}"
+export BRAZIER_MAC_BUNDLE=1
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+unset BRAZIER_SPARKLE_DIR
+if [[ "$profile" == release && -n "${SPARKLE_PUBLIC_KEY:-}" ]]; then
+    [[ "$SPARKLE_PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "Invalid Sparkle public key" >&2; exit 1; }
+    swift package --package-path apps/macos --force-resolved-versions resolve
+    export BRAZIER_SPARKLE_DIR="$PWD/apps/macos/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64"
+fi
 case "$profile" in
     debug) cargo build --locked -p brazier -p brazierd --features brazierd/voice -p brazier-safety ;;
     release)
@@ -19,8 +27,14 @@ if [[ "$profile" == release ]]; then
     name=Brazier
     identifier=com.brazier.desktop
 fi
-app="apps/gpui/dist/$name.app"
+output="${OUTPUT_DIR:-apps/gpui/dist}"
+app="$output/$name.app"
 daemons="${BRAZIER_VERIFIED_DAEMON_DIR:-$bin}"
+# Do not carry a framework over from a previous Sparkle-enabled build.
+if [[ "$profile" == release && -d "$app/Contents/Frameworks/Sparkle.framework" ]]; then
+    rm -rf "$app/Contents/Frameworks/Sparkle.framework"
+    rm -f "$app/Contents/Resources/Sparkle-LICENSE"
+fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$bin/brazier" "$daemons/brazierd" "$app/Contents/MacOS/"
 install -m 644 LICENSE THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
@@ -40,13 +54,22 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>Brazier.icns</string>
 <key>CFBundleShortVersionString</key><string>${version%%-*}</string>
+<key>BrazierVersion</key><string>$version</string>
 <key>CFBundleVersion</key><string>${GITHUB_RUN_NUMBER:-1}</string>
 <key>NSMicrophoneUsageDescription</key><string>Brazier uses your microphone when you dictate a message or start a voice call.</string>
+<key>NSCameraUsageDescription</key><string>Brazier uses the camera only when you scan a pairing QR code. Frames stay on this Mac.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Brazier connects to paired devices and model hosts on your network.</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
 </dict></plist>
 PLIST
-icons="apps/gpui/dist/Brazier.iconset"
+if [[ -n "${BRAZIER_SPARKLE_DIR:-}" ]]; then
+    ditto "$BRAZIER_SPARKLE_DIR/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
+    install -m 644 "$BRAZIER_SPARKLE_DIR/../../LICENSE" "$app/Contents/Resources/Sparkle-LICENSE"
+    plutil -insert SUPublicEDKey -string "$SPARKLE_PUBLIC_KEY" "$app/Contents/Info.plist"
+    plutil -insert SUFeedURL -string https://github.com/dylancvdean/brazier/releases/latest/download/Brazier-appcast.xml "$app/Contents/Info.plist"
+fi
+icons="$output/Brazier.iconset"
 mkdir -p "$icons"
 for size in 16 32 128 256 512; do
     double=$((size * 2))

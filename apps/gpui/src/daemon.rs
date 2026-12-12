@@ -78,6 +78,7 @@ pub(crate) fn remote_origin(input: &str) -> Result<String> {
     ensure!(
         url.scheme() == "https"
             && url.host().is_some()
+            && url.port() != Some(0)
             && url.username().is_empty()
             && url.password().is_none()
             && url.path() == "/"
@@ -89,22 +90,12 @@ pub(crate) fn remote_origin(input: &str) -> Result<String> {
 }
 
 impl Daemon {
-    pub async fn remote(input: &str, key: String) -> Result<Self> {
-        let origin = remote_origin(input)?;
-        ensure!(!key.is_empty(), "Enter the remote API key");
-        let client = Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .build()?;
-        Self::verified(client, origin, key, None).await
-    }
     pub(crate) async fn verified(
         client: Client,
         origin: String,
         key: String,
         expected: Option<&str>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Value)> {
         ensure!(!key.is_empty(), "Missing credential");
         let api = Self {
             local_control: None,
@@ -130,7 +121,7 @@ impl Daemon {
                 "Unexpected host identity"
             );
         }
-        Ok(api)
+        Ok((api, info["daemon"].clone()))
     }
     /// Shared HTTP connection pool, without process ownership or desktop authority.
     pub fn background_client(&self) -> Self {
