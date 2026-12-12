@@ -132,6 +132,28 @@ impl Daemon {
         }
         Ok(api)
     }
+    /// Shared HTTP connection pool, without process ownership or desktop authority.
+    pub fn background_client(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            origin: self.origin.clone(),
+            key: self.key.clone(),
+            local_control: None,
+            _owner: None,
+        }
+    }
+
+    pub fn preference_scope(&self) -> String {
+        if self.local_control.is_some() || self.origin.starts_with("http://") {
+            return "local".into();
+        }
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.origin.as_bytes());
+        hash.update([0]);
+        hash.update(self.key.as_bytes());
+        hex::encode(hash.finalize())
+    }
     pub fn owns_child(&self) -> bool {
         self._owner.is_some()
     }

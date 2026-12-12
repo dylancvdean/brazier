@@ -72,10 +72,17 @@ impl Page {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct AgentSettings {
+    pub powerful: bool,
+    pub ask: bool,
+    pub worktree: bool,
+}
+
 #[derive(Clone)]
 pub enum Action {
     Visit(Page),
-    Recommended(Value),
+    Recommended(&'static str, Value),
     Snapshot(String, String),
     Bundle(String),
     Update(String),
@@ -95,7 +102,12 @@ pub enum Action {
     InstallArchive(&'static str, String),
     Dictate(TranscriptTarget),
     Transcribe(std::path::PathBuf),
-    CreateAgent(String, String, String),
+    CreateAgent(String, String, String, AgentSettings),
+    Worktree(String, bool),
+    EditMemory(String, String),
+    DeleteMemory(String),
+    FindMemory(String),
+    MemoryPreference(Value),
     Decide(String, String, Value, bool),
     Resume(String, String),
     NewZot(String, String),
@@ -104,7 +116,7 @@ pub enum Action {
     ToggleTask(String, bool),
     Run(String, String),
     CancelRun(String, String),
-    Generate(String, String, String),
+    Generate(String, String, Value, Option<std::path::PathBuf>),
     Preview(Value),
     Save(Value),
     Download(String, String),
@@ -135,6 +147,22 @@ const COMPUTER: &str = "/api/v1/computer/sessions";
 const PROFILES: &str = "/api/v1/models/settings";
 const CHATS: &str = "/api/v1/conversations";
 
+fn setup(category: &str, entry: &Value) -> Result<Value> {
+    let files = entry["files"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .context("No compatible files")?;
+    let works:Vec<_>=files.iter().chain(entry["companion_files"].as_array().into_iter().flatten())
+        .map(|file|json!({"kind":"gguf","repo_id":entry["repo_id"],"filename":file,"revision":"main","engine":"llama.cpp"})).collect();
+    let mut build = entry["runtime_build"].clone();
+    if build.is_object() {
+        build["jobs"] = json!(0);
+    }
+    Ok(
+        json!({"recommendation_id":entry["id"],"categories":[category],"works":works,"build":build,"required_bytes":entry["bytes"].as_u64().unwrap_or_default()}),
+    )
+}
+
 async fn get(api: &Daemon, path: &str) -> Result<Value> {
     Ok(checked(
         api.request(Method::GET, path)
@@ -160,7 +188,7 @@ fn segment(s: &str) -> Result<&str> {
     Ok(s)
 }
 
-async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
+pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
         Page::Voice => get(api, "/api/v1/capabilities").await?,
         Page::Devices => crate::pairing::devices(api).await?,
@@ -169,8 +197,9 @@ async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
         Page::Agents => get(api, AGENTS).await?,
         Page::Agent(id) => {
             let path = format!("{AGENTS}/{}", segment(id)?);
-            let messages = api.list(&format!("{path}/messages")).await?;
+            // A terminal run guarantees its final message has been committed.
             let runs = api.list(&format!("{path}/runs")).await?;
+            let messages = api.list(&format!("{path}/messages")).await?;
             let mut approvals = serde_json::Map::new();
             for run in &runs {
                 if run["status"] == "awaiting-approval"
@@ -199,7 +228,13 @@ async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
         }
         Page::Steps(id) => browser::history(api, id).await?,
         Page::Tools => get(api, "/api/v1/tools").await?,
-        Page::Memories => get(api, "/api/v1/memories").await?,
+        Page::Memories => {
+            let mut data = get(api, "/api/v1/memories").await?;
+            if let Ok(pref) = get(api, "/api/v1/memories/settings").await {
+                data["preferences"] = pref;
+            }
+            data
+        }
         Page::Archives(source) => get(api, &format!("/api/v1/knowledge/{source}")).await?,
         Page::Knowledge => get(api, "/api/v1/knowledge/sources").await?,
         Page::Runtimes => {
@@ -348,16 +383,13 @@ pub async fn execute(
             .await?;
             Page::Models
         }
-        Recommended(entry) => {
-            let files = entry["files"]
-                .as_array()
-                .context("No compatible model files")?;
-            for file in files
-                .iter()
-                .chain(entry["companion_files"].as_array().into_iter().flatten())
-            {
-                post(api,"/api/v1/models/download/queue",json!({"repo_id":entry["repo_id"],"filename":file,"revision":"main","engine":"llama.cpp"})).await?;
-            }
+        Recommended(category, entry) => {
+            post(
+                api,
+                "/api/v1/recommendations/setups",
+                setup(category, &entry)?,
+            )
+            .await?;
             Page::Models
         }
         Visit(p) => p,
@@ -374,14 +406,14 @@ pub async fn execute(
                 meta.is_file() && meta.len() <= 32 * 1024 * 1024,
                 "Choose a WAV under 32 MB"
             );
-            let bytes = tokio::fs::read(file).await?;
+            let bytes = tokio::fs::read(&file).await?;
             ensure!(
                 bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
                 "Expected WAV audio"
             );
             events.unbounded_send(Event::Transcript(
                 transcribe(api, bytes).await?,
-                TranscriptTarget::Attachment,
+                TranscriptTarget::Attachment(file),
             ))?;
             return Ok(());
         }
@@ -471,24 +503,20 @@ pub async fn execute(
             .await?;
             Page::Zots
         }
-        CreateAgent(model, prompt, folder) => {
+        CreateAgent(model, prompt, folder, settings) => {
             ensure!(!model.is_empty(), "Select a chat model first");
-            let body = json!({"title":prompt.chars().take(64).collect::<String>(),"workspace_path":(!folder.is_empty()).then_some(folder),"model":model,"runtime_id":"simple","permission_mode":"sandbox-only"});
+            let body = json!({"title":prompt.chars().take(64).collect::<String>(),"workspace_path":(!folder.is_empty()).then_some(folder),"model":model,"runtime_id":if settings.powerful{"powerful"}else{"simple"},"permission_mode":if settings.ask{"ask"}else{"sandbox-only"},"confine_to_worktree":settings.worktree});
             let created = checked(api.request(Method::POST, AGENTS).json(&body))
                 .await?
                 .json::<Value>()
                 .await?;
             let id = text(&created["id"]);
-            events.unbounded_send(Event::Panel(
-                Page::Agent(id.clone()),
-                Value::Null,
-                String::new(),
-            ))?;
-            run_agent(api, &id, prompt).await?;
+            events.unbounded_send(Event::AgentCreated(id.clone()))?;
+            run_agent(api, &id, prompt, events).await?;
             Page::Agent(id)
         }
         Run(id, prompt) => {
-            run_agent(api, &id, prompt).await?;
+            run_agent(api, &id, prompt, events).await?;
             Page::Agent(id)
         }
         CancelRun(id, run) => {
@@ -500,12 +528,25 @@ pub async fn execute(
             .await?;
             Page::Agent(id)
         }
-        Generate(kind, model, prompt) => {
+        Generate(kind, model, mut body, reference) => {
             ensure!(
                 matches!(kind.as_str(), "image" | "video"),
                 "Invalid media type"
             );
-            let mut body = json!({"prompt":prompt});
+            if let Some(file) = reference {
+                ensure!(
+                    mime_guess::from_path(&file)
+                        .first()
+                        .is_some_and(|m| m.type_() == "image"),
+                    "Choose an image file"
+                );
+                let options = crate::session::Options {
+                    files: vec![file],
+                    ..Default::default()
+                };
+                let parts = crate::session::user_content(api, &options, "", &model).await?;
+                body["init_image_blob"] = parts[0]["brazier_blob"]["sha256"].clone();
+            }
             if !model.is_empty() {
                 body["model_id"] = json!(model)
             }
@@ -623,6 +664,56 @@ pub async fn execute(
             .await?;
             Page::Runtimes
         }
+        FindMemory(q) => {
+            let data = checked(
+                api.request(Method::GET, "/api/v1/memories")
+                    .query(&[("q", q)]),
+            )
+            .await?
+            .json()
+            .await?;
+            events.unbounded_send(Event::Panel(Page::Memories, data, "Search results".into()))?;
+            return Ok(());
+        }
+        EditMemory(id, body) => {
+            checked(
+                api.request(
+                    Method::PATCH,
+                    &format!("/api/v1/memories/{}", segment(&id)?),
+                )
+                .json(&json!({"text":body})),
+            )
+            .await?;
+            Page::Memories
+        }
+        DeleteMemory(id) => {
+            checked(api.request(
+                Method::DELETE,
+                &format!("/api/v1/memories/{}", segment(&id)?),
+            ))
+            .await?;
+            Page::Memories
+        }
+        MemoryPreference(patch) => {
+            checked(
+                api.request(Method::PUT, "/api/v1/memories/settings")
+                    .json(&patch),
+            )
+            .await?;
+            Page::Memories
+        }
+        Worktree(id, apply) => {
+            let path = format!("{AGENTS}/{}", segment(&id)?);
+            if apply {
+                post(api, &format!("{path}/apply-worktree"), json!({})).await?;
+                notice = "Applied to workspace".into();
+            }
+            let page = Page::Agent(id);
+            let mut data = visit(api, &page).await?;
+            data["tree"] = get(api, &format!("{path}/worktree")).await?["worktree"].take();
+            events.unbounded_send(Event::Panel(page, data, notice))?;
+            return Ok(());
+        }
         Memory(body) => {
             post(api, "/api/v1/memories", json!({"text":body})).await?;
             Page::Memories
@@ -673,6 +764,7 @@ pub async fn execute(
             )?;
             let body = json!({"approve":approve,"expected_execution_location":pending["execution_location"]});
             post(api, &format!("/api/v1/computer/approvals/{approval}"), body).await?;
+            events.unbounded_send(Event::BrowserResolved(id.clone()))?;
             Page::Steps(id)
         }
         StopComputer(id) => {
@@ -682,6 +774,7 @@ pub async fn execute(
                 json!({}),
             )
             .await?;
+            events.unbounded_send(Event::BrowserResolved(id))?;
             Page::Computer
         }
         Rename(id, title) => {
@@ -708,10 +801,20 @@ pub async fn execute(
                 file.metadata()?.is_file() && file.metadata()?.len() <= 64 * 1024 * 1024,
                 "Expected a JSON file up to 64 MB"
             );
-            post(
+            let bundle: Value = serde_json::from_reader(file)?;
+            let created = checked(
+                api.request(Method::POST, &format!("{CHATS}/import"))
+                    .json(&bundle),
+            )
+            .await?
+            .json::<Value>()
+            .await?;
+            crate::session::open(
                 api,
-                &format!("{CHATS}/import"),
-                serde_json::from_reader(file)?,
+                events,
+                created["id"]
+                    .as_str()
+                    .context("Missing imported conversation")?,
             )
             .await?;
             Page::Chat
@@ -725,11 +828,57 @@ pub async fn execute(
     Ok(())
 }
 
-async fn run_agent(api: &Daemon, id: &str, prompt: String) -> Result<()> {
-    post(
-        api,
-        &format!("{AGENTS}/{}/runs", segment(id)?),
-        json!({"text":prompt,"runId":uuid::Uuid::new_v4(),"images":[]}),
+async fn start_run(api: &Daemon, id: &str, run: uuid::Uuid, prompt: &str) -> Result<Value> {
+    let path = format!("{AGENTS}/{}/runs", segment(id)?);
+    Ok(checked(
+        api.request(Method::POST, &path)
+            .timeout(Duration::from_secs(30))
+            .json(&json!({"text":prompt,"runId":run,"images":[]})),
     )
-    .await
+    .await?
+    .json()
+    .await?)
+}
+
+/// Reuse the request ID across retries. A lost POST response cannot duplicate a task.
+pub async fn try_followup(
+    api: &Daemon,
+    id: &str,
+    run: uuid::Uuid,
+    prompt: &str,
+) -> Result<Option<Value>> {
+    let runs = api.list(&format!("{AGENTS}/{}/runs", segment(id)?)).await?;
+    if let Some(existing) = runs.iter().find(|r| r["id"] == run.to_string()) {
+        return Ok(Some(existing.clone()));
+    }
+    if runs.iter().any(crate::session::active_run) {
+        return Ok(None);
+    }
+    start_run(api, id, run, prompt).await.map(Some)
+}
+
+async fn run_agent(
+    api: &Daemon,
+    id: &str,
+    prompt: String,
+    events: &UnboundedSender<Event>,
+) -> Result<()> {
+    let run = start_run(api, id, uuid::Uuid::new_v4(), &prompt).await?;
+    // Keep polling even if the subsequent session read is interrupted.
+    events.unbounded_send(Event::AgentSent(prompt, run))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn setup_keeps_companions_and_build_together() {
+        let entry = json!({"id":"test","files":["a","b"],"repo_id":"a/b","companion_files":["projector"],"runtime_build":{"engine":"llama.cpp"},"bytes":23});
+        let body = setup("agent", &entry).unwrap();
+        assert_eq!(body["categories"], json!(["agent"]));
+        assert_eq!(body["build"]["jobs"], 0);
+        assert_eq!(body["works"][2]["filename"], "projector");
+        assert_eq!(body["required_bytes"], 23);
+    }
 }

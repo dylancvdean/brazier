@@ -1,6 +1,24 @@
 use super::*;
 use workspace::Action as A;
 
+fn transfer_ops(job: &Value) -> &'static [&'static str] {
+    match job["status"].as_str() {
+        Some("failed") if job["kind"] != "runtime-build" => &["resume", "dismiss"],
+        Some("paused") => &["resume", "cancel"],
+        Some("completed" | "failed" | "cancelled" | "canceled") => &["dismiss"],
+        _ => &["pause", "cancel"],
+    }
+}
+fn supports_media(model: &Value, kind: &str) -> bool {
+    match model["id"].as_str().unwrap_or_default().split(':').next() {
+        Some("sdcpp-image") => kind == "image",
+        Some("sdcpp-video") => kind == "video",
+        _ => entries(&model["capabilities"]["output_modalities"])
+            .iter()
+            .any(|op| op == kind),
+    }
+}
+
 pub fn chat_model(m: &Value) -> bool {
     m["operations"]
         .as_array()
@@ -8,6 +26,9 @@ pub fn chat_model(m: &Value) -> bool {
 }
 
 pub struct Fields {
+    pub agent_settings: workspace::AgentSettings,
+    pub editing_memory: Option<String>,
+    pub deleting_memory: Option<String>,
     persona: Entity<InputState>,
     speaker: Entity<InputState>,
     invite: Entity<InputState>,
@@ -22,15 +43,25 @@ pub struct Fields {
     browser: Entity<InputState>,
     pub(super) agent: Entity<InputState>,
     generate: Entity<InputState>,
+    media_params: Vec<(&'static str, Entity<InputState>)>,
+    reference: Option<std::path::PathBuf>,
+    video: bool,
+    memory_search: Entity<InputState>,
     search: Entity<InputState>,
-    memory: Entity<InputState>,
+    pub memory: Entity<InputState>,
     title: Entity<InputState>,
 }
 impl Fields {
+    pub fn clear_title(&self, w: &mut Window, cx: &mut Context<Desktop>) {
+        self.title.update(cx, |s, cx| s.set_value("", w, cx))
+    }
     pub fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let mut field =
             |label: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(label));
         Self {
+            agent_settings: Default::default(),
+            editing_memory: None,
+            deleting_memory: None,
             persona: field("Optional persona or instructions"),
             speaker: field("Optional voice prompt path on host"),
             folder: field("Optional workspace folder on the selected host"),
@@ -39,6 +70,23 @@ impl Fields {
             desktop: field("Task for this computer"),
             browser: field("What should the browser do?"),
             agent: field("Task for the sandboxed agent"),
+            media_params: [
+                "negative_prompt",
+                "width",
+                "height",
+                "steps",
+                "seed",
+                "cfg_scale",
+                "guidance",
+                "video_frames",
+                "fps",
+            ]
+            .into_iter()
+            .map(|name| (name, field(name)))
+            .collect(),
+            video: false,
+            reference: None,
+            memory_search: field("Search memories"),
             generate: field("Describe the scene"),
             search: field("Search Hugging Face for GGUF models"),
             memory: field("A fact to remember"),
@@ -142,11 +190,7 @@ impl Desktop {
                 cx,
             ));
         }
-        let ops: &[&str] = match job["status"].as_str() {
-            Some("paused" | "failed") => &["resume", "cancel"],
-            Some("completed" | "cancelled" | "canceled") => &["dismiss"],
-            _ => &["pause", "cancel"],
-        };
+        let ops = transfer_ops(job);
         let mut line = row();
         for (j, op) in ops.iter().enumerate() {
             line = line.child(task(
@@ -160,10 +204,11 @@ impl Desktop {
     }
 
     fn pick_file(&mut self, import: bool, cx: &mut Context<Self>) {
+        let context = self.chat_revision;
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: !import,
             prompt: None,
         });
         cx.spawn(async move |this, cx| {
@@ -171,10 +216,14 @@ impl Desktop {
                 && let Some(file) = files.pop()
             {
                 let _ = this.update(cx, |view, cx| {
+                    if view.busy || context != view.chat_revision {
+                        return;
+                    }
                     if import {
                         view.start(Job::Work(A::Import(file.to_string_lossy().into_owned())))
                     } else {
-                        view.options.attachment = Some(file)
+                        files.push(file);
+                        view.options.files.extend(files)
                     }
                     cx.notify()
                 });
@@ -184,51 +233,94 @@ impl Desktop {
     }
 
     pub fn composer_tools(&self, cx: &Context<Self>) -> Div {
-        let label = self
-            .options
-            .attachment
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| format!("Remove {}", n.to_string_lossy()))
-            .unwrap_or_else(|| "Attach file".into());
-        row()
-            .gap_1()
-            .flex_wrap()
-            .child(
-                control("file", label, false, cx).on_click(cx.listener(|view, _, _, cx| {
-                    if !view.busy && view.options.attachment.take().is_none() {
-                        view.pick_file(false, cx)
-                    }
-                    cx.notify()
-                })),
-            )
-            .when_some(
-                self.options.attachment.clone().filter(|p| {
-                    p.extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
-                }),
-                |d, p| d.child(task("transcribe", "Transcribe WAV", A::Transcribe(p), cx)),
-            )
-            .child(task(
-                "tools",
-                format!("Tools · {}", self.options.tools.len()),
-                A::Visit(Page::Tools),
-                cx,
-            ))
-            .child(
-                control("recall", "Recall memory", self.options.memory, cx).on_click(cx.listener(
-                    |view, _, _, cx| {
-                        view.options.memory = !view.options.memory;
-                        cx.notify()
+        let mut bar =
+            row()
+                .gap_1()
+                .flex_wrap()
+                .child(
+                    control("file", "Attach files", false, cx).on_click(cx.listener(
+                        |v, _, _, cx| {
+                            if !v.busy {
+                                v.pick_file(false, cx)
+                            }
+                        },
+                    )),
+                );
+        for (i, path) in self.options.files.iter().enumerate() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if mime_guess::from_path(path)
+                .first()
+                .is_some_and(|m| m.type_() == "image")
+            {
+                bar = bar.child(
+                    img(path.clone())
+                        .w(px(52.))
+                        .h(px(52.))
+                        .object_fit(ObjectFit::Contain),
+                );
+            }
+            bar = bar.child(
+                control(("remove", i), format!("Remove {name}"), false, cx).on_click(cx.listener(
+                    move |v, _, _, cx| {
+                        if !v.busy && i < v.options.files.len() {
+                            v.options.files.remove(i);
+                            cx.notify()
+                        }
                     },
                 )),
-            )
-            .child(task(
-                "settings",
-                "Chat settings",
-                A::Visit(Page::Settings),
-                cx,
-            ))
+            );
+            if !self.options.private
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            {
+                bar = bar.child(task(
+                    ("transcribe", i),
+                    "Transcribe WAV",
+                    A::Transcribe(path.clone()),
+                    cx,
+                ))
+            }
+        }
+        for (i, part) in self.options.restored.iter().enumerate() {
+            let name = part["brazier_blob"]["name"]
+                .as_str()
+                .or_else(|| part["name"].as_str())
+                .unwrap_or("image");
+            bar = bar.child(
+                control(("restored", i), format!("Remove {name}"), false, cx).on_click(
+                    cx.listener(move |v, _, _, cx| {
+                        if !v.busy && i < v.options.restored.len() {
+                            v.options.restored.remove(i);
+                            cx.notify()
+                        }
+                    }),
+                ),
+            );
+        }
+        if self.options.private {
+            return bar;
+        }
+        bar.child(task(
+            "tools",
+            format!("Tools · {}", self.options.tools.len()),
+            A::Visit(Page::Tools),
+            cx,
+        ))
+        .child(
+            control("recall", "Recall memory", self.options.memory, cx).on_click(cx.listener(
+                |view, _, _, cx| {
+                    view.options.memory = !view.options.memory;
+                    cx.notify()
+                },
+            )),
+        )
+        .child(task(
+            "settings",
+            "Chat settings",
+            A::Visit(Page::Settings),
+            cx,
+        ))
     }
 
     pub fn workspace(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -421,10 +513,15 @@ impl Desktop {
                 body = body.child(task(
                     key,
                     format!(
-                        "Queue {} · {gb:.1} GB plus companion files",
-                        text(&entry["quant"])
+                        "Set up {} · {gb:.1} GB plus companions{}",
+                        text(&entry["quant"]),
+                        if entry["runtime_build"].is_object() {
+                            " and runtime build"
+                        } else {
+                            ""
+                        }
                     ),
-                    A::Recommended(entry.clone()),
+                    A::Recommended(key, entry.clone()),
                     cx,
                 ));
             }
@@ -726,23 +823,131 @@ impl Desktop {
                         content
                     });
             }
-            let id = id.clone();
-            body = body
-                .child(task(
-                    "dictate-task",
-                    "Dictate follow-up",
-                    A::Dictate(TranscriptTarget::Agent),
-                    cx,
-                ))
-                .child(form(
-                    &self.fields.agent,
-                    "Continue",
-                    move |_, p, _| A::Run(id.clone(), p),
-                    cx,
-                ));
+            if let Some(q) = self.followups.get(id).filter(|q| !q.is_empty()) {
+                if self.paused_queues.contains(id) {
+                    let key = id.clone();
+                    body = body
+                        .child("Send was interrupted. Check the transcript before retrying.")
+                        .child(control("resume-queue", "Retry queue", false, cx).on_click(
+                            cx.listener(move |v, _, _, cx| {
+                                if !v.busy {
+                                    v.paused_queues.remove(&key);
+                                    v.start(Job::Work(A::Visit(Page::Agent(key.clone()))));
+                                    cx.notify()
+                                }
+                            }),
+                        ));
+                }
+                let k = id.clone();
+                body =
+                    body.child(format!("{} queued · Sends in the background", q.len()))
+                        .child(control("clear-queue", "Clear queue", false, cx).on_click(
+                            cx.listener(move |v, _, _, cx| {
+                                if v.busy {
+                                    return;
+                                }
+                                v.paused_queues.remove(&k);
+                                if let Some((_, task)) = v.queued_in_flight.remove(&k) {
+                                    task.abort();
+                                }
+                                v.followups.remove(&k);
+                                cx.notify()
+                            }),
+                        ));
+            }
+            body = body.child(task(
+                "dictate-task",
+                "Dictate follow-up",
+                A::Dictate(TranscriptTarget::Agent),
+                cx,
+            ));
+            if let Some(run) = entries(&data["runs"])
+                .iter()
+                .find(|r| session::active_run(r))
+            {
+                body = body.child(Input::new(&self.fields.agent));
+                for interrupt in [false, true] {
+                    let key = id.clone();
+                    let run_id = text(&run["id"]);
+                    let label = if interrupt {
+                        "Interrupt and send"
+                    } else {
+                        "Queue follow-up"
+                    };
+                    body = body.child(control(label, label, false, cx).on_click(cx.listener(
+                        move |v, _, w, cx| {
+                            let p = v.fields.agent.read(cx).value().trim().to_string();
+                            if v.busy || p.is_empty() {
+                                return;
+                            }
+                            let q = v.followups.entry(key.clone()).or_default();
+                            if interrupt {
+                                q.push_front((uuid::Uuid::new_v4(), p));
+                                v.start(Job::Work(A::CancelRun(key.clone(), run_id.clone())))
+                            } else {
+                                q.push_back((uuid::Uuid::new_v4(), p))
+                            }
+                            v.fields.agent.update(cx, |s, cx| s.set_value("", w, cx));
+                            cx.notify()
+                        },
+                    )));
+                }
+            } else {
+                let key = id.clone();
+                body = body
+                    .child(form(
+                        &self.fields.agent,
+                        "Continue",
+                        move |_, p, _| A::Run(key.clone(), p),
+                        cx,
+                    ))
+                    .child(task(
+                        "tree",
+                        "Check worktree",
+                        A::Worktree(id.clone(), false),
+                        cx,
+                    ));
+                if let Some(tree) = data.get("tree") {
+                    if tree.is_null() {
+                        body = body.child("No managed worktree");
+                    } else {
+                        body = body.child(tree.to_string()).child(task(
+                            "apply",
+                            "Apply worktree changes to workspace",
+                            A::Worktree(id.clone(), true),
+                            cx,
+                        ));
+                    }
+                }
+            }
         } else {
+            body = body.child(heading("New agent session"));
+            let settings = &self.fields.agent_settings;
+            for (i, label, enabled) in [
+                (0, "Powerful runtime", settings.powerful),
+                (
+                    1,
+                    "Ask before actions instead of sandbox only",
+                    settings.ask,
+                ),
+                (2, "Use a separate Git worktree", settings.worktree),
+            ] {
+                body = body.child(
+                    control(("agent-setting", i as usize), label, enabled, cx).on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            let s = &mut v.fields.agent_settings;
+                            let flag = match i {
+                                0 => &mut s.powerful,
+                                1 => &mut s.ask,
+                                _ => &mut s.worktree,
+                            };
+                            *flag = !*flag;
+                            cx.notify()
+                        }),
+                    ),
+                );
+            }
             body = body
-                .child(heading("New sandboxed session"))
                 .child(format!("Model · {}   /   {}", self.model, self.host))
                 .child(Input::new(&self.fields.folder))
                 .child(task(
@@ -759,6 +964,7 @@ impl Desktop {
                             view.model.clone(),
                             p,
                             view.fields.folder.read(cx).value().trim().to_owned(),
+                            view.fields.agent_settings.clone(),
                         )
                     },
                     cx,
@@ -770,7 +976,17 @@ impl Desktop {
                     format!(
                         "{}   ·   {}",
                         text(&item["title"]),
-                        text(&item["last_run_status"])
+                        if self.paused_queues.contains(&text(&item["id"])) {
+                            "Queue paused".into()
+                        } else if let Some(q) = self
+                            .followups
+                            .get(&text(&item["id"]))
+                            .filter(|q| !q.is_empty())
+                        {
+                            format!("{} queued", q.len())
+                        } else {
+                            text(&item["last_run_status"])
+                        }
                     ),
                     A::Visit(Page::Agent(text(&item["id"]))),
                     cx,
@@ -781,18 +997,26 @@ impl Desktop {
     }
     fn generate_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let rows = entries(&self.panel["data"]);
+        let kind = if self.fields.video { "video" } else { "image" };
+        let mut modes = row();
+        for m in ["image", "video"] {
+            modes = modes.child(control(m, m, m == kind, cx).on_click(cx.listener(
+                move |v, _, _, cx| {
+                    if !v.busy && v.fields.video != (m == "video") {
+                        v.fields.video = m == "video";
+                        v.media_model.clear();
+                        cx.notify()
+                    }
+                },
+            )));
+        }
         body = body
-            .child(heading("Image or video"))
-            .child("Use the daemon default or choose a media model.");
+            .child(modes)
+            .child("Use the daemon default or choose a model.");
         for (i, m) in self
             .models
             .iter()
-            .filter(|m| {
-                entries(&m["capabilities"]["output_modalities"])
-                    .iter()
-                    .any(|x| x == "image" || x == "video")
-                    || m["engine"] == "stable-diffusion.cpp"
-            })
+            .filter(|m| supports_media(m, kind))
             .enumerate()
         {
             let id = text(&m["id"]);
@@ -810,25 +1034,119 @@ impl Desktop {
             )
         }
         body = body.child(Input::new(&self.fields.generate));
-        let mut buttons = row().gap_2();
-        for kind in ["image", "video"] {
-            buttons = buttons.child(
-                control(kind, format!("Generate {kind}"), kind == "image", cx).on_click(
-                    cx.listener(move |v, _, _, cx| {
-                        let prompt = v.fields.generate.read(cx).value().trim().to_owned();
-                        if !prompt.is_empty() {
-                            v.start(Job::Work(A::Generate(
-                                kind.into(),
-                                v.media_model.clone(),
-                                prompt,
-                            )));
-                            cx.notify()
-                        }
-                    }),
-                ),
+        let mut line = row().gap_2().flex_wrap();
+        for (name, input) in &self.fields.media_params {
+            if kind == "image" && matches!(*name, "fps" | "video_frames") {
+                continue;
+            }
+            line = line.child(
+                div()
+                    .w(px(if *name == "negative_prompt" {
+                        240.
+                    } else {
+                        130.
+                    }))
+                    .child(*name)
+                    .child(Input::new(input)),
             );
         }
-        body = body.child(buttons).child(heading("History"));
+        body = body.child(line);
+        if let Some(path) = self.fields.reference.as_ref() {
+            body = body.child(
+                img(path.clone())
+                    .h(px(96.))
+                    .w(px(144.))
+                    .object_fit(ObjectFit::Contain),
+            );
+        }
+        body = body.child(
+            control(
+                "init-image",
+                if self.fields.reference.is_some() {
+                    "Remove starting image"
+                } else {
+                    "Attach starting image"
+                },
+                false,
+                cx,
+            )
+            .on_click(cx.listener(|v, _, _, cx| {
+                if v.busy {
+                    return;
+                }
+                if v.fields.reference.take().is_some() {
+                    cx.notify();
+                    return;
+                }
+                let pick = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: None,
+                });
+                let host = v.host.clone();
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(mut paths))) = pick.await {
+                        let _ = this.update(cx, |v, cx| {
+                            if v.host == host && v.page == Page::Generate && !v.busy {
+                                v.fields.reference = paths.pop();
+                                cx.notify()
+                            }
+                        });
+                    }
+                })
+                .detach()
+            })),
+        );
+        body = body
+            .child(
+                control("generate", format!("Generate {kind}"), true, cx).on_click(cx.listener(
+                    move |v, _, _, cx| {
+                        let prompt = v.fields.generate.read(cx).value().trim().to_string();
+                        if prompt.is_empty() {
+                            return;
+                        }
+                        if !v.media_model.is_empty()
+                            && !v
+                                .models
+                                .iter()
+                                .any(|m| m["id"] == v.media_model && supports_media(m, kind))
+                        {
+                            v.status = "Select a compatible model".into();
+                            cx.notify();
+                            return;
+                        }
+                        let mut body = serde_json::json!({"prompt":prompt});
+                        for (name, input) in &v.fields.media_params {
+                            if kind == "image" && matches!(*name, "fps" | "video_frames") {
+                                continue;
+                            }
+                            let value = input.read(cx).value();
+                            let raw = value.trim();
+                            if raw.is_empty() {
+                                continue;
+                            }
+                            if *name == "negative_prompt" {
+                                body[*name] = Value::String(raw.to_owned())
+                            } else if let Ok(n) = raw.parse::<serde_json::Number>() {
+                                body[*name] = Value::Number(n)
+                            } else {
+                                v.status = format!("Enter a number for {name}");
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        v.start(Job::Work(A::Generate(
+                            kind.into(),
+                            v.media_model.clone(),
+                            body,
+                            v.fields.reference.clone(),
+                        )));
+                        cx.notify()
+                    },
+                )),
+            )
+            .child(heading("History"));
         for (i, item) in rows.iter().enumerate() {
             body = body.child(
                 row()
@@ -1173,6 +1491,7 @@ impl Desktop {
                                 if !v.options.tools.remove(&name) {
                                     v.options.tools.insert(name.clone());
                                 }
+                                v.remember();
                                 cx.notify()
                             },
                         )),
@@ -1184,18 +1503,112 @@ impl Desktop {
     }
     fn memories_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let rows = entries(&self.panel["data"]);
-        body = body.child(form(
-            &self.fields.memory,
-            "Remember",
-            |_, v, _| A::Memory(v),
-            cx,
-        ));
+        if let Some(enabled) = self.panel["preferences"]["enabled"].as_bool() {
+            body = body.child(task(
+                "memory-enabled",
+                if enabled {
+                    "Disable memory"
+                } else {
+                    "Enable memory"
+                },
+                A::MemoryPreference(serde_json::json!({"enabled":!enabled})),
+                cx,
+            ));
+        }
+        let pref = &self.panel["preferences"];
+        if pref.is_object() {
+            let mut recall = row()
+                .gap_1()
+                .child(format!("Recall · {} memories", pref["recall_count"]));
+            for count in [0usize, 3, 6, 12] {
+                recall = recall.child(task(
+                    ("recall-count", count),
+                    count.to_string(),
+                    A::MemoryPreference(serde_json::json!({"recall_count":count})),
+                    cx,
+                ));
+            }
+            let mut dreaming = row()
+                .gap_1()
+                .child(format!("Memory dreaming · {}", text(&pref["dreaming"])));
+            for mode in ["off", "ask", "auto"] {
+                dreaming = dreaming.child(task(
+                    mode,
+                    mode,
+                    A::MemoryPreference(serde_json::json!({"dreaming":mode})),
+                    cx,
+                ));
+            }
+            body = body.child(recall).child(dreaming);
+        }
+        if let Some(id) = self.fields.editing_memory.clone() {
+            body = body
+                .child(form(
+                    &self.fields.memory,
+                    "Save edit",
+                    move |_, v, _| A::EditMemory(id.clone(), v),
+                    cx,
+                ))
+                .child(
+                    control("cancel-edit", "Cancel edit", false, cx).on_click(cx.listener(
+                        |v, _, w, cx| {
+                            v.fields.editing_memory = None;
+                            v.fields.memory.update(cx, |s, cx| s.set_value("", w, cx));
+                            cx.notify()
+                        },
+                    )),
+                );
+        } else {
+            body = body
+                .child(form(
+                    &self.fields.memory,
+                    "Remember",
+                    |_, v, _| A::Memory(v),
+                    cx,
+                ))
+                .child(form(
+                    &self.fields.memory_search,
+                    "Search memories",
+                    |_, v, _| A::FindMemory(v),
+                    cx,
+                ))
+                .child(task("all-memory", "Show all", A::Visit(Page::Memories), cx));
+        }
         for (i, m) in rows.iter().enumerate() {
             let pinned = m["pinned"] == true;
+            let key = text(&m["id"]);
+            let val = text(&m["text"]);
+            let del_key = key.clone();
+            let delete = if self.fields.deleting_memory.as_ref() == Some(&key) {
+                task(
+                    ("delete-mem", i),
+                    "Confirm delete",
+                    A::DeleteMemory(key.clone()),
+                    cx,
+                )
+            } else {
+                control(("delete-mem", i), "Delete", false, cx).on_click(cx.listener(
+                    move |v, _, _, cx| {
+                        v.fields.deleting_memory = Some(del_key.clone());
+                        cx.notify()
+                    },
+                ))
+            };
+            let edit = control(("edit-mem", i), "Edit", false, cx).on_click(cx.listener(
+                move |v, _, w, cx| {
+                    v.fields.editing_memory = Some(key.clone());
+                    v.fields
+                        .memory
+                        .update(cx, |s, cx| s.set_value(val.clone(), w, cx));
+                    cx.notify()
+                },
+            ));
             body = body.child(
                 row()
                     .gap_2()
                     .child(div().flex_1().child(text(&m["text"])))
+                    .child(edit)
+                    .child(delete)
                     .child(task(
                         ("pin", i),
                         if pinned { "Unpin" } else { "Pin" },
@@ -1414,4 +1827,34 @@ impl Desktop {
 }
 fn heading_role(role: String) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).child(role)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{supports_media, transfer_ops};
+    use serde_json::json;
+    #[test]
+    fn settled_failures_are_dismissible() {
+        assert_eq!(
+            transfer_ops(&json!({"status":"failed"})),
+            ["resume", "dismiss"]
+        );
+        assert_eq!(
+            transfer_ops(&json!({"status":"failed","kind":"runtime-build"})),
+            ["dismiss"]
+        );
+        assert_eq!(
+            transfer_ops(&json!({"status":"paused"})),
+            ["resume", "cancel"]
+        );
+    }
+    #[test]
+    fn media_models_match_the_selected_output() {
+        for kind in ["image", "video"] {
+            let m = json!({"id":format!("sdcpp-{kind}:test"),"engine":"stable-diffusion.cpp"});
+            assert_eq!(supports_media(&m, "image"), kind == "image");
+            assert_eq!(supports_media(&m, "video"), kind == "video");
+        }
+        assert!(!supports_media(&json!({"id":"chat"}), "image"));
+    }
 }

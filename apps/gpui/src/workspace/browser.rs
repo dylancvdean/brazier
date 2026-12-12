@@ -33,8 +33,33 @@ pub(super) async fn history(api: &Daemon, id: &str) -> Result<Value> {
     let path = format!("{COMPUTER}/{}", segment(id)?);
     let session = get(api, &path).await?;
     let mut data = get(api, &format!("{path}/steps")).await?;
+    restore_approval(&mut data, &session, id)?;
     data["session"] = session;
     Ok(data)
+}
+
+fn restore_approval(data: &mut Value, session: &Value, id: &str) -> Result<()> {
+    let pending = &data["pending_browser_approval"];
+    if pending.is_null() {
+        return Ok(());
+    }
+    require_browser(session)?;
+    ensure!(
+        pending["session_id"] == id
+            && pending["approved"].is_null()
+            && pending["consumed_at"].is_null()
+            && pending["execution_location"]["kind"].is_string(),
+        "Unexpected browser approval"
+    );
+    let approval_id = segment(pending["id"].as_str().context("Missing approval")?)?;
+    let action = parse(&pending["action"].to_string())?;
+    ensure!(
+        json!(action) == pending["action"],
+        "Unexpected browser action fields"
+    );
+    data["pending"] = json!({"needs_approval":true,"approval_id":approval_id,"execution_location":pending["execution_location"]});
+    data["proposal"] = json!(action);
+    Ok(())
 }
 
 fn require_browser(session: &Value) -> Result<()> {
@@ -79,6 +104,7 @@ pub(super) async fn suggest(
     events: &UnboundedSender<Event>,
 ) -> Result<()> {
     let mut data = history(api, &id).await?;
+    ensure!(data["pending"].is_null(), "Review the pending step first");
     let session = &data["session"];
     require_browser(session)?;
     let model = session["model_id"]
@@ -165,6 +191,7 @@ pub(super) async fn submit(
     events: &UnboundedSender<Event>,
 ) -> Result<()> {
     let mut data = history(api, &id).await?;
+    ensure!(data["pending"].is_null(), "Review the pending step first");
     require_browser(&data["session"])?;
     let action = parse(&proposal.to_string())?;
     let request = json!({"session_id":id,"action":action});
@@ -192,6 +219,18 @@ pub(super) async fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restore_only_live_matching_approvals() {
+        let session = json!({"target":"browser","permission_mode":"ask"});
+        let mut data = json!({"steps":[{"result":{"needs_approval":true,"approval_id":"forged"}}]});
+        restore_approval(&mut data, &session, "s").unwrap();
+        assert!(data["pending"].is_null());
+        data["pending_browser_approval"] = json!({"id":"a","session_id":"s","execution_location":{"kind":"daemon"},"action":{"type":"left_click","x":1.0,"y":2.0}});
+        assert!(restore_approval(&mut data, &session, "other").is_err());
+        restore_approval(&mut data, &session, "s").unwrap();
+        assert_eq!(data["pending"]["approval_id"], "a");
+        assert_eq!(data["proposal"]["type"], "left_click");
+    }
     #[test]
     fn restrict_browser_proposals() {
         assert!(require_browser(&json!({"target":"desktop","permission_mode":"ask"})).is_err());

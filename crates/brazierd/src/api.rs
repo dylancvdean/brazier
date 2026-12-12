@@ -380,6 +380,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/blobs",
             post(upload_blob).layer(DefaultBodyLimit::max(70 * 1024 * 1024)),
         )
+        .route(
+            "/api/v1/blobs/prepare-private",
+            post(prepare_private_file).layer(DefaultBodyLimit::max(70 * 1024 * 1024)),
+        )
         .route("/api/v1/blobs/{sha256}", get(get_blob).delete(delete_blob))
         .route(
             "/api/v1/blobs/drafts/{draft_id}",
@@ -2421,6 +2425,90 @@ impl Drop for UploadingBlob {
     }
 }
 
+/// Convert an attachment into inline model input, without registering a blob,
+/// leasing a draft, or requiring a tool to retrieve the document later.
+async fn prepare_private_file(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    Json(request): Json<UploadBlobRequest>,
+) -> ApiResult<Json<Value>> {
+    use base64::Engine as _;
+    use brazier_runtime::documents;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&request.data_base64)
+        .map_err(ApiError::bad_request)?;
+    let dir = tempfile::tempdir().map_err(ApiError::internal)?;
+    let name = request.filename.as_deref().unwrap_or("attachment");
+    let file = blob_store::store_bytes(dir.path(), &bytes, &request.mime_type, Some(name))
+        .await
+        .map_err(ApiError::bad_request)?;
+    if let Some(kind) = documents::kind_for_mime(&file.mime_type, name) {
+        let path = blob_store::blob_path(dir.path(), &file.sha256).map_err(ApiError::internal)?;
+        let extracted =
+            documents::extract_text(&path, kind, None, None, documents::MAX_INLINE_CHARS)
+                .await
+                .map_err(ApiError::bad_request)?;
+        if extracted.truncated || extracted.text.trim().is_empty() {
+            return Err(ApiError::bad_request(
+                "Choose a shorter document with extractable text",
+            ));
+        }
+        return Ok(Json(
+            json!([{"type":"text","text":format!("[Document: {name}]\n{}",extracted.text)}]),
+        ));
+    }
+    let mut messages = [OpenAiMessage {
+        role: "user".into(),
+        content: json!([{"type":"brazier_blob","brazier_blob":{"sha256":file.sha256,"mime_type":file.mime_type,"name":name}}]),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+    }];
+    let settings = state.runtime.settings().await;
+    let mut caps = crate::types::ModelCapabilities {
+        input_modalities: vec!["text".into()],
+        output_modalities: vec!["text".into()],
+        streaming: false,
+        tools: false,
+        reasoning: false,
+        max_context_length: None,
+        reasoning_modes: Vec::new(),
+        harmony: false,
+        audio_input: None,
+        computer_use: false,
+    };
+    if !blob_store::is_document_mime(&file.mime_type) {
+        caps = state
+            .runtime
+            .models()
+            .await
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .find(|m| Some(&m.id) == query.get("model"))
+            .ok_or_else(|| ApiError::bad_request("Choose a model for this attachment"))?
+            .capabilities;
+    }
+    let pref = settings.whisper_model.as_deref();
+    let binary = settings.whisper_binary.as_deref();
+    let ctx = media::MediaContext {
+        data_dir: dir.path(),
+        model_caps: &caps,
+        features: media::detect_pipeline_features(&state.data_dir, binary, pref),
+        whisper_binary: whisper::resolve_binary(&state.data_dir, binary),
+        whisper_model: whisper::resolve_model_path(&state.data_dir, pref),
+        whisper_model_pref: pref,
+        whisper_profile: pref.and_then(|id| {
+            model_settings::load(&state.data_dir)
+                .transcription(id)
+                .cloned()
+        }),
+    };
+    media::prepare_messages(&ctx, &mut messages, None)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(messages[0].content.take()))
+}
+
 /// Uploading bytes makes the blob the uploader's, whoever else holds the same
 /// content: they have just shown they have it.
 async fn upload_blob(
@@ -4049,7 +4137,10 @@ async fn list_computer_steps(
         .list_steps(&id)
         .await
         .map_err(ApiError::not_found)?;
-    Ok(Json(json!({ "steps": steps })))
+    let pending = state.computer_broker.pending_browser_approval(&id).await;
+    Ok(Json(
+        json!({ "steps": steps, "pending_browser_approval":pending }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -13545,6 +13636,25 @@ mod tests {
                 .1["status"],
             "cancelled"
         );
+    }
+
+    #[tokio::test]
+    async fn private_document_is_inlined_without_a_durable_blob() {
+        use base64::Engine as _;
+        let dir = tempdir().unwrap();
+        let app = router(test_state(dir.path()).await);
+        for (name, mime, content) in [
+            ("note.txt", "text/plain", "confidential"),
+            ("note.rtf", "application/rtf", r"{\rtf1 confidential}"),
+        ] {
+            let body = json!({"mime_type":mime,"filename":name,"data_base64":base64::engine::general_purpose::STANDARD.encode(content)});
+            let (status, parts) =
+                json_request(&app, "POST", "/api/v1/blobs/prepare-private", body).await;
+            assert_eq!(status, StatusCode::OK, "{parts}");
+            assert!(parts[0]["text"].as_str().unwrap().contains("confidential"));
+            let digest = blob_store::sha256_hex(content.as_bytes());
+            assert!(!blob_store::blob_path(dir.path(), &digest).unwrap().exists());
+        }
     }
 
     #[tokio::test]

@@ -944,6 +944,31 @@ impl ComputerBroker {
         Ok(Some(result))
     }
 
+    /// Only the live broker can attest that a browser decision is outstanding.
+    /// Step history can contain client-supplied results and expired requests.
+    pub async fn pending_browser_approval(&self, id: &str) -> Option<PendingComputerApproval> {
+        let sessions = self.sessions.lock().await;
+        let session = sessions.get(id)?;
+        if session.record.target != ComputerTarget::Browser
+            || session.record.permission_mode != ComputerPermissionMode::Ask
+            || session.cancel.is_cancelled()
+        {
+            return None;
+        }
+        session
+            .pending
+            .values()
+            .filter(|p| {
+                p.session_id == id
+                    && p.approved.is_none()
+                    && p.consumed_at.is_none()
+                    && p.execution_location.is_some()
+                    && !approval_is_expired(p)
+            })
+            .min_by_key(|p| (&p.created_at, &p.id))
+            .cloned()
+    }
+
     pub async fn approval_session_id(&self, approval_id: &str) -> Result<String> {
         self.sessions
             .lock()
