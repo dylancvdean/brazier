@@ -1127,6 +1127,7 @@ name = "brazier"
 version = "0.5.2-beta.4"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "base64 0.22.1",
  "brazier-protocol",
  "cpal",

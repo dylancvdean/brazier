@@ -5,7 +5,9 @@ profile="${1:-debug}"
 export BRAZIER_MAC_BUNDLE=1
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 unset BRAZIER_SPARKLE_DIR
-if [[ "$profile" == release && -n "${SPARKLE_PUBLIC_KEY:-}" ]]; then
+if [[ "$profile" == release ]]; then
+    # Pin the production verification key for local release bundles too.
+    SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_KEY:-$(cat apps/gpui/update-key.txt)}"
     [[ "$SPARKLE_PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "Invalid Sparkle public key" >&2; exit 1; }
     swift package --package-path apps/macos --force-resolved-versions resolve
     export BRAZIER_SPARKLE_DIR="$PWD/apps/macos/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64"

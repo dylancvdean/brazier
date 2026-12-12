@@ -930,8 +930,12 @@ impl Desktop {
         });
     }
 
+    fn visible_section(&self) -> Page {
+        self.loading_page.as_ref().unwrap_or(&self.page).section()
+    }
+
     pub fn toolbar(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
-        let section = self.page.section();
+        let section = self.visible_section();
         let compact = window.viewport_size().width < px(860.);
         let width = if self.sidebar_visible {
             240.
@@ -1159,7 +1163,7 @@ impl Desktop {
             .overflow_y_scroll()
             .px(px(14.))
             .gap(px(2.));
-        let section = self.page.section();
+        let section = self.visible_section();
         for (i, (label, glyph, page)) in MANAGE.iter().enumerate() {
             if let Some(header) = match page {
                 Page::Models => Some("Models & Engine"),
@@ -1192,7 +1196,7 @@ impl Desktop {
             "Offline"
         };
         let host = self.host_name();
-        let content = match self.page.section() {
+        let content = match self.visible_section() {
             Page::Chat | Page::Voice => self.history(cx).into_any_element(),
             Page::Agents | Page::Generate | Page::Computer | Page::Zots => {
                 self.workspace_history(cx).into_any_element()

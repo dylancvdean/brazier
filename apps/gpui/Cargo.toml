@@ -12,6 +12,7 @@ ogg = "0.9"
 tokio-tungstenite = "0.29"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sha2.workspace = true
+aws-lc-rs = "1"
 hex.workspace = true
 tempfile = "3"
 semver = "1"

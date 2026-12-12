@@ -326,7 +326,7 @@ jobs:
           if ($hasCertificate -ne $hasPassword) { throw 'Configure both Windows signing secrets, or neither.' }
           "signed=$($hasCertificate.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           if (-not $hasCertificate) {
-            Write-Output '::warning::Building an unsigned Windows installer for manual installation. Updater metadata will not be published.'
+            Write-Output '::warning::Building without Windows Authenticode. GPUI verifies the signed update manifest.'
           }
       - name: Stage GPUI binaries
         run: |
@@ -372,15 +372,40 @@ jobs:
           path: ${{ runner.temp }}/qualification-results/windows-x64-nsis.json
           if-no-files-found: error
 
+  update-manifest:
+    needs: [validate, appimage, windows]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '{appimage,windows}-release'
+          path: packages-to-sign
+          merge-multiple: true
+      - run: swift package --package-path apps/macos --force-resolved-versions resolve
+      - name: Sign desktop update metadata
+        env:
+          WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.MACOS_NATIVE_SPARKLE_PRIVATE_KEY }}
+        run: node apps/gpui/sign-manifest.mjs packages-to-sign
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest-release
+          path: packages-to-sign/gpui.json*
+          if-no-files-found: error
+
   publish:
-    needs: [validate, macos, native-macos, appimage, windows]
+    needs: [validate, macos, native-macos, appimage, windows, update-manifest]
     if: >-
       ${{
         always() &&
         needs.validate.result == 'success' &&
         needs.macos.result == 'success' &&
         needs.native-macos.result == 'success' &&
-        needs.appimage.result == 'success'
+        needs.appimage.result == 'success' &&
+        needs.update-manifest.result == 'success'
       }}
     runs-on: ubuntu-22.04
     permissions:
@@ -407,15 +432,6 @@ jobs:
           output-file: release/Brazier.spdx.json
           upload-artifact: false
       - uses: sigstore/cosign-installer@v3
-      - name: Mark native GPUI installers for desktop update checks
-        env:
-          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
-          WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
-        run: |
-          node -e 'require("node:fs").writeFileSync("release/gpui.json", JSON.stringify({
-            frontend: "gpui", version: process.env.RELEASE_TAG.slice(1),
-            windows_signed: process.env.WINDOWS_SIGNED === "true"
-          }))'
       - name: Create checksums and Sigstore bundles
         run: |
           cd release
@@ -425,7 +441,10 @@ jobs:
           # The experimental Windows build may be absent.
           test -s Brazier.dmg
           test -s latest-mac.yml
+          test -s Brazier-appcast.xml
           test -s "Brazier-$(node -p 'require("../package.json").version')-arm64-mac.zip"
+          test -s gpui.json
+          test -s gpui.json.sig
           test -s Brazier.AppImage
           test -s latest-linux.yml
           test -s BrazierNative-macOS-arm64.dmg
@@ -437,7 +456,7 @@ jobs:
         run: |
           : > "$RUNNER_TEMP/release-notes.md"
           if [[ -f release/Brazier-Setup.exe && "${{ needs.windows.outputs.signed }}" != true ]]; then
-            printf '%s\n' 'The Windows installer in this release is unsigned and available for manual installation. Windows may show a publisher or SmartScreen warning. Automatic Windows update metadata is not included.' > "$RUNNER_TEMP/release-notes.md"
+            printf '%s\n' 'The Windows installer in this release lacks an Authenticode signature. Windows may show a publisher or SmartScreen warning. GPUI verifies the signed update manifest before installation.' > "$RUNNER_TEMP/release-notes.md"
           fi
       - name: Publish GitHub Release and updater metadata
         uses: softprops/action-gh-release@v2

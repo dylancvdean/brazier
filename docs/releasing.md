@@ -9,7 +9,7 @@ versions. The workflow verifies the exact tagged commit and builds these package
 
 - **Brazier.dmg** contains the Apple Silicon GPUI app and the verified daemon and safety helper. Apple Developer ID signing and notarization are mandatory.
 - **latest-mac.yml** points existing Electron installations to **Brazier-<version>-arm64-mac.zip**, made from the same stapled GPUI app. Keep the bundle identifier `com.brazier.desktop` and Developer ID team unchanged. The GPUI Sparkle feed uses this same ZIP.
-- **Brazier-appcast.xml** is the GPUI application’s Sparkle feed when update signing is configured. It uses the workflow run number for the build and keeps beta releases on the beta channel.
+- **Brazier-appcast.xml** is the GPUI application’s Sparkle feed and is required for publication. It uses the workflow run number for the build and keeps beta releases on the beta channel.
 - **BrazierNative-macOS-arm64.dmg** and the native ZIP retain the SwiftUI app and its independent Sparkle feed.
 - **Brazier.AppImage** contains the x86_64 GPUI client, daemon, safety helper and input guard.
 - **latest-linux.yml** lets existing x86_64 Electron AppImages update to that GPUI AppImage. The Linux installer check verifies the generated feed against the packaged file before publication.
@@ -18,11 +18,13 @@ versions. The workflow verifies the exact tagged commit and builds these package
 Linux and Windows use electron-builder only to wrap a prepackaged directory.
 The directory comes from `apps/gpui/stage.mjs` and contains Rust executables and
 license files. The Arch source package installs the same binaries directly.
-GPUI builds without Sparkle check for a newer compatible release with a `gpui.json` marker
-and verify the downloaded installer against `SHA512SUMS`. The user launches
-the installer. Unsigned Windows packages require a manual download. Arch source
-installs use the system package manager. Windows Electron installations require
-a manual migration.
+Windows and AppImage GPUI builds verify the Ed25519 signature in `gpui.json.sig`
+against the public key in `apps/gpui/update-key.txt`. The release workflow signs
+`gpui.json` with the Sparkle signing key, binding the version to each package's
+SHA-512 digest. After verification, **Install and restart** replaces the running
+AppImage or runs NSIS against the existing Windows installation after exit.
+Arch packages use the system package manager. Windows Electron installations
+and older GPUI builds without in-place updates require a one-time manual migration.
 
 After publishing, check the first public release containing `latest-mac.yml`
 in the GitHub releases API (`?per_page=100`). The shipped Electron client uses
@@ -39,14 +41,14 @@ and DMG. The installed-package probe starts a private daemon, runs the client
 session worker, opens and removes a temporary agent session and checks shutdown.
 It runs without a GPU and does not exercise window rendering or model inference.
 
-For macOS in-app updates, configure the repository variable `MACOS_NATIVE_SPARKLE_PUBLIC_KEY`
-and the secret `MACOS_NATIVE_SPARKLE_PRIVATE_KEY`. Both macOS apps use that signing
-pair with separate feeds. The GPUI bundle step reads `SPARKLE_PUBLIC_KEY` and the release
-step reads `SPARKLE_PRIVATE_KEY`. The release step verifies the archive signature
-against the embedded public key before writing the appcast. A partial key pair
-fails the release. With neither key configured, GPUI keeps manual installer checks.
-For a local build with Sparkle, supply the public key when running the release bundle
-script. Test installation and relaunch with two signed builds and increasing build numbers.
+All GPUI macOS release bundles include Sparkle. The bundle script defaults to the
+production public key. CI supplies `SPARKLE_PUBLIC_KEY` from the repository variable
+`MACOS_NATIVE_SPARKLE_PUBLIC_KEY`. Keep the default in sync with that variable.
+The release step requires `SPARKLE_PRIVATE_KEY` from the secret
+`MACOS_NATIVE_SPARKLE_PRIVATE_KEY` and verifies the archive signature against the
+embedded public key before writing the appcast. Both macOS apps use the same signing
+pair with separate feeds. Test installation and relaunch with two signed builds
+and increasing build numbers.
 
 ## Release credentials
 
@@ -59,7 +61,7 @@ tag:
 - `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID` for notarization.
 - `WINDOWS_CERTIFICATE_P12` and `WINDOWS_CERTIFICATE_PASSWORD` for the optional
   Windows Authenticode signature. Use a base64-encoded P12. Windows packaging always runs. Without either
-  secret it produces an unsigned installer for manual installation, which can
+  secret it produces an installer without Authenticode, which can
   trigger Windows publisher/SmartScreen warnings. Configuring either requires
   both, and signed builds enforce successful signing. The workflow verifies the signed payload before packaging.
 

@@ -64,3 +64,12 @@ runs:
         $process.WaitForExit()
         Get-Content $stdout, $stderr -ErrorAction SilentlyContinue
         if ($process.ExitCode -ne 0) { throw "Package smoke exited with $($process.ExitCode)" }
+        # Upgrade the same isolated installation and smoke-test its relaunch.
+        $env:BRAZIER_PARENT = $process.Id
+        $env:BRAZIER_ROOT = $installRoot
+        $env:BRAZIER_SETUP = Join-Path $env:RUNNER_TEMP 'Brazier Update.exe'
+        Copy-Item 'apps/desktop/dist/Brazier-Setup.exe' $env:BRAZIER_SETUP
+        $env:BRAZIER_SHA512 = (Get-FileHash $env:BRAZIER_SETUP -Algorithm SHA512).Hash
+        if (!(Test-Path (Join-Path $installRoot 'Uninstall Brazier.exe'))) { throw 'Missing uninstaller' }
+        powershell.exe -NoProfile -NonInteractive -Command (Get-Content -Raw apps/gpui/install-update.ps1)
+        if ($LASTEXITCODE -ne 0) { throw 'Windows update failed' }

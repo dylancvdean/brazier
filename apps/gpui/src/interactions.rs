@@ -487,3 +487,35 @@ async fn settings_navigation_protects_unsaved_edits(cx: &mut TestAppContext) {
         assert!(matches!(requests.try_recv(),Ok(Job::Work(Command::Visit(Page::Preferences(Section::Web))))));
     }).await;
 }
+
+#[gpui_kit::test]
+async fn switching_settings_replaces_the_old_form_while_loading(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        open_settings(view, Section::Web, json!({"web_safesearch":"off"}), w, cx);
+        let destination = Page::Preferences(Section::Engine);
+        for succeeds in [false, true] {
+            assert!(w.try_find(("web_safesearch", 1usize)).is_some());
+            view.update(cx, |v, cx| {
+                v.execute(&Entry::Visit(destination.clone()), w, cx)
+            });
+            w.render_frame(cx);
+            assert!(view.read(cx).loading_page.as_ref() == Some(&destination));
+            assert!(w.try_find(("web_safesearch", 1usize)).is_none());
+            assert_eq!(view.read(cx).status, "Loading…");
+            if succeeds {
+                open_settings(view, Section::Engine, json!({}), w, cx);
+                assert!(view.read(cx).page == destination);
+                assert!(view.read(cx).loading_page.is_none());
+            } else {
+                view.update(cx, |v, cx| {
+                    v.receive(Event::Finished(Err(anyhow::anyhow!("Offline"))), w, cx);
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert!(view.read(cx).loading_page.is_none());
+                assert_eq!(view.read(cx).status, "Offline");
+            }
+        }
+    })
+    .await;
+}

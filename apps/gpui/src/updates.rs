@@ -2,6 +2,7 @@
 //! with the GPUI marker, a matching architecture and a complete checksum set.
 use super::{Desktop, control};
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{StreamExt, channel::mpsc};
 use gpui_kit::{Context as ViewContext, Div, Stateful, prelude::*};
 use semver::Version;
@@ -16,7 +17,7 @@ enum State {
     Current,
     Available(Version),
     Downloading(u64, Option<u64>),
-    Verified(PathBuf),
+    Verified(Package),
     Failed(String),
 }
 
@@ -110,11 +111,12 @@ impl Updater {
                 body = body
                     .child(format!("Brazier {version} is available."))
                     .child(
-                        control("download-update", "Download and verify installer", true, cx)
-                            .on_click(cx.listener(|v, _, _, cx| {
+                        control("download-update", "Download update", true, cx).on_click(
+                            cx.listener(|v, _, _, cx| {
                                 v.updater.download();
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     );
             }
             State::Downloading(bytes, size) => {
@@ -132,13 +134,27 @@ impl Updater {
                     )),
                 );
             }
-            State::Verified(path) => {
-                let path = path.clone();
-                body = body
-                    .child("SHA-512 checksum verified. Quit Brazier before installing.")
+            State::Verified(_) => {
+                return body
+                    .child("Update verified. Save your work before restarting.")
                     .child(
-                        control("reveal", "Show installer", true, cx)
-                            .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                        control("install-update", "Install and restart", true, cx).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                if v.busy {
+                                    v.status =
+                                        "Wait for the current task to finish before restarting."
+                                            .into();
+                                } else if let State::Verified(package) =
+                                    std::mem::replace(&mut v.updater.state, State::Idle)
+                                {
+                                    match package.install() {
+                                        Ok(()) => cx.quit(),
+                                        Err(e) => v.updater.state = State::Failed(format!("{e:#}")),
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        ),
                     );
             }
         }
@@ -156,9 +172,18 @@ impl Updater {
 const REPO: &str = "dylancvdean/brazier";
 fn asset() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Ok("Brazier.dmg"),
-        ("windows", "x86_64") => Ok("Brazier-Setup.exe"),
+        ("macos", _) => bail!("In-place updates require the Brazier release app bundle."),
+        ("windows", "x86_64") => {
+            ensure!(
+                std::env::current_exe()?
+                    .with_file_name("Uninstall Brazier.exe")
+                    .is_file(),
+                "Use the installed Windows application to update."
+            );
+            Ok("Brazier-Setup.exe")
+        }
         ("linux", "x86_64") if std::env::var_os("BRAZIER_INSTALLED").is_none() => {
+            appimage()?;
             Ok("Brazier.AppImage")
         }
         _ => bail!("Use your system package manager or build this version from source"),
@@ -180,7 +205,7 @@ fn select(releases: &Value, installed: &Version, file: &str) -> Option<Version> 
                 return None;
             }
             let files = r["assets"].as_array()?;
-            let complete = [file, "SHA512SUMS", "gpui.json"]
+            let complete = [file, "gpui.json.sig", "gpui.json"]
                 .iter()
                 .all(|name| files.iter().any(|asset| asset["name"] == *name));
             complete.then_some(version)
@@ -212,17 +237,49 @@ async fn check() -> Result<Option<Version>> {
         file,
     ))
 }
-fn digest(sums: &str, file: &str) -> Result<Vec<u8>> {
-    let hash = sums
-        .lines()
-        .filter_map(|line| line.split_once("  "))
-        .find(|(_, name)| *name == file)
-        .context("Missing installer checksum")?
-        .0;
+fn appimage() -> Result<PathBuf> {
+    let path =
+        PathBuf::from(std::env::var_os("APPIMAGE").context("Run the Brazier AppImage to update.")?)
+            .canonicalize()?;
+    let root = PathBuf::from(std::env::var_os("APPDIR").context("Missing AppImage mount")?)
+        .canonicalize()?;
+    ensure!(
+        path.is_file() && std::env::current_exe()?.starts_with(root),
+        "Not running from the AppImage"
+    );
+    Ok(path)
+}
+
+fn verified_digest(
+    key: &[u8],
+    manifest: &[u8],
+    signature: &str,
+    version: &Version,
+    file: &str,
+) -> Result<Vec<u8>> {
+    use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(manifest, &STANDARD.decode(signature.trim())?)
+        .map_err(|_| anyhow::anyhow!("Invalid update signature"))?;
+    let data: Value = serde_json::from_slice(manifest)?;
+    ensure!(
+        data["version"] == version.to_string() && data["frontend"] == "gpui",
+        "Wrong update package"
+    );
+    let hash = data["sha512"][file]
+        .as_str()
+        .context("Missing package checksum")?;
     ensure!(hash.len() == 128, "Invalid SHA-512 digest");
     Ok(hex::decode(hash)?)
 }
-async fn download(version: &Version, sender: &mpsc::UnboundedSender<State>) -> Result<PathBuf> {
+
+struct Package {
+    staged: tempfile::TempPath,
+    #[cfg(windows)]
+    digest: String,
+}
+
+async fn download(version: &Version, sender: &mpsc::UnboundedSender<State>) -> Result<Package> {
     ensure!(
         version
             .cmp_precedence(&Version::parse(env!("CARGO_PKG_VERSION"))?)
@@ -238,40 +295,36 @@ async fn download(version: &Version, sender: &mpsc::UnboundedSender<State>) -> R
         .send()
         .await?
         .error_for_status()?
-        .json::<Value>()
+        .bytes()
         .await?;
-    ensure!(
-        manifest["version"] == version.to_string() && manifest["frontend"] == "gpui",
-        "Wrong update package"
-    );
-    ensure!(
-        !cfg!(windows) || manifest["windows_signed"] == true,
-        "Unsigned Windows builds require manual installation"
-    );
-    let sums = client
-        .get(format!("{base}/SHA512SUMS"))
+    let signature = client
+        .get(format!("{base}/gpui.json.sig"))
         .timeout(Duration::from_secs(30))
         .send()
         .await?
         .error_for_status()?
         .text()
         .await?;
-    let expected = digest(&sums, file)?;
+    let key = STANDARD.decode(include_str!("../update-key.txt").trim())?;
+    let expected = verified_digest(&key, &manifest, &signature, version, file)?;
     let mut source = client
         .get(format!("{base}/{file}"))
         .timeout(Duration::from_secs(600))
         .send()
         .await?
         .error_for_status()?;
-    let dir = std::env::home_dir()
-        .context("Missing home directory")?
-        .join("Downloads");
-    tokio::fs::create_dir_all(&dir).await?;
-    let suffix = file
-        .strip_prefix("Brazier")
-        .context("Unexpected installer name")?;
-    let dest = dir.join(format!("Brazier-{version}{suffix}"));
-    let temp = tempfile::NamedTempFile::new_in(&dir)?;
+    let dir = if cfg!(target_os = "linux") {
+        appimage()?
+            .parent()
+            .context("Missing AppImage directory")?
+            .to_owned()
+    } else {
+        std::env::temp_dir()
+    };
+    let temp = tempfile::Builder::new()
+        .prefix(".brazier-update-")
+        .suffix(if cfg!(windows) { ".exe" } else { ".tmp" })
+        .tempfile_in(dir)?;
     let mut writer = tokio::fs::File::from_std(temp.reopen()?);
     let mut hash = Sha512::new();
     let mut total = 0u64;
@@ -288,28 +341,104 @@ async fn download(version: &Version, sender: &mpsc::UnboundedSender<State>) -> R
         }
     }
     writer.flush().await?;
+    writer.sync_all().await?;
     drop(writer);
     ensure!(
         hash.finalize().as_slice() == expected,
         "Installer checksum mismatch"
     );
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o700))?;
-    }
-    temp.persist_noclobber(&dest)
-        .context("Cannot save installer. Check Downloads for an existing copy")?;
-    Ok(dest)
+    Ok(Package {
+        staged: temp.into_temp_path(),
+        #[cfg(windows)]
+        digest: hex::encode(expected),
+    })
 }
+
+impl Package {
+    #[cfg(target_os = "linux")]
+    fn install(self) -> Result<()> {
+        let target = appimage()?;
+        replace_image(self.staged, &target)?;
+        let _ = RESTART.set(target);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn install(self) -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        let executable = std::env::current_exe()?;
+        let system =
+            PathBuf::from(std::env::var_os("SystemRoot").context("Missing Windows directory")?);
+        let path = self.staged.keep()?;
+        let result = std::process::Command::new(
+            system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        )
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("../install-update.ps1"),
+        ])
+        .env("BRAZIER_PARENT", std::process::id().to_string())
+        .env("BRAZIER_SETUP", &path)
+        .env("BRAZIER_SHA512", self.digest)
+        .env(
+            "BRAZIER_ROOT",
+            executable
+                .parent()
+                .context("Missing installation directory")?,
+        )
+        .spawn();
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        result.context("Cannot start Windows updater")?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn install(self) -> Result<()> {
+        drop(self.staged);
+        bail!("Use the release app bundle")
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn replace_image(staged: tempfile::TempPath, target: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(target)?.permissions().mode() & 0o777;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode | 0o700))?;
+    staged
+        .persist(target)
+        .context("Cannot replace the AppImage")?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+static RESTART: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn restart_after_shutdown() {
+    if let Some(path) = RESTART.get() {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(path)
+            .env_remove("APPIMAGE")
+            .env_remove("APPDIR")
+            .env_remove("ARGV0")
+            .env_remove("LD_LIBRARY_PATH")
+            .exec();
+        eprintln!("Could not restart Brazier: {error}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     #[test]
     fn choose_native_only() {
-        let mut release = json!({"tag_name":"v1.1.0-beta.3","draft":false,"prerelease":false,"assets":[{"name":"Brazier.dmg"},{"name":"SHA512SUMS"}]});
+        let mut release = json!({"tag_name":"v1.1.0-beta.3","draft":false,"prerelease":false,"assets":[{"name":"Brazier.dmg"},{"name":"gpui.json.sig"}]});
         let current = Version::parse("1.0.0-beta.1").unwrap();
         assert!(select(&json!([release]), &current, "Brazier.dmg").is_none());
         release["assets"]
@@ -326,6 +455,60 @@ mod tests {
             .is_none()
         );
         assert!(select(&json!([release]), &current, "Brazier.AppImage").is_none());
-        assert!(digest("bad  Brazier.dmg", "Brazier.dmg").is_err());
+    }
+
+    #[test]
+    fn signature_binds_version_platform_and_hash() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let key = pair.public_key().as_ref();
+        let file = "Brazier-Setup.exe";
+        let version = Version::new(1, 2, 3);
+        let manifest =
+            json!({"frontend":"gpui","version":"1.2.3","sha512":{(file):"ab".repeat(64)}})
+                .to_string();
+        let bytes = manifest.as_bytes();
+        let sig = STANDARD.encode(pair.sign(bytes).as_ref());
+        assert_eq!(
+            verified_digest(key, bytes, &sig, &version, file).unwrap(),
+            vec![0xab; 64]
+        );
+        assert!(verified_digest(key, bytes, &sig, &Version::new(1, 2, 4), file).is_err());
+        assert!(verified_digest(key, bytes, &sig, &version, "Brazier.AppImage").is_err());
+        assert!(
+            verified_digest(
+                key,
+                manifest.replace("ab", "cd").as_bytes(),
+                &sig,
+                &version,
+                file
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_replacement_preserves_running_copy_and_executable_mode() {
+        use std::{
+            io::{Read, Write},
+            os::unix::fs::PermissionsExt,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("My Brazier.AppImage");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut running = std::fs::File::open(&target).unwrap();
+        let mut staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        staged.write_all(b"new").unwrap();
+        replace_image(staged.into_temp_path(), &target).unwrap();
+        let mut data = String::new();
+        running.read_to_string(&mut data).unwrap();
+        assert_eq!(data, "old");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(
+            std::fs::metadata(target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 }

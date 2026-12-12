@@ -86,6 +86,7 @@ struct Desktop {
     preference_scope: String,
     host: String,
     page: Page,
+    loading_page: Option<Page>,
     panel: Value,
     notice: String,
     appearance: Value,
@@ -270,6 +271,7 @@ impl Desktop {
             preference_scope: String::new(),
             host: "This computer".into(),
             page: Page::Chat,
+            loading_page: None,
             panel: Value::Null,
             notice: String::new(),
             confirm_delete: false,
@@ -470,6 +472,12 @@ impl Desktop {
             self.panel = Value::Null;
             return;
         }
+        // Keep the loaded page and its form together until the new panel arrives.
+        if let Job::Work(Command::Visit(page)) = &job
+            && *page != self.page
+        {
+            self.loading_page = Some(page.clone());
+        }
         self.status = match job {
             Job::Connect(_) | Job::Work(Command::Reconnect(_) | Command::Claim(..)) => {
                 "Connecting…"
@@ -505,6 +513,7 @@ impl Desktop {
         .into();
         self.busy = self.jobs.send(job).is_ok();
         if !self.busy {
+            self.loading_page = None;
             self.status = "Session ended. Restart Brazier.".into()
         }
     }
@@ -780,6 +789,7 @@ impl Desktop {
                         .map(std::mem::take)
                         .unwrap_or_default();
                 }
+                self.loading_page = None;
                 self.page = page;
                 self.panel = data;
                 self.notice = notice;
@@ -904,6 +914,7 @@ impl Desktop {
                     );
                     self.naming.insert(self.chat.clone(), task);
                 }
+                self.loading_page = None;
                 self.busy = false;
                 if std::mem::take(&mut self.tools_request)
                     && result.is_err()
@@ -1622,6 +1633,7 @@ impl Desktop {
                             .on_click(cx.listener(|v, _, w, cx| {
                                 v.start(Job::Work(Command::Visit(Page::Tools)));
                                 if v.busy {
+                                    v.loading_page = None;
                                     v.tools_request = true;
                                     v.picker = Some(Picker::Tools);
                                     v.overlay_focus.focus(w, cx);
@@ -1873,7 +1885,7 @@ impl Render for Desktop {
         if let Some(error) = &self.sync_error {
             pane = pane.child(notice(error, cx));
         }
-        if !self.status.is_empty() {
+        if self.loading_page.is_none() && !self.status.is_empty() {
             pane = pane.child(notice(&self.status, cx))
         }
         if !self.notice.is_empty() {
@@ -1917,13 +1929,23 @@ impl Render for Desktop {
                 )),
             )
         }
-        pane = match self.page {
-            Page::Models | Page::Downloads => pane.child(self.models(cx)),
-            Page::Chat => pane.child(self.conversation(window, cx)),
-            Page::Preferences(section) => pane
-                .child(self.workspace(cx))
-                .children(self.settings_footer(section, cx)),
-            _ => pane.child(self.workspace(cx)),
+        pane = if let Some(page) = &self.loading_page {
+            pane.child(
+                column()
+                    .p_6()
+                    .gap_4()
+                    .child(heading(page.label()))
+                    .child(caption(self.status.clone(), cx)),
+            )
+        } else {
+            match self.page {
+                Page::Models | Page::Downloads => pane.child(self.models(cx)),
+                Page::Chat => pane.child(self.conversation(window, cx)),
+                Page::Preferences(section) => pane
+                    .child(self.workspace(cx))
+                    .children(self.settings_footer(section, cx)),
+                _ => pane.child(self.workspace(cx)),
+            }
         };
         column()
             .size_full()
@@ -2023,4 +2045,6 @@ fn main() {
     runtime.block_on(async {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(8), worker).await;
     });
+    #[cfg(target_os = "linux")]
+    updates::restart_after_shutdown();
 }
