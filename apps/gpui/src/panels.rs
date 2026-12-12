@@ -42,7 +42,7 @@ pub struct Fields {
     desktop: Entity<InputState>,
     browser: Entity<InputState>,
     pub(super) agent: Entity<InputState>,
-    generate: Entity<InputState>,
+    generate: Entity<TextareaState>,
     media_params: Vec<(&'static str, Entity<InputState>)>,
     reference: Option<std::path::PathBuf>,
     video: bool,
@@ -56,6 +56,16 @@ impl Fields {
         self.title.update(cx, |s, cx| s.set_value("", w, cx))
     }
     pub fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
+        let generate = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .placeholder("Describe the scene")
+        });
+        cx.subscribe(&generate, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
+        let agent = cx.new(|cx| InputState::new(window, cx).placeholder("Describe a task…"));
+        cx.subscribe(&agent, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         let mut field =
             |label: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(label));
         Self {
@@ -69,7 +79,7 @@ impl Fields {
             schedule: field("Daily task prompt"),
             desktop: field("Task for this computer"),
             browser: field("What should the browser do?"),
-            agent: field("Task for the sandboxed agent"),
+            agent,
             media_params: [
                 "negative_prompt",
                 "width",
@@ -82,12 +92,21 @@ impl Fields {
                 "fps",
             ]
             .into_iter()
-            .map(|name| (name, field(name)))
+            .map(|name| {
+                (
+                    name,
+                    field(match name {
+                        "negative_prompt" => "Negative prompt (optional)",
+                        "seed" => "Random",
+                        _ => "Model default",
+                    }),
+                )
+            })
             .collect(),
             video: false,
             reference: None,
             memory_search: field("Search memories"),
-            generate: field("Describe the scene"),
+            generate,
             search: field("Search Hugging Face for GGUF models"),
             memory: field("A fact to remember"),
             title: field("Conversation title"),
@@ -133,7 +152,7 @@ fn form(
     let input = field.clone();
     row()
         .gap_2()
-        .child(div().flex_1().child(Input::new(field)))
+        .child(div().flex_1().min_w_0().child(Input::new(field)))
         .child(
             control(label, label, true, cx).on_click(cx.listener(move |view, _, _, cx| {
                 let value = input.read(cx).value().trim().to_owned();
@@ -146,34 +165,97 @@ fn form(
 }
 
 impl Desktop {
-    pub fn navigation(&self, cx: &Context<Self>) -> impl IntoElement {
-        let mut nav = column().gap_1();
-        for (i, pair) in [
-            [Page::Chat, Page::Agents],
-            [Page::Generate, Page::Zots],
-            [Page::Voice, Page::Computer],
-            [Page::Knowledge, Page::Tools],
-            [Page::Memories, Page::Runtimes],
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut line = row().gap_1();
-            for (j, p) in pair.into_iter().enumerate() {
-                line = line.child(
-                    div()
-                        .flex_1()
-                        .child(task(("nav", 2 * i + j), p.label(), A::Visit(p), cx).w_full()),
-                );
-            }
-            nav = nav.child(line);
+    pub fn workspace_history(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let (title, items) = match &self.page {
+            Page::Agents | Page::Agent(_) => ("Agent Sessions", self.agent_sessions.as_slice()),
+            Page::Generate => ("Generation History", entries(&self.panel["data"])),
+            Page::Zots => ("Zots", entries(&self.panel["agents"])),
+            _ => ("Computer Sessions", entries(&self.panel["sessions"])),
+        };
+        let mut list = column()
+            .id(title)
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .px(px(6.))
+            .gap(px(3.))
+            .child(
+                row()
+                    .pl_2()
+                    .justify_between()
+                    .h(px(24.))
+                    .child(caption(title, cx))
+                    .when(matches!(self.page, Page::Agent(_)), |d| {
+                        d.child(
+                            icon_button("add-agent", Glyph::SquarePen, "New Agent Session")
+                                .ghost()
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.start(Job::Work(A::Visit(Page::Agents)));
+                                    cx.notify()
+                                })),
+                        )
+                    }),
+            );
+        for (i, item) in items.iter().enumerate() {
+            let id = text(&item["id"]);
+            let label = match self.page {
+                Page::Generate => text(&item["metadata"]["prompt"]),
+                Page::Zots => text(&item["name"]),
+                _ => text(&item["title"]),
+            };
+            let action = match self.page {
+                Page::Agents | Page::Agent(_) => A::Visit(Page::Agent(id.clone())),
+                Page::Computer => A::Visit(Page::Steps(id.clone())),
+                Page::Generate => A::Preview(item["blob"].clone()),
+                _ => {
+                    list = list.child(
+                        row()
+                            .px_2()
+                            .gap_2()
+                            .h(px(32.))
+                            .child(
+                                Icon::new(Glyph::Sparkles)
+                                    .small()
+                                    .text_color(cx.theme().primary),
+                            )
+                            .child(div().truncate().child(label)),
+                    );
+                    continue;
+                }
+            };
+            let detail = if self.paused_queues.contains(&id) {
+                "Queue paused".into()
+            } else if let Some(q) = self.followups.get(&id).filter(|q| !q.is_empty()) {
+                format!("{} queued", q.len())
+            } else {
+                text(&item["last_run_status"])
+            };
+            let active = self.page == Page::Agent(id);
+            list = list.child(
+                Button::new(("history-item", i))
+                    .ghost()
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(if detail.is_empty() { 30. } else { 43. }))
+                    .when(active, |b| {
+                        b.bg(cx.theme().accent).text_color(cx.theme().primary)
+                    })
+                    .tooltip(label.clone())
+                    .accessibility_label(label.clone())
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_size(px(13.)).truncate().child(label))
+                            .when(!detail.is_empty(), |d| d.child(caption(detail, cx))),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.start(Job::Work(action.clone()));
+                        cx.notify()
+                    })),
+            );
         }
-        nav.child(task(
-            "models",
-            "Models & downloads",
-            A::Visit(Page::Models),
-            cx,
-        ))
+        list
     }
 
     pub fn transfer(&self, i: usize, job: &Value, cx: &Context<Self>) -> Div {
@@ -203,7 +285,7 @@ impl Desktop {
         line
     }
 
-    fn pick_file(&mut self, import: bool, cx: &mut Context<Self>) {
+    pub fn pick_file(&mut self, import: bool, cx: &mut Context<Self>) {
         let context = self.chat_revision;
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -233,19 +315,7 @@ impl Desktop {
     }
 
     pub fn composer_tools(&self, cx: &Context<Self>) -> Div {
-        let mut bar =
-            row()
-                .gap_1()
-                .flex_wrap()
-                .child(
-                    control("file", "Attach files", false, cx).on_click(cx.listener(
-                        |v, _, _, cx| {
-                            if !v.busy {
-                                v.pick_file(false, cx)
-                            }
-                        },
-                    )),
-                );
+        let mut bar = row().gap_1().flex_wrap();
         for (i, path) in self.options.files.iter().enumerate() {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             if mime_guess::from_path(path)
@@ -298,41 +368,33 @@ impl Desktop {
                 ),
             );
         }
-        if self.options.private {
-            return bar;
-        }
-        bar.child(task(
-            "tools",
-            format!("Tools · {}", self.options.tools.len()),
-            A::Visit(Page::Tools),
-            cx,
-        ))
-        .child(
-            control("recall", "Recall memory", self.options.memory, cx).on_click(cx.listener(
-                |view, _, _, cx| {
-                    view.options.memory = !view.options.memory;
-                    cx.notify()
-                },
-            )),
-        )
-        .child(task(
-            "settings",
-            "Chat settings",
-            A::Visit(Page::Settings),
-            cx,
-        ))
+        bar
     }
 
     pub fn workspace(&self, cx: &Context<Self>) -> impl IntoElement {
-        let body = column()
+        let scroll = column()
             .id(self.page.label())
             .overflow_y_scroll()
             .flex_1()
             .min_h_0()
+            .items_center();
+        if self.page == Page::Agents {
+            return scroll.child(self.new_agent(cx));
+        }
+        let generate = self.page == Page::Generate;
+        let outer = column()
+            .w_full()
+            .max_w(px(if generate { 828. } else { 752. }))
             .p_6()
-            .gap_3();
-
-        match &self.page {
+            .gap_4()
+            .flex_shrink_0();
+        let body = if matches!(self.page, Page::Generate | Page::Zots | Page::Voice) {
+            column().gap_4().flex_shrink_0()
+        } else {
+            section_card(cx)
+        }
+        .id("form");
+        let panel = match &self.page {
             Page::Recommendations => self.recommendations_panel(body, cx),
             Page::Updates => self.updates_panel(body, cx),
             Page::Voice => self.voice_panel(body, cx),
@@ -353,8 +415,27 @@ impl Desktop {
             Page::Runtimes => self.runtimes_panel(body, cx),
             Page::Discover | Page::Files(_) => self.discover_panel(body, cx),
             Page::Settings => self.settings_panel(body, cx),
-            Page::Chat | Page::Models => body,
-        }
+            Page::Chat | Page::Models | Page::Downloads => body,
+        };
+        scroll.child(
+            outer
+                .when(!generate, |d| {
+                    d.child(
+                        row()
+                            .justify_between()
+                            .child(page_title(self.page.label()))
+                            .child(
+                                icon_button("refresh", Glyph::RefreshCw, "Refresh")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.start(Job::Work(A::Visit(v.page.clone())));
+                                        cx.notify()
+                                    })),
+                            ),
+                    )
+                })
+                .child(panel),
+        )
     }
     fn host_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let local = control("local", "Use this computer", false, cx).on_click(cx.listener(
@@ -375,7 +456,7 @@ impl Desktop {
             }));
         body = body
             .child(heading("Inference host"))
-            .child(format!("Current · {}", self.host))
+            .child(format!("Current · {}", self.host_name()))
             .child(local);
         if self.host == "This computer" {
             body = body.child(task(
@@ -556,12 +637,45 @@ impl Desktop {
         body
     }
     fn voice_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
-        body = body.child(heading("PersonaPlex")).child(format!(
-            "Microphone audio goes to {} while connected. Use headphones to prevent feedback.",
-            self.host
-        ));
+        let icon = if self.voice_live {
+            Glyph::AudioLines
+        } else {
+            Glyph::Mic
+        };
+        let tile = card(cx, 10.)
+            .size(px(40.))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .bg(cx.theme().accent)
+            .border_color(cx.theme().primary.opacity(0.3))
+            .child(Icon::new(icon).text_color(cx.theme().primary));
+        let message = format!(
+            "Microphone audio goes to {} while connected. Use headphones to avoid feedback.",
+            self.host_name()
+        );
+        let mut status = row().gap_3().child(tile).child(
+            column()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("PersonaPlex"))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().secondary_foreground)
+                        .child(message),
+                ),
+        );
+        let mut config = section_card(cx).child(
+            row()
+                .gap_2()
+                .child(Icon::new(Glyph::SlidersHorizontal).small())
+                .child("Session configuration"),
+        );
         if self.voice_live {
-            body = body.child(
+            status = status.child(
                 row()
                     .gap_2()
                     .child(
@@ -592,10 +706,10 @@ impl Desktop {
                     ),
             );
         } else if self.panel["features"]["voice_enabled"] != true {
-            body = body.child("This host needs a voice-enabled daemon.");
+            config = config.child("This host needs a voice-enabled daemon.");
         } else {
             if self.panel["features"]["audio_interfaces"]["realtime_voice"]["available"] != true {
-                body=body.child("Voice is not ready. Install a PersonaPlex runtime and choose a voice model on the host.");
+                config=config.child("Voice is not ready. Install a PersonaPlex runtime and choose a voice model on the host.");
             }
             for (i, m) in self
                 .models
@@ -609,7 +723,7 @@ impl Desktop {
                 .enumerate()
             {
                 let id = text(&m["id"]);
-                body = body.child(
+                config = config.child(
                     control(("voice-model", i), id.clone(), self.voice_model == id, cx).on_click(
                         cx.listener(move |v, _, _, cx| {
                             v.voice_model = id.clone();
@@ -618,22 +732,25 @@ impl Desktop {
                     ),
                 );
             }
-            body = body
+            config = config
                 .child(Input::new(&self.fields.persona))
-                .child(Input::new(&self.fields.speaker))
-                .child(
-                    control("call", "Start voice call", true, cx).on_click(cx.listener(
-                        |v, _, _, cx| {
-                            v.start(Job::Work(A::Live(
-                                v.voice_model.clone(),
-                                v.fields.persona.read(cx).value().trim().into(),
-                                v.fields.speaker.read(cx).value().trim().into(),
-                            )));
-                            cx.notify()
-                        },
-                    )),
-                );
+                .child(Input::new(&self.fields.speaker));
+            status = status.child(
+                control("call", "Start Voice", true, cx)
+                    .self_center()
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.start(Job::Work(A::Live(
+                            v.voice_model.clone(),
+                            v.fields.persona.read(cx).value().trim().into(),
+                            v.fields.speaker.read(cx).value().trim().into(),
+                        )));
+                        cx.notify()
+                    })),
+            );
         }
+        body = body
+            .child(section_card(cx).child(status))
+            .when(!self.voice_live, |d| d.child(config));
         if !self.voice_text.is_empty() {
             body = body
                 .child(heading("Model transcript"))
@@ -750,7 +867,7 @@ impl Desktop {
             body = body.child(
                 row()
                     .gap_2()
-                    .child(div().flex_1().child(text(&archive["title"])))
+                    .child(div().flex_1().min_w_0().child(text(&archive["title"])))
                     .when(archive["installed"].is_null(), |d| {
                         d.child(task(
                             ("install", i),
@@ -920,99 +1037,218 @@ impl Desktop {
                     }
                 }
             }
-        } else {
-            body = body.child(heading("New agent session"));
-            let settings = &self.fields.agent_settings;
-            for (i, label, enabled) in [
-                (0, "Powerful runtime", settings.powerful),
-                (
-                    1,
-                    "Ask before actions instead of sandbox only",
-                    settings.ask,
-                ),
-                (2, "Use a separate Git worktree", settings.worktree),
-            ] {
-                body = body.child(
-                    control(("agent-setting", i as usize), label, enabled, cx).on_click(
-                        cx.listener(move |v, _, _, cx| {
-                            let s = &mut v.fields.agent_settings;
-                            let flag = match i {
-                                0 => &mut s.powerful,
-                                1 => &mut s.ask,
-                                _ => &mut s.worktree,
-                            };
-                            *flag = !*flag;
-                            cx.notify()
-                        }),
-                    ),
-                );
-            }
-            body = body
-                .child(format!("Model · {}   /   {}", self.model, self.host))
-                .child(Input::new(&self.fields.folder))
-                .child(task(
-                    "dictate-task",
-                    "Dictate task",
-                    A::Dictate(TranscriptTarget::Agent),
-                    cx,
-                ))
-                .child(form(
-                    &self.fields.agent,
-                    "Run task",
-                    |view, p, cx| {
-                        A::CreateAgent(
-                            view.model.clone(),
-                            p,
-                            view.fields.folder.read(cx).value().trim().to_owned(),
-                            view.fields.agent_settings.clone(),
-                        )
-                    },
-                    cx,
-                ))
-                .child(heading("Recent sessions"));
-            for (i, item) in rows.iter().enumerate() {
-                body = body.child(task(
-                    ("session", i),
-                    format!(
-                        "{}   ·   {}",
-                        text(&item["title"]),
-                        if self.paused_queues.contains(&text(&item["id"])) {
-                            "Queue paused".into()
-                        } else if let Some(q) = self
-                            .followups
-                            .get(&text(&item["id"]))
-                            .filter(|q| !q.is_empty())
-                        {
-                            format!("{} queued", q.len())
-                        } else {
-                            text(&item["last_run_status"])
-                        }
-                    ),
-                    A::Visit(Page::Agent(text(&item["id"]))),
-                    cx,
-                ));
-            }
-        };
+        }
         body
     }
+
+    fn new_agent(&self, cx: &Context<Self>) -> Div {
+        let settings = &self.fields.agent_settings;
+        let mode = control(
+            "runtime",
+            if settings.powerful {
+                "Powerful"
+            } else {
+                "Default"
+            },
+            false,
+            cx,
+        )
+        .tooltip("Toggle powerful runtime")
+        .toggled(settings.powerful)
+        .on_click(cx.listener(|v, _, _, cx| {
+            let s = &mut v.fields.agent_settings;
+            s.powerful = !s.powerful;
+            cx.notify()
+        }));
+        let permissions = control(
+            "permissions",
+            if settings.ask {
+                "Ask before actions"
+            } else {
+                "Sandbox only"
+            },
+            false,
+            cx,
+        )
+        .tooltip("Toggle permission mode")
+        .toggled(settings.ask)
+        .on_click(cx.listener(|v, _, _, cx| {
+            let s = &mut v.fields.agent_settings;
+            s.ask = !s.ask;
+            cx.notify()
+        }));
+        let tree = control("worktree", "Git worktree", settings.worktree, cx)
+            .toggled(settings.worktree)
+            .tooltip("Use a separate Git worktree")
+            .on_click(cx.listener(|v, _, _, cx| {
+                let s = &mut v.fields.agent_settings;
+                s.worktree = !s.worktree;
+                cx.notify()
+            }));
+        let settings = column()
+            .gap_2()
+            .p(px(14.))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .flex_shrink_0()
+            .child(
+                row().gap_2().child(Icon::new(Glyph::Cpu).small()).child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("New Agent Session"),
+                ),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child("Model")
+                    .child(div().flex_1().min_w_0().child(self.model_button(cx)))
+                    .child("Mode")
+                    .child(mode),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.fields.folder).small()),
+                    )
+                    .child(tree),
+            )
+            .child(row().gap_2().child("Permissions").child(permissions));
+        let disabled = self.busy
+            || self.model.is_empty()
+            || self.fields.agent.read(cx).value().trim().is_empty();
+        let run = control("run-agent", "Run", true, cx)
+            .icon(Glyph::ArrowUp)
+            .disabled(disabled)
+            .when(disabled, |b| {
+                b.bg(cx.theme().muted)
+                    .text_color(cx.theme().muted_foreground)
+            })
+            .on_click(cx.listener(|v, _, _, cx| {
+                let task = v.fields.agent.read(cx).value().trim().to_owned();
+                if !task.is_empty() && !v.model.is_empty() {
+                    v.start(Job::Work(A::CreateAgent(
+                        v.model.clone(),
+                        task,
+                        v.fields.folder.read(cx).value().trim().to_owned(),
+                        v.fields.agent_settings.clone(),
+                    )));
+                    cx.notify()
+                }
+            }));
+        column()
+            .w_full()
+            .h_full()
+            .child(settings)
+            .child(
+                column()
+                    .flex_1()
+                    .min_h(px(128.))
+                    .gap_2()
+                    .items_center()
+                    .justify_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(Icon::new(Glyph::Sparkles).with_size(px(36.)))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("What should the agent work on?"),
+                    )
+                    .child(div().text_center().max_w(px(380.)).child(format!(
+                        "Choose a model and enter a task. The agent runs on {}.",
+                        self.host_name()
+                    ))),
+            )
+            .child(
+                row().justify_center().p_4().child(
+                    card(cx, 14.)
+                        .border_color(cx.theme().input)
+                        .p(px(14.))
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .w_full()
+                        .max_w(px(820.))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.fields.agent)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
+                        )
+                        .child(
+                            icon_button("dictate-task", Glyph::Mic, "Dictate task").on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.start(Job::Work(A::Dictate(TranscriptTarget::Agent)));
+                                    cx.notify()
+                                }),
+                            ),
+                        )
+                        .child(run),
+                ),
+            )
+    }
+
     fn generate_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let rows = entries(&self.panel["data"]);
         let kind = if self.fields.video { "video" } else { "image" };
-        let mut modes = row();
+        let mut modes = group(cx);
         for m in ["image", "video"] {
-            modes = modes.child(control(m, m, m == kind, cx).on_click(cx.listener(
-                move |v, _, _, cx| {
+            modes = modes.child(
+                segment(
+                    m,
+                    if m == "image" { "Image" } else { "Video" },
+                    m == kind,
+                    cx,
+                )
+                .icon(if m == "image" {
+                    Glyph::Image
+                } else {
+                    Glyph::Video
+                })
+                .on_click(cx.listener(move |v, _, _, cx| {
                     if !v.busy && v.fields.video != (m == "video") {
                         v.fields.video = m == "video";
                         v.media_model.clear();
                         cx.notify()
                     }
-                },
-            )));
+                })),
+            );
         }
-        body = body
-            .child(modes)
-            .child("Use the daemon default or choose a model.");
+        let header = row()
+            .justify_between()
+            .gap_2()
+            .child(
+                column()
+                    .min_w_0()
+                    .flex_1()
+                    .child(page_title("Generate"))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("Create images and videos on {}.", self.host_name())),
+                    ),
+            )
+            .child(modes);
+        let mut model_row = row().gap_2().flex_wrap().child("Model").child(
+            control(
+                "default-media",
+                "Host default",
+                self.media_model.is_empty(),
+                cx,
+            )
+            .on_click(cx.listener(|v, _, _, cx| {
+                v.media_model.clear();
+                cx.notify()
+            })),
+        );
         for (i, m) in self
             .models
             .iter()
@@ -1020,46 +1256,72 @@ impl Desktop {
             .enumerate()
         {
             let id = text(&m["id"]);
-            body = body.child(
-                control(("gen", i), id.clone(), self.media_model == id, cx).on_click(cx.listener(
-                    move |v, _, _, cx| {
+            model_row = model_row.child(
+                control(("gen", i), model_name(&id), self.media_model == id, cx)
+                    .tooltip(id.clone())
+                    .on_click(cx.listener(move |v, _, _, cx| {
                         v.media_model = if v.media_model == id {
                             String::new()
                         } else {
                             id.clone()
                         };
                         cx.notify()
-                    },
-                )),
+                    })),
             )
         }
-        body = body.child(Input::new(&self.fields.generate));
-        let mut line = row().gap_2().flex_wrap();
-        for (name, input) in &self.fields.media_params {
-            if kind == "image" && matches!(*name, "fps" | "video_frames") {
-                continue;
-            }
-            line = line.child(
-                div()
-                    .w(px(if *name == "negative_prompt" {
-                        240.
-                    } else {
-                        130.
-                    }))
-                    .child(*name)
-                    .child(Input::new(input)),
+        let mut form = section_card(cx)
+            .child(model_row)
+            .child(caption("PROMPT", cx))
+            .child(
+                Textarea::new(&self.fields.generate)
+                    .h(px(92.))
+                    .bg(cx.theme().background),
             );
+        let mut line = row().gap_2();
+        let mut count = 0;
+        for (name, input) in &self.fields.media_params {
+            let title = match *name {
+                "negative_prompt" => {
+                    form = form.child(Input::new(input).small());
+                    continue;
+                }
+                "width" => "Width",
+                "height" => "Height",
+                "steps" => "Steps",
+                "cfg_scale" => "CFG scale",
+                "guidance" => "Guidance",
+                "seed" => "Seed",
+                "video_frames" if self.fields.video => "Frames",
+                "fps" if self.fields.video => "FPS",
+                _ => continue,
+            };
+            line = line.child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(caption(title, cx))
+                    .child(Input::new(input).small().aria_label(title)),
+            );
+            count += 1;
+            if count == 3 {
+                form = form.child(line);
+                line = row().gap_2();
+                count = 0;
+            }
         }
-        body = body.child(line);
+        if count > 0 {
+            form = form.child(line);
+        }
         if let Some(path) = self.fields.reference.as_ref() {
-            body = body.child(
+            form = form.child(
                 img(path.clone())
                     .h(px(96.))
                     .w(px(144.))
                     .object_fit(ObjectFit::Contain),
             );
         }
-        body = body.child(
+        let actions = row().gap_2().flex_wrap().child(
             control(
                 "init-image",
                 if self.fields.reference.is_some() {
@@ -1098,60 +1360,82 @@ impl Desktop {
                 .detach()
             })),
         );
-        body = body
-            .child(
-                control("generate", format!("Generate {kind}"), true, cx).on_click(cx.listener(
-                    move |v, _, _, cx| {
-                        let prompt = v.fields.generate.read(cx).value().trim().to_string();
-                        if prompt.is_empty() {
-                            return;
-                        }
-                        if !v.media_model.is_empty()
-                            && !v
-                                .models
-                                .iter()
-                                .any(|m| m["id"] == v.media_model && supports_media(m, kind))
-                        {
-                            v.status = "Select a compatible model".into();
-                            cx.notify();
-                            return;
-                        }
-                        let mut body = serde_json::json!({"prompt":prompt});
-                        for (name, input) in &v.fields.media_params {
-                            if kind == "image" && matches!(*name, "fps" | "video_frames") {
-                                continue;
-                            }
-                            let value = input.read(cx).value();
-                            let raw = value.trim();
-                            if raw.is_empty() {
-                                continue;
-                            }
-                            if *name == "negative_prompt" {
-                                body[*name] = Value::String(raw.to_owned())
-                            } else if let Ok(n) = raw.parse::<serde_json::Number>() {
-                                body[*name] = Value::Number(n)
-                            } else {
-                                v.status = format!("Enter a number for {name}");
-                                cx.notify();
-                                return;
-                            }
-                        }
-                        v.start(Job::Work(A::Generate(
-                            kind.into(),
-                            v.media_model.clone(),
-                            body,
-                            v.fields.reference.clone(),
-                        )));
-                        cx.notify()
-                    },
-                )),
+        let disabled = self.busy || self.fields.generate.read(cx).value().trim().is_empty();
+        let actions = actions.child(
+            control(
+                "generate",
+                if self.fields.video {
+                    "Generate Video"
+                } else {
+                    "Generate Image"
+                },
+                true,
+                cx,
             )
-            .child(heading("History"));
+            .icon(Glyph::Sparkles)
+            .disabled(disabled)
+            .when(disabled, |b| {
+                b.bg(cx.theme().muted)
+                    .text_color(cx.theme().muted_foreground)
+            })
+            .on_click(cx.listener(move |v, _, _, cx| {
+                let prompt = v.fields.generate.read(cx).value().trim().to_string();
+                if prompt.is_empty() {
+                    return;
+                }
+                if !v.media_model.is_empty()
+                    && !v
+                        .models
+                        .iter()
+                        .any(|m| m["id"] == v.media_model && supports_media(m, kind))
+                {
+                    v.status = "Select a compatible model".into();
+                    cx.notify();
+                    return;
+                }
+                let mut body = serde_json::json!({"prompt":prompt});
+                for (name, input) in &v.fields.media_params {
+                    if kind == "image" && matches!(*name, "fps" | "video_frames") {
+                        continue;
+                    }
+                    let value = input.read(cx).value();
+                    let raw = value.trim();
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    if *name == "negative_prompt" {
+                        body[*name] = Value::String(raw.to_owned())
+                    } else if let Ok(n) = raw.parse::<serde_json::Number>() {
+                        body[*name] = Value::Number(n)
+                    } else {
+                        v.status = format!("Enter a number for {name}");
+                        cx.notify();
+                        return;
+                    }
+                }
+                v.start(Job::Work(A::Generate(
+                    kind.into(),
+                    v.media_model.clone(),
+                    body,
+                    v.fields.reference.clone(),
+                )));
+                cx.notify()
+            })),
+        );
+        body = body
+            .child(header)
+            .child(form.child(actions))
+            .when(!rows.is_empty(), |d| d.child(heading("History")));
         for (i, item) in rows.iter().enumerate() {
             body = body.child(
                 row()
                     .gap_2()
-                    .child(div().flex_1().child(text(&item["metadata"]["prompt"])))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(text(&item["metadata"]["prompt"])),
+                    )
                     .when(
                         matches!(
                             item["blob"]["mime_type"].as_str(),
@@ -1204,21 +1488,34 @@ impl Desktop {
     fn zots_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;
         let paused = data["settings"]["paused"] == true;
-        body = body.child(heading("Automations")).child(task(
-            "pause",
-            if paused {
-                "Resume scheduler"
-            } else {
-                "Pause scheduler"
-            },
-            A::Schedule(paused),
-            cx,
-        ));
-        body = body
-            .child(format!(
-                "Model · {}. New daily tasks start disabled, without tools.",
-                self.model
-            ))
+        let options = section_card(cx)
+            .child(
+                row()
+                    .justify_between()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Automations"))
+                    .child(task(
+                        "pause",
+                        if paused {
+                            "Resume scheduler"
+                        } else {
+                            "Pause scheduler"
+                        },
+                        A::Schedule(paused),
+                        cx,
+                    )),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child("Model")
+                    .child(div().flex_1().min_w_0().child(self.model_button(cx))),
+            )
+            .child(
+                div()
+                    .text_color(cx.theme().secondary_foreground)
+                    .text_size(px(12.))
+                    .child("New daily tasks start disabled, without tools."),
+            )
             .child(form(
                 &self.fields.zot,
                 "Create Zot",
@@ -1231,22 +1528,58 @@ impl Desktop {
                 |v, p, _| A::NewTask(p, v.model.clone()),
                 cx,
             ));
+        body = body.child(options);
         for (key, title) in [
             ("agents", "Zots"),
             ("goals", "Goals"),
             ("jobs", "Scheduled jobs"),
         ] {
-            body = body.child(heading(title));
+            let mut section =
+                section_card(cx).child(div().font_weight(FontWeight::SEMIBOLD).child(title));
+            if entries(&data[key]).is_empty() {
+                section = section.child(caption(format!("No {}", title.to_lowercase()), cx));
+            }
             for (i, item) in entries(&data[key]).iter().enumerate() {
-                body = body.child(format!(
-                    "{}    {} {}",
-                    item["name"]
-                        .as_str()
-                        .or(item["title"].as_str())
-                        .unwrap_or_default(),
-                    text(&item["status"]),
-                    text(&item["progress_summary"])
-                ));
+                let title = item["name"]
+                    .as_str()
+                    .or(item["title"].as_str())
+                    .unwrap_or_default();
+                let status = text(&item["status"]);
+                let summary = text(&item["progress_summary"]);
+                let mut detail = column()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(title.to_owned()),
+                            )
+                            .when(!status.is_empty(), |d| {
+                                d.child(
+                                    caption(status, cx)
+                                        .rounded(px(4.))
+                                        .bg(cx.theme().accent)
+                                        .text_color(cx.theme().primary)
+                                        .px_2()
+                                        .py(px(2.)),
+                                )
+                            }),
+                    )
+                    .when(!summary.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_color(cx.theme().secondary_foreground)
+                                .text_size(px(12.))
+                                .child(summary),
+                        )
+                    });
                 if key == "jobs" || key == "goals" {
                     let mut actions = row().child(task(
                         (key, i),
@@ -1263,9 +1596,11 @@ impl Desktop {
                             cx,
                         ))
                     }
-                    body = body.child(actions);
+                    detail = detail.child(actions.gap_2());
                 }
+                section = section.child(detail);
             }
+            body = body.child(section);
         }
         body
     }
@@ -1321,7 +1656,16 @@ impl Desktop {
         let help = "Each suggestion sends a screenshot to the selected vision model. Review one step at a time.";
         body = body
             .child(heading("Supervised browser"))
-            .child(format!("Vision model · {} on {}", self.model, self.host))
+            .child(
+                row()
+                    .gap_2()
+                    .child("Vision model")
+                    .child(div().flex_1().min_w_0().child(self.model_button(cx))),
+            )
+            .child(caption(
+                format!("Execution host · {}", self.host_name()),
+                cx,
+            ))
             .child(help)
             .child(start_browser);
         let permissions = &data["permissions"];
@@ -1465,11 +1809,31 @@ impl Desktop {
         }
         body
     }
-    fn tools_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+    pub fn tools_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let rows = entries(&self.panel["data"]);
         body = body
-            .child("Enabled tools are available to the model for subsequent chat turns.")
-            .child(task("done", "Back to chat", A::Visit(Page::Chat), cx));
+            .child(
+                control("recall", "Recall memory", self.options.memory, cx)
+                    .toggled(self.options.memory)
+                    .icon(if self.options.memory {
+                        Glyph::CircleCheck
+                    } else {
+                        Glyph::Circle
+                    })
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.options.memory = !v.options.memory;
+                        cx.notify()
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().secondary_foreground)
+                    .child("Enabled tools are available to the model for subsequent chat turns."),
+            )
+            .when(self.picker.is_none(), |d| {
+                d.child(task("done", "Back to chat", A::Visit(Page::Chat), cx))
+            });
         for (i, t) in rows.iter().enumerate() {
             let name = text(&t["name"]);
             let enabled = self.options.tools.contains(&name);
@@ -1483,20 +1847,33 @@ impl Desktop {
                 }
             );
             body = body.child(
-                row()
-                    .gap_3()
+                column()
+                    .pt_2()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
                     .child(
-                        control(("tool", i), label, enabled, cx).on_click(cx.listener(
-                            move |v, _, _, cx| {
+                        control(("tool", i), label, enabled, cx)
+                            .toggled(enabled)
+                            .icon(if enabled {
+                                Glyph::CircleCheck
+                            } else {
+                                Glyph::Circle
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
                                 if !v.options.tools.remove(&name) {
                                     v.options.tools.insert(name.clone());
                                 }
                                 v.remember();
                                 cx.notify()
-                            },
-                        )),
+                            })),
                     )
-                    .child(div().flex_1().child(text(&t["description"]))),
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().secondary_foreground)
+                            .child(text(&t["description"])),
+                    ),
             );
         }
         body
@@ -1606,7 +1983,7 @@ impl Desktop {
             body = body.child(
                 row()
                     .gap_2()
-                    .child(div().flex_1().child(text(&m["text"])))
+                    .child(div().flex_1().min_w_0().child(text(&m["text"])))
                     .child(edit)
                     .child(delete)
                     .child(task(
@@ -1724,7 +2101,7 @@ impl Desktop {
         }
         body
     }
-    fn settings_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+    pub fn settings_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         body = body.child(task(
             "updates",
             "Check for GPUI updates",
@@ -1821,7 +2198,9 @@ impl Desktop {
                 )
             };
         }
-        body = body.child(task("done", "Back to chat", A::Visit(Page::Chat), cx));
+        body = body.when(self.picker.is_none(), |d| {
+            d.child(task("done", "Back to chat", A::Visit(Page::Chat), cx))
+        });
         body
     }
 }

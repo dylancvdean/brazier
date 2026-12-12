@@ -18,6 +18,7 @@ pub enum Page {
     #[default]
     Chat,
     Models,
+    Downloads,
     Build,
     Profile(String),
     Host,
@@ -51,7 +52,8 @@ impl Page {
             Self::Archives(_) => "Knowledge library",
             Self::Build => "Build from source",
             Self::Profile(_) => "Model settings",
-            Self::Models => "Models & downloads",
+            Self::Models => "Model Library",
+            Self::Downloads => "Downloads",
             Self::Agents => "Agent",
             Self::Agent(_) => "Agent session",
             Self::Generate => "Generate",
@@ -354,7 +356,7 @@ pub async fn execute(
             )
             .await?;
             notice = "Build queued".into();
-            Page::Models
+            Page::Downloads
         }
         CancelBuild(id) => {
             post(
@@ -363,12 +365,12 @@ pub async fn execute(
                 json!({"job_id":id}),
             )
             .await?;
-            Page::Models
+            Page::Downloads
         }
         Update(_) => anyhow::bail!("Updates are client-side"),
         Bundle(id) => {
             post(api, "/api/v1/models/sdcpp/install/queue", json!({"id":id})).await?;
-            Page::Models
+            Page::Downloads
         }
         Snapshot(kind, repo) => {
             ensure!(
@@ -381,7 +383,7 @@ pub async fn execute(
                 json!({"repo_id":repo,"revision":"main"}),
             )
             .await?;
-            Page::Models
+            Page::Downloads
         }
         Recommended(category, entry) => {
             post(
@@ -390,7 +392,7 @@ pub async fn execute(
                 setup(category, &entry)?,
             )
             .await?;
-            Page::Models
+            Page::Downloads
         }
         Visit(p) => p,
         Dictate(target) => {
@@ -620,7 +622,7 @@ pub async fn execute(
                 json!({"repo_id":repo,"filename":file,"revision":"main","engine":"llama.cpp"}),
             )
             .await?;
-            Page::Models
+            Page::Downloads
         }
         Transfer(id, op) => {
             ensure!(
@@ -633,7 +635,7 @@ pub async fn execute(
                 json!({"job_id":id}),
             )
             .await?;
-            Page::Models
+            Page::Downloads
         }
         Load(id) => {
             post(
@@ -821,7 +823,7 @@ pub async fn execute(
         }
     };
     let data = visit(api, &page).await?;
-    if matches!(page, Page::Chat | Page::Models) {
+    if matches!(page, Page::Chat | Page::Models | Page::Downloads) {
         crate::session::refresh(api, events).await?;
     }
     events.unbounded_send(Event::Panel(page, data, notice))?;

@@ -13,7 +13,8 @@ const { version } = JSON.parse(readFileSync(root, 'utf8'))
 parseReleaseVersion(version)
 const plist = join(app, 'Contents/Info.plist')
 const field = key => execFileSync('plutil', ['-extract', key, 'raw', plist], { encoding: 'utf8' }).trim()
-if (basename(app) !== 'Brazier.app' || field('CFBundleIdentifier') !== 'com.brazier.desktop' ||
+if (basename(app) !== 'Brazier.app' || field('CFBundleName') !== 'Brazier' ||
+    field('CFBundleDisplayName') !== 'Brazier' || field('CFBundleIdentifier') !== 'com.brazier.desktop' ||
     field('CFBundleShortVersionString') !== version.split('-')[0]) {
   throw new Error('Expected the GPUI release app for this version')
 }

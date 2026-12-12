@@ -1,0 +1,295 @@
+//! Shared workspace chrome, matching BrazierMac/App/Theme.swift.
+use super::*;
+use gpui_kit::component::Sizable;
+
+pub fn sync(window: &mut Window, cx: &mut App) {
+    Theme::sync_system_appearance(Some(window), cx);
+    Theme::update(cx, |theme| {
+        let dark = theme.is_dark();
+        let color = |night, day| rgb(if dark { night } else { day }).into();
+        theme.background = color(0x000000, 0xffffff);
+        theme.sidebar = color(0x060606, 0xf6f6f7);
+        theme.group_box = color(0x0b0b0c, 0xfafafb);
+        theme.muted = color(0x131315, 0xededf0);
+        theme.secondary = color(0x19191c, 0xe6e6e9);
+        theme.border = color(0x1e1e20, 0xdfdfe3);
+        theme.input = color(0x2a2a2e, 0xccccd2);
+        theme.foreground = color(0xededef, 0x17171a);
+        theme.secondary_foreground = color(0xc8c8cd, 0x36363c);
+        theme.muted_foreground = color(0x7c7c82, 0x68686e);
+        theme.primary = color(0xff8a3d, 0xb44300);
+        theme.primary_foreground = color(0x1a0e04, 0xffffff);
+        theme.primary_hover = color(0xff9b58, 0xa13b00);
+        theme.primary_active = color(0xea792e, 0x8d3000);
+        theme.accent = color(0x2a1608, 0xffeadc);
+        theme.accent_foreground = theme.primary;
+        theme.ring = theme.primary.opacity(0.5);
+        theme.caret = theme.primary;
+        theme.button = theme.group_box;
+        theme.button_hover = theme.muted;
+        theme.button_active = theme.secondary;
+        theme.button_foreground = theme.secondary_foreground;
+        theme.button_primary = theme.primary;
+        theme.button_primary_hover = theme.primary_hover;
+        theme.button_primary_active = theme.primary_active;
+        theme.button_primary_foreground = theme.primary_foreground;
+        theme.radius = px(7.);
+        theme.shadow = false;
+    });
+}
+
+pub fn card(cx: &App, radius: f32) -> Div {
+    div()
+        .rounded(px(radius))
+        .bg(cx.theme().group_box)
+        .border_1()
+        .border_color(cx.theme().border)
+}
+
+pub fn group(cx: &App) -> Div {
+    row()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(cx.theme().secondary)
+}
+
+pub fn segment(id: impl Into<ElementId>, label: &'static str, active: bool, cx: &App) -> Button {
+    Button::new(id)
+        .ghost()
+        .h(px(28.))
+        .px(px(10.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .toggled(active)
+        .accessibility_label(label)
+        .when(active, |b| {
+            b.bg(cx.theme().primary.opacity(0.22))
+                .text_color(cx.theme().primary)
+        })
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .child(label),
+        )
+}
+
+pub fn icon_button(id: impl Into<ElementId>, name: Glyph, hint: &'static str) -> Button {
+    Button::new(id)
+        .small()
+        .size(px(28.))
+        .icon(name)
+        .accessibility_label(hint)
+        .tooltip(hint)
+        .cursor_pointer()
+}
+
+pub fn list_button(id: impl Into<ElementId>, title: String, active: bool, cx: &App) -> Button {
+    Button::new(id)
+        .ghost()
+        .cursor_pointer()
+        .w_full()
+        .min_w_0()
+        .h(px(30.))
+        .px(px(10.))
+        .toggled(active)
+        .accessibility_label(title.clone())
+        .when(active, |b| {
+            b.bg(cx.theme().accent).text_color(cx.theme().primary)
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .child(title),
+        )
+}
+
+pub fn caption(label: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_size(px(11.))
+        .text_color(cx.theme().muted_foreground)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label.into())
+}
+
+pub fn tile(private: bool, cx: &App) -> Div {
+    let accent = cx.theme().primary;
+    row()
+        .justify_center()
+        .size(px(58.))
+        .rounded(px(14.))
+        .border_1()
+        .border_color(accent.opacity(0.3))
+        .bg(cx.theme().accent)
+        .shadow(vec![BoxShadow {
+            inset: false,
+            color: accent.opacity(0.18),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(44.),
+            spread_radius: px(0.),
+        }])
+        .child(
+            Icon::new(if private { Glyph::EyeOff } else { Glyph::Flame })
+                .with_size(px(28.))
+                .text_color(accent),
+        )
+}
+
+pub fn avatar(user: bool, cx: &App) -> Div {
+    card(cx, 8.)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .flex_shrink_0()
+        .when_else(
+            user,
+            |d| {
+                d.border_color(cx.theme().input)
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("You")
+            },
+            |d| {
+                d.bg(cx.theme().accent)
+                    .border_color(cx.theme().primary.opacity(0.3))
+                    .child(
+                        Icon::new(Glyph::Flame)
+                            .with_size(px(14.))
+                            .text_color(cx.theme().primary),
+                    )
+            },
+        )
+}
+
+pub fn control(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    cx: &App,
+) -> Button {
+    let button = Button::new(id)
+        .small()
+        .label(label)
+        .self_start()
+        .h(px(28.))
+        .min_w_0()
+        .max_w_full()
+        .cursor_pointer();
+    if active {
+        button.primary()
+    } else {
+        button
+            .ghost()
+            .text_color(cx.theme().primary)
+            .bg(cx.theme().primary.opacity(0.065))
+    }
+}
+
+pub fn section_card(cx: &App) -> Div {
+    card(cx, 10.)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p(px(16.))
+        .flex_shrink_0()
+}
+
+pub fn page_title(title: &'static str) -> Div {
+    div()
+        .text_size(px(18.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title)
+}
+
+/// Mirror the Swift picker title while retaining the original ID for selection.
+pub fn model_name(id: &str) -> String {
+    let mut name = id.rsplit('/').next().unwrap_or(id);
+    if let Some((prefix, rest)) = name.split_once(':') {
+        if matches!(prefix, "gguf" | "mlx" | "mlx-vlm") {
+            name = rest;
+        } else if matches!(
+            prefix.strip_suffix("-ext"),
+            Some("gguf" | "mlx" | "mlx-vlm")
+        ) && let Some((index, rest)) = rest.split_once(':')
+            && digits(index)
+        {
+            name = rest;
+        }
+    }
+    if let Some((base, ext)) = name.rsplit_once('.')
+        && ext.eq_ignore_ascii_case("gguf")
+    {
+        name = base;
+        if let Some((prefix, total)) = base.rsplit_once("-of-")
+            && let Some((base, index)) = prefix.rsplit_once('-')
+            && digits(index)
+            && digits(total)
+        {
+            name = base;
+        }
+    }
+    name.to_owned()
+}
+
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn notice(text: &str, cx: &App) -> Div {
+    row()
+        .mx_5()
+        .my_1()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(px(9.))
+        .bg(cx.theme().primary.opacity(0.08))
+        .border_1()
+        .border_color(cx.theme().primary.opacity(0.25))
+        .child(
+            Icon::new(Glyph::Info)
+                .small()
+                .text_color(cx.theme().primary),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.))
+                .child(text.to_owned()),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_name;
+
+    #[test]
+    fn model_titles_preserve_identity_but_hide_storage_details() {
+        assert_eq!(
+            model_name("gguf-ext:0:org/repo/model-Q4-00001-of-00005.gguf"),
+            "model-Q4"
+        );
+        assert_eq!(model_name("gguf-ext:3:model.GGUF"), "model");
+        assert_eq!(model_name("mlx:model"), "model");
+        assert_eq!(model_name("remote:org-alpha-of-2"), "remote:org-alpha-of-2");
+        assert_eq!(
+            model_name("org/mixture-of-experts.gguf"),
+            "mixture-of-experts"
+        );
+    }
+}

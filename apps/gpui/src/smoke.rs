@@ -140,7 +140,15 @@ pub fn appearance(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
                         window.appearance(),
                         cx.theme().mode
                     );
-                    if ThemeMode::from(window.appearance()) != mode || cx.theme().mode != mode {
+                    let accent = if mode == ThemeMode::Dark {
+                        0xff8a3d
+                    } else {
+                        0xb44300
+                    };
+                    if ThemeMode::from(window.appearance()) != mode
+                        || cx.theme().mode != mode
+                        || cx.theme().button_primary != gpui_kit::Hsla::from(gpui_kit::rgb(accent))
+                    {
                         std::process::exit(1);
                     }
                     cx.set_window_appearance(next);
