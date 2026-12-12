@@ -12,6 +12,7 @@ versions. The workflow verifies the exact tagged commit and builds these package
 - **Brazier-appcast.xml** is the GPUI application’s Sparkle feed when update signing is configured. It uses the workflow run number for the build and keeps beta releases on the beta channel.
 - **BrazierNative-macOS-arm64.dmg** and the native ZIP retain the SwiftUI app and its independent Sparkle feed.
 - **Brazier.AppImage** contains the x86_64 GPUI client, daemon, safety helper and input guard.
+- **latest-linux.yml** lets existing x86_64 Electron AppImages update to that GPUI AppImage. The Linux installer check verifies the generated feed against the packaged file before publication.
 - **Brazier-Setup.exe** installs the x86_64 GPUI app, daemon and safety helper. Windows remains experimental.
 
 Linux and Windows use electron-builder only to wrap a prepackaged directory.
@@ -20,8 +21,8 @@ license files. The Arch source package installs the same binaries directly.
 GPUI builds without Sparkle check for a newer compatible release with a `gpui.json` marker
 and verify the downloaded installer against `SHA512SUMS`. The user launches
 the installer. Unsigned Windows packages require a manual download. Arch source
-installs use the system package manager. Linux and Windows Electron installations
-require a manual migration.
+installs use the system package manager. Windows Electron installations require
+a manual migration.
 
 After publishing, check the first public release containing `latest-mac.yml`
 in the GitHub releases API (`?per_page=100`). The shipped Electron client uses

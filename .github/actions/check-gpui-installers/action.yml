@@ -7,6 +7,10 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Verify the Electron migration feed against the GPUI AppImage
+      if: runner.os == 'Linux'
+      shell: bash
+      run: node apps/desktop/scripts/check-appimage-update.mjs
     - name: Smoke-test the AppImage
       if: runner.os == 'Linux'
       shell: bash

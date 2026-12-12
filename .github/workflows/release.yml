@@ -280,6 +280,7 @@ jobs:
           name: appimage-release
           path: |
             apps/desktop/dist/Brazier.AppImage
+            apps/desktop/dist/latest-linux.yml
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -426,6 +427,7 @@ jobs:
           test -s latest-mac.yml
           test -s "Brazier-$(node -p 'require("../package.json").version')-arm64-mac.zip"
           test -s Brazier.AppImage
+          test -s latest-linux.yml
           test -s BrazierNative-macOS-arm64.dmg
           signed_assets=("${assets[@]}" SHA512SUMS)
           for asset in "${signed_assets[@]}"; do
