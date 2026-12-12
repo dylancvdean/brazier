@@ -4,6 +4,8 @@ use gpui_kit::component::Sizable;
 
 pub fn sync(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
+    let (accent, light, ink, fill) =
+        settings::appearance::colors(&settings::appearance::load()["accent"]);
     Theme::update(cx, |theme| {
         let dark = theme.is_dark();
         let color = |night, day| rgb(if dark { night } else { day }).into();
@@ -17,11 +19,15 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.foreground = color(0xededef, 0x17171a);
         theme.secondary_foreground = color(0xc8c8cd, 0x36363c);
         theme.muted_foreground = color(0x7c7c82, 0x68686e);
-        theme.primary = color(0xff8a3d, 0xb44300);
-        theme.primary_foreground = color(0x1a0e04, 0xffffff);
-        theme.primary_hover = color(0xff9b58, 0xa13b00);
-        theme.primary_active = color(0xea792e, 0x8d3000);
-        theme.accent = color(0x2a1608, 0xffeadc);
+        theme.primary = color(accent, light);
+        theme.primary_foreground = color(ink, 0xffffff);
+        theme.primary_hover = theme.primary.opacity(0.9);
+        theme.primary_active = theme.primary.opacity(0.8);
+        theme.accent = if dark {
+            rgb(fill).into()
+        } else {
+            theme.primary.opacity(0.12)
+        };
         theme.accent_foreground = theme.primary;
         theme.ring = theme.primary.opacity(0.5);
         theme.caret = theme.primary;

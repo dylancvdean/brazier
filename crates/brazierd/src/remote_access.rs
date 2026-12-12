@@ -100,7 +100,16 @@ struct Open {
     task: JoinHandle<()>,
 }
 
+const LOOPBACK_PORT: &str = "desktop_loopback_port";
+
+struct Loopback {
+    port: u16,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
 pub struct RemoteAccess {
+    loopback: Mutex<Option<Loopback>>,
     data_dir: PathBuf,
     router: axum::Router,
     /// The main listener's port and certificate when it already serves other devices.
@@ -132,7 +141,82 @@ impl RemoteAccess {
             primary,
             discovery,
             open: Mutex::new(None),
+            loopback: Mutex::new(None),
         }
+    }
+
+    pub async fn loopback_port(&self) -> Option<u16> {
+        self.loopback
+            .lock()
+            .await
+            .as_ref()
+            .filter(|api| !api.task.is_finished())
+            .map(|api| api.port)
+    }
+
+    /// A stable address for other apps on this computer. Keep the private desktop
+    /// connection and any HTTPS pairing listener alive across port changes.
+    pub async fn set_loopback(&self, db: &Database, port: Option<u16>) -> anyhow::Result<()> {
+        let mut active = self.loopback.lock().await;
+        if let Some(current) = active.as_ref()
+            && Some(current.port) == port
+            && !current.task.is_finished()
+        {
+            return Ok(());
+        }
+        let listener = if let Some(port) = port {
+            anyhow::ensure!(port > 0, "choose a port between 1 and 65535");
+            Some((
+                port,
+                tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+                    .await
+                    .with_context(|| format!("local port {port} is unavailable"))?,
+            ))
+        } else {
+            None
+        };
+        // Bind before persisting. A port collision leaves the previous API usable.
+        db.set_application_preference(LOOPBACK_PORT, &serde_json::json!({"port":port}))
+            .await?;
+        if let Some(previous) = active.take() {
+            // Stop accepting connections and drain keep-alive clients. A long
+            // in-flight generation may still finish after the port is closed.
+            let _ = previous.shutdown.send(());
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_millis(500), previous.task).await;
+        }
+        if let Some((port, listener)) = listener {
+            let app = self.router.clone().layer(axum::middleware::from_fn(
+                |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    use axum::response::IntoResponse;
+                    if req.uri().path().starts_with("/v1/") {
+                        next.run(req).await
+                    } else {
+                        axum::http::StatusCode::NOT_FOUND.into_response()
+                    }
+                },
+            ));
+            let (shutdown, stop) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                if let Err(error) = axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async {
+                    let _ = stop.await;
+                })
+                .await
+                {
+                    tracing::warn!(%error, "local API stopped");
+                }
+            });
+            *active = Some(Loopback {
+                port,
+                shutdown,
+                task,
+            });
+        }
+        Ok(())
     }
 
     pub async fn status(&self) -> Status {
@@ -241,6 +325,12 @@ impl RemoteAccess {
 
     /// Reopen the saved listener at launch, or forget it once nothing needs it.
     pub async fn restore(&self, db: &Database) {
+        if let Ok(Some(pref)) = db.application_preference(LOOPBACK_PORT).await
+            && let Some(port) = pref["port"].as_u64().and_then(|n| u16::try_from(n).ok())
+            && let Err(error) = self.set_loopback(db, Some(port)).await
+        {
+            tracing::warn!(%error, "could not reopen local API");
+        }
         let saved = load(&self.data_dir);
         if !saved.enabled {
             return;

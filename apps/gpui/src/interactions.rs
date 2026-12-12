@@ -368,3 +368,122 @@ async fn switching_from_incognito_waits_for_confirmation(cx: &mut TestAppContext
     })
     .await;
 }
+
+use super::{settings::Section, workspace::preferences::Change};
+
+fn open_settings(
+    view: &Entity<Desktop>,
+    section: Section,
+    data: serde_json::Value,
+    w: &mut Window,
+    cx: &mut App,
+) {
+    view.update(cx, |v, cx| {
+        v.receive(
+            Event::Panel(Page::Preferences(section), data, String::new()),
+            w,
+            cx,
+        );
+        v.receive(Event::Finished(Ok(())), w, cx);
+        cx.notify()
+    });
+    w.render_frame(cx);
+}
+
+#[gpui_kit::test]
+async fn settings_revert_and_save_only_edited_fields(cx: &mut TestAppContext) {
+    in_workspace(cx,|view,requests,w,cx|{
+        open_settings(view,Section::Web,json!({"web_search_provider":"duckduckgo","web_safesearch":"moderate","key_saved":true}),w,cx);
+        w.click(("web_search_provider",1usize),cx);
+        w.click("revert-settings",cx);
+        w.click("save-settings",cx);
+        assert!(requests.try_recv().is_err());
+        w.click(("web_safesearch",0usize),cx);
+        w.click("save-settings",cx);
+        assert!(matches!(requests.try_recv(),Ok(Job::Work(Command::Configure(Change::Settings(Section::Web,_,patch)))) if patch==json!({"web_safesearch":"strict"})));
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn default_model_picker_filters_by_capability(cx: &mut TestAppContext) {
+    in_workspace(cx,|view,requests,w,cx|{
+        view.update(cx,|v,_|v.models=vec![json!({"id":"image","operations":["image"]}),json!({"id":"test","operations":["chat"]})]);
+        open_settings(view,Section::Chat,json!({}),w,cx);
+        w.click("default_chat_model",cx);
+        assert!(w.try_find(("default_chat_model",1usize)).is_none());
+        w.click(("default_chat_model",2usize),cx);
+        w.click("save-settings",cx);
+        assert!(matches!(requests.try_recv(),Ok(Job::Work(Command::Configure(Change::Settings(Section::Chat,_,patch)))) if patch==json!({"default_chat_model":"test"})));
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn integration_recipes_are_editable_and_removal_is_confirmed(cx: &mut TestAppContext) {
+    in_workspace(cx,|view,requests,w,cx|{
+        open_settings(view,Section::Mcp,json!({"data":[]}),w,cx);
+        w.click("blender",cx);
+        assert!(requests.try_recv().is_err());
+        w.click("save-settings",cx);
+        assert!(matches!(requests.try_recv(),Ok(Job::Work(Command::Configure(Change::Integration(Section::Mcp,None,body)))) if body["command"]=="blender-mcp-server" && body["enabled"]==false));
+        open_settings(view,Section::Remote,json!({"data":[{"id":"lab","label":"Lab","enabled":true}]}),w,cx);
+        w.click(("remove-server",0usize),cx);
+        w.click(("cancel-remove",0usize),cx);
+        assert!(requests.try_recv().is_err());
+        w.click(("remove-server",0usize),cx);
+        w.click(("confirm-remove",0usize),cx);
+        assert!(matches!(requests.try_recv(),Ok(Job::Work(Command::Configure(Change::Remove(Section::Remote,id)))) if id=="lab"));
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn automations_keep_the_active_tab_after_refresh(cx: &mut TestAppContext) {
+    in_workspace(cx,|view,requests,w,cx|{
+        let data=json!({"settings":{"timezone":"UTC"},"jobs":[{"id":"daily","name":"Daily","enabled":false}]});
+        open_settings(view,Section::Automations,data.clone(),w,cx);
+        w.click(("automation-tab",2usize),cx);
+        w.click(("toggle-run",0usize),cx);
+        assert!(matches!(requests.try_recv(),Ok(Job::Work(Command::Configure(Change::Automation(reqwest::Method::PATCH,path,patch)))) if path=="jobs/daily" && patch["enabled"]==true));
+        open_settings(view,Section::Automations,data,w,cx);
+        assert!(w.try_find("new-job").is_some());
+        w.click(("automation-tab",3usize),cx);
+        w.click("run-dream",cx);
+        assert!(matches!(requests.try_recv(),Ok(Job::Work(Command::Configure(Change::Automation(reqwest::Method::POST,path,_)))) if path=="dream/run"));
+    }).await;
+}
+
+#[gpui_kit::test]
+async fn fixed_port_control_is_independent_of_network_access(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        open_settings(
+            view,
+            Section::Server,
+            json!({"local_port":7615,"network_port":7614,"access":{"local_api_port":null}}),
+            w,
+            cx,
+        );
+        w.click("open-local", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Configure(Change::LocalPort(Some(7615)))))
+        ));
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn settings_navigation_protects_unsaved_edits(cx: &mut TestAppContext) {
+    in_workspace(cx,|view,requests,w,cx|{
+        open_settings(view,Section::Engine,json!({"gpu_layers":-1,"target":"auto","hardware":{"targets":[{"id":"cpu","name":"CPU","available":true}]}}),w,cx);
+        w.click(("target",1usize),cx);
+        w.click(("mode",0usize),cx);
+        w.click("keep-settings",cx);
+        w.click("save-settings",cx);
+        assert!(matches!(requests.try_recv(),Ok(Job::Work(Command::Configure(Change::Settings(Section::Engine,_,patch)))) if patch==json!({"gpu_layers":0,"target":"cpu"})));
+        open_settings(view,Section::Web,json!({"web_safesearch":"off"}),w,cx);
+        w.click(("web_safesearch",1usize),cx);
+        w.click("refresh",cx);
+        w.click("discard-settings",cx);
+        assert!(matches!(requests.try_recv(),Ok(Job::Work(Command::Visit(Page::Preferences(Section::Web))))));
+    }).await;
+}

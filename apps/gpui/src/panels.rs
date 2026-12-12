@@ -9,7 +9,7 @@ fn transfer_ops(job: &Value) -> &'static [&'static str] {
         _ => &["pause", "cancel"],
     }
 }
-fn supports_media(model: &Value, kind: &str) -> bool {
+pub fn supports_media(model: &Value, kind: &str) -> bool {
     match model["id"].as_str().unwrap_or_default().split(':').next() {
         Some("sdcpp-image") => kind == "image",
         Some("sdcpp-video") => kind == "video",
@@ -117,13 +117,19 @@ pub fn task(
     action: A,
     cx: &Context<Desktop>,
 ) -> Button {
-    control(id, label, false, cx).on_click(cx.listener(move |view, _, _, cx| {
+    control(id, label, false, cx).on_click(cx.listener(move |view, _, w, cx| {
+        if matches!(view.page, Page::Preferences(_))
+            && let A::Visit(page) = &action
+        {
+            view.execute(&shell::Entry::Visit(page.clone()), w, cx);
+            return;
+        }
         view.start(Job::Work(action.clone()));
         cx.notify()
     }))
 }
 
-fn entries(v: &Value) -> &[Value] {
+pub fn entries(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
@@ -385,6 +391,8 @@ impl Desktop {
                     .child(format!("Installed · {}", env!("CARGO_PKG_VERSION"))),
                 cx,
             ),
+            Page::Preferences(section) => self.preferences_panel(body, *section, cx),
+            Page::Customization => self.customization_panel(body, cx),
             Page::Modes => self.modes_panel(body, cx),
             Page::Support => self.support_panel(body, cx),
             Page::Voice => self.voice_panel(body, cx),
@@ -418,13 +426,8 @@ impl Desktop {
                             .child(
                                 icon_button("refresh", Glyph::RefreshCw, "Refresh")
                                     .disabled(self.busy)
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        if v.page == Page::Host {
-                                            v.refresh_hosts(cx)
-                                        } else {
-                                            v.start(Job::Work(A::Visit(v.page.clone())));
-                                        }
-                                        cx.notify()
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.execute(&shell::Entry::Refresh, w, cx)
                                     })),
                             ),
                     )
@@ -1368,7 +1371,12 @@ impl Desktop {
                 |v, p, _| A::NewTask(p, v.model.clone()),
                 cx,
             ));
-        body = body.child(options);
+        body = body.child(options.child(task(
+            "automation-settings",
+            "Manage automations…",
+            A::Visit(Page::Preferences(settings::Section::Automations)),
+            cx,
+        )));
         for (key, title) in [
             ("agents", "Zots"),
             ("goals", "Goals"),

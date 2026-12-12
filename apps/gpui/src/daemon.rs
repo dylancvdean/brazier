@@ -224,6 +224,9 @@ impl Daemon {
             .header("x-brazier-local-control", proof))
     }
     pub async fn access(&self, enabled: bool) -> Result<()> {
+        self.set_network_port(enabled, 7614).await
+    }
+    pub async fn set_network_port(&self, enabled: bool, port: u16) -> Result<()> {
         let proof = self
             .local_control
             .as_ref()
@@ -231,7 +234,7 @@ impl Daemon {
         checked(
             self.request(Method::PUT, "/api/v1/daemon/remote-access")
                 .header("x-brazier-local-control", proof)
-                .json(&serde_json::json!({"enabled":enabled,"port":7614})),
+                .json(&serde_json::json!({"enabled":enabled,"port":port})),
         )
         .await?;
         Ok(())

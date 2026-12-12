@@ -315,6 +315,7 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/auth/pairings",
             get(list_pairing_requests).post(create_pairing_request),
         )
+        .route("/api/v1/daemon/local-api", post(set_local_api))
         .route("/api/v1/auth/pairings/{id}", delete(cancel_pairing_request))
         .route("/api/v1/auth/clients", get(list_api_clients))
         .route("/api/v1/auth/clients/{id}", delete(revoke_api_client))
@@ -940,7 +941,10 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
     {
         return Some(AuthRequirement::Scoped(Inference));
     }
-    if matches!(path, "/api/v1/daemon/name" | "/api/v1/daemon/remote-access") {
+    if matches!(
+        path,
+        "/api/v1/daemon/name" | "/api/v1/daemon/remote-access" | "/api/v1/daemon/local-api"
+    ) {
         return Some(AuthRequirement::Scoped(Management));
     }
     if path.starts_with("/api/v1/agent") || path.starts_with("/api/v1/computer") {
@@ -1678,11 +1682,37 @@ async fn remote_access_status(Extension(auth): Extension<AuthContext>) -> ApiRes
         ));
     }
     let status = match crate::remote_access::controller() {
-        Some(controller) => json!(controller.status().await),
+        Some(controller) => {
+            let mut status = json!(controller.status().await);
+            status["local_api_port"] = json!(controller.loopback_port().await);
+            status
+        }
         None => json!({ "enabled": false, "listening": false, "port": null,
                         "tls_certificate_sha256": null, "managed_by_launcher": true }),
     };
     Ok(Json(status))
+}
+
+#[derive(Deserialize)]
+struct LocalApi {
+    port: Option<u16>,
+}
+
+async fn set_local_api(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    client: ClientAddr,
+    headers: HeaderMap,
+    Json(body): Json<LocalApi>,
+) -> ApiResult<StatusCode> {
+    require_local_control(&state, &auth, &headers, client_is_loopback(&client))?;
+    let controller = crate::remote_access::controller()
+        .ok_or_else(|| ApiError::conflict("local API requires the desktop daemon"))?;
+    controller
+        .set_loopback(&state.db, body.port)
+        .await
+        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Opens or closes the HTTPS listener for other devices without a restart.
@@ -12802,6 +12832,36 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(mcp::load(dir.path()).find("demo").unwrap().env.is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_api_port_changes_require_desktop_authority() {
+        let dir = tempdir().unwrap();
+        let app = router(test_state(dir.path()).await);
+        for peer in [[127, 0, 0, 1], [192, 168, 1, 20]] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/daemon/local-api")
+                        .header("content-type", "application/json")
+                        .extension(ConnectInfo(SocketAddr::from((peer, 42000))))
+                        .body(Body::from(r#"{"port":7615}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            "/api/v1/daemon/local-api",
+            json!({"port":7615}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "requires a desktop launch");
     }
 
     #[tokio::test]

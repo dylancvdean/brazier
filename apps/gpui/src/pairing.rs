@@ -328,7 +328,7 @@ pub async fn reconnect(id: &str) -> Result<(Daemon, Option<Profile>)> {
 
 pub const USERS: &str = "/api/v1/auth/users";
 
-async fn access_status(api: &Daemon) -> Result<Value> {
+pub async fn access_status(api: &Daemon) -> Result<Value> {
     Ok(checked(
         api.request(Method::GET, "/api/v1/daemon/remote-access")
             .timeout(Duration::from_secs(15)),
@@ -517,6 +517,13 @@ pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
 }
 
 pub fn qr(input: &str) -> Result<Arc<gpui_kit::Image>> {
+    Ok(Arc::new(gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        qr_png(input)?,
+    )))
+}
+
+fn qr_png(input: &str) -> Result<Vec<u8>> {
     let code = qrcode::QrCode::new(input)?;
     let width = ((code.width() + 8) * 4) as u32;
     let mut pixels = vec![255; (width * width) as usize];
@@ -531,14 +538,59 @@ pub fn qr(input: &str) -> Result<Arc<gpui_kit::Image>> {
     let mut encoder = png::Encoder::new(&mut bytes, width, width);
     encoder.set_color(png::ColorType::Grayscale);
     encoder.write_header()?.write_image_data(&pixels)?;
-    Ok(Arc::new(gpui_kit::Image::from_bytes(
-        gpui_kit::ImageFormat::Png,
-        bytes,
-    )))
+    Ok(bytes)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(target_os = "macos")]
+    #[ignore = "requires macOS Vision and the Swift compiler"]
+    fn qr_image_survives_the_camera_decoder() -> Result<()> {
+        use std::process::Command;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path();
+        let sample = json!({
+            "version":1,"origin":"https://host.example:7614","hostName":"Studio Mac",
+            "pairingId":uuid::Uuid::new_v4(),"code":"a".repeat(48),"scopes":["inference","agent"],
+            "expiresAt":4102444800_u64,"certificateSha256":"01".repeat(32)
+        });
+        validate(&sample)?;
+        let encoded = format!("brazier-pairing:{sample}");
+        std::fs::write(path.join("invite.png"), qr_png(&encoded)?)?;
+        std::fs::write(
+            path.join("main.swift"),
+            r#"
+            import Foundation
+            import Vision
+            let image = VNImageRequestHandler(url: URL(fileURLWithPath: "invite.png"))
+            if let text = try QRCodeCapture.readQRCode(from: image) {
+                FileHandle.standardOutput.write(Data(text.utf8))
+            }
+        "#,
+        )?;
+        let decoder = path.join("decode");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../macos/Sources/BrazierMac/Connections/PairingScanner.swift");
+        ensure!(
+            Command::new("swiftc")
+                .current_dir(path)
+                .arg(source)
+                .args(["main.swift", "-o"])
+                .arg(&decoder)
+                .status()?
+                .success(),
+            "Could not build scanner probe"
+        );
+        let output = Command::new(decoder).current_dir(path).output()?;
+        ensure!(
+            output.status.success(),
+            "Vision failed to decode the test image"
+        );
+        assert_eq!(String::from_utf8(output.stdout)?, encoded);
+        Ok(())
+    }
+
     #[test]
     fn routes_follow_the_host_network_preference() {
         let interfaces = [

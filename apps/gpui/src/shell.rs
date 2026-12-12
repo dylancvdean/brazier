@@ -1,5 +1,6 @@
 use super::*;
 use gpui_kit::component::TitleBar;
+use settings::Section;
 
 const MODES: [Page; 6] = [
     Page::Chat,
@@ -13,16 +14,72 @@ const MANAGE: &[(&str, Glyph, Page)] = &[
     ("Model Library", Glyph::Library, Page::Models),
     ("Recommended", Glyph::Star, Page::Recommendations),
     ("Download Models", Glyph::CircleArrowDown, Page::Discover),
+    (
+        "Engine",
+        Glyph::SlidersHorizontal,
+        Page::Preferences(Section::Engine),
+    ),
     ("Runtimes", Glyph::Box, Page::Runtimes),
     ("Downloads", Glyph::Download, Page::Downloads),
     ("Workspace Modes", Glyph::SlidersHorizontal, Page::Modes),
-    ("Chat Settings", Glyph::MessagesSquare, Page::Settings),
+    (
+        "Chat",
+        Glyph::MessagesSquare,
+        Page::Preferences(Section::Chat),
+    ),
+    ("Agent", Glyph::Brain, Page::Preferences(Section::Agent)),
+    (
+        "Computer Use",
+        Glyph::Monitor,
+        Page::Preferences(Section::Computer),
+    ),
+    (
+        "Generate",
+        Glyph::Star,
+        Page::Preferences(Section::Generate),
+    ),
+    (
+        "Voice",
+        Glyph::MessagesSquare,
+        Page::Preferences(Section::Voice),
+    ),
+    (
+        "Automations",
+        Glyph::RefreshCw,
+        Page::Preferences(Section::Automations),
+    ),
+    (
+        "Conversation Options",
+        Glyph::MessagesSquare,
+        Page::Settings,
+    ),
     ("Chat Tools", Glyph::Wrench, Page::Tools),
     ("Memory", Glyph::Brain, Page::Memories),
     ("Knowledge", Glyph::BookOpen, Page::Knowledge),
+    ("Web Search", Glyph::Cloud, Page::Preferences(Section::Web)),
+    (
+        "MCP Servers",
+        Glyph::Wrench,
+        Page::Preferences(Section::Mcp),
+    ),
+    (
+        "Remote Models",
+        Glyph::Box,
+        Page::Preferences(Section::Remote),
+    ),
+    (
+        "OpenAI Server",
+        Glyph::Monitor,
+        Page::Preferences(Section::Server),
+    ),
     ("Pairing", Glyph::Monitor, Page::Devices),
     ("Users & Devices", Glyph::MessagesSquare, Page::Users),
     ("Connections", Glyph::Cloud, Page::Host),
+    (
+        "Customization",
+        Glyph::SlidersHorizontal,
+        Page::Customization,
+    ),
     ("Desktop Updates", Glyph::RefreshCw, Page::Updates),
     ("Support", Glyph::Settings, Page::Support),
 ];
@@ -359,6 +416,30 @@ impl Desktop {
         let picking_model = self.picker == Some(Picker::Models);
         if self.picker.is_some() {
             self.dismiss_picker(window, cx);
+        }
+        if !self.busy
+            && let Page::Preferences(section) = self.page
+            && matches!(
+                entry,
+                Entry::New
+                    | Entry::Incognito
+                    | Entry::Privacy
+                    | Entry::Manage
+                    | Entry::Visit(_)
+                    | Entry::Refresh
+                    | Entry::Search
+                    | Entry::Chat(_)
+                    | Entry::ChooseModel
+                    | Entry::Model(_)
+                    | Entry::Mode(_)
+                    | Entry::CheckUpdates
+            )
+            && !matches!(entry,Entry::Visit(page) if *page==self.page)
+            && self.settings.dirty(section, cx)
+        {
+            self.settings.pending = Some(entry.clone());
+            cx.notify();
+            return;
         }
         match entry {
             Entry::Stop => self.stop_response(),
@@ -869,9 +950,8 @@ impl Desktop {
             modes = modes.child(
                 segment(("mode", i), label, section == page, cx)
                     .when(compact, |b| b.px(px(6.)))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.navigate(page.clone());
-                        cx.notify()
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.execute(&Entry::Visit(page.clone()), w, cx)
                     })),
             );
         }
@@ -896,10 +976,7 @@ impl Desktop {
                     .when(!MODES.contains(&section), |b| {
                         b.text_color(cx.theme().primary).bg(cx.theme().accent)
                     })
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.toggle_manage(cx);
-                        cx.notify()
-                    })),
+                    .on_click(cx.listener(|v, _, w, cx| v.execute(&Entry::Manage, w, cx))),
             );
         let bar = row()
             .w_full()
@@ -1089,7 +1166,7 @@ impl Desktop {
                 Page::Modes => Some("Workspace Modes"),
                 Page::Knowledge => Some("Integrations & API"),
                 Page::Devices => Some("Access"),
-                Page::Updates => Some("App"),
+                Page::Customization => Some("App"),
                 _ => None,
             } {
                 nav = nav.child(caption(header, cx).mt_2().mb_1());
@@ -1097,12 +1174,8 @@ impl Desktop {
             nav = nav.child(
                 list_button(("manage", i), label.to_string(), section == *page, cx)
                     .icon(Icon::new(*glyph).text_color(cx.theme().primary))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if *page == Page::Host {
-                            v.refresh_hosts(cx);
-                        }
-                        v.navigate(page.clone());
-                        cx.notify()
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.execute(&Entry::Visit(page.clone()), w, cx)
                     })),
             );
         }

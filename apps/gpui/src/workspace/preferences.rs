@@ -1,0 +1,390 @@
+use super::*;
+use crate::settings::Section;
+use Section::*;
+
+const RUNTIME: &str = "/api/v1/runtime/settings";
+const AUTOMATIONS: &str = "/api/v1/automations";
+pub(super) const AGENT: &str = "/api/v1/preferences/agent";
+
+impl Section {
+    fn path(self) -> &'static str {
+        match self {
+            Engine | Chat | Voice | Generate | Web => RUNTIME,
+            Agent => AGENT,
+            Computer => "/api/v1/preferences/computer",
+            Automations => "/api/v1/automations/overview",
+            Mcp => "/api/v1/mcp/servers",
+            Remote => "/api/v1/remote/connections",
+            Server => "/api/v1/daemon/remote-access",
+        }
+    }
+}
+
+pub(super) async fn load(api: &Daemon, section: Section) -> Result<Value> {
+    if section == Server {
+        if !api.origin().starts_with("http://") {
+            return Ok(json!({"remote":true}));
+        }
+        let access = crate::pairing::access_status(api).await?;
+        let clients = api.list("/api/v1/auth/clients").await?;
+        return Ok(
+            json!({"local_port":access["local_api_port"].as_u64().unwrap_or(7615),
+            "network_port":access["port"].as_u64().unwrap_or(7614),"access":access,"clients":clients}),
+        );
+    }
+    let mut data = get(api, section.path()).await?;
+    if section.path() == RUNTIME {
+        data["key_saved"] = json!(data["brave_api_key"].is_string());
+        data["brave_api_key"].take();
+    }
+    match section {
+        Automations => {
+            let settings = &mut data["settings"];
+            settings["key_saved"] = json!(settings["notify_webhook_url"].is_string());
+            settings["notify_webhook_url"].take();
+        }
+        Engine => data["hardware"] = get(api, "/api/v1/hardware").await?,
+        Agent => {
+            data["catalog"] = get(api, "/api/v1/agent/tools").await?["data"].take();
+            data["capabilities"] = get(api, "/api/v1/agent/capabilities").await?;
+        }
+        _ => {}
+    }
+    Ok(data)
+}
+
+pub(crate) async fn default_chat(api: &Daemon) -> String {
+    match get(api, RUNTIME).await {
+        Ok(data) => text(&data["default_chat_model"]),
+        Err(_) => String::new(),
+    }
+}
+
+#[derive(Clone)]
+pub enum Change {
+    Settings(Section, Value, Value),
+    Integration(Section, Option<Value>, Value),
+    Remove(Section, String),
+    Probe(Section, String),
+    Automation(Method, String, Value),
+    DreamSettings(Value),
+    LocalPort(Option<u16>),
+    NetworkPort(bool, u16),
+}
+
+fn merge(mut current: Value, original: &Value, patch: &Value) -> Result<Value> {
+    for (key, value) in patch.as_object().context("Missing changes")? {
+        ensure!(
+            key == "brave_api_key" || current[key] == original[key] || current[key] == *value,
+            "{} changed on the host. Refresh before saving.",
+            key.replace('_', " ")
+        );
+        current[key] = value.clone();
+    }
+    Ok(current)
+}
+
+pub(super) async fn save(api: &Daemon, change: Change) -> Result<(Section, String)> {
+    use Change::*;
+    let section = match change {
+        Settings(section, original, patch) => {
+            let (path, body) = if section == Automations {
+                ("/api/v1/automations/settings", patch)
+            } else {
+                let latest = get(api, section.path()).await?;
+                (section.path(), merge(latest, &original, &patch)?)
+            };
+            checked(api.request(Method::PUT, path).json(&body)).await?;
+            section
+        }
+        Integration(section, original, body) => {
+            let path = section.path();
+            let id = segment(body["id"].as_str().context("Enter an ID")?)?;
+            let list = api.list(path).await?;
+            let current = list.iter().find(|v| v["id"] == id);
+            ensure!(
+                current == original.as_ref(),
+                "This ID is already in use or the server changed. Refresh and try again."
+            );
+            let (method, url) = match (section, original) {
+                (Mcp, None) => (Method::POST, path.into()),
+                (Mcp, Some(_)) => (Method::PUT, format!("{path}/{id}")),
+                (Remote, _) => (Method::PUT, path.into()),
+                _ => anyhow::bail!("Invalid integration"),
+            };
+            checked(api.request(method, &url).json(&body)).await?;
+            section
+        }
+        Remove(section, id) => {
+            checked(api.request(
+                Method::DELETE,
+                &format!("{}/{}", section.path(), segment(&id)?),
+            ))
+            .await?;
+            return Ok((section, "Removed server".into()));
+        }
+        Probe(section, id) => {
+            let op = if section == Mcp { "refresh" } else { "test" };
+            let response = checked(
+                api.request(
+                    Method::POST,
+                    &format!("{}/{}/{op}", section.path(), segment(&id)?),
+                )
+                .json(&json!({})),
+            )
+            .await?;
+            let result = if section == Mcp {
+                "Refreshed tools".into()
+            } else {
+                let data = response.json::<Value>().await?;
+                ensure!(
+                    data["reachable"] == true,
+                    "Connection failed · {}",
+                    text(&data["error"])
+                );
+                let names = data["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>();
+                format!("Connected · {} models · {}", names.len(), names.join(", "))
+            };
+            return Ok((section, result));
+        }
+        NetworkPort(enabled, port) => {
+            api.set_network_port(enabled, port).await?;
+            Server
+        }
+        DreamSettings(patch) => {
+            checked(
+                api.request(Method::PUT, "/api/v1/memories/settings")
+                    .json(&patch),
+            )
+            .await?;
+            Automations
+        }
+        LocalPort(port) => {
+            checked(
+                api.local_request("/api/v1/daemon/local-api")?
+                    .json(&json!({"port":port})),
+            )
+            .await?;
+            Server
+        }
+        Automation(method, suffix, body) => {
+            for part in suffix.split('/') {
+                segment(part)?;
+            }
+            checked(
+                api.request(method, &format!("{AUTOMATIONS}/{suffix}"))
+                    .json(&body),
+            )
+            .await?;
+            Automations
+        }
+    };
+    Ok((section, "Saved".into()))
+}
+
+// Issue a normal revocable inference client. The host keeps the hash and
+// returns the secret once. No additional listener is needed for issuance.
+pub(super) async fn issue_key(api: &Daemon, name: &str) -> Result<(Value, String)> {
+    ensure!(
+        api.origin().starts_with("http://"),
+        "Switch to this computer to create a key"
+    );
+    let name = name.trim();
+    ensure!(!name.is_empty(), "Enter an app name");
+    let info = get(api, "/api/v1/daemon/info").await?;
+    let pairs = "/api/v1/auth/pairings";
+    let pair = checked(api.request(Method::POST, pairs).json(&json!({
+        "client_name":name,"scopes":["inference"],"ttl_seconds":60
+    })))
+    .await?
+    .json::<Value>()
+    .await?;
+    let id = segment(pair["pairing"]["id"].as_str().context("Invalid pairing")?)?;
+    let url = format!("{pairs}/{id}");
+    let claim = checked(
+        api.request(Method::POST, &format!("{url}/claim"))
+            .json(&json!({
+                "code":pair["code"],"expected_daemon_instance_id":info["daemon"]["instance_id"]
+            })),
+    )
+    .await;
+    if claim.is_err() {
+        let _ = api.request(Method::DELETE, &url).send().await;
+    }
+    let mut issued = claim?.json::<Value>().await?;
+    let key = issued["api_key"]
+        .as_str()
+        .context("Missing API key")?
+        .to_owned();
+    Ok((issued["client"].take(), key))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn merge_keeps_unrelated_settings_and_detects_conflicts() {
+        let initial = json!({"threads":2});
+        let current = json!({"threads":2,"other":"new","brave_api_key":"saved"});
+        assert_eq!(
+            merge(current.clone(), &initial, &json!({"threads":null})).unwrap(),
+            json!({"threads":null,"other":"new","brave_api_key":"saved"})
+        );
+        assert!(merge(current, &json!({"threads":3}), &json!({"threads":4})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod daemon_tests {
+    use super::*;
+    #[tokio::test]
+    #[ignore = "requires built brazierd and loopback"]
+    async fn settings_and_local_api_round_trip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bin = std::env::current_exe()?
+            .ancestors()
+            .map(|dir| dir.join(format!("brazierd{}", std::env::consts::EXE_SUFFIX)))
+            .find(|path| path.is_file())
+            .context("Build brazierd first")?;
+        let api = Daemon::connect(dir.path(), &bin).await?;
+        assert!(api.owns_child());
+        for section in [Chat, Generate, Voice, Server, Mcp, Remote] {
+            assert!(
+                load(&api, section)
+                    .await
+                    .context(section.label())?
+                    .is_object()
+            );
+        }
+        for (section, key, value) in [
+            (Engine, "threads", json!(3)),
+            (Web, "web_safesearch", json!("strict")),
+            (Computer, "action_settle_delay_ms", json!(317)),
+            (Agent, "default_runtime_id", json!("powerful")),
+            (Automations, "idle_only", json!(true)),
+        ] {
+            let data = load(&api, section).await?;
+            if section == Engine {
+                assert!(data["hardware"]["targets"].is_array());
+            }
+            if section == Agent {
+                assert!(
+                    data["catalog"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["power_tool"] == true)
+                );
+            }
+            save(&api, Change::Settings(section, data, json!({(key):value})))
+                .await
+                .context(key)?;
+            let data = load(&api, section).await?;
+            let current = if section == Automations {
+                &data["settings"]
+            } else {
+                &data
+            };
+            assert_eq!(current[key], value, "{key}");
+        }
+        assert_eq!(load(&api, Engine).await?["threads"], 3);
+        let web = load(&api, Web).await?;
+        save(
+            &api,
+            Change::Settings(Web, web, json!({"brave_api_key":"test-only"})),
+        )
+        .await?;
+        let web = load(&api, Web).await?;
+        assert_eq!(web["key_saved"], true);
+        assert!(web["brave_api_key"].is_null());
+
+        save(
+            &api,
+            Change::DreamSettings(json!({"dreaming":"ask","dream_interval_days":12})),
+        )
+        .await?;
+        let overview = load(&api, Automations).await?;
+        assert_eq!(overview["memory_preference"]["dreaming"], "ask");
+        assert_eq!(overview["memory_preference"]["dream_interval_days"], 12);
+        let job = json!({"name":"Daily review","prompt":"Review activity","model":"test",
+            "schedule_kind":"daily","daily_hour":12,"daily_minute":5,"enabled":false,"allowed_tools":[]});
+        save(&api, Change::Automation(Method::POST, "jobs".into(), job)).await?;
+        let data = load(&api, Automations).await?;
+        let new_job = &data["jobs"][0];
+        assert_eq!(new_job["name"], "Daily review");
+        let path = format!("jobs/{}", text(&new_job["id"]));
+        save(
+            &api,
+            Change::Automation(Method::PATCH, path.clone(), json!({"daily_hour":15})),
+        )
+        .await?;
+        assert_eq!(load(&api, Automations).await?["jobs"][0]["daily_hour"], 15);
+        save(&api, Change::Automation(Method::DELETE, path, json!({}))).await?;
+        assert_eq!(load(&api, Automations).await?["jobs"], json!([]));
+        for (section, body) in [
+            (
+                Mcp,
+                json!({"id":"local","name":"Offline","command":"unused","args":["--a","two words"],"enabled":false}),
+            ),
+            (
+                Remote,
+                json!({"id":"local","label":"Offline","base_url":"http://127.0.0.1:12345","enabled":false}),
+            ),
+        ] {
+            save(&api, Change::Integration(section, None, body.clone())).await?;
+            let original = load(&api, section).await?["data"][0].clone();
+            assert_eq!(original["id"], "local");
+            assert!(
+                save(&api, Change::Integration(section, None, body.clone()))
+                    .await
+                    .is_err()
+            );
+            save(&api, Change::Integration(section, Some(original), body)).await?;
+            save(&api, Change::Remove(section, "local".into())).await?;
+        }
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let url = format!("http://127.0.0.1:{port}/v1/models");
+        save(&api, Change::LocalPort(Some(port))).await?;
+        assert!(!client.get(&url).send().await?.status().is_success());
+        let (device, key) = issue_key(&api, "Test client").await?;
+        let management = client
+            .get(format!("http://127.0.0.1:{port}/api/v1/daemon/info"))
+            .bearer_auth(&key)
+            .send()
+            .await?;
+        assert_eq!(management.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(device["scopes"], json!(["inference"]));
+        let request = || client.get(&url).bearer_auth(&key);
+        assert!(request().send().await?.status().is_success());
+        let access = crate::pairing::access_status(&api).await?;
+        assert_eq!(access["listening"], false);
+        assert_eq!(access["local_api_port"], port);
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+        assert!(
+            save(&api, Change::LocalPort(Some(occupied.local_addr()?.port())))
+                .await
+                .is_err()
+        );
+        assert!(request().send().await?.status().is_success());
+        drop(api);
+        let api = Daemon::connect(dir.path(), &bin).await?;
+        assert!(request().send().await?.status().is_success());
+        checked(api.request(
+            Method::DELETE,
+            &format!("/api/v1/auth/clients/{}", text(&device["id"])),
+        ))
+        .await?;
+        assert!(!request().send().await?.status().is_success());
+        save(&api, Change::LocalPort(None)).await?;
+        assert!(request().send().await.is_err());
+        Ok(())
+    }
+}

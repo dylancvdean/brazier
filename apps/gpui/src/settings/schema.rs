@@ -1,0 +1,276 @@
+use super::Section;
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+
+type Key = &'static str;
+#[derive(Clone, Copy)]
+pub enum Field {
+    Heading(Key),
+    Hint(Key),
+    Flag(Key, Key),
+    Choice(Key, Key, &'static [(Key, Key)]),
+    Model(Key, Key),
+    Input(Key, Key, Kind),
+    Targets,
+    RunAs,
+    Multiline(Key, Key),
+    PowerTools,
+}
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Text(Key),
+    Required(Key),
+    Password,
+    Integer(i64, i64),
+    Optional(i64, i64),
+    Decimal(f64, f64),
+    Arguments,
+}
+
+use Field::*;
+use Kind::*;
+const LIMIT: i64 = u32::MAX as i64;
+const CACHE: &[(Key, Key)] = &[("f16", "F16"), ("q8_0", "Q8"), ("q4_0", "Q4")];
+const CHANNELS: &[(Key, Key)] = &[("stable", "Stable"), ("nightly", "Nightly")];
+
+impl Kind {
+    pub fn hint(self) -> String {
+        match self {
+            Text(t) | Required(t) => t.into(),
+            Password => "Leave blank to keep the saved key".into(),
+            Integer(min, max) => format!("{min} – {max}"),
+            Optional(..) => "Automatic".into(),
+            Decimal(min, max) => format!("{min} – {max}"),
+            Arguments => "Quote arguments containing spaces".into(),
+        }
+    }
+    pub fn parse(self, label: &str, s: &str) -> Result<Value> {
+        let s = s.trim();
+        Ok(match self {
+            Text(_) | Optional(..) if s.is_empty() => Value::Null,
+            Required(_) if s.is_empty() => anyhow::bail!("{label} is required"),
+            Text(_) | Required(_) | Password => json!(s),
+            Integer(a, b) | Optional(a, b) => {
+                let Some(n) = s.parse::<i64>().ok().filter(|n| (a..=b).contains(n)) else {
+                    anyhow::bail!("{label} must be a whole number between {a} and {b}.")
+                };
+                json!(n)
+            }
+            Decimal(a, b) => {
+                let n = s.parse::<f64>().unwrap_or(f64::NAN);
+                ensure!((a..=b).contains(&n), "{label} must be between {a} and {b}.");
+                json!(n)
+            }
+            Arguments => json!(
+                shlex::split(s)
+                    .ok_or_else(|| anyhow::anyhow!("Close the quote in the argument list."))?
+            ),
+        })
+    }
+}
+
+pub fn fields(section: Section) -> &'static [Field] {
+    use Section::*;
+    match section {
+        Server => &[
+            Input("local_port", "Local port", Integer(1, 65535)),
+            Input("network_port", "Network port", Integer(1, 65535)),
+            Input("client_name", "App name", Required("Name for this API key")),
+        ],
+        Engine => &[
+            Heading("Hardware"),
+            Targets,
+            Input(
+                "gpu_layers",
+                "GPU layers  ·  −1 for auto, 0 for CPU",
+                Integer(-1, i32::MAX as i64),
+            ),
+            Input("threads", "CPU threads", Optional(1, 65535)),
+            Flag("flash_attention", "Flash attention"),
+            Heading("Context"),
+            Input("context_size", "Context size", Integer(1, LIMIT)),
+            Input("batch_size", "Batch size", Integer(1, LIMIT)),
+            Choice("kv_cache_type_k", "Key cache", CACHE),
+            Choice("kv_cache_type_v", "Value cache", CACHE),
+            Heading("Sampling and reasoning"),
+            Input("temperature", "Temperature", Decimal(0., 2.)),
+            Input("top_p", "Top P", Decimal(0., 1.)),
+            Input("max_tokens", "Response token limit", Optional(1, LIMIT)),
+            Flag("enable_reasoning", "Enable reasoning"),
+            Flag(
+                "drop_reasoning_between_turns",
+                "Omit previous reasoning from model context",
+            ),
+            Input(
+                "reasoning_budget_tokens",
+                "Reasoning token budget",
+                Optional(1, LIMIT),
+            ),
+            Input(
+                "max_tool_rounds",
+                "Tool rounds per response",
+                Optional(1, LIMIT),
+            ),
+            Heading("Loading and memory"),
+            Flag("jit_loading", "Load models on demand"),
+            Choice(
+                "generation_memory_policy",
+                "While generating",
+                &[
+                    ("auto", "Auto"),
+                    ("coresident", "Keep chat loaded"),
+                    ("exclusive", "Unload chat"),
+                ],
+            ),
+            Input(
+                "generation_memory_headroom_mb",
+                "Free memory reserve (MiB)",
+                Integer(0, LIMIT),
+            ),
+            Flag(
+                "reload_llm_after_generation",
+                "Reload chat model after generation",
+            ),
+            Heading("Runtime builds"),
+            Choice("llama_release_channel", "llama.cpp", CHANNELS),
+            Choice("whisper_release_channel", "whisper.cpp", CHANNELS),
+            Input("build_jobs", "Parallel build jobs", Integer(0, 65535)),
+            Hint("Loading and hardware changes take effect the next time you load a model."),
+        ],
+        Chat => &[Model("default_chat_model", "Default chat and agent model")],
+        Agent => &[
+            Choice(
+                "default_runtime_id",
+                "New agent sessions",
+                &[("simple", "Simple"), ("powerful", "Powerful")],
+            ),
+            Hint(
+                "Powerful sessions can run commands and change files. Only enable tools you trust.",
+            ),
+            Heading("Power tools"),
+            PowerTools,
+        ],
+        Computer => &[
+            Input(
+                "action_settle_delay_ms",
+                "Wait after each action (ms)",
+                Integer(0, 10000),
+            ),
+            Input(
+                "max_screenshots_kept",
+                "Recent screenshots in context",
+                Integer(1, 20),
+            ),
+        ],
+        Voice => &[
+            Model("default_voice_model", "Default voice model"),
+            Input(
+                "default_voice_persona",
+                "Persona",
+                Text("Instructions for new voice calls"),
+            ),
+        ],
+        Generate => &[
+            Model("default_image_gen_model", "Default image model"),
+            Model("default_video_gen_model", "Default video model"),
+            Flag(
+                "show_generated_images_to_model",
+                "Show generated images to the chat model",
+            ),
+            Flag(
+                "show_generated_video_to_model",
+                "Show generated video frames to the chat model",
+            ),
+            Input(
+                "generation_timeout_secs",
+                "Timeout in seconds  ·  0 for auto",
+                Integer(0, 86400),
+            ),
+        ],
+        Web => &[
+            Choice(
+                "web_search_provider",
+                "Search provider",
+                &[("duckduckgo", "DuckDuckGo"), ("brave", "Brave")],
+            ),
+            Input("brave_api_key", "Brave API key", Password),
+            Choice(
+                "web_safesearch",
+                "SafeSearch",
+                &[
+                    ("strict", "Strict"),
+                    ("moderate", "Moderate"),
+                    ("off", "Off"),
+                ],
+            ),
+            Input("web_search_region", "Region", Text("For example, us-en")),
+        ],
+        Remote => &[
+            Input("id", "Connection ID", Required("Unique ID for model names")),
+            Input("label", "Name", Required("Server name")),
+            Input("base_url", "Server URL", Required("https://example.com/v1")),
+            Input("api_key", "API key", Password),
+            Flag("llama_cpp_compatible", "Supports llama.cpp endpoints"),
+            Flag("enabled", "Include models in the library"),
+        ],
+        Mcp => &[
+            Input("id", "Server ID", Required("Unique ID")),
+            Input("name", "Name", Required("Server name")),
+            Input("command", "Command", Required("Executable on this host")),
+            Input("args", "Arguments", Arguments),
+            Flag("enabled", "Start the server and discover tools when saved"),
+            Hint(
+                "Enabled servers run commands on the selected host. Check the executable and arguments before saving.",
+            ),
+        ],
+        Automations => &[
+            Flag("enabled", "Allow automatic background work"),
+            Flag("persistent_agent_enabled", "Enable persistent Zots"),
+            Model("dream_model", "Dreaming model"),
+            Input("notify_webhook_url", "Notification webhook", Password),
+            Hint("Unattended Zot updates will be sent to this URL. Use a trusted endpoint."),
+            Heading("When to run"),
+            Input("timezone", "Time zone name", Required("America/Denver")),
+            Input(
+                "utc_offset_minutes",
+                "UTC offset (minutes)",
+                Integer(-840, 840),
+            ),
+            Input("window_start_hour", "Start hour (0–23)", Optional(0, 23)),
+            Input("window_end_hour", "End hour (0–23)", Optional(0, 23)),
+            Flag("idle_only", "Only while idle"),
+            Flag("require_ac_power", "Require AC power"),
+            Heading("Resource limits"),
+            Input(
+                "min_free_memory_mb",
+                "Minimum free memory (MiB)",
+                Optional(0, LIMIT),
+            ),
+            Input(
+                "max_background_memory_mb",
+                "Maximum model size (MiB)",
+                Optional(1, LIMIT),
+            ),
+            Input(
+                "max_cpu_load_percent",
+                "Maximum CPU load (%)",
+                Optional(1, 100),
+            ),
+            Choice(
+                "model_selection_policy",
+                "Model selection",
+                &[
+                    ("configured_only", "Configured"),
+                    ("prefer_loaded", "Prefer loaded"),
+                    ("auto_fit_fallback", "Auto fit"),
+                ],
+            ),
+            Model("fallback_model", "Fallback model"),
+            Input("max_concurrent_runs", "Concurrent runs", Integer(1, LIMIT)),
+            Input("max_run_seconds", "Seconds per run", Integer(1, LIMIT)),
+            Input("max_daily_runs", "Runs per day", Integer(1, LIMIT)),
+            Input("max_daily_tokens", "Tokens per day", Optional(1, i64::MAX)),
+        ],
+    }
+}

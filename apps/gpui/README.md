@@ -48,7 +48,18 @@ and attachments. An incognito chat requires confirmation before switching.
 - **Pair** lets you paste a one-time invitation. Bundled Mac builds also support **Scan QR Code**. Review the address, account and permissions before connecting.
 - **Invite Devices** is also available under **Manage → Pairing**. Chat and generation are selected by default. Choose additional permissions only for trusted devices. Automatic prefers a local network address, then Tailscale. Use Advanced for a custom HTTPS endpoint.
 - Creating a local invitation with automatic addressing opens the HTTPS listener on all interfaces. Invitations expire after five minutes or a single use. The listener stays open until you disable network access. Cancel a pending invite or revoke a paired device separately.
-- **Users & Devices** lets host administrators rename the host, add users and review or revoke devices.
+- **Users & Devices** lets administrators rename the host, add or remove members, control Agent and remote computer access, and revoke individual devices. Removing a member deletes their data on that host.
+
+## Settings
+
+Choose a host before opening **Manage**. Use **Save Changes** to apply edits and **Revert** to discard them. If the host reports a conflicting edit, refresh the page before trying again.
+
+- **Engine** controls hardware, context, sampling, reasoning, memory policy and runtime build defaults. Model Library overrides still take precedence.
+- **Chat**, **Agent**, **Computer Use**, **Generate** and **Voice** set workspace defaults. **Conversation Options** applies to the current chat.
+- **Automations** controls background execution, quotas, member access and notification delivery. Edit Zots and their goals, steer an upcoming review, create schedules, review dreaming changes, and cancel active runs. New schedules start disabled.
+- **Web Search**, **MCP Servers** and **Remote Models** configure host integrations. Leave masked key fields blank to keep the current key. Enabling an MCP server runs the configured command on the selected host.
+- **OpenAI Server** manages this computer. Start a fixed loopback endpoint for local apps, copy its URL and create a separate inference key for each app. Copy the key immediately. To replace a lost key, revoke it and create another. The local port defaults to 7615 and serves only `/v1/` routes. HTTPS access for other devices is separate and shared with pairing.
+- **Customization** keeps accent and automatic title preferences on this computer. Automatic titles use the current chat model after the first reply. Fast mode requires at least 20 generated tokens per second. Incognito chats skip this request.
 
 ## Workspaces
 
@@ -66,7 +77,7 @@ and attachments. An incognito chat requires confirmation before switching.
 ## Remaining differences
 
 The GPUI client processes one interactive request at a time. It uses prompted
-JSON for computer actions and requires manual approval for input. Persistent credentials are macOS-only. Swift still has more controls for engine defaults, automations, individual workspace settings, web search, MCP and remote servers, the OpenAI server and appearance. GPUI has a separate Desktop Updates page.
+JSON for computer actions and requires manual approval for input. Saved host profiles are macOS-only. OpenAI Server always requires authentication and issues individually revocable inference keys. A key also grants access to that user's chat history and memories through the host's regular API. GPUI keeps a separate Desktop Updates page.
 
 ## Checks
 

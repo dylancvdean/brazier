@@ -121,6 +121,7 @@ impl Connections {
     }
 
     pub fn update_users(&mut self, data: &Value, w: &mut Window, cx: &mut Context<Desktop>) {
+        self.confirm = None;
         self.new_user.update(cx, |s, cx| s.set_value("", w, cx));
         self.host_name.update(cx, |s, cx| {
             s.set_value(text(&data["daemon"]["display_name"]), w, cx)
@@ -683,8 +684,10 @@ impl Desktop {
         )
     }
 
-    fn device_list(&self, data: &Value, page: Page, cx: &Context<Self>) -> Div {
-        let mut body = column().gap_2().child(heading("Paired Devices"));
+    pub fn device_list(&self, data: &Value, page: Page, cx: &Context<Self>) -> Div {
+        let mut body = column()
+            .gap_2()
+            .child(heading("Paired Devices and API Keys"));
         if items(&data["clients"]).next().is_none() {
             body = body.child(caption("No paired devices", cx));
         }
@@ -767,7 +770,10 @@ impl Desktop {
                     ),
             )
             .child(heading("Users"));
-        for u in items(&self.panel["users"]) {
+        if items(&self.panel["users"]).any(|u| u["role"] == "member") {
+            body = body.child(notice(&text(&self.panel["warning"]), cx));
+        }
+        for (i, u) in items(&self.panel["users"]).enumerate() {
             body = body.child(
                 row()
                     .justify_between()
@@ -777,6 +783,54 @@ impl Desktop {
                         cx,
                     )),
             );
+            use gpui_kit::component::switch::Switch;
+            let id = text(&u["id"]);
+            let member = u["role"] == "member";
+            for (key, label) in [
+                ("agent_allowed", "Agent access"),
+                ("remote_computer_use", "Computer use from paired devices"),
+            ] {
+                if !member && key == "agent_allowed" {
+                    continue;
+                }
+                let id = id.clone();
+                body = body.child(
+                    Switch::new((key, i))
+                        .label(label)
+                        .checked(u[key] == true)
+                        .disabled(
+                            self.busy
+                                || (key == "remote_computer_use"
+                                    && u["agent_allowed"] != true
+                                    && u[key] != true),
+                        )
+                        .on_change(cx.listener(move |v, on, _, cx| {
+                            let mut patch = serde_json::json!({(key):*on});
+                            if key == "agent_allowed" && !on {
+                                patch["remote_computer_use"] = Value::Bool(false);
+                            }
+                            v.start(Job::Work(Command::EditUser(id.clone(), patch)));
+                            cx.notify()
+                        })),
+                );
+            }
+            if member {
+                let key = format!("user-{id}");
+                if c.confirm.as_ref() == Some(&key) {
+                    body=body.child(notice("Removing this user signs out their devices and permanently deletes their chats, memories, generations, sessions and files.",cx))
+                        .child(row().gap_2().child(control(("cancel-user",i),"Cancel",false,cx).on_click(cx.listener(|v,_,_,cx|{v.connections.confirm=None;cx.notify()})))
+                            .child(task(("delete-user",i),"Delete User and Data",Command::Revoke("users",id,Page::Users),cx).disabled(self.busy)));
+                } else {
+                    body = body.child(
+                        control(("remove-user", i), "Remove User…", false, cx)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.connections.confirm = Some(key.clone());
+                                cx.notify()
+                            })),
+                    );
+                }
+            }
         }
         body.child(
             row()

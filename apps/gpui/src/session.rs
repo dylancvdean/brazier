@@ -117,7 +117,9 @@ pub enum Event {
     ),
     Followup(String, uuid::Uuid, Result<Option<Value>>),
     Thread(String, Vec<Value>),
-    Created(String),
+    ApiKey(Value, String),
+    Created(String, String),
+    Title(String, String, String, Option<String>),
     Watching(bool),
     BrowserResolved(String),
     Snapshot(String, Vec<Value>, bool),
@@ -140,12 +142,89 @@ type Events = UnboundedSender<Event>;
 
 /// Queue checks are independent of the foreground stream and its control channel.
 pub struct QueueClient {
+    pub default_chat: String,
     api: std::sync::Arc<Daemon>,
     runtime: tokio::runtime::Handle,
     events: Events,
 }
 
+pub fn fast_model(stats: &Value) -> bool {
+    let ms = stats["decode_duration_ms"].as_f64().unwrap_or_default();
+    ms > 0. && stats["completion_tokens"].as_f64().unwrap_or_default() * 1000. >= 20. * ms
+}
+
+async fn generate_title(
+    api: &Daemon,
+    id: &str,
+    expected: &str,
+    model: &str,
+    prompt: &str,
+    reply: &str,
+) -> Result<String> {
+    let clip = |s: &str| s.chars().take(600).collect::<String>();
+    let body = json!({
+        "model":model,"tool_choice":"none","enable_reasoning":false,"max_tokens":32,"stream":false,
+        "messages":[
+            {"role":"system","content":"Write a title of 3 to 6 words. Return only the title without quotes, labels or punctuation."},
+            {"role":"user","content":format!("User: {}\nAssistant: {}",clip(prompt),clip(reply))}
+        ]
+    });
+    let request = api
+        .request(Method::POST, "/v1/chat/completions")
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(45));
+    let response = checked(request).await?.json::<Value>().await?;
+    let title = text(&response["choices"][0]["message"]["content"])
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_matches(['"', '\'', ' ', '.'])
+        .chars()
+        .take(72)
+        .collect::<String>();
+    anyhow::ensure!(!title.is_empty() && !title.starts_with('<'));
+    // Another device could have renamed this conversation during generation.
+    let path = format!("{CHATS}/{id}");
+    let latest = checked(api.request(Method::GET, &path))
+        .await?
+        .json::<Value>()
+        .await?;
+    anyhow::ensure!(latest["title"] == expected);
+    checked(
+        api.request(Method::PATCH, &path)
+            .json(&json!({"title":title})),
+    )
+    .await?;
+    Ok(title)
+}
+
 impl QueueClient {
+    pub fn suggest_title(
+        &self,
+        id: String,
+        expected: String,
+        model: String,
+        prompt: String,
+        reply: String,
+    ) -> tokio::task::AbortHandle {
+        let api = self.api.clone();
+        let events = self.events.clone();
+        self.runtime
+            .spawn(async move {
+                let title = generate_title(&api, &id, &expected, &model, &prompt, &reply)
+                    .await
+                    .ok();
+                let _ = events.unbounded_send(Event::Title(
+                    api.preference_scope(),
+                    id,
+                    expected,
+                    title,
+                ));
+            })
+            .abort_handle()
+    }
+
     pub fn advance(
         &self,
         session: String,
@@ -307,11 +386,12 @@ fn completion(history: &[Value], private: bool) -> Vec<Value> {
 }
 
 pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
-    let (chats, models, jobs, modes) = tokio::join!(
+    let (chats, models, jobs, modes, default_chat) = tokio::join!(
         api.list(CHATS),
         api.list("/v1/models"),
         api.list("/api/v1/models/downloads"),
-        crate::workspace::visit(api, &crate::workspace::Page::Modes)
+        crate::workspace::visit(api, &crate::workspace::Page::Modes),
+        crate::workspace::preferences::default_chat(api)
     );
     let downloads = download_list(api, jobs)?;
     events.unbounded_send(Event::Library(
@@ -321,6 +401,7 @@ pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
         modes.unwrap_or_default(),
         api.preference_scope(),
         Box::new(QueueClient {
+            default_chat,
             api: std::sync::Arc::new(api.background_client()),
             runtime: tokio::runtime::Handle::current(),
             events: events.clone(),
@@ -635,7 +716,7 @@ async fn execute(
                     .as_str()
                     .context("Missing conversation ID")?
                     .to_owned();
-                events.unbounded_send(Event::Created(chat.clone()))?;
+                events.unbounded_send(Event::Created(chat.clone(), title))?;
             }
             let body = json!({"role":"user","content":content,"parent_id":history.last().map(|m|&m["id"])});
             let saved = checked(

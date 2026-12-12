@@ -15,6 +15,7 @@ sha2.workspace = true
 hex.workspace = true
 tempfile = "3"
 semver = "1"
+shlex = "2"
 qrcode = { version = "0.14", default-features = false }
 png.workspace = true
 base64 = "0.22"

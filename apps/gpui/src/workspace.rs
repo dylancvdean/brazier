@@ -1,5 +1,7 @@
 mod browser;
 mod control;
+pub mod preferences;
+use crate::settings::Section;
 mod video;
 use crate::session::{Job, TranscriptTarget};
 use crate::{
@@ -43,11 +45,15 @@ pub enum Page {
     Modes,
     Support,
     Files(String),
+    Preferences(Section),
+    Customization,
     Settings,
 }
 impl Page {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Preferences(s) => s.label(),
+            Self::Customization => "Customization",
             Self::Chat => "Chat",
             Self::Voice => "Voice",
             Self::Devices => "Pairing",
@@ -90,6 +96,7 @@ pub struct AgentSettings {
 #[derive(Clone)]
 pub enum Action {
     Visit(Page),
+    Configure(preferences::Change),
     SetModes(Value),
     SupportBundle,
     Recommended(&'static str, Value),
@@ -107,6 +114,8 @@ pub enum Action {
     Revoke(&'static str, String, Page),
     Forget(String),
     AddUser(String),
+    IssueKey(String),
+    EditUser(String, Value),
     RenameHost(String),
     Search(String),
     FindKnowledge(String),
@@ -202,19 +211,26 @@ fn segment(s: &str) -> Result<&str> {
 
 pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
+        Page::Preferences(s) => preferences::load(api, *s).await?,
         Page::Modes => get(api, MODES).await?["modes"].take(),
         Page::Support => get(api, "/api/v1/daemon/info").await?,
         Page::Voice => get(api, "/api/v1/capabilities").await?,
         Page::Devices => crate::pairing::devices(api).await?,
         Page::Users => {
             let info = get(api, "/api/v1/daemon/info").await?;
-            let users = api.list(crate::pairing::USERS).await?;
+            let users = get(api, crate::pairing::USERS).await?;
             let clients = api.list("/api/v1/auth/clients").await?;
-            json!({"daemon":info["daemon"], "users":users, "clients":clients})
+            json!({"daemon":info["daemon"], "users":users["data"], "warning":users["agent_access_warning"], "clients":clients})
         }
         Page::Profile(id) => get(api, PROFILES).await?["models"][id].take(),
         Page::Recommendations => get(api, "/api/v1/recommendations").await?,
-        Page::Agents => get(api, AGENTS).await?,
+        Page::Agents => {
+            let mut data = get(api, AGENTS).await?;
+            if let Ok(pref) = get(api, preferences::AGENT).await {
+                data["default_runtime_id"] = pref["default_runtime_id"].clone();
+            }
+            data
+        }
         Page::Agent(id) => {
             let path = format!("{AGENTS}/{}", segment(id)?);
             // A terminal run guarantees its final message has been committed.
@@ -318,6 +334,14 @@ pub async fn execute(
         CheckInvite(_) | Claim(..) | Reconnect(_) | Forget(_) => {
             anyhow::bail!("Use the connection worker")
         }
+        Configure(change) => {
+            let (section, message) = preferences::save(api, change).await?;
+            notice = message;
+            if section == Section::Remote {
+                crate::session::refresh(api, events).await?;
+            }
+            Page::Preferences(section)
+        }
         SetModes(modes) => {
             checked(
                 api.request(Method::PUT, MODES)
@@ -363,6 +387,22 @@ pub async fn execute(
             ))
             .await?;
             page
+        }
+        EditUser(id, patch) => {
+            checked(
+                api.request(
+                    Method::PATCH,
+                    &format!("{}/{}", crate::pairing::USERS, segment(&id)?),
+                )
+                .json(&patch),
+            )
+            .await?;
+            Page::Users
+        }
+        IssueKey(name) => {
+            let (client, key) = preferences::issue_key(api, &name).await?;
+            events.unbounded_send(Event::ApiKey(client, key))?;
+            return Ok(());
         }
         AddUser(name) => {
             post(api, crate::pairing::USERS, json!({"name":name})).await?;

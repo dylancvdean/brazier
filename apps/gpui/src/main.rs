@@ -11,6 +11,7 @@ mod panels;
 #[cfg(mac_bundle)]
 mod scanner;
 mod session;
+mod settings;
 mod shell;
 mod smoke;
 #[cfg_attr(sparkle, path = "sparkle.rs")]
@@ -87,6 +88,11 @@ struct Desktop {
     page: Page,
     panel: Value,
     notice: String,
+    appearance: Value,
+    new_title: Option<String>,
+    fast_model: bool,
+    naming: std::collections::HashMap<String, tokio::task::AbortHandle>,
+    settings: settings::Form,
     editor: configure::Editor,
     build: configure::Build,
     fields: Fields,
@@ -277,6 +283,11 @@ impl Desktop {
             media_cancel: None,
             media_model: String::new(),
             preview: None,
+            appearance: settings::appearance::load(),
+            new_title: None,
+            fast_model: false,
+            naming: Default::default(),
+            settings: Default::default(),
             editor: Default::default(),
             build: configure::Build::new(window, cx),
             fields: Fields::new(window, cx),
@@ -408,6 +419,11 @@ impl Desktop {
             self.reasoning.clear();
             self.reply.clear();
         }
+        if let Job::Work(Command::Rename(id, _) | Command::Remove(id)) = &job
+            && let Some(task) = self.naming.remove(id)
+        {
+            task.abort();
+        }
         self.hosts.switching = switching;
         if sheet {
             self.connections.error = None;
@@ -429,6 +445,13 @@ impl Desktop {
         self.sync_error = None;
         self.notice.clear();
         self.preview = None;
+        if matches!(job, Job::Work(Command::Visit(Page::Customization))) {
+            self.status.clear();
+            self.page = Page::Customization;
+            self.panel = Value::Null;
+            self.settings = Default::default();
+            return;
+        }
         if matches!(job, Job::Work(Command::Visit(Page::Updates))) {
             if self.page == Page::Updates {
                 self.updater.check();
@@ -517,7 +540,32 @@ impl Desktop {
                     self.notice = "This conversation was deleted on the host.".into()
                 }
             }
-            Event::Created(id) => self.chat = id,
+            Event::ApiKey(client, key) => {
+                if self.page == Page::Preferences(settings::Section::Server) {
+                    if let Some(clients) = self.panel["clients"].as_array_mut() {
+                        clients.push(client);
+                    }
+                    self.settings.issued_key = Some(key);
+                }
+            }
+            Event::Created(id, title) => {
+                self.new_title = Some(title);
+                self.fast_model = false;
+                self.chat = id;
+            }
+            Event::Title(scope, id, expected, suggestion) => {
+                if scope == self.preference_scope {
+                    self.naming.remove(&id);
+                    if let Some(title) = suggestion
+                        && let Some(chat) = self
+                            .chats
+                            .iter_mut()
+                            .find(|chat| chat["id"] == id && chat["title"] == expected)
+                    {
+                        chat["title"] = Value::String(title);
+                    }
+                }
+            }
             Event::Watching(active) => {
                 self.watching = active;
                 if active {
@@ -554,6 +602,7 @@ impl Desktop {
             Event::Matches(q, items) => self.matches = Some((q, items)),
             Event::Reasoning(t) => self.reasoning.push_str(&t),
             Event::Stats(v) => {
+                self.fast_model = session::fast_model(&v);
                 self.stats = format!(
                     "{} prompt tokens · {} generated · {} ms",
                     v["prompt_tokens"], v["completion_tokens"], v["decode_duration_ms"]
@@ -604,6 +653,10 @@ impl Desktop {
                 for (_, (_, task)) in self.queued_in_flight.drain() {
                     task.abort();
                 }
+                for (_, task) in self.naming.drain() {
+                    task.abort();
+                }
+                self.new_title = None;
                 self.pending_browser.clear();
                 self.followups.clear();
                 self.paused_queues.clear();
@@ -621,6 +674,7 @@ impl Desktop {
                     tools,
                     ..Default::default()
                 };
+                self.settings = Default::default();
                 self.editor = Default::default();
                 self.build = configure::Build::new(window, cx);
                 self.fields = Fields::new(window, cx);
@@ -692,7 +746,34 @@ impl Desktop {
                         .agent
                         .update(cx, |s, cx| s.set_value("", window, cx));
                 }
+                if let Page::Preferences(section) = page {
+                    let tab = if self.page == page {
+                        self.settings.tab
+                    } else {
+                        0
+                    };
+                    self.settings = settings::Form::open(section, &data, window, cx);
+                    self.settings.tab = tab;
+                    if section == settings::Section::Chat && !notice.is_empty() {
+                        self.model = text(&data["default_chat_model"]);
+                        if self.model.is_empty() {
+                            self.model = self
+                                .models
+                                .iter()
+                                .find(|m| chat_model(m))
+                                .map(|m| text(&m["id"]))
+                                .unwrap_or_default();
+                        }
+                        self.remember();
+                    }
+                } else {
+                    self.settings = Default::default();
+                }
                 if page == Page::Agents {
+                    if data["default_runtime_id"].is_string() {
+                        self.fields.agent_settings.powerful =
+                            data["default_runtime_id"] == "powerful";
+                    }
                     self.agent_sessions = data
                         .get_mut("data")
                         .and_then(Value::as_array_mut)
@@ -707,6 +788,7 @@ impl Desktop {
                 if modes.is_object() || scope != self.preference_scope {
                     self.set_modes(modes, cx);
                 }
+                let default_chat = client.default_chat.clone();
                 self.queue_client = Some(client);
                 if self.preference_scope != scope {
                     self.preference_scope = scope;
@@ -739,7 +821,8 @@ impl Desktop {
                     self.model = self
                         .models
                         .iter()
-                        .find(|m| chat_model(m))
+                        .filter(|m| chat_model(m))
+                        .min_by_key(|m| m["id"] != default_chat)
                         .map(|m| text(&m["id"]))
                         .unwrap_or_default();
                 }
@@ -796,6 +879,31 @@ impl Desktop {
                 self.status = "Generating…".into()
             }
             Event::Finished(result) => {
+                if let Some(expected) = self.new_title.take()
+                    && result.is_ok()
+                    && self.streaming
+                    && !self.options.private
+                    && self.appearance["titles"] != "never"
+                    && (self.appearance["titles"] != "fast" || self.fast_model)
+                    && let Some(client) = &self.queue_client
+                    && let [user, answer] = self.messages.as_slice()
+                    && user["role"] == "user"
+                    && answer["role"] == "assistant"
+                    && !text(&answer["content"]).trim().is_empty()
+                    && self
+                        .chats
+                        .iter()
+                        .any(|chat| chat["id"] == self.chat && chat["title"] == expected)
+                {
+                    let task = client.suggest_title(
+                        self.chat.clone(),
+                        expected,
+                        self.model.clone(),
+                        text(&user["content"]),
+                        text(&answer["content"]),
+                    );
+                    self.naming.insert(self.chat.clone(), task);
+                }
                 self.busy = false;
                 if std::mem::take(&mut self.tools_request)
                     && result.is_err()
@@ -1812,6 +1920,9 @@ impl Render for Desktop {
         pane = match self.page {
             Page::Models | Page::Downloads => pane.child(self.models(cx)),
             Page::Chat => pane.child(self.conversation(window, cx)),
+            Page::Preferences(section) => pane
+                .child(self.workspace(cx))
+                .children(self.settings_footer(section, cx)),
             _ => pane.child(self.workspace(cx)),
         };
         column()
