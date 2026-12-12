@@ -519,3 +519,31 @@ async fn switching_settings_replaces_the_old_form_while_loading(cx: &mut TestApp
     })
     .await;
 }
+
+#[gpui_kit::test]
+async fn background_keeps_work_and_drafts_but_stops_interactive_capture(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        w.input("unfinished draft", cx);
+        view.update(cx, |v, cx| {
+            v.busy = true;
+            v.streaming = true;
+            v.stop_interactive_capture();
+            assert!(requests.try_recv().is_err());
+            assert_eq!(v.draft.read(cx).value().as_ref(), "unfinished draft");
+            assert!(v.streaming);
+            v.streaming = false;
+            v.voice_live = true;
+            v.stop_interactive_capture();
+            assert!(matches!(requests.try_recv(), Ok(Job::Stop)));
+            v.voice_live = false;
+            v.dictating = true;
+            v.stop_interactive_capture();
+            assert!(matches!(requests.try_recv(), Ok(Job::Stop)));
+            v.dictating = false;
+            v.page = Page::Control;
+            v.stop_interactive_capture();
+            assert!(matches!(requests.try_recv(), Ok(Job::Stop)));
+        });
+    })
+    .await;
+}

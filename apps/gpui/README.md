@@ -2,7 +2,16 @@
 
 Build the Rust client alongside its daemon with `cargo build --locked -p brazier -p brazierd -p brazier-safety --features brazierd/voice`.
 Start it with `cargo run --locked -p brazier`. Set `BRAZIER_DATA_DIR` before launch
-for a separate test profile. Closing the app stops only a daemon it started.
+for a separate test profile.
+
+Closing the window keeps Brazier running, including downloads, the current draft
+and its local daemon. Closing also stops microphone capture and interactive
+desktop control. Use **Show Brazier** in the menu bar or system tray to return,
+or launch the app again. Wayland and desktops without a tray use minimization
+so the window remains available from the task switcher.
+
+Choose **Quit Brazier** in the tray or command palette to exit. Quitting stops
+only a daemon that Brazier started.
 
 The window follows system appearance at startup and while open. On macOS,
 launch a test bundle with `BRAZIER_APPEARANCE_SMOKE=1` and a temporary
@@ -19,6 +28,8 @@ Choose **Tools** in the composer to toggle tools and memory recall.
 
 | Action | macOS | Windows and Linux |
 | --- | --- | --- |
+| Close to background | ⌘W | Ctrl+W |
+| Quit Brazier | ⌘Q | Ctrl+Q |
 | Find a command, model or conversation | ⌘K | Ctrl+K |
 | New chat | ⌘N | Ctrl+N |
 | Search conversations | ⌘F | Ctrl+F |

@@ -1,4 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod background;
 mod configure;
 mod connections;
 mod daemon;
@@ -44,6 +45,7 @@ enum AfterDiscard {
 }
 
 struct Desktop {
+    tray: Option<background::TrayIcon>,
     updater: updates::Updater,
     runtime: tokio::runtime::Handle,
     hosts: hosts::Hosts,
@@ -240,6 +242,7 @@ impl Desktop {
         })
         .detach();
         let mut view = Self {
+            tray: None,
             updater: updates::Updater::new(runtime.clone(), cx),
             runtime,
             hosts: hosts::Hosts::default(),
@@ -1994,54 +1997,75 @@ fn main() {
         });
         return;
     }
+    let (requests, inbox) = futures::channel::mpsc::unbounded();
+    #[cfg(not(target_os = "macos"))]
+    let _instance = match background::instance(
+        &brazier_protocol::desktop::default_data_dir(),
+        requests.clone(),
+    ) {
+        Ok(Some(owner)) => Some(owner),
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("Cannot listen for Brazier relaunches: {e:#}");
+            None
+        }
+    };
     let (jobs, rx) = tokio::sync::mpsc::unbounded_channel();
     let (tx, events) = futures::channel::mpsc::unbounded();
     let worker = runtime.spawn(session::run(rx, tx)).map(|_| ()).shared();
     let shutdown = worker.clone();
     let handle = runtime.handle().clone();
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
+    let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    #[cfg(target_os = "macos")]
+    application.on_reopen({
+        let requests = requests.clone();
+        move |_| {
+            let _ = requests.unbounded_send(background::Request::Show);
+        }
+    });
+    application.run(move |cx| {
+        gpui_kit::init(cx);
+        #[cfg(target_os = "macos")]
+        shell::menus(cx);
+        // On macOS an updater relaunch may terminate AppKit without returning
+        // from run(). Wait for the session to release any daemon it owns.
+        cx.on_app_quit(move |_| shutdown.clone()).detach();
+        let options = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some("Brazier".into()),
+                appears_transparent: cfg!(target_os = "macos"),
+                traffic_light_position: cfg!(target_os = "macos").then(|| point(px(19.), px(19.))),
+            }),
+            app_owns_titlebar_drag: cfg!(target_os = "macos"),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1280.), px(780.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(760.), px(540.))),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            ember::sync(window, cx);
+            window
+                .observe_window_appearance(|window, cx| {
+                    ember::sync(window, cx);
+                    cx.refresh_windows();
+                })
+                .detach();
             #[cfg(target_os = "macos")]
-            shell::menus(cx);
-            // On macOS an updater relaunch may terminate AppKit without returning
-            // from run(). Wait for the session to release any daemon it owns.
-            cx.on_app_quit(move |_| shutdown.clone()).detach();
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
-            let options = WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Brazier".into()),
-                    appears_transparent: cfg!(target_os = "macos"),
-                    traffic_light_position: cfg!(target_os = "macos")
-                        .then(|| point(px(19.), px(19.))),
-                }),
-                app_owns_titlebar_drag: cfg!(target_os = "macos"),
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1280.), px(780.)),
-                    cx,
-                ))),
-                window_min_size: Some(size(px(760.), px(540.))),
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                ember::sync(window, cx);
-                window
-                    .observe_window_appearance(|window, cx| {
-                        ember::sync(window, cx);
-                        cx.refresh_windows();
-                    })
-                    .detach();
-                #[cfg(target_os = "macos")]
-                if std::env::var("BRAZIER_APPEARANCE_SMOKE").as_deref() == Ok("1") {
-                    smoke::appearance(window, cx);
-                }
-                cx.new(|cx| Desktop::new(window, cx, handle, jobs, events))
-            })
-            .detach_and_log_err(cx);
-            cx.activate(true);
-        });
+            if std::env::var("BRAZIER_APPEARANCE_SMOKE").as_deref() == Ok("1") {
+                smoke::appearance(window, cx);
+            }
+            #[cfg(target_os = "linux")]
+            window.set_app_id("brazier");
+            let view = cx.new(|cx| Desktop::new(window, cx, handle, jobs, events));
+            background::attach(&view, window, cx, requests, inbox);
+            view
+        })
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
     runtime.block_on(async {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(8), worker).await;
     });

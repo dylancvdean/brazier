@@ -112,6 +112,8 @@ pub(super) enum Entry {
     Downloads,
     Manage,
     CheckUpdates,
+    Background,
+    Quit,
     Stop,
     Visit(Page),
     Mode(usize),
@@ -121,6 +123,7 @@ pub(super) enum Entry {
 }
 
 const SHORTCUTS: &[(&str, bool, Entry)] = &[
+    ("w", false, Entry::Background),
     ("n", false, Entry::New),
     ("n", true, Entry::Incognito),
     ("i", true, Entry::Privacy),
@@ -225,6 +228,7 @@ fn set_menu(modes: &Value, cx: &mut App) {
         Menu::new("File").items([
             MenuItem::action("New Chat", Entry::New),
             MenuItem::action("New Incognito Chat", Entry::Incognito),
+            MenuItem::action("Close Window", Entry::Background),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", input::Undo, OsAction::Undo),
@@ -442,6 +446,8 @@ impl Desktop {
             return;
         }
         match entry {
+            Entry::Background => self.background(window, cx),
+            Entry::Quit => cx.quit(),
             Entry::Stop => self.stop_response(),
             Entry::Sidebar => self.sidebar_visible = !self.sidebar_visible,
             Entry::Downloads => self.open_downloads(window, cx),
@@ -521,6 +527,7 @@ impl Desktop {
             add("New Incognito Chat", "Chat", Entry::Incognito);
             add("Choose Model…", "Chat", Entry::ChooseModel);
             add("Check for Updates…", "Brazier", Entry::CheckUpdates);
+            add("Quit Brazier", "Brazier", Entry::Quit);
             add(
                 if self.options.private {
                     "Leave Incognito"
@@ -566,6 +573,16 @@ impl Desktop {
 
     pub fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        if !cfg!(target_os = "macos")
+            && key.key == "q"
+            && key.modifiers.control
+            && !key.modifiers.alt
+            && !key.modifiers.shift
+        {
+            cx.quit();
+            cx.stop_propagation();
+            return;
+        }
         if self.picker.is_some() {
             if matches!(self.picker, Some(Picker::Models | Picker::Commands))
                 && self.filter.read(cx).is_composing()
