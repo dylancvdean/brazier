@@ -30,7 +30,7 @@ pub(super) struct Source {
     path: tempfile::TempPath,
     format: &'static str,
     duration: f32,
-    video: Option<u32>,
+    video: bool,
     audio: bool,
 }
 
@@ -50,7 +50,7 @@ impl Source {
                     "-f",
                     format,
                     "-show_entries",
-                    "format=duration:stream=index,codec_type:stream_disposition=attached_pic,still_image",
+                    "format=duration:stream=codec_type",
                     "-of",
                     "json",
                     "-i",
@@ -76,17 +76,9 @@ impl Source {
         let streams = data["streams"]
             .as_array()
             .context("Missing media streams")?;
-        let video = streams.iter().find_map(|stream| {
-            if stream["codec_type"] != "video"
-                || stream["disposition"]["attached_pic"] == 1
-                || stream["disposition"]["still_image"] == 1
-            {
-                return None;
-            }
-            u32::try_from(stream["index"].as_u64()?).ok()
-        });
+        let video = streams.iter().any(|s| s["codec_type"] == "video");
         let audio = streams.iter().any(|s| s["codec_type"] == "audio");
-        ensure!(video.is_some() || audio, "No playable media streams");
+        ensure!(video || audio, "No playable media streams");
         Ok(Self {
             path,
             format,
@@ -108,16 +100,7 @@ impl Source {
             "fps={FPS},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
         );
         let mut decoder = video::decoder(&self.path, self.format, position);
-        let stream = self.video.context("No playable video stream")?;
-        decoder.args([
-            "-map",
-            &format!("0:{stream}"),
-            "-an",
-            "-vf",
-            &filter,
-            "-pix_fmt",
-            "bgra",
-        ]);
+        decoder.args(["-map", "0:v:0", "-an", "-vf", &filter, "-pix_fmt", "bgra"]);
         if still {
             decoder.args(["-frames:v", "1"]);
         }
@@ -188,10 +171,8 @@ impl Source {
             let aligned = bytes.len() - bytes.len() % 8;
             if aligned != 0 {
                 let block: Vec<f32> = bytes[..aligned]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .copied()
+                    .as_chunks::<4>().0
+                    .iter().copied()
                     .map(f32::from_le_bytes)
                     .collect();
                 bytes.drain(..aligned);
@@ -379,7 +360,7 @@ impl Player {
         self.playing_since = None;
         self.error = None;
         self.update_seek(window, cx);
-        if (!play && self.source.video.is_none()) || self.position >= self.source.duration {
+        if (!play && !self.source.video) || self.position >= self.source.duration {
             return;
         }
         let (frames, mut incoming) = mpsc::channel(1);
@@ -391,7 +372,7 @@ impl Player {
         let mut task = DecoderTask(self.runtime.spawn(async move {
             tokio::try_join!(
                 async {
-                    if source.video.is_some() {
+                    if source.video {
                         source.video(position, start, !play, frames).await?;
                     }
                     Ok::<_, anyhow::Error>(())
@@ -534,49 +515,6 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires FFmpeg and FFprobe"]
-    async fn mp3_cover_art_is_not_a_video_stream() -> Result<()> {
-        let file = tempfile::NamedTempFile::new()?.into_temp_path();
-        let status = tokio::process::Command::new(video::executable("ffmpeg"))
-            .args([
-                "-y",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=duration=1",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=size=32x32",
-                "-map",
-                "0:a",
-                "-map",
-                "1:v",
-                "-c:a",
-                "libmp3lame",
-                "-c:v",
-                "mjpeg",
-                "-threads:v",
-                "1",
-                "-frames:v",
-                "1",
-                "-disposition:v",
-                "attached_pic",
-                "-f",
-                "mp3",
-            ])
-            .arg(&file)
-            .status()
-            .await?;
-        ensure!(status.success(), "Creating MP3 cover art fixture");
-        let source = Source::probe(file, "mp3").await?;
-        assert!(source.audio && source.video.is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "requires FFmpeg and FFprobe"]
     async fn video_attachment_decodes_different_frames_after_seek() -> Result<()> {
         let file = tempfile::NamedTempFile::new()?.into_temp_path();
         let status = tokio::process::Command::new(video::executable("ffmpeg"))
@@ -602,7 +540,7 @@ mod tests {
             .await?;
         ensure!(status.success(), "Creating playback fixture");
         let source = Source::probe(file, "mov").await?;
-        assert!(source.video.is_some() && source.audio && source.duration >= 2.);
+        assert!(source.video && source.audio && source.duration >= 2.);
         let frame_at = async |position| {
             let (sender, mut receiver) = mpsc::channel(1);
             source.video(position, Instant::now(), true, sender).await?;
