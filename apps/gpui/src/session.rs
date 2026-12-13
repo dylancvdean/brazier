@@ -818,7 +818,7 @@ pub(crate) async fn user_content(
     Ok(json!(parts))
 }
 
-const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BLOB_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
 pub(crate) fn validate_clipboard_image(image: &gpui_kit::Image) -> Result<()> {

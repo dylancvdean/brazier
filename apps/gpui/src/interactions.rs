@@ -79,6 +79,33 @@ async fn chat_reconnect_follows_only_the_selected_non_private_turn(cx: &mut Test
 }
 
 #[gpui_kit::test]
+async fn incognito_previews_inline_images_but_never_loads_host_or_file_urls(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.reset_chat(true, w, cx);
+            v.receive(Event::Thread(String::new(), vec![json!({
+                "id":"private", "role":"user", "content":[
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII="}},
+                    {"type":"image_url","image_url":{"url":"https://host.example/private.png"}},
+                    {"type":"image_url","image_url":{"url":"file:///private.png"}},
+                    {"type":"brazier_blob","brazier_blob":{"sha256":"host-blob","mime_type":"image/png"}}
+                ]
+            })]), w, cx);
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("expand-image").len(), 1);
+        assert!(w.try_find("save").is_none());
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| v.reset_chat(false, w, cx));
+        w.render_frame(cx);
+        assert!(w.try_find("expand-image").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn reopening_a_streaming_conversation_selects_it_again(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {

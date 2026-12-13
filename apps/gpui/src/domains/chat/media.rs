@@ -1,6 +1,7 @@
 use crate::*;
 use super::playback::{Player, Source};
 use anyhow::{Context as _, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -11,6 +12,7 @@ use tokio::io::AsyncWriteExt as _;
 #[derive(Default)]
 pub(crate) struct ChatMedia {
     images: HashMap<String, Result<Arc<Image>, String>>,
+    private_images: HashMap<(String, usize), Option<Arc<Image>>>,
     loading: HashSet<String>,
     saves: HashMap<String, Result<(), String>>,
     saving: HashSet<String>,
@@ -40,6 +42,18 @@ fn image_format(mime: &str) -> Option<ImageFormat> {
         "image/gif" => ImageFormat::Gif,
         _ => return None,
     })
+}
+
+fn private_image(part: &Value) -> Option<Arc<Image>> {
+    let url = part["image_url"]["url"].as_str()?;
+    let (mime, encoded) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    let format = image_format(mime)?;
+    if encoded.len() > session::MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 {
+        return None;
+    }
+    let bytes = STANDARD.decode(encoded).ok()?;
+    (bytes.len() <= session::MAX_ATTACHMENT_BYTES)
+        .then(|| Arc::new(Image::from_bytes(format, bytes)))
 }
 
 fn playback_format(mime: &str) -> Option<&'static str> {
@@ -145,6 +159,18 @@ async fn load_playback(
 impl Desktop {
     pub(crate) fn load_chat_images(&mut self, cx: &mut Context<Self>) {
         if self.options.private {
+            for message in &self.messages {
+                let Some(id) = message["id"].as_str() else {
+                    continue;
+                };
+                for (index, part) in message["content"].as_array().into_iter().flatten().enumerate() {
+                    if part["type"] == "image_url" {
+                        self.chat_media.private_images
+                            .entry((id.to_owned(), index))
+                            .or_insert_with(|| private_image(part));
+                    }
+                }
+            }
             return;
         }
         let blobs: Vec<_> = self
@@ -294,16 +320,20 @@ impl Desktop {
     pub(super) fn chat_attachments(&self, message: &Value, cx: &Context<Self>) -> impl IntoElement {
         let mut cards = column().gap(px(space::SM));
         if self.options.private {
-            for part in message["content"].as_array().into_iter().flatten() {
+            let id = message["id"].as_str().unwrap_or_default();
+            for (index, part) in message["content"].as_array().into_iter().flatten().enumerate() {
                 let label = match part["type"].as_str() {
                     Some("image_url") => "Private image",
                     Some("private_attachment") => part["name"].as_str().unwrap_or("Private attachment"),
                     _ => continue,
                 };
                 cards = cards.child(
-                    row().gap(px(space::SM))
-                        .child(Icon::new(Glyph::Paperclip).small())
-                        .child(caption(label.to_owned(), cx)),
+                    column().id(("private-attachment", index)).gap(px(space::SM))
+                        .child(row().gap(px(space::SM))
+                            .child(Icon::new(Glyph::Paperclip).small())
+                            .child(caption(label.to_owned(), cx)))
+                        .when_some(self.chat_media.private_images.get(&(id.to_owned(), index)).and_then(Option::as_ref),
+                            |card, image| card.child(Self::chat_image_preview(label.to_owned(), image.clone(), cx))),
                 );
             }
             return cards;
@@ -385,27 +415,7 @@ impl Desktop {
                 let loading = self.chat_media.loading.contains(hash);
                 match self.chat_media.images.get(hash) {
                     Some(Ok(image)) => {
-                        let image = image.clone();
-                        let preview = image.clone();
-                        attachment = attachment.child(
-                            div()
-                                .id("expand-image")
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    let focus = cx.focus_handle();
-                                    focus.focus(window, cx);
-                                    view.chat_media.fullscreen =
-                                        Some((name.clone(), preview.clone(), focus));
-                                    cx.notify();
-                                }))
-                                .child(
-                                    img(image)
-                                        .max_w_full()
-                                        .max_h(px(space::LG * 14.))
-                                        .rounded(px(radius::CONTROL))
-                                        .object_fit(ObjectFit::Contain),
-                                ),
-                        );
+                        attachment = attachment.child(Self::chat_image_preview(name.clone(), image.clone(), cx));
                     }
                     result => {
                         let hash = hash.to_owned();
@@ -438,6 +448,20 @@ impl Desktop {
             cards = cards.child(attachment);
         }
         cards
+    }
+
+    fn chat_image_preview(name: String, image: Arc<Image>, cx: &Context<Self>) -> impl IntoElement {
+        let preview = image.clone();
+        div().id("expand-image").cursor_pointer()
+            .on_click(cx.listener(move |view, _, window, cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                view.chat_media.fullscreen = Some((name.clone(), preview.clone(), focus));
+                cx.notify();
+            }))
+            .child(img(image).max_w_full().max_h(px(space::LG * 14.))
+                .rounded(px(radius::CONTROL)).object_fit(ObjectFit::Contain))
+            .test_support()
     }
 
     pub(crate) fn chat_image_overlay(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
