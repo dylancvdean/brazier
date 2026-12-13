@@ -410,7 +410,20 @@ impl Desktop {
             .flex_shrink_0();
         let body = if matches!(
             self.page,
-            Page::Generate | Page::Computer | Page::Voice | Page::Agent(_)
+            Page::Generate
+                | Page::Computer
+                | Page::Voice
+                | Page::Agent(_)
+                | Page::Customization
+                | Page::Preferences(
+                    settings::Section::Engine
+                        | settings::Section::Chat
+                        | settings::Section::Agent
+                        | settings::Section::Computer
+                        | settings::Section::Generate
+                        | settings::Section::Voice
+                        | settings::Section::Web
+                )
         ) {
             column().gap_4().flex_shrink_0()
         } else {
@@ -455,7 +468,19 @@ impl Desktop {
                     d.child(
                         row()
                             .justify_between()
+                            .gap_2()
                             .child(panel_title(self.page.panel_icon(), self.page.label(), cx))
+                            .when(matches!(self.page, Page::Preferences(_)), |r| {
+                                r.child(div().flex_1().min_w_0()).child(
+                                    caption(self.host_name(), cx)
+                                        .truncate()
+                                        .max_w(relative(0.4))
+                                        .bg(cx.theme().muted)
+                                        .rounded_full()
+                                        .px_3()
+                                        .py_1(),
+                                )
+                            })
                             .child(
                                 icon_button("refresh", Glyph::RefreshCw, "Refresh")
                                     .disabled(self.busy)
@@ -2546,10 +2571,19 @@ impl Desktop {
         body
     }
     pub fn settings_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        let label_for = |name: &'static str| {
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .pt_3()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(name)
+        };
         body = body
             .child(self.residency_card(cx))
-            .child(heading("Sampling preset"));
-        let mut presets = row().gap_2().flex_wrap();
+            .child(label_for("Sampling preset"));
+        let mut presets = row().gap_1().flex_wrap();
         for (id, label, temp) in [
             ("preset-coding", "Coding · 0.15", Some(0.15f32)),
             ("preset-balanced", "Balanced · 0.7", Some(0.7f32)),
@@ -2557,15 +2591,15 @@ impl Desktop {
             ("preset-greedy", "Greedy · 0.0", Some(0.0f32)),
         ] {
             let active = self.options.temperature == temp;
-            presets = presets.child(control(id, label, active, cx).on_click(cx.listener(
+            presets = presets.child(choice_button(id, label, active, cx).on_click(cx.listener(
                 move |v, _, _, cx| {
                     v.options.temperature = temp;
                     cx.notify()
                 },
             )));
         }
-        body = body.child(presets).child(heading("Context length"));
-        let mut ctx_row = row().gap_2().flex_wrap();
+        body = body.child(presets).child(label_for("Context length"));
+        let mut ctx_row = row().gap_1().flex_wrap();
         for (label, len) in [
             ("Default", None),
             ("4K", Some(4096u32)),
@@ -2576,7 +2610,7 @@ impl Desktop {
             ("128K", Some(131072)),
         ] {
             ctx_row = ctx_row.child(
-                control(
+                choice_button(
                     ("ctx-len", len.unwrap_or_default() as usize),
                     label,
                     self.options.context_length == len,
@@ -2588,27 +2622,27 @@ impl Desktop {
                 })),
             );
         }
-        body = body.child(ctx_row).child(heading("Reasoning"));
-        let mut line = row().gap_2();
+        body = body.child(ctx_row).child(label_for("Reasoning"));
+        let mut line = row().gap_1().flex_wrap();
         for (label, value) in [
             ("Model default", None),
             ("On", Some(true)),
             ("Off", Some(false)),
         ] {
             line = line.child(
-                control(label, label, self.options.reasoning == value, cx).on_click(cx.listener(
-                    move |v, _, _, cx| {
+                choice_button(label, label, self.options.reasoning == value, cx).on_click(
+                    cx.listener(move |v, _, _, cx| {
                         v.options.reasoning = value;
                         cx.notify()
-                    },
-                )),
+                    }),
+                ),
             )
         }
-        body = body.child(line).child(heading("Maximum reply tokens"));
-        let mut line = row().gap_2();
+        body = body.child(line).child(label_for("Maximum reply tokens"));
+        let mut line = row().gap_1().flex_wrap();
         for n in [None, Some(512), Some(2048), Some(8192)] {
             line = line.child(
-                control(
+                choice_button(
                     ("limit", n.unwrap_or_default() as usize),
                     n.map(|x| x.to_string()).unwrap_or_else(|| "Default".into()),
                     self.options.tokens == n,
@@ -2620,8 +2654,8 @@ impl Desktop {
                 })),
             )
         }
-        body = body.child(line).child(heading("Temperature"));
-        let mut line = row().gap_2();
+        body = body.child(line).child(label_for("Temperature"));
+        let mut line = row().gap_1().flex_wrap();
         for (i, value) in [None, Some(0.0f32), Some(0.3), Some(0.7), Some(1.)]
             .into_iter()
             .enumerate()
@@ -2630,7 +2664,7 @@ impl Desktop {
                 .map(|x| x.to_string())
                 .unwrap_or_else(|| "Default".into());
             line = line.child(
-                control(
+                choice_button(
                     ("temperature", i),
                     label,
                     self.options.temperature == value,
@@ -2642,7 +2676,7 @@ impl Desktop {
                 })),
             );
         }
-        body = body.child(line).child(heading("Conversations")).child(
+        body = body.child(line).child(label_for("Conversations")).child(
             control("import", "Import JSON", false, cx)
                 .on_click(cx.listener(|v, _, _, cx| v.pick_file(true, cx))),
         );
@@ -2669,12 +2703,12 @@ impl Desktop {
                 ))
             } else {
                 body.child(
-                    control("delete", "Delete chat…", false, cx).on_click(cx.listener(
-                        |v, _, _, cx| {
+                    control("delete", "Delete chat…", false, cx)
+                        .text_color(cx.theme().danger)
+                        .on_click(cx.listener(|v, _, _, cx| {
                             v.confirm_delete = true;
                             cx.notify()
-                        },
-                    )),
+                        })),
                 )
             };
         }

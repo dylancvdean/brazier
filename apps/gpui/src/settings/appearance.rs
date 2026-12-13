@@ -107,7 +107,7 @@ impl Desktop {
         selected: bool,
         cx: &Context<Self>,
     ) -> Button {
-        control(value, label, selected, cx).on_click(cx.listener(move |v, _, window, cx| {
+        choice_button(value, label, selected, cx).on_click(cx.listener(move |v, _, window, cx| {
             let mut settings = v.appearance.clone();
             settings[key] = json!(value);
             match save(&settings) {
@@ -141,13 +141,11 @@ impl Desktop {
                 } else {
                     a.light
                 }));
-            swatches = swatches.child(row().gap_1().child(swatch).child(self.local_option(
-                "accent",
-                a.id,
-                a.name,
-                accent == a.id,
-                cx,
-            )));
+            swatches = swatches.child(
+                self.local_option("accent", a.id, a.name, accent == a.id, cx)
+                    .h(px(34.))
+                    .child(swatch),
+            );
         }
         let mut modes = row().gap_2().flex_wrap();
         for (id, label) in [
@@ -157,12 +155,28 @@ impl Desktop {
         ] {
             modes = modes.child(self.local_option("titles", id, label, titles == id, cx));
         }
-        body=body.child(heading("Accent color")).child(swatches).child(heading("Automatic chat titles")).child(modes)
-            .child(caption(concat!(
-                "Ask the current model for a short title after its first reply. ",
-                "Fast models generate at least 20 tokens per second. Private chats are excluded."
-            ),cx))
-            .child(heading("Desktop updates"));
+        let help = concat!(
+            "Ask the current model for a short title after its first reply. ",
+            "Fast models generate at least 20 tokens per second. Private chats are excluded."
+        );
+        body = body
+            .child(
+                section_card(cx)
+                    .child(heading("Accent color").mt_0())
+                    .child(swatches),
+            )
+            .child(
+                section_card(cx)
+                    .child(heading("Automatic chat titles").mt_0())
+                    .child(modes)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().secondary_foreground)
+                            .child(help),
+                    ),
+            )
+            .child(heading("Desktop updates").mt_0());
         self.updater.panel(body, cx)
     }
 }

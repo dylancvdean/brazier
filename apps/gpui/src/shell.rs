@@ -846,11 +846,31 @@ impl Desktop {
                     .track_focus(&self.overlay_focus)
                     .max_h(px(410.))
                     .child(
-                        row().justify_between().child(page_title(title)).child(
-                            icon_button("close-panel", Glyph::X, "Close")
-                                .ghost()
-                                .on_click(cx.listener(|v, _, w, cx| v.dismiss_picker(w, cx))),
-                        ),
+                        row()
+                            .justify_between()
+                            .flex_shrink_0()
+                            .pb_2()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(if tools {
+                                            Glyph::Wrench
+                                        } else {
+                                            Glyph::SlidersHorizontal
+                                        })
+                                        .small()
+                                        .text_color(cx.theme().primary),
+                                    )
+                                    .child(heading(title).mt_0()),
+                            )
+                            .child(
+                                icon_button("close-panel", Glyph::X, "Close")
+                                    .ghost()
+                                    .on_click(cx.listener(|v, _, w, cx| v.dismiss_picker(w, cx))),
+                            ),
                     )
                     .child(
                         column()

@@ -39,6 +39,10 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.button_primary_hover = theme.primary_hover;
         theme.button_primary_active = theme.primary_active;
         theme.button_primary_foreground = theme.primary_foreground;
+        // Switches read the component tokens directly, including after an accent change.
+        theme.tokens.primary = theme.primary.into();
+        theme.tokens.switch = color(0x424248, 0xbcbcc4).into();
+        theme.tokens.switch_thumb = color(0x161618, 0xffffff).into();
         theme.radius = px(7.);
         theme.shadow = false;
     });
@@ -203,6 +207,21 @@ pub fn control(
             .border_color(cx.theme().input)
             .text_color(cx.theme().secondary_foreground)
     }
+}
+
+pub fn choice_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    cx: &App,
+) -> Button {
+    control(id, label, false, cx)
+        .toggled(selected)
+        .when(selected, |b| {
+            b.bg(cx.theme().accent)
+                .border_color(cx.theme().primary.opacity(0.5))
+                .text_color(cx.theme().primary)
+        })
 }
 
 pub fn section_card(cx: &App) -> Div {

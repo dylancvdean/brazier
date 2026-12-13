@@ -250,13 +250,7 @@ impl Desktop {
                 .iter()
                 .any(|r| r["id"] == value && r["available"] == false);
         let value = value.to_owned();
-        control((key, i), label, false, cx)
-            .toggled(selected)
-            .when(selected, |b| {
-                b.bg(cx.theme().accent)
-                    .border_color(cx.theme().primary.opacity(0.45))
-                    .text_color(cx.theme().primary)
-            })
+        choice_button((key, i), label, selected, cx)
             .disabled(self.busy || unavailable)
             .on_click(cx.listener(move |v, _, w, cx| {
                 v.settings.draft[key] = if value.is_empty() {
@@ -281,23 +275,28 @@ impl Desktop {
         let active = self.settings.expanded == Some(key);
         let id = text(&self.settings.draft[key]);
         let mut content = column().gap_2().child(
-            row().gap_2().justify_between().child(label).child(
-                control(
-                    key,
-                    if id.is_empty() {
-                        "Automatic ▾".into()
-                    } else {
-                        format!("{} ▾", model_name(&id))
-                    },
-                    active,
-                    cx,
-                )
-                .disabled(self.busy)
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.settings.expanded = (!active).then_some(key);
-                    cx.notify()
-                })),
-            ),
+            row()
+                .gap_2()
+                .flex_wrap()
+                .justify_between()
+                .child(label)
+                .child(
+                    choice_button(
+                        key,
+                        if id.is_empty() {
+                            "Automatic ▾".into()
+                        } else {
+                            format!("{} ▾", model_name(&id))
+                        },
+                        active,
+                        cx,
+                    )
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.settings.expanded = (!active).then_some(key);
+                        cx.notify()
+                    })),
+                ),
         );
         if active {
             content = content.child(self.setting_choice(key, 0, "", "Automatic".into(), cx));
@@ -376,11 +375,18 @@ impl Desktop {
                         continue;
                     }
                     let input = Input::new(&form.inputs[key])
+                        .bg(cx.theme().background)
+                        .aria_label(label)
                         .disabled(self.busy || (secret && form.clear_key));
                     content = content.child(
                         row()
                             .gap_3()
-                            .child(div().w(px(222.)).child(label))
+                            .child(
+                                div()
+                                    .w(relative(0.40))
+                                    .text_color(cx.theme().secondary_foreground)
+                                    .child(label),
+                            )
                             .child(div().flex_1().min_w_0().child(input)),
                     );
                     if secret
@@ -432,23 +438,27 @@ impl Desktop {
                 Field::Model(key, label) => content.child(self.model_setting(key, label, cx)),
                 Field::Targets => {
                     let hw = &self.panel["hardware"];
-                    let mut choices = row().gap_2().flex_wrap().child(self.setting_choice(
-                        "target",
-                        0,
-                        "auto",
-                        format!("Automatic · {}", text(&hw["recommended_target"])),
-                        cx,
-                    ));
-                    for (i, t) in entries(&hw["targets"]).iter().enumerate() {
-                        if t["available"] == true && t["id"] != "auto" {
-                            choices = choices.child(self.setting_choice(
-                                "target",
-                                i + 1,
-                                &text(&t["id"]),
-                                text(&t["name"]),
-                                cx,
-                            ));
-                        }
+                    let recommended = text(&hw["recommended_target"]);
+                    let mut choices = row().gap_2().flex_wrap();
+                    let targets = entries(&hw["targets"])
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t["available"] == true && t["id"] != "auto");
+                    let automatic = if recommended.is_empty() {
+                        "Automatic".into()
+                    } else {
+                        format!("Automatic · {recommended}")
+                    };
+                    for (i, id, label) in std::iter::once((0, "auto".to_owned(), automatic))
+                        .chain(targets.map(|(i, t)| (i + 1, text(&t["id"]), text(&t["name"]))))
+                    {
+                        choices = choices.child(
+                            self.setting_choice("target", i, &id, label, cx)
+                                .icon(Glyph::Cpu)
+                                .h(px(40.))
+                                .min_w(relative(0.47))
+                                .flex_1(),
+                        );
                     }
                     content.child(choices)
                 }
@@ -491,6 +501,7 @@ impl Desktop {
 
     pub fn settings_footer(&self, section: Section, cx: &Context<Self>) -> Option<Div> {
         let bar = row()
+            .bg(cx.theme().group_box)
             .w_full()
             .justify_end()
             .gap_2()
@@ -535,13 +546,24 @@ impl Desktop {
         change: Result<Option<Change>>,
         cx: &Context<Self>,
     ) -> Div {
-        let mut bar = row().gap_2().flex_wrap();
+        let mut bar = row().w_full().gap_2().flex_wrap();
         let disabled = self.busy || matches!(change, Ok(None));
         let editing = self.settings.editing.is_some();
         let tab = self.settings.tab;
         let label = if editing { "Cancel" } else { "Revert" };
         if let Err(e) = &change {
-            bar = bar.child(caption(e.to_string(), cx));
+            bar = bar.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().danger)
+                    .child(e.to_string()),
+            );
+        } else {
+            bar = bar.child(div().flex_1().when(matches!(change, Ok(Some(_))), |d| {
+                d.child(caption("Unsaved changes", cx).text_color(cx.theme().primary))
+            }));
         }
         let command = change.ok().flatten();
         bar.child(
@@ -572,7 +594,6 @@ impl Desktop {
         section: Section,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        body = body.child(caption(format!("Host · {}", self.host_name()), cx));
         match section {
             Mcp | Remote => return self.integration_panel(body, section, cx),
             Automations => return self.automations_panel(body, cx),
@@ -580,7 +601,22 @@ impl Desktop {
             _ => {}
         }
         let fields = schema::fields(section);
-        body = body.child(self.settings_fields(fields, cx));
+        for group in fields.chunk_by(|_, next| !matches!(next, Field::Heading(_))) {
+            let mut card = section_card(cx);
+            let fields = if let [Field::Heading(label), rest @ ..] = group {
+                card = card.child(
+                    heading(*label)
+                        .mt_0()
+                        .pb_3()
+                        .border_b_1()
+                        .border_color(cx.theme().border),
+                );
+                rest
+            } else {
+                group
+            };
+            body = body.child(card.child(self.settings_fields(fields, cx)));
+        }
         match section {
             Chat => body.child(
                 row()
