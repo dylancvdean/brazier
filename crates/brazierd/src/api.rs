@@ -10346,7 +10346,7 @@ async fn save_turn(
     answer: String,
     reasoning: String,
     media: Vec<(String, brazier_runtime::tools::ToolMedia)>,
-    client_tool_calls: Option<Value>,
+    mut client_tool_calls: Option<Value>,
     // "cancelled" or "failed" for a reply that did not run to its end.
     unfinished: Option<&str>,
 ) -> anyhow::Result<Vec<Value>> {
@@ -10360,6 +10360,18 @@ async fn save_turn(
     let mut saved = Vec::new();
     let mut parent = turn.parent_id.clone();
     let mut drafts = Vec::new();
+    if let Some(Value::Array(calls)) = client_tool_calls.as_mut() {
+        let already_recorded = transcript
+            .iter()
+            .rev()
+            .find_map(|message| message.tool_calls.as_ref().and_then(Value::as_array));
+        if let Some(already_recorded) = already_recorded {
+            calls.retain(|call| !already_recorded.iter().any(|old| old["id"] == call["id"]));
+        }
+        if calls.is_empty() {
+            client_tool_calls = None;
+        }
+    }
     for message in transcript {
         let role = match message.role.as_str() {
             "assistant" => brazier_protocol::types::Role::Assistant,
@@ -15012,24 +15024,42 @@ mod tests {
             image.sha256
         );
 
-        for persist in [false, true] {
+        for (index, (persist, includes_transcript)) in [(false, true), (true, true), (true, false)]
+            .into_iter()
+            .enumerate()
+        {
             let (tx, source) = mpsc::channel(8);
             let saved = slot();
             let mut handoff = turn(&stored[3].id);
             handoff.persist_client_tool_calls = persist;
             let mut relayed = relay_turn(source, Some(handoff), Arc::clone(&saved));
+            let call = llama::AccumulatedToolCall {
+                id: "chat-computer-1".into(),
+                name: "computer_use".into(),
+                arguments: r#"{"action":"screenshot"}"#.into(),
+            };
             for event in [
                 StreamEvent::Content("Let me look at the page.".into()),
                 StreamEvent::Reasoning("I need a screenshot.".into()),
-                StreamEvent::ClientToolCalls(vec![llama::AccumulatedToolCall {
-                    id: "chat-computer-1".into(),
-                    name: "computer_use".into(),
-                    arguments: r#"{"action":"screenshot"}"#.into(),
-                }]),
-                StreamEvent::End,
             ] {
                 tx.send(Ok(event)).await.unwrap();
             }
+            if includes_transcript {
+                let mut handoff = message(
+                    "assistant",
+                    json!("Let me look at the page."),
+                    Some(llama::tool_calls_to_json(std::slice::from_ref(&call))),
+                    None,
+                );
+                handoff.reasoning_content = Some("I need a screenshot.".into());
+                tx.send(Ok(StreamEvent::TranscriptMessage(handoff)))
+                    .await
+                    .unwrap();
+            }
+            tx.send(Ok(StreamEvent::ClientToolCalls(vec![call])))
+                .await
+                .unwrap();
+            tx.send(Ok(StreamEvent::End)).await.unwrap();
             while relayed.recv().await.is_some() {}
             let reported = saved.lock().unwrap().take();
             let messages = state
@@ -15038,10 +15068,11 @@ mod tests {
                 .list_messages(&conversation.id)
                 .await
                 .unwrap();
-            assert_eq!(messages.len(), 14 + usize::from(persist));
+            assert_eq!(messages.len(), 14 + index);
             if persist {
                 let reported = reported.unwrap();
-                assert_eq!(reported[0]["id"], messages[14].id);
+                assert_eq!(reported.as_array().unwrap().len(), 1);
+                assert_eq!(reported[0]["id"], messages[13 + index].id);
                 assert_eq!(reported[0]["parent_id"], stored[3].id);
                 assert_eq!(reported[0]["content"], "Let me look at the page.");
                 assert_eq!(
