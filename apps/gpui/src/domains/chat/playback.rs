@@ -1,0 +1,557 @@
+use crate::{column, ember::*, row, workspace::video};
+use anyhow::{Context as _, Result, bail, ensure};
+use cpal::{
+    FromSample, SampleFormat, SizedSample, SupportedStreamConfig,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+use gpui_kit::{
+    component::slider::{Slider, SliderEvent, SliderState, SliderValue},
+    prelude::*,
+    *,
+};
+use std::{
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::AsyncReadExt as _,
+    sync::{mpsc, oneshot},
+};
+
+const SIZE: (u32, u32) = (480, 270);
+const FPS: u32 = 20;
+const AUDIO_RATE: u32 = 48_000;
+
+pub(super) struct Source {
+    path: tempfile::TempPath,
+    format: &'static str,
+    duration: f32,
+    video: bool,
+    audio: bool,
+}
+
+impl Source {
+    pub(super) async fn probe(path: tempfile::TempPath, format: &'static str) -> Result<Self> {
+        let output = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::process::Command::new(video::executable("ffprobe"))
+                .kill_on_drop(true)
+                .args([
+                    "-v",
+                    "error",
+                    "-max_streams",
+                    "32",
+                    "-protocol_whitelist",
+                    "file",
+                    "-f",
+                    format,
+                    "-show_entries",
+                    "format=duration:stream=codec_type",
+                    "-of",
+                    "json",
+                    "-i",
+                ])
+                .arg(&path)
+                .output(),
+        )
+        .await
+        .context("Media inspection timed out")?
+        .context(
+            "Media playback requires FFmpeg and FFprobe. You can still save the attachment.",
+        )?;
+        ensure!(
+            output.status.success(),
+            "Could not open this media attachment."
+        );
+        let data: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let duration = data["format"]["duration"]
+            .as_str()
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| value.is_finite() && *value > 0. && *value <= 86400.)
+            .context("Could not determine media duration.")?;
+        let streams = data["streams"]
+            .as_array()
+            .context("Missing media streams")?;
+        let video = streams.iter().any(|s| s["codec_type"] == "video");
+        let audio = streams.iter().any(|s| s["codec_type"] == "audio");
+        ensure!(video || audio, "No playable media streams");
+        Ok(Self {
+            path,
+            format,
+            duration,
+            video,
+            audio,
+        })
+    }
+
+    async fn video(
+        &self,
+        position: f32,
+        start: Instant,
+        still: bool,
+        frames: mpsc::Sender<Arc<RenderImage>>,
+    ) -> Result<()> {
+        let (width, height) = SIZE;
+        let filter = format!(
+            "fps={FPS},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+        );
+        let mut decoder = video::decoder(&self.path, self.format, position);
+        decoder.args(["-map", "0:v:0", "-an", "-vf", &filter, "-pix_fmt", "bgra"]);
+        if still {
+            decoder.args(["-frames:v", "1"]);
+        }
+        let mut child = decoder
+            .args(["-threads", "1", "-f", "rawvideo", "pipe:1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Start video decoder")?;
+        let mut pipe = child.stdout.take().context("Missing video output")?;
+        let mut frame = 0;
+        loop {
+            let mut bytes = vec![0; (width * height * 4) as usize];
+            match pipe.read_exact(&mut bytes).await {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => return Err(error.into()),
+            }
+            let pixels = image::RgbaImage::from_raw(width, height, bytes).unwrap();
+            if !still {
+                let offset = Duration::from_secs_f64(frame as f64 / f64::from(FPS));
+                tokio::time::sleep_until((start + offset).into()).await;
+            }
+            let image = RenderImage::new([image::Frame::new(pixels)]);
+            if frames.send(Arc::new(image)).await.is_err() {
+                return Ok(());
+            }
+            frame += 1;
+        }
+        ensure!(
+            child.wait().await?.success() && frame > 0,
+            "Could not decode video."
+        );
+        Ok(())
+    }
+
+    async fn audio(&self, position: f32, start: Instant, volume: Arc<AtomicU32>) -> Result<()> {
+        let mut child = video::decoder(&self.path, self.format, position)
+            .args([
+                "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Start audio decoder")?;
+        let mut pipe = child.stdout.take().context("Missing audio output")?;
+        let (samples, receiver) = mpsc::channel(8);
+        let (done, shutdown) = oneshot::channel::<()>();
+        let (ready, opened) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("chat-audio".into())
+            .spawn(move || {
+                let stream = audio_output(receiver, start, volume);
+                match stream {
+                    Ok(stream) => {
+                        let _ = ready.send(Ok(()));
+                        let _ = shutdown.blocking_recv();
+                        drop(stream);
+                    }
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                    }
+                }
+            })?;
+        opened.await.context("Open speaker")??;
+        let mut bytes = Vec::with_capacity(4096);
+        while pipe.read_buf(&mut bytes).await? != 0 {
+            let aligned = bytes.len() - bytes.len() % 8;
+            if aligned != 0 {
+                let block: Vec<f32> = bytes
+                    .drain(..aligned)
+                    .collect::<Vec<_>>()
+                    .chunks_exact(4)
+                    .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
+                    .collect();
+                samples
+                    .send(block)
+                    .await
+                    .context("Audio output disconnected")?;
+            }
+        }
+        ensure!(child.wait().await?.success(), "Could not decode audio.");
+        tokio::time::sleep_until(
+            (start + Duration::from_secs_f32(self.duration - position)).into(),
+        )
+        .await;
+        drop(done);
+        Ok(())
+    }
+}
+
+fn audio_output(
+    rx: mpsc::Receiver<Vec<f32>>,
+    start: Instant,
+    volume: Arc<AtomicU32>,
+) -> Result<cpal::Stream> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .context("No speaker available")?;
+    let config = device.default_output_config()?;
+    let stream = match config.sample_format() {
+        SampleFormat::F32 => output::<f32>(&device, config, rx, start, volume),
+        SampleFormat::I16 => output::<i16>(&device, config, rx, start, volume),
+        SampleFormat::U16 => output::<u16>(&device, config, rx, start, volume),
+        SampleFormat::I32 => output::<i32>(&device, config, rx, start, volume),
+        _ => bail!("Unsupported audio device format"),
+    }?;
+    stream.play()?;
+    Ok(stream)
+}
+
+fn output<T: SizedSample + FromSample<f32>>(
+    device: &cpal::Device,
+    config: SupportedStreamConfig,
+    mut rx: mpsc::Receiver<Vec<f32>>,
+    start: Instant,
+    volume: Arc<AtomicU32>,
+) -> Result<cpal::Stream> {
+    let channels = usize::from(config.channels());
+    let rate = config.sample_rate().0;
+    let mut phase = rate;
+    let mut block = Vec::<f32>::new().into_iter();
+    let mut last = [0.; 2];
+    Ok(device.build_output_stream(
+        &config.into(),
+        move |samples: &mut [T], _| {
+            let volume = f32::from_bits(volume.load(Ordering::Relaxed));
+            if Instant::now() < start {
+                samples.fill(T::from_sample(0.));
+                return;
+            }
+            for frame in samples.chunks_exact_mut(channels) {
+                while phase >= rate {
+                    phase -= rate;
+                    let left = block.next().or_else(|| {
+                        block = rx.try_recv().ok()?.into_iter();
+                        block.next()
+                    });
+                    last = [left.unwrap_or_default(), block.next().unwrap_or_default()];
+                }
+                phase += AUDIO_RATE;
+                let mono = (last[0] + last[1]) * 0.5 * volume;
+                for (channel, sample) in frame.iter_mut().enumerate() {
+                    *sample = T::from_sample(if channels >= 2 && channel < 2 {
+                        last[channel] * volume
+                    } else if channels == 1 {
+                        mono
+                    } else {
+                        0.
+                    });
+                }
+            }
+        },
+        |error| eprintln!("Chat audio output: {error}"),
+        None,
+    )?)
+}
+
+struct DecoderTask(tokio::task::JoinHandle<Result<()>>);
+
+impl Drop for DecoderTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(super) struct Player {
+    runtime: tokio::runtime::Handle,
+    source: Arc<Source>,
+    position: f32,
+    playing_since: Option<Instant>,
+    frame: Option<Arc<RenderImage>>,
+    transport: Option<Task<()>>,
+    seek: Entity<SliderState>,
+    dragging: bool,
+    volume: Entity<SliderState>,
+    gain: Arc<AtomicU32>,
+    error: Option<String>,
+}
+
+impl Player {
+    pub(super) fn new(
+        runtime: tokio::runtime::Handle,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let seek = cx.new(|_| SliderState::new().max(source.duration).step(0.1));
+        let volume = cx.new(|_| SliderState::new().max(1.).step(0.05).default_value(1.));
+        cx.subscribe_in(&seek, window, |player, _, event, window, cx| match event {
+            SliderEvent::Change(_) => player.dragging = true,
+            SliderEvent::Release(SliderValue::Single(position)) => {
+                player.dragging = false;
+                player.position = position.min(player.source.duration);
+                player.run(player.playing_since.is_some(), window, cx);
+            }
+            _ => {}
+        })
+        .detach();
+        cx.subscribe(&volume, |player, _, event, _| {
+            if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                player.gain.store(value.to_bits(), Ordering::Relaxed);
+            }
+        })
+        .detach();
+        let mut player = Self {
+            runtime,
+            source: Arc::new(source),
+            position: 0.,
+            playing_since: None,
+            frame: None,
+            transport: None,
+            seek,
+            dragging: false,
+            volume,
+            gain: Arc::new(AtomicU32::new(1f32.to_bits())),
+            error: None,
+        };
+        player.run(true, window, cx);
+        player
+    }
+
+    fn elapsed(&self) -> f32 {
+        (self.position
+            + self.playing_since.map_or(0., |start| {
+                Instant::now()
+                    .saturating_duration_since(start)
+                    .as_secs_f32()
+            }))
+        .min(self.source.duration)
+    }
+
+    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.playing_since.is_some() {
+            self.position = self.elapsed();
+            self.playing_since = None;
+            self.transport = None;
+            self.update_seek(window, cx);
+        } else {
+            if self.position >= self.source.duration {
+                self.position = 0.;
+            }
+            self.run(true, window, cx);
+        }
+    }
+
+    fn update_seek(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dragging {
+            self.seek
+                .update(cx, |seek, cx| seek.set_value(self.elapsed(), window, cx));
+        }
+        cx.notify();
+    }
+
+    fn run(&mut self, play: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.transport = None;
+        self.playing_since = None;
+        self.error = None;
+        self.update_seek(window, cx);
+        if (!play && !self.source.video) || self.position >= self.source.duration {
+            return;
+        }
+        let (frames, mut incoming) = mpsc::channel(1);
+        let start = Instant::now() + Duration::from_millis(150);
+        self.playing_since = play.then_some(start);
+        let source = self.source.clone();
+        let position = self.position;
+        let volume = self.gain.clone();
+        let mut task = DecoderTask(self.runtime.spawn(async move {
+            tokio::try_join!(
+                async {
+                    if source.video {
+                        source.video(position, start, !play, frames).await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                },
+                async {
+                    if source.audio && play {
+                        source.audio(position, start, volume).await?;
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(())
+        }));
+        self.transport = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut interval = cx.background_executor().timer(Duration::from_millis(100));
+            loop {
+                use futures::FutureExt as _;
+                let outcome = futures::select! {
+                    outcome = (&mut task.0).fuse() => Some(outcome),
+                    frame = async { match incoming.recv().await {
+                        Some(frame) => frame,
+                        None => std::future::pending().await,
+                    } }.fuse() => {
+                        show_frame(&this, cx, frame);
+                        None
+                    }
+                    _ = (&mut interval).fuse() => {
+                        let _ = this.update_in(cx, |player, window, cx| player.update_seek(window, cx));
+                        interval = cx.background_executor().timer(Duration::from_millis(100));
+                        None
+                    }
+                };
+                if let Some(outcome) = outcome {
+                    if let Ok(frame) = incoming.try_recv() {
+                        show_frame(&this, cx, frame);
+                    }
+                    finish(&this, cx, play, outcome);
+                    break;
+                }
+            }
+        }));
+    }
+}
+
+fn show_frame(player: &WeakEntity<Player>, cx: &mut AsyncWindowContext, frame: Arc<RenderImage>) {
+    let _ = player.update_in(cx, |player, window, cx| {
+        if let Some(old) = player.frame.replace(frame) {
+            let _ = window.drop_image(old);
+        }
+        cx.notify();
+    });
+}
+
+fn finish(
+    player: &WeakEntity<Player>,
+    cx: &mut AsyncWindowContext,
+    play: bool,
+    outcome: Result<Result<()>, tokio::task::JoinError>,
+) {
+    let _ = player.update_in(cx, |player, window, cx| {
+        match outcome {
+            Ok(Ok(())) if play => player.position = player.source.duration,
+            Ok(Ok(())) => {}
+            error => {
+                player.position = player.elapsed();
+                player.error = error
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result)
+                    .err()
+                    .map(|error| format!("{error:#}"));
+            }
+        }
+        player.playing_since = None;
+        player.update_seek(window, cx);
+    });
+}
+
+impl Render for Player {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let playing = self.playing_since.is_some();
+        column()
+            .gap(px(space::SM))
+            .when_some(self.frame.clone(), |body, frame| {
+                body.child(
+                    img(frame)
+                        .w_full()
+                        .max_h(px(SIZE.1 as f32))
+                        .object_fit(ObjectFit::Contain),
+                )
+            })
+            .child(
+                row()
+                    .gap(px(space::SM))
+                    .child(
+                        control(
+                            "media-toggle",
+                            if playing { "Pause" } else { "Play" },
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|player, _, window, cx| player.toggle(window, cx))),
+                    )
+                    .child(
+                        Slider::new(&self.seek)
+                            .accessibility_label("Playback position")
+                            .flex_1(),
+                    )
+                    .child(caption(
+                        format!(
+                            "{} / {}",
+                            time_label(self.elapsed()),
+                            time_label(self.source.duration)
+                        ),
+                        cx,
+                    )),
+            )
+            .when(self.source.audio, |body| {
+                body.child(
+                    row().gap(px(space::SM)).child(caption("Volume", cx)).child(
+                        Slider::new(&self.volume)
+                            .accessibility_label("Volume")
+                            .w(px(space::LG * 5.)),
+                    ),
+                )
+            })
+            .when_some(self.error.clone(), |body, error| {
+                body.child(caption(error, cx))
+            })
+    }
+}
+
+fn time_label(seconds: f32) -> String {
+    let seconds = seconds as u32;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg and FFprobe"]
+    async fn video_attachment_decodes_different_frames_after_seek() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?.into_temp_path();
+        let status = tokio::process::Command::new(video::executable("ffmpeg"))
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2",
+                "-c:v",
+                "mpeg4",
+                "-f",
+                "mp4",
+            ])
+            .arg(&file)
+            .status()
+            .await?;
+        ensure!(status.success(), "Creating playback fixture");
+        let source = Source::probe(file, "mov").await?;
+        assert!(source.video && source.audio && source.duration >= 2.);
+        let frame_at = async |position| {
+            let (sender, mut receiver) = mpsc::channel(1);
+            source.video(position, Instant::now(), true, sender).await?;
+            receiver.recv().await.context("Missing seek frame")
+        };
+        let first = frame_at(0.).await?;
+        let later = frame_at(1.).await?;
+        assert_ne!(first.as_bytes(0), later.as_bytes(0));
+
+        let bad_file = tempfile::NamedTempFile::new()?.into_temp_path();
+        assert!(Source::probe(bad_file, "mov").await.is_err());
+        Ok(())
+    }
+}

@@ -1,11 +1,12 @@
 use crate::*;
+use super::playback::{Player, Source};
 use anyhow::{Context as _, Result, ensure};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncWriteExt as _;
 
 #[derive(Default)]
 pub(crate) struct ChatMedia {
@@ -14,13 +15,19 @@ pub(crate) struct ChatMedia {
     saves: HashMap<String, Result<(), String>>,
     saving: HashSet<String>,
     fullscreen: Option<(String, Arc<Image>, FocusHandle)>,
-    player: Option<(String, tokio::task::AbortHandle)>,
+    player: Option<(String, Playback)>,
 }
 
-impl Drop for ChatMedia {
+enum Playback {
+    Loading(tokio::task::AbortHandle),
+    Ready(Entity<Player>),
+    Failed(String),
+}
+
+impl Drop for Playback {
     fn drop(&mut self) {
-        if let Some((_, player)) = self.player.take() {
-            player.abort();
+        if let Self::Loading(task) = self {
+            task.abort();
         }
     }
 }
@@ -35,16 +42,14 @@ fn image_format(mime: &str) -> Option<ImageFormat> {
     })
 }
 
-fn playback_format(mime: &str) -> Option<(&'static str, bool)> {
+fn playback_format(mime: &str) -> Option<&'static str> {
     Some(match mime {
-        "video/mp4" | "video/quicktime" => ("mov", false),
-        "video/webm" => ("matroska", false),
-        "audio/mpeg" => ("mp3", true),
-        "audio/mp4" | "audio/x-m4a" => ("mov", true),
-        "audio/wav" | "audio/x-wav" => ("wav", true),
-        "audio/flac" | "audio/x-flac" => ("flac", true),
-        "audio/ogg" | "audio/opus" | "application/ogg" => ("ogg", true),
-        "audio/webm" => ("matroska", true),
+        "video/mp4" | "video/quicktime" | "audio/mp4" | "audio/x-m4a" => "mov",
+        "video/webm" | "audio/webm" => "matroska",
+        "audio/mpeg" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/ogg" | "audio/opus" | "application/ogg" => "ogg",
         _ => return None,
     })
 }
@@ -125,59 +130,16 @@ async fn save(api: &daemon::Daemon, hash: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-async fn play(
+async fn load_playback(
     api: &daemon::Daemon,
     hash: &str,
-    name: &str,
-    format: &str,
-    audio: bool,
-) -> Result<()> {
+    format: &'static str,
+) -> Result<Source> {
     let (file, path) = tempfile::NamedTempFile::new()?.into_parts();
     let mut file = tokio::fs::File::from_std(file);
     download(api, hash, &mut file).await?;
     drop(file);
-    let mut player = tokio::process::Command::new("ffplay");
-    player
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .args([
-            "-autoexit",
-            "-loglevel",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-f",
-            format,
-        ]);
-    if audio {
-        player.arg("-nodisp");
-    } else {
-        player.args(["-window_title", name]);
-    }
-    let mut player = player
-        .arg("-i")
-        .arg(&path)
-        .spawn()
-        .context("Playback requires FFplay. You can still save the attachment.")?;
-    let mut stderr = player.stderr.take().context("Missing FFplay error output")?;
-    let read_errors = async {
-        let mut diagnostics = Vec::new();
-        (&mut stderr).take(4096).read_to_end(&mut diagnostics).await?;
-        tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
-        Ok(diagnostics)
-    };
-    let (status, diagnostics) = tokio::try_join!(player.wait(), read_errors)?;
-    playback_result(status.success(), &diagnostics)
-}
-
-fn playback_result(success: bool, diagnostics: &[u8]) -> Result<()> {
-    let details = String::from_utf8_lossy(diagnostics);
-    let details = details.trim();
-    ensure!(details.is_empty(), "FFplay reported an error: {details}");
-    ensure!(success, "Could not play this attachment.");
-    Ok(())
+    Source::probe(path, format).await
 }
 
 impl Desktop {
@@ -278,9 +240,8 @@ impl Desktop {
     fn toggle_chat_playback(
         &mut self,
         hash: String,
-        name: String,
         format: &'static str,
-        audio: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.options.private {
@@ -289,25 +250,23 @@ impl Desktop {
         let Some(api) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
-        if let Some((playing, task)) = self.chat_media.player.take() {
-            task.abort();
-            if playing == hash {
-                cx.notify();
-                return;
-            }
+        if self.chat_media.player.take().is_some_and(|(playing, state)| {
+            playing == hash && !matches!(state, Playback::Failed(_))
+        }) {
+            cx.notify();
+            return;
         }
         let revision = self.chat_revision;
         let request_hash = hash.clone();
         let task = self
             .runtime
-            .spawn(async move { play(&api, &request_hash, &name, format, audio).await });
-        self.chat_media.player = Some((hash.clone(), task.abort_handle()));
-        self.status.clear();
-        cx.spawn(async move |view, cx| {
+            .spawn(async move { load_playback(&api, &request_hash, format).await });
+        self.chat_media.player = Some((hash.clone(), Playback::Loading(task.abort_handle())));
+        cx.spawn_in(window, async move |view, cx| {
             let Ok(result) = task.await else {
                 return;
             };
-            let _ = view.update(cx, |view, cx| {
+            let _ = view.update_in(cx, |view, window, cx| {
                 if revision != view.chat_revision
                     || view.options.private
                     || !view
@@ -318,10 +277,13 @@ impl Desktop {
                 {
                     return;
                 }
-                view.chat_media.player = None;
-                if let Err(error) = result {
-                    view.status = format!("{error:#}");
-                }
+                let state = match result {
+                    Ok(source) => Playback::Ready(cx.new(|cx| {
+                        Player::new(view.runtime.clone(), source, window, cx)
+                    })),
+                    Err(error) => Playback::Failed(format!("{error:#}")),
+                };
+                view.chat_media.player = Some((hash, state));
                 cx.notify();
             });
         })
@@ -362,6 +324,9 @@ impl Desktop {
             let save_name = name.clone();
             let saving = self.chat_media.saving.contains(hash);
             let saved = self.chat_media.saves.get(hash);
+            let player = self.chat_media.player.as_ref()
+                .filter(|(selected, _)| selected == hash)
+                .map(|(_, state)| state);
             let mut attachment = card(cx, radius::GROUP)
                 .id(("chat-attachment", index))
                 .p(px(space::SM))
@@ -373,23 +338,18 @@ impl Desktop {
                         .gap(px(space::SM))
                         .child(Icon::new(Glyph::Paperclip).small())
                         .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                        .when_some(playback_format(mime), |header, (format, audio)| {
-                            let playing = self
-                                .chat_media
-                                .player
-                                .as_ref()
-                                .is_some_and(|(current, _)| current == hash);
-                            let (hash, name) = (hash.to_owned(), name.clone());
+                        .when_some(playback_format(mime), |header, format| {
+                            let hash = hash.to_owned();
+                            let label = match player {
+                                Some(Playback::Loading(_)) => "Cancel loading",
+                                Some(Playback::Ready(_)) => "Close player",
+                                Some(Playback::Failed(_)) => "Retry playback",
+                                None => "Play",
+                            };
                             header.child(
-                                control("play", if playing { "Stop" } else { "Play" }, false, cx)
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.toggle_chat_playback(
-                                            hash.clone(),
-                                            name.clone(),
-                                            format,
-                                            audio,
-                                            cx,
-                                        );
+                                control("play", label, false, cx)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.toggle_chat_playback(hash.clone(), format, window, cx);
                                     })),
                             )
                         })
@@ -413,6 +373,11 @@ impl Desktop {
                             )),
                         ),
                 );
+            match player {
+                Some(Playback::Ready(player)) => attachment = attachment.child(player.clone()),
+                Some(Playback::Failed(error)) => attachment = attachment.child(caption(error.clone(), cx)),
+                _ => {}
+            }
             if let Some(Err(error)) = saved {
                 attachment = attachment.child(caption(error.clone(), cx));
             }
@@ -528,15 +493,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn quicktime_uses_the_mov_video_player() {
-        assert_eq!(playback_format("video/quicktime"), Some(("mov", false)));
-    }
-
-    #[::core::prelude::v1::test]
-    fn ffplay_errors_are_visible_even_with_a_zero_exit_status() {
-        let err = playback_result(true, b"Invalid data found when processing input\n").unwrap_err();
-        assert!(err.to_string().contains("Invalid data found"));
-        assert!(playback_result(true, b"").is_ok());
-        assert!(playback_result(false, b"").is_err());
+        assert_eq!(playback_format("video/quicktime"), Some("mov"));
     }
 
     #[::core::prelude::v1::test]
