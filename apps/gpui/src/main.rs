@@ -682,6 +682,7 @@ impl Desktop {
                 )
             }
             Event::AgentCreated(id) => {
+                self.fields.agent_settings.enabled_tools = None;
                 self.page = Page::Agent(id);
                 self.panel = serde_json::json!({"data":[],"runs":[]});
             }
@@ -845,9 +846,12 @@ impl Desktop {
                     self.settings = Default::default();
                 }
                 if page == Page::Agents {
-                    if data["default_runtime_id"].is_string() {
-                        self.fields.agent_settings.powerful =
-                            data["default_runtime_id"] == "powerful";
+                    if let Some(runtime) = data["default_runtime_id"].as_str() {
+                        let powerful = runtime == "powerful";
+                        if self.fields.agent_settings.powerful != powerful {
+                            self.fields.agent_settings.enabled_tools = None;
+                        }
+                        self.fields.agent_settings.powerful = powerful;
                     }
                     self.agent_sessions = data
                         .get_mut("data")
