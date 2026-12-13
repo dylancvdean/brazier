@@ -85,6 +85,26 @@ impl Default for VoiceState {
 }
 
 impl VoiceState {
+    fn tool_enabled(&self, chat: &session::Options, name: &str) -> bool {
+        if self.custom_tools_configured {
+            self.enabled_tools.iter().any(|tool| tool == name)
+        } else {
+            chat.tools.contains(name)
+        }
+    }
+
+    fn toggle_tool(&mut self, chat: &session::Options, name: &str) {
+        if !self.custom_tools_configured {
+            self.enabled_tools = chat.tools.iter().cloned().collect();
+            self.custom_tools_configured = true;
+        }
+        if let Some(index) = self.enabled_tools.iter().position(|tool| tool == name) {
+            self.enabled_tools.remove(index);
+        } else {
+            self.enabled_tools.push(name.into());
+        }
+    }
+
     pub(crate) fn on_start(&mut self) {
         self.phase = VoicePhase::Starting;
         self.playback_muted = false;
@@ -1084,32 +1104,12 @@ impl Desktop {
                     if name.is_empty() {
                         continue;
                     }
-                    let enabled = !self.voice.custom_tools_configured
-                        || self.voice.enabled_tools.iter().any(|e| e == &name);
+                    let enabled = self.voice.tool_enabled(&self.options, &name);
                     let toggle_name = name.clone();
                     tools_row = tools_row.child(
                         choice_button(("voice-tool", i), name, enabled, cx).on_click(cx.listener(
                             move |v, _, _, cx| {
-                                if !v.voice.custom_tools_configured {
-                                    v.voice.custom_tools_configured = true;
-                                    v.voice.enabled_tools = voice_catalog(&v.panel["_voice_tools"], "tools")
-                                        .iter()
-                                        .filter_map(|x| {
-                                            x["name"]
-                                                .as_str()
-                                                .or_else(|| x["id"].as_str())
-                                                .or_else(|| x.as_str())
-                                                .map(str::to_owned)
-                                        })
-                                        .collect();
-                                }
-                                if let Some(pos) =
-                                    v.voice.enabled_tools.iter().position(|e| e == &toggle_name)
-                                {
-                                    v.voice.enabled_tools.remove(pos);
-                                } else {
-                                    v.voice.enabled_tools.push(toggle_name.clone());
-                                }
+                                v.voice.toggle_tool(&v.options, &toggle_name);
                                 cx.notify();
                             },
                         )),
@@ -1376,6 +1376,22 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{VoicePhase, VoiceState, meter_percent, voice_catalog};
+
+    #[core::prelude::v1::test]
+    fn first_voice_toggle_inherits_only_the_chat_selection() {
+        let chat = crate::session::Options {
+            tools: ["selected".into()].into(),
+            ..Default::default()
+        };
+        let mut voice = VoiceState::default();
+        assert!(voice.tool_enabled(&chat, "selected"));
+        assert!(!voice.tool_enabled(&chat, "off"));
+        voice.toggle_tool(&chat, "selected");
+        assert!(voice.custom_tools_configured);
+        assert!(voice.enabled_tools.is_empty());
+        voice.toggle_tool(&chat, "another");
+        assert_eq!(voice.enabled_tools, ["another"]);
+    }
 
     #[core::prelude::v1::test]
     fn voice_catalog_reads_daemon_runtime_and_tool_payloads() {
