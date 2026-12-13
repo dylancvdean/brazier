@@ -7,8 +7,7 @@ const DEFAULT_CADENCE_MINUTES: u64 = 720;
 fn schedule_defaults() -> Value {
     json!({
         "schedule_kind":"daily", "daily_hour":9, "daily_minute":0,
-        "interval_minutes":DEFAULT_CADENCE_MINUTES, "missed_policy":"coalesce", "enabled":true,
-        "allowed_tools":[]
+        "interval_minutes":DEFAULT_CADENCE_MINUTES, "missed_policy":"coalesce", "enabled":true
     })
 }
 
@@ -41,15 +40,26 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn new_schedules_inherit_zot_tools() -> Result<()> {
-        let Some(Change::Automation(Method::POST, _, body)) = Record::Job.command(
-            &schedule_defaults(),
-            json!({"name":"Briefing","prompt":"Summarize.","agent_id":"restricted-zot"}),
-        )?
-        else {
-            panic!("Expected a new job");
-        };
-        assert_eq!(body["agent_id"], "restricted-zot");
-        assert_eq!(body["allowed_tools"], json!([]));
+        for agent_id in [Some("restricted-zot"), None] {
+            let Some(Change::Automation(Method::POST, _, body)) = Record::Job.command(
+                &schedule_defaults(),
+                json!({"name":"Briefing","prompt":"Summarize.","agent_id":agent_id}),
+            )?
+            else {
+                panic!("Expected a new job");
+            };
+            let job: brazier_protocol::automations::CreateScheduledJob =
+                serde_json::from_value(body)?;
+            assert_eq!(job.agent_id.as_deref(), agent_id);
+            assert_eq!(
+                job.allowed_tools,
+                if agent_id.is_some() {
+                    vec![]
+                } else {
+                    brazier_protocol::automations::default_zot_tools()
+                }
+            );
+        }
         Ok(())
     }
 
@@ -207,6 +217,9 @@ impl Record {
             Self::Goal if create => format!("agents/{}/goals", text(&source["agent_id"])),
             Self::Goal => "goals".to_string(),
             Self::Job => {
+                if create && merged["agent_id"].is_string() {
+                    merged["allowed_tools"] = json!([]);
+                }
                 ensure!(
                     source["kind"] == "dreaming" || !text(&merged["prompt"]).is_empty(),
                     "Enter a task prompt."
