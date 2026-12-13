@@ -45,6 +45,25 @@ async fn in_workspace(
 }
 
 #[gpui_kit::test]
+async fn disabled_zots_offer_a_path_to_automations_settings(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Zots;
+            v.panel = json!({"settings":{"persistent_agent_enabled":false}});
+            cx.notify();
+        });
+        w.click("zot-setup-automations", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Preferences(
+                crate::settings::Section::Automations
+            ))))
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn sidebar_toggle_preserves_width_and_workspace(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         assert_eq!(view.read(cx).sidebar_width, crate::shell::SIDEBAR_IDEAL);

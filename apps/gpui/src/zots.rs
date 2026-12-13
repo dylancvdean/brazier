@@ -428,6 +428,27 @@ impl Desktop {
     }
 
     pub fn zots_workspace(&self, cx: &Context<Self>) -> Div {
+        if self.panel["settings"]["persistent_agent_enabled"] == false {
+            return column().items_center().p(px(space::LG)).child(
+                section_card(cx)
+                    .w_full()
+                    .max_w(px(640.))
+                    .child(panel_title(Glyph::Sparkles, "Meet Zot", cx))
+                    .child(caption(
+                        format!(
+                            "Enable persistent Zots on {} to get started.",
+                            self.host_name()
+                        ),
+                        cx,
+                    ))
+                    .child(task(
+                        "zot-setup-automations",
+                        "Automations settings…",
+                        Command::Visit(Page::Preferences(settings::Section::Automations)),
+                        cx,
+                    )),
+            );
+        }
         let agents = self.panel["agents"]
             .as_array()
             .map(Vec::as_slice)
