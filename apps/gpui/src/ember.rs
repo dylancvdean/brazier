@@ -1,6 +1,9 @@
 //! Shared workspace chrome, matching BrazierMac/App/Theme.swift.
 use super::*;
 use gpui_kit::component::Sizable;
+use gpui_kit::component::button::ButtonCustomVariant;
+use gpui_kit::component::slider::{Slider, SliderState};
+use gpui_kit::component::switch::Switch;
 
 pub mod type_scale {
     pub const CAPTION: f32 = 11.;
@@ -23,6 +26,8 @@ pub mod radius {
     pub const GROUP: f32 = 9.;
     pub const CARD: f32 = 14.;
 }
+
+const CONTROL_HEIGHT: f32 = 28.;
 
 pub mod motion {
     use super::*;
@@ -72,7 +77,7 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.muted = color(0x131315, 0xededf0);
         theme.secondary = color(0x19191c, 0xe6e6e9);
         theme.border = color(0x1e1e20, 0xdfdfe3);
-        theme.input = color(0x2a2a2e, 0xccccd2);
+        theme.input = color(0x342b25, 0xe7d9cc);
         theme.foreground = color(0xededef, 0x17171a);
         theme.secondary_foreground = color(0xc8c8cd, 0x36363c);
         theme.muted_foreground = color(0x7c7c82, 0x68686e);
@@ -88,26 +93,94 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.accent_foreground = theme.primary;
         theme.ring = theme.primary.opacity(0.8);
         theme.caret = theme.primary;
-        theme.button = theme.group_box;
-        theme.button_hover = theme.muted;
-        theme.button_active = theme.secondary;
+        theme.button = color(0x242122, 0xeae5e1);
+        theme.button_hover = color(0x332b28, 0xe1d8d0);
+        theme.button_active = color(0x40322b, 0xd8ccc1);
         theme.button_foreground = theme.secondary_foreground;
         theme.button_primary = theme.primary;
         theme.button_primary_hover = theme.primary_hover;
         theme.button_primary_active = theme.primary_active;
         theme.button_primary_foreground = theme.primary_foreground;
+        theme.button_secondary = theme.button;
+        theme.button_secondary_foreground = theme.button_foreground;
+        theme.button_secondary_hover = theme.button_hover;
+        theme.button_secondary_active = theme.button_active;
+        theme.button_danger = color(0xf28480, 0xa62934);
+        theme.button_danger_foreground = color(0x280908, 0xffffff);
+        theme.button_danger_hover = theme.button_danger.opacity(0.9);
+        theme.button_danger_active = theme.button_danger.opacity(0.8);
+        theme.group_box_foreground = theme.foreground;
+        theme.popover = theme.group_box;
+        theme.popover_foreground = theme.foreground;
+        theme.list_hover = theme.muted;
+        theme.list_active = theme.accent;
+        theme.list_active_border = theme.ring;
+        theme.list_highlight_foreground = theme.primary;
+        theme.selection = theme.primary.opacity(0.28);
         // Switches read the component tokens directly, including after an accent change.
         theme.tokens.primary = theme.primary.into();
         theme.tokens.switch = color(0x424248, 0xbcbcc4).into();
-        theme.tokens.switch_thumb = color(0x161618, 0xffffff).into();
+        theme.tokens.switch_thumb = color(0xededef, 0xffffff).into();
+        theme.tokens.slider_bar = theme.primary.into();
+        theme.tokens.slider_thumb = theme.primary.into();
+        theme.tokens.button = theme.button.into();
         theme.tokens.button_hover = theme.button_hover.into();
         theme.tokens.button_active = theme.button_active.into();
+        theme.tokens.button_primary = theme.button_primary.into();
         theme.tokens.button_primary_hover = theme.button_primary_hover.into();
         theme.tokens.button_primary_active = theme.button_primary_active.into();
+        theme.tokens.button_secondary = theme.button_secondary.into();
+        theme.tokens.button_secondary_hover = theme.button_secondary_hover.into();
+        theme.tokens.button_secondary_active = theme.button_secondary_active.into();
+        theme.tokens.button_danger = theme.button_danger.into();
+        theme.tokens.button_danger_hover = theme.button_danger_hover.into();
+        theme.tokens.button_danger_active = theme.button_danger_active.into();
         theme.tokens.accent = theme.accent.into();
         theme.radius = px(radius::CONTROL);
+        theme.radius_lg = px(radius::CARD);
         theme.shadow = false;
     });
+}
+
+pub fn field(state: &Entity<InputState>, cx: &App) -> Input {
+    Input::new(state)
+        .bg(field_surface(cx))
+        .h(px(CONTROL_HEIGHT + 4.))
+        .px(px(space::MD))
+        .text_size(px(type_scale::BODY))
+}
+
+pub fn text_area(state: &Entity<TextareaState>, cx: &App) -> Textarea {
+    Textarea::new(state)
+        .bg(field_surface(cx))
+        .px(px(space::MD))
+        .py(px(space::SM))
+        .text_size(px(type_scale::BODY))
+}
+
+fn field_surface(cx: &App) -> Hsla {
+    rgb(if cx.theme().is_dark() {
+        0x251f1b
+    } else {
+        0xf0e7de
+    })
+    .into()
+}
+
+pub fn toggle(id: impl Into<ElementId>) -> Switch {
+    Switch::new(id).small().text_size(px(type_scale::BODY))
+}
+
+pub fn slider(state: &Entity<SliderState>) -> Slider {
+    Slider::new(state).rounded(px(radius::CONTROL))
+}
+
+pub fn button(id: impl Into<ElementId>) -> Button {
+    Button::new(id)
+        .secondary()
+        .h(px(CONTROL_HEIGHT))
+        .px(px(space::MD))
+        .rounded(px(radius::CONTROL))
 }
 
 pub fn card(cx: &App, radius: f32) -> Div {
@@ -127,34 +200,14 @@ pub fn group(cx: &App) -> Div {
 }
 
 pub fn segment(id: impl Into<ElementId>, label: &'static str, active: bool, cx: &App) -> Button {
-    Button::new(id)
-        .ghost()
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(px(radius::CONTROL))
-        .cursor_pointer()
-        .toggled(active)
-        .accessibility_label(label)
-        .when(active, |b| {
-            b.bg(cx.theme().primary.opacity(0.22))
-                .text_color(cx.theme().primary)
-        })
-        .child(
-            div()
-                .text_size(px(type_scale::LABEL))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .child(label),
-        )
+    choice_button(id, label, active, cx).accessibility_label(label)
 }
 
 pub fn icon_button(id: impl Into<ElementId>, name: Glyph, hint: &'static str) -> Button {
-    Button::new(id)
+    button(id)
         .small()
-        .size(px(28.))
+        .size(px(CONTROL_HEIGHT))
+        .px_0()
         .rounded(px(radius::CONTROL))
         .icon(name)
         .accessibility_label(hint)
@@ -163,7 +216,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: Glyph, hint: &'static str) ->
 }
 
 pub fn list_button(id: impl Into<ElementId>, title: String, active: bool, cx: &App) -> Button {
-    Button::new(id)
+    button(id)
         .ghost()
         .cursor_pointer()
         .w_full()
@@ -252,24 +305,16 @@ pub fn control(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
-    cx: &App,
+    _cx: &App,
 ) -> Button {
-    let button = Button::new(id)
+    let button = button(id)
         .small()
         .label(label)
         .self_start()
-        .h(px(28.))
         .min_w_0()
         .max_w_full()
         .cursor_pointer();
-    if active {
-        button.primary()
-    } else {
-        button
-            .bg(cx.theme().muted)
-            .border_color(cx.theme().input)
-            .text_color(cx.theme().secondary_foreground)
-    }
+    if active { button.primary() } else { button }
 }
 
 pub fn choice_button(
@@ -278,13 +323,57 @@ pub fn choice_button(
     selected: bool,
     cx: &App,
 ) -> Button {
+    let theme = cx.theme();
+    let accent = theme.primary;
     control(id, label, false, cx)
-        .toggled(selected)
-        .when(selected, |b| {
-            b.bg(cx.theme().accent)
-                .border_color(cx.theme().primary.opacity(0.5))
-                .text_color(cx.theme().primary)
+        .rounded(px(CONTROL_HEIGHT / 2.))
+        .custom(if selected {
+            ButtonCustomVariant::new(cx)
+                .color(accent.opacity(0.25))
+                .foreground(accent)
+                .hover(accent.opacity(0.32))
+                .active(accent.opacity(0.25))
+        } else {
+            ButtonCustomVariant::new(cx)
+                .color(theme.foreground.opacity(0.24))
+                .foreground(theme.secondary_foreground)
+                .hover(theme.button_hover)
+                .active(theme.button_active)
         })
+        .toggled(selected)
+}
+
+pub fn select(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: Option<Glyph>,
+    cx: &App,
+) -> Button {
+    let label = label.into();
+    button(id)
+        .small()
+        .min_w_0()
+        .cursor_pointer()
+        .accessibility_label(label.clone())
+        .when_some(icon, |b, icon| {
+            b.child(
+                Icon::new(icon)
+                    .with_size(px(15.))
+                    .text_color(cx.theme().primary),
+            )
+        })
+        .child(
+            div()
+                .truncate()
+                .text_size(px(type_scale::LABEL))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label),
+        )
+        .child(
+            Icon::new(Glyph::ChevronsUpDown)
+                .with_size(px(11.))
+                .text_color(cx.theme().muted_foreground),
+        )
 }
 
 pub fn section_card(cx: &App) -> Div {

@@ -266,6 +266,8 @@ const READY_FILE: &str = "service/ready.json";
 #[derive(Debug, Serialize)]
 pub struct ReadyDescriptor<'a> {
     pub address: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub identity_damaged: bool,
     pub pid: u32,
     pub product: &'static str,
     pub version: &'static str,
@@ -286,6 +288,7 @@ impl<'a> ReadyDescriptor<'a> {
     pub fn new(address: &'a str) -> Self {
         Self {
             address,
+            identity_damaged: false,
             pid: std::process::id(),
             product: "brazier",
             version: env!("CARGO_PKG_VERSION"),
@@ -342,8 +345,7 @@ pub fn service_api_key(data_dir: &Path, configured: Option<String>) -> anyhow::R
     Ok(stored)
 }
 
-pub(crate) fn write_new_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write as _;
+pub(crate) fn open_new_private(path: &Path) -> io::Result<fs::File> {
     #[cfg(not(windows))]
     let mut options = fs::OpenOptions::new();
     #[cfg(not(windows))]
@@ -357,7 +359,12 @@ pub(crate) fn write_new_private(path: &Path, contents: &[u8]) -> anyhow::Result<
     let opened = windows_acl::create_new_private(path);
     #[cfg(not(windows))]
     let opened = options.open(path);
-    match opened {
+    opened
+}
+
+pub(crate) fn write_new_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    match open_new_private(path) {
         Ok(mut file) => {
             file.write_all(contents)
                 .with_context(|| format!("write service API key at {}", path.display()))?;
@@ -401,6 +408,19 @@ fn ensure_private(path: &Path) -> anyhow::Result<()> {
 /// no bearer credential, but remains owner-only operational metadata.
 pub fn write_ready_descriptor(path: &Path, address: &str) -> anyhow::Result<()> {
     publish_private_json(path, &ReadyDescriptor::new(address))
+}
+
+pub fn publish_repair_endpoint(path: &Path, address: &str, proof: &str) -> anyhow::Result<()> {
+    publish_private_json(&repair_proof_path(path), &proof)?;
+    let mut descriptor = ReadyDescriptor::new(address);
+    descriptor.identity_damaged = true;
+    publish_private_json(path, &descriptor)
+}
+
+pub fn repair_proof_path(ready_path: &Path) -> PathBuf {
+    let mut path = ready_path.as_os_str().to_owned();
+    path.push(".repair");
+    PathBuf::from(path)
 }
 
 pub(crate) fn publish_private_json(path: &Path, descriptor: &impl Serialize) -> anyhow::Result<()> {
@@ -495,6 +515,18 @@ mod tests {
         let ready = ready_path(dir.path());
         write_ready_descriptor(&ready, "http://127.0.0.1:7614").unwrap();
         windows_acl::ensure_owner_only(&ready).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rotated_tls_identity_has_a_protected_owner_only_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        windows_acl::set_acl_for_test(dir.path(), "D:P(A;OICI;FA;;;OW)(A;OICI;GR;;;WD)").unwrap();
+        let identity = dir.path().join("tls/daemon-identity-v4.json");
+        for _ in 0..2 {
+            crate::tls::rotate(dir.path()).unwrap();
+            windows_acl::ensure_owner_only(&identity).unwrap();
+        }
     }
 
     #[cfg(windows)]

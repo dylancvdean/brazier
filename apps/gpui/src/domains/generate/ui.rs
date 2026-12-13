@@ -78,7 +78,7 @@ impl Desktop {
                     })),
             )
             .child(
-                Input::new(&self.generation.history_search)
+                crate::ember::field(&self.generation.history_search, cx)
                     .small()
                     .aria_label("Search generations"),
             )
@@ -95,7 +95,7 @@ impl Desktop {
             let prompt = text(&item["metadata"]["prompt"]);
             let item = item.clone();
             list = list.child(
-                Button::new(("generation-history", i))
+                crate::ember::button(("generation-history", i))
                     .ghost()
                     .h_auto()
                     .w_full()
@@ -245,9 +245,7 @@ impl Desktop {
             })
             .child(caption("PROMPT", cx))
             .child(
-                Textarea::new(&self.fields.generate)
-                    .h(px(92.))
-                    .bg(cx.theme().background),
+                crate::ember::text_area(&self.fields.generate, cx).h(px(92.)),
             )
             .child(generation_field(
                 "Negative prompt",
@@ -353,19 +351,23 @@ impl Desktop {
                 (720, 1280),
             ]
         };
-        let mut presets = row().gap(px(ember::space::SM)).flex_wrap();
-        for &(width, height) in resolutions {
+        let size = (
+            state.field("width").read(cx).value(),
+            state.field("height").read(cx).value(),
+        );
+        let mut presets = group(cx).flex_wrap().self_start();
+        for &(w, h) in resolutions {
             presets = presets.child(
-                control(
-                    ("resolution", (width * 2048 + height) as usize),
-                    format!("{width}×{height}"),
-                    false,
+                ember::choice_button(
+                    ("resolution", (w * 2048 + h) as usize),
+                    format!("{w}×{h}"),
+                    resolution_matches((&size.0, &size.1), (w, h)),
                     cx,
                 )
                 .disabled(self.busy)
                 .on_click(cx.listener(move |v, _, window, cx| {
-                    v.generation.set("width", &width.to_string(), window, cx);
-                    v.generation.set("height", &height.to_string(), window, cx);
+                    v.generation.set("width", &w.to_string(), window, cx);
+                    v.generation.set("height", &h.to_string(), window, cx);
                     cx.notify();
                 })),
             );
@@ -730,7 +732,11 @@ fn generation_field(label: &str, input: &Entity<InputState>, cx: &App) -> Div {
         .flex_1()
         .gap(px(ember::space::XS))
         .child(caption(label.to_owned(), cx))
-        .child(Input::new(input).small().aria_label(label.to_owned()))
+        .child(crate::ember::field(input, cx).small().aria_label(label.to_owned()))
+}
+
+fn resolution_matches((width, height): (&str, &str), (w, h): (u32, u32)) -> bool {
+    width.trim().parse().ok() == Some(w) && height.trim().parse().ok() == Some(h)
 }
 
 fn generation_models<'a>(panel: &'a Value, library: &'a [Value]) -> &'a [Value] {
@@ -786,8 +792,15 @@ fn history_matches(item: &Value, query: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{history_matches, history_seed};
+    use super::{history_matches, history_seed, resolution_matches};
     use serde_json::json;
+
+    #[test]
+    fn resolution_preset_tracks_both_editable_dimensions() {
+        assert!(resolution_matches(("1024", " 768 "), (1024, 768)));
+        assert!(!resolution_matches(("768", "1024"), (1024, 768)));
+        assert!(!resolution_matches(("", "768"), (1024, 768)));
+    }
 
     #[test]
     fn history_search_includes_both_prompts_and_preserves_exact_seed() {

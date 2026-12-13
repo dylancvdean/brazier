@@ -257,7 +257,7 @@ impl Desktop {
                 }
                 btns
             } else {
-                div().flex_1().child(Input::new(input))
+                div().flex_1().child(crate::ember::field(input, cx))
             };
             body = body.child(
                 row()
@@ -341,8 +341,8 @@ impl Desktop {
             }
         }
         body.child(heading("Acceleration")).child(targets)
- .child(Input::new(&self.build.repo)).child(Input::new(&self.build.revision))
- .child(Input::new(&self.build.jobs)).child(Input::new(&self.build.name))
+ .child(crate::ember::field(&self.build.repo, cx)).child(crate::ember::field(&self.build.revision, cx))
+ .child(crate::ember::field(&self.build.jobs, cx)).child(crate::ember::field(&self.build.name, cx))
  .child(plan_card)
  .child(caption(format!("Build and activate on {}. Only build trusted source code. Track progress in Downloads.",self.host), cx))
  .child(control("compile","Build and activate",true,cx).on_click(cx.listener(|v,_,_,cx|{

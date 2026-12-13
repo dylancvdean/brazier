@@ -77,7 +77,7 @@ impl Desktop {
                 "kiwix" => "Kiwix archives",
                 _ => "Knowledge packs",
             }))
-            .child(Input::new(&self.manage.archive_filter).aria_label("Filter archive catalogue"));
+            .child(crate::ember::field(&self.manage.archive_filter, cx).aria_label("Filter archive catalogue"));
         if source == "kiwix" {
             catalogue = catalogue.child(
                 ember::choice_button(
@@ -255,9 +255,9 @@ impl Desktop {
             ));
         }
         card.child(caption("HTTPS registry URL", cx))
-            .child(Input::new(&self.manage.registry_url).aria_label("HTTPS registry URL").disabled(self.busy))
+            .child(crate::ember::field(&self.manage.registry_url, cx).aria_label("HTTPS registry URL").disabled(self.busy))
             .child(caption("Additional download hosts (comma separated)", cx))
-            .child(Input::new(&self.manage.registry_hosts).aria_label("Additional download hosts").disabled(self.busy))
+            .child(crate::ember::field(&self.manage.registry_hosts, cx).aria_label("Additional download hosts").disabled(self.busy))
             .child(control("save-pack-registry", "Save Registry", true, cx).disabled(self.busy)
                 .on_click(cx.listener(move |v, _, _, cx| {
                     let url = v.manage.registry_url.read(cx).value();

@@ -303,12 +303,19 @@ async fn serve(
     let interrupted_downloads = db.interrupt_running_download_jobs().await?;
     db.interrupt_running_agent_sessions().await?;
     let api_keys = resolve_api_keys(&args, &data_dir)?;
+    let port = args.port.unwrap_or(if args.service {
+        brazierd::service::DEFAULT_SERVICE_PORT
+    } else {
+        0
+    });
+    let (listen_address, certificate) = listener_identity(&args, port, &data_dir)?;
+    let identity_damaged = !args.host.is_loopback() && certificate.is_none();
     let desktop_api_key =
         (args.desktop && !args.no_auth).then(|| format!("brazier_{}", Uuid::new_v4().simple()));
     // Local-control routes also require a loopback peer, so a LAN listener can
     // still hand this proof to the desktop that spawned it.
-    let local_control_key =
-        (!args.service).then(|| format!("brazier_local_{}", Uuid::new_v4().simple()));
+    let local_control_key = (!args.service || identity_damaged)
+        .then(|| format!("brazier_local_{}", Uuid::new_v4().simple()));
     let http = reqwest::Client::builder()
         .user_agent(format!("brazier/{}", env!("CARGO_PKG_VERSION")))
         .build()?;
@@ -380,12 +387,7 @@ async fn serve(
     brazierd::api::spawn_recommendation_setup_advancer(state.clone());
     let automations_scheduler = brazierd::automations::spawn_scheduler(state.clone());
 
-    let port = args.port.unwrap_or(if args.service {
-        brazierd::service::DEFAULT_SERVICE_PORT
-    } else {
-        0
-    });
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(args.host, port))
+    let listener = tokio::net::TcpListener::bind(listen_address)
         .await
         .context("bind daemon listener")?;
     let address = listener.local_addr()?;
@@ -399,13 +401,6 @@ async fn serve(
         format!("http://{}", SocketAddr::new(loopback, address.port()))
     } else {
         address_url.clone()
-    };
-    // Loopback callers keep plaintext on the same port; other devices get the
-    // pinned self-signed certificate unless plaintext was explicitly allowed.
-    let certificate = if args.host.is_loopback() {
-        None
-    } else {
-        Some(brazierd::tls::load_or_create(&data_dir)?)
     };
     // Checked on every start, not only when serving HTTPS: the daemon may now
     // sit on loopback behind a proxy that still forwards the old credentials.
@@ -426,32 +421,52 @@ async fn serve(
         certificate.map(|value| value.acceptor),
         args.allow_insecure_remote,
     )?;
-    if args.service {
-        let ready_path = args
-            .ready_file
-            .unwrap_or_else(|| brazierd::service::ready_path(&data_dir));
-        brazierd::service::write_ready_descriptor(&ready_path, &address_url)?;
+    let service_ready = args.service.then(|| {
+        args.ready_file
+            .unwrap_or_else(|| brazierd::service::ready_path(&data_dir))
+    });
+    if let Some(ready_path) = service_ready.as_deref() {
+        if identity_damaged {
+            brazierd::service::publish_repair_endpoint(
+                ready_path,
+                &address_url,
+                local_control_key
+                    .as_deref()
+                    .expect("proof for local repair"),
+            )?;
+        } else {
+            brazierd::service::write_ready_descriptor(ready_path, &address_url)?;
+        }
         tracing::info!(ready_file = %ready_path.display(), "wrote service readiness descriptor");
     }
     let app = api::router_with_origins(state.clone(), allowed_origins);
     let mut tls_certificate_sha256 = tls_certificate_sha256;
-    if args.desktop && !args.no_auth {
+    if (args.desktop || identity_damaged) && !args.no_auth {
         // Pairing opens HTTPS for other devices on demand, whichever app
         // launched this daemon, so neither app has to restart it.
         let primary = tls_certificate_sha256
             .clone()
             .map(|sha256| (address.port(), sha256));
-        let controller =
-            brazierd::remote_access::install(brazierd::remote_access::RemoteAccess::new(
-                data_dir.clone(),
-                app.clone(),
-                primary,
-                Some(data_lock.publisher(
+        let mut controller = brazierd::remote_access::RemoteAccess::new(
+            data_dir.clone(),
+            app.clone(),
+            primary,
+            args.desktop.then(|| {
+                data_lock.publisher(
                     &desktop_address,
                     desktop_api_key.as_deref(),
                     local_control_key.as_deref(),
-                )),
-            ));
+                )
+            }),
+        );
+        if identity_damaged {
+            controller = controller.with_recovery_listener(
+                SocketAddr::new(args.host, port),
+                args.allow_insecure_remote,
+                service_ready,
+            );
+        }
+        let controller = brazierd::remote_access::install(controller);
         controller.restore(&state.db).await;
         tls_certificate_sha256 = controller.certificate().await;
     }
@@ -471,7 +486,8 @@ async fn serve(
             "BRAZIER_READY {}",
             serde_json::to_string(&serde_json::json!({
                 "address": address_url,
-                "tls_certificate_sha256": tls_certificate_sha256
+                "tls_certificate_sha256": tls_certificate_sha256,
+                "identity_damaged": identity_damaged
             }))?
         );
     } else {
@@ -483,7 +499,8 @@ async fn serve(
                 "pid": std::process::id(),
                 "api_key": if args.desktop { desktop_api_key.as_ref() } else { api_keys.first() },
                 "local_control_key": local_control_key,
-                "tls_certificate_sha256": tls_certificate_sha256
+                "tls_certificate_sha256": tls_certificate_sha256,
+                "identity_damaged": identity_damaged
             }))?
         );
     }
@@ -506,6 +523,30 @@ async fn serve(
     .await;
     state.computer_broker.close_browsers().await;
     result.context("serve daemon")
+}
+
+fn listener_identity(
+    args: &Args,
+    port: u16,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<(SocketAddr, Option<brazierd::tls::DaemonCertificate>)> {
+    let address = SocketAddr::new(args.host, port);
+    if args.host.is_loopback() {
+        return Ok((address, None));
+    }
+    match brazierd::tls::load_or_create(data_dir) {
+        Ok(certificate) => Ok((address, Some(certificate))),
+        Err(error) if brazierd::tls::repair_available(data_dir) => {
+            tracing::warn!(error = %format!("{error:#}"), "pairing TLS identity is damaged; serving only on loopback");
+            let loopback = if args.host.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            };
+            Ok((SocketAddr::new(loopback, 0), None))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn shutdown_signal(
@@ -614,6 +655,32 @@ mod tests {
     fn loopback_plaintext_remains_the_safe_default() {
         let args = Args::try_parse_from(["brazierd"]).unwrap();
         assert!(validate_remote_transport(&args).is_ok());
+    }
+
+    #[tokio::test]
+    async fn damaged_network_identity_falls_back_to_a_private_desktop_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tls")).unwrap();
+        let key = dir.path().join("tls/daemon-key-v3.der");
+        std::fs::write(&key, b"damaged").unwrap();
+        let args = Args::try_parse_from([
+            "brazierd",
+            "--desktop",
+            "--host",
+            "0.0.0.0",
+            "--allow-insecure-remote",
+        ])
+        .unwrap();
+        let (address, certificate) = listener_identity(&args, 7614, dir.path()).unwrap();
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        assert!(listener.local_addr().unwrap().ip().is_loopback());
+        assert_eq!(
+            address.port(),
+            0,
+            "leave the configured port free for repair"
+        );
+        assert!(certificate.is_none());
+        assert_eq!(std::fs::read(&key).unwrap(), b"damaged");
     }
 
     #[test]

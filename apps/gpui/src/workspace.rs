@@ -125,6 +125,7 @@ pub enum Action {
     Claim(Value, bool),
     Reconnect(String),
     Access(bool),
+    RepairDevices,
     Invite(crate::pairing::Invitation),
     Revoke(&'static str, String, Page),
     Forget(String),

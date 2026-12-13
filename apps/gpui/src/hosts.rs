@@ -105,7 +105,7 @@ impl Desktop {
                 && self.sync_error.is_none()
                 && (self.queue_client.is_some() || self.status.is_empty()))
                 || (remote && id.is_none()));
-        Button::new(("host-option", index))
+        crate::ember::button(("host-option", index))
             .ghost()
             .cursor_pointer()
             .w_full()

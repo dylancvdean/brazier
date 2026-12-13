@@ -603,6 +603,22 @@ impl Database {
         Ok(result.rows_affected())
     }
 
+    pub async fn reset_pairing(&self) -> anyhow::Result<Vec<String>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM api_pairing_requests WHERE consumed_at IS NULL")
+            .execute(&mut *tx)
+            .await?;
+        let revoked = sqlx::query_scalar(
+            "UPDATE api_clients SET revoked_at = datetime('now')
+             WHERE revoked_at IS NULL AND substr(id, 1, length(?1)) != ?1 RETURNING id",
+        )
+        .bind(APP_CLIENT_PREFIX)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(revoked)
+    }
+
     /// The user a device belongs to, revoked or not. `None` for an unknown id.
     pub async fn api_client_user_id(&self, id: &str) -> anyhow::Result<Option<String>> {
         Ok(

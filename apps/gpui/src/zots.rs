@@ -848,7 +848,7 @@ impl Desktop {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&self.zots.steer_input)),
+                                .child(crate::ember::field(&self.zots.steer_input, cx)),
                         )
                         .child(
                             control(("zot-response-send", index), "Send & resume", true, cx)
@@ -903,8 +903,8 @@ impl Desktop {
         body = body.child(
             section_card(cx)
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("New Task / Goal"))
-                .child(Input::new(&self.zots.goal_title))
-                .child(Input::new(&self.zots.goal_prompt))
+                .child(crate::ember::field(&self.zots.goal_title, cx))
+                .child(crate::ember::field(&self.zots.goal_prompt, cx))
                 .child(cadence_row)
                 .child(
                     control("zot-add-goal", "Create Task", true, cx)
@@ -1000,7 +1000,7 @@ impl Desktop {
                                 ),
                             )
                             .child(
-                                control(("goal-del", i), "Delete", false, cx).on_click(
+                                control(("goal-del", i), "Delete", false, cx).danger().on_click(
                                     cx.listener(move |v, _, _, cx| {
                                         v.zot_mutate(
                                             Method::DELETE,
@@ -1016,7 +1016,7 @@ impl Desktop {
                         d.child(
                             row()
                                 .gap_2()
-                                .child(div().flex_1().child(Input::new(&self.zots.steer_input)))
+                                .child(div().flex_1().child(crate::ember::field(&self.zots.steer_input, cx)))
                                 .child(
                                     control(("goal-steer-send", i), "Apply", true, cx).on_click(
                                         cx.listener(move |v, _, window, cx| {
@@ -1168,11 +1168,11 @@ impl Desktop {
                 .child(
                     section_card(cx)
                         .child(caption("Name", cx))
-                        .child(Input::new(&self.zots.edit_name))
+                        .child(crate::ember::field(&self.zots.edit_name, cx))
                         .child(caption("Role", cx))
-                        .child(Input::new(&self.zots.edit_role))
+                        .child(crate::ember::field(&self.zots.edit_role, cx))
                         .child(caption("Standing Instructions", cx))
-                        .child(Textarea::new(&self.zots.edit_instructions))
+                        .child(crate::ember::text_area(&self.zots.edit_instructions, cx))
                         .child(self.zot_model_setting(agent, cx))
                         .child(
                             row()
@@ -1295,7 +1295,7 @@ impl Desktop {
                 cx,
             ))
             .child(
-                gpui_kit::component::switch::Switch::new("zot-shared-memory")
+                crate::ember::toggle("zot-shared-memory")
                     .label("Allow access to shared chat memory")
                     .checked(shared)
                     .disabled(self.zots.loading)
@@ -1361,7 +1361,7 @@ impl Desktop {
                     column()
                         .gap(px(space::XS))
                         .child(
-                            gpui_kit::component::switch::Switch::new(("zot-tool", i))
+                            crate::ember::toggle(("zot-tool", i))
                                 .label(label)
                                 .checked(checked)
                                 .disabled(self.zots.loading)
@@ -1464,7 +1464,7 @@ impl Desktop {
                     cx,
                 ))
                 .child(caption("Name", cx))
-                .child(Input::new(&self.fields.zot))
+                .child(crate::ember::field(&self.fields.zot, cx))
                 .child(caption("Model", cx))
                 .child(
                     row()
@@ -1486,11 +1486,11 @@ impl Desktop {
                         })),
                 )
                 .child(caption("Role", cx))
-                .child(Input::new(&self.zots.create_role))
+                .child(crate::ember::field(&self.zots.create_role, cx))
                 .child(caption("Standing instructions", cx))
-                .child(Textarea::new(&self.zots.create_instructions))
+                .child(crate::ember::text_area(&self.zots.create_instructions, cx))
                 .child(
-                    gpui_kit::component::switch::Switch::new("create-zot-memory")
+                    crate::ember::toggle("create-zot-memory")
                         .label("Allow access to shared chat memory")
                         .checked(self.zots.create_shared_memory)
                         .on_change(cx.listener(|view, checked, _, cx| {

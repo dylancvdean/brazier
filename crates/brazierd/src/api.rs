@@ -312,6 +312,7 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/daemon/remote-access",
             get(remote_access_status).put(set_remote_access),
         )
+        .route("/api/v1/daemon/re-pair", post(repair_devices))
         .route(
             "/api/v1/auth/pairings",
             get(list_pairing_requests).post(create_pairing_request),
@@ -947,7 +948,10 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
     }
     if matches!(
         path,
-        "/api/v1/daemon/name" | "/api/v1/daemon/remote-access" | "/api/v1/daemon/local-api"
+        "/api/v1/daemon/name"
+            | "/api/v1/daemon/remote-access"
+            | "/api/v1/daemon/local-api"
+            | "/api/v1/daemon/re-pair"
     ) {
         return Some(AuthRequirement::Scoped(Management));
     }
@@ -1516,14 +1520,7 @@ async fn revoke_api_client(
             "client does not exist or is already revoked",
         ));
     }
-    state.client_requests.cancel(&id);
-    let voice = state.runtime.voice_state().await;
-    if let Some(session) = voice.sessions.active_session().await
-        && session.owner_client_id() == id
-        && let Err(error) = voice.sessions.end_session(&session.id).await
-    {
-        tracing::warn!(%error, "could not stop revoked client's voice session");
-    }
+    crate::disconnect_revoked_clients(&state.client_requests, &state.runtime, &[id]).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1824,12 +1821,33 @@ async fn set_remote_access(
         ApiError::conflict("this daemon's network listener is managed by how it was launched")
     })?;
     let status = if body.enabled {
-        controller.enable(body.port).await
+        controller.enable_from_connections(body.port).await
     } else {
         controller.disable_from_connections(&state.db).await
     }
     .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     Ok(Json(json!(status)))
+}
+
+async fn repair_devices(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    client: ClientAddr,
+    headers: HeaderMap,
+) -> ApiResult<StatusCode> {
+    require_local_control(
+        &state,
+        &auth,
+        &headers,
+        is_direct_loopback(&client, &headers),
+    )?;
+    let controller = crate::remote_access::controller()
+        .ok_or_else(|| ApiError::conflict("re-pairing requires the desktop daemon"))?;
+    controller
+        .repair(&state.db, &state.client_requests, &state.runtime)
+        .await
+        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn daemon_info(

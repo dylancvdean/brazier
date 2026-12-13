@@ -1419,16 +1419,16 @@ impl Render for Desktop {
         }
         let mut pane = column().flex_1().min_w_0().h_full();
         if self.options.private && self.after_discard.is_some() {
-            pane = pane.child(
-                row()
-                    .bg(cx.theme().accent)
-                    .px_5()
-                    .py_2()
-                    .gap_3()
-                    .child("Discard private chat?")
-                    .child(
-                        control("discard", "Discard", false, cx).on_click(cx.listener(
-                            |v, _, w, cx| {
+            pane =
+                pane.child(
+                    row()
+                        .bg(cx.theme().accent)
+                        .px_5()
+                        .py_2()
+                        .gap_3()
+                        .child("Discard private chat?")
+                        .child(control("discard", "Discard", false, cx).danger().on_click(
+                            cx.listener(|v, _, w, cx| {
                                 if !v.busy {
                                     match v.after_discard.take() {
                                         Some(AfterDiscard::Start(job)) => {
@@ -1443,16 +1443,15 @@ impl Render for Desktop {
                                     }
                                     cx.notify()
                                 }
+                            }),
+                        ))
+                        .child(control("keep", "Keep", true, cx).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.after_discard = None;
+                                cx.notify()
                             },
-                        )),
-                    )
-                    .child(control("keep", "Keep", true, cx).on_click(cx.listener(
-                        |v, _, _, cx| {
-                            v.after_discard = None;
-                            cx.notify()
-                        },
-                    ))),
-            );
+                        ))),
+                );
         }
         if let Some(banner) = self.dreaming_banner(cx) {
             pane = pane.child(banner);
@@ -1497,32 +1496,33 @@ impl Render for Desktop {
             )
         }
         if self.dictating {
-            pane =
-                pane.child(
-                    row()
-                        .px_5()
-                        .gap_2()
-                        .child(control("discard-audio", "Discard", false, cx).on_click(
-                            cx.listener(|v, _, _, cx| {
+            pane = pane.child(
+                row()
+                    .px_5()
+                    .gap_2()
+                    .child(
+                        control("discard-audio", "Discard", false, cx)
+                            .danger()
+                            .on_click(cx.listener(|v, _, _, cx| {
                                 let _ = v.jobs.send(Job::Stop);
                                 v.dictating = false;
                                 cx.notify();
-                            }),
-                        ))
-                        .child(
-                            control(
-                                "send-audio",
-                                format!("Transcribe on {}", self.host),
-                                true,
-                                cx,
-                            )
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                let _ = v.jobs.send(Job::UseRecording);
-                                v.dictating = false;
-                                cx.notify();
                             })),
-                        ),
-                );
+                    )
+                    .child(
+                        control(
+                            "send-audio",
+                            format!("Transcribe on {}", self.host),
+                            true,
+                            cx,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            let _ = v.jobs.send(Job::UseRecording);
+                            v.dictating = false;
+                            cx.notify();
+                        })),
+                    ),
+            );
         }
         if let Some(label) = self.media_cancel {
             pane = pane.child(

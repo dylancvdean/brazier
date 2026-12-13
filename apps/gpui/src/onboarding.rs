@@ -500,7 +500,7 @@ impl Desktop {
         disabled: bool,
         cx: &App,
     ) -> Button {
-        Button::new(id)
+        crate::ember::button(id)
             .ghost()
             .w_full()
             .h_auto()
@@ -620,7 +620,7 @@ impl Desktop {
             .child(
                 row()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&w.token_input)))
+                    .child(div().flex_1().child(crate::ember::field(&w.token_input, cx)))
                     .child(
                         control("welcome-save-token", "Save", true, cx)
                             .disabled(!has_input || w.loading)

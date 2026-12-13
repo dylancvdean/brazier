@@ -379,7 +379,7 @@ async fn invite_sheet_limits_access_and_retires_claimed_codes(cx: &mut TestAppCo
             Ok(Job::Work(Command::Visit(Page::Devices)))
         ));
         let mut data = json!({
-            "access":{"listening":false}, "invites":[], "clients":[],
+            "access":{"listening":false,"can_repair":true}, "invites":[], "clients":[],
             "users":[{"id":"member","role":"member","name":"Taylor","agent_allowed":false}]
         });
         view.update(cx, |v, cx| {
@@ -431,6 +431,18 @@ async fn invite_sheet_limits_access_and_retires_claimed_codes(cx: &mut TestAppCo
         assert!(view.read(cx).connections.pending());
         w.render_frame(cx);
         assert!(w.try_find("copy-invite").is_some());
+        w.scroll(
+            "copy-invite",
+            gpui::ScrollDelta::Lines(gpui::point(0., -100.)),
+            cx,
+        );
+        w.click("re-pair", cx);
+        view.update(cx, |v, cx| {
+            v.receive(Event::Devices(data.clone()), w, cx);
+            cx.notify()
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("confirm-repair").is_some());
         data["invites"][0]["consumed_at"] = json!("today");
         view.update(cx, |v, cx| {
             v.receive(Event::Devices(data), w, cx);

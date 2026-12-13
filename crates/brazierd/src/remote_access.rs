@@ -96,6 +96,8 @@ pub struct Status {
     pub tls_local_addresses: Vec<std::net::IpAddr>,
     /// The launching app opened the network listener itself; change it there.
     pub managed_by_launcher: bool,
+    pub can_repair: bool,
+    pub identity_damaged: bool,
 }
 
 struct Open {
@@ -169,12 +171,19 @@ pub struct RemoteAccess {
     router: axum::Router,
     /// The main listener's port and certificate when it already serves other devices.
     primary: Option<(u16, String)>,
+    recovery_listener: Option<RecoveryListener>,
     discovery: Option<DiscoveryPublisher>,
     open: Mutex<Option<Open>>,
     configuring: Mutex<()>,
     network_listening: Arc<AtomicBool>,
     allow_remote_plaintext: tls::PlaintextPolicy,
     shared_api: Arc<SharedApi>,
+}
+
+struct RecoveryListener {
+    address: SocketAddr,
+    allow_remote_plaintext: bool,
+    service_ready: Option<PathBuf>,
 }
 
 static CONTROLLER: OnceLock<RemoteAccess> = OnceLock::new();
@@ -199,6 +208,7 @@ impl RemoteAccess {
             data_dir,
             router,
             primary,
+            recovery_listener: None,
             discovery,
             open: Mutex::new(None),
             loopback: Mutex::new(None),
@@ -207,6 +217,20 @@ impl RemoteAccess {
             allow_remote_plaintext: tls::PlaintextPolicy::new(false),
             shared_api: Arc::default(),
         }
+    }
+
+    pub fn with_recovery_listener(
+        mut self,
+        address: SocketAddr,
+        allow_remote_plaintext: bool,
+        service_ready: Option<PathBuf>,
+    ) -> Self {
+        self.recovery_listener = Some(RecoveryListener {
+            address,
+            allow_remote_plaintext,
+            service_ready,
+        });
+        self
     }
 
     pub async fn loopback_port(&self) -> Option<u16> {
@@ -334,6 +358,10 @@ impl RemoteAccess {
                 "This listener is managed by the app that started the daemon on port {port}."
             );
         }
+        anyhow::ensure!(
+            self.recovery_listener.is_none(),
+            "This listener is managed by the app that started the daemon."
+        );
         let previous = self.server_settings(db).await?;
         let result = async {
             self.apply_server(db, settings).await?;
@@ -395,18 +423,30 @@ impl RemoteAccess {
                 tls_certificate_sha256: Some(sha256.clone()),
                 tls_local_addresses: tls::certified_local_addresses(&self.data_dir, sha256),
                 managed_by_launcher: true,
+                can_repair: false,
+                identity_damaged: false,
             };
         }
         let open = self.open.lock().await;
+        let recovery_port = self
+            .recovery_listener
+            .as_ref()
+            .map(|recovery| recovery.address.port());
         Status {
-            enabled: saved.enabled,
+            enabled: saved.enabled || recovery_port.is_some(),
             listening: open.is_some(),
-            port: Some(open.as_ref().map_or(saved.port, |open| open.port)),
+            port: Some(
+                open.as_ref()
+                    .map_or(recovery_port.unwrap_or(saved.port), |open| open.port),
+            ),
             tls_certificate_sha256: open.as_ref().map(|open| open.sha256.clone()),
             tls_local_addresses: open.as_ref().map_or_else(Vec::new, |open| {
                 tls::certified_local_addresses(&self.data_dir, &open.sha256)
             }),
-            managed_by_launcher: false,
+            managed_by_launcher: recovery_port.is_some(),
+            can_repair: (recovery_port.is_none() || open.is_none())
+                && tls::repair_available(&self.data_dir),
+            identity_damaged: open.is_none() && tls::identity_damaged(&self.data_dir),
         }
     }
 
@@ -416,7 +456,7 @@ impl RemoteAccess {
     }
 
     pub async fn enable(&self, port: Option<u16>) -> anyhow::Result<Status> {
-        if self.primary.is_some() {
+        if self.primary.is_some() || self.recovery_listener.is_some() {
             return Ok(self.status().await);
         }
         let saved = load(&self.data_dir);
@@ -444,42 +484,15 @@ impl RemoteAccess {
                 ))
                 .await
                 .with_context(|| format!("port {port} is unavailable for other devices"))?;
-                let certificate = tls::load_or_create(&self.data_dir)?;
-                let mut listener = tls::DaemonListener::with_plaintext_policy(
-                    listener,
-                    Some(certificate.acceptor),
-                    self.allow_remote_plaintext.clone(),
-                )?;
-                let accept_task = listener.take_accept_task();
-                let listener = tls::TrackedListener::new(listener);
-                let connections = listener.connections();
-                self.network_listening.store(true, Ordering::SeqCst);
                 let router = self
                     .router
                     .clone()
                     .layer(axum::Extension(self.shared_api.clone()));
-                let task = tokio::spawn(async move {
-                    if let Err(error) = axum::serve(
-                        listener,
-                        router.into_make_service_with_connect_info::<tls::Connection>(),
-                    )
-                    .await
-                    {
-                        tracing::warn!(%error, "pairing listener stopped");
-                    }
-                });
-                if let Some(previous) = open.replace(Open {
-                    port,
-                    sha256: certificate.sha256.clone(),
-                    task,
-                    accept_task,
-                    connections,
-                }) {
-                    previous.task.abort();
-                    previous.accept_task.abort();
-                    previous.connections.close();
-                }
-                tracing::info!(port, sha256 = %certificate.sha256, "serving HTTPS to other devices for pairing");
+                *open = Some(self.serve_network(
+                    listener,
+                    router,
+                    self.allow_remote_plaintext.clone(),
+                )?);
             }
             save(
                 &self.data_dir,
@@ -505,7 +518,7 @@ impl RemoteAccess {
                 },
             )?;
         }
-        if self.primary.is_none() {
+        if self.primary.is_none() && self.recovery_listener.is_none() {
             self.shared_api.set_access(None);
             let mut active = self.open.lock().await;
             if let Some(open) = active.take() {
@@ -523,6 +536,14 @@ impl RemoteAccess {
         Ok(self.status().await)
     }
 
+    pub(crate) async fn enable_from_connections(
+        &self,
+        port: Option<u16>,
+    ) -> anyhow::Result<Status> {
+        let _guard = self.configuring.lock().await;
+        self.enable(port).await
+    }
+
     pub async fn disable_from_connections(&self, db: &Database) -> anyhow::Result<Status> {
         let _guard = self.configuring.lock().await;
         db.cancel_pending_pairings().await?;
@@ -533,8 +554,59 @@ impl RemoteAccess {
         self.disable().await
     }
 
+    pub(crate) async fn repair(
+        &self,
+        db: &Database,
+        requests: &crate::active_requests::ClientRequests,
+        runtime: &crate::engine::Runtime,
+    ) -> anyhow::Result<()> {
+        let _guard = self.configuring.lock().await;
+        anyhow::ensure!(
+            self.primary.is_none()
+                && (self.recovery_listener.is_none() || self.open.lock().await.is_none()),
+            "This listener is managed by the app that started the daemon."
+        );
+        anyhow::ensure!(
+            tls::repair_available(&self.data_dir),
+            "There is no existing pairing certificate."
+        );
+        let (settings, recovery) = if let Some(recovery) = &self.recovery_listener {
+            let listener = tokio::net::TcpListener::bind(recovery.address)
+                .await
+                .with_context(|| {
+                    format!(
+                        "restore the configured network listener on {}",
+                        recovery.address
+                    )
+                })?;
+            (None, Some((recovery, listener)))
+        } else {
+            (Some(self.server_settings(db).await?), None)
+        };
+        tls::rotate(&self.data_dir)?;
+        if settings.is_some() {
+            self.disable().await?;
+        }
+        let reset = db.reset_pairing().await;
+        if let Ok(ids) = &reset {
+            crate::disconnect_revoked_clients(requests, runtime, ids).await;
+        }
+        if let Some(settings) = settings {
+            let restored = self.apply_server(db, settings).await;
+            reset?;
+            restored?;
+        } else if let Some((recovery, listener)) = recovery {
+            reset?;
+            self.restore_launch_listener(recovery, listener).await?;
+        }
+        Ok(())
+    }
+
     /// Reopen the saved listener at launch, or forget it once nothing needs it.
     pub async fn restore(&self, db: &Database) {
+        if self.recovery_listener.is_some() {
+            return;
+        }
         if self.primary.is_none()
             && let Ok(Some(value)) = db.application_preference(OPENAI_SERVER).await
             && let Ok(mut settings) = serde_json::from_value::<OpenAiServer>(value)
@@ -572,6 +644,68 @@ impl RemoteAccess {
             }
             Err(error) => tracing::warn!(%error, "could not check paired devices"),
         }
+    }
+
+    async fn restore_launch_listener(
+        &self,
+        recovery: &RecoveryListener,
+        listener: tokio::net::TcpListener,
+    ) -> anyhow::Result<()> {
+        let address = listener.local_addr()?;
+        *self.open.lock().await = Some(self.serve_network(
+            listener,
+            self.router.clone(),
+            tls::PlaintextPolicy::new(recovery.allow_remote_plaintext),
+        )?);
+        if let Some(path) = &recovery.service_ready {
+            if let Err(error) =
+                crate::service::write_ready_descriptor(path, &format!("http://{address}"))
+            {
+                tracing::warn!(%error, "could not publish recovered service readiness");
+            } else if let Err(error) = std::fs::remove_file(crate::service::repair_proof_path(path))
+            {
+                tracing::warn!(%error, "could not remove service repair proof");
+            }
+        }
+        self.republish().await;
+        Ok(())
+    }
+
+    fn serve_network(
+        &self,
+        listener: tokio::net::TcpListener,
+        router: axum::Router,
+        plaintext: tls::PlaintextPolicy,
+    ) -> anyhow::Result<Open> {
+        let port = listener.local_addr()?.port();
+        let certificate = tls::load_or_create(&self.data_dir)?;
+        let mut listener = tls::DaemonListener::with_plaintext_policy(
+            listener,
+            Some(certificate.acceptor),
+            plaintext,
+        )?;
+        let accept_task = listener.take_accept_task();
+        let listener = tls::TrackedListener::new(listener);
+        let connections = listener.connections();
+        self.network_listening.store(true, Ordering::SeqCst);
+        tracing::info!(port, sha256 = %certificate.sha256, "serving HTTPS to other devices");
+        let task = tokio::spawn(async move {
+            if let Err(error) = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<tls::Connection>(),
+            )
+            .await
+            {
+                tracing::warn!(%error, "network listener stopped");
+            }
+        });
+        Ok(Open {
+            port,
+            sha256: certificate.sha256,
+            task,
+            accept_task,
+            connections,
+        })
     }
 
     async fn republish(&self) {
@@ -661,5 +795,213 @@ mod tests {
         let status = controller.disable().await.unwrap();
         assert!(status.listening && status.managed_by_launcher);
         assert_eq!(status.port, Some(7614));
+    }
+
+    #[tokio::test]
+    async fn repair_replaces_the_pinned_identity_and_revokes_pairing_but_not_app_keys() {
+        use crate::client_auth::ClientScope;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).await.unwrap();
+        let invite = db
+            .create_pairing_request("Tablet", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let device = db
+            .claim_pairing_request(&invite.request.id, &invite.code)
+            .await
+            .unwrap();
+        let pending = db
+            .create_pairing_request("Phone", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let app = db.create_app_key("App").await.unwrap();
+        let before = tls::load_or_create(dir.path()).unwrap().sha256;
+        let controller = RemoteAccess::new(dir.path().to_owned(), axum::Router::new(), None, None);
+        assert!(controller.status().await.can_repair);
+        let requests = crate::active_requests::ClientRequests::default();
+        let runtime = crate::engine::Runtime::new(dir.path().to_owned(), reqwest::Client::new());
+        let mut permit = requests.register(&device.client.id);
+        controller.repair(&db, &requests, &runtime).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), permit.cancelled())
+            .await
+            .unwrap();
+        assert_ne!(before, tls::load_or_create(dir.path()).unwrap().sha256);
+        assert!(
+            db.authenticate_api_client(&device.api_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.authenticate_api_client(&app.api_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.claim_pairing_request(&pending.request.id, &pending.code)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn occupied_recovery_address_preserves_the_identity_and_pairings() {
+        use crate::client_auth::ClientScope;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).await.unwrap();
+        let invite = db
+            .create_pairing_request("Tablet", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let device = db
+            .claim_pairing_request(&invite.request.id, &invite.code)
+            .await
+            .unwrap();
+        let pending = db
+            .create_pairing_request("Phone", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        std::fs::create_dir(dir.path().join("tls")).unwrap();
+        std::fs::write(dir.path().join("tls/daemon-key-v3.der"), b"damaged").unwrap();
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let controller = RemoteAccess::new(dir.path().to_owned(), axum::Router::new(), None, None)
+            .with_recovery_listener(occupied.local_addr().unwrap(), false, None);
+        let requests = crate::active_requests::ClientRequests::default();
+        let runtime = crate::engine::Runtime::new(dir.path().to_owned(), reqwest::Client::new());
+        let error = controller
+            .repair(&db, &requests, &runtime)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("restore the configured network listener")
+        );
+        assert!(controller.status().await.identity_damaged);
+        assert!(
+            db.authenticate_api_client(&device.api_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.claim_pairing_request(&pending.request.id, &pending.code)
+                .await
+                .is_ok()
+        );
+        drop(occupied);
+        controller.repair(&db, &requests, &runtime).await.unwrap();
+        assert!(controller.status().await.listening);
+    }
+
+    #[tokio::test]
+    async fn failed_rotation_leaves_pairing_and_the_listener_intact() {
+        use crate::client_auth::ClientScope;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).await.unwrap();
+        let invite = db
+            .create_pairing_request("Tablet", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let device = db
+            .claim_pairing_request(&invite.request.id, &invite.code)
+            .await
+            .unwrap();
+        let pending = db
+            .create_pairing_request("Phone", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let port = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let controller = RemoteAccess::new(dir.path().to_owned(), axum::Router::new(), None, None);
+        let before = controller.enable(Some(port)).await.unwrap();
+        std::fs::create_dir(dir.path().join("tls/daemon-identity-v4.json")).unwrap();
+        let requests = crate::active_requests::ClientRequests::default();
+        let runtime = crate::engine::Runtime::new(dir.path().to_owned(), reqwest::Client::new());
+
+        assert!(controller.repair(&db, &requests, &runtime).await.is_err());
+        let after = controller.status().await;
+        assert!(after.enabled && after.listening);
+        assert_eq!(before.tls_certificate_sha256, after.tls_certificate_sha256);
+        assert!(
+            db.authenticate_api_client(&device.api_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.claim_pairing_request(&pending.request.id, &pending.code)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repair_stops_a_paired_devices_voice_session_but_keeps_an_app_keys() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::client_auth::ClientScope;
+        use brazier_runtime::voice::VoiceSessionRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).await.unwrap();
+        let invite = db
+            .create_pairing_request("Tablet", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let device = db
+            .claim_pairing_request(&invite.request.id, &invite.code)
+            .await
+            .unwrap();
+        let app = db.create_app_key("App").await.unwrap();
+        tls::load_or_create(dir.path()).unwrap();
+        let controller = RemoteAccess::new(dir.path().to_owned(), axum::Router::new(), None, None);
+        let requests = crate::active_requests::ClientRequests::default();
+        let runtime = crate::engine::Runtime::new(dir.path().to_owned(), reqwest::Client::new());
+        let interpreter = dir.path().join("fake-python");
+        std::fs::write(
+            &interpreter,
+            r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+    exit 0
+fi
+while [ "$1" != "--port" ]; do shift; done
+exec python3 -m http.server --bind 127.0.0.1 "$2"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&interpreter, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        for (owner_client_id, should_survive) in [(device.client.id, false), (app.client.id, true)]
+        {
+            {
+                let voice = runtime.voice_state().await;
+                voice
+                    .sessions
+                    .create_session(VoiceSessionRequest {
+                        owner_client_id,
+                        python: &interpreter,
+                        model_path: None,
+                        persona_text: "Test".into(),
+                        voice_prompt: None,
+                        hf_token: None,
+                        profile: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            controller.repair(&db, &requests, &runtime).await.unwrap();
+            let voice = runtime.voice_state().await;
+            assert_eq!(
+                voice.sessions.active_session().await.is_some(),
+                should_survive
+            );
+        }
     }
 }

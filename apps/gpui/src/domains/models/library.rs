@@ -325,7 +325,7 @@ impl Desktop {
                         )
                     })
                     .child(
-                        control(("remove-library", i), "Remove", false, cx)
+                        control(("remove-library", i), "Remove", false, cx).danger()
                             .disabled(self.busy)
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.update_library_path(&original, &remove, false, cx);
@@ -339,7 +339,7 @@ impl Desktop {
                 .flex_wrap()
                 .child(
                     div().flex_1().child(
-                        Input::new(&self.manage.library_path)
+                        crate::ember::field(&self.manage.library_path, cx)
                             .aria_label("Model folder path")
                             .disabled(self.busy),
                     ),

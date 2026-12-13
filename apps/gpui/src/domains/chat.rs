@@ -562,6 +562,7 @@ impl Desktop {
                         icon_button("tools", Glyph::Wrench, "Tools and memory")
                             .disabled(self.busy)
                             .w_auto()
+                            .px(px(space::MD))
                             .label(if tools > 0 {
                                 tools.to_string()
                             } else {
@@ -723,42 +724,24 @@ impl Desktop {
 
     pub(crate) fn model_button(&self, cx: &Context<Self>) -> Button {
         let name = model_name(&self.model);
-        Button::new("picker")
+        crate::ember::select(
+            "picker",
+            if name.is_empty() {
+                "No Model Selected".to_owned()
+            } else {
+                name
+            },
+            Some(Glyph::Box),
+            cx,
+        )
             .disabled(self.busy)
             .max_w_full()
-            .min_w_0()
-            .cursor_pointer()
-            .h(px(30.))
-            .rounded(px(8.))
             .accessibility_label("Choose Model")
             .tooltip(if self.model.is_empty() {
                 "Choose Model".to_owned()
             } else {
                 self.model.clone()
             })
-            .child(
-                Icon::new(Glyph::Box)
-                    .with_size(px(15.))
-                    .text_color(cx.theme().primary),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(cx.theme().foreground)
-                    .child(if name.is_empty() {
-                        "No Model Selected".to_owned()
-                    } else {
-                        name
-                    }),
-            )
-            .child(
-                Icon::new(Glyph::ChevronsUpDown)
-                    .with_size(px(11.))
-                    .text_color(cx.theme().muted_foreground),
-            )
             .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Models, w, cx)))
     }
 
@@ -1118,7 +1101,7 @@ impl Desktop {
                         .child(
                             div()
                                 .max_w(px(space::LG * 8.))
-                                .child(Input::new(&self.recall_chars)),
+                                .child(crate::ember::field(&self.recall_chars, cx)),
                         )
                         .child(
                             control("save-recall-budget", "Save budget", false, cx).on_click(
@@ -1189,7 +1172,7 @@ impl Desktop {
                     cx,
                 )
             } else {
-                control(("delete-mem", i), "Delete", false, cx).on_click(cx.listener(
+                control(("delete-mem", i), "Delete", false, cx).danger().on_click(cx.listener(
                     move |v, _, _, cx| {
                         v.fields.deleting_memory = Some(del_key.clone());
                         cx.notify()

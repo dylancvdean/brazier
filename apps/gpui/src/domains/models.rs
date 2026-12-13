@@ -8,7 +8,6 @@ use crate::ember::space;
 use crate::panels::{entries, form, transfer_ops};
 use crate::workspace::Action as A;
 use crate::*;
-use gpui_kit::component::switch::Switch;
 
 pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<Desktop>) -> Div {
     match &view.page {
@@ -137,7 +136,7 @@ impl Desktop {
                         .child(
                             div()
                                 .flex_1()
-                                .child(Input::new(&self.manage.model_filter).small()),
+                                .child(crate::ember::field(&self.manage.model_filter, cx).small()),
                         )
                         .child(
                             control(
@@ -257,7 +256,7 @@ impl Desktop {
                 let click_id = id.clone();
                 line = if chat_model(m) {
                     line.child(
-                        Button::new(("model", i))
+                        crate::ember::button(("model", i))
                             .ghost()
                             .cursor_pointer()
                             .px_1()
@@ -447,8 +446,8 @@ impl Desktop {
             .child(
                 section_card(cx)
                     .child(heading("Download from Hugging Face"))
-                    .child(Input::new(&self.repo))
-                    .child(Input::new(&self.file))
+                    .child(crate::ember::field(&self.repo, cx))
+                    .child(crate::ember::field(&self.file, cx))
                     .child(
                         row().child(control("download", "Queue download", true, cx).on_click(
                             cx.listener(|view, _, _, cx| {
@@ -631,7 +630,7 @@ impl Desktop {
                     .gap_2()
                     .child(format!("{}   {}", sid, text(&s["title"])))
                     .child(
-                        control(("rm-know", i), "Remove", false, cx).on_click(cx.listener(
+                        control(("rm-know", i), "Remove", false, cx).danger().on_click(cx.listener(
                             move |v, _, _, cx| {
                                 v.remove_knowledge_source(skind.clone(), sid.clone(), cx);
                             },
@@ -1047,7 +1046,7 @@ impl Desktop {
                 filenames.push(path.clone());
             }
             card = card.child(
-                Switch::new(("hub-file", i))
+                crate::ember::toggle(("hub-file", i))
                     .label(label)
                     .checked(chosen)
                     .disabled(self.busy)

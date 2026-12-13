@@ -1261,7 +1261,7 @@ impl Desktop {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .child(Input::new(&self.fields.voice_workspace)),
+                                        .child(crate::ember::field(&self.fields.voice_workspace, cx)),
                                 )
                                 .when(local_host, |r| r.child(browse)),
                         )
@@ -1333,8 +1333,8 @@ impl Desktop {
             column()
                 .gap(px(space::SM))
                 .child(caption("Persona & voice prompt", cx))
-                .child(Input::new(&self.fields.persona))
-                .child(Input::new(&self.fields.speaker)),
+                .child(crate::ember::field(&self.fields.persona, cx))
+                .child(crate::ember::field(&self.fields.speaker, cx)),
         );
 
         config

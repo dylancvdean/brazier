@@ -350,7 +350,7 @@ impl Desktop {
         card = card.child(choices);
         for (i, (_, label)) in LIMITS.iter().enumerate() {
             card = card.child(caption(*label, cx)).child(
-                Input::new(&self.manage.pirate.limits[i])
+                crate::ember::field(&self.manage.pirate.limits[i], cx)
                     .aria_label(*label)
                     .disabled(self.busy),
             );
@@ -389,7 +389,7 @@ impl Desktop {
                 .gap(px(space::SM))
                 .flex_wrap()
                 .child(div().flex_1().child(
-                    Input::new(&self.manage.pirate.key).aria_label("Pirate Face community key"),
+                    crate::ember::field(&self.manage.pirate.key, cx).aria_label("Pirate Face community key"),
                 ))
                 .child(
                     control("save-pirate-key", "Save Key", false, cx)
@@ -442,7 +442,7 @@ impl Desktop {
         for (i, file) in entries(&preview["files"]).iter().enumerate() {
             let path = text(&file["path"]);
             card = card.child(
-                Switch::new(("pirate-file", i))
+                crate::ember::toggle(("pirate-file", i))
                     .label(format!(
                         "{path} · {:.1} MB",
                         file["size"].as_u64().unwrap_or_default() as f64 / 1e6
@@ -491,7 +491,7 @@ impl Desktop {
         selected["seed_local"] = json!(true);
         card.child(engines)
             .child(
-                Switch::new("pirate-consent")
+                crate::ember::toggle("pirate-consent")
                     .label(
                         "I reviewed the model license and agree to share these files with peers.",
                     )
