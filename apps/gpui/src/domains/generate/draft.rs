@@ -48,16 +48,20 @@ impl Input {
 pub(super) fn inputs(video: bool, bundle: &Value, model: &Value) -> &'static [Input] {
     use Input::*;
     if video {
-        match bundle["conditioning"]
+        match model["conditioning"]
             .as_str()
-            .or_else(|| model["conditioning"].as_str())
+            .or_else(|| bundle["conditioning"].as_str())
         {
             Some("init_image") => &[First],
             Some("first_last_frame") => &[First, Last],
             Some("references") => &[Image, Video, Audio],
             _ => &[],
         }
-    } else if bundle["supports_init_image"] != false {
+    } else if model["supports_init_image"]
+        .as_bool()
+        .or_else(|| bundle["supports_init_image"].as_bool())
+        == Some(true)
+    {
         &[First]
     } else {
         &[]
@@ -227,7 +231,15 @@ mod tests {
             &[Input::Image, Input::Video, Input::Audio]
         );
         assert!(inputs(false, &json!({"supports_init_image":false})).is_empty());
-        assert_eq!(inputs(false, &Value::Null), &[Input::First]);
+        assert!(inputs(false, &Value::Null).is_empty());
+        assert_eq!(
+            inputs(false, &json!({"supports_init_image":true})),
+            &[Input::First]
+        );
+        assert_eq!(
+            super::inputs(false, &Value::Null, &json!({"supports_init_image":true})),
+            &[Input::First]
+        );
         assert_eq!(
             super::inputs(
                 true,

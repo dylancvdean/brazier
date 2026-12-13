@@ -1894,12 +1894,14 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                 "image_gen": {
                     "id": "image_gen",
                     "available": image_gen_available,
+                    "default_model_id": settings.default_image_gen_model,
                     "engine": "stable-diffusion.cpp",
                     "summary": "Local image generation via sd-cli (SD/Flux/Qwen-Image). Chat tool or Generate mode."
                 },
                 "video_gen": {
                     "id": "video_gen",
                     "available": video_gen_available,
+                    "default_model_id": settings.default_video_gen_model,
                     "engine": "stable-diffusion.cpp",
                     "summary": "Local video generation via sd-cli (Wan/LTX). Chat tool or Generate mode."
                 }
@@ -8450,6 +8452,7 @@ async fn list_models(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                 "repo_id": models_store::managed_repo_id(&model.id),
                 "projectors": projectors,
                 "conditioning": conditioning,
+                "supports_init_image": model.id.starts_with("sdcpp-image:") && sdcpp::supports_init_image(&state.data_dir, &model.id),
             })
         })
         .collect::<Vec<_>>();
@@ -15010,6 +15013,64 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn paired_inference_client_can_read_default_model_conditioning() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+        let model = sdcpp::image_root(dir.path()).join("test/model");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.gguf"), b"weights").unwrap();
+        std::fs::write(
+            model.join("manifest.json"),
+            br#"{"modality":"image","args":{},"single_file":"model.gguf","supports_init_image":false}"#,
+        )
+        .unwrap();
+        let id = "sdcpp-image:test/model";
+        let mut settings = state.runtime.settings().await;
+        settings.default_image_gen_model = Some(id.into());
+        state.runtime.update_settings(settings).await.unwrap();
+
+        let pairing = state
+            .db
+            .create_pairing_request(
+                "Generate",
+                &[crate::client_auth::ClientScope::Inference],
+                60,
+            )
+            .await
+            .unwrap();
+        let client = state
+            .db
+            .claim_pairing_request(&pairing.request.id, &pairing.code)
+            .await
+            .unwrap();
+        let app = router(state);
+        let (status, capabilities) = request_with_api_key(
+            &app,
+            "GET",
+            "/api/v1/capabilities",
+            Value::Null,
+            &client.api_key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{capabilities}");
+        assert_eq!(
+            capabilities["features"]["generation_interfaces"]["image_gen"]["default_model_id"],
+            id
+        );
+        let (status, models) =
+            request_with_api_key(&app, "GET", "/v1/models", Value::Null, &client.api_key).await;
+        assert_eq!(status, StatusCode::OK, "{models}");
+        assert!(
+            models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| { model["id"] == id && model["supports_init_image"] == false })
+        );
     }
 
     #[tokio::test]

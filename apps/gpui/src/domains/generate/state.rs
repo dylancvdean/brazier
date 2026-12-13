@@ -70,7 +70,9 @@ impl State {
     }
 
     pub(super) fn effective_model<'a>(&'a self, panel: &'a Value) -> &'a str {
-        if self.model.is_empty() {
+        if !self.model.is_empty() {
+            &self.model
+        } else if panel["runtime"].is_object() {
             panel["runtime"][if self.video {
                 "default_video_gen_model"
             } else {
@@ -79,7 +81,10 @@ impl State {
             .as_str()
             .unwrap_or_default()
         } else {
-            &self.model
+            panel["generation_interfaces"][if self.video { "video_gen" } else { "image_gen" }]
+                ["default_model_id"]
+                .as_str()
+                .unwrap_or_default()
         }
     }
 
@@ -104,7 +109,7 @@ impl State {
 
     pub(super) fn slots(&self, panel: &Value, models: &[Value]) -> &'static [Input] {
         let id = self.effective_model(panel);
-        if self.needs_model(panel) {
+        if id.is_empty() {
             return &[];
         }
         let bundle = entries(&panel["bundles"])
