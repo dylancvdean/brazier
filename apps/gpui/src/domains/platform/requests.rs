@@ -70,12 +70,11 @@ pub(crate) async fn execute(
             api.access(on).await?;
             Page::Devices
         }
-        ReissueCertificate(page) => {
-            checked(api.local_request("/api/v1/daemon/reissue-certificate")?
-                .json(&json!({"confirm_repair": true}))).await?;
-            events.unbounded_send(Event::Devices(crate::pairing::devices(api).await?))?;
-            *notice = "Certificate re-issued. Create a new invitation for each paired device.".into();
-            page
+        ReissueCertificate => {
+            let access = checked(api.local_request("/api/v1/daemon/reissue-certificate")?
+                .json(&json!({"confirm_repair": true}))).await?.json().await?;
+            events.unbounded_send(Event::CertificateReissued(access))?;
+            return Ok(None);
         }
         Invite(form) => {
             let invite = match crate::pairing::invite(api, form).await {

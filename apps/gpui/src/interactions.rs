@@ -514,6 +514,10 @@ async fn certificate_mismatch_requires_explicit_confirmation(cx: &mut TestAppCon
             "access":{"openai_server":{},"listening":true,"tls_advertised_address":"192.168.1.7",
             "tls_address_mismatch":true}});
         open_settings(view, Section::Server, data.clone(), w, cx);
+        w.click("enabled", cx);
+        view.update(cx, |v, cx| {
+            v.receive(Event::ApiKey(json!({}), "test uncopied key".into()), w, cx);
+        });
         w.click("reissue-certificate", cx);
         assert!(requests.try_recv().is_err());
         w.click("cancel-reissue-certificate", cx);
@@ -521,14 +525,24 @@ async fn certificate_mismatch_requires_explicit_confirmation(cx: &mut TestAppCon
         w.click("confirm-reissue-certificate", cx);
         assert!(matches!(
             requests.try_recv(),
-            Ok(Job::Work(Command::ReissueCertificate(Page::Preferences(
-                Section::Server
-            ))))
+            Ok(Job::Work(Command::ReissueCertificate))
         ));
-        let mut data = data;
-        data["access"]["tls_address_mismatch"] = json!(false);
-        open_settings(view, Section::Server, data, w, cx);
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::CertificateReissued(json!({"tls_address_mismatch":false})),
+                w,
+                cx,
+            );
+            v.receive(Event::Finished(Ok(())), w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
         assert!(w.try_find("reissue-certificate").is_none());
+        assert_eq!(view.read(cx).settings.draft["enabled"], false);
+        assert_eq!(
+            view.read(cx).settings.issued_key.as_deref(),
+            Some("test uncopied key")
+        );
     })
     .await;
 }

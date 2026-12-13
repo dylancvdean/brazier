@@ -101,6 +101,7 @@ pub enum Event {
     Downloads(Vec<Value>),
     Invitation(Value, std::sync::Arc<gpui_kit::Image>),
     Devices(Value),
+    CertificateReissued(Value),
     Forgotten(String),
     Host(String, Option<crate::pairing::Profile>, Option<String>),
     DesktopReview(

@@ -150,7 +150,7 @@ impl Desktop {
                     "The current certificate does not cover this network address. Use a trusted HTTPS proxy for clients that require hostname verification."
                 }, cx))
             })
-            .children(self.certificate_notice(access, Page::Preferences(Server), cx))
+            .children(self.certificate_notice(access, cx))
             .when(enabled && !localhost && base.is_some(), |card| card.child(caption(
                 "Clients must explicitly trust Brazier’s self-signed certificate to use this HTTPS URL.", cx,
             )))

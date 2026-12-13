@@ -522,7 +522,7 @@ impl Desktop {
         let local = self.host == "This computer";
         let listening = data["access"]["listening"] == true;
         let mut body = section_card(cx).when(local, |body| {
-            body.children(self.certificate_notice(&data["access"], Page::Devices, cx))
+            body.children(self.certificate_notice(&data["access"], cx))
         });
         if let Some((invite, image)) = &c.invite {
             let encoded = format!("brazier-pairing:{invite}");
@@ -754,12 +754,7 @@ impl Desktop {
         )
     }
 
-    pub(crate) fn certificate_notice(
-        &self,
-        access: &Value,
-        page: Page,
-        cx: &Context<Self>,
-    ) -> Option<Div> {
+    pub(crate) fn certificate_notice(&self, access: &Value, cx: &Context<Self>) -> Option<Div> {
         let address = access["tls_advertised_address"].as_str()?;
         if access["tls_address_mismatch"] != true {
             return None;
@@ -791,13 +786,11 @@ impl Desktop {
                                 cx,
                             )
                             .disabled(self.busy)
-                            .on_click(cx.listener(
-                                move |v, _, _, cx| {
-                                    v.connections.confirm = None;
-                                    v.start(Job::Work(Command::ReissueCertificate(page.clone())));
-                                    cx.notify();
-                                },
-                            )),
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.connections.confirm = None;
+                                v.start(Job::Work(Command::ReissueCertificate));
+                                cx.notify();
+                            })),
                         ),
                 );
         } else {

@@ -585,6 +585,22 @@ impl Desktop {
                     self.connections.update_devices(data);
                 }
             }
+            Event::CertificateReissued(access) => {
+                if let Some(status) = access.as_object() {
+                    if self.page == Page::Preferences(settings::Section::Server)
+                        && let Some(panel) = self.panel["access"].as_object_mut()
+                    {
+                        panel.extend(status.clone());
+                    }
+                    let mut devices = self.connections.devices.clone();
+                    if let Some(saved) = devices["access"].as_object_mut() {
+                        saved.extend(status.clone());
+                        self.connections.update_devices(devices);
+                    }
+                }
+                self.notice =
+                    "Certificate re-issued. Create a new invitation for each paired device.".into();
+            }
             Event::Invitation(invite, qr) => {
                 self.connections.copied = false;
                 self.connections.invite = Some((invite, qr));
