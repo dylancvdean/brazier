@@ -73,7 +73,7 @@ register_domains! {
     },
     generate => {
         pages: [Page::Generate],
-        actions: [Action::Generate(..), Action::Preview(_), Action::Save(_)]
+        actions: [Action::Generate(..), Action::Preview(_), Action::PlayVideo(_), Action::Save(_)]
     },
     voice => {
         pages: [Page::Voice],

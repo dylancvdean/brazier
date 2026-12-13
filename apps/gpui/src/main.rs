@@ -117,7 +117,7 @@ struct Desktop {
     voice_model: String,
     dictating: bool,
     media_cancel: Option<&'static str>,
-    media_model: String,
+    generation: domains::generate::State,
     preview: Option<(String, std::sync::Arc<Image>)>,
     image_cache: std::collections::HashMap<String, std::sync::Arc<Image>>,
     image_loading: std::collections::HashSet<String>,
@@ -299,7 +299,7 @@ impl Desktop {
             voice_model: String::new(),
             dictating: false,
             media_cancel: None,
-            media_model: String::new(),
+            generation: domains::generate::State::new(window, cx),
             preview: None,
             image_cache: Default::default(),
             image_loading: Default::default(),
@@ -555,11 +555,9 @@ impl Desktop {
                 self.dictating = true;
                 "Opening microphone…"
             }
-            Job::Work(Command::Preview(ref blob))
-                if matches!(blob["mime_type"].as_str(), Some("video/mp4" | "video/webm")) =>
-            {
-                self.media_cancel = Some("Cancel preview");
-                "Preparing video preview…"
+            Job::Work(Command::PlayVideo(_)) => {
+                self.media_cancel = Some("Cancel download");
+                "Preparing video playback…"
             }
             Job::Work(Command::Generate(..)) => {
                 self.media_cancel = Some("Cancel generation");
@@ -751,7 +749,7 @@ impl Desktop {
                 self.editor = Default::default();
                 self.build = configure::Build::new(window, cx);
                 self.fields = Fields::new(window, cx);
-                self.media_model.clear();
+                self.generation = domains::generate::State::new(window, cx);
                 self.voice_model.clear();
                 self.voice_text.clear();
                 self.draft.update(cx, |s, cx| s.set_value("", window, cx));

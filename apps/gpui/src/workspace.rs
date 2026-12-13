@@ -1,9 +1,8 @@
 pub(crate) mod browser;
 pub(crate) mod control;
 pub mod preferences;
-use crate::settings::Section;
-pub(crate) mod video;
 use crate::session::{Job, TranscriptTarget};
+use crate::settings::Section;
 use crate::{
     daemon::{Daemon, checked},
     session::{Event, text},
@@ -146,7 +145,8 @@ pub enum Action {
     NewZot(String, String),
     Run(String, String),
     CancelRun(String, String),
-    Generate(String, String, Value, Option<std::path::PathBuf>),
+    Generate(String, String, Value, crate::domains::generate::References),
+    PlayVideo(Value),
     Preview(Value),
     Save(Value),
     Download(String, String),
