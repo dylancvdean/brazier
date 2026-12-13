@@ -2003,7 +2003,11 @@ fn format_tail(tail: &str) -> String {
 /// MiniMax-H3 muxes its generated stereo soundtrack into the AVI, so the
 /// conversion maps every input stream and re-encodes audio as AAC — dropping
 /// the audio track would silently remove half of what the model generated.
-async fn finalize_video_output(requested_output: &Path) -> anyhow::Result<PathBuf> {
+async fn finalize_video_output(
+    requested_output: &Path,
+    cancel: &GenerationCancellation,
+) -> anyhow::Result<PathBuf> {
+    cancel.check()?;
     if requested_output.is_file() {
         return Ok(requested_output.to_path_buf());
     }
@@ -2023,8 +2027,8 @@ async fn finalize_video_output(requested_output: &Path) -> anyhow::Result<PathBu
             crate::media::ffmpeg_missing_message(),
         )
     })?;
-    let output = Command::new(ffmpeg)
-        .kill_on_drop(true)
+    let mut command = Command::new(ffmpeg);
+    command
         .arg("-y")
         .arg("-i")
         .arg(&avi_output)
@@ -2040,18 +2044,44 @@ async fn finalize_video_output(requested_output: &Path) -> anyhow::Result<PathBu
             "-movflags",
             "+faststart",
         ])
-        .arg(requested_output)
-        .output()
-        .await
-        .context("convert sd-cli AVI output to MP4 with ffmpeg")?;
+        .arg(requested_output);
+    let (status, stderr) = run_video_conversion(command, cancel).await?;
     anyhow::ensure!(
-        output.status.success() && requested_output.is_file(),
+        status.success() && requested_output.is_file(),
         "sd-cli produced {}, but ffmpeg could not convert it to MP4: {}",
         avi_output.display(),
-        String::from_utf8_lossy(&output.stderr).trim(),
+        String::from_utf8_lossy(&stderr).trim(),
     );
     let _ = tokio::fs::remove_file(&avi_output).await;
     Ok(requested_output.to_path_buf())
+}
+
+async fn run_video_conversion(
+    mut command: Command,
+    cancel: &GenerationCancellation,
+) -> anyhow::Result<(std::process::ExitStatus, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut child = command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("convert sd-cli AVI output to MP4 with ffmpeg")?;
+    let mut stderr = child.stderr.take().context("missing ffmpeg stderr")?;
+    let mut stderr_bytes = Vec::new();
+    let (status, _) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            return Err(CancelledError.into());
+        }
+        result = async { tokio::try_join!(child.wait(), stderr.read_to_end(&mut stderr_bytes)) } => {
+            result.context("wait for ffmpeg video conversion")?
+        }
+    };
+    Ok((status, stderr_bytes))
 }
 
 fn generation_seed(requested: Option<i64>, profile: Option<&DiffusionProfile>) -> i64 {
@@ -2314,8 +2344,10 @@ pub async fn generate_video_cancellable(
     }
     let conditioning = check_conditioning(&manifest, request)?;
 
-    let job_dir = job_output_dir(data_dir).await?;
-    let output_path = job_dir.join("output.mp4");
+    let output_root = data_dir.join("tmp").join("sdcpp");
+    tokio::fs::create_dir_all(&output_root).await?;
+    let job_dir = tempfile::tempdir_in(output_root)?;
+    let output_path = job_dir.path().join("output.mp4");
     let profile = effective_diffusion_profile(
         data_dir,
         &request.model_id,
@@ -2432,11 +2464,9 @@ pub async fn generate_video_cancellable(
         cancel.clone(),
     );
     run_sd_cli(command, timeout, &job).await?;
-    let output_path = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(CancelledError.into()),
-        output = finalize_video_output(&output_path) => output?,
-    };
+    let output_path = finalize_video_output(&output_path, &cancel).await?;
+    cancel.check()?;
+    job_dir.keep();
 
     Ok(GenerateResult {
         output_path,
@@ -2466,6 +2496,42 @@ pub async fn generate_video_cancellable(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_video_conversion_removes_partial_outputs() -> anyhow::Result<()> {
+        let root = tempdir()?;
+        let job_dir = tempfile::tempdir_in(root.path())?;
+        let output = job_dir.path().join("output.mp4");
+        let avi = job_dir.path().join("output.mp4.avi");
+        tokio::fs::write(&avi, b"source").await?;
+        let cancel = GenerationCancellation::default();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "printf partial > \"$1\"; exec sleep 60", "ffmpeg"])
+            .arg(&output);
+        let stopped = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !output.is_file() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                cancel.cancel();
+            })
+            .await
+        };
+        let (result, stopped) = tokio::join!(run_video_conversion(command, &cancel), stopped);
+        stopped?;
+        assert!(
+            result
+                .unwrap_err()
+                .downcast_ref::<CancelledError>()
+                .is_some()
+        );
+        drop(job_dir);
+        assert!(!output.exists());
+        assert!(!avi.exists());
+        Ok(())
+    }
 
     #[test]
     fn effective_seed_can_be_replayed_even_without_a_configured_seed() {
