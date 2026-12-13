@@ -1120,8 +1120,8 @@ impl Desktop {
                 let mut perm_group = group(cx);
                 for (i, (mode, label)) in [
                     ("ask", "Ask"),
-                    ("read_only", "Read-only"),
-                    ("workspace_write", "Workspace write"),
+                    ("approve-for-me", "Approve for me"),
+                    ("sandbox-only", "Sandbox only"),
                 ]
                 .into_iter()
                 .enumerate()
