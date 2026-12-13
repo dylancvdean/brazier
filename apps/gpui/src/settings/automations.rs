@@ -64,6 +64,25 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn reassigning_a_standalone_schedule_clears_its_tool_override() -> Result<()> {
+        let mut source = schedule_defaults();
+        source["id"] = json!("job");
+        source["prompt"] = json!("Summarize.");
+        source["allowed_tools"] = json!(brazier_protocol::automations::default_zot_tools());
+        let Some(Change::Automation(Method::PATCH, path, body)) =
+            Record::Job.command(&source, json!({"agent_id":"restricted-zot"}))?
+        else {
+            panic!("Expected a schedule update");
+        };
+        assert_eq!(path, "jobs/job");
+        let patch: brazier_protocol::automations::UpdateScheduledJob =
+            serde_json::from_value(body)?;
+        assert_eq!(patch.agent_id, Some(Some("restricted-zot".into())));
+        assert_eq!(patch.allowed_tools, Some(Vec::new()));
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
     fn webhook_changes_stay_in_host_automation_settings() -> Result<()> {
         for invalid in ["ftp://example.com", "https://", "not a URL"] {
             assert!(settings_change(&Value::Null, json!({"notify_webhook_url":invalid})).is_err());
@@ -219,6 +238,10 @@ impl Record {
             Self::Job => {
                 if create && merged["agent_id"].is_string() {
                     merged["allowed_tools"] = json!([]);
+                } else if changes["agent_id"].is_string()
+                    && changes["agent_id"] != source["agent_id"]
+                {
+                    changes["allowed_tools"] = json!([]);
                 }
                 ensure!(
                     source["kind"] == "dreaming" || !text(&merged["prompt"]).is_empty(),
