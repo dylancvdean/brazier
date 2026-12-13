@@ -197,14 +197,14 @@ impl Desktop {
                     }
                 };
                 if role == "tool" {
-                    if let Some((index, output)) = tool_execution(outputs, &msg["payload"]["tool_call_id"]) {
+                    let (call_id, tool_name, preview) = tool_result(&msg["payload"], &content);
+                    if let Some((index, output)) = tool_execution(outputs, call_id) {
                         if placed_outputs.insert(index) {
-                            body = body.child(self.agent_tool_card(index, output, &content, cx));
+                            body = body.child(self.agent_tool_card(index, output, preview, cx));
                         }
                         continue;
                     }
-                    let tool_name = text(&msg["payload"]["tool_name"]);
-                    let preview: String = content.chars().take(900).collect();
+                    let preview: String = preview.chars().take(900).collect();
                     body = body.child(
                         card(cx, radius::GROUP)
                             .p(px(space::MD))
@@ -220,11 +220,7 @@ impl Desktop {
                                             .text_color(cx.theme().primary),
                                     )
                                     .child(caption(
-                                        if tool_name.is_empty() {
-                                            "Tool output".into()
-                                        } else {
-                                            tool_name
-                                        },
+                                        tool_name.to_owned(),
                                         cx,
                                     )),
                             )
@@ -253,7 +249,7 @@ impl Desktop {
                             }));
                     if let Some(calls) = msg["payload"]["tool_calls"].as_array() {
                         for call in calls {
-                            if tool_execution(outputs, &call["id"]).is_some() {
+                            if tool_execution(outputs, call["id"].as_str()).is_some() {
                                 continue;
                             }
                             let name = text(&call["function"]["name"]);
@@ -659,8 +655,15 @@ impl Desktop {
     }
 }
 
-fn tool_execution<'a>(outputs: &'a [Value], call_id: &Value) -> Option<(usize, &'a Value)> {
-    let call_id = call_id.as_str()?;
+fn tool_result<'a>(payload: &'a Value, content: &'a str) -> (Option<&'a str>, &'a str, &'a str) {
+    let id = payload["toolCallId"].as_str().or_else(|| payload["tool_call_id"].as_str());
+    let name = payload["tool"].as_str().or_else(|| payload["tool_name"].as_str())
+        .filter(|name| !name.is_empty()).unwrap_or("Tool output");
+    (id, name, payload["output"].as_str().unwrap_or(content))
+}
+
+fn tool_execution<'a>(outputs: &'a [Value], call_id: Option<&str>) -> Option<(usize, &'a Value)> {
+    let call_id = call_id?;
     outputs.iter().enumerate().find(|(_, output)| output["tool_call_id"] == call_id)
 }
 
@@ -676,9 +679,16 @@ mod tests {
             json!({"tool":"read_file","tool_call_id":"second","artifact_id":"artifact"}),
             json!({"tool":"read_file"}),
         ];
-        let (index, output) = tool_execution(&outputs, &json!("second")).unwrap();
+        let payload = json!({"role":"tool","tool":"read_file","toolCallId":"second","output":"file contents","isError":false});
+        let (id, name, preview) = tool_result(&payload, "");
+        assert_eq!((name, preview), ("read_file", "file contents"));
+        let (index, output) = tool_execution(&outputs, id).unwrap();
         assert_eq!(index, 1);
         assert_eq!(output["artifact_id"], "artifact");
-        assert!(tool_execution(&outputs, &Value::Null).is_none());
+        let legacy = json!({"tool_call_id":"first","tool_name":"read_file"});
+        let (id, name, preview) = tool_result(&legacy, "legacy contents");
+        assert_eq!((name, preview), ("read_file", "legacy contents"));
+        assert_eq!(tool_execution(&outputs, id).unwrap().0, 0);
+        assert!(tool_execution(&outputs, None).is_none());
     }
 }
