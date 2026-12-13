@@ -499,6 +499,7 @@ pub(crate) struct VideoPlayer {
     owns_native_fullscreen: bool,
     frame: Option<Arc<RenderImage>>,
     error: Option<String>,
+    external_error: Option<String>,
     seek: Entity<SliderState>,
     volume_slider: Entity<SliderState>,
     volume: Volume,
@@ -602,6 +603,7 @@ impl VideoPlayer {
             owns_native_fullscreen: false,
             frame: None,
             error: None,
+            external_error: None,
             seek,
             volume_slider,
             volume: Volume {
@@ -631,6 +633,22 @@ impl VideoPlayer {
 
     fn update_gain(&self) {
         self.gain.store(self.volume.gain().to_bits(), Relaxed);
+    }
+
+    fn external_result(&mut self, at: f64, result: Result<()>) {
+        self.external_error = match result {
+            Ok(()) => {
+                if self.error.is_none() {
+                    self.restart(at, false);
+                }
+                None
+            }
+            Err(error) => Some(error.to_string()),
+        };
+    }
+
+    fn ready(&self) -> bool {
+        self.duration > 0. && self.error.is_none()
     }
 
     fn receive(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
@@ -678,7 +696,7 @@ fn timestamp(seconds: f64) -> String {
 
 impl Render for VideoPlayer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ready = self.duration > 0. && self.error.is_none();
+        let ready = self.ready();
         column()
             .w_full()
             .when(self.fullscreen, |layout| {
@@ -698,6 +716,9 @@ impl Render for VideoPlayer {
                     }),
             )
             .when_some(self.error.as_ref(), |layout, error| {
+                layout.child(caption(error.clone(), cx))
+            })
+            .when_some(self.external_error.as_ref(), |layout, error| {
                 layout.child(caption(error.clone(), cx))
             })
             .when(self.duration == 0. && self.error.is_none(), |layout| {
@@ -791,11 +812,7 @@ impl Render for VideoPlayer {
                                 } else {
                                     player.position
                                 };
-                                match external(player.source.clone(), at) {
-                                    Ok(()) if player.error.is_none() => player.restart(at, false),
-                                    Ok(()) => (),
-                                    Err(error) => player.error = Some(error.to_string()),
-                                }
+                                player.external_result(at, external(player.source.clone(), at));
                                 cx.notify();
                             }),
                         ),
@@ -807,6 +824,36 @@ impl Render for VideoPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    async fn failed_external_launch_keeps_embedded_controls_ready(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_, player) = cx
+            .update(|cx| {
+                gpui_kit::init(cx);
+                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        VideoPlayer::new(VideoSource::local("test.mp4".into()).unwrap(), window, cx)
+                    })
+                })
+            })
+            .await
+            .unwrap();
+        cx.update(|cx| {
+            player.update(cx, |player, _| {
+                player.duration = 2.;
+                player.external_result(1., Err(anyhow::anyhow!("FFplay is not installed")));
+                assert!(player.ready());
+                assert!(player.playing);
+                assert_eq!(player.request.borrow().revision, 0);
+                assert_eq!(
+                    player.external_error.as_deref(),
+                    Some("FFplay is not installed")
+                );
+            })
+        });
+    }
 
     #[test]
     fn mute_preserves_volume() {
