@@ -129,6 +129,10 @@ impl Default for VoiceState {
 }
 
 impl VoiceState {
+    pub(crate) fn clear_agent_tool_draft(&mut self) {
+        self.agent_tool_overrides.remove("");
+    }
+
     fn tool_enabled(&self, chat: &session::Options, name: &str) -> bool {
         if self.custom_tools_configured {
             self.enabled_tools.iter().any(|tool| tool == name)
@@ -1138,7 +1142,8 @@ impl Desktop {
             };
             if !tools.is_empty() {
                 let mut tools_row = row().gap(px(space::SM)).flex_wrap();
-                for (i, t) in tools.iter().take(10).enumerate() {
+                let limit = if agent { tools.len() } else { 10 };
+                for (i, t) in tools.iter().take(limit).enumerate() {
                     let name = t["name"]
                         .as_str()
                         .or_else(|| t["id"].as_str())
@@ -1436,6 +1441,16 @@ fn toggle_voice_tool(tools: &mut Vec<String>, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::{VoicePhase, VoiceState, meter_percent, voice_agent_tool_options, voice_catalog};
+
+    #[core::prelude::v1::test]
+    fn resetting_chat_clears_only_the_unsaved_agent_tool_draft() {
+        let mut voice = VoiceState::default();
+        voice.agent_tool_overrides.insert(String::new(), vec!["read".into()]);
+        voice.agent_tool_overrides.insert("saved".into(), vec!["write".into()]);
+        voice.clear_agent_tool_draft();
+        assert!(!voice.agent_tool_overrides.contains_key(""));
+        assert_eq!(voice.agent_tool_overrides["saved"], ["write"]);
+    }
 
     #[core::prelude::v1::test]
     fn voice_chat_tool_override_cannot_empty_a_simple_agent_tool_selection() {

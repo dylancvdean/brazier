@@ -410,6 +410,7 @@ impl Desktop {
         }
     }
     fn reset_chat(&mut self, private: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.voice.clear_agent_tool_draft();
         if self.chat_computer_active || self.interrupted_chat_computer(&self.chat) {
             self.close_chat_computer();
         }

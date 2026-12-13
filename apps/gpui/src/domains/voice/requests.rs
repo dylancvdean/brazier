@@ -122,7 +122,8 @@ pub(crate) async fn execute(
                     body["workspace_path"] = json!(ws.trim());
                 }
                 if let Some(tools) = enabled_tools {
-                    body["enabled_tools"] = json!(tools);
+                    let catalog = api.list("/api/v1/agent/tools").await?;
+                    body["enabled_tools"] = json!(available_agent_tools(&tools, &catalog));
                 }
                 let session = if let Some(id) = session_id.filter(|s| !s.is_empty()) {
                     checked(
@@ -198,6 +199,13 @@ pub(crate) async fn execute(
         }
         _ => unreachable!(),
     }
+}
+
+fn available_agent_tools(selected: &[String], catalog: &[Value]) -> Vec<String> {
+    brazier_protocol::agent_types::canonical_tool_selection(selected)
+        .into_iter()
+        .filter(|name| catalog.iter().any(|tool| tool["name"] == *name))
+        .collect()
 }
 
 pub(crate) async fn transcribe_wav(
@@ -609,4 +617,17 @@ pub(crate) async fn decide_agent_approval(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_filters_tools_removed_from_the_live_agent_catalog() {
+        let selected = ["fs_read".into(), "mcp/disabled/search".into(), "web_search".into()];
+        let catalog = [json!({"name":"read"}), json!({"name":"web_search"})];
+        assert_eq!(available_agent_tools(&selected, &catalog), ["read", "web_search"]);
+        assert!(available_agent_tools(&selected[1..2], &catalog).is_empty());
+    }
 }
