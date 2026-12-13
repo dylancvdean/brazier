@@ -32,6 +32,7 @@ pub(super) struct Source {
     duration: Option<f32>,
     video: Option<u32>,
     audio: bool,
+    audio_offset: f32,
 }
 
 impl Source {
@@ -50,7 +51,7 @@ impl Source {
                     "-f",
                     format,
                     "-show_entries",
-                    "format=duration:stream=index,codec_type:stream_disposition=attached_pic,still_image",
+                    "format=duration,start_time:stream=index,codec_type,start_time:stream_disposition=attached_pic,still_image",
                     "-of",
                     "json",
                     "-i",
@@ -84,14 +85,29 @@ impl Source {
             }
             u32::try_from(stream["index"].as_u64()?).ok()
         });
-        let audio = streams.iter().any(|s| s["codec_type"] == "audio");
-        ensure!(video.is_some() || audio, "No playable media streams");
+        let audio = streams.iter().find(|s| s["codec_type"] == "audio");
+        let timestamp = |value: &serde_json::Value| {
+            value
+                .as_str()?
+                .parse::<f32>()
+                .ok()
+                .filter(|time| time.is_finite())
+        };
+        let origin = timestamp(&data["format"]["start_time"]).unwrap_or_default();
+        let audio_offset = audio
+            .and_then(|stream| timestamp(&stream["start_time"]))
+            .map_or(0., |time| (time - origin).clamp(0., 86400.));
+        ensure!(
+            video.is_some() || audio.is_some(),
+            "No playable media streams"
+        );
         Ok(Self {
             path,
             format,
             duration,
             video,
-            audio,
+            audio: audio.is_some(),
+            audio_offset,
         })
     }
 
@@ -153,7 +169,12 @@ impl Source {
         Ok(())
     }
 
+    fn audio_delay(&self, position: f32) -> Duration {
+        Duration::from_secs_f32((self.audio_offset - position).max(0.))
+    }
+
     async fn audio(&self, position: f32, start: Instant, volume: Arc<AtomicU32>) -> Result<()> {
+        let start = start + self.audio_delay(position);
         let mut child = video::decoder(&self.path, self.format, position)
             .args([
                 "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1",
@@ -558,6 +579,43 @@ fn time_label(seconds: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg and FFprobe"]
+    async fn audio_start_delay_is_relative_to_media_and_seek_position() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?.into_temp_path();
+        let status = tokio::process::Command::new(video::executable("ffmpeg"))
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:duration=3",
+                "-itsoffset",
+                "1.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=1",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "alac",
+                "-f",
+                "mp4",
+            ])
+            .arg(&file)
+            .status()
+            .await?;
+        ensure!(status.success(), "Creating delayed audio fixture");
+        let source = Source::probe(file, "mov").await?;
+        assert_eq!(source.audio_delay(0.), Duration::from_millis(1500));
+        assert_eq!(source.audio_delay(1.), Duration::from_millis(500));
+        assert_eq!(source.audio_delay(2.), Duration::ZERO);
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires FFmpeg and FFprobe"]
