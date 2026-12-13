@@ -6,7 +6,7 @@ use gpui_kit::{
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-async fn in_workspace(
+pub(crate) async fn in_workspace(
     cx: &mut TestAppContext,
     test: impl FnOnce(&Entity<Desktop>, &mut UnboundedReceiver<Job>, &mut Window, &mut App),
 ) -> UnboundedReceiver<Job> {

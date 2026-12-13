@@ -79,6 +79,21 @@ fn changed_profile(editor: &configure::Editor, cx: &App) -> anyhow::Result<Optio
     Ok((profile != original).then_some(profile))
 }
 
+fn host_changes(form: &Form, source: &Value, cx: &App) -> anyhow::Result<Value> {
+    let mut patch = form.patch(FIELDS, cx)?;
+    let fields = patch.as_object_mut().unwrap();
+    for key in ["temperature", "top_p"] {
+        if let Some(value) = fields.get(key).and_then(Value::as_f64)
+            && source[key]
+                .as_f64()
+                .is_some_and(|original| original as f32 == value as f32)
+        {
+            fields.remove(key);
+        }
+    }
+    Ok(patch)
+}
+
 impl Desktop {
     pub(crate) fn open_inference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.options.private || self.busy {
@@ -206,7 +221,7 @@ impl Desktop {
         let Some(form) = &state.form else { return };
         let changes = (|| {
             Ok::<_, anyhow::Error>((
-                form.patch(FIELDS, cx)?,
+                host_changes(form, &state.source, cx)?,
                 state
                     .profile
                     .as_ref()
@@ -215,7 +230,7 @@ impl Desktop {
                     .flatten(),
             ))
         })();
-        let (mut global, profile) = match changes {
+        let (global, profile) = match changes {
             Ok(changes) => changes,
             Err(error) => {
                 state.error = Some(error.to_string());
@@ -223,20 +238,7 @@ impl Desktop {
                 return;
             }
         };
-        let fields = global.as_object_mut().unwrap();
-        for key in ["temperature", "top_p"] {
-            if let Some(value) = fields.get(key).and_then(Value::as_f64)
-                && state.source[key]
-                    .as_f64()
-                    .is_some_and(|original| original as f32 == value as f32)
-            {
-                fields.remove(key);
-            }
-        }
-        let global_changed = !fields.is_empty();
-        if global_changed {
-            normalize_defaults(&mut global, &state.source, &state.capabilities);
-        }
+        let global_changed = !global.as_object().unwrap().is_empty();
         if !global_changed && profile.is_none() {
             return;
         }
@@ -480,28 +482,6 @@ fn reasoning_support(capabilities: &Value) -> (bool, bool) {
     )
 }
 
-fn normalize_defaults(patch: &mut Value, source: &Value, capabilities: &Value) {
-    let context = patch["context_size"]
-        .as_u64()
-        .or(source["context_size"].as_u64());
-    if let (Some(context), Some(max)) = (context, capabilities["max_context_length"].as_u64())
-        && max > 0
-        && context > max
-    {
-        patch["context_size"] = json!(max);
-    }
-    if capabilities.is_null() {
-        return;
-    }
-    let (supported, budget) = reasoning_support(capabilities);
-    if !supported {
-        patch["enable_reasoning"] = json!(false);
-    }
-    if !budget {
-        patch["reasoning_budget_tokens"] = Value::Null;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,17 +511,21 @@ mod tests {
         );
     }
 
-    #[::core::prelude::v1::test]
-    fn inference_defaults_respect_selected_model_capabilities() {
-        let mut changes = json!({"top_p":0.9});
-        normalize_defaults(
-            &mut changes,
-            &json!({"context_size":8192,"enable_reasoning":true,"reasoning_budget_tokens":512}),
-            &json!({"max_context_length":4096,"reasoning_modes":[]}),
-        );
-        assert_eq!(
-            changes,
-            json!({"top_p":0.9,"context_size":4096,"enable_reasoning":false,"reasoning_budget_tokens":null})
-        );
+    #[gpui_kit::test]
+    async fn sampling_edit_leaves_context_and_reasoning_unchanged(cx: &mut TestAppContext) {
+        crate::interactions::in_workspace(cx, |_, _, w, cx| {
+            let source = json!({
+                "context_size":8192,"enable_reasoning":true,"reasoning_budget_tokens":512,
+                "temperature":0.699999988079071,"top_p":0.95
+            });
+            let form = Form::new(FIELDS, &source, w, cx);
+            form.inputs["top_p"].update(cx, |input, cx| input.set_value("0.9", w, cx));
+            form.inputs["temperature"].update(cx, |input, cx| input.set_value("0.7", w, cx));
+            assert_eq!(
+                host_changes(&form, &source, cx).unwrap(),
+                json!({"top_p":0.9})
+            );
+        })
+        .await;
     }
 }
