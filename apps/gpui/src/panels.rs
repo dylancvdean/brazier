@@ -157,7 +157,7 @@ pub(crate) fn form(
                         keyboard(v, cx);
                     }
                 }))
-                .child(Input::new(field)),
+                .child(crate::ember::field(field, cx)),
         )
         .child(
             control(label, label, true, cx).on_click(cx.listener(move |v, _, _, cx| click(v, cx))),
@@ -235,7 +235,7 @@ impl Desktop {
             };
             let active = self.page == Page::Agent(id);
             list = list.child(
-                Button::new(("history-item", i))
+                crate::ember::button(("history-item", i))
                     .ghost()
                     .cursor_pointer()
                     .w_full()

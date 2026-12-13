@@ -78,7 +78,7 @@ impl Desktop {
                     })),
             )
             .child(
-                Input::new(&self.generation.history_search)
+                crate::ember::field(&self.generation.history_search, cx)
                     .small()
                     .aria_label("Search generations"),
             )
@@ -95,7 +95,7 @@ impl Desktop {
             let prompt = text(&item["metadata"]["prompt"]);
             let item = item.clone();
             list = list.child(
-                Button::new(("generation-history", i))
+                crate::ember::button(("generation-history", i))
                     .ghost()
                     .h_auto()
                     .w_full()
@@ -245,9 +245,7 @@ impl Desktop {
             })
             .child(caption("PROMPT", cx))
             .child(
-                Textarea::new(&self.fields.generate)
-                    .h(px(92.))
-                    .bg(cx.theme().background),
+                crate::ember::text_area(&self.fields.generate, cx).h(px(92.)),
             )
             .child(generation_field(
                 "Negative prompt",
@@ -730,7 +728,7 @@ fn generation_field(label: &str, input: &Entity<InputState>, cx: &App) -> Div {
         .flex_1()
         .gap(px(ember::space::XS))
         .child(caption(label.to_owned(), cx))
-        .child(Input::new(input).small().aria_label(label.to_owned()))
+        .child(crate::ember::field(input, cx).small().aria_label(label.to_owned()))
 }
 
 fn generation_models<'a>(panel: &'a Value, library: &'a [Value]) -> &'a [Value] {

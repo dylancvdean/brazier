@@ -522,7 +522,7 @@ impl Desktop {
                         {
                             let path = format!("access/users/{}", text(&member["user_id"]));
                             let policy = member["override_policy"].clone();
-                            let toggle = Switch::new(("zot-access",i))
+                            let toggle = crate::ember::toggle(("zot-access",i))
                                 .checked(member["effective"]["persistent_agent_allowed"]==true)
                                 .label(format!("Allow {} to use Zot",text(&member["user_name"])))
                                 .disabled(self.busy)

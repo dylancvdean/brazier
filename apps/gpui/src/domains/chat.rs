@@ -723,7 +723,7 @@ impl Desktop {
 
     pub(crate) fn model_button(&self, cx: &Context<Self>) -> Button {
         let name = model_name(&self.model);
-        Button::new("picker")
+        crate::ember::button("picker")
             .disabled(self.busy)
             .max_w_full()
             .min_w_0()
@@ -1118,7 +1118,7 @@ impl Desktop {
                         .child(
                             div()
                                 .max_w(px(space::LG * 8.))
-                                .child(Input::new(&self.recall_chars)),
+                                .child(crate::ember::field(&self.recall_chars, cx)),
                         )
                         .child(
                             control("save-recall-budget", "Save budget", false, cx).on_click(

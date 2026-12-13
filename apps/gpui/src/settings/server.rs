@@ -99,7 +99,7 @@ impl Desktop {
             port.and_then(|port| server_url(localhost, port, lan, certified))
         };
         let switch = |key, label, checked, disabled| {
-            Switch::new(key)
+            crate::ember::toggle(key)
                 .label(label)
                 .checked(checked)
                 .disabled(self.busy || !editable || disabled)

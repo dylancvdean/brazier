@@ -339,7 +339,7 @@ impl Desktop {
                 .flex_wrap()
                 .child(
                     div().flex_1().child(
-                        Input::new(&self.manage.library_path)
+                        crate::ember::field(&self.manage.library_path, cx)
                             .aria_label("Model folder path")
                             .disabled(self.busy),
                     ),

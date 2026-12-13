@@ -472,7 +472,7 @@ impl Desktop {
                     .child(
                         div()
                             .flex_1()
-                            .child(Input::new(&self.manage.hf_token_input).small()),
+                            .child(crate::ember::field(&self.manage.hf_token_input, cx).small()),
                     )
                     .child(
                         control("save-hf-token", "Save token", true, cx)

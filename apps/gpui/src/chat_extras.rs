@@ -306,7 +306,7 @@ impl Desktop {
         for (i, cmd) in matches.into_iter().enumerate() {
             let name = cmd.name;
             list = list.child(
-                Button::new(("slash", i))
+                crate::ember::button(("slash", i))
                     .ghost()
                     .w_full()
                     .h(px(28.))

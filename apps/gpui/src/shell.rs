@@ -915,7 +915,7 @@ impl Desktop {
                 };
             let button = if let Entry::Model(id) = &entry {
                 let selected = id == &self.model;
-                Button::new(("entry", i))
+                crate::ember::button(("entry", i))
                     .ghost()
                     .h(px(52.))
                     .cursor_pointer()
@@ -982,7 +982,7 @@ impl Desktop {
                     )
                 })
                 .child(
-                    Input::new(&self.filter)
+                    crate::ember::field(&self.filter, cx)
                         .prefix(Icon::new(Glyph::Search))
                         .cleanable(true),
                 )
@@ -1022,7 +1022,6 @@ impl Desktop {
     }
 
     pub fn modes_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
-        use gpui_kit::component::switch::Switch;
         body =
             body.child("Choose which workspaces appear in the toolbar. Keep at least one enabled.");
         let count = enabled_modes(&self.modes).count();
@@ -1030,7 +1029,7 @@ impl Desktop {
             let key = mode_key(page);
             let on = enabled_modes(&self.modes).any(|p| &p == page);
             body = body.child(
-                Switch::new(key)
+                crate::ember::toggle(key)
                     .label(page.label())
                     .checked(on)
                     .disabled(self.busy || (on && count == 1))
@@ -1262,7 +1261,7 @@ impl Desktop {
                     .p(px(10.))
                     .gap(px(10.))
                     .child(
-                        Button::new("new")
+                        crate::ember::button("new")
                             .h(px(30.))
                             .w_full()
                             .cursor_pointer()
@@ -1285,7 +1284,7 @@ impl Desktop {
                             .on_click(cx.listener(|v, _, w, cx| v.new_chat(false, w, cx))),
                     )
                     .child(
-                        Input::new(&self.search)
+                        crate::ember::field(&self.search, cx)
                             .small()
                             .text_size(px(12.))
                             .min_h(px(27.))
@@ -1398,7 +1397,7 @@ impl Desktop {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child(
-                        Button::new("host")
+                        crate::ember::button("host")
                             .w_full()
                             .h(px(43.))
                             .rounded(px(8.))

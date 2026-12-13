@@ -1,6 +1,5 @@
 //! Sparkle's controller, user interface and preferences live on the AppKit main thread.
 use super::*;
-use gpui_kit::component::switch::Switch;
 
 unsafe extern "C" {
     fn brazier_start_updater();
@@ -38,7 +37,7 @@ impl Updater {
                 .on_click(cx.listener(|v, _, _, _| v.updater.check())),
         )
         .child(
-            Switch::new("auto-check")
+            crate::ember::toggle("auto-check")
                 .label("Check for updates automatically")
                 .checked(checks)
                 .on_change(cx.listener(move |_, enabled, _, cx| {
@@ -47,7 +46,7 @@ impl Updater {
                 })),
         )
         .child(
-            Switch::new("auto-download")
+            crate::ember::toggle("auto-download")
                 .label("Download updates automatically")
                 .checked(downloads)
                 .disabled(!checks)

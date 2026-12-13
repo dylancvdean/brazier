@@ -1,6 +1,8 @@
 //! Shared workspace chrome, matching BrazierMac/App/Theme.swift.
 use super::*;
 use gpui_kit::component::Sizable;
+use gpui_kit::component::slider::{Slider, SliderState};
+use gpui_kit::component::switch::Switch;
 
 pub mod type_scale {
     pub const CAPTION: f32 = 11.;
@@ -88,26 +90,63 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.accent_foreground = theme.primary;
         theme.ring = theme.primary.opacity(0.8);
         theme.caret = theme.primary;
-        theme.button = theme.group_box;
-        theme.button_hover = theme.muted;
+        theme.button = theme.muted;
+        theme.button_hover = theme.secondary;
         theme.button_active = theme.secondary;
         theme.button_foreground = theme.secondary_foreground;
         theme.button_primary = theme.primary;
         theme.button_primary_hover = theme.primary_hover;
         theme.button_primary_active = theme.primary_active;
         theme.button_primary_foreground = theme.primary_foreground;
+        theme.button_secondary = theme.accent;
+        theme.button_secondary_foreground = theme.primary;
+        theme.button_secondary_hover = theme.primary.opacity(0.18);
+        theme.button_secondary_active = theme.primary.opacity(0.24);
+        theme.group_box_foreground = theme.foreground;
+        theme.popover = theme.group_box;
+        theme.popover_foreground = theme.foreground;
+        theme.list_hover = theme.muted;
+        theme.list_active = theme.accent;
+        theme.list_active_border = theme.ring;
+        theme.list_highlight_foreground = theme.primary;
+        theme.selection = theme.primary.opacity(0.28);
         // Switches read the component tokens directly, including after an accent change.
         theme.tokens.primary = theme.primary.into();
         theme.tokens.switch = color(0x424248, 0xbcbcc4).into();
-        theme.tokens.switch_thumb = color(0x161618, 0xffffff).into();
+        theme.tokens.switch_thumb = color(0xededef, 0xffffff).into();
         theme.tokens.button_hover = theme.button_hover.into();
         theme.tokens.button_active = theme.button_active.into();
         theme.tokens.button_primary_hover = theme.button_primary_hover.into();
         theme.tokens.button_primary_active = theme.button_primary_active.into();
         theme.tokens.accent = theme.accent.into();
         theme.radius = px(radius::CONTROL);
+        theme.radius_lg = px(radius::CARD);
         theme.shadow = false;
     });
+}
+
+pub fn field(state: &Entity<InputState>, cx: &App) -> Input {
+    Input::new(state)
+        .bg(cx.theme().muted.opacity(0.6))
+        .text_size(px(type_scale::BODY))
+}
+
+pub fn text_area(state: &Entity<TextareaState>, cx: &App) -> Textarea {
+    Textarea::new(state)
+        .bg(cx.theme().muted.opacity(0.6))
+        .text_size(px(type_scale::BODY))
+}
+
+pub fn toggle(id: impl Into<ElementId>) -> Switch {
+    Switch::new(id).small().text_size(px(type_scale::BODY))
+}
+
+pub fn slider(state: &Entity<SliderState>) -> Slider {
+    Slider::new(state).rounded(px(radius::CONTROL))
+}
+
+pub fn button(id: impl Into<ElementId>) -> Button {
+    Button::new(id).rounded(px(radius::CONTROL))
 }
 
 pub fn card(cx: &App, radius: f32) -> Div {
@@ -127,7 +166,7 @@ pub fn group(cx: &App) -> Div {
 }
 
 pub fn segment(id: impl Into<ElementId>, label: &'static str, active: bool, cx: &App) -> Button {
-    Button::new(id)
+    button(id)
         .ghost()
         .h(px(28.))
         .px(px(10.))
@@ -152,7 +191,7 @@ pub fn segment(id: impl Into<ElementId>, label: &'static str, active: bool, cx: 
 }
 
 pub fn icon_button(id: impl Into<ElementId>, name: Glyph, hint: &'static str) -> Button {
-    Button::new(id)
+    button(id)
         .small()
         .size(px(28.))
         .rounded(px(radius::CONTROL))
@@ -163,7 +202,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: Glyph, hint: &'static str) ->
 }
 
 pub fn list_button(id: impl Into<ElementId>, title: String, active: bool, cx: &App) -> Button {
-    Button::new(id)
+    button(id)
         .ghost()
         .cursor_pointer()
         .w_full()
@@ -252,9 +291,9 @@ pub fn control(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
-    cx: &App,
+    _cx: &App,
 ) -> Button {
-    let button = Button::new(id)
+    let button = button(id)
         .small()
         .label(label)
         .self_start()
@@ -262,14 +301,7 @@ pub fn control(
         .min_w_0()
         .max_w_full()
         .cursor_pointer();
-    if active {
-        button.primary()
-    } else {
-        button
-            .bg(cx.theme().muted)
-            .border_color(cx.theme().input)
-            .text_color(cx.theme().secondary_foreground)
-    }
+    if active { button.primary() } else { button }
 }
 
 pub fn choice_button(

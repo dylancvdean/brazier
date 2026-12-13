@@ -390,7 +390,7 @@ impl Desktop {
                     } else {
                         "Generated default · shared by agent tasks in this folder"
                     }, cx))
-                    .child(Textarea::new(area))
+                    .child(crate::ember::text_area(area, cx))
                     .child(row().gap(px(space::SM)).flex_wrap()
                         .child(control("save-agent-prompt", "Save workspace prompt", true, cx)
                             .on_click(cx.listener(move |view, _, window, cx| {

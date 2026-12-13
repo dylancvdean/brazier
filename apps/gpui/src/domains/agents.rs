@@ -346,7 +346,7 @@ impl Desktop {
         let changed = entries(&output["changed_paths"]).iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
         let meta = ["environment", "status"].into_iter().filter_map(|key| output[key].as_str()).collect::<Vec<_>>().join(" · ");
         section_card(cx).gap(px(space::SM))
-            .child(Button::new(("agent-tool-card", index)).ghost().w_full().cursor_pointer()
+            .child(crate::ember::button(("agent-tool-card", index)).ghost().w_full().cursor_pointer()
                 .child(row().w_full().gap(px(space::SM))
                     .child(Icon::new(Glyph::Wrench).small().text_color(cx.theme().primary))
                     .child(heading(output["tool"].as_str().unwrap_or("Tool output").to_owned()))
@@ -523,7 +523,7 @@ impl Desktop {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.fields.folder).small()),
+                            .child(crate::ember::field(&self.fields.folder, cx).small()),
                     )
                     .when(local_host, |r| r.child(browse))
             )

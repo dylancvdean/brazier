@@ -3,7 +3,6 @@ use crate::ember::space;
 use crate::settings::Section;
 use crate::workspace::preferences::Change;
 use anyhow::{Context as _, Result, ensure};
-use gpui_kit::component::switch::Switch;
 use serde_json::json;
 
 const KEYS: [(&str, &str); 6] = [
@@ -160,7 +159,7 @@ impl Desktop {
             }
             for (i, (_, label)) in KEYS.iter().enumerate() {
                 card = card.child(caption(*label, cx)).child(
-                    Input::new(&editor.inputs[i])
+                    crate::ember::field(&editor.inputs[i], cx)
                         .aria_label(*label)
                         .disabled(self.busy || (i == 0 && editor.repository.is_some())),
                 );
@@ -186,7 +185,7 @@ impl Desktop {
             card = card.child(caption("Precision", cx)).child(choices);
             for (key, label) in FLAGS {
                 card = card.child(
-                    Switch::new(key)
+                    crate::ember::toggle(key)
                         .label(label)
                         .checked(editor.preset[key] == true)
                         .disabled(self.busy)

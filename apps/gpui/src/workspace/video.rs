@@ -1,6 +1,6 @@
 use crate::{
     column,
-    ember::{caption, control, radius, space},
+    ember::{caption, control, radius, slider, space},
     row,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -13,7 +13,7 @@ use gpui_kit::{
     RenderImage, Styled, StyledImage, Window,
     component::{
         Disableable,
-        slider::{Slider, SliderEvent, SliderState, SliderValue},
+        slider::{SliderEvent, SliderState, SliderValue},
     },
     div, img,
     prelude::FluentBuilder,
@@ -876,7 +876,7 @@ impl Render for VideoPlayer {
                 div()
                     .flex_none()
                     .w_full()
-                    .child(Slider::new(&self.seek).disabled(!ready).w_full()),
+                    .child(slider(&self.seek).disabled(!ready).w_full()),
             )
             .child(
                 row()
@@ -923,9 +923,12 @@ impl Render for VideoPlayer {
                             cx.notify();
                         })),
                     )
-                    .child(div().flex_none().w(px(90.)).child(
-                        Slider::new(&self.volume_slider).disabled(!self.has_audio || !ready),
-                    ))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(90.))
+                            .child(slider(&self.volume_slider).disabled(!self.has_audio || !ready)),
+                    )
                     .when(!self.source.audio_only, |controls| {
                         controls.child(
                             control(

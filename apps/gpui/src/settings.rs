@@ -7,7 +7,6 @@ mod schema;
 mod server;
 use super::*;
 use anyhow::{Result, ensure};
-use gpui_kit::component::switch::Switch;
 use panels::entries;
 use schema::{Field, Kind};
 use serde_json::json;
@@ -323,7 +322,7 @@ impl Desktop {
             content = match field {
                 Field::Multiline(key, label) => content
                     .child(caption(label, cx))
-                    .child(Textarea::new(&form.areas[key]).disabled(self.busy)),
+                    .child(crate::ember::text_area(&form.areas[key], cx).disabled(self.busy)),
                 Field::RunAs => {
                     let mut choices = row()
                         .gap_2()
@@ -367,7 +366,7 @@ impl Desktop {
                         ));
                         continue;
                     }
-                    let input = Input::new(&form.inputs[key])
+                    let input = crate::ember::field(&form.inputs[key], cx)
                         .bg(cx.theme().background)
                         .aria_label(label)
                         .disabled(self.busy || (secret && form.clear_key));
@@ -387,7 +386,7 @@ impl Desktop {
                             || form.original["has_api_key"] == true)
                     {
                         content = content.child(
-                            Switch::new("clear-key")
+                            crate::ember::toggle("clear-key")
                                 .checked(form.clear_key)
                                 .disabled(self.busy)
                                 .label(if key == "notify_webhook_url" {
@@ -404,7 +403,7 @@ impl Desktop {
                     content
                 }
                 Field::Flag(key, label) => content.child(
-                    Switch::new(key)
+                    crate::ember::toggle(key)
                         .label(label)
                         .checked(form.draft[key] == true)
                         .disabled(
@@ -468,7 +467,7 @@ impl Desktop {
                             .to_owned();
                         content = content
                             .child(
-                                Switch::new(("power-tool", i))
+                                crate::ember::toggle(("power-tool", i))
                                     .label(title)
                                     .disabled(self.busy)
                                     .checked(entries(&form.draft["power_tools"]).contains(&name))

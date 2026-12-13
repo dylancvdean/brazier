@@ -60,10 +60,12 @@ fn value(field: &Entity<InputState>, cx: &App) -> String {
 }
 
 fn input(label: &'static str, field: &Entity<InputState>, cx: &App) -> Div {
-    row()
-        .gap_2()
-        .child(caption(label, cx).w(px(132.)))
-        .child(div().flex_1().min_w_0().child(Input::new(field)))
+    row().gap_2().child(caption(label, cx).w(px(132.))).child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .child(crate::ember::field(field, cx)),
+    )
 }
 
 impl Connections {
@@ -447,7 +449,7 @@ impl Desktop {
             section_card(cx)
                 .child(heading("Pair with a Host"))
                 .child("Use an invitation from a trusted host. Review sends the one-time code to that host to check its identity and permissions.")
-                .child(Input::new(&c.code))
+                .child(crate::ember::field(&c.code, cx))
                 .child(actions.child(paste).child(review))
         } else {
             let mut actions = row()
@@ -513,7 +515,6 @@ impl Desktop {
     }
 
     pub fn invitation_form(&self, cx: &Context<Self>) -> Div {
-        use gpui_kit::component::switch::Switch;
         let c = &self.connections;
         let data = &c.devices;
         let local = self.host == "This computer";
@@ -543,10 +544,10 @@ impl Desktop {
                 "Create a One-Time Invitation",
                 cx,
             ))
-            .child(Input::new(&c.device));
+            .child(crate::ember::field(&c.device, cx));
         for (i, (key, label)) in SCOPES.into_iter().enumerate() {
             body = body.child(
-                Switch::new(key)
+                crate::ember::toggle(key)
                     .label(label)
                     .checked(c.scopes[i])
                     .disabled(self.busy)
@@ -864,7 +865,6 @@ impl Desktop {
                         cx,
                     )),
             );
-            use gpui_kit::component::switch::Switch;
             let id = text(&u["id"]);
             let member = u["role"] == "member";
             for (key, label) in [
@@ -876,7 +876,7 @@ impl Desktop {
                 }
                 let id = id.clone();
                 body = body.child(
-                    Switch::new((key, i))
+                    crate::ember::toggle((key, i))
                         .label(label)
                         .checked(u[key] == true)
                         .disabled(
@@ -916,7 +916,7 @@ impl Desktop {
         body.child(
             row()
                 .gap_2()
-                .child(div().flex_1().child(Input::new(&c.new_user)))
+                .child(div().flex_1().child(crate::ember::field(&c.new_user, cx)))
                 .child(
                     task("add-user", "Add User", Command::AddUser(user.clone()), cx)
                         .disabled(self.busy || user.is_empty()),
