@@ -93,6 +93,10 @@ pub enum VoiceEvent {
     },
     ChatWorking(bool),
     ChatDelta(String),
+    ConversationSynced {
+        id: String,
+        messages: Vec<Value>,
+    },
     AgentWorking(bool),
     AgentDelta(String),
     ApprovalRequired(Value),

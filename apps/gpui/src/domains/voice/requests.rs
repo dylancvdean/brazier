@@ -376,7 +376,10 @@ pub(crate) async fn run_spoken_chat_turn(
     .await?;
     let user_msg_id = text(&saved_user["id"]);
     history.push(saved_user);
-    let _ = events.unbounded_send(Event::Thread(conversation_id.clone(), history.clone()));
+    let _ = events.unbounded_send(Event::Voice(VoiceEvent::ConversationSynced {
+        id: conversation_id.clone(),
+        messages: history.clone(),
+    }));
 
     let mut request = api
         .request(Method::POST, "/v1/chat/completions")
@@ -438,14 +441,17 @@ pub(crate) async fn run_spoken_chat_turn(
         }
     }
 
-    if let Ok(thread) = get(api, &format!("{CHATS}/{conversation_id}")).await
-        && let Some(msgs) = thread["messages"].as_array()
+    if let Ok(mut resp) = get(api, &format!("{CHATS}/{conversation_id}/messages")).await
+        && let Ok(updated) = serde_json::from_value::<Vec<Value>>(resp["data"].take())
+        && !updated.is_empty()
     {
-        let updated = msgs.clone();
-        let _ = events.unbounded_send(Event::Thread(conversation_id.clone(), updated.clone()));
+        let _ = events.unbounded_send(Event::Voice(VoiceEvent::ConversationSynced {
+            id: conversation_id.clone(),
+            messages: updated.clone(),
+        }));
         return Ok((conversation_id, updated));
     }
-    if !answer.is_empty() {
+    if !answer.is_empty() && options.private {
         history.push(json!({
             "id": uuid::Uuid::new_v4().to_string(),
             "parent_id": user_msg_id,
@@ -453,7 +459,10 @@ pub(crate) async fn run_spoken_chat_turn(
             "content": answer,
             "model": model,
         }));
-        let _ = events.unbounded_send(Event::Thread(conversation_id.clone(), history.clone()));
+        let _ = events.unbounded_send(Event::Voice(VoiceEvent::ConversationSynced {
+            id: conversation_id.clone(),
+            messages: history.clone(),
+        }));
     }
     Ok((conversation_id, history))
 }

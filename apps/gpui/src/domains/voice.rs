@@ -198,6 +198,11 @@ impl Desktop {
             VoiceEvent::ChatDelta(delta) => {
                 self.voice.chat_stream.push_str(&delta);
             }
+            VoiceEvent::ConversationSynced { id, messages } => {
+                self.chat = id;
+                self.messages = messages;
+                self.leaf = None;
+            }
             VoiceEvent::AgentWorking(working) => {
                 self.voice.agent_working = working;
                 if working {
