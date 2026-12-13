@@ -570,10 +570,18 @@ impl RemoteAccess {
             tls::repair_available(&self.data_dir),
             "There is no existing pairing certificate."
         );
-        let settings = if self.recovery_listener.is_none() {
-            Some(self.server_settings(db).await?)
+        let (settings, recovery) = if let Some(recovery) = &self.recovery_listener {
+            let listener = tokio::net::TcpListener::bind(recovery.address)
+                .await
+                .with_context(|| {
+                    format!(
+                        "restore the configured network listener on {}",
+                        recovery.address
+                    )
+                })?;
+            (None, Some((recovery, listener)))
         } else {
-            None
+            (Some(self.server_settings(db).await?), None)
         };
         tls::rotate(&self.data_dir)?;
         if settings.is_some() {
@@ -587,9 +595,9 @@ impl RemoteAccess {
             let restored = self.apply_server(db, settings).await;
             reset?;
             restored?;
-        } else {
+        } else if let Some((recovery, listener)) = recovery {
             reset?;
-            self.restore_launch_listener().await?;
+            self.restore_launch_listener(recovery, listener).await?;
         }
         Ok(())
     }
@@ -638,19 +646,11 @@ impl RemoteAccess {
         }
     }
 
-    async fn restore_launch_listener(&self) -> anyhow::Result<()> {
-        let recovery = self
-            .recovery_listener
-            .as_ref()
-            .expect("configured recovery listener");
-        let listener = tokio::net::TcpListener::bind(recovery.address)
-            .await
-            .with_context(|| {
-                format!(
-                    "restore the configured network listener on {}",
-                    recovery.address
-                )
-            })?;
+    async fn restore_launch_listener(
+        &self,
+        recovery: &RecoveryListener,
+        listener: tokio::net::TcpListener,
+    ) -> anyhow::Result<()> {
         let address = listener.local_addr()?;
         *self.open.lock().await = Some(self.serve_network(
             listener,
@@ -843,6 +843,56 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn occupied_recovery_address_preserves_the_identity_and_pairings() {
+        use crate::client_auth::ClientScope;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).await.unwrap();
+        let invite = db
+            .create_pairing_request("Tablet", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let device = db
+            .claim_pairing_request(&invite.request.id, &invite.code)
+            .await
+            .unwrap();
+        let pending = db
+            .create_pairing_request("Phone", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        std::fs::create_dir(dir.path().join("tls")).unwrap();
+        std::fs::write(dir.path().join("tls/daemon-key-v3.der"), b"damaged").unwrap();
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let controller = RemoteAccess::new(dir.path().to_owned(), axum::Router::new(), None, None)
+            .with_recovery_listener(occupied.local_addr().unwrap(), false, None);
+        let requests = crate::active_requests::ClientRequests::default();
+        let runtime = crate::engine::Runtime::new(dir.path().to_owned(), reqwest::Client::new());
+        let error = controller
+            .repair(&db, &requests, &runtime)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("restore the configured network listener")
+        );
+        assert!(controller.status().await.identity_damaged);
+        assert!(
+            db.authenticate_api_client(&device.api_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.claim_pairing_request(&pending.request.id, &pending.code)
+                .await
+                .is_ok()
+        );
+        drop(occupied);
+        controller.repair(&db, &requests, &runtime).await.unwrap();
+        assert!(controller.status().await.listening);
     }
 
     #[tokio::test]
