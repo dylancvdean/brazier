@@ -7,11 +7,16 @@ use crate::*;
 use crate::workspace::Action as A;
 use crate::panels::{entries, heading_role};
 
+const WORKSPACE_WIDTH: f32 = 820.;
+
 pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<Desktop>) -> Div {
     match &view.page {
         Page::Agents => pane.child(view.workspace_scroll().child(view.new_agent(cx))),
         Page::Zots => pane.child(view.workspace_scroll().child(view.zots_workspace(cx))),
-        Page::Agent(_) => pane.child(view.workspace_panel(cx, |body| view.agents_panel(body, cx)))
+        Page::Agent(id) => pane.child(view.agent_header(id, cx))
+            .child(view.workspace_scroll().child(view.agents_panel(
+                column().id("agent-timeline").w_full().max_w(px(WORKSPACE_WIDTH)).p(px(space::LG)).gap(px(space::MD)).flex_shrink_0(), cx,
+            )))
             .child(view.agent_composer(cx)),
         _ => unreachable!(),
     }
@@ -40,40 +45,32 @@ impl Desktop {
         cx.notify()
     }
 
+    fn agent_header(&self, id: &str, cx: &Context<Self>) -> Div {
+        let active = entries(&self.panel["runs"]).iter().any(session::active_run);
+        row().justify_center().px(px(space::LG)).pt(px(space::LG)).flex_shrink_0().child(
+            section_card(cx).w_full().max_w(px(WORKSPACE_WIDTH)).gap(px(space::SM))
+                .child(row().flex_wrap().gap(px(space::SM))
+                    .child(task("back", "New task", A::Visit(Page::Agents), cx))
+                    .child(div().flex_1())
+                    .child(task("compact-agent", "Compact context", A::CompactAgent(id.to_owned()), cx).disabled(self.busy || active))
+                    .child(task("delete-agent", "Delete session", A::DeleteAgent(id.to_owned()), cx).disabled(self.busy || active)))
+                .child(self.agent_session_options(id, cx)),
+        )
+    }
+
     fn agents_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;
-        let rows = entries(&self.panel["data"]);
+        let rows = entries(&data["data"]);
+        let outputs = entries(&data["tool_executions"]);
         if let Page::Agent(id) = &self.page {
-            body = body.child(
-                row()
-                    .justify_between()
-                    .gap_2()
-                    .child(task("back", "All sessions", A::Visit(Page::Agents), cx))
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(task(
-                                "compact-agent",
-                                "Compact context",
-                                A::CompactAgent(id.clone()),
-                                cx,
-                            ))
-                            .child(task(
-                                "delete-agent",
-                                "Delete session",
-                                A::DeleteAgent(id.clone()),
-                                cx,
-                            )),
-                    ),
-            );
-            body = body.child(self.agent_session_options(id, cx));
             if let Some(editor) = self.agent_editor_panel(cx) {
                 body = body.child(editor);
             }
+            let mut live = column().gap(px(space::SM));
             for (i, run) in entries(&data["runs"]).iter().enumerate() {
                 let status = text(&run["status"]);
                 if run["canResume"] == true {
-                    body = body.child(task(
+                    live = live.child(task(
                         ("resume", i),
                         "Resume run",
                         A::Resume(id.clone(), text(&run["id"])),
@@ -81,6 +78,7 @@ impl Desktop {
                     ));
                 }
                 if let Some(approval_id) = run["approvalId"].as_str()
+                    && run["status"] == "awaiting-approval"
                     && let Some(approval) = data["approvals"].get(approval_id)
                 {
                     let cmd_preview = approval["arguments"]["command"]
@@ -90,34 +88,37 @@ impl Desktop {
                             serde_json::to_string_pretty(&approval["arguments"])
                                 .unwrap_or_else(|_| approval["arguments"].to_string())
                         });
-                    body = body.child(
-                        card(cx, 10.)
-                            .p_3()
+                    live = live.child(
+                        section_card(cx)
                             .border_color(cx.theme().primary.opacity(0.5))
                             .bg(cx.theme().primary.opacity(0.06))
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(heading("Approval required"))
+                            .child(row().gap(px(space::SM))
+                                .child(Icon::new(Glyph::TriangleAlert).small().text_color(cx.theme().primary))
+                                .child(heading("Approval required")))
                             .child(text(&approval["summary"]))
                             .child(caption(
                                 format!(
-                                    "Host: {} · Risk: {}",
-                                    approval["execution_location"],
+                                    "{} · {} · Risk: {}",
+                                    approval["execution_location"]["daemon_display_name"].as_str().unwrap_or(&self.host),
+                                    approval["environment"].as_str().unwrap_or("unknown environment"),
                                     text(&approval["risk"])
                                 ),
                                 cx,
                             ))
                             .child(
-                                card(cx, 6.)
-                                    .p_2()
-                                    .text_size(px(12.))
+                                card(cx, radius::GROUP)
+                                    .p(px(space::SM))
+                                    .text_size(px(type_scale::LABEL))
                                     .text_color(cx.theme().secondary_foreground)
                                     .child(cmd_preview),
                             )
                             .child(
                                 row()
                                     .gap_2()
+                                    .flex_wrap()
                                     .child(task(
                                         ("decision-deny", i),
                                         "Deny",
@@ -130,7 +131,8 @@ impl Desktop {
                                         ),
                                         cx,
                                     ))
-                                    .child(task(
+                                    .child(div().flex_1())
+                                    .when(approval["allow_session_scope"] == true, |actions| actions.child(task(
                                         ("decision-session", i),
                                         "Allow for session",
                                         A::Decide(
@@ -141,7 +143,7 @@ impl Desktop {
                                             "session",
                                         ),
                                         cx,
-                                    ))
+                                    )))
                                     .child(
                                         task(
                                             ("decision-once", i),
@@ -161,11 +163,11 @@ impl Desktop {
                     );
                 }
                 if matches!(status.as_str(), "running" | "awaiting-approval") {
-                    body = body.child(
+                    live = live.child(
                         row()
                             .gap_2()
                             .child(
-                                caption(status, cx)
+                                        caption(if status == "running" { "Running" } else { "Waiting for approval" }, cx)
                                     .rounded(px(4.))
                                     .bg(cx.theme().accent)
                                     .text_color(cx.theme().primary)
@@ -174,15 +176,16 @@ impl Desktop {
                             )
                             .child(task(
                                 ("cancel", i),
-                                "Cancel run",
+                                "Stop run",
                                 A::CancelRun(id.clone(), text(&run["id"])),
                                 cx,
                             )),
                     );
                 } else if let Some(error) = run["error"].as_str() {
-                    body = body.child(notice(error, cx))
+                    live = live.child(notice(error, cx))
                 }
             }
+            let mut placed_outputs = std::collections::HashSet::new();
             for (mi, msg) in rows.iter().enumerate() {
                 let role = text(&msg["role"]);
                 let content = {
@@ -194,11 +197,17 @@ impl Desktop {
                     }
                 };
                 if role == "tool" {
+                    if let Some((index, output)) = tool_execution(outputs, &msg["payload"]["tool_call_id"]) {
+                        if placed_outputs.insert(index) {
+                            body = body.child(self.agent_tool_card(index, output, &content, cx));
+                        }
+                        continue;
+                    }
                     let tool_name = text(&msg["payload"]["tool_name"]);
                     let preview: String = content.chars().take(900).collect();
                     body = body.child(
-                        card(cx, 8.)
-                            .p_3()
+                        card(cx, radius::GROUP)
+                            .p(px(space::MD))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -221,7 +230,7 @@ impl Desktop {
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(type_scale::LABEL))
                                     .text_color(cx.theme().secondary_foreground)
                                     .child(preview),
                             ),
@@ -244,6 +253,9 @@ impl Desktop {
                             }));
                     if let Some(calls) = msg["payload"]["tool_calls"].as_array() {
                         for call in calls {
+                            if tool_execution(outputs, &call["id"]).is_some() {
+                                continue;
+                            }
                             let name = text(&call["function"]["name"]);
                             let is_sub = name.contains("subagent");
                             card_div = card_div.child(
@@ -275,32 +287,22 @@ impl Desktop {
                     if !content.is_empty() {
                         card_div = card_div.child(markdown(("agent-msg", mi), &content));
                     }
-                    body = body.child(
-                        row()
+                    body = body.child(row()
                             .items_start()
-                            .gap_3()
-                            .py_2()
+                            .gap(px(space::MD))
+                            .py(px(space::SM))
+                            .when(user, |row| row.rounded(px(radius::CARD)).bg(cx.theme().muted).px(px(space::MD)))
                             .child(avatar(user, cx))
                             .child(card_div),
                     );
                 }
             }
-            for (index, output) in entries(&data["tool_executions"]).iter().enumerate() {
-                if let Some(artifact) = output["artifact_id"].as_str() {
-                    let artifact = artifact.to_owned();
-                    body = body.child(
-                        control(
-                            ("agent-artifact", index),
-                            format!("Full output · {}", text(&output["tool"])),
-                            false,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |v, _, window, cx| {
-                            v.open_agent_artifact(artifact.clone(), window, cx);
-                        })),
-                    );
+            for (index, output) in outputs.iter().enumerate() {
+                if !placed_outputs.contains(&index) {
+                    body = body.child(self.agent_tool_card(index, output, "", cx));
                 }
             }
+            body = body.child(live);
             if let Some(q) = self.followups.get(id).filter(|q| !q.is_empty()) {
                 if self.paused_queues.contains(id) {
                     let key = id.clone();
@@ -317,8 +319,9 @@ impl Desktop {
                         ));
                 }
                 let k = id.clone();
-                body =
-                    body.child(format!("{} queued · Sends in the background", q.len()))
+                body = body.child(section_card(cx).gap(px(space::SM))
+                        .child(caption(format!("{} queued · Sends after this run", q.len()), cx))
+                        .children(q.iter().map(|(_, text)| div().text_size(px(type_scale::BODY)).child(text.clone())))
                         .child(control("clear-queue", "Clear queue", false, cx).on_click(
                             cx.listener(move |v, _, _, cx| {
                                 if v.busy {
@@ -331,24 +334,59 @@ impl Desktop {
                                 v.followups.remove(&k);
                                 cx.notify()
                             }),
-                        ));
+                        )));
             }
         }
         body
+    }
+
+    fn agent_tool_card(&self, index: usize, output: &Value, fallback: &str, cx: &Context<Self>) -> Div {
+        let id = text(&output["id"]);
+        let expanded = self.agent_editor.expanded_tool.as_ref() == Some(&id);
+        let preview: String = output["error"].as_str()
+            .or_else(|| output["output_preview"].as_str())
+            .unwrap_or(fallback).chars().take(900).collect();
+        let artifact = output["artifact_id"].as_str().map(str::to_owned);
+        let changed = entries(&output["changed_paths"]).iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+        let meta = ["environment", "status"].into_iter().filter_map(|key| output[key].as_str()).collect::<Vec<_>>().join(" · ");
+        section_card(cx).gap(px(space::SM))
+            .child(Button::new(("agent-tool-card", index)).ghost().w_full().cursor_pointer()
+                .child(row().w_full().gap(px(space::SM))
+                    .child(Icon::new(Glyph::Wrench).small().text_color(cx.theme().primary))
+                    .child(heading(output["tool"].as_str().unwrap_or("Tool output").to_owned()))
+                    .child(div().flex_1())
+                    .child(caption(meta, cx))
+                    .child(Icon::new(if expanded { Glyph::ChevronDown } else { Glyph::ChevronRight }).small()))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.agent_editor.expanded_tool = (!expanded).then(|| id.clone());
+                    cx.notify();
+                })))
+            .when(expanded && !preview.is_empty(), |card| card.child(div().rounded(px(radius::GROUP)).p(px(space::SM))
+                .bg(cx.theme().muted).text_size(px(type_scale::LABEL)).child(preview)))
+            .when(expanded && !changed.is_empty(), |card| card.child(caption(format!("Changed: {changed}"), cx)))
+            .when_some(artifact.filter(|_| expanded), |card, artifact| card.child(
+                control(("agent-artifact", index), "Show full output", false, cx)
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        v.open_agent_artifact(artifact.clone(), window, cx);
+                    })),
+            ))
     }
 
     fn agent_composer(&self, cx: &Context<Self>) -> Div {
         let active = entries(&self.panel["runs"])
             .iter()
             .find(|r| session::active_run(r));
-        let mut actions = row().gap_2().child(
+        let ready = !self.busy
+            && !self.agent_options_pending()
+            && !self.fields.agent.read(cx).value().trim().is_empty();
+        let mut actions = row().w_full().gap(px(space::SM)).flex_wrap().child(
             icon_button("dictate-task", Glyph::Mic, "Dictate follow-up").on_click(cx.listener(
                 |v, _, _, cx| {
                     v.start(Job::Work(A::Dictate(TranscriptTarget::Agent)));
                     cx.notify()
                 },
             )),
-        );
+        ).child(div().flex_1());
         if active.is_some() {
             for interrupt in [true, false] {
                 let label = if interrupt {
@@ -356,25 +394,27 @@ impl Desktop {
                 } else {
                     "Queue follow-up"
                 };
-                actions = actions.child(control(label, label, !interrupt, cx).on_click(
+                actions = actions.child(control(label, label, !interrupt, cx).disabled(!ready).on_click(
                     cx.listener(move |v, _, w, cx| v.send_agent_input(interrupt, w, cx)),
                 ));
             }
         } else {
-            actions = actions.child(control("continue-agent", "Continue", true, cx)
-                .disabled(self.busy || self.agent_options_pending())
+            actions = actions.child(control("continue-agent", "Run", true, cx)
+                .icon(Glyph::ArrowUp)
+                .disabled(!ready)
                 .on_click(cx.listener(|v, _, window, cx| v.send_agent_input(false, window, cx))));
         }
-        row().justify_center().px_4().pb_4().flex_shrink_0().child(
-            section_card(cx)
-                .w_full()
-                .max_w(px(820.))
-                .border_color(cx.theme().input)
-                .p_3()
+        self.agent_compose_box(actions, cx)
+    }
+
+    fn agent_compose_box(&self, actions: Div, cx: &Context<Self>) -> Div {
+        row().justify_center().px(px(space::LG)).pb(px(space::LG)).flex_shrink_0()
+            .child(section_card(cx)
+                .w_full().max_w(px(WORKSPACE_WIDTH))
+                .gap(px(space::SM)).border_color(cx.theme().input).p(px(space::MD))
                 .child(Input::new(&self.fields.agent).appearance(false).bordered(false))
                 .child(self.agent_command_suggestions(cx))
-                .child(actions),
-        )
+                .child(actions))
     }
 
     pub(crate) fn submit_agent(&mut self, cx: &mut Context<Self>) {
@@ -471,10 +511,14 @@ impl Desktop {
         ));
         let settings = section_card(cx)
             .w_full()
-            .max_w(px(820.))
+            .max_w(px(WORKSPACE_WIDTH))
             .gap(px(space::SM))
             .flex_shrink_0()
-            .child(heading("Task workspace"))
+            .child(row().gap(px(space::SM))
+                .child(Icon::new(Glyph::Bot).small().text_color(cx.theme().primary))
+                .child(heading("New task"))
+                .child(div().flex_1())
+                .child(caption(self.host_name(), cx)))
             .child(
                 row()
                     .gap(px(space::SM))
@@ -554,7 +598,7 @@ impl Desktop {
             .child(row().justify_center().p(px(space::LG)).child(settings))
             .when_some(self.agent_editor_panel(cx), |body, panel| {
                 body.child(row().justify_center().px(px(space::LG)).child(
-                    div().w_full().max_w(px(820.)).child(panel),
+                    div().w_full().max_w(px(WORKSPACE_WIDTH)).child(panel),
                 ))
             })
             .child(
@@ -596,25 +640,7 @@ impl Desktop {
                     .child(prompts),
             )
             .child(
-                row().justify_center().px_4().pb_4().child(
-                    card(cx, radius::CARD)
-                        .border_color(cx.theme().input)
-                        .p(px(space::MD))
-                        .flex()
-                        .gap_2()
-                        .w_full()
-                        .max_w(px(820.))
-                        .flex_col()
-                        .items_start()
-                        .child(
-                            div().w_full().child(
-                                Input::new(&self.fields.agent)
-                                    .appearance(false)
-                                    .bordered(false),
-                            ),
-                        )
-                        .child(self.agent_command_suggestions(cx))
-                        .child(
+                self.agent_compose_box(
                             row()
                                 .w_full()
                                 .gap_2()
@@ -627,8 +653,32 @@ impl Desktop {
                                         })),
                                 )
                                 .child(run),
-                        ),
+                        cx,
                 ),
             )
+    }
+}
+
+fn tool_execution<'a>(outputs: &'a [Value], call_id: &Value) -> Option<(usize, &'a Value)> {
+    let call_id = call_id.as_str()?;
+    outputs.iter().enumerate().find(|(_, output)| output["tool_call_id"] == call_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[::core::prelude::v1::test]
+    fn timeline_associates_outputs_with_their_tool_call_not_the_tool_name() {
+        let outputs = [
+            json!({"tool":"read_file","tool_call_id":"first"}),
+            json!({"tool":"read_file","tool_call_id":"second","artifact_id":"artifact"}),
+            json!({"tool":"read_file"}),
+        ];
+        let (index, output) = tool_execution(&outputs, &json!("second")).unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(output["artifact_id"], "artifact");
+        assert!(tool_execution(&outputs, &Value::Null).is_none());
     }
 }

@@ -22,6 +22,7 @@ pub(super) const PERMISSIONS: [(&str, &str); 4] = [
 #[derive(Default)]
 pub(crate) struct Editor {
     pub(crate) scroll: ScrollHandle,
+    pub(super) expanded_tool: Option<String>,
     scope: Option<Scope>,
     content: Option<Content>,
     pending: bool,
@@ -350,10 +351,15 @@ impl Desktop {
                         }
                     })),
             );
-            return section_card(cx).child(heading(text(&session["title"])))
-                .child(caption(source.to_owned(), cx)).child(permissions).child(workspace_controls);
+            workspace_controls = workspace_controls.child(caption(source.to_owned(), cx));
         }
-        section_card(cx).child(heading(text(&session["title"]))).child(permissions).child(workspace_controls)
+        column().gap(px(space::SM))
+            .child(row().gap(px(space::SM))
+                .child(Icon::new(Glyph::Bot).small().text_color(cx.theme().primary))
+                .child(heading(text(&session["title"])))
+                .child(caption(model_name(&text(&session["model"])), cx)))
+            .child(workspace_controls)
+            .child(permissions)
     }
 
     pub(super) fn agent_editor_panel(&self, cx: &Context<Self>) -> Option<Div> {
