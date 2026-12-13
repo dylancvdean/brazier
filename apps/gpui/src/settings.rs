@@ -141,7 +141,7 @@ impl Form {
         if let Some(record) = self.record {
             return record.command(&self.original, self.patch(record.fields(), cx)?);
         }
-        let mut patch = self.patch(schema::fields(section), cx)?;
+        let patch = self.patch(schema::fields(section), cx)?;
         if let Some(existing) = &self.editing {
             return integrations::integration(section, existing, self.original.clone(), patch);
         }
@@ -149,15 +149,7 @@ impl Form {
             return Ok(None);
         }
         if section == Automations {
-            if patch["enabled"] == true {
-                patch["onboarding_completed"] = json!(true);
-            }
-            let empty = |k: &str| patch.get(k).unwrap_or(&self.original[k]).is_null();
-            ensure!(
-                empty("window_start_hour") == empty("window_end_hour"),
-                "Set both hours or leave both blank."
-            );
-            return Ok(Some(Change::Settings(section, Value::Null, patch)));
+            return automations::settings_change(&self.original, patch).map(Some);
         }
         Ok(Some(Change::Settings(
             section,
@@ -637,6 +629,10 @@ impl Desktop {
                         cx,
                     )),
             ),
+            Agent => body.child(caption(
+                "These defaults apply on this host. Open an Agent task to change that session’s tools or permissions.",
+                cx,
+            )),
             Computer => body.child(task(
                 "computer",
                 "Permissions and sessions",

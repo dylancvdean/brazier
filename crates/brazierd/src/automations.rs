@@ -870,6 +870,31 @@ pub fn is_ntfy_webhook(url: &str) -> bool {
     })
 }
 
+const PUSHOVER_ENDPOINT: &str = "https://api.pushover.net/1/messages.json";
+
+fn pushover_credentials(url: &reqwest::Url) -> Option<(&str, &str)> {
+    let (token, user) = url.fragment()?.split_once(':')?;
+    let valid = |key: &str| key.len() == 30 && key.bytes().all(|b| b.is_ascii_alphanumeric());
+    (valid(token) && valid(user)).then_some((token, user))
+}
+
+fn pushover_request(
+    http: &reqwest::Client,
+    url: &reqwest::Url,
+    title: &str,
+    message: &str,
+) -> Option<reqwest::RequestBuilder> {
+    let (token, user) = pushover_credentials(url)?;
+    let title: String = title.chars().take(250).collect();
+    let message: String = message.chars().take(1024).collect();
+    Some(http.post(PUSHOVER_ENDPOINT).form(&[
+        ("token", token),
+        ("user", user),
+        ("title", title.as_str()),
+        ("message", message.as_str()),
+    ]))
+}
+
 /// Best-effort non-blocking webhook notification for unattended Zot updates.
 fn spawn_zot_webhook_notification(
     http: reqwest::Client,
@@ -888,10 +913,17 @@ fn spawn_zot_webhook_notification(
     if !matches!(parsed.scheme(), "http" | "https") {
         return;
     }
+    let pushover = parsed.host_str() == Some("api.pushover.net");
     let url = parsed.to_string();
     let ntfy = is_ntfy_webhook(&url);
     tokio::spawn(async move {
-        let req = if ntfy {
+        let req = if pushover {
+            let Some(request) = pushover_request(&http, &parsed, &title, &message) else {
+                tracing::warn!("Zot Pushover notification is missing valid credentials");
+                return;
+            };
+            request.timeout(Duration::from_secs(8))
+        } else if ntfy {
             let safe_title: String = title
                 .chars()
                 .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
@@ -911,8 +943,14 @@ fn spawn_zot_webhook_notification(
                     "kind": kind,
                 }))
         };
-        if let Err(err) = req.send().await {
-            tracing::warn!(%err, "failed to deliver Zot webhook notification");
+        match req.send().await {
+            Ok(response) if !response.status().is_success() => {
+                tracing::warn!(status = %response.status(), "Zot notification rejected");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err.without_url(), "failed to deliver Zot notification");
+            }
+            _ => {}
         }
     });
 }
@@ -2886,6 +2924,27 @@ mod tests {
     use brazier_storage::{db::Database, users::ADMIN_USER_ID};
     use tempfile::tempdir;
 
+    #[test]
+    fn pushover_sends_credentials_in_the_form_not_the_url() -> anyhow::Result<()> {
+        let token = "a".repeat(30);
+        let user = "b".repeat(30);
+        let url = reqwest::Url::parse(&format!("{PUSHOVER_ENDPOINT}#{token}:{user}"))?;
+        let request = pushover_request(&reqwest::Client::new(), &url, "Zot: report", "A & B")
+            .context("expected a Pushover request")?
+            .build()?;
+        assert_eq!(request.url().as_str(), PUSHOVER_ENDPOINT);
+        assert_eq!(
+            request.headers()["content-type"],
+            "application/x-www-form-urlencoded"
+        );
+        let form = std::str::from_utf8(request.body().and_then(reqwest::Body::as_bytes).unwrap())?;
+        assert_eq!(
+            form,
+            format!("token={token}&user={user}&title=Zot%3A+report&message=A+%26+B")
+        );
+        assert!(pushover_credentials(&reqwest::Url::parse(PUSHOVER_ENDPOINT)?).is_none());
+        Ok(())
+    }
     #[test]
     fn goal_delivery_requires_new_findings_or_a_user_action() {
         for text in [

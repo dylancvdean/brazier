@@ -25,7 +25,7 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
             let path = format!("{AGENTS}/{}", segment(id)?);
             // A terminal run guarantees its final message has been committed.
             let runs = api.list(&format!("{path}/runs")).await?;
-            let messages = api.list(&format!("{path}/messages")).await?;
+            let detail = get(api, &path).await?;
             let mut approvals = serde_json::Map::new();
             for run in &runs {
                 if run["status"] == "awaiting-approval"
@@ -41,11 +41,22 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
                     }
                 }
             }
-            json!({"data":messages,"runs":runs,"approvals":approvals})
+            json!({
+                "data":detail["messages"], "session":detail["session"], "sandbox":detail["sandbox"],
+                "tool_executions":detail["tool_executions"], "runs":runs, "approvals":approvals
+            })
         }
-        Page::Zots => get(api, "/api/v1/automations/overview").await?,
+        Page::Zots => zot_overview(api).await?,
         _ => Value::Null,
     })
+}
+
+pub(crate) async fn zot_overview(api: &Daemon) -> Result<Value> {
+    let mut data = get(api, "/api/v1/automations/overview").await?;
+    if let Ok(catalog) = api.list("/api/v1/tools").await {
+        data["tool_catalog"] = json!(catalog);
+    }
+    Ok(data)
 }
 
 pub(crate) async fn execute(
@@ -98,25 +109,36 @@ pub(crate) async fn execute(
             .await?;
             Page::Agent(id)
         }
-        NewZot(name, model) => {
-            ensure!(!model.is_empty(), "Select a model first");
-            post(
-                api,
-                "/api/v1/automations/agents",
-                json!({"name":name,"model":model,"use_shared_memory":false,"allowed_tools":[]}),
-            )
-            .await?;
+        NewZot(body) => {
+            let created: Value = checked(api.request(Method::POST, "/api/v1/automations/agents").json(&body)).await?.json().await?;
+            events.unbounded_send(Event::ZotCreated(text(&created["id"])))?;
             Page::Zots
         }
         CreateAgent(model, prompt, folder, settings) => {
             ensure!(!model.is_empty(), "Select a chat model first");
-            let body = json!({"title":prompt.chars().take(64).collect::<String>(),"workspace_path":(!folder.is_empty()).then_some(folder),"model":model,"runtime_id":if settings.powerful{"powerful"}else{"simple"},"permission_mode":settings.permission_mode,"confine_to_worktree":settings.worktree});
-            let created = checked(api.request(Method::POST, AGENTS).json(&body))
+            let git_path = match probe_git_workspace(api, &folder).await {
+                Ok(WorkspaceProbe::Git(path)) => Some(path),
+                Ok(WorkspaceProbe::Member) if settings.worktree.is_none() => {
+                    *notice = "Worktree Auto is unavailable to paired members. This task is running in the source checkout; choose Isolated for an isolated worktree.".into();
+                    None
+                }
+                Err(error) if settings.worktree.is_none() => return Err(error),
+                _ => None,
+            };
+            let preferences = brazier_protocol::desktop::default_data_dir()
+                .join(format!("gpui-worktrees-{}.json", api.preference_scope()));
+            let worktree = worktree_default(settings.worktree, git_path.is_some(), git_path.as_deref().and_then(|path| read_worktree_preference(&preferences, path)));
+            let body = json!({"title":prompt.chars().take(64).collect::<String>(),"workspace_path":(!folder.is_empty()).then_some(folder),"model":model,"runtime_id":if settings.powerful{"powerful"}else{"simple"},"permission_mode":settings.permission_mode,"confine_to_worktree":worktree,"enabled_tools":settings.enabled_tools});
+            let created = checked(super::editor::permission_request(api, Method::POST, AGENTS, body)?)
                 .await?
                 .json::<Value>()
                 .await?;
             let id = text(&created["id"]);
             events.unbounded_send(Event::AgentCreated(id.clone()))?;
+            ensure!(!worktree || created["runtime_metadata"]["worktree"].is_object(), "Worktree isolation could not be verified; no run was started.");
+            if let Some(path) = git_path.as_deref() {
+                let _ = remember_worktree_preference(&preferences, path, worktree);
+            }
             run_agent(api, &id, prompt, events).await?;
             Page::Agent(id)
         }
@@ -133,21 +155,75 @@ pub(crate) async fn execute(
             .await?;
             Page::Agent(id)
         }
-        Worktree(id, apply) => {
+        ApplyAgentWorktree(id) => {
             let path = format!("{AGENTS}/{}", segment(&id)?);
-            if apply {
-                post(api, &format!("{path}/apply-worktree"), json!({})).await?;
-                *notice = "Applied to workspace".into();
-            }
-            let page = Page::Agent(id);
-            let mut data = visit(api, &page).await?;
-            data["tree"] = get(api, &format!("{path}/worktree")).await?["worktree"].take();
-            events.unbounded_send(Event::Panel(page, data, std::mem::take(notice)))?;
-            return Ok(None);
+            post(api, &format!("{path}/apply-worktree"), json!({})).await?;
+            *notice = "Applied to source checkout".into();
+            Page::Agent(id)
+        }
+        AgentPermission(id, mode) => {
+            checked(super::editor::session_patch(&id, json!({"permission_mode":mode}), api)?).await?;
+            Page::Agent(id)
         }
         _ => unreachable!(),
     };
     Ok(Some(page))
+}
+
+enum WorkspaceProbe {
+    Git(String),
+    Member,
+    Other,
+}
+
+async fn probe_git_workspace(api: &Daemon, folder: &str) -> Result<WorkspaceProbe> {
+    if folder.is_empty() {
+        return Ok(WorkspaceProbe::Other);
+    }
+    let response = api.request(Method::POST, "/api/v1/agent/workspace")
+        .json(&json!({"path":folder})).send().await
+        .context("Could not verify Worktree Auto; choose Isolated or Source explicitly")?;
+    let status = response.status();
+    let result: Value = response.json().await.unwrap_or_default();
+    if status == reqwest::StatusCode::FORBIDDEN
+        && result["error"]["message"] == "only the owner may probe arbitrary workspace paths"
+    {
+        return Ok(WorkspaceProbe::Member);
+    }
+    ensure!(status.is_success(), "Could not verify Worktree Auto ({status}); choose Isolated or Source explicitly");
+    let git = result["git_repository"].as_bool()
+        .context("Worktree Auto could not determine whether the folder is a Git repository; choose Isolated or Source explicitly")?;
+    Ok(if git {
+        WorkspaceProbe::Git(result["path"].as_str().unwrap_or(folder).to_owned())
+    } else {
+        WorkspaceProbe::Other
+    })
+}
+
+fn worktree_default(choice: Option<bool>, git: bool, remembered: Option<bool>) -> bool {
+    choice.unwrap_or(git && remembered.unwrap_or(true))
+}
+
+fn worktree_preferences(path: &std::path::Path) -> std::collections::BTreeMap<String, bool> {
+    std::fs::File::open(path)
+        .ok()
+        .and_then(|file| serde_json::from_reader(file).ok())
+        .unwrap_or_default()
+}
+
+fn read_worktree_preference(path: &std::path::Path, workspace: &str) -> Option<bool> {
+    worktree_preferences(path).get(workspace).copied()
+}
+
+fn remember_worktree_preference(path: &std::path::Path, workspace: &str, worktree: bool) -> Result<()> {
+    let mut preferences = worktree_preferences(path);
+    preferences.insert(workspace.to_owned(), worktree);
+    let dir = path.parent().context("Missing worktree preferences directory")?;
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut file, &preferences)?;
+    file.persist(path)?;
+    Ok(())
 }
 
 async fn start_run(api: &Daemon, id: &str, run: uuid::Uuid, prompt: &str) -> Result<Value> {
@@ -189,4 +265,140 @@ async fn run_agent(
     // Keep polling even if the subsequent session read is interrupted.
     events.unbounded_send(Event::AgentSent(prompt, run))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn automatic_worktree_is_only_for_git_unless_overridden() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let prefs = dir.path().join("worktrees.json");
+        remember_worktree_preference(&prefs, "/src/a", false)?;
+        assert!(!worktree_default(None, true, read_worktree_preference(&prefs, "/src/a")));
+        assert!(worktree_default(None, true, read_worktree_preference(&prefs, "/src/b")));
+        assert!(!worktree_default(None, false, None));
+        assert!(!worktree_default(Some(false), true, None));
+        assert!(worktree_default(Some(true), false, None));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn approval_unblocks_the_queue_and_retries_do_not_duplicate_runs() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let token = uuid::Uuid::new_v4();
+        let server = tokio::spawn(async move {
+            let mut pending = true;
+            let mut accepted = false;
+            for _ in 0..13 {
+                let (stream, _) = listener.accept().await?;
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await?;
+                let mut words = line.split_whitespace();
+                let request = (words.next().unwrap().to_owned(), words.next().unwrap().to_owned());
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    stream.read_line(&mut line).await?;
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse()?;
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await?;
+                if request.0 == "POST" && request.1 == "/api/v1/agent/workspace" {
+                    let body = r#"{"error":{"message":"only the owner may probe arbitrary workspace paths"}}"#;
+                    stream.write_all(format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                    ).as_bytes()).await?;
+                    continue;
+                }
+                let response = match (request.0.as_str(), request.1.as_str()) {
+                    ("POST", "/api/v1/agent/sessions") => {
+                        let body: Value = serde_json::from_slice(&body)?;
+                        assert_eq!(body["workspace_path"], "/allowed/repo");
+                        assert_eq!(body["confine_to_worktree"], false);
+                        json!({"id":"member-task"})
+                    }
+                    ("POST", "/api/v1/agent/sessions/member-task/runs") => {
+                        json!({"id":"member-run","status":"running"})
+                    }
+                    ("GET", "/api/v1/daemon/info") => json!({"product":"brazier", "management_api":{"major":1}}),
+                    ("GET", "/api/v1/agent/sessions/task") => json!({"session":{"id":"task"},"messages":[]}),
+                    ("GET", "/api/v1/agent/approvals/review") => {
+                        json!({"id":"review","session_id":"task","status":"pending","execution_location":{"kind":"daemon"}})
+                    }
+                    ("GET", "/api/v1/agent/sessions/task/runs") => {
+                        if accepted {
+                            json!({"data":[{"id":token,"status":"running"}]})
+                        } else if pending {
+                            json!({"data":[{"id":"first","status":"awaiting-approval","approvalId":"review"}]})
+                        } else {
+                            json!({"data":[{"id":"first","status":"completed"}]})
+                        }
+                    }
+                    ("POST", "/api/v1/agent/sessions/task/runs/first/approvals/review") => {
+                        assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({
+                            "decision":"approve","scope":"once","expected_execution_location":{"kind":"daemon"}
+                        }));
+                        pending = false;
+                        json!({})
+                    }
+                    ("POST", "/api/v1/agent/sessions/task/runs") => {
+                        assert!(!pending && !accepted);
+                        assert_eq!(serde_json::from_slice::<Value>(&body)?["runId"], token.to_string());
+                        accepted = true;
+                        json!({"id":token,"status":"running"})
+                    }
+                    ("PATCH", "/api/v1/agent/sessions/task") => {
+                        assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"permission_mode":"ask"}));
+                        json!({"id":"task","permission_mode":"ask"})
+                    }
+                    _ => panic!("Unexpected fake-daemon request: {request:?}"),
+                }.to_string();
+                stream.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                ).as_bytes()).await?;
+            }
+            anyhow::Ok(())
+        });
+        let (api, _) = Daemon::verified(reqwest::Client::new(), origin, "fixture".into(), None).await?;
+        let page = Page::Agent("task".into());
+        let snapshot = visit(&api, &page).await?;
+        assert!(try_followup(&api, "task", token, "next").await?.is_none());
+        let (events, _feedback) = futures::channel::mpsc::unbounded();
+        let (_, mut jobs) = tokio::sync::mpsc::unbounded_channel();
+        let mut notice = String::new();
+        let created = execute(
+            &api,
+            Action::CreateAgent("model".into(), "Review".into(), "/allowed/repo".into(), Default::default()),
+            &events,
+            &mut jobs,
+            &mut notice,
+        ).await?;
+        assert!(matches!(created, Some(Page::Agent(id)) if id == "member-task"));
+        assert!(notice.contains("running in the source checkout"));
+        execute(
+            &api,
+            Action::Decide("task".into(), "first".into(), snapshot["approvals"]["review"].clone(), true, "once"),
+            &events,
+            &mut jobs,
+            &mut String::new(),
+        ).await?;
+        let first = try_followup(&api, "task", token, "next").await?.unwrap();
+        assert_eq!(first, try_followup(&api, "task", token, "next").await?.unwrap());
+        checked(super::super::editor::session_patch("task", json!({"permission_mode":"ask"}), &api)?).await?;
+        server.await??;
+        Ok(())
+    }
 }

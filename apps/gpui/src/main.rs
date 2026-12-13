@@ -57,6 +57,7 @@ struct Desktop {
     connections: connections::Connections,
     welcome: onboarding::Welcome,
     zots: zots::ZotsState,
+    agent_editor: domains::agents::Editor,
     manage: manage_extras::ManageState,
     manage_page: Page,
     modes: Value,
@@ -276,6 +277,7 @@ impl Desktop {
             connections: connections::Connections::new(window, cx),
             welcome: onboarding::Welcome::new(window, cx),
             zots: zots::ZotsState::new(window, cx),
+            agent_editor: Default::default(),
             manage: manage_extras::ManageState::new(window, cx),
             manage_page: Page::Models,
             modes: Value::Null,
@@ -740,9 +742,12 @@ impl Desktop {
                 )
             }
             Event::AgentCreated(id) => {
+                self.fields.agent_settings.enabled_tools = None;
+                self.fields.agent_settings.worktree = None;
                 self.page = Page::Agent(id);
                 self.panel = serde_json::json!({"data":[],"runs":[]});
             }
+            Event::ZotCreated(id) => self.zot_created(id, window, cx),
             Event::AgentSent(prompt, run) => {
                 if let Some(runs) = self.panel["runs"].as_array_mut() {
                     runs.push(run);
@@ -921,9 +926,12 @@ impl Desktop {
                     self.settings = Default::default();
                 }
                 if page == Page::Agents {
-                    if data["default_runtime_id"].is_string() {
-                        self.fields.agent_settings.powerful =
-                            data["default_runtime_id"] == "powerful";
+                    if let Some(runtime) = data["default_runtime_id"].as_str() {
+                        let powerful = runtime == "powerful";
+                        if self.fields.agent_settings.powerful != powerful {
+                            self.fields.agent_settings.enabled_tools = None;
+                        }
+                        self.fields.agent_settings.powerful = powerful;
                     }
                     self.agent_sessions = data
                         .get_mut("data")
@@ -932,25 +940,33 @@ impl Desktop {
                         .unwrap_or_default();
                 }
                 self.loading_page = None;
-                let auto_select_zot = if page == Page::Zots {
-                    let existing = self.zots.selected_id.as_deref();
-                    let still_valid = existing.is_some_and(|id| {
-                        data["agents"]
-                            .as_array()
-                            .is_some_and(|list| list.iter().any(|a| a["id"] == id))
-                    });
-                    if still_valid {
-                        None
+                let auto_select_zot =
+                    if page == Page::Zots && data["settings"]["persistent_agent_enabled"] == true {
+                        let existing = self.zots.selected_id.as_deref();
+                        let still_valid = existing.is_some_and(|id| {
+                            data["agents"]
+                                .as_array()
+                                .is_some_and(|list| list.iter().any(|a| a["id"] == id))
+                        });
+                        if still_valid {
+                            existing
+                                .filter(|id| {
+                                    self.panel["settings"]["persistent_agent_enabled"] != true
+                                        || !panels::entries(&self.panel["agents"])
+                                            .iter()
+                                            .any(|a| a["id"] == *id)
+                                })
+                                .map(str::to_owned)
+                        } else {
+                            data["agents"]
+                                .as_array()
+                                .and_then(|list| list.iter().find(|a| a["status"] != "retired"))
+                                .and_then(|a| a["id"].as_str())
+                                .map(str::to_owned)
+                        }
                     } else {
-                        data["agents"]
-                            .as_array()
-                            .and_then(|list| list.iter().find(|a| a["status"] != "retired"))
-                            .and_then(|a| a["id"].as_str())
-                            .map(str::to_owned)
-                    }
-                } else {
-                    None
-                };
+                        None
+                    };
                 self.page = page;
                 if self.page == Page::Generate
                     && let Some(items) = data["data"].as_array()
@@ -969,6 +985,11 @@ impl Desktop {
                 self.notice = notice;
                 if let Some(id) = auto_select_zot {
                     self.select_zot(id, window, cx);
+                } else if self.page == Page::Zots
+                    && self.panel["settings"]["persistent_agent_enabled"] == true
+                    && let Some(id) = self.zots.selected_id.clone()
+                {
+                    self.zot_load_detail(&id, cx);
                 }
             }
             Event::Library(chats, models, downloads, modes, scope, client) => {
@@ -1424,7 +1445,11 @@ impl Render for Desktop {
             .line_height(relative(1.35))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .capture_key_down(cx.listener(Self::key_down))
+            .capture_key_down(cx.listener(|view, event, window, cx| {
+                if !view.agent_key_down(event, window, cx) {
+                    view.key_down(event, window, cx);
+                }
+            }))
             .on_action(cx.listener(Self::execute))
             .child(backdrop(cx))
             .child(self.toolbar(window, cx))
