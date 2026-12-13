@@ -336,6 +336,22 @@ async fn downloads_stay_over_the_workspace(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn chat_sampling_presets_set_and_clear_both_overrides(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        w.click("settings", cx);
+        w.click("preset-coding", cx);
+        let body = view.read(cx).chat_turn_options().body("model", &[], "", "");
+        assert_eq!(body["temperature"], json!(0.15f32));
+        assert_eq!(body["top_p"], json!(0.9f32));
+        w.click("preset-default", cx);
+        let body = view.read(cx).chat_turn_options().body("model", &[], "", "");
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("top_p").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn composer_popovers_and_return(cx: &mut TestAppContext) {
     let mut requests = in_workspace(cx, |view, _, w, cx| {
         view.update(cx, |v, cx| {

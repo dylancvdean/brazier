@@ -1224,16 +1224,18 @@ impl Desktop {
             .child(self.residency_card(cx))
             .child(label_for("Sampling preset"));
         let mut presets = row().gap_1().flex_wrap();
-        for (id, label, temp) in [
-            ("preset-coding", "Coding · 0.15", Some(0.15f32)),
-            ("preset-balanced", "Balanced · 0.7", Some(0.7f32)),
-            ("preset-creative", "Creative · 1.0", Some(1.0f32)),
-            ("preset-greedy", "Greedy · 0.0", Some(0.0f32)),
+        for (id, label, temperature, top_p) in [
+            ("preset-default", "Default", None, None),
+            ("preset-coding", "Coding · 0.15", Some(0.15), Some(0.9)),
+            ("preset-balanced", "Balanced · 0.7", Some(0.7), Some(0.95)),
+            ("preset-creative", "Creative · 1.0", Some(1.0), Some(0.98)),
+            ("preset-greedy", "Greedy · 0.0", Some(0.0), Some(1.0)),
         ] {
-            let active = self.options.temperature == temp;
+            let active = self.options.temperature == temperature && self.options.top_p == top_p;
             presets = presets.child(choice_button(id, label, active, cx).on_click(cx.listener(
                 move |v, _, _, cx| {
-                    v.options.temperature = temp;
+                    v.options.temperature = temperature;
+                    v.options.top_p = top_p;
                     cx.notify()
                 },
             )));
@@ -1312,6 +1314,9 @@ impl Desktop {
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.options.temperature = value;
+                    if value.is_none() {
+                        view.options.top_p = None;
+                    }
                     cx.notify()
                 })),
             );
