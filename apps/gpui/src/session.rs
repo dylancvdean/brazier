@@ -17,10 +17,21 @@ pub struct Options {
     pub tokens: Option<u32>,
     pub context_length: Option<u32>,
     pub files: Vec<std::path::PathBuf>,
+    pub clipboard_images: Vec<std::sync::Arc<gpui_kit::Image>>,
     pub restored: Vec<Value>,
     pub private: bool,
 }
 impl Options {
+    pub fn has_attachments(&self) -> bool {
+        !self.files.is_empty() || !self.clipboard_images.is_empty() || !self.restored.is_empty()
+    }
+
+    pub fn clear_attachments(&mut self) {
+        self.files.clear();
+        self.clipboard_images.clear();
+        self.restored.clear();
+    }
+
     fn body(&self, model: &str, history: &[Value], id: &str, parent: &str) -> Value {
         let mut body =
             json!({"model":model,"stream":true,"messages":completion(history,self.private)});
@@ -121,14 +132,16 @@ pub enum Event {
     ),
     Followup(String, uuid::Uuid, Result<Option<Value>>),
     Thread(String, Vec<Value>),
+    StreamThread(String, Vec<Value>),
     ApiKey(Value, String),
     Created(String, String),
     Title(String, String, String, Option<String>),
-    Watching(bool),
+    Watching(String, bool),
     BrowserResolved(String),
     Snapshot(String, Vec<Value>, bool),
     Matches(String, Vec<Value>),
     Reasoning(String),
+    ChatTool(crate::chat_extras::ToolTrace),
     Stats(Value),
     AgentCreated(String),
     AgentSent(String, Value),
@@ -281,12 +294,18 @@ pub fn edit_content(content: &Value) -> (String, Vec<Value>) {
         })
         .cloned()
         .collect();
-    let prompt = parts
+    (message_text(content), files)
+}
+
+pub(crate) fn message_text(content: &Value) -> String {
+    let Some(parts) = content.as_array() else {
+        return text(content);
+    };
+    parts
         .iter()
         .filter_map(|p| p["text"].as_str())
         .collect::<Vec<_>>()
-        .join("\n");
-    (prompt, files)
+        .join("\n")
 }
 
 pub fn text(v: &Value) -> String {
@@ -408,11 +427,20 @@ fn download_list(api: &Daemon, jobs: Result<Vec<Value>>) -> Result<Vec<Value>> {
 }
 
 pub async fn open(api: &Daemon, events: &Events, id: &str) -> Result<()> {
+    load_thread(api, events, id, Event::Thread).await
+}
+
+async fn load_thread(
+    api: &Daemon,
+    events: &Events,
+    id: &str,
+    thread_event: fn(String, Vec<Value>) -> Event,
+) -> Result<()> {
     let active = active_turn(api, id).await?;
     let messages = api.list(&format!("{CHATS}/{id}/messages")).await?;
 
-    events.unbounded_send(Event::Thread(id.to_owned(), messages))?;
-    events.unbounded_send(Event::Watching(active))?;
+    events.unbounded_send(thread_event(id.to_owned(), messages))?;
+    events.unbounded_send(Event::Watching(id.into(), active))?;
     Ok(())
 }
 
@@ -472,6 +500,14 @@ fn frame(line: &[u8], events: &Events, answer: &mut String) -> Result<bool> {
     if let Some(t) = v["choices"][0]["delta"]["reasoning_content"].as_str() {
         events.unbounded_send(Event::Reasoning(t.into()))?;
     }
+    let tool = &v["brazier"]["tool_call"];
+    if let Some(name) = tool["name"].as_str() {
+        events.unbounded_send(Event::ChatTool(crate::chat_extras::ToolTrace {
+            name: name.into(),
+            args: text(&tool["arguments"]),
+            result: text(&tool["output"]),
+        }))?;
+    }
     if v["brazier"]["generation"].is_object() {
         events.unbounded_send(Event::Stats(v["brazier"]["generation"].clone()))?;
     }
@@ -480,6 +516,74 @@ fn frame(line: &[u8], events: &Events, answer: &mut String) -> Result<bool> {
         events.unbounded_send(Event::Delta(delta.into()))?
     }
     Ok(false)
+}
+
+fn recall_context(memories: &[Value], count: usize, budget: usize) -> Option<String> {
+    let mut used = 0;
+    let mut lines = Vec::new();
+    for memory in memories.iter().take(count) {
+        let Some(text) = memory["text"].as_str() else {
+            continue;
+        };
+        let updated = memory["updated_at"]
+            .as_str()
+            .and_then(|date| date.get(..10))
+            .unwrap_or("unknown");
+        let line = format!("- {text} (updated {updated})");
+        used += line.encode_utf16().count() + 1;
+        if used > budget {
+            break;
+        }
+        lines.push(line);
+    }
+    (!lines.is_empty()).then(|| format!(
+        "The user has saved the following facts from past conversations. Use them when relevant.\n{}",
+        lines.join("\n")
+    ))
+}
+
+async fn recall(api: &Daemon, options: &Options, prompt: &str) -> Result<Option<String>> {
+    if options.private || !options.memory || prompt.trim().is_empty() {
+        return Ok(None);
+    }
+    let preference: Value = checked(
+        api.request(Method::GET, "/api/v1/memories/settings")
+            .timeout(std::time::Duration::from_secs(5)),
+    )
+    .await?
+    .json()
+    .await?;
+    let count = preference["recall_count"].as_u64().unwrap_or(6).min(100) as usize;
+    let budget = preference["recall_chars"]
+        .as_u64()
+        .unwrap_or(2400)
+        .min(40_000) as usize;
+    if preference["enabled"] == false || count == 0 || budget == 0 {
+        return Ok(None);
+    }
+    let fetch = |query: Option<&str>| {
+        let mut request = api
+            .request(Method::GET, "/api/v1/memories")
+            .query(&[("limit", count)])
+            .timeout(std::time::Duration::from_secs(5));
+        if let Some(query) = query {
+            request = request.query(&[("q", query)]);
+        }
+        async move {
+            checked(request)
+                .await?
+                .json::<Value>()
+                .await
+                .context("Read memories")
+        }
+    };
+    let mut memories = fetch(Some(prompt)).await?;
+    if memories["data"].as_array().is_some_and(Vec::is_empty) {
+        memories = fetch(None).await?;
+    }
+    Ok(memories["data"]
+        .as_array()
+        .and_then(|items| recall_context(items, count, budget)))
 }
 
 async fn stream_cancelable(
@@ -503,7 +607,18 @@ async fn stream_cancelable(
             .header("x-brazier-conversation", id)
             .header("x-brazier-parent-message", parent);
     }
-    let mut response = checked(request.json(&options.body(model, history, id, parent))).await?;
+    let prompt = message_text(&history.last().context("Empty turn")?["content"]);
+    let mut body = options.body(model, history, id, parent);
+    let recalled = tokio::select! {
+        _ = &mut *cancel_rx => return Ok(()),
+        recalled = recall(api, options, &prompt) => recalled.ok().flatten(),
+    };
+    if let Some(content) = recalled
+        && let Some(messages) = body["messages"].as_array_mut()
+    {
+        messages.insert(0, json!({"role":"system","content":content}));
+    }
+    let mut response = checked(request.json(&body)).await?;
     let mut answer = String::new();
     events.unbounded_send(Event::Ready)?;
     let mut pending = Vec::new();
@@ -525,7 +640,7 @@ async fn stream_cancelable(
                             if options.private{
                                 let mut messages=history.to_vec();
                                 messages.push(json!({"id":uuid::Uuid::new_v4(),"parent_id":parent,"role":"assistant","content":answer,"model":model}));
-                                events.unbounded_send(Event::Thread(id.into(),messages))?;
+                                events.unbounded_send(Event::StreamThread(id.into(),messages))?;
                             }
                             return Ok(())
                         }
@@ -567,8 +682,8 @@ async fn run_stream_job(
                 if options.private {
                     return result;
                 }
-                events.unbounded_send(Event::Watching(true))?;
-                open(&api, &events, &chat).await?;
+                events.unbounded_send(Event::Watching(chat.clone(), true))?;
+                load_thread(&api, &events, &chat, Event::StreamThread).await?;
                 refresh(&api, &events).await?;
                 result?;
             }
@@ -597,7 +712,7 @@ async fn run_stream_job(
                     let saved = json!({"id":uuid::Uuid::new_v4(),"role":"user","content":content,"parent_id":history.last().map(|m|&m["id"])});
                     history.push(saved);
                     events.unbounded_send(Event::Saved(prompt))?;
-                    events.unbounded_send(Event::Thread(chat.clone(), history.clone()))?;
+                    events.unbounded_send(Event::StreamThread(chat.clone(), history.clone()))?;
                     return stream_cancelable(
                         &api,
                         &events,
@@ -635,12 +750,12 @@ async fn run_stream_job(
                 .await?;
                 history.push(saved);
                 events.unbounded_send(Event::Saved(prompt))?;
-                events.unbounded_send(Event::Thread(chat.clone(), history.clone()))?;
+                events.unbounded_send(Event::StreamThread(chat.clone(), history.clone()))?;
                 let result =
                     stream_cancelable(&api, &events, &chat, &model, &history, &options, &mut cancel_rx)
                         .await;
-                events.unbounded_send(Event::Watching(true))?;
-                open(&api, &events, &chat).await?;
+                events.unbounded_send(Event::Watching(chat.clone(), true))?;
+                load_thread(&api, &events, &chat, Event::StreamThread).await?;
                 refresh(&api, &events).await?;
                 return result;
             }
@@ -659,19 +774,24 @@ pub(crate) async fn user_content(
     model: &str,
 ) -> Result<Value> {
     anyhow::ensure!(
-        !prompt.is_empty() || !options.files.is_empty() || !options.restored.is_empty(),
+        !prompt.is_empty() || options.has_attachments(),
         "Enter a message or attach a file"
     );
-    if options.files.is_empty() && options.restored.is_empty() {
+    if !options.has_attachments() {
         return Ok(json!(prompt));
     }
     let mut parts = vec![];
     if !prompt.is_empty() {
         parts.push(json!({"type":"text","text":prompt}));
     }
-    parts.extend(options.restored.iter().cloned());
+    parts.extend(
+        options
+            .restored
+            .iter()
+            .filter(|part| !options.private || part["type"] != "brazier_blob")
+            .cloned(),
+    );
     for path in &options.files {
-        use base64::Engine;
         let meta = tokio::fs::metadata(path).await?;
         anyhow::ensure!(
             meta.is_file() && meta.len() <= 32 * 1024 * 1024,
@@ -684,47 +804,132 @@ pub(crate) async fn user_content(
         let mime = mime_guess::from_path(path)
             .first_or_octet_stream()
             .to_string();
-        let encoded =
-            base64::engine::general_purpose::STANDARD.encode(tokio::fs::read(path).await?);
-        if options.private && !mime.starts_with("image/") {
-            let inline = checked(
-                api.request(Method::POST, "/api/v1/blobs/prepare-private")
-                    .query(&[("model", model)])
-                    .json(&json!({"filename":name,"mime_type":mime,"data_base64":encoded})),
-            )
-            .await?
-            .json::<Vec<Value>>()
-            .await?;
-            anyhow::ensure!(
-                !inline.is_empty()
-                    && inline.iter().all(|part| matches!(
-                        part["type"].as_str(),
-                        Some("text" | "input_audio" | "image_url")
-                    )),
-                "Invalid private attachment response"
-            );
-            parts.push(json!({"type":"private_attachment","name":name,"parts":inline}));
-        } else if options.private {
-            anyhow::ensure!(
-                matches!(
-                    mime.as_str(),
-                    "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-                ),
-                "Choose a PNG, JPEG, WebP or GIF image"
-            );
-            parts.push(json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{encoded}")}}));
-        } else {
-            let blob = checked(
-                api.request(Method::POST, "/api/v1/blobs")
-                    .json(&json!({"filename":name,"mime_type":mime,"data_base64":encoded})),
-            )
-            .await?
-            .json::<Value>()
-            .await?;
-            parts.push(json!({"type":"brazier_blob","brazier_blob":{"sha256":blob["sha256"],"mime_type":blob["mime_type"],"name":name}}));
-        }
+        let bytes = tokio::fs::read(path).await?;
+        parts.push(attachment_part(api, options.private, model, &name, &mime, &bytes).await?);
     }
+    for image in &options.clipboard_images {
+        let (mime, extension) = crate::domains::chat::clipboard_image_type(image.format())
+            .context("Unsupported clipboard image")?;
+        let name = format!("Clipboard image.{extension}");
+        let bytes = clipboard_image_bytes(image)?;
+        parts.push(attachment_part(api, options.private, model, &name, mime, &bytes).await?);
+    }
+    anyhow::ensure!(!parts.is_empty(), "Enter a message or attach a file");
     Ok(json!(parts))
+}
+
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BLOB_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+pub(crate) fn validate_clipboard_image(image: &gpui_kit::Image) -> Result<()> {
+    anyhow::ensure!(
+        crate::domains::chat::clipboard_image_type(image.format()).is_some(),
+        "Choose a PNG, JPEG, WebP, GIF or BMP image"
+    );
+    if image.format() == gpui_kit::ImageFormat::Bmp {
+        anyhow::ensure!(
+            image.bytes().len() <= MAX_ATTACHMENT_BYTES,
+            "Select clipboard bitmaps up to 32 MB"
+        );
+        clipboard_bitmap_decoder(image.bytes())?;
+    } else {
+        anyhow::ensure!(
+            image.bytes().len() <= MAX_BLOB_IMAGE_BYTES,
+            "Choose a clipboard image up to 10 MiB"
+        );
+    }
+    Ok(())
+}
+
+fn clipboard_bitmap_decoder(
+    bytes: &[u8],
+) -> Result<image::codecs::bmp::BmpDecoder<std::io::Cursor<&[u8]>>> {
+    use image::ImageDecoder as _;
+    let decoder = image::codecs::bmp::BmpDecoder::new(std::io::Cursor::new(bytes))
+        .context("Invalid clipboard bitmap")?;
+    anyhow::ensure!(
+        decoder.total_bytes() <= 64 * 1024 * 1024,
+        "Clipboard bitmap is too large to decode"
+    );
+    Ok(decoder)
+}
+
+fn clipboard_image_bytes(image: &gpui_kit::Image) -> Result<std::borrow::Cow<'_, [u8]>> {
+    if image.format() != gpui_kit::ImageFormat::Bmp {
+        return Ok(std::borrow::Cow::Borrowed(image.bytes()));
+    }
+    let bitmap = image::DynamicImage::from_decoder(clipboard_bitmap_decoder(image.bytes())?)
+        .context("Decode clipboard bitmap")?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    bitmap
+        .write_to(&mut png, image::ImageFormat::Png)
+        .context("Encode clipboard bitmap as PNG")?;
+    if png.get_ref().len() > MAX_BLOB_IMAGE_BYTES {
+        png = std::io::Cursor::new(Vec::new());
+        bitmap
+            .thumbnail(1536, 1536)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .context("Encode resized clipboard bitmap as PNG")?;
+        anyhow::ensure!(
+            png.get_ref().len() <= MAX_BLOB_IMAGE_BYTES,
+            "Could not fit the clipboard image within 10 MiB"
+        );
+    }
+    Ok(std::borrow::Cow::Owned(png.into_inner()))
+}
+
+async fn attachment_part(
+    api: &Daemon,
+    private: bool,
+    model: &str,
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<Value> {
+    use base64::Engine;
+    anyhow::ensure!(
+        bytes.len() <= MAX_ATTACHMENT_BYTES,
+        "Select files up to 32 MB"
+    );
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let part = if private && !mime.starts_with("image/") {
+        let inline = checked(
+            api.request(Method::POST, "/api/v1/blobs/prepare-private")
+                .query(&[("model", model)])
+                .json(&json!({"filename":name,"mime_type":mime,"data_base64":encoded})),
+        )
+        .await?
+        .json::<Vec<Value>>()
+        .await?;
+        anyhow::ensure!(
+            !inline.is_empty()
+                && inline.iter().all(|part| matches!(
+                    part["type"].as_str(),
+                    Some("text" | "input_audio" | "image_url")
+                )),
+            "Invalid private attachment response"
+        );
+        json!({"type":"private_attachment","name":name,"parts":inline})
+    } else if private {
+        anyhow::ensure!(
+            matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+            ),
+            "Choose a PNG, JPEG, WebP or GIF image"
+        );
+        json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{encoded}")}})
+    } else {
+        let blob = checked(
+            api.request(Method::POST, "/api/v1/blobs")
+                .json(&json!({"filename":name,"mime_type":mime,"data_base64":encoded})),
+        )
+        .await?
+        .json::<Value>()
+        .await?;
+        json!({"type":"brazier_blob","brazier_blob":{"sha256":blob["sha256"],"mime_type":blob["mime_type"],"name":name}})
+    };
+    Ok(part)
 }
 
 async fn execute(
@@ -1036,9 +1241,81 @@ mod tests {
         frame(br#"data: {"choices":[{"delta":{"reasoning_content":"thinking"}}],"brazier":{"generation":{"completion_tokens":42}}}"#,&tx,&mut answer).unwrap();
         assert!(matches!(rx.try_recv(),Ok(Event::Reasoning(s)) if s=="thinking"));
         assert!(matches!(rx.try_recv(),Ok(Event::Stats(v)) if v["completion_tokens"]==42));
+        frame(br#"data: {"brazier":{"tool_call":{"name":"lookup","arguments":"{}","output":"found"}}}"#,&tx,&mut answer).unwrap();
+        assert!(
+            matches!(rx.try_recv(),Ok(Event::ChatTool(tool)) if tool.name=="lookup" && tool.result=="found")
+        );
         assert!(frame(b"data: [DONE]\r\n", &tx, &mut answer).unwrap());
         assert!(frame(br#"data: {"error":{"message":"failed"}}"#, &tx, &mut answer).is_err());
     }
+    #[test]
+    fn recall_budget_counts_only_complete_memory_lines() {
+        let memory = json!({"text":"café 🧶","updated_at":"2026-12-13T10:00:00Z"});
+        let memories = [memory.clone(), memory];
+        let line = "- café 🧶 (updated 2026-12-13)";
+        let budget = line.encode_utf16().count() + 1;
+        assert_eq!(recall_context(&memories, 2, budget - 1), None);
+        assert!(
+            recall_context(&memories, 2, budget)
+                .unwrap()
+                .ends_with(line)
+        );
+        assert_eq!(recall_context(&memories, 0, budget), None);
+    }
+
+    #[test]
+    fn clipboard_bitmap_is_normalized_to_png() -> Result<()> {
+        let expected = image::RgbImage::from_pixel(1, 1, image::Rgb([0, 128, 255]));
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        expected.write_to(&mut bmp, image::ImageFormat::Bmp)?;
+        let clipboard = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp.into_inner());
+        let (mime, extension) =
+            crate::domains::chat::clipboard_image_type(clipboard.format()).unwrap();
+        assert_eq!((mime, extension), ("image/png", "png"));
+        let bytes = clipboard_image_bytes(&clipboard)?;
+        let png = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?;
+        assert_eq!(png.to_rgb8(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn wide_clipboard_screenshot_survives_paste_validation_and_png_conversion() -> Result<()> {
+        let expected = image::RgbImage::from_pixel(5120, 1440, image::Rgb([0, 128, 255]));
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        expected.write_to(&mut bmp, image::ImageFormat::Bmp)?;
+        let clipboard = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp.into_inner());
+        validate_clipboard_image(&clipboard)?;
+        let bytes = clipboard_image_bytes(&clipboard)?;
+        assert!(bytes.len() <= MAX_BLOB_IMAGE_BYTES);
+        let png = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?;
+        assert_eq!(png.to_rgb8(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_bitmap_is_downscaled_to_fit_the_blob_store_limit() -> Result<()> {
+        let mut random = 1u32;
+        let pixels = (0..2048 * 2048 * 3)
+            .map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as u8
+            })
+            .collect();
+        let image = image::RgbImage::from_raw(2048, 2048, pixels).unwrap();
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bmp, image::ImageFormat::Bmp)?;
+        let clipboard = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp.into_inner());
+        validate_clipboard_image(&clipboard)?;
+
+        let bytes = clipboard_image_bytes(&clipboard)?;
+        assert!(bytes.len() <= MAX_BLOB_IMAGE_BYTES);
+        let png = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?;
+        assert_eq!((png.width(), png.height()), (1536, 1536));
+        Ok(())
+    }
+
     #[test]
     fn options_are_opt_in_and_carry_turn_context() {
         let mut options = Options::default();
@@ -1300,6 +1577,41 @@ mod tests {
         let parts = user_content(&api, &opts, "", "test").await?;
         assert_eq!(parts.as_array().unwrap().len(), 2);
         assert_eq!(parts[0]["brazier_blob"]["name"], "hello.txt");
+        let clipboard = std::sync::Arc::new(gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Png,
+            base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=",
+            )?,
+        ));
+        let upload = Options {
+            clipboard_images: vec![clipboard.clone()],
+            ..opts.clone()
+        };
+        let incognito = Options {
+            private: true,
+            memory: true,
+            ..upload.clone()
+        };
+        let incognito_parts = user_content(&api, &incognito, "Mixed", "test").await?;
+        assert_eq!(incognito_parts[1]["type"], "private_attachment");
+        assert!(
+            incognito_parts[3]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+        assert!(recall(&api, &incognito, "private query").await?.is_none());
+        assert!(api.list(CHATS).await?.is_empty());
+        let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(clipboard.bytes()));
+        let route = format!("/api/v1/blobs/{hash}");
+        assert_eq!(
+            api.request(Method::GET, &route).send().await?.status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        let upload_parts = user_content(&api, &upload, "Mixed", "test").await?;
+        assert_eq!(upload_parts[3]["brazier_blob"]["sha256"], hash);
+        assert_eq!(upload_parts[3]["brazier_blob"]["mime_type"], "image/png");
         let chat = checked(
             api.request(Method::POST, CHATS)
                 .json(&json!({"title":"Test"})),

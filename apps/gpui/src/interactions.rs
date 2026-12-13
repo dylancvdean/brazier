@@ -45,6 +45,131 @@ async fn in_workspace(
 }
 
 #[gpui_kit::test]
+async fn chat_reconnect_follows_only_the_selected_non_private_turn(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.receive(Event::Thread("chat".into(), vec![]), w, cx);
+            v.receive(Event::Watching("different-chat".into(), true), w, cx);
+            assert!(!v.watching);
+            v.receive(Event::Watching("chat".into(), true), w, cx);
+            assert!(v.watching);
+            v.receive(Event::Polled(Some("Host offline".into())), w, cx);
+            assert!(v.watching);
+            assert!(v.sync_error.is_some());
+            v.receive(
+                Event::Snapshot("chat".into(), vec![
+                    json!({"id":"p","role":"user","content":"Question"}),
+                    json!({"id":"a","role":"assistant","parent_id":"p","content":"Saved response"}),
+                ], false),
+                w,
+                cx,
+            );
+            v.receive(Event::Polled(None), w, cx);
+            assert!(!v.watching);
+            assert!(v.sync_error.is_none());
+            assert_eq!(v.messages[1]["content"], "Saved response");
+            v.reset_chat(true, w, cx);
+            v.receive(Event::Thread("chat".into(), vec![json!({"id":"a"})]), w, cx);
+            v.receive(Event::Watching("chat".into(), true), w, cx);
+            assert!(v.options.private && v.messages.is_empty() && !v.watching);
+        });
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn incognito_previews_inline_images_but_never_loads_host_or_file_urls(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.reset_chat(true, w, cx);
+            v.receive(Event::Thread(String::new(), vec![json!({
+                "id":"private", "role":"user", "content":[
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII="}},
+                    {"type":"image_url","image_url":{"url":"https://host.example/private.png"}},
+                    {"type":"image_url","image_url":{"url":"file:///private.png"}},
+                    {"type":"brazier_blob","brazier_blob":{"sha256":"host-blob","mime_type":"image/png"}}
+                ]
+            })]), w, cx);
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("expand-image").len(), 1);
+        assert!(w.try_find("save").is_none());
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| v.reset_chat(false, w, cx));
+        w.render_frame(cx);
+        assert!(w.try_find("expand-image").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn reopening_a_streaming_conversation_selects_it_again(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            let id = "running";
+            v.receive(Event::Thread(id.into(), vec![]), w, cx);
+            v.start(Job::Send {
+                chat: id.into(),
+                model: "test".into(),
+                prompt: "Question".into(),
+                history: vec![],
+                options: Default::default(),
+                branching: false,
+            });
+            assert!(matches!(requests.try_recv(), Ok(Job::Send { .. })));
+            v.new_chat(false, w, cx);
+            let reply = vec![json!({"id":"a","role":"assistant","content":"Answer"})];
+            v.receive(Event::StreamThread(id.into(), reply.clone()), w, cx);
+            assert!(v.chat.is_empty() && v.messages.is_empty());
+
+            v.start(Job::Open(id.into()));
+            assert!(matches!(requests.try_recv(), Ok(Job::Open(chat)) if chat == id));
+            v.receive(Event::Thread(id.into(), vec![]), w, cx);
+            assert_eq!(v.chat, id);
+            v.receive(Event::Watching(id.into(), true), w, cx);
+            assert!(v.watching);
+            v.receive(Event::StreamThread(id.into(), reply), w, cx);
+            v.receive(Event::Watching(id.into(), false), w, cx);
+            v.receive(Event::StreamFinished(id.into(), Ok(())), w, cx);
+            assert_eq!(v.messages[0]["content"], "Answer");
+            assert!(!v.streaming && !v.watching);
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn attachment_picker_does_not_open_while_streaming(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.streaming = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("file", cx);
+    })
+    .await;
+    assert!(!cx.did_prompt_for_paths());
+}
+
+#[gpui_kit::test]
+async fn trailing_chat_completion_preserves_the_rest_of_the_draft(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        w.input("Explain /mo", cx);
+        w.press("tab", cx);
+        assert_eq!(
+            view.read(cx).draft.read(cx).value().as_ref(),
+            "Explain /model "
+        );
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn sidebar_toggle_preserves_width_and_workspace(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         assert_eq!(view.read(cx).sidebar_width, crate::shell::SIDEBAR_IDEAL);
