@@ -777,6 +777,7 @@ async fn talk(
                             VadEvent::Start(preroll) => {
                                 playback_state.interrupt_now();
                                 if config.interrupt_cancels_agent
+                                    && pending_approval.is_none()
                                     && let Some(task) = active_task.take()
                                 {
                                     task.cancel(api);
