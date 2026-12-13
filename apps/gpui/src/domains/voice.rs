@@ -1,134 +1,1360 @@
-pub(super) mod requests;
+pub(crate) mod requests;
+pub(crate) mod routing;
+pub(crate) mod types;
+pub(crate) mod vad;
 
-use crate::*;
+use crate::ember::{radius, space, type_scale};
+use crate::panels::{chat_model, entries};
 use crate::workspace::Action as A;
-use crate::panels::entries;
+use crate::*;
+use routing::{AsrAvailability, AsrPreference, VoiceRouting, VoiceTarget};
+use types::{HearingState, LiveSessionConfig, VoiceAction, VoiceEvent, VoiceJob, VoicePhase};
+
+#[derive(Clone, Debug)]
+pub(crate) struct VoiceState {
+    pub phase: VoicePhase,
+    pub target: VoiceTarget,
+    pub routing: VoiceRouting,
+    pub asr_preference: AsrPreference,
+    pub interrupt_cancels_agent: bool,
+    pub playback_muted: bool,
+    pub input_level: f32,
+    pub output_level: f32,
+    pub noise_floor: f32,
+    pub speaking: bool,
+    pub hearing: HearingState,
+    pub partial_transcript: String,
+    pub last_transcript: String,
+    pub route_status: String,
+    pub last_asr_metric: String,
+    pub chat_working: bool,
+    pub chat_stream: String,
+    pub agent_working: bool,
+    pub agent_stream: String,
+    pub pending_approval: Option<Value>,
+    pub agent_session_id: Option<String>,
+    pub agent_permission_mode: String,
+    pub enabled_tools: Vec<String>,
+    pub custom_tools_configured: bool,
+    pub show_config: bool,
+    pub show_model_transcript: bool,
+    pub notice: String,
+}
+
+impl Default for VoiceState {
+    fn default() -> Self {
+        Self {
+            phase: VoicePhase::Idle,
+            target: VoiceTarget::Chat,
+            routing: VoiceRouting::Auto,
+            asr_preference: AsrPreference::Auto,
+            interrupt_cancels_agent: false,
+            playback_muted: false,
+            input_level: 0.0,
+            output_level: 0.0,
+            noise_floor: 0.0,
+            speaking: false,
+            hearing: HearingState::Listening,
+            partial_transcript: String::new(),
+            last_transcript: String::new(),
+            route_status: String::new(),
+            last_asr_metric: String::new(),
+            chat_working: false,
+            chat_stream: String::new(),
+            agent_working: false,
+            agent_stream: String::new(),
+            pending_approval: None,
+            agent_session_id: None,
+            agent_permission_mode: "ask".into(),
+            enabled_tools: Vec::new(),
+            custom_tools_configured: false,
+            show_config: true,
+            show_model_transcript: false,
+            notice: String::new(),
+        }
+    }
+}
+
+impl VoiceState {
+    pub(crate) fn on_start(&mut self) {
+        self.phase = VoicePhase::Starting;
+        self.playback_muted = false;
+        self.input_level = 0.0;
+        self.output_level = 0.0;
+        self.speaking = false;
+        self.hearing = HearingState::Listening;
+        self.partial_transcript.clear();
+        self.route_status.clear();
+        self.chat_working = false;
+        self.chat_stream.clear();
+        self.agent_working = false;
+        self.agent_stream.clear();
+        self.pending_approval = None;
+        self.notice.clear();
+        self.show_config = false;
+    }
+
+    pub(crate) fn on_done(&mut self) {
+        self.phase = VoicePhase::Idle;
+        self.playback_muted = false;
+        self.input_level = 0.0;
+        self.output_level = 0.0;
+        self.speaking = false;
+        self.hearing = HearingState::Listening;
+        self.chat_working = false;
+        self.agent_working = false;
+        self.pending_approval = None;
+    }
+
+    pub(crate) fn task_working(&self) -> bool {
+        self.chat_working || self.agent_working
+    }
+}
 
 pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<Desktop>) -> Div {
     pane.child(view.workspace_panel(cx, |body| view.voice_panel(body, cx)))
 }
 
+fn meter_percent(level: f32) -> f32 {
+    (level * 4.5).clamp(0.0, 1.0)
+}
+
+fn is_voice_model(m: &Value) -> bool {
+    text(&m["id"]).starts_with("personaplex:")
+        || entries(&m["operations"])
+            .iter()
+            .any(|o| o == "realtime-voice")
+}
+
+fn is_asr_model(m: &Value, kind: &str) -> bool {
+    let id = text(&m["id"]).to_ascii_lowercase();
+    let ops = entries(&m["operations"]);
+    match kind {
+        "whisper" => {
+            ops.iter().any(|o| o == "speech-to-text" || o == "transcription")
+                || id.contains("whisper")
+        }
+        "streaming" => {
+            ops.iter().any(|o| o == "streaming-speech-to-text")
+                || id.contains("nemotron")
+                || id.contains("parakeet")
+        }
+        _ => false,
+    }
+}
+
 impl Desktop {
-    fn voice_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
-        let icon = if self.voice_live {
-            Glyph::AudioLines
+    pub(crate) fn handle_voice_event(&mut self, ev: VoiceEvent) {
+        match ev {
+            VoiceEvent::Phase(phase) => {
+                self.voice.phase = phase;
+                if phase == VoicePhase::Live {
+                    self.status = "Listening".into();
+                } else if phase == VoicePhase::Idle {
+                    self.voice.on_done();
+                }
+            }
+            VoiceEvent::Levels {
+                input,
+                output,
+                noise_floor,
+                speaking,
+                playback_muted,
+            } => {
+                self.voice.input_level = input;
+                self.voice.output_level = output;
+                self.voice.noise_floor = noise_floor;
+                self.voice.speaking = speaking;
+                self.voice.playback_muted = playback_muted;
+            }
+            VoiceEvent::Hearing(state) => {
+                self.voice.hearing = state;
+            }
+            VoiceEvent::TranscriptPartial(text) => {
+                self.voice.partial_transcript = text;
+            }
+            VoiceEvent::TranscriptFinal { text, route_status } => {
+                self.voice.partial_transcript.clear();
+                if !text.is_empty() {
+                    self.voice.last_transcript = text;
+                }
+                self.voice.route_status = route_status;
+            }
+            VoiceEvent::AsrMetric {
+                engine,
+                duration_ms,
+                audio_ms,
+                wait_ms,
+            } => {
+                self.voice.last_asr_metric =
+                    format!("{engine} · {duration_ms} ms ({audio_ms} ms audio, {wait_ms} ms wait)");
+            }
+            VoiceEvent::ChatWorking(working) => {
+                self.voice.chat_working = working;
+                if working {
+                    self.voice.chat_stream.clear();
+                }
+            }
+            VoiceEvent::ChatDelta(delta) => {
+                self.voice.chat_stream.push_str(&delta);
+            }
+            VoiceEvent::AgentWorking(working) => {
+                self.voice.agent_working = working;
+                if working {
+                    self.voice.agent_stream.clear();
+                }
+            }
+            VoiceEvent::AgentDelta(delta) => {
+                self.voice.agent_stream.push_str(&delta);
+            }
+            VoiceEvent::ApprovalRequired(approval) => {
+                self.voice.pending_approval = Some(approval);
+            }
+            VoiceEvent::ApprovalResolved => {
+                self.voice.pending_approval = None;
+            }
+            VoiceEvent::AgentSessionBound(session) => {
+                let id = text(&session["id"]);
+                if !id.is_empty() {
+                    self.voice.agent_session_id = Some(id);
+                }
+                if let Some(mode) = session["permission_mode"].as_str() {
+                    self.voice.agent_permission_mode = mode.to_owned();
+                }
+            }
+            VoiceEvent::SettingsUpdated(updated) => {
+                if let Value::Object(map) = &mut self.panel {
+                    map.insert("_voice_settings".into(), updated);
+                }
+            }
+            VoiceEvent::Notice(msg) => {
+                self.voice.notice = msg;
+            }
+        }
+    }
+
+    fn voice_status_label(&self) -> &'static str {
+        if !self.voice_live {
+            return match self.voice.phase {
+                VoicePhase::Starting => "Starting",
+                VoicePhase::Ending => "Ending",
+                _ => "Ready",
+            };
+        }
+        if self.voice.pending_approval.is_some() {
+            "Approval needed"
+        } else if self.muted {
+            "Muted"
+        } else if self.voice.task_working() {
+            "Working"
+        } else if self.voice.hearing == HearingState::Transcribing {
+            "Transcribing"
+        } else if self.voice.speaking || self.voice.hearing == HearingState::Speaking {
+            "Hearing you"
+        } else if self.voice.output_level > 0.01 && !self.voice.playback_muted {
+            "Speaking"
         } else {
-            Glyph::Mic
-        };
-        let tile = card(cx, 10.)
-            .size(px(40.))
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .bg(cx.theme().accent)
-            .border_color(cx.theme().primary.opacity(0.3))
-            .child(Icon::new(icon).text_color(cx.theme().primary));
-        let message = format!(
-            "Microphone audio goes to {} while connected. Use headphones to avoid feedback.",
-            self.host_name()
-        );
-        let mut status = row().gap_3().child(tile).child(
-            column()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("PersonaPlex"))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(cx.theme().secondary_foreground)
-                        .child(message),
+            "Listening"
+        }
+    }
+
+    fn voice_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        let avail = AsrAvailability::from_capabilities(&self.panel);
+        let voice_enabled = self.panel["features"]["voice_enabled"] == true;
+        let realtime_ready =
+            self.panel["features"]["audio_interfaces"]["realtime_voice"]["available"] == true;
+        let status_label = self.voice_status_label();
+
+        body = body.child(self.voice_header_card(
+            voice_enabled,
+            realtime_ready,
+            avail,
+            status_label,
+            cx,
+        ));
+
+        if !self.voice.notice.is_empty() {
+            body = body.child(
+                section_card(cx).child(
+                    row()
+                        .justify_between()
+                        .gap(px(space::SM))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(type_scale::LABEL))
+                                .text_color(cx.theme().foreground)
+                                .child(self.voice.notice.clone()),
+                        )
+                        .child(
+                            control("voice-dismiss-notice", "Dismiss", false, cx).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.voice.notice.clear();
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
                 ),
-        );
-        let mut config = section_card(cx).child(
-            row()
-                .gap_2()
-                .child(Icon::new(Glyph::SlidersHorizontal).small())
-                .child("Session configuration"),
-        );
+            );
+        }
+
+        if let Some(approval) = self.voice.pending_approval.as_ref() {
+            body = body.child(self.voice_approval_card(approval, cx));
+        }
+
+        if self.voice_live || !self.voice.last_transcript.is_empty() {
+            body = body.child(self.voice_activity_card(avail, cx));
+        }
+
         if self.voice_live {
-            status = status.child(
+            body = body.child(
                 row()
-                    .gap_2()
+                    .justify_between()
+                    .child(caption(
+                        format!(
+                            "Target: {} · Routing: {} · ASR: {}",
+                            self.voice.target.label(),
+                            self.voice.routing.label(),
+                            self.voice.asr_preference.label()
+                        ),
+                        cx,
+                    ))
                     .child(
                         control(
-                            "mute",
-                            if self.muted {
-                                "Unmute microphone"
+                            "voice-toggle-config",
+                            if self.voice.show_config {
+                                "Hide setup"
                             } else {
-                                "Mute microphone"
+                                "Session setup"
                             },
                             false,
                             cx,
                         )
                         .on_click(cx.listener(|v, _, _, cx| {
-                            v.muted = !v.muted;
-                            let _ = v.jobs.send(Job::Mute(v.muted));
-                            cx.notify()
+                            v.voice.show_config = !v.voice.show_config;
+                            cx.notify();
                         })),
+                    ),
+            );
+        }
+
+        if !self.voice_live || self.voice.show_config {
+            body = body.child(self.voice_config_card(voice_enabled, realtime_ready, avail, cx));
+        }
+
+        if !self.voice.chat_stream.is_empty()
+            || !self.voice.agent_stream.is_empty()
+            || (self.voice.target != VoiceTarget::Neither && !self.messages.is_empty())
+        {
+            body = body.child(self.voice_conversation_card(cx));
+        }
+
+        if !self.voice_text.is_empty() {
+            body = body.child(self.voice_model_transcript_card(cx));
+        }
+
+        body
+    }
+
+    fn voice_header_card(
+        &self,
+        voice_enabled: bool,
+        realtime_ready: bool,
+        avail: AsrAvailability,
+        status_label: &'static str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let icon = if self.voice_live {
+            Glyph::AudioLines
+        } else {
+            Glyph::Mic
+        };
+        let tile = card(cx, radius::GROUP)
+            .size(px(40.))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .bg(if self.voice_live {
+                cx.theme().primary.opacity(0.16)
+            } else {
+                cx.theme().accent
+            })
+            .border_color(cx.theme().primary.opacity(if self.voice_live { 0.45 } else { 0.3 }))
+            .child(Icon::new(icon).text_color(cx.theme().primary));
+
+        let badge = div()
+            .px(px(space::SM))
+            .py(px(space::HAIR))
+            .rounded(px(radius::CONTROL))
+            .border_1()
+            .border_color(if self.voice.pending_approval.is_some() {
+                cx.theme().danger.opacity(0.5)
+            } else if self.voice_live {
+                cx.theme().primary.opacity(0.4)
+            } else {
+                cx.theme().border
+            })
+            .bg(if self.voice.pending_approval.is_some() {
+                cx.theme().danger.opacity(0.12)
+            } else if self.voice_live {
+                cx.theme().primary.opacity(0.12)
+            } else {
+                cx.theme().secondary
+            })
+            .text_size(px(type_scale::CAPTION))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if self.voice.pending_approval.is_some() {
+                cx.theme().danger
+            } else {
+                cx.theme().foreground
+            })
+            .child(status_label);
+
+        let subtitle = format!(
+            "Microphone audio goes to {} while connected. Use headphones to avoid feedback.",
+            self.host_name()
+        );
+
+        let mut header = row().gap(px(space::MD)).child(tile).child(
+            column()
+                .flex_1()
+                .min_w_0()
+                .gap(px(space::XS))
+                .child(
+                    row()
+                        .gap(px(space::SM))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::HEADING))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("PersonaPlex"),
+                        )
+                        .child(badge),
+                )
+                .child(caption(subtitle, cx)),
+        );
+
+        if self.voice_live {
+            let mut controls = row().gap(px(space::SM)).flex_wrap();
+            controls = controls.child(
+                control(
+                    "voice-mute",
+                    if self.muted {
+                        "Unmute mic"
+                    } else {
+                        "Mute mic"
+                    },
+                    self.muted,
+                    cx,
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.muted = !v.muted;
+                    let _ = v.jobs.send(Job::Mute(v.muted));
+                    cx.notify();
+                })),
+            );
+            controls = controls.child(
+                control(
+                    "voice-stop-speaking",
+                    if self.voice.playback_muted {
+                        "Resume audio"
+                    } else {
+                        "Stop speaking"
+                    },
+                    self.voice.playback_muted,
+                    cx,
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.voice.playback_muted = !v.voice.playback_muted;
+                    let _ = v
+                        .jobs
+                        .send(Job::Voice(VoiceJob::StopSpeaking(v.voice.playback_muted)));
+                    cx.notify();
+                })),
+            );
+            if self.voice.task_working() {
+                controls = controls.child(
+                    control("voice-cancel-task", "Cancel task", false, cx).on_click(cx.listener(
+                        |v, _, _, cx| {
+                            let _ = v.jobs.send(Job::Voice(VoiceJob::CancelTask));
+                            cx.notify();
+                        },
+                    )),
+                );
+            }
+            controls = controls.child(
+                control("voice-hangup", "End call", true, cx).on_click(cx.listener(
+                    |v, _, _, cx| {
+                        let _ = v.jobs.send(Job::Stop);
+                        v.voice.phase = VoicePhase::Ending;
+                        v.status = "Ending call…".into();
+                        cx.notify();
+                    },
+                )),
+            );
+            header = header.child(controls);
+        } else if voice_enabled {
+            let can_start = realtime_ready || !self.voice_model.is_empty();
+            let start_btn = control("voice-start", "Start Voice", can_start, cx).on_click(
+                cx.listener(move |v, _, _, cx| {
+                    let voice_model = if !v.voice_model.is_empty() {
+                        v.voice_model.clone()
+                    } else {
+                        v.models
+                            .iter()
+                            .find(|m| is_voice_model(m))
+                            .map(|m| text(&m["id"]))
+                            .unwrap_or_default()
+                    };
+                    let mut chat_options = v.options.clone();
+                    if v.voice.custom_tools_configured {
+                        chat_options.tools = v.voice.enabled_tools.iter().cloned().collect();
+                    }
+                    let cfg = LiveSessionConfig {
+                        voice_model,
+                        persona: v.fields.persona.read(cx).value().trim().into(),
+                        speaker: v.fields.speaker.read(cx).value().trim().into(),
+                        target: v.voice.target,
+                        routing: v.voice.routing,
+                        asr_preference: v.voice.asr_preference,
+                        asr_available: avail,
+                        interrupt_cancels_agent: v.voice.interrupt_cancels_agent,
+                        conversation_id: v.chat.clone(),
+                        conversation_summary: None,
+                        recent_messages: v.messages.clone(),
+                        chat_model: v.model.clone(),
+                        chat_options,
+                        agent_session_id: v.voice.agent_session_id.clone(),
+                    };
+                    v.start(Job::Work(A::Voice(VoiceAction::Start(Box::new(cfg)))));
+                    cx.notify();
+                }),
+            );
+            header = header.child(start_btn);
+        }
+
+        section_card(cx).child(header)
+    }
+
+    fn voice_activity_card(&self, avail: AsrAvailability, cx: &Context<Self>) -> Div {
+        let mic_pct = meter_percent(self.voice.input_level);
+        let out_pct = meter_percent(self.voice.output_level);
+        let mic_state = if self.muted {
+            "Muted"
+        } else if self.voice.speaking {
+            "Speaking"
+        } else if self.voice_live {
+            "Listening"
+        } else {
+            "Idle"
+        };
+        let out_state = if self.voice.playback_muted {
+            "Silenced"
+        } else if self.voice.output_level > 0.01 {
+            "Playing"
+        } else {
+            "Quiet"
+        };
+
+        let meter_row = |label: &'static str,
+                         pct: f32,
+                         state: &'static str,
+                         fill_color: Hsla|
+         -> Div {
+            let width_pct = (pct * 100.0).round() as u32;
+            column()
+                .flex_1()
+                .min_w(px(160.))
+                .gap(px(space::XS))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(type_scale::CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(label),
+                        )
+                        .child(caption(format!("{state} · {width_pct}%"), cx)),
+                )
+                .child(
+                    div()
+                        .h(px(6.))
+                        .w_full()
+                        .rounded(px(radius::CONTROL))
+                        .bg(cx.theme().secondary)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(pct.max(0.02)))
+                                .rounded(px(radius::CONTROL))
+                                .bg(fill_color),
+                        ),
+                )
+        };
+
+        let mut card_col = section_card(cx)
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        row()
+                            .gap(px(space::SM))
+                            .child(Icon::new(Glyph::AudioLines).small())
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::BODY))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Audio & speech activity"),
+                            ),
+                    )
+                    .child(caption(
+                        format!(
+                            "Noise floor {:.3} · ASR: {}",
+                            self.voice.noise_floor,
+                            routing::resolve_asr_engine(self.voice.asr_preference, avail)
+                                .map(routing::asr_engine_label)
+                                .unwrap_or("Unavailable")
+                        ),
+                        cx,
+                    )),
+            )
+            .child(
+                row()
+                    .gap(px(space::MD))
+                    .flex_wrap()
+                    .child(meter_row(
+                        "Microphone",
+                        mic_pct,
+                        mic_state,
+                        if self.muted {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().primary
+                        },
+                    ))
+                    .child(meter_row(
+                        "Speaker",
+                        out_pct,
+                        out_state,
+                        if self.voice.playback_muted {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().accent_foreground
+                        },
+                    )),
+            );
+
+        if !self.voice.partial_transcript.is_empty() {
+            card_col = card_col.child(
+                card(cx, radius::CONTROL)
+                    .px(px(space::SM))
+                    .py(px(space::XS))
+                    .child(caption(
+                        format!("Hearing: {}", self.voice.partial_transcript),
+                        cx,
+                    )),
+            );
+        } else if !self.voice.last_transcript.is_empty() || !self.voice.route_status.is_empty() {
+            let mut transcript_box = card(cx, radius::CONTROL)
+                .px(px(space::SM))
+                .py(px(space::SM))
+                .flex()
+                .flex_col()
+                .gap(px(space::XS));
+            if !self.voice.last_transcript.is_empty() {
+                transcript_box = transcript_box.child(
+                    div()
+                        .text_size(px(type_scale::LABEL))
+                        .child(self.voice.last_transcript.clone()),
+                );
+            }
+            let meta = if !self.voice.last_asr_metric.is_empty() {
+                format!("{} · {}", self.voice.route_status, self.voice.last_asr_metric)
+            } else {
+                self.voice.route_status.clone()
+            };
+            if !meta.is_empty() {
+                transcript_box = transcript_box.child(caption(meta, cx));
+            }
+            card_col = card_col.child(transcript_box);
+        }
+
+        card_col
+    }
+
+    fn voice_approval_card(&self, approval: &Value, cx: &Context<Self>) -> Div {
+        let id = text(&approval["id"]);
+        let tool = text(&approval["tool_name"]);
+        let summary = approval["summary"]
+            .as_str()
+            .or_else(|| approval["command"].as_str())
+            .or_else(|| approval["reason"].as_str())
+            .unwrap_or("Review this action before allowing execution.");
+        let location = approval["execution_location"]
+            .as_str()
+            .unwrap_or("host");
+        let approve_id = id.clone();
+        let deny_id = id;
+
+        section_card(cx)
+            .border_color(cx.theme().danger.opacity(0.45))
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(type_scale::BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().danger)
+                            .child(format!("Approval required · {tool}")),
+                    )
+                    .child(caption(format!("Runs on: {location}"), cx)),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::LABEL))
+                    .child(summary.to_owned()),
+            )
+            .child(caption(
+                "Approvals are single-use. Click below or say \"yes\" / \"no\".",
+                cx,
+            ))
+            .child(
+                row()
+                    .gap(px(space::SM))
+                    .child(
+                        control("voice-approve", "Approve once", true, cx).on_click(cx.listener(
+                            move |v, _, _, cx| {
+                                let _ = v.jobs.send(Job::Voice(VoiceJob::DecideApproval {
+                                    id: approve_id.clone(),
+                                    approve: true,
+                                }));
+                                cx.notify();
+                            },
+                        )),
                     )
                     .child(
-                        control("hangup", "End call", true, cx).on_click(cx.listener(
-                            |v, _, _, cx| {
-                                let _ = v.jobs.send(Job::Stop);
-                                v.status = "Ending call…".into();
-                                cx.notify()
+                        control("voice-refuse", "Refuse", false, cx).on_click(cx.listener(
+                            move |v, _, _, cx| {
+                                let _ = v.jobs.send(Job::Voice(VoiceJob::DecideApproval {
+                                    id: deny_id.clone(),
+                                    approve: false,
+                                }));
+                                cx.notify();
                             },
                         )),
                     ),
-            );
-        } else if self.panel["features"]["voice_enabled"] != true {
-            config = config.child("This host needs a voice-enabled daemon.");
-        } else {
-            if self.panel["features"]["audio_interfaces"]["realtime_voice"]["available"] != true {
-                config=config.child("Voice is not ready. Install a PersonaPlex runtime and choose a voice model on the host.");
-            }
-            for (i, m) in self
-                .models
-                .iter()
-                .filter(|m| {
-                    text(&m["id"]).starts_with("personaplex:")
-                        || entries(&m["operations"])
-                            .iter()
-                            .any(|o| o == "realtime-voice")
-                })
-                .enumerate()
+            )
+    }
+
+    fn voice_config_card(
+        &self,
+        voice_enabled: bool,
+        realtime_ready: bool,
+        avail: AsrAvailability,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut config = section_card(cx).child(
+            row()
+                .gap(px(space::SM))
+                .child(Icon::new(Glyph::SlidersHorizontal).small())
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Session configuration"),
+                ),
+        );
+
+        if !voice_enabled {
+            return config.child(notice("This host needs a voice-enabled daemon.", cx));
+        }
+
+        if !realtime_ready {
+            let mut runtime_notice = column().gap(px(space::SM)).child(notice(
+                "Voice runtime is not active yet. Activate an installed PersonaPlex runtime or install one in Runtimes.",
+                cx,
+            ));
+            if let Some(runtimes) = self.panel["_voice_runtimes"]["runtimes"]
+                .as_array()
+                .or_else(|| self.panel["_voice_runtimes"].as_array())
             {
-                let id = text(&m["id"]);
-                config = config.child(
-                    control(("voice-model", i), id.clone(), self.voice_model == id, cx).on_click(
-                        cx.listener(move |v, _, _, cx| {
-                            v.voice_model = id.clone();
-                            cx.notify()
-                        }),
-                    ),
+                let mut rt_row = row().gap(px(space::SM)).flex_wrap();
+                let mut found = false;
+                for (i, rt) in runtimes.iter().enumerate() {
+                    let rt_id = text(&rt["id"]);
+                    let kind = text(&rt["kind"]).to_ascii_lowercase();
+                    if rt_id.to_ascii_lowercase().contains("personaplex")
+                        || kind.contains("personaplex")
+                        || kind.contains("voice")
+                    {
+                        found = true;
+                        let activate_id = rt_id.clone();
+                        rt_row = rt_row.child(
+                            control(
+                                ("voice-activate-rt", i),
+                                format!("Activate {rt_id}"),
+                                true,
+                                cx,
+                            )
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.start(Job::Work(A::Voice(VoiceAction::ActivateRuntime(
+                                    activate_id.clone(),
+                                ))));
+                                cx.notify();
+                            })),
+                        );
+                    }
+                }
+                if found {
+                    runtime_notice = runtime_notice.child(rt_row);
+                }
+            }
+            config = config.child(runtime_notice);
+        }
+
+        // Voice models
+        let voice_models: Vec<String> = self
+            .models
+            .iter()
+            .filter(|m| is_voice_model(m))
+            .map(|m| text(&m["id"]))
+            .collect();
+        if !voice_models.is_empty() {
+            let mut model_row = row().gap(px(space::SM)).flex_wrap();
+            for (i, id) in voice_models.into_iter().enumerate() {
+                let selected = self.voice_model == id;
+                let pick = id.clone();
+                model_row = model_row.child(
+                    choice_button(("voice-model", i), id, selected, cx).on_click(cx.listener(
+                        move |v, _, _, cx| {
+                            v.voice_model = pick.clone();
+                            cx.notify();
+                        },
+                    )),
                 );
             }
-            config = config
-                .child(Input::new(&self.fields.persona))
-                .child(Input::new(&self.fields.speaker));
-            status = status.child(
-                control("call", "Start Voice", true, cx)
-                    .self_center()
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.start(Job::Work(A::Live(
-                            v.voice_model.clone(),
-                            v.fields.persona.read(cx).value().trim().into(),
-                            v.fields.speaker.read(cx).value().trim().into(),
-                        )));
-                        cx.notify()
-                    })),
+            config = config.child(
+                column()
+                    .gap(px(space::XS))
+                    .child(caption("Voice model", cx))
+                    .child(model_row),
             );
         }
-        body = body
-            .child(section_card(cx).child(status))
-            .when(!self.voice_live, |d| d.child(config));
-        if !self.voice_text.is_empty() {
-            body = body
-                .child(heading("Model transcript"))
-                .child(self.voice_text.clone());
+
+        // Destination (Target)
+        let mut target_group = group(cx);
+        for (i, target) in VoiceTarget::ALL.into_iter().enumerate() {
+            target_group = target_group.child(
+                segment(
+                    ("voice-target", i),
+                    target.label(),
+                    self.voice.target == target,
+                    cx,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.voice.target = target;
+                    cx.notify();
+                })),
+            );
         }
-        body
+        config = config.child(
+            column()
+                .gap(px(space::XS))
+                .child(caption("Send work to", cx))
+                .child(target_group)
+                .child(caption(self.voice.target.description(), cx)),
+        );
+
+        // Background routing & ASR when target needs transcripts
+        if self.voice.target.needs_transcripts() {
+            let mut routing_group = group(cx);
+            for (i, mode) in VoiceRouting::ALL.into_iter().enumerate() {
+                routing_group = routing_group.child(
+                    segment(
+                        ("voice-routing", i),
+                        mode.label(),
+                        self.voice.routing == mode,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.voice.routing = mode;
+                        cx.notify();
+                    })),
+                );
+            }
+            config = config.child(
+                column()
+                    .gap(px(space::XS))
+                    .child(caption("Background routing", cx))
+                    .child(routing_group)
+                    .child(caption(self.voice.routing.description(), cx)),
+            );
+
+            // ASR engine preference
+            let mut asr_group = group(cx);
+            for (i, pref) in AsrPreference::ALL.into_iter().enumerate() {
+                let label = match pref {
+                    AsrPreference::Auto => "Automatic",
+                    AsrPreference::Streaming => {
+                        if avail.streaming {
+                            "Streaming"
+                        } else {
+                            "Streaming (unavailable)"
+                        }
+                    }
+                    AsrPreference::Whisper => {
+                        if avail.batch {
+                            "Whisper"
+                        } else {
+                            "Whisper (unavailable)"
+                        }
+                    }
+                };
+                asr_group = asr_group.child(
+                    segment(
+                        ("voice-asr", i),
+                        label,
+                        self.voice.asr_preference == pref,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.voice.asr_preference = pref;
+                        cx.notify();
+                    })),
+                );
+            }
+            let asr_hint = if !avail.any() {
+                "No ASR engine is enabled on this host. Configure Whisper or Streaming ASR to route speech."
+            } else if !self.voice.asr_preference.usable(avail) {
+                "Selected ASR engine is unavailable on this host."
+            } else {
+                match routing::resolve_asr_engine(self.voice.asr_preference, avail) {
+                    Some("streaming-asr") => {
+                        "Uses Streaming ASR with live partial transcripts (falls back to Whisper in Automatic)."
+                    }
+                    Some("whisper.cpp") => "Uses local Whisper batch transcription.",
+                    _ => "Selected ASR engine is unavailable on this host.",
+                }
+            };
+            config = config.child(
+                column()
+                    .gap(px(space::XS))
+                    .child(caption("Speech recognition (ASR)", cx))
+                    .child(asr_group)
+                    .child(caption(asr_hint, cx)),
+            );
+
+            // ASR model setup (saved to host settings)
+            let saved_whisper = text(&self.panel["_voice_settings"]["whisper_model"]);
+            let saved_streaming = text(&self.panel["_voice_settings"]["streaming_asr_model"]);
+            let whisper_models: Vec<String> = self
+                .models
+                .iter()
+                .filter(|m| is_asr_model(m, "whisper"))
+                .map(|m| text(&m["id"]))
+                .collect();
+            let streaming_models: Vec<String> = self
+                .models
+                .iter()
+                .filter(|m| is_asr_model(m, "streaming"))
+                .map(|m| text(&m["id"]))
+                .collect();
+
+            if !whisper_models.is_empty() {
+                let mut row_w = row().gap(px(space::SM)).flex_wrap();
+                for (i, id) in whisper_models.into_iter().enumerate() {
+                    let active = saved_whisper == id;
+                    let pick = id.clone();
+                    row_w = row_w.child(
+                        choice_button(("whisper-model", i), id, active, cx).on_click(cx.listener(
+                            move |v, _, _, cx| {
+                                v.start(Job::Work(A::Voice(VoiceAction::SaveAsrModel {
+                                    key: "whisper_model",
+                                    model: Some(pick.clone()),
+                                })));
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+                config = config.child(
+                    column()
+                        .gap(px(space::XS))
+                        .child(caption("Whisper model", cx))
+                        .child(row_w),
+                );
+            }
+
+            if !streaming_models.is_empty() {
+                let mut row_s = row().gap(px(space::SM)).flex_wrap();
+                for (i, id) in streaming_models.into_iter().enumerate() {
+                    let active = saved_streaming == id;
+                    let pick = id.clone();
+                    row_s = row_s.child(
+                        choice_button(("streaming-asr-model", i), id, active, cx).on_click(
+                            cx.listener(move |v, _, _, cx| {
+                                v.start(Job::Work(A::Voice(VoiceAction::SaveAsrModel {
+                                    key: "streaming_asr_model",
+                                    model: Some(pick.clone()),
+                                })));
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
+                config = config.child(
+                    column()
+                        .gap(px(space::XS))
+                        .child(caption("Streaming ASR model", cx))
+                        .child(row_s),
+                );
+            }
+
+            // Per-target controls: Chat model / Agent workspace & permissions / tools
+            let chat_models: Vec<String> = self
+                .models
+                .iter()
+                .filter(|m| chat_model(m))
+                .map(|m| text(&m["id"]))
+                .take(8)
+                .collect();
+            if !chat_models.is_empty() {
+                let mut cm_row = row().gap(px(space::SM)).flex_wrap();
+                for (i, id) in chat_models.into_iter().enumerate() {
+                    let active = self.model == id;
+                    let pick = id.clone();
+                    cm_row = cm_row.child(
+                        choice_button(("voice-chat-model", i), id, active, cx).on_click(
+                            cx.listener(move |v, _, _, cx| {
+                                v.model = pick.clone();
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
+                config = config.child(
+                    column()
+                        .gap(px(space::XS))
+                        .child(caption(
+                            if self.voice.target == VoiceTarget::Agent {
+                                "Agent model"
+                            } else {
+                                "Chat model"
+                            },
+                            cx,
+                        ))
+                        .child(cm_row),
+                );
+            }
+
+            // Tool selection from host `/api/v1/tools`
+            if let Some(tools) = self.panel["_voice_tools"]["tools"]
+                .as_array()
+                .or_else(|| self.panel["_voice_tools"].as_array())
+                && !tools.is_empty()
+            {
+                let mut tools_row = row().gap(px(space::SM)).flex_wrap();
+                for (i, t) in tools.iter().take(10).enumerate() {
+                    let name = t["name"]
+                        .as_str()
+                        .or_else(|| t["id"].as_str())
+                        .or_else(|| t.as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let enabled = !self.voice.custom_tools_configured
+                        || self.voice.enabled_tools.iter().any(|e| e == &name);
+                    let toggle_name = name.clone();
+                    tools_row = tools_row.child(
+                        choice_button(("voice-tool", i), name, enabled, cx).on_click(cx.listener(
+                            move |v, _, _, cx| {
+                                if !v.voice.custom_tools_configured {
+                                    v.voice.custom_tools_configured = true;
+                                    v.voice.enabled_tools = v.panel["_voice_tools"]["tools"]
+                                        .as_array()
+                                        .or_else(|| v.panel["_voice_tools"].as_array())
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|x| {
+                                            x["name"]
+                                                .as_str()
+                                                .or_else(|| x["id"].as_str())
+                                                .or_else(|| x.as_str())
+                                                .map(str::to_owned)
+                                        })
+                                        .collect();
+                                }
+                                if let Some(pos) =
+                                    v.voice.enabled_tools.iter().position(|e| e == &toggle_name)
+                                {
+                                    v.voice.enabled_tools.remove(pos);
+                                } else {
+                                    v.voice.enabled_tools.push(toggle_name.clone());
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+                config = config.child(
+                    column()
+                        .gap(px(space::XS))
+                        .child(caption("Tools", cx))
+                        .child(tools_row),
+                );
+            }
+
+            if self.voice.target == VoiceTarget::Agent {
+                let mut perm_group = group(cx);
+                for (i, (mode, label)) in [
+                    ("ask", "Ask"),
+                    ("read_only", "Read-only"),
+                    ("workspace_write", "Workspace write"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let m = mode.to_owned();
+                    perm_group = perm_group.child(
+                        segment(
+                            ("voice-perm", i),
+                            label,
+                            self.voice.agent_permission_mode == mode,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.voice.agent_permission_mode = m.clone();
+                            cx.notify();
+                        })),
+                    );
+                }
+                let bound_caption = match self.voice.agent_session_id.as_deref() {
+                    Some(id) => format!("Bound agent session: {id}"),
+                    None => "No agent session bound yet. Bind a workspace before routing to Agent."
+                        .into(),
+                };
+                config = config.child(
+                    column()
+                        .gap(px(space::SM))
+                        .child(caption(
+                            "Agent actions run in the selected workspace and still require explicit approval.",
+                            cx,
+                        ))
+                        .child(Input::new(&self.fields.voice_workspace))
+                        .child(
+                            row()
+                                .justify_between()
+                                .flex_wrap()
+                                .gap(px(space::SM))
+                                .child(perm_group)
+                                .child(
+                                    control("voice-bind-agent", "Bind agent session", false, cx)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            let ws = v
+                                                .fields
+                                                .voice_workspace
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_owned();
+                                            let tools = v
+                                                .voice
+                                                .custom_tools_configured
+                                                .then(|| v.voice.enabled_tools.clone());
+                                            v.start(Job::Work(A::Voice(
+                                                VoiceAction::BindAgentSession {
+                                                    session_id: v.voice.agent_session_id.clone(),
+                                                    conversation_id: v.chat.clone(),
+                                                    model: v.model.clone(),
+                                                    workspace_path: (!ws.is_empty()).then_some(ws),
+                                                    permission_mode: v
+                                                        .voice
+                                                        .agent_permission_mode
+                                                        .clone(),
+                                                    enabled_tools: tools,
+                                                },
+                                            )));
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(caption(bound_caption, cx)),
+                );
+            }
+
+            // Interrupt behavior toggle
+            config = config.child(
+                row().child(
+                    choice_button(
+                        "voice-interrupt-cancels",
+                        "Speaking interrupts active Chat/Agent task",
+                        self.voice.interrupt_cancels_agent,
+                        cx,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.voice.interrupt_cancels_agent = !v.voice.interrupt_cancels_agent;
+                        cx.notify();
+                    })),
+                ),
+            );
+        }
+
+        // Persona & speaker inputs
+        config = config.child(
+            column()
+                .gap(px(space::SM))
+                .child(caption("Persona & voice prompt", cx))
+                .child(Input::new(&self.fields.persona))
+                .child(Input::new(&self.fields.speaker)),
+        );
+
+        config
+    }
+
+    fn voice_conversation_card(&self, cx: &Context<Self>) -> Div {
+        let mut col = section_card(cx).child(
+            row()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if self.voice.target == VoiceTarget::Agent {
+                            "Routed agent output"
+                        } else {
+                            "Shared conversation"
+                        }),
+                )
+                .child(caption(
+                    if self.voice.task_working() {
+                        "Working…"
+                    } else {
+                        "Synced"
+                    },
+                    cx,
+                )),
+        );
+
+        for msg in self.messages.iter().rev().take(4).rev() {
+            let role = msg["role"].as_str().unwrap_or("message");
+            let content = text(&msg["content"]);
+            if content.is_empty() {
+                continue;
+            }
+            col = col.child(
+                card(cx, radius::CONTROL)
+                    .px(px(space::SM))
+                    .py(px(space::XS))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::HAIR))
+                    .child(caption(role.to_owned(), cx))
+                    .child(div().text_size(px(type_scale::LABEL)).child(content)),
+            );
+        }
+
+        let live_stream = if !self.voice.agent_stream.is_empty() {
+            Some(("Agent (streaming)", self.voice.agent_stream.as_str()))
+        } else if !self.voice.chat_stream.is_empty() {
+            Some(("Assistant (streaming)", self.voice.chat_stream.as_str()))
+        } else {
+            None
+        };
+        if let Some((label, content)) = live_stream {
+            col = col.child(
+                card(cx, radius::CONTROL)
+                    .px(px(space::SM))
+                    .py(px(space::SM))
+                    .border_color(cx.theme().primary.opacity(0.35))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::HAIR))
+                    .child(caption(label, cx))
+                    .child(div().text_size(px(type_scale::LABEL)).child(content.to_owned())),
+            );
+        }
+
+        col
+    }
+
+    fn voice_model_transcript_card(&self, cx: &Context<Self>) -> Div {
+        let mut card_col = section_card(cx).child(
+            row()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("PersonaPlex model transcript"),
+                )
+                .child(
+                    control(
+                        "voice-toggle-transcript",
+                        if self.voice.show_model_transcript {
+                            "Hide"
+                        } else {
+                            "Show"
+                        },
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.voice.show_model_transcript = !v.voice.show_model_transcript;
+                        cx.notify();
+                    })),
+                ),
+        );
+        if self.voice.show_model_transcript {
+            card_col = card_col.child(
+                div()
+                    .text_size(px(type_scale::LABEL))
+                    .text_color(cx.theme().secondary_foreground)
+                    .child(self.voice_text.clone()),
+            );
+        }
+        card_col
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VoicePhase, VoiceState, meter_percent};
+
+    #[core::prelude::v1::test]
+    fn voice_state_lifecycle_resets_cleanly() {
+        let mut state = VoiceState::default();
+        assert_eq!(state.phase, VoicePhase::Idle);
+        assert!(state.show_config);
+
+        state.on_start();
+        assert_eq!(state.phase, VoicePhase::Starting);
+        assert!(!state.show_config);
+        assert!(!state.playback_muted);
+
+        state.chat_working = true;
+        state.playback_muted = true;
+        state.pending_approval = Some(serde_json::json!({"id": "a1"}));
+        assert!(state.task_working());
+
+        state.on_done();
+        assert_eq!(state.phase, VoicePhase::Idle);
+        assert!(!state.task_working());
+        assert!(!state.playback_muted);
+        assert!(state.pending_approval.is_none());
+    }
+
+    #[core::prelude::v1::test]
+    fn meter_percent_clamps_to_unit_interval() {
+        assert_eq!(meter_percent(-0.2), 0.0);
+        assert_eq!(meter_percent(0.0), 0.0);
+        assert!(meter_percent(0.1) > 0.4 && meter_percent(0.1) < 0.5);
+        assert_eq!(meter_percent(1.0), 1.0);
     }
 }

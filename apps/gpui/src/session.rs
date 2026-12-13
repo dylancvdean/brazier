@@ -8,7 +8,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 const CHATS: &str = "/api/v1/conversations";
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct Options {
     pub tools: std::collections::BTreeSet<String>,
     pub memory: bool,
@@ -21,7 +21,7 @@ pub struct Options {
     pub private: bool,
 }
 impl Options {
-    fn body(&self, model: &str, history: &[Value], id: &str, parent: &str) -> Value {
+    pub(crate) fn body(&self, model: &str, history: &[Value], id: &str, parent: &str) -> Value {
         let mut body =
             json!({"model":model,"stream":true,"messages":completion(history,self.private)});
         if self.private {
@@ -86,6 +86,7 @@ pub enum Job {
     Work(crate::workspace::Action),
     UseRecording,
     Mute(bool),
+    Voice(crate::domains::voice::types::VoiceJob),
     Stop,
 }
 
@@ -108,6 +109,7 @@ pub enum Event {
         tokio::sync::oneshot::Sender<bool>,
     ),
     VoiceText(String),
+    Voice(crate::domains::voice::types::VoiceEvent),
     Transcript(String, TranscriptTarget),
     Preview(String, std::sync::Arc<gpui_kit::Image>),
     Panel(crate::workspace::Page, Value, String),
@@ -760,6 +762,7 @@ async fn execute(
         | Job::Send { .. }
         | Job::UseRecording
         | Job::Mute(_)
+        | Job::Voice(_)
         | Job::Stop
         | Job::Connect(_) => return Ok(()),
         Job::Refresh => {}
@@ -879,7 +882,7 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             next = jobs.recv().await;
             continue;
         }
-        if matches!(job, Job::UseRecording | Job::Mute(_)) {
+        if matches!(job, Job::UseRecording | Job::Mute(_) | Job::Voice(_)) {
             next = jobs.recv().await;
             continue;
         }
