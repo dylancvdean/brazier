@@ -110,6 +110,7 @@ struct Desktop {
     editor: configure::Editor,
     build: configure::Build,
     fields: Fields,
+    computer: domains::computer::Controls,
     confirm_delete: bool,
     options: session::Options,
     decision: Option<tokio::sync::oneshot::Sender<bool>>,
@@ -339,6 +340,7 @@ impl Desktop {
             editor: Default::default(),
             build: configure::Build::new(window, cx),
             fields: Fields::new(window, cx),
+            computer: domains::computer::Controls::new(window, cx),
             chat_revision: 0,
             queued_in_flight: Default::default(),
             queue_client: None,
@@ -805,6 +807,7 @@ impl Desktop {
                 }
             }
             Event::Host(host, profile, warning) => {
+                self.computer.reset_permissions();
                 for (_, (_, task)) in self.queued_in_flight.drain() {
                     task.abort();
                 }
