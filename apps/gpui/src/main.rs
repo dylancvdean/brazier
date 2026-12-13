@@ -1375,13 +1375,21 @@ impl Desktop {
     }
 
     fn can_interrupt_chat(&self, cx: &App) -> bool {
-        self.streaming_here()
-            && !self.busy
-            && self.interrupt_draft.is_none()
-            && self.after_discard.is_none()
-            && !self.model.is_empty()
-            && self.stream_ready
-            && (!self.draft.read(cx).value().trim().is_empty() || self.options.has_attachments())
+        if !self.streaming_here()
+            || self.busy
+            || self.interrupt_draft.is_some()
+            || self.after_discard.is_some()
+            || self.model.is_empty()
+            || !self.stream_ready
+        {
+            return false;
+        }
+        let value = self.draft.read(cx).value();
+        let prompt = value.trim();
+        (!prompt.is_empty() || self.options.has_attachments())
+            && !chat_extras::SLASH_COMMANDS
+                .iter()
+                .any(|command| prompt.eq_ignore_ascii_case(command.name))
     }
 
     fn interrupt_and_send(&mut self, cx: &mut Context<Self>) {

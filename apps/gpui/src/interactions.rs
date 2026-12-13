@@ -1016,6 +1016,29 @@ async fn chat_starter_fills_the_draft_and_interrupt_waits_for_the_saved_thread(
 }
 
 #[gpui_kit::test]
+async fn chat_slash_command_does_not_interrupt_a_stream(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.model = "model".into();
+            v.chat = "chat".into();
+            v.streaming_chat = v.chat.clone();
+            v.streaming_revision = v.chat_revision;
+            v.receive(Event::Ready, w, cx);
+            v.draft.read(cx).focus_handle(cx).focus(w, cx);
+        });
+        w.input("/model", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("interrupt-chat").is_none());
+        w.press("enter", cx);
+        assert_eq!(view.read(cx).picker, Some(Picker::Models));
+        assert!(view.read(cx).streaming);
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn agent_model_settings_open_the_session_model_profile(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
