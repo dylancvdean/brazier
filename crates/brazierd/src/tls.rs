@@ -136,7 +136,8 @@ pub(crate) fn rotate(data_dir: &Path) -> anyhow::Result<()> {
         tempfile::Builder::new().make_in(&directory, crate::service::open_new_private)?;
     serde_json::to_writer(file.as_file_mut(), &identity)?;
     file.as_file().sync_all()?;
-    file.persist(directory.join(ROTATED_IDENTITY_FILE))?;
+    file.into_temp_path()
+        .persist(directory.join(ROTATED_IDENTITY_FILE))?;
     Ok(())
 }
 
