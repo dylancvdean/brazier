@@ -23,7 +23,7 @@ base64 = "0.22"
 mime_guess = "2"
 anyhow.workspace = true
 gpui-kit = "0.13"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

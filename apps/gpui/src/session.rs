@@ -811,10 +811,36 @@ pub(crate) async fn user_content(
         let (mime, extension) = crate::domains::chat::clipboard_image_type(image.format())
             .context("Unsupported clipboard image")?;
         let name = format!("Clipboard image.{extension}");
-        parts.push(attachment_part(api, options.private, model, &name, mime, image.bytes()).await?);
+        let bytes = clipboard_image_bytes(image)?;
+        parts.push(attachment_part(api, options.private, model, &name, mime, &bytes).await?);
     }
     anyhow::ensure!(!parts.is_empty(), "Enter a message or attach a file");
     Ok(json!(parts))
+}
+
+fn clipboard_image_bytes(image: &gpui_kit::Image) -> Result<std::borrow::Cow<'_, [u8]>> {
+    if image.format() != gpui_kit::ImageFormat::Bmp {
+        return Ok(std::borrow::Cow::Borrowed(image.bytes()));
+    }
+    anyhow::ensure!(
+        image.bytes().len() <= 32 * 1024 * 1024,
+        "Select files up to 32 MB"
+    );
+    let mut reader = image::ImageReader::with_format(
+        std::io::Cursor::new(image.bytes()),
+        image::ImageFormat::Bmp,
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    reader.limits(limits);
+    let mut png = std::io::Cursor::new(Vec::new());
+    reader
+        .decode()
+        .context("Decode clipboard bitmap")?
+        .write_to(&mut png, image::ImageFormat::Png)
+        .context("Encode clipboard bitmap as PNG")?;
+    Ok(std::borrow::Cow::Owned(png.into_inner()))
 }
 
 async fn attachment_part(
@@ -1197,6 +1223,21 @@ mod tests {
                 .ends_with(line)
         );
         assert_eq!(recall_context(&memories, 0, budget), None);
+    }
+
+    #[test]
+    fn clipboard_bitmap_is_normalized_to_png() -> Result<()> {
+        let expected = image::RgbImage::from_pixel(1, 1, image::Rgb([0, 128, 255]));
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        expected.write_to(&mut bmp, image::ImageFormat::Bmp)?;
+        let clipboard = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp.into_inner());
+        let (mime, extension) =
+            crate::domains::chat::clipboard_image_type(clipboard.format()).unwrap();
+        assert_eq!((mime, extension), ("image/png", "png"));
+        let bytes = clipboard_image_bytes(&clipboard)?;
+        let png = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?;
+        assert_eq!(png.to_rgb8(), expected);
+        Ok(())
     }
     #[test]
     fn options_are_opt_in_and_carry_turn_context() {

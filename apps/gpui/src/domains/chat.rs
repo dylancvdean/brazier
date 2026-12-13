@@ -13,6 +13,7 @@ pub(crate) fn clipboard_image_type(format: ImageFormat) -> Option<(&'static str,
         ImageFormat::Jpeg => ("image/jpeg", "jpg"),
         ImageFormat::Webp => ("image/webp", "webp"),
         ImageFormat::Gif => ("image/gif", "gif"),
+        ImageFormat::Bmp => ("image/png", "png"),
         _ => return None,
     })
 }
@@ -721,7 +722,7 @@ impl Desktop {
         if handled && self.can_attach() {
             self.attach_paths(paths, cx);
             if skipped {
-                self.status = "Choose a PNG, JPEG, WebP or GIF image up to 32 MB.".into();
+                self.status = "Choose a PNG, JPEG, WebP, GIF or BMP image up to 32 MB.".into();
             }
             cx.notify();
         }
@@ -936,10 +937,10 @@ impl Desktop {
                                 .child(Input::new(&self.recall_chars)),
                         )
                         .child(
-                            control("save-recall-budget", "Save budget", false, cx)
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                let value = view.recall_chars.read(cx).value();
-                                match value.trim().parse::<u32>() {
+                            control("save-recall-budget", "Save budget", false, cx).on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    let value = view.recall_chars.read(cx).value();
+                                    match value.trim().parse::<u32>() {
                                     Ok(chars) if chars <= 40_000 => {
                                         view.start(Job::Work(A::MemoryPreference(
                                             serde_json::json!({"recall_chars":chars}),
@@ -951,8 +952,9 @@ impl Desktop {
                                                 .into()
                                     }
                                 }
-                                cx.notify();
-                            })),
+                                    cx.notify();
+                                }),
+                            ),
                         ),
                 )
                 .child(dreaming);
