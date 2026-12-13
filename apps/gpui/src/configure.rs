@@ -67,7 +67,7 @@ fn convert(input: &str, ty: Kind) -> Result<Value> {
 #[derive(Default)]
 pub struct Editor {
     fields: Vec<Field>,
-    original: Value,
+    pub(crate) original: Value,
 }
 impl Editor {
     pub fn open(id: &str, profile: &Value, window: &mut Window, cx: &mut Context<Desktop>) -> Self {
@@ -99,7 +99,7 @@ impl Editor {
         }
         Self { fields, original }
     }
-    fn collect(&self, cx: &App) -> Result<Value> {
+    pub(crate) fn collect(&self, cx: &App) -> Result<Value> {
         let mut value = self.original.clone();
         for (key, ty, input) in &self.fields {
             let raw = input.read(cx).value().to_string();
@@ -235,7 +235,14 @@ impl Desktop {
  cx.notify()
  }
  }))));
-        for (fi, (key, ty, input)) in editor.fields.iter().enumerate() {
+        body.children(editor.rows(208., self.busy, cx))
+    }
+}
+
+impl Editor {
+    pub(crate) fn rows(&self, label_width: f32, disabled: bool, cx: &Context<Desktop>) -> Vec<Div> {
+        let mut rows = Vec::new();
+        for (fi, (key, ty, input)) in self.fields.iter().enumerate() {
             let label = key.replace('_', " ");
             let field_widget: Div = if matches!(ty, Flag) {
                 let current = input.read(cx).value().trim().to_owned();
@@ -247,28 +254,33 @@ impl Desktop {
                 {
                     let target = input.clone();
                     btns = btns.child(
-                        control(("flag", fi * 3 + oi), opt_label, current == opt_val, cx).on_click(
-                            cx.listener(move |_, _, window, cx| {
+                        control(("flag", fi * 3 + oi), opt_label, current == opt_val, cx)
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |_, _, window, cx| {
                                 target.update(cx, |s, cx| s.set_value(opt_val, window, cx));
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     );
                 }
                 btns
             } else {
-                div().flex_1().child(crate::ember::field(input, cx))
+                div()
+                    .flex_1()
+                    .child(crate::ember::field(input, cx).disabled(disabled))
             };
-            body = body.child(
+            rows.push(
                 row()
                     .gap_2()
                     .flex_shrink_0()
-                    .child(div().w(px(208.)).child(label))
+                    .child(div().w(px(label_width)).child(label))
                     .child(field_widget),
             );
         }
-        body
+        rows
     }
+}
+
+impl Desktop {
     pub fn build_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         body = body
             .child(task("back", "Runtimes", Command::Visit(Page::Runtimes), cx))
