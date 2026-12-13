@@ -400,7 +400,7 @@ impl Desktop {
             let mut file = tempfile::NamedTempFile::new_in(dir)?;
             serde_json::to_writer(
                 &mut file,
-                &serde_json::json!({"model":self.model,"tools":self.options.tools}),
+                &serde_json::json!({"model":self.model,"tools":self.options.tools,"computer_model":self.computer.model}),
             )?;
             file.persist(&path)?;
             Ok(())
@@ -1085,6 +1085,7 @@ impl Desktop {
                         .and_then(|f| serde_json::from_reader(f).ok())
                         .unwrap_or_default();
                     self.model = text(&prefs["model"]);
+                    self.computer.model = text(&prefs["computer_model"]);
                     self.options.tools =
                         serde_json::from_value(prefs["tools"].clone()).unwrap_or_default();
                 }
