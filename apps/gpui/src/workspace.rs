@@ -9,6 +9,7 @@ use crate::{
     session::{Event, text},
 };
 use anyhow::{Context, Result, ensure};
+use brazier_protocol::computer_types::ComputerPermissionMode;
 use futures::channel::mpsc::UnboundedSender;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -157,14 +158,19 @@ pub enum Action {
     Unload,
     Memory(String),
     Pin(String, bool),
-    StartBrowser(String, String),
-    Desktop(String, String),
+    StartBrowser(String, String, ComputerPermissionMode),
+    Desktop(String, String, browser::Adapter, ComputerPermissionMode),
+    SetComputerPermission(String, ComputerPermissionMode, Option<Value>),
+    SetupInputGuard,
     Permissions,
+    RevokeDesktop,
     BrowserTask(String, String),
-    Suggest(String),
+    Suggest(String, browser::Adapter),
+    RefreshPreview(String, Option<Value>),
     Submit(String, Value),
     Review(String, Value, bool),
     StopComputer(String),
+    DeleteComputer(String),
     Rename(String, String),
     Remove(String),
     Export(String),

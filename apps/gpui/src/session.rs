@@ -1117,7 +1117,11 @@ mod tests {
         if !cfg!(windows) && std::env::var_os("BRAZIER_CHROMIUM_PATH").is_some() {
             crate::workspace::execute(
                 &api,
-                Action::StartBrowser("Read a page".into(), "test-vision".into()),
+                Action::StartBrowser(
+                    "Read a page".into(),
+                    "test-vision".into(),
+                    Default::default(),
+                ),
                 &tx,
                 &mut jobs,
             )
@@ -1130,6 +1134,34 @@ mod tests {
             assert_eq!(session["permission_mode"], "ask");
             assert_eq!(session["target"], "browser");
             let id = text(&session["id"]);
+            use brazier_protocol::computer_types::ComputerPermissionMode as Mode;
+            for (mode, proposal) in [
+                (
+                    Mode::SkipPermissions,
+                    Some(json!({"type":"left_click","x":10,"y":10})),
+                ),
+                (Mode::Ask, None),
+            ] {
+                let (changes, mut feedback) = futures::channel::mpsc::unbounded();
+                crate::workspace::execute(
+                    &api,
+                    Action::SetComputerPermission(id.clone(), mode, proposal.clone()),
+                    &changes,
+                    &mut jobs,
+                )
+                .await?;
+                let Event::Panel(Page::Steps(updated_id), data, _) = feedback.try_recv()? else {
+                    panic!("Expected updated browser session");
+                };
+                assert_eq!(updated_id, id);
+                assert_eq!(data["proposal"], proposal.unwrap_or(Value::Null));
+                let session =
+                    checked(api.request(Method::GET, &format!("/api/v1/computer/sessions/{id}")))
+                        .await?
+                        .json::<Value>()
+                        .await?;
+                assert_eq!(session["permission_mode"], mode.as_str());
+            }
             let preview = checked(api.request(
                 Method::POST,
                 &format!("/api/v1/computer/sessions/{id}/preview"),
