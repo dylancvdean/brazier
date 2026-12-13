@@ -7,6 +7,79 @@ use tokio::{
 };
 
 #[tokio::test]
+async fn damaged_service_reports_degraded_startup_and_accepts_local_repair() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let tls = directory.path().join("tls");
+    std::fs::create_dir(&tls)?;
+    std::fs::write(tls.join("daemon-key-v3.der"), b"damaged")?;
+    let ready_path = brazierd::service::ready_path(directory.path());
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_brazierd"))
+        .args([
+            "--service",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--data-dir",
+        ])
+        .arg(directory.path())
+        .env_remove("BRAZIER_API_KEY")
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stderr = BufReader::new(daemon.stderr.take().unwrap()).lines();
+    timeout(Duration::from_secs(30), async {
+        while let Some(line) = stderr.next_line().await? {
+            if line.starts_with("BRAZIER_READY ") {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("daemon exited before announcing readiness")
+    })
+    .await??;
+    let ready: serde_json::Value = serde_json::from_slice(&std::fs::read(&ready_path)?)?;
+    assert_eq!(ready["identity_damaged"], true);
+    let address = ready["address"].as_str().unwrap();
+    assert!(address.starts_with("http://127.0.0.1:"));
+    let proof: String =
+        serde_json::from_slice(&std::fs::read(ready_path.with_extension("repair"))?)?;
+    let key = std::fs::read_to_string(brazierd::service::api_key_path(directory.path()))?;
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let status = || async {
+        client
+            .get(format!("{address}/api/v1/daemon/remote-access"))
+            .bearer_auth(&key)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await
+    };
+    let request_repair = || {
+        client
+            .post(format!("{address}/api/v1/daemon/re-pair"))
+            .bearer_auth(&key)
+    };
+    let before = status().await?;
+    assert_eq!(before["identity_damaged"], true);
+    assert_eq!(before["listening"], false);
+    assert_eq!(
+        request_repair().send().await?.status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request_repair()
+            .header("x-brazier-local-control", proof)
+            .send()
+            .await?
+            .status(),
+        reqwest::StatusCode::NO_CONTENT
+    );
+    assert_eq!(status().await?["identity_damaged"], false);
+    Ok(())
+}
+
+#[tokio::test]
 async fn closing_the_desktop_pipe_exits_the_daemon_gracefully() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_brazierd"))

@@ -303,12 +303,19 @@ async fn serve(
     let interrupted_downloads = db.interrupt_running_download_jobs().await?;
     db.interrupt_running_agent_sessions().await?;
     let api_keys = resolve_api_keys(&args, &data_dir)?;
+    let port = args.port.unwrap_or(if args.service {
+        brazierd::service::DEFAULT_SERVICE_PORT
+    } else {
+        0
+    });
+    let (listen_address, certificate) = listener_identity(&args, port, &data_dir)?;
+    let identity_damaged = !args.host.is_loopback() && certificate.is_none();
     let desktop_api_key =
         (args.desktop && !args.no_auth).then(|| format!("brazier_{}", Uuid::new_v4().simple()));
     // Local-control routes also require a loopback peer, so a LAN listener can
     // still hand this proof to the desktop that spawned it.
-    let local_control_key =
-        (!args.service).then(|| format!("brazier_local_{}", Uuid::new_v4().simple()));
+    let local_control_key = (!args.service || identity_damaged)
+        .then(|| format!("brazier_local_{}", Uuid::new_v4().simple()));
     let http = reqwest::Client::builder()
         .user_agent(format!("brazier/{}", env!("CARGO_PKG_VERSION")))
         .build()?;
@@ -380,12 +387,6 @@ async fn serve(
     brazierd::api::spawn_recommendation_setup_advancer(state.clone());
     let automations_scheduler = brazierd::automations::spawn_scheduler(state.clone());
 
-    let port = args.port.unwrap_or(if args.service {
-        brazierd::service::DEFAULT_SERVICE_PORT
-    } else {
-        0
-    });
-    let (listen_address, certificate) = listener_identity(&args, port, &data_dir)?;
     let listener = tokio::net::TcpListener::bind(listen_address)
         .await
         .context("bind daemon listener")?;
@@ -424,12 +425,22 @@ async fn serve(
         let ready_path = args
             .ready_file
             .unwrap_or_else(|| brazierd::service::ready_path(&data_dir));
-        brazierd::service::write_ready_descriptor(&ready_path, &address_url)?;
+        if identity_damaged {
+            brazierd::service::publish_repair_endpoint(
+                &ready_path,
+                &address_url,
+                local_control_key
+                    .as_deref()
+                    .expect("proof for local repair"),
+            )?;
+        } else {
+            brazierd::service::write_ready_descriptor(&ready_path, &address_url)?;
+        }
         tracing::info!(ready_file = %ready_path.display(), "wrote service readiness descriptor");
     }
     let app = api::router_with_origins(state.clone(), allowed_origins);
     let mut tls_certificate_sha256 = tls_certificate_sha256;
-    if args.desktop && !args.no_auth {
+    if (args.desktop || identity_damaged) && !args.no_auth {
         // Pairing opens HTTPS for other devices on demand, whichever app
         // launched this daemon, so neither app has to restart it.
         let primary = tls_certificate_sha256
@@ -440,11 +451,13 @@ async fn serve(
                 data_dir.clone(),
                 app.clone(),
                 primary,
-                Some(data_lock.publisher(
-                    &desktop_address,
-                    desktop_api_key.as_deref(),
-                    local_control_key.as_deref(),
-                )),
+                args.desktop.then(|| {
+                    data_lock.publisher(
+                        &desktop_address,
+                        desktop_api_key.as_deref(),
+                        local_control_key.as_deref(),
+                    )
+                }),
             ));
         controller.restore(&state.db).await;
         tls_certificate_sha256 = controller.certificate().await;
@@ -465,7 +478,8 @@ async fn serve(
             "BRAZIER_READY {}",
             serde_json::to_string(&serde_json::json!({
                 "address": address_url,
-                "tls_certificate_sha256": tls_certificate_sha256
+                "tls_certificate_sha256": tls_certificate_sha256,
+                "identity_damaged": identity_damaged
             }))?
         );
     } else {
@@ -477,7 +491,8 @@ async fn serve(
                 "pid": std::process::id(),
                 "api_key": if args.desktop { desktop_api_key.as_ref() } else { api_keys.first() },
                 "local_control_key": local_control_key,
-                "tls_certificate_sha256": tls_certificate_sha256
+                "tls_certificate_sha256": tls_certificate_sha256,
+                "identity_damaged": identity_damaged
             }))?
         );
     }
@@ -520,10 +535,7 @@ fn listener_identity(
             } else {
                 IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
             };
-            Ok((
-                SocketAddr::new(loopback, if args.desktop { 0 } else { port }),
-                None,
-            ))
+            Ok((SocketAddr::new(loopback, 0), None))
         }
         Err(error) => Err(error),
     }

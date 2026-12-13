@@ -266,6 +266,8 @@ const READY_FILE: &str = "service/ready.json";
 #[derive(Debug, Serialize)]
 pub struct ReadyDescriptor<'a> {
     pub address: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub identity_damaged: bool,
     pub pid: u32,
     pub product: &'static str,
     pub version: &'static str,
@@ -286,6 +288,7 @@ impl<'a> ReadyDescriptor<'a> {
     pub fn new(address: &'a str) -> Self {
         Self {
             address,
+            identity_damaged: false,
             pid: std::process::id(),
             product: "brazier",
             version: env!("CARGO_PKG_VERSION"),
@@ -405,6 +408,13 @@ fn ensure_private(path: &Path) -> anyhow::Result<()> {
 /// no bearer credential, but remains owner-only operational metadata.
 pub fn write_ready_descriptor(path: &Path, address: &str) -> anyhow::Result<()> {
     publish_private_json(path, &ReadyDescriptor::new(address))
+}
+
+pub fn publish_repair_endpoint(path: &Path, address: &str, proof: &str) -> anyhow::Result<()> {
+    publish_private_json(&path.with_extension("repair"), &proof)?;
+    let mut descriptor = ReadyDescriptor::new(address);
+    descriptor.identity_damaged = true;
+    publish_private_json(path, &descriptor)
 }
 
 pub(crate) fn publish_private_json(path: &Path, descriptor: &impl Serialize) -> anyhow::Result<()> {
