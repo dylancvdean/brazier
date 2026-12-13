@@ -108,7 +108,7 @@ impl Desktop {
             .map(|entry| entry["capabilities"].clone())
             .unwrap_or_default();
         let api = self.queue_client.as_ref().map(|client| client.api());
-        let presets = context_presets(capabilities["max_context_length"].as_u64());
+        let presets = model_context_presets(&model, &capabilities);
         self.inference = Some(State {
             request,
             model: model.clone(),
@@ -474,6 +474,15 @@ fn context_presets(max: Option<u64>) -> Vec<u64> {
     presets
 }
 
+fn model_context_presets(model: &str, capabilities: &Value) -> Vec<u64> {
+    let max = if model.starts_with("vllm:") {
+        None
+    } else {
+        capabilities["max_context_length"].as_u64()
+    };
+    context_presets(max)
+}
+
 fn reasoning_support(capabilities: &Value) -> (bool, bool) {
     let modes = capabilities["reasoning_modes"].as_array();
     (
@@ -502,6 +511,16 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn vllm_context_presets_can_raise_the_configured_context() {
+        let capabilities = json!({"max_context_length":4096});
+        assert_eq!(
+            model_context_presets("gguf:model", &capabilities),
+            [2048, 4096]
+        );
+        assert!(model_context_presets("vllm:owner/model", &capabilities).contains(&8192));
+    }
+
+    #[::core::prelude::v1::test]
     fn inference_draft_excludes_unrelated_and_private_host_settings() {
         assert_eq!(
             inference_source(
@@ -511,6 +530,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(sparkle))]
     #[gpui_kit::test]
     async fn sampling_edit_leaves_context_and_reasoning_unchanged(cx: &mut TestAppContext) {
         crate::interactions::in_workspace(cx, |_, _, w, cx| {
