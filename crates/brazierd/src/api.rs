@@ -1102,10 +1102,11 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
             return StatusCode::NOT_FOUND.into_response();
         }
     }
-    let permit = context
-        .client_id
-        .as_deref()
-        .map(|id| state.client_requests.register(id));
+    let permit = context.client_id.as_deref().and_then(|id| {
+        let is_self_revocation = request.method() == axum::http::Method::DELETE
+            && request.uri().path().strip_prefix("/api/v1/auth/clients/") == Some(id);
+        (!is_self_revocation).then(|| state.client_requests.register(id))
+    });
     if let Some(id) = context.client_id.as_deref()
         && !state.db.api_client_is_active(id).await.unwrap_or(false)
     {
@@ -15643,6 +15644,37 @@ mod tests {
         ));
         assert!(voice_owner_is_active(&state.db, "owner").await);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_device_can_receive_success_when_revoking_its_own_key() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+        let invite = state
+            .db
+            .create_pairing_request("Tablet", &[crate::client_auth::ClientScope::Management], 60)
+            .await
+            .unwrap();
+        let device = state
+            .db
+            .claim_pairing_request(&invite.request.id, &invite.code)
+            .await
+            .unwrap();
+        let app = router(state);
+        let path = format!("/api/v1/auth/clients/{}", device.client.id);
+        let (status, _) =
+            request_with_api_key(&app, "DELETE", &path, Value::Null, &device.api_key).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = request_with_api_key(
+            &app,
+            "GET",
+            "/api/v1/daemon/info",
+            Value::Null,
+            &device.api_key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
