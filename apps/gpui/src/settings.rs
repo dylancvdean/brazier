@@ -141,7 +141,7 @@ impl Form {
         if let Some(record) = self.record {
             return record.command(&self.original, self.patch(record.fields(), cx)?);
         }
-        let mut patch = self.patch(schema::fields(section), cx)?;
+        let patch = self.patch(schema::fields(section), cx)?;
         if let Some(existing) = &self.editing {
             return integrations::integration(section, existing, self.original.clone(), patch);
         }
@@ -149,15 +149,7 @@ impl Form {
             return Ok(None);
         }
         if section == Automations {
-            if patch["enabled"] == true {
-                patch["onboarding_completed"] = json!(true);
-            }
-            let empty = |k: &str| patch.get(k).unwrap_or(&self.original[k]).is_null();
-            ensure!(
-                empty("window_start_hour") == empty("window_end_hour"),
-                "Set both hours or leave both blank."
-            );
-            return Ok(Some(Change::Settings(section, Value::Null, patch)));
+            return automations::settings_change(&self.original, patch).map(Some);
         }
         Ok(Some(Change::Settings(
             section,
@@ -168,6 +160,7 @@ impl Form {
 
     pub fn dirty(&self, section: Section, cx: &App) -> bool {
         self.issued_key.is_some()
+            || (section == Server && self.server_dirty(cx))
             || (self.has_editor(section) && !matches!(self.command(section, cx), Ok(None)))
     }
 
@@ -618,6 +611,31 @@ impl Desktop {
             body = body.child(card.child(self.settings_fields(fields, cx)));
         }
         match section {
+            Engine => body.child(
+                section_card(cx)
+                    .child(heading("Model folders and served models"))
+                    .child(caption(
+                        "Manage shared model folders and vLLM launch options on this host.",
+                        cx,
+                    ))
+                    .child(
+                        row()
+                            .gap(px(ember::space::SM))
+                            .flex_wrap()
+                            .child(task(
+                                "engine-library",
+                                "External Model Folders",
+                                Command::Visit(Page::Models),
+                                cx,
+                            ))
+                            .child(task(
+                                "engine-vllm",
+                                "vLLM Served Models",
+                                Command::Visit(Page::Runtimes),
+                                cx,
+                            )),
+                    ),
+            ),
             Chat => body.child(
                 row()
                     .flex_wrap()
@@ -636,6 +654,10 @@ impl Desktop {
                         cx,
                     )),
             ),
+            Agent => body.child(caption(
+                "These defaults apply on this host. Open an Agent task to change that session’s tools or permissions.",
+                cx,
+            )),
             Computer => body.child(task(
                 "computer",
                 "Permissions and sessions",

@@ -54,14 +54,14 @@ register_domains! {
         actions: [Action::Profile(..), Action::Build(_), Action::CancelBuild(_), Action::Bundle(_),
             Action::Recommended(..), Action::FindKnowledge(_), Action::InstallArchive(..),
             Action::Search(..), Action::Download(..), Action::Transfer(..), Action::Load(_),
-            Action::Unload, Action::Runtime(..), Action::Install(_),
+            Action::Unload, Action::Runtime(..), Action::Install(_), Action::ModelManage(_),
             #[cfg(voice_enabled)] Action::Snapshot(..)]
     },
     platform => {
         pages: [Page::Host, Page::Devices, Page::Users, Page::Updates, Page::Preferences(_),
             Page::Customization, Page::Modes, Page::Support],
         actions: [Action::Configure(_), Action::CheckInvite(_), Action::Claim(..),
-            Action::Reconnect(_), Action::Forget(_), Action::SetModes(_), Action::SupportBundle,
+            Action::Reconnect(_), Action::Forget(_), Action::SetModes(_), Action::SupportBundle(_),
             Action::Access(_), Action::Invite(_), Action::Revoke(..), Action::EditUser(..),
             Action::IssueKey(_), Action::AddUser(_), Action::RenameHost(_)]
     },
@@ -69,20 +69,22 @@ register_domains! {
         pages: [Page::Agents, Page::Agent(_), Page::Zots],
         actions: [Action::Decide(..), Action::CompactAgent(_), Action::DeleteAgent(_),
             Action::Resume(..), Action::NewZot(..), Action::CreateAgent(..), Action::Run(..),
-            Action::CancelRun(..), Action::Worktree(..)]
+            Action::CancelRun(..), Action::ApplyAgentWorktree(_), Action::AgentPermission(..)]
     },
     generate => {
         pages: [Page::Generate],
-        actions: [Action::Generate(..), Action::Preview(_), Action::Save(_)]
+        actions: [Action::Generate(..), Action::Preview(_), Action::PlayVideo(_), Action::Save(_)]
     },
     voice => {
         pages: [Page::Voice],
-        actions: [Action::Live(..), Action::Dictate(_), Action::Transcribe(_)]
+        actions: [Action::Voice(_), Action::Dictate(_), Action::Transcribe(_)]
     },
     computer => {
         pages: [Page::Computer, Page::Control, Page::Steps(_)],
-        actions: [Action::Permissions, Action::Desktop(..), Action::StartBrowser(..),
-            Action::BrowserTask(..), Action::Suggest(_), Action::Submit(..),
-            Action::Review(..), Action::StopComputer(_)]
+        actions: [Action::Permissions, Action::RevokeDesktop, Action::Desktop(..),
+            Action::StartBrowser(..), Action::SetComputerPermission(..),
+            Action::BrowserTask(..), Action::Suggest(..),
+            Action::RefreshPreview(..), Action::Submit(..), Action::Review(..),
+            Action::StopComputer(_), Action::DeleteComputer(_), Action::SetupInputGuard]
     },
 }

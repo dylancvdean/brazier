@@ -1,14 +1,15 @@
 pub(crate) mod browser;
 pub(crate) mod control;
 pub mod preferences;
-use crate::settings::Section;
 pub(crate) mod video;
 use crate::session::{Job, TranscriptTarget};
+use crate::settings::Section;
 use crate::{
     daemon::{Daemon, checked},
     session::{Event, text},
 };
 use anyhow::{Context, Result, ensure};
+use brazier_protocol::computer_types::ComputerPermissionMode;
 use futures::channel::mpsc::UnboundedSender;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -90,7 +91,8 @@ impl Page {
 pub struct AgentSettings {
     pub powerful: bool,
     pub permission_mode: &'static str,
-    pub worktree: bool,
+    pub worktree: Option<bool>,
+    pub enabled_tools: Option<Vec<String>>,
 }
 
 impl Default for AgentSettings {
@@ -98,7 +100,8 @@ impl Default for AgentSettings {
         Self {
             powerful: false,
             permission_mode: "ask",
-            worktree: false,
+            worktree: None,
+            enabled_tools: None,
         }
     }
 }
@@ -107,8 +110,9 @@ impl Default for AgentSettings {
 pub enum Action {
     Visit(Page),
     Configure(preferences::Change),
+    ModelManage(crate::domains::models::requests::Edit),
     SetModes(Value),
-    SupportBundle,
+    SupportBundle(Option<std::path::PathBuf>),
     Recommended(&'static str, Value),
     #[cfg(voice_enabled)]
     Snapshot(String, String),
@@ -116,7 +120,7 @@ pub enum Action {
     Build(Value),
     CancelBuild(String),
     Profile(String, Value, Value),
-    Live(String, String, String),
+    Voice(crate::domains::voice::types::VoiceAction),
     CheckInvite(String),
     Claim(Value, bool),
     Reconnect(String),
@@ -134,7 +138,8 @@ pub enum Action {
     Dictate(TranscriptTarget),
     Transcribe(std::path::PathBuf),
     CreateAgent(String, String, String, AgentSettings),
-    Worktree(String, bool),
+    ApplyAgentWorktree(String),
+    AgentPermission(String, &'static str),
     EditMemory(String, String),
     DeleteMemory(String),
     FindMemory(String),
@@ -143,10 +148,11 @@ pub enum Action {
     CompactAgent(String),
     DeleteAgent(String),
     Resume(String, String),
-    NewZot(String, String),
+    NewZot(Value),
     Run(String, String),
     CancelRun(String, String),
-    Generate(String, String, Value, Option<std::path::PathBuf>),
+    Generate(String, String, Value, crate::domains::generate::References),
+    PlayVideo(Value),
     Preview(Value),
     Save(Value),
     Download(String, String),
@@ -157,14 +163,19 @@ pub enum Action {
     Unload,
     Memory(String),
     Pin(String, bool),
-    StartBrowser(String, String),
-    Desktop(String, String),
+    StartBrowser(String, String, ComputerPermissionMode),
+    Desktop(String, String, browser::Adapter, ComputerPermissionMode),
+    SetComputerPermission(String, ComputerPermissionMode, Option<Value>),
+    SetupInputGuard,
     Permissions,
+    RevokeDesktop,
     BrowserTask(String, String),
-    Suggest(String),
+    Suggest(String, browser::Adapter),
+    RefreshPreview(String, Option<Value>),
     Submit(String, Value),
     Review(String, Value, bool),
     StopComputer(String),
+    DeleteComputer(String),
     Rename(String, String),
     Remove(String),
     Export(String),

@@ -1,7 +1,8 @@
+mod active_requests;
 mod agent_harness;
 pub mod api;
 pub mod automations;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod desktop_connections;
 pub mod fair_queue;
 pub mod local_daemon;
@@ -68,8 +69,10 @@ pub struct AppState {
     pub computer_broker: Arc<computer_exec::ComputerBroker>,
     /// Whose requests the GPU is serving, and who is waiting for a turn.
     pub gpu_queue: Arc<fair_queue::FairQueue>,
+    pub video_requests: Arc<api::VideoRequests>,
     /// Background scheduler and cancellation registry for Zot, scheduled tasks, and dreaming.
     pub automations: Arc<automations::AutomationsRuntime>,
+    pub client_requests: Arc<active_requests::ClientRequests>,
 }
 
 impl AppState {

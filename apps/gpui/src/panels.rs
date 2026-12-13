@@ -31,6 +31,7 @@ pub struct Fields {
     pub deleting_memory: Option<String>,
     pub(crate) persona: Entity<InputState>,
     pub(crate) speaker: Entity<InputState>,
+    pub(crate) voice_workspace: Entity<InputState>,
     pub(crate) knowledge: Entity<InputState>,
     pub(crate) folder: Entity<InputState>,
     pub(crate) zot: Entity<InputState>,
@@ -38,9 +39,6 @@ pub struct Fields {
     pub(crate) browser: Entity<InputState>,
     pub(super) agent: Entity<InputState>,
     pub(super) generate: Entity<TextareaState>,
-    pub(crate) media_params: Vec<(&'static str, Entity<InputState>)>,
-    pub(crate) reference: Option<std::path::PathBuf>,
-    pub(crate) video: bool,
     pub(crate) memory_search: Entity<InputState>,
     pub(crate) search: Entity<InputState>,
     pub memory: Entity<InputState>,
@@ -62,6 +60,20 @@ impl Fields {
         let agent = cx.new(|cx| InputState::new(window, cx).placeholder("Describe a task…"));
         cx.subscribe(&agent, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
+        let folder = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional workspace folder on the selected host")
+        });
+        cx.subscribe(&folder, |view, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.fields.agent_settings.worktree = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        let zot = cx.new(|cx| InputState::new(window, cx).placeholder("New Zot name"));
+        cx.subscribe(&zot, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         let mut field =
             |label: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(label));
         Self {
@@ -70,36 +82,12 @@ impl Fields {
             deleting_memory: None,
             persona: field("Optional persona or instructions"),
             speaker: field("Optional voice prompt path on host"),
-            folder: field("Optional workspace folder on the selected host"),
-            zot: field("New Zot name"),
+            voice_workspace: field("Optional agent workspace folder on host"),
+            folder,
+            zot,
             desktop: field("Task for this computer"),
             browser: field("What should the browser do?"),
             agent,
-            media_params: [
-                "negative_prompt",
-                "width",
-                "height",
-                "steps",
-                "seed",
-                "cfg_scale",
-                "guidance",
-                "video_frames",
-                "fps",
-            ]
-            .into_iter()
-            .map(|name| {
-                (
-                    name,
-                    field(match name {
-                        "negative_prompt" => "Negative prompt (optional)",
-                        "seed" => "Random",
-                        _ => "Model default",
-                    }),
-                )
-            })
-            .collect(),
-            video: false,
-            reference: None,
             memory_search: field("Search memories"),
             generate,
             search: field("Search Hugging Face for GGUF models"),
@@ -178,9 +166,11 @@ pub(crate) fn form(
 
 impl Desktop {
     pub fn workspace_history(&self, cx: &Context<Self>) -> Stateful<Div> {
+        if self.page == Page::Generate {
+            return self.generation_history(cx);
+        }
         let (title, items) = match &self.page {
             Page::Agents | Page::Agent(_) => ("Agent Sessions", self.agent_sessions.as_slice()),
-            Page::Generate => ("Generation History", entries(&self.panel["data"])),
             Page::Zots => ("Zots", entries(&self.panel["agents"])),
             _ => ("Computer Sessions", entries(&self.panel["sessions"])),
         };
@@ -214,14 +204,12 @@ impl Desktop {
         for (i, item) in items.iter().enumerate() {
             let id = text(&item["id"]);
             let label = match self.page {
-                Page::Generate => text(&item["metadata"]["prompt"]),
                 Page::Zots => text(&item["name"]),
                 _ => text(&item["title"]),
             };
             let action = match self.page {
                 Page::Agents | Page::Agent(_) => A::Visit(Page::Agent(id.clone())),
                 Page::Computer => A::Visit(Page::Steps(id.clone())),
-                Page::Generate => A::Preview(item["blob"].clone()),
                 _ => {
                     list = list.child(
                         row()
@@ -276,6 +264,9 @@ impl Desktop {
     pub(crate) fn workspace_scroll(&self) -> Stateful<Div> {
         column()
             .id(self.page.label())
+            .when(matches!(self.page, Page::Agents | Page::Agent(_)), |body| {
+                body.track_scroll(&self.agent_editor.scroll)
+            })
             .overflow_y_scroll()
             .flex_1()
             .min_h_0()
@@ -300,7 +291,18 @@ impl Desktop {
                 | Page::Computer
                 | Page::Voice
                 | Page::Agent(_)
+                | Page::Runtimes
+                | Page::Knowledge
+                | Page::Archives(_)
+                | Page::Discover
+                | Page::Files(_)
+                | Page::Profile(_)
                 | Page::Customization
+                | Page::Host
+                | Page::Devices
+                | Page::Users
+                | Page::Updates
+                | Page::Support
                 | Page::Preferences(
                     settings::Section::Engine
                         | settings::Section::Chat
@@ -309,6 +311,9 @@ impl Desktop {
                         | settings::Section::Generate
                         | settings::Section::Voice
                         | settings::Section::Web
+                        | settings::Section::Server
+                        | settings::Section::Mcp
+                        | settings::Section::Remote
                 )
         ) {
             column().gap_4().flex_shrink_0()

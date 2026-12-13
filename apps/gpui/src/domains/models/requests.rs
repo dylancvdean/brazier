@@ -1,38 +1,210 @@
 use crate::daemon::Daemon;
+use crate::daemon::checked;
 use crate::session::{Event, Job};
+use crate::workspace::preferences::{self, Change};
 use crate::workspace::{Action, Page};
+use crate::workspace::{PROFILES, get, post, segment};
 use anyhow::{Context, Result, ensure};
 use futures::channel::mpsc::UnboundedSender;
-use serde_json::Value;
-use tokio::sync::mpsc::UnboundedReceiver;
-use crate::workspace::{PROFILES, get, post, segment};
-use crate::daemon::checked;
 use reqwest::Method;
+use serde_json::Value;
 use serde_json::json;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+#[cfg(test)]
+mod tests;
+
+const RUNTIME: &str = "/api/v1/runtime/settings";
+
+pub(super) fn refresh_model_files(current: &Page, page: &Page, panel: &Value) -> Option<Action> {
+    match page {
+        Page::Files(repo) if current == page => Some(Action::ModelManage(Edit::HubFiles(
+            repo.clone(),
+            if panel["engine"] == "whisper.cpp" {
+                "whisper.cpp"
+            } else {
+                "llama.cpp"
+            },
+        ))),
+        _ => None,
+    }
+}
+
+fn build_platform(hardware: &Value) -> Result<String> {
+    let os = hardware["os"].as_str().unwrap_or_default();
+    let arch = match hardware["architecture"].as_str() {
+        Some("x86_64") => "x64",
+        Some("aarch64") => "arm64",
+        _ => anyhow::bail!("Unsupported host architecture for source builds."),
+    };
+    ensure!(
+        matches!(os, "linux" | "macos" | "windows"),
+        "Unsupported host OS for source builds."
+    );
+    Ok(format!("{os}-{arch}"))
+}
+
+fn validate_build_preview_target(plan: &Value, platform: &str) -> Result<()> {
+    if plan["engine"] != "vllm" {
+        return Ok(());
+    }
+    let target = plan["target"].as_str().unwrap_or_default();
+    if platform == "macos-arm64" {
+        ensure!(
+            target == "metal",
+            "vLLM on Apple Silicon uses the vLLM-Metal plugin; select the Metal target."
+        );
+    } else {
+        ensure!(
+            matches!(target, "cpu" | "cuda" | "rocm"),
+            "vLLM source builds on this host require an explicit CPU, CUDA, or ROCm target."
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) enum Edit {
+    Settings(Page, Change),
+    RemoveProjector(String, String),
+    AttachProjector(String, String),
+    DownloadProjector(String, String, String),
+    RefreshArchives(&'static str),
+    RemoveArchive(&'static str, String),
+    PackRegistry(Value, Value),
+    HubFiles(String, &'static str),
+    HubDownload(String, &'static str, Vec<String>),
+    ProbeRuntimes,
+    BuildPlan(Value),
+    ClearFinished,
+    Pirate(super::pirate::Operation, String),
+}
+
+pub(super) async fn hub_files(api: &Daemon, repo: &str, engine: &str) -> Result<Value> {
+    let (owner, name) = repo.split_once('/').context("Expected owner/repo")?;
+    let path = format!(
+        "/api/v1/huggingface/models/{}/{}/files",
+        segment(owner)?,
+        segment(name)?
+    );
+    Ok(
+        checked(api.request(Method::GET, &path).query(&[("engine", engine)]))
+            .await?
+            .json()
+            .await?,
+    )
+}
+
+async fn runtime_data(api: &Daemon, probe: bool) -> Result<Value> {
+    let route = if probe {
+        "/api/v1/engines?probe=true"
+    } else {
+        "/api/v1/engines"
+    };
+    let list = api.list("/api/v1/runtimes?include_system=true");
+    let hardware = get(api, "/api/v1/hardware");
+    let settings = get(api, RUNTIME);
+    let status = get(api, route);
+    let (list, hardware, settings, status) = tokio::join!(list, hardware, settings, status);
+    let settings = settings.ok().map(|mut s| {
+        json!({
+            "vllm_models":s["vllm_models"].take(), "vllm_model":s["vllm_model"].take(),
+            "llama_release_channel":s["llama_release_channel"].take(),
+            "sdcpp_release_channel":s["sdcpp_release_channel"].take()
+        })
+    });
+    let status = if probe {
+        status?
+    } else {
+        status.unwrap_or_default()
+    };
+    let diagnostics = [
+        "llama_binary",
+        "llama_probe",
+        "mlx_lm_python",
+        "mlx_vlm_python",
+        "mlx_probe",
+        "vllm_python",
+        "platform_asset_tag",
+    ];
+    let diagnostics = Value::Object(
+        diagnostics
+            .into_iter()
+            .filter_map(|key| {
+                status
+                    .get(key)
+                    .cloned()
+                    .map(|value| (key.to_owned(), value))
+            })
+            .collect(),
+    );
+    Ok(
+        json!({"data":list?,"hardware":hardware?,"runtime_settings":settings,"diagnostics":diagnostics,"probed":probe}),
+    )
+}
+
+async fn queue_hub(api: &Daemon, repo: String, engine: &str, files: Vec<String>) -> Result<()> {
+    let snapshot = match engine {
+        "mlx-lm" | "mlx-vlm" => Some("mlx"),
+        "streaming-asr" => Some("streaming-asr"),
+        #[cfg(voice_enabled)]
+        "personaplex" => Some("personaplex"),
+        _ => None,
+    };
+    if let Some(kind) = snapshot {
+        return post(
+            api,
+            &format!("/api/v1/models/download/queue/snapshot/{kind}"),
+            json!({"repo_id":repo,"revision":"main","engine":engine}),
+        )
+        .await;
+    }
+    ensure!(
+        matches!(engine, "llama.cpp" | "whisper.cpp") && !files.is_empty(),
+        "Select one or more compatible model files."
+    );
+    for (queued, filename) in files.into_iter().enumerate() {
+        post(
+            api,
+            "/api/v1/models/download/queue",
+            json!({"repo_id":repo,"filename":filename,"revision":"main","engine":engine}),
+        )
+        .await
+        .with_context(|| format!("Could not queue {filename} ({queued} files already queued)"))?;
+    }
+    Ok(())
+}
+
+async fn archive_library(api: &Daemon, source: &'static str, refresh: bool) -> Result<Value> {
+    let mut library = get(
+        api,
+        &format!("/api/v1/knowledge/{source}?refresh={refresh}"),
+    )
+    .await?;
+    if source == "packs" && library["enabled"] == true {
+        library["registry_settings"] = get(api, "/api/v1/knowledge/registry").await?;
+    }
+    Ok(library)
+}
 
 pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
         Page::Profile(id) => get(api, PROFILES).await?["models"][id].take(),
         Page::Recommendations => get(api, "/api/v1/recommendations").await?,
-        Page::Archives(source) => get(api, &format!("/api/v1/knowledge/{source}")).await?,
+        Page::Archives(source) => archive_library(api, source, false).await?,
         Page::Knowledge => get(api, "/api/v1/knowledge/sources").await?,
-        Page::Runtimes => {
-            let list = api.list("/api/v1/runtimes?include_system=true").await?;
-            let hw = get(api, "/api/v1/hardware").await?;
-            json!({"data":list,"hardware":hw})
+        Page::Models => {
+            let settings = get(api, RUNTIME).await.ok().map(|mut settings| {
+                json!({"extra_model_library_paths":settings["extra_model_library_paths"].take()})
+            });
+            let paths = get(api, "/api/v1/models/library-paths/suggestions")
+                .await
+                .ok();
+            json!({"runtime_settings":settings,
+                "library_suggestions":paths.map(|mut p| p["suggestions"].take())})
         }
-        Page::Files(repo) => {
-            let (owner, name) = repo.split_once('/').context("Expected owner/repo")?;
-            get(
-                api,
-                &format!(
-                    "/api/v1/huggingface/models/{}/{}/files",
-                    segment(owner)?,
-                    segment(name)?
-                ),
-            )
-            .await?
-        }
+        Page::Runtimes => runtime_data(api, false).await?,
+        Page::Files(repo) => hub_files(api, repo, "llama.cpp").await?,
         _ => Value::Null,
     })
 }
@@ -46,6 +218,112 @@ pub(crate) async fn execute(
 ) -> Result<Option<Page>> {
     use Action::*;
     let page = match action {
+        ModelManage(edit) => match edit {
+            Edit::Pirate(op, query) => {
+                let pirate = super::pirate::run(api, op, &query).await?;
+                events.unbounded_send(Event::Panel(
+                    Page::Discover,
+                    json!({"pirate":pirate}),
+                    String::new(),
+                ))?;
+                return Ok(None);
+            }
+            Edit::HubFiles(repo, engine) => {
+                let mut data = hub_files(api, &repo, engine).await?;
+                data["engine"] = json!(engine);
+                events.unbounded_send(Event::Panel(Page::Files(repo), data, String::new()))?;
+                return Ok(None);
+            }
+            Edit::HubDownload(repo, engine, files) => {
+                queue_hub(api, repo, engine, files).await?;
+                *notice = "Download queued".into();
+                Page::Downloads
+            }
+            Edit::ProbeRuntimes => {
+                let data = runtime_data(api, true).await?;
+                events.unbounded_send(Event::Panel(
+                    Page::Runtimes,
+                    data,
+                    "Diagnostics updated".into(),
+                ))?;
+                return Ok(None);
+            }
+            Edit::BuildPlan(plan) => {
+                let hardware = get(api, "/api/v1/hardware").await?;
+                let platform = build_platform(&hardware)?;
+                validate_build_preview_target(&plan, &platform)?;
+                let mut request = plan.clone();
+                request["platform"] = json!(platform);
+                let mut data: Value = checked(
+                    api.request(Method::POST, "/api/v1/engines/build-plan")
+                        .json(&request),
+                )
+                .await?
+                .json()
+                .await?;
+                data["request"] = plan;
+                events.unbounded_send(Event::Panel(Page::Build, data, String::new()))?;
+                return Ok(None);
+            }
+            Edit::ClearFinished => {
+                checked(api.request(Method::DELETE, "/api/v1/models/downloads/finished")).await?;
+                Page::Downloads
+            }
+            Edit::RefreshArchives(source) => {
+                let data = archive_library(api, source, true).await?;
+                events.unbounded_send(Event::Panel(Page::Archives(source), data, String::new()))?;
+                return Ok(None);
+            }
+            Edit::RemoveArchive(source, id) => {
+                checked(api.request(
+                    Method::DELETE,
+                    &format!("/api/v1/knowledge/{source}/{}", segment(&id)?),
+                ))
+                .await?;
+                *notice = "Archive removed".into();
+                Page::Archives(source)
+            }
+            Edit::PackRegistry(original, updated) => {
+                let path = "/api/v1/knowledge/registry";
+                ensure!(
+                    get(api, path).await? == original,
+                    "Registry changed on the host. Refresh before saving."
+                );
+                checked(api.request(Method::PUT, path).json(&updated)).await?;
+                *notice = "Pack registry saved".into();
+                Page::Archives("packs")
+            }
+            Edit::Settings(page, change) => {
+                let (_, message) = preferences::save(api, change).await?;
+                *notice = message;
+                page
+            }
+            Edit::RemoveProjector(model, filename) => {
+                checked(
+                    api.request(Method::DELETE, "/api/v1/models/projector")
+                        .json(&json!({"model_id":model,"filename":filename})),
+                )
+                .await?;
+                *notice = "Projector removed".into();
+                Page::Models
+            }
+            Edit::AttachProjector(model, path) => {
+                post(
+                    api,
+                    "/api/v1/models/projector/attach",
+                    json!({"model_id":model,"source_path":path}),
+                )
+                .await?;
+                *notice = "Projector attached".into();
+                Page::Models
+            }
+            Edit::DownloadProjector(model, repo, filename) => {
+                post(api, "/api/v1/models/download/queue",
+                    json!({"repo_id":repo,"filename":filename,"revision":"main","engine":"llama.cpp","beside_model_id":model})).await?;
+                *notice = "Projector queued".into();
+                Page::Downloads
+            }
+        },
         Profile(id, profile, original) => {
             let current = get(api, PROFILES).await?["models"][&id].take();
             ensure!(
@@ -117,13 +395,14 @@ pub(crate) async fn execute(
             Page::Downloads
         }
         FindKnowledge(q) => {
-            let found = checked(
+            let mut found = checked(
                 api.request(Method::POST, "/api/v1/knowledge/search")
                     .json(&json!({"query":q})),
             )
             .await?
             .json::<Value>()
             .await?;
+            found["sources"] = get(api, "/api/v1/knowledge/sources").await?["sources"].take();
             events.unbounded_send(Event::Panel(Page::Knowledge, found, String::new()))?;
             return Ok(None);
         }
@@ -134,17 +413,18 @@ pub(crate) async fn execute(
                 json!({"id":id}),
             )
             .await?;
+            *notice = "Archive queued. Track installation in Downloads.".into();
             Page::Archives(source)
         }
         Search(q, engine) => {
-            ensure!(!q.trim().is_empty(), "Enter a model name");
-            let hits = checked(
+            let mut hits: Value = checked(
                 api.request(Method::GET, "/api/v1/huggingface/models")
-                    .query(&[("q", q.as_str()), ("engine", engine), ("limit", "40")]),
+                    .query(&[("q", q.as_str()), ("engine", engine), ("limit", "100")]),
             )
             .await?
             .json()
             .await?;
+            hits["engine"] = json!(engine);
             events.unbounded_send(Event::Panel(Page::Discover, hits, String::new()))?;
             return Ok(None);
         }

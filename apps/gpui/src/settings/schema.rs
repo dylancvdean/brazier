@@ -74,8 +74,7 @@ pub fn fields(section: Section) -> &'static [Field] {
     use Section::*;
     match section {
         Server => &[
-            Input("local_port", "Local port", Integer(1, 65535)),
-            Input("network_port", "Network port", Integer(1, 65535)),
+            Input("server_port", "Port", Integer(1, 65535)),
             Input("client_name", "App name", Required("Name for this API key")),
         ],
         Engine => &[
@@ -230,6 +229,9 @@ pub fn fields(section: Section) -> &'static [Field] {
             Model("dream_model", "Dreaming model"),
             Input("notify_webhook_url", "Notification webhook", Password),
             Hint("Unattended Zot updates will be sent to this URL. Use a trusted endpoint."),
+            Hint(
+                "For Pushover, enter https://api.pushover.net/1/messages.json#APP_TOKEN:USER_KEY. The daemon sends updates even when this app is closed.",
+            ),
             Heading("When to run"),
             Input("timezone", "Time zone name", Required("America/Denver")),
             Input(

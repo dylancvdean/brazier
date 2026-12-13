@@ -1,0 +1,319 @@
+use crate::daemon::{Daemon, checked};
+use crate::workspace::{COMPUTER, segment};
+use anyhow::{Context, Result, ensure};
+use brazier_protocol::computer_types::{ComputerAction, ComputerTarget};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::{fs, io::ErrorKind, path::{Path, PathBuf}};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChatComputerConfig {
+    pub enabled: bool,
+    pub target: String,
+    pub without_asking: bool,
+}
+
+impl Default for ChatComputerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target: "browser".into(),
+            without_asking: false,
+        }
+    }
+}
+
+impl ChatComputerConfig {
+    pub(crate) fn load(data_dir: &Path) -> Result<Self> {
+        let path = data_dir.join("chat-computer.json");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let value: Value =
+                    serde_json::from_slice(&bytes).context("Invalid Chat Computer Use settings")?;
+                let fields = value
+                    .as_object()
+                    .context("Expected Chat Computer Use settings object")?;
+                let mut config = Self::default();
+                if let Some(value) = fields.get("enabled") {
+                    config.enabled = value.as_bool().context("Expected enabled boolean")?;
+                }
+                if let Some(value) = fields.get("target") {
+                    config.target = value.as_str().context("Expected target string")?.to_owned();
+                }
+                if let Some(value) = fields.get("without_asking") {
+                    config.without_asking =
+                        value.as_bool().context("Expected without_asking boolean")?;
+                }
+                Ok(config)
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).context("Read Chat Computer Use settings"),
+        }
+    }
+
+    pub(crate) fn save(&self, data_dir: &Path) -> Result<()> {
+        fs::create_dir_all(data_dir).context("Create Brazier data directory")?;
+        fs::write(
+            data_dir.join("chat-computer.json"),
+            serde_json::to_vec_pretty(&json!({
+                "enabled": self.enabled,
+                "target": self.target,
+                "without_asking": self.without_asking,
+            }))?,
+        )
+        .context("Save Chat Computer Use settings")
+    }
+}
+
+pub(crate) fn tool_for_target(target: &str) -> Value {
+    let mut actions = vec!["screenshot", "key", "type", "mouse_move", "left_click",
+        "right_click", "double_click", "triple_click", "left_click_drag", "scroll", "wait"];
+    if target == "browser" {
+        actions.extend(["visit_url", "web_search"]);
+    }
+    let point = json!({"type":"array","items":{"type":"number","minimum":0,"maximum":1000},"minItems":2,"maxItems":2});
+    json!({
+        "type": "function",
+        "function": {
+            "name": "computer_use",
+            "description": format!("Run one action on the {target}. Start with screenshot. Coordinates are [x,y] from 0 to 1000, starting at the top left. Do not retry a declined action."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type":"string","enum":actions},
+                    "coordinate": point,
+                    "start_coordinate": point,
+                    "text": {"type":"string"},
+                    "keys": {"type":"array","items":{"type":"string"}},
+                    "delta_x": {"type":"number"},
+                    "delta_y": {"type":"number"},
+                    "url": {"type":"string"},
+                    "query": {"type":"string"},
+                    "milliseconds": {"type":"integer"}
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ChatComputerProposal {
+    pub action: Value,
+    pub target: &'static str,
+    pub location: Value,
+    pub restore_browser: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatComputerDecision {
+    Deny,
+    Once,
+    Session,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChatComputerGrants(Arc<Mutex<HashSet<(&'static str, String)>>>);
+
+impl ChatComputerGrants {
+    pub fn allows(&self, target: &'static str, chat: &str) -> bool {
+        self.0.lock().is_ok_and(|grants| grants.contains(&(target, chat.into())))
+    }
+
+    pub fn allow(&self, target: &'static str, chat: &str) {
+        if let Ok(mut grants) = self.0.lock() {
+            grants.insert((target, chat.into()));
+        }
+    }
+
+    pub fn forget(&self, chat: &str) {
+        if let Ok(mut grants) = self.0.lock() {
+            grants.retain(|(_, id)| id != chat);
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct InterruptedApproval {
+    pub target: String,
+    pub session: String,
+    pub assistant: String,
+    pub call: String,
+}
+
+pub(crate) struct ApprovalJournal(PathBuf);
+
+impl ApprovalJournal {
+    pub fn new(dir: &Path, scope: &str, chat: &str) -> Result<Self> {
+        Ok(Self(dir.join("chat-computer-approvals").join(segment(scope)?)
+            .join(format!("{}.json", segment(chat)?))))
+    }
+
+    pub fn load(&self) -> Result<Option<InterruptedApproval>> {
+        match fs::read(&self.0) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn save(&self, approval: &InterruptedApproval) -> Result<()> {
+        let dir = self.0.parent().context("Missing approval journal directory")?;
+        fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(file.as_file_mut(), approval)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.0)?;
+        Ok(())
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        match fs::remove_file(&self.0) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+pub(crate) fn parse_action(call: &Value, target: &str) -> Result<ComputerAction> {
+    ensure!(call["function"]["name"] == "computer_use", "Unknown client tool");
+    let args: Value = serde_json::from_str(call["function"]["arguments"].as_str().context("Missing arguments")?)?;
+    let kind = args["action"].as_str().context("Missing action")?;
+    let tool = tool_for_target(target);
+    ensure!(tool["function"]["parameters"]["properties"]["action"]["enum"]
+        .as_array().is_some_and(|actions| actions.iter().any(|action| action == kind)), "Unsupported action");
+    let point = |key: &str| -> Result<[f64; 2]> {
+        let [x, y] = args[key].as_array().map(Vec::as_slice).context("Missing coordinates")? else {
+            anyhow::bail!("Expected an [x, y] pair")
+        };
+        let valid = |v: &Value| v.as_f64().filter(|n| (0. ..=1000.).contains(n)).context("Coordinates must be within 0 to 1000");
+        Ok([valid(x)?, valid(y)?])
+    };
+    let mut action = args.clone();
+    action["type"] = json!(if kind == "key" { "keypress" } else { kind });
+    match kind {
+        "left_click" | "right_click" | "double_click" | "triple_click" | "mouse_move" | "scroll" => {
+            let [x, y] = point("coordinate")?;
+            action["x"] = json!(x);
+            action["y"] = json!(y);
+        }
+        "left_click_drag" => {
+            let [x, y] = point("start_coordinate")?;
+            let [end_x, end_y] = point("coordinate")?;
+            action["start_x"] = json!(x);
+            action["start_y"] = json!(y);
+            action["end_x"] = json!(end_x);
+            action["end_y"] = json!(end_y);
+        }
+        _ => {}
+    }
+    if kind == "scroll" {
+        for key in ["delta_x", "delta_y"] {
+            if action[key].is_null() { action[key] = json!(0); }
+        }
+    }
+    let action: ComputerAction = serde_json::from_value(action).context("Invalid computer action")?;
+    ensure!(action.allowed_on(if target == "browser" { ComputerTarget::Browser } else { ComputerTarget::Desktop }), "Wrong computer target");
+    Ok(action)
+}
+
+pub(crate) async fn post(api: &Daemon, path: &str, body: Value) -> Result<Value> {
+    Ok(checked(api.request(Method::POST, path).json(&body)).await?.json().await?)
+}
+
+pub(crate) async fn create_session(api: &Daemon, model: &str, target: &str) -> Result<String> {
+    let session = post(api, COMPUTER, json!({"title":"Chat","model_id":model,"target":target,"permission_mode":"ask"})).await?;
+    let id = segment(session["id"].as_str().context("Missing computer session ID")?)?;
+    ensure!(session["target"] == target && session["permission_mode"] == "ask", "Unexpected Computer Use session");
+    Ok(id.to_owned())
+}
+
+pub(crate) async fn review(api: &Daemon, pending: &Value, approve: bool) -> Result<Value> {
+    let id = segment(pending["approval_id"].as_str().context("Missing approval ID")?)?;
+    let location = &pending["execution_location"];
+    ensure!(location["kind"].is_string(), "Missing approval location");
+    let mut resolved = post(api, &format!("/api/v1/computer/approvals/{id}"),
+        json!({"approve":approve,"expected_execution_location":location})).await?;
+    Ok(resolved["result"].take())
+}
+
+pub(crate) fn can_use_desktop_target(is_local_http: bool, is_windows: bool) -> bool {
+    is_local_http && !is_windows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_grant_is_scoped_to_chat_and_target() {
+        let grants = ChatComputerGrants::default();
+        grants.allow("browser", "one");
+        assert!(grants.clone().allows("browser", "one"));
+        assert!(!grants.allows("desktop", "one"));
+        assert!(!grants.allows("browser", "two"));
+        grants.forget("one");
+        assert!(!grants.allows("browser", "one"));
+    }
+
+    #[test]
+    fn desktop_target_requires_a_supported_local_host() {
+        assert!(can_use_desktop_target(true, false));
+        for (local, windows) in [(false, false), (true, true), (false, true)] {
+            assert!(!can_use_desktop_target(local, windows));
+        }
+    }
+
+    #[test]
+    fn settings_round_trip_and_legacy_settings_ask_by_default() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(
+            ChatComputerConfig::load(dir.path())?,
+            ChatComputerConfig::default()
+        );
+        let config = ChatComputerConfig {
+            enabled: true,
+            target: "desktop".into(),
+            without_asking: false,
+        };
+        config.save(dir.path())?;
+        assert_eq!(ChatComputerConfig::load(dir.path())?, config);
+        fs::write(dir.path().join("chat-computer.json"), r#"{"enabled":true}"#)?;
+        let legacy = ChatComputerConfig::load(dir.path())?;
+        assert!(legacy.enabled);
+        assert!(!legacy.without_asking);
+        assert_eq!(legacy.target, "browser");
+        fs::write(dir.path().join("chat-computer.json"), "{")?;
+        assert!(ChatComputerConfig::load(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn tool_schema_requests_an_action_without_approval_override() {
+        let tool = tool_for_target("browser");
+        assert_eq!(tool["type"], "function");
+        let function = &tool["function"];
+        assert_eq!(function["name"], "computer_use");
+        let parameters = &function["parameters"];
+        assert_eq!(parameters["type"], "object");
+        assert_eq!(parameters["required"], json!(["action"]));
+        assert!(parameters["properties"]["target"].is_null());
+        assert_eq!(parameters["additionalProperties"], false);
+        assert!(parameters["properties"]["without_asking"].is_null());
+    }
+
+    #[test]
+    fn accepts_only_supported_actions_for_the_user_selected_target() {
+        let call = |args: Value| json!({"function":{"name":"computer_use","arguments":args.to_string()}});
+        assert_eq!(parse_action(&call(json!({"action":"left_click","coordinate":[10,20]})), "browser").unwrap(), ComputerAction::LeftClick { x: 10., y: 20. });
+        let url = call(json!({"action":"visit_url","url":"https://example.com"}));
+        assert!(parse_action(&url, "browser").is_ok());
+        assert!(parse_action(&url, "desktop").is_err());
+        assert!(parse_action(&call(json!({"action":"left_click","coordinate":[-1,20]})), "browser").is_err());
+    }
+}

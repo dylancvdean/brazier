@@ -12,6 +12,7 @@ use async_stream::stream;
 use axum::http::header;
 use axum::{
     Extension, Json, Router,
+    body::Bytes,
     extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, request::Parts},
     middleware::{self, Next},
@@ -317,7 +318,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         )
         .route("/api/v1/daemon/local-api", post(set_local_api))
         .route("/api/v1/auth/pairings/{id}", delete(cancel_pairing_request))
-        .route("/api/v1/auth/clients", get(list_api_clients))
+        .route(
+            "/api/v1/auth/clients",
+            get(list_api_clients).post(create_app_key),
+        )
         .route("/api/v1/auth/clients/{id}", delete(revoke_api_client))
         .route("/api/v1/auth/users", get(list_users).post(create_user))
         .route(
@@ -996,7 +1000,15 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         }
     };
 
-    if state.api_keys.is_empty() {
+    let direct_no_key = request
+        .extensions()
+        .get::<crate::remote_access::NoKeyLoopback>()
+        .is_some()
+        && is_direct_loopback(
+            &ClientAddr(peer_addr(request.extensions())),
+            request.headers(),
+        );
+    if state.api_keys.is_empty() || direct_no_key {
         request
             .extensions_mut()
             .insert(AuthContext::owner("authentication disabled"));
@@ -1010,12 +1022,7 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
     use subtle::{Choice, ConstantTimeEq};
     let owner_matched = match supplied {
         Some(key_bytes) => {
-            let peer = ClientAddr(
-                request
-                    .extensions()
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .map(|ConnectInfo(addr)| *addr),
-            );
+            let peer = ClientAddr(peer_addr(request.extensions()));
             state
                 .api_keys
                 .iter()
@@ -1031,7 +1038,7 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         None => Choice::from(0),
     };
     let context = if bool::from(owner_matched) {
-        Some(AuthContext::owner("owner"))
+        Some((AuthContext::owner("owner"), false))
     } else if let Some(api_key) = supplied {
         match paired_auth_context(&state.db, api_key).await {
             Ok(context) => context,
@@ -1047,7 +1054,7 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
     } else {
         None
     };
-    let Some(context) = context else {
+    let Some((context, paired_device)) = context else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": { "message": "A valid API key is required." } })),
@@ -1079,8 +1086,40 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         )
             .into_response();
     }
+    if !paired_device
+        && let Some(ConnectInfo(connection)) = request
+            .extensions()
+            .get::<ConnectInfo<crate::tls::Connection>>()
+        && let Some(shared) = request
+            .extensions()
+            .get::<Arc<crate::remote_access::SharedApi>>()
+        && !shared.authorize(
+            connection,
+            is_direct_loopback(&ClientAddr(Some(connection.addr)), request.headers()),
+        )
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let permit = context.client_id.as_deref().and_then(|id| {
+        let is_self_revocation = request.method() == axum::http::Method::DELETE
+            && request.uri().path().strip_prefix("/api/v1/auth/clients/") == Some(id);
+        (!is_self_revocation).then(|| state.client_requests.register(id))
+    });
+    if let Some(id) = context.client_id.as_deref()
+        && !state.db.api_client_is_active(id).await.unwrap_or(false)
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     request.extensions_mut().insert(context);
-    next.run(request).await
+    if let Some(mut permit) = permit {
+        tokio::select! {
+            biased;
+            _ = permit.cancelled() => StatusCode::UNAUTHORIZED.into_response(),
+            response = next.run(request) => permit.protect(response),
+        }
+    } else {
+        next.run(request).await
+    }
 }
 
 /// The device a paired credential belongs to, as its user. A device whose
@@ -1088,14 +1127,15 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
 async fn paired_auth_context(
     db: &crate::db::Database,
     api_key: &str,
-) -> anyhow::Result<Option<AuthContext>> {
+) -> anyhow::Result<Option<(AuthContext, bool)>> {
     let Some(client) = db.authenticate_api_client(api_key).await? else {
         return Ok(None);
     };
     let Some(user) = db.get_user(&client.user_id).await? else {
         return Ok(None);
     };
-    Ok(Some(AuthContext::paired(client, &user)))
+    let is_device = !client.is_app_key();
+    Ok(Some((AuthContext::paired(client, &user), is_device)))
 }
 
 /// The user a session's stored owner stands for. Sessions record the device
@@ -1424,6 +1464,34 @@ async fn list_api_clients(
     Ok(Json(json!({ "data": clients })))
 }
 
+#[derive(Deserialize)]
+struct CreateAppKey {
+    name: String,
+}
+
+async fn create_app_key(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    client: ClientAddr,
+    headers: HeaderMap,
+    Json(body): Json<CreateAppKey>,
+) -> ApiResult<impl IntoResponse> {
+    require_local_control(
+        &state,
+        &auth,
+        &headers,
+        is_direct_loopback(&client, &headers),
+    )?;
+    let issued = state
+        .db
+        .create_app_key(&body.name)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(pairing_response(
+        json!({"client": issued.client, "api_key": issued.api_key}),
+    ))
+}
+
 async fn revoke_api_client(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -1448,6 +1516,7 @@ async fn revoke_api_client(
             "client does not exist or is already revoked",
         ));
     }
+    state.client_requests.cancel(&id);
     let voice = state.runtime.voice_state().await;
     if let Some(session) = voice.sessions.active_session().await
         && session.owner_client_id() == id
@@ -1625,6 +1694,9 @@ async fn delete_user(
     }
     let deleting_blobs = BLOB_REFERENCES.write().await;
     let removed = state.db.delete_user(&id).await.map_err(user_change_error)?;
+    for client in &clients {
+        state.client_requests.cancel(client);
+    }
     // Their queued generations never start; one that is running stops, and
     // what it would have saved is dropped when it ends.
     state.gpu_queue.stop_waiting(&id);
@@ -1675,7 +1747,10 @@ struct SetRemoteAccess {
 }
 
 /// Whether other devices can reach this daemon for pairing.
-async fn remote_access_status(Extension(auth): Extension<AuthContext>) -> ApiResult<Json<Value>> {
+async fn remote_access_status(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
     if !auth.owner {
         return Err(ApiError::forbidden(
             "only the host can change remote access",
@@ -1685,6 +1760,18 @@ async fn remote_access_status(Extension(auth): Extension<AuthContext>) -> ApiRes
         Some(controller) => {
             let mut status = json!(controller.status().await);
             status["local_api_port"] = json!(controller.loopback_port().await);
+            status["openai_server"] = json!(
+                controller
+                    .server_settings(&state.db)
+                    .await
+                    .map_err(ApiError::from_anyhow)?
+            );
+            status["paired_remote_access"] = json!(
+                status["listening"] == true
+                    && crate::remote_access::still_needed(&state.db)
+                        .await
+                        .map_err(ApiError::from_anyhow)?
+            );
             status
         }
         None => json!({ "enabled": false, "listening": false, "port": null,
@@ -1694,7 +1781,15 @@ async fn remote_access_status(Extension(auth): Extension<AuthContext>) -> ApiRes
 }
 
 #[derive(Deserialize)]
-struct LocalApi {
+#[serde(untagged)]
+enum LocalApi {
+    Server(crate::remote_access::OpenAiServer),
+    Legacy(LegacyLocalApi),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyLocalApi {
     port: Option<u16>,
 }
 
@@ -1708,10 +1803,11 @@ async fn set_local_api(
     require_local_control(&state, &auth, &headers, client_is_loopback(&client))?;
     let controller = crate::remote_access::controller()
         .ok_or_else(|| ApiError::conflict("local API requires the desktop daemon"))?;
-    controller
-        .set_loopback(&state.db, body.port)
-        .await
-        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    match body {
+        LocalApi::Server(settings) => controller.configure_server(&state.db, settings).await,
+        LocalApi::Legacy(body) => controller.set_loopback(&state.db, body.port).await,
+    }
+    .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1730,7 +1826,7 @@ async fn set_remote_access(
     let status = if body.enabled {
         controller.enable(body.port).await
     } else {
-        controller.disable().await
+        controller.disable_from_connections(&state.db).await
     }
     .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     Ok(Json(json!(status)))
@@ -1894,12 +1990,14 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                 "image_gen": {
                     "id": "image_gen",
                     "available": image_gen_available,
+                    "default_model_id": settings.default_image_gen_model,
                     "engine": "stable-diffusion.cpp",
                     "summary": "Local image generation via sd-cli (SD/Flux/Qwen-Image). Chat tool or Generate mode."
                 },
                 "video_gen": {
                     "id": "video_gen",
                     "available": video_gen_available,
+                    "default_model_id": settings.default_video_gen_model,
                     "engine": "stable-diffusion.cpp",
                     "summary": "Local video generation via sd-cli (Wan/LTX). Chat tool or Generate mode."
                 }
@@ -3901,13 +3999,19 @@ where
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|ConnectInfo(addr)| *addr),
-        ))
+        Ok(Self(peer_addr(&parts.extensions)))
     }
+}
+
+fn peer_addr(extensions: &axum::http::Extensions) -> Option<SocketAddr> {
+    extensions
+        .get::<ConnectInfo<crate::tls::Connection>>()
+        .map(|ConnectInfo(connection)| connection.addr)
+        .or_else(|| {
+            extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| *addr)
+        })
 }
 
 fn client_is_loopback(client: &ClientAddr) -> bool {
@@ -6562,6 +6666,8 @@ struct GenerateImageApiRequest {
 struct GenerateVideoApiRequest {
     prompt: String,
     #[serde(default)]
+    request_id: Option<Uuid>,
+    #[serde(default)]
     model_id: Option<String>,
     #[serde(default)]
     negative_prompt: Option<String>,
@@ -6598,6 +6704,77 @@ struct GenerateVideoApiRequest {
     /// Standalone audio references for Ref2VA conditioning.
     #[serde(default)]
     ref_audio_blobs: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct VideoRequests {
+    active: std::sync::Mutex<HashMap<(String, Uuid), sdcpp::GenerationCancellation>>,
+}
+
+impl VideoRequests {
+    fn start(&self, user: &str, id: Option<Uuid>) -> ApiResult<VideoRequest<'_>> {
+        let key = (user.to_owned(), id.unwrap_or_else(Uuid::new_v4));
+        let mut active = self.active.lock().expect("video requests lock");
+        if active.contains_key(&key) {
+            return Err(ApiError::bad_request("duplicate video request id"));
+        }
+        let cancel = sdcpp::GenerationCancellation::default();
+        active.insert(key.clone(), cancel.clone());
+        Ok(VideoRequest {
+            registry: self,
+            key: Some(key),
+            cancel,
+        })
+    }
+
+    fn cancel(&self, user: &str, id: Option<Uuid>) -> bool {
+        let requests = self.active.lock().expect("video requests lock");
+        let mut cancelled = false;
+        for ((owner, request), cancel) in requests.iter() {
+            if owner == user && id.is_none_or(|id| id == *request) {
+                cancel.cancel();
+                cancelled = true;
+            }
+        }
+        cancelled
+    }
+}
+
+struct VideoRequest<'a> {
+    registry: &'a VideoRequests,
+    key: Option<(String, Uuid)>,
+    cancel: sdcpp::GenerationCancellation,
+}
+
+impl Drop for VideoRequest<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.registry
+                .active
+                .lock()
+                .expect("video requests lock")
+                .remove(&key);
+        }
+    }
+}
+
+impl VideoRequest<'_> {
+    fn finish(mut self) -> ApiResult<()> {
+        let mut active = self.registry.active.lock().expect("video requests lock");
+        active.remove(&self.key.take().expect("registered video request"));
+        self.cancel.check().map_err(ApiError::cancelled)
+    }
+}
+
+async fn video_preparation<T>(
+    cancel: &sdcpp::GenerationCancellation,
+    prepare: impl std::future::Future<Output = ApiResult<T>>,
+) -> ApiResult<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ApiError::cancelled(sdcpp::CancelledError)),
+        result = prepare => result,
+    }
 }
 
 /// On-disk size of a generation checkpoint, used as a memory proxy for
@@ -6836,12 +7013,30 @@ fn own_active_generation(state: &AppState, auth: &AuthContext) -> Option<sdcpp::
 async fn cancel_generation(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
-) -> Json<Value> {
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let request_id = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Option<CancelGenerationRequest>>(&body)
+            .map_err(ApiError::bad_request)?
+            .and_then(|request| request.request_id)
+    };
+    let video = state.video_requests.cancel(&auth.user_id, request_id);
+    if request_id.is_some() {
+        return Ok(Json(json!({ "cancelled": video })));
+    }
     let waiting = state.gpu_queue.stop_waiting(&auth.user_id);
     // By id, so a job that took over since the look is not the one stopped.
     let running = own_active_generation(&state, &auth)
         .is_some_and(|job| sdcpp::cancel_generation(Some(&job.id)));
-    Json(json!({ "cancelled": waiting || running }))
+    Ok(Json(json!({ "cancelled": video || waiting || running })))
+}
+
+#[derive(Deserialize)]
+struct CancelGenerationRequest {
+    #[serde(default)]
+    request_id: Option<Uuid>,
 }
 
 /// Make a finished generation the caller's. A job that outlived its user
@@ -6942,6 +7137,9 @@ async fn generate_video_job(
     auth: AuthContext,
     request: GenerateVideoApiRequest,
 ) -> ApiResult<Json<Value>> {
+    let pending = state
+        .video_requests
+        .start(&auth.user_id, request.request_id)?;
     // Ref2VA accepts at most 9 reference images, 3 videos, 3 audio clips, and
     // 12 files in total. Enforce here so a malformed request fails before
     // sd-cli spends minutes loading a 40 GB checkpoint.
@@ -6973,144 +7171,141 @@ async fn generate_video_job(
         "MiniMax-H3 Ref2VA accepts at most 12 reference files in total",
     )?;
 
-    let inputs = generation_inputs(
-        &state,
-        &auth,
-        request
-            .init_image_blob
-            .iter()
-            .chain(&request.end_image_blob)
-            .chain(&request.ref_image_blobs)
-            .chain(&request.ref_video_blobs)
-            .chain(&request.ref_video_audio_blobs)
-            .chain(&request.ref_audio_blobs)
-            .collect(),
+    let inputs = video_preparation(
+        &pending.cancel,
+        generation_inputs(
+            &state,
+            &auth,
+            request
+                .init_image_blob
+                .iter()
+                .chain(&request.end_image_blob)
+                .chain(&request.ref_image_blobs)
+                .chain(&request.ref_video_blobs)
+                .chain(&request.ref_video_audio_blobs)
+                .chain(&request.ref_audio_blobs)
+                .collect(),
+        ),
     )
     .await?;
     let input_root = inputs
         .as_ref()
         .map_or(state.data_dir.as_path(), tempfile::TempDir::path);
-    let _turn = generation_turn(&state, &auth).await?;
+    let _turn = video_preparation(&pending.cancel, generation_turn(&state, &auth)).await?;
     let settings = state.runtime.settings().await;
     let model_id = request
         .model_id
         .or(settings.default_video_gen_model.clone())
         .ok_or_else(|| ApiError::bad_request("model_id or default_video_gen_model is required"))?;
 
-    let init_image = if let Some(blob) = &request.init_image_blob {
-        Some(
-            blob_store::blob_path(input_root, blob)
-                .map_err(|e| ApiError::bad_request(e.to_string()))?,
-        )
-    } else {
-        None
-    };
-    let end_image = if let Some(blob) = &request.end_image_blob {
-        Some(
-            blob_store::blob_path(input_root, blob)
-                .map_err(|e| ApiError::bad_request(e.to_string()))?,
-        )
-    } else {
-        None
-    };
-    let ref_images = {
-        let mut paths = Vec::with_capacity(request.ref_image_blobs.len());
-        for blob in &request.ref_image_blobs {
-            paths.push(
+    let job = video_preparation(&pending.cancel, async {
+        let init_image = if let Some(blob) = &request.init_image_blob {
+            Some(
                 blob_store::blob_path(input_root, blob)
                     .map_err(|e| ApiError::bad_request(e.to_string()))?,
-            );
-        }
-        paths
-    };
-    let ref_audios = {
-        let mut paths = Vec::with_capacity(request.ref_audio_blobs.len());
-        for blob in &request.ref_audio_blobs {
-            paths.push(
-                media::materialize_wav_from_blob(input_root, blob, "audio/wav")
-                    .await
+            )
+        } else {
+            None
+        };
+        let end_image = if let Some(blob) = &request.end_image_blob {
+            Some(
+                blob_store::blob_path(input_root, blob)
                     .map_err(|e| ApiError::bad_request(e.to_string()))?,
-            );
-        }
-        paths
-    };
-    let ref_video_audios = {
-        let mut paths = Vec::with_capacity(request.ref_video_audio_blobs.len());
-        for blob in &request.ref_video_audio_blobs {
-            paths.push(
-                media::materialize_wav_from_blob(input_root, blob, "audio/wav")
-                    .await
-                    .map_err(|e| ApiError::bad_request(e.to_string()))?,
-            );
-        }
-        paths
-    };
+            )
+        } else {
+            None
+        };
+        let ref_images = {
+            let mut paths = Vec::with_capacity(request.ref_image_blobs.len());
+            for blob in &request.ref_image_blobs {
+                paths.push(
+                    blob_store::blob_path(input_root, blob)
+                        .map_err(|e| ApiError::bad_request(e.to_string()))?,
+                );
+            }
+            paths
+        };
+        let ref_audios = {
+            let mut paths = Vec::with_capacity(request.ref_audio_blobs.len());
+            for blob in &request.ref_audio_blobs {
+                paths.push(
+                    media::materialize_wav_from_blob(input_root, blob, "audio/wav")
+                        .await
+                        .map_err(|e| ApiError::bad_request(e.to_string()))?,
+                );
+            }
+            paths
+        };
+        let ref_video_audios = {
+            let mut paths = Vec::with_capacity(request.ref_video_audio_blobs.len());
+            for blob in &request.ref_video_audio_blobs {
+                paths.push(
+                    media::materialize_wav_from_blob(input_root, blob, "audio/wav")
+                        .await
+                        .map_err(|e| ApiError::bad_request(e.to_string()))?,
+                );
+            }
+            paths
+        };
 
-    // Reference videos are handed to sd-cli as a directory of 24 fps frames,
-    // so each source clip is sampled into its own temp directory first. The
-    // directories are removed once the job has finished, whether it succeeded
-    // or not.
-    let mut ref_frame_dirs = Vec::new();
-    let mut ref_videos = Vec::new();
-    for blob in &request.ref_video_blobs {
-        let input = blob_store::blob_path(input_root, blob)
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        let frame_dir = state
-            .data_dir
-            .join("tmp")
-            .join("sdcpp")
-            .join(format!("ref-{blob}-frames"));
-        let extracted = media::extract_reference_video_frames(&input, &frame_dir)
-            .await
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        if extracted == 0 {
-            return Err(ApiError::bad_request("reference video produced no frames"));
+        // Reference videos are handed to sd-cli as a directory of 24 fps frames,
+        // so each source clip is sampled into its own directory in the request's
+        // temporary input tree. The tree is removed on success, failure or stop.
+        let mut ref_videos = Vec::new();
+        for blob in &request.ref_video_blobs {
+            let input = blob_store::blob_path(input_root, blob)
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            let frame_dir = input_root.join(format!("ref-{blob}-frames"));
+            let extracted = media::extract_reference_video_frames(&input, &frame_dir)
+                .await
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            if extracted == 0 {
+                return Err(ApiError::bad_request("reference video produced no frames"));
+            }
+            ref_videos.push(frame_dir);
         }
-        ref_videos.push(frame_dir.clone());
-        ref_frame_dirs.push(frame_dir);
-    }
 
+        Ok(sdcpp::GenerateVideoRequest {
+            prompt: request.prompt,
+            model_id: model_id.clone(),
+            negative_prompt: request.negative_prompt,
+            width: request.width,
+            height: request.height,
+            steps: request.steps,
+            seed: request.seed,
+            cfg_scale: request.cfg_scale,
+            guidance: request.guidance,
+            init_image,
+            init_image_blob: request.init_image_blob.clone(),
+            origin: sdcpp::GenerationOrigin::User,
+            timeout_secs: Some(settings.generation_timeout_secs),
+            video_frames: request.video_frames,
+            fps: request.fps,
+            end_image,
+            end_image_blob: request.end_image_blob.clone(),
+            ref_images,
+            ref_image_blobs: request.ref_image_blobs.clone(),
+            ref_videos,
+            ref_video_blobs: request.ref_video_blobs.clone(),
+            ref_video_audios,
+            ref_audios,
+            ref_audio_blobs: request.ref_audio_blobs.clone(),
+        })
+    })
+    .await?;
     let gen_bytes = generation_model_bytes(&state.data_dir, &model_id);
     let profiles = model_settings::load(&state.data_dir);
     let profile = profiles.diffusion(&model_id).cloned();
-    let job = sdcpp::GenerateVideoRequest {
-        prompt: request.prompt,
-        model_id,
-        negative_prompt: request.negative_prompt,
-        width: request.width,
-        height: request.height,
-        steps: request.steps,
-        seed: request.seed,
-        cfg_scale: request.cfg_scale,
-        guidance: request.guidance,
-        init_image,
-        init_image_blob: request.init_image_blob.clone(),
-        origin: sdcpp::GenerationOrigin::User,
-        timeout_secs: Some(settings.generation_timeout_secs),
-        video_frames: request.video_frames,
-        fps: request.fps,
-        end_image,
-        end_image_blob: request.end_image_blob.clone(),
-        ref_images,
-        ref_image_blobs: request.ref_image_blobs.clone(),
-        ref_videos,
-        ref_video_blobs: request.ref_video_blobs.clone(),
-        ref_video_audios,
-        ref_audios,
-        ref_audio_blobs: request.ref_audio_blobs.clone(),
-    };
     let memory_plan = state.runtime.prepare_generation_memory(gen_bytes).await;
-    let generated = sdcpp::generate_video(
+    let generated = sdcpp::generate_video_cancellable(
         &state.data_dir,
         settings.sdcpp_binary.as_deref(),
         &job,
         profile.as_ref(),
+        pending.cancel.clone(),
     )
     .await;
     state.runtime.restore_after_generation(memory_plan).await;
-    for dir in ref_frame_dirs {
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
     let result = generated.map_err(|e| {
         if e.downcast_ref::<sdcpp::BusyError>().is_some() {
             ApiError::bad_request(e.to_string())
@@ -7120,6 +7315,10 @@ async fn generate_video_job(
             ApiError::engine_failure(e)
         }
     })?;
+    if let Err(error) = pending.finish() {
+        let _ = tokio::fs::remove_file(&result.output_path).await;
+        return Err(error);
+    }
     let bytes = tokio::fs::read(&result.output_path)
         .await
         .map_err(ApiError::internal)?;
@@ -7265,7 +7464,8 @@ async fn create_voice_session(
         return Err(voice_owner_revoked());
     }
     let ws_url = voice_stream_path(&session.id);
-    let ws_protocol = voice_stream_protocol(session.ws_ticket());
+    let ws_protocol =
+        voice_stream_protocol(&session.stream_tickets().issue(auth.decision_actor_id()));
     Ok(Json(json!({
         "id": session.id,
         "ws_url": ws_url,
@@ -7289,7 +7489,8 @@ async fn list_voice_session(
     if let Some(session) = voice_state.sessions.active_session().await {
         require_voice_session_owner(&state, &auth, session.owner_client_id()).await?;
         let ws_url = voice_stream_path(&session.id);
-        let ws_protocol = voice_stream_protocol(session.ws_ticket());
+        let ws_protocol =
+            voice_stream_protocol(&session.stream_tickets().issue(auth.decision_actor_id()));
         Ok(Json(json!({
             "session": {
                 "id": session.id,
@@ -7308,6 +7509,7 @@ async fn stream_voice_session(
     Path(id): Path<String>,
     Query(query): Query<VoiceStreamQuery>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     upgrade: axum::extract::WebSocketUpgrade,
 ) -> ApiResult<Response> {
     let voice_state = state.runtime.voice_state().await;
@@ -7316,20 +7518,8 @@ async fn stream_voice_session(
         .get_session(&id)
         .await
         .ok_or_else(|| ApiError::not_found("voice session not found"))?;
-    let offered_ticket = headers
-        .get(header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|value| value.to_str().ok())
-        .into_iter()
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .find_map(|protocol| protocol.strip_prefix("brazier.voice."));
-    if !offered_ticket.is_some_and(|ticket| session.accepts_ws_ticket(ticket)) {
-        return Err(ApiError {
-            status: StatusCode::UNAUTHORIZED,
-            message: "The voice stream ticket is invalid.".to_owned(),
-            fork_hints: None,
-        });
-    }
+    let (protocol, permit) =
+        authorize_voice_ticket(&state, session.stream_tickets(), &headers, &extensions).await?;
     let mut upstream_url =
         reqwest::Url::parse(&session.proxy_url().await).map_err(ApiError::internal)?;
     {
@@ -7344,11 +7534,63 @@ async fn stream_voice_session(
     upgrade_voice_stream(
         upgrade,
         upstream_url.as_str(),
-        voice_stream_protocol(session.ws_ticket()),
+        protocol,
         state.db,
         session.owner_client_id().to_owned(),
+        permit,
     )
     .await
+}
+
+async fn authorize_voice_ticket(
+    state: &AppState,
+    tickets: &voice::VoiceStreamTickets,
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+) -> ApiResult<(String, Option<crate::active_requests::Permit>)> {
+    let ticket = headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .find_map(|protocol| protocol.strip_prefix("brazier.voice."));
+    let (ticket, holder) = ticket
+        .and_then(|ticket| tickets.holder(ticket).map(|holder| (ticket, holder)))
+        .ok_or_else(|| ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "The voice stream ticket is invalid.".to_owned(),
+            fork_hints: None,
+        })?;
+    let permit = (holder != "owner").then(|| state.client_requests.register(&holder));
+    let paired_device = if holder == "owner" {
+        false
+    } else {
+        let client = state
+            .db
+            .api_client(&holder)
+            .await
+            .map_err(ApiError::internal)?
+            .filter(|client| client.revoked_at.is_none())
+            .ok_or_else(voice_owner_revoked)?;
+        !client.is_app_key()
+    };
+    if !paired_device
+        && let Some(shared) = extensions.get::<Arc<crate::remote_access::SharedApi>>()
+        && !extensions
+            .get::<ConnectInfo<crate::tls::Connection>>()
+            .is_some_and(|ConnectInfo(connection)| {
+                shared.authorize(
+                    connection,
+                    is_direct_loopback(&ClientAddr(Some(connection.addr)), headers),
+                )
+            })
+    {
+        return Err(ApiError::not_found(
+            "The OpenAI server is disabled on this listener.",
+        ));
+    }
+    Ok((voice_stream_protocol(ticket), permit))
 }
 
 async fn voice_owner_is_active(db: &crate::db::Database, owner: &str) -> bool {
@@ -7369,6 +7611,7 @@ async fn upgrade_voice_stream(
     protocol: String,
     db: crate::db::Database,
     owner: String,
+    permit: Option<crate::active_requests::Permit>,
 ) -> ApiResult<Response> {
     if !voice_owner_is_active(&db, &owner).await {
         return Err(voice_owner_revoked());
@@ -7378,7 +7621,7 @@ async fn upgrade_voice_stream(
         .map_err(ApiError::internal)?;
     Ok(upgrade
         .protocols([protocol])
-        .on_upgrade(move |downstream| proxy_voice_stream(downstream, upstream, db, owner))
+        .on_upgrade(move |downstream| proxy_voice_stream(downstream, upstream, db, owner, permit))
         .into_response())
 }
 
@@ -7399,8 +7642,17 @@ async fn proxy_voice_stream(
     >,
     db: crate::db::Database,
     owner: String,
+    permit: Option<crate::active_requests::Permit>,
 ) {
     tokio::select! {
+        biased;
+        _ = async {
+            if let Some(mut permit) = permit {
+                permit.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
         _ = wait_for_voice_revocation(&db, &owner), if owner != "owner" => {}
         _ = relay_voice_messages(&mut downstream, &mut upstream) => {}
     }
@@ -8450,6 +8702,7 @@ async fn list_models(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                 "repo_id": models_store::managed_repo_id(&model.id),
                 "projectors": projectors,
                 "conditioning": conditioning,
+                "supports_init_image": model.id.starts_with("sdcpp-image:") && sdcpp::supports_init_image(&state.data_dir, &model.id),
             })
         })
         .collect::<Vec<_>>();
@@ -9608,6 +9861,9 @@ async fn chat_completions(
                 conversation_id,
                 parent_id,
                 model: model.clone(),
+                persist_client_tool_calls: headers
+                    .get("x-brazier-persist-client-tool-calls")
+                    .is_some_and(|value| value == "1"),
             })
         }
         None => None,
@@ -9861,6 +10117,7 @@ struct PersistedTurn {
     conversation_id: String,
     parent_id: Option<String>,
     model: String,
+    persist_client_tool_calls: bool,
 }
 
 /// How often a waiting stream is told it is still waiting.
@@ -10015,7 +10272,7 @@ fn relay_turn(
         let mut answer = String::new();
         let mut reasoning = String::new();
         let mut media = Vec::new();
-        let mut client_tools = false;
+        let mut client_tools = None;
         // Why the turn ended early, and the error the client is still owed.
         let (unfinished, failure) = loop {
             let item = tokio::select! {
@@ -10049,8 +10306,8 @@ fn relay_turn(
                     }
                     false
                 }
-                Ok(StreamEvent::ClientToolCalls(_)) => {
-                    client_tools = true;
+                Ok(StreamEvent::ClientToolCalls(calls)) => {
+                    client_tools = Some(llama::tool_calls_to_json(calls));
                     false
                 }
                 Ok(StreamEvent::End) => true,
@@ -10058,9 +10315,18 @@ fn relay_turn(
                 Err(_) => break ("failed", Some(item)),
             };
             if ended {
-                // A turn that hands tool calls back to the client is not complete.
-                if !client_tools {
-                    match save_turn(&turn, transcript, answer, reasoning, media, None).await {
+                if client_tools.is_none() || turn.persist_client_tool_calls {
+                    match save_turn(
+                        &turn,
+                        transcript,
+                        answer,
+                        reasoning,
+                        media,
+                        client_tools,
+                        None,
+                    )
+                    .await
+                    {
                         Ok(saved) => {
                             *saved_turn
                                 .lock()
@@ -10082,7 +10348,7 @@ fn relay_turn(
         };
         // What was written before a stop or a failure is kept, marked as unfinished,
         // so the reply on screen does not vanish. The client reads it once the turn is over.
-        if !client_tools {
+        if client_tools.is_none() {
             let (transcript, cut) = finished_rounds(transcript);
             if let Some((text, thinking)) = cut {
                 answer = text;
@@ -10099,6 +10365,7 @@ fn relay_turn(
                 answer,
                 reasoning,
                 media,
+                None,
                 Some(unfinished),
             )
             .await
@@ -10165,6 +10432,7 @@ async fn save_turn(
     answer: String,
     reasoning: String,
     media: Vec<(String, brazier_runtime::tools::ToolMedia)>,
+    mut client_tool_calls: Option<Value>,
     // "cancelled" or "failed" for a reply that did not run to its end.
     unfinished: Option<&str>,
 ) -> anyhow::Result<Vec<Value>> {
@@ -10178,6 +10446,18 @@ async fn save_turn(
     let mut saved = Vec::new();
     let mut parent = turn.parent_id.clone();
     let mut drafts = Vec::new();
+    if let Some(Value::Array(calls)) = client_tool_calls.as_mut() {
+        let already_recorded = transcript
+            .iter()
+            .rev()
+            .find_map(|message| message.tool_calls.as_ref().and_then(Value::as_array));
+        if let Some(already_recorded) = already_recorded {
+            calls.retain(|call| !already_recorded.iter().any(|old| old["id"] == call["id"]));
+        }
+        if calls.is_empty() {
+            client_tool_calls = None;
+        }
+    }
     for message in transcript {
         let role = match message.role.as_str() {
             "assistant" => brazier_protocol::types::Role::Assistant,
@@ -10214,6 +10494,7 @@ async fn save_turn(
     // and one cut off after its tools ran, before any text, is still marked as cut off.
     if !answer.trim().is_empty()
         || !reasoning.trim().is_empty()
+        || client_tool_calls.is_some()
         || (unfinished.is_some() && !drafts.is_empty())
     {
         drafts.push(CreateMessage {
@@ -10221,7 +10502,7 @@ async fn save_turn(
             role: brazier_protocol::types::Role::Assistant,
             content: json!(answer),
             model: Some(turn.model.clone()),
-            tool_calls: None,
+            tool_calls: client_tool_calls,
             tool_call_id: None,
             source: None,
             correlation_id: None,
@@ -12451,7 +12732,9 @@ mod tests {
                 .unwrap(),
             ),
             gpu_queue: Arc::default(),
+            video_requests: Arc::default(),
             automations: Arc::default(),
+            client_requests: Arc::default(),
         }
     }
 
@@ -14574,6 +14857,7 @@ mod tests {
             conversation_id: conversation.id.clone(),
             parent_id: Some(parent.to_owned()),
             model: "test-model".to_owned(),
+            persist_client_tool_calls: false,
         };
         let slot = || Arc::new(std::sync::Mutex::new(None::<Value>));
 
@@ -14826,6 +15110,74 @@ mod tests {
             after_partial[13].content[0]["brazier_blob"]["sha256"],
             image.sha256
         );
+
+        for (index, (persist, includes_transcript)) in [(false, true), (true, true), (true, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let (tx, source) = mpsc::channel(8);
+            let saved = slot();
+            let mut handoff = turn(&stored[3].id);
+            handoff.persist_client_tool_calls = persist;
+            let mut relayed = relay_turn(source, Some(handoff), Arc::clone(&saved));
+            let call = llama::AccumulatedToolCall {
+                id: "chat-computer-1".into(),
+                name: "computer_use".into(),
+                arguments: r#"{"action":"screenshot"}"#.into(),
+            };
+            for event in [
+                StreamEvent::Content("Let me look at the page.".into()),
+                StreamEvent::Reasoning("I need a screenshot.".into()),
+            ] {
+                tx.send(Ok(event)).await.unwrap();
+            }
+            if includes_transcript {
+                let mut handoff = message(
+                    "assistant",
+                    json!("Let me look at the page."),
+                    Some(llama::tool_calls_to_json(std::slice::from_ref(&call))),
+                    None,
+                );
+                handoff.reasoning_content = Some("I need a screenshot.".into());
+                tx.send(Ok(StreamEvent::TranscriptMessage(handoff)))
+                    .await
+                    .unwrap();
+            }
+            tx.send(Ok(StreamEvent::ClientToolCalls(vec![call])))
+                .await
+                .unwrap();
+            tx.send(Ok(StreamEvent::End)).await.unwrap();
+            while relayed.recv().await.is_some() {}
+            let reported = saved.lock().unwrap().take();
+            let messages = state
+                .db
+                .user(ADMIN)
+                .list_messages(&conversation.id)
+                .await
+                .unwrap();
+            assert_eq!(messages.len(), 14 + index);
+            if persist {
+                let reported = reported.unwrap();
+                assert_eq!(reported.as_array().unwrap().len(), 1);
+                assert_eq!(reported[0]["id"], messages[13 + index].id);
+                assert_eq!(reported[0]["parent_id"], stored[3].id);
+                assert_eq!(reported[0]["content"], "Let me look at the page.");
+                assert_eq!(
+                    reported[0]["metadata"]["reasoning_content"],
+                    "I need a screenshot."
+                );
+                assert_eq!(reported[0]["tool_calls"][0]["id"], "chat-computer-1");
+                assert_eq!(
+                    reported[0]["tool_calls"][0]["function"]["name"],
+                    "computer_use"
+                );
+            } else {
+                assert!(
+                    reported.is_none(),
+                    "legacy clients still save their own handoff"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -15010,6 +15362,101 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn request_cancel_interrupts_video_preparation_before_engine_registration() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let auth = AuthContext::owner("Test");
+        let active = generation_turn(&state, &auth).await.unwrap();
+        let id = Uuid::new_v4();
+        let request = state.video_requests.start(&auth.user_id, Some(id)).unwrap();
+        let other = state.video_requests.start(&auth.user_id, None).unwrap();
+        let app = router(state.clone());
+        let mut prepared = Box::pin(video_preparation(
+            &request.cancel,
+            std::future::pending::<ApiResult<()>>(),
+        ));
+        assert!(futures::poll!(&mut prepared).is_pending());
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/generate/cancel",
+            json!({"request_id": id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["cancelled"], true);
+        assert_eq!(prepared.await.unwrap_err().status, StatusCode::CONFLICT);
+        assert!(other.cancel.check().is_ok());
+        drop((active, request));
+        let (_, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/generate/cancel",
+            json!({"request_id": id}),
+        )
+        .await;
+        assert_eq!(body["cancelled"], false);
+    }
+
+    #[tokio::test]
+    async fn paired_inference_client_can_read_default_model_conditioning() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+        let model = sdcpp::image_root(dir.path()).join("test/model");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.gguf"), b"weights").unwrap();
+        std::fs::write(
+            model.join("manifest.json"),
+            br#"{"modality":"image","args":{},"single_file":"model.gguf","supports_init_image":false}"#,
+        )
+        .unwrap();
+        let id = "sdcpp-image:test/model";
+        let mut settings = state.runtime.settings().await;
+        settings.default_image_gen_model = Some(id.into());
+        state.runtime.update_settings(settings).await.unwrap();
+
+        let pairing = state
+            .db
+            .create_pairing_request(
+                "Generate",
+                &[crate::client_auth::ClientScope::Inference],
+                60,
+            )
+            .await
+            .unwrap();
+        let client = state
+            .db
+            .claim_pairing_request(&pairing.request.id, &pairing.code)
+            .await
+            .unwrap();
+        let app = router(state);
+        let (status, capabilities) = request_with_api_key(
+            &app,
+            "GET",
+            "/api/v1/capabilities",
+            Value::Null,
+            &client.api_key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{capabilities}");
+        assert_eq!(
+            capabilities["features"]["generation_interfaces"]["image_gen"]["default_model_id"],
+            id
+        );
+        let (status, models) =
+            request_with_api_key(&app, "GET", "/v1/models", Value::Null, &client.api_key).await;
+        assert_eq!(status, StatusCode::OK, "{models}");
+        assert!(
+            models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| { model["id"] == id && model["supports_init_image"] == false })
+        );
     }
 
     #[tokio::test]
@@ -15210,6 +15657,7 @@ mod tests {
                         voice_stream_protocol("test-ticket"),
                         db,
                         owner,
+                        None,
                     )
                     .await
                 }),
@@ -15248,6 +15696,405 @@ mod tests {
         ));
         assert!(voice_owner_is_active(&state.db, "owner").await);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn ticketed_voice_streams_follow_the_shared_listener_policy() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let db = &state.db;
+        let app_key = db.create_app_key("Voice app").await.unwrap();
+        let invite = db
+            .create_pairing_request("Tablet", &[crate::client_auth::ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let device = db
+            .claim_pairing_request(&invite.request.id, &invite.code)
+            .await
+            .unwrap();
+        let tickets = Arc::new(voice::VoiceStreamTickets::default());
+        let app_protocol = voice_stream_protocol(&tickets.issue(&app_key.client.id));
+        let owner_protocol = voice_stream_protocol(&tickets.issue("owner"));
+        let device_auth =
+            AuthContext::paired(device.client.clone(), &db.admin_user().await.unwrap());
+        require_voice_session_owner(&state, &device_auth, "owner")
+            .await
+            .unwrap();
+        let device_protocol =
+            voice_stream_protocol(&tickets.issue(device_auth.decision_actor_id()));
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        const UPSTREAM_PATH: &str = "/api/chat";
+        let upstream = tokio::spawn(async move {
+            let upstream_app = Router::new().route(
+                UPSTREAM_PATH,
+                get(|upgrade: axum::extract::WebSocketUpgrade| async move {
+                    upgrade.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(message)) = socket.next().await {
+                            if socket.send(message).await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                }),
+            );
+            axum::serve(upstream_listener, upstream_app).await.unwrap();
+        });
+        const STREAM_PATH: &str = "/api/v1/voice/sessions/local/stream";
+        let app = Router::new().route(
+            STREAM_PATH,
+            get({
+                let state = state.clone();
+                move |headers: HeaderMap,
+                      extensions: axum::http::Extensions,
+                      upgrade: axum::extract::WebSocketUpgrade| {
+                    let state = state.clone();
+                    let tickets = tickets.clone();
+                    async move {
+                        let (protocol, permit) =
+                            authorize_voice_ticket(&state, &tickets, &headers, &extensions).await?;
+                        upgrade_voice_stream(
+                            upgrade,
+                            &format!("ws://{upstream_addr}{UPSTREAM_PATH}"),
+                            protocol,
+                            state.db,
+                            "owner".into(),
+                            permit,
+                        )
+                        .await
+                    }
+                }
+            }),
+        );
+        let controller =
+            crate::remote_access::RemoteAccess::new(dir.path().into(), app, None, None);
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut settings = crate::remote_access::OpenAiServer {
+            enabled: true,
+            localhost_only: false,
+            require_api_key: true,
+            port,
+            allow_insecure_remote: false,
+        };
+        controller.configure_server(db, settings).await.unwrap();
+        let connect = |protocol: &str| {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+            let mut request = format!("ws://127.0.0.1:{port}{STREAM_PATH}")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert(header::SEC_WEBSOCKET_PROTOCOL, protocol.parse().unwrap());
+            tokio_tungstenite::connect_async(request)
+        };
+        let (mut app, _) = connect(&app_protocol).await.unwrap();
+        let (mut paired, _) = connect(&device_protocol).await.unwrap();
+        settings.enabled = false;
+        controller.configure_server(db, settings).await.unwrap();
+        let timeout = std::time::Duration::from_secs(3);
+        assert!(matches!(
+            tokio::time::timeout(timeout, app.next()).await.unwrap(),
+            None | Some(Err(_))
+        ));
+        for protocol in [&app_protocol, &owner_protocol] {
+            assert!(
+                matches!(connect(protocol).await.unwrap_err(), tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == StatusCode::NOT_FOUND)
+            );
+        }
+        let (new_paired, _) = connect(&device_protocol).await.unwrap();
+        drop(new_paired);
+        let message = tokio_tungstenite::tungstenite::Message::Binary(vec![1].into());
+        paired.send(message.clone()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(timeout, paired.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            message
+        );
+        revoke_api_client(
+            State(state.clone()),
+            Extension(AuthContext::owner("owner")),
+            Path(device.client.id),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(timeout, paired.next()).await.unwrap(),
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+        ));
+        assert!(
+            matches!(connect(&device_protocol).await.unwrap_err(), tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == StatusCode::UNAUTHORIZED)
+        );
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn a_device_can_receive_success_when_revoking_its_own_key() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+        let invite = state
+            .db
+            .create_pairing_request("Tablet", &[crate::client_auth::ClientScope::Management], 60)
+            .await
+            .unwrap();
+        let device = state
+            .db
+            .claim_pairing_request(&invite.request.id, &invite.code)
+            .await
+            .unwrap();
+        let app = router(state);
+        let path = format!("/api/v1/auth/clients/{}", device.client.id);
+        let (status, _) =
+            request_with_api_key(&app, "DELETE", &path, Value::Null, &device.api_key).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = request_with_api_key(
+            &app,
+            "GET",
+            "/api/v1/daemon/info",
+            Value::Null,
+            &device.api_key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn revoking_an_earlier_client_does_not_cut_off_a_reused_connection() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+        let first = state.db.create_app_key("First client").await.unwrap();
+        let second = state.db.create_app_key("Second client").await.unwrap();
+        let app = Router::new()
+            .route("/v1/peer", get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }))
+            .route("/v1/stream", get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
+                Sse::new(stream! {
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data(peer.to_string()));
+                    std::future::pending::<()>().await;
+                })
+            }))
+            .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let peer = client
+            .get(format!("{origin}/v1/peer"))
+            .bearer_auth(first.api_key)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let mut response = client
+            .get(format!("{origin}/v1/stream"))
+            .bearer_auth(second.api_key)
+            .send()
+            .await
+            .unwrap();
+        let chunk = response.chunk().await.unwrap().unwrap();
+        assert_eq!(chunk, format!("data: {peer}\n\n"));
+        let revoke = |id| {
+            revoke_api_client(
+                State(state.clone()),
+                Extension(AuthContext::owner("owner")),
+                Path(id),
+            )
+        };
+        revoke(first.client.id).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), response.chunk())
+                .await
+                .is_err()
+        );
+        revoke(second.client.id).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), response.chunk())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_server_shutdown_and_device_revocation_interrupt_only_their_streams() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+        let pair = state
+            .db
+            .create_pairing_request("Tablet", &[crate::client_auth::ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let paired = state
+            .db
+            .claim_pairing_request(&pair.request.id, &pair.code)
+            .await
+            .unwrap();
+        let pending = state
+            .db
+            .create_pairing_request(
+                "Pending tablet",
+                &[crate::client_auth::ClientScope::Inference],
+                60,
+            )
+            .await
+            .unwrap();
+        let app_key = state.db.create_app_key("OpenAI app").await.unwrap();
+        let app = Router::new()
+            .route(
+                "/v1/test",
+                get(|| async {
+                    Sse::new(stream! {
+                        yield Ok::<_, std::convert::Infallible>(Event::default().data("started"));
+                        std::future::pending::<()>().await;
+                    })
+                }),
+            )
+            .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+        let controller =
+            crate::remote_access::RemoteAccess::new(dir.path().into(), app, None, None);
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut settings = crate::remote_access::OpenAiServer {
+            enabled: true,
+            localhost_only: false,
+            require_api_key: true,
+            port,
+            allow_insecure_remote: false,
+        };
+        controller
+            .configure_server(&state.db, settings)
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{port}/v1/test");
+        let timeout = std::time::Duration::from_secs(3);
+        let connect = |key: &str| client.get(&url).bearer_auth(key).send();
+        let mut app_stream = tokio::time::timeout(timeout, connect(&app_key.api_key))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut device_stream = tokio::time::timeout(timeout, connect(&paired.api_key))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            app_stream.chunk().await.unwrap().unwrap(),
+            "data: started\n\n"
+        );
+        assert_eq!(
+            device_stream.chunk().await.unwrap().unwrap(),
+            "data: started\n\n"
+        );
+        assert!(
+            controller
+                .disable_from_connections(&state.db)
+                .await
+                .unwrap()
+                .listening
+        );
+        assert!(
+            state
+                .db
+                .claim_pairing_request(&pending.request.id, &pending.code)
+                .await
+                .is_err()
+        );
+        assert!(controller.server_settings(&state.db).await.unwrap().enabled);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), app_stream.chunk())
+                .await
+                .is_err()
+        );
+        settings.enabled = false;
+        controller
+            .configure_server(&state.db, settings)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(timeout, app_stream.chunk())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            connect(&app_key.api_key).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        settings.enabled = true;
+        settings.localhost_only = true;
+        controller
+            .configure_server(&state.db, settings)
+            .await
+            .unwrap();
+        assert_eq!(
+            connect(&app_key.api_key).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth(&app_key.api_key)
+                .header("X-Forwarded-For", "192.0.2.1")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        settings.enabled = false;
+        controller
+            .configure_server(&state.db, settings)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), device_stream.chunk())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            revoke_api_client(
+                State(state.clone()),
+                Extension(AuthContext::owner("owner")),
+                Path(paired.client.id)
+            )
+            .await
+            .unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            tokio::time::timeout(timeout, device_stream.chunk())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            connect(&paired.api_key).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(
+            !controller
+                .disable_from_connections(&state.db)
+                .await
+                .unwrap()
+                .listening
+        );
     }
 
     #[tokio::test]

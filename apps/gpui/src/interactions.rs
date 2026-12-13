@@ -45,6 +45,208 @@ async fn in_workspace(
 }
 
 #[gpui_kit::test]
+async fn chat_reconnect_follows_only_the_selected_non_private_turn(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.receive(Event::Thread("chat".into(), vec![]), w, cx);
+            v.receive(Event::Watching("different-chat".into(), true), w, cx);
+            assert!(!v.watching);
+            v.receive(Event::Watching("chat".into(), true), w, cx);
+            assert!(v.watching);
+            v.receive(Event::Polled(Some("Host offline".into())), w, cx);
+            assert!(v.watching);
+            assert!(v.sync_error.is_some());
+            v.receive(
+                Event::Snapshot("chat".into(), vec![
+                    json!({"id":"p","role":"user","content":"Question"}),
+                    json!({"id":"a","role":"assistant","parent_id":"p","content":"Saved response"}),
+                ], false),
+                w,
+                cx,
+            );
+            v.receive(Event::Polled(None), w, cx);
+            assert!(!v.watching);
+            assert!(v.sync_error.is_none());
+            assert_eq!(v.messages[1]["content"], "Saved response");
+            v.reset_chat(true, w, cx);
+            v.receive(Event::Thread("chat".into(), vec![json!({"id":"a"})]), w, cx);
+            v.receive(Event::Watching("chat".into(), true), w, cx);
+            assert!(v.options.private && v.messages.is_empty() && !v.watching);
+        });
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn incognito_previews_inline_images_but_never_loads_host_or_file_urls(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.reset_chat(true, w, cx);
+            v.receive(Event::Thread(String::new(), vec![json!({
+                "id":"private", "role":"user", "content":[
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII="}},
+                    {"type":"image_url","image_url":{"url":"https://host.example/private.png"}},
+                    {"type":"image_url","image_url":{"url":"file:///private.png"}},
+                    {"type":"brazier_blob","brazier_blob":{"sha256":"host-blob","mime_type":"image/png"}}
+                ]
+            })]), w, cx);
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find_all("expand-image").len(), 1);
+        assert!(w.try_find("save").is_none());
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| v.reset_chat(false, w, cx));
+        w.render_frame(cx);
+        assert!(w.try_find("expand-image").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn reopening_a_streaming_conversation_selects_it_again(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            let id = "running";
+            v.receive(Event::Thread(id.into(), vec![]), w, cx);
+            v.start(Job::Send {
+                chat: id.into(),
+                model: "test".into(),
+                prompt: "Question".into(),
+                history: vec![],
+                options: Default::default(),
+                branching: false,
+            });
+            assert!(matches!(requests.try_recv(), Ok(Job::Send { .. })));
+            v.new_chat(false, w, cx);
+            let reply = vec![json!({"id":"a","role":"assistant","content":"Answer"})];
+            v.receive(Event::StreamThread(id.into(), reply.clone()), w, cx);
+            assert!(v.chat.is_empty() && v.messages.is_empty());
+
+            v.start(Job::Open(id.into()));
+            assert!(matches!(requests.try_recv(), Ok(Job::Open(chat)) if chat == id));
+            v.receive(Event::Thread(id.into(), vec![]), w, cx);
+            assert_eq!(v.chat, id);
+            v.receive(Event::Watching(id.into(), true), w, cx);
+            assert!(v.watching);
+            v.receive(Event::StreamThread(id.into(), reply), w, cx);
+            v.receive(Event::Watching(id.into(), false), w, cx);
+            v.receive(Event::StreamFinished(id.into(), Ok(())), w, cx);
+            assert_eq!(v.messages[0]["content"], "Answer");
+            assert!(!v.streaming && !v.watching);
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn attachment_picker_does_not_open_while_streaming(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.streaming = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("file", cx);
+    })
+    .await;
+    assert!(!cx.did_prompt_for_paths());
+}
+
+#[gpui_kit::test]
+async fn trailing_chat_completion_preserves_the_rest_of_the_draft(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        w.input("Explain /mo", cx);
+        w.press("tab", cx);
+        assert_eq!(
+            view.read(cx).draft.read(cx).value().as_ref(),
+            "Explain /model "
+        );
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn disabled_zots_offer_a_path_to_automations_settings(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(
+                    Page::Zots,
+                    json!({
+                        "settings":{"persistent_agent_enabled":false},
+                        "agents":[{"id":"primary","name":"Zot","status":"active","unread_count":2}]
+                    }),
+                    String::new(),
+                ),
+                w,
+                cx,
+            );
+        });
+        assert!(view.read(cx).zots.selected_id.is_none());
+        w.render_frame(cx);
+        assert!(w.try_find(("zot-nav", 0usize)).is_none());
+        w.click("zot-setup-automations", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Preferences(
+                crate::settings::Section::Automations
+            ))))
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn selecting_a_zot_closes_the_creation_form(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Zots;
+            v.panel = json!({
+                "settings":{"persistent_agent_enabled":true},
+                "access":{"additional_agents_allowed":true,"available_additional_slots":1},
+                "agents":[{"id":"primary","name":"Zot","status":"active"}]
+            });
+            cx.notify();
+        });
+        w.click("new-zot-workspace", cx);
+        w.click(("zot-nav", 0usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("zot-tab-settings").is_some());
+        assert_eq!(view.read(cx).zots.selected_id.as_deref(), Some("primary"));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn a_zot_reply_is_cached_in_chat_mode_without_marking_it_read(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        let overview = json!({
+            "settings":{"persistent_agent_enabled":true},
+            "agents":[{"id":"primary","name":"Zot","status":"active"}]
+        });
+        let messages = vec![json!({"content":"Saved reply"})];
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(Page::Zots, overview.clone(), String::new()),
+                w,
+                cx,
+            );
+            v.page = Page::Chat;
+            assert!(!v.zot_detail_loaded("primary", messages.clone(), vec![]));
+            assert_eq!(v.zots.messages, messages);
+            v.receive(Event::Panel(Page::Zots, overview, String::new()), w, cx);
+            assert_eq!(v.zots.messages, messages);
+            assert!(v.zot_detail_loaded("primary", messages, vec![]));
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn sidebar_toggle_preserves_width_and_workspace(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         assert_eq!(view.read(cx).sidebar_width, crate::shell::SIDEBAR_IDEAL);
@@ -474,20 +676,49 @@ async fn automations_keep_the_active_tab_after_refresh(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
-async fn fixed_port_control_is_independent_of_network_access(cx: &mut TestAppContext) {
+async fn openai_server_requires_keys_when_listening_on_the_network(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         open_settings(
             view,
             Section::Server,
-            json!({"local_port":7615,"network_port":7614,"access":{"local_api_port":null}}),
+            json!({"server_port":7614,"enabled":false,"localhost_only":true,"require_api_key":true,
+                "access":{"openai_server":{}}}),
             w,
             cx,
         );
-        w.click("open-local", cx);
+        w.click("enabled", cx);
+        w.click("require_api_key", cx);
+        w.click("save-server", cx);
         assert!(matches!(
             requests.try_recv(),
-            Ok(Job::Work(Command::Configure(Change::LocalPort(Some(7615)))))
+            Ok(Job::Work(Command::Configure(Change::OpenAiServer(settings))))
+                if settings == json!({"enabled":true,"localhost_only":true,"require_api_key":false,"port":7614,"allow_insecure_remote":false})
         ));
+        w.click("localhost_only", cx);
+        w.click("require_api_key", cx);
+        w.click("save-server", cx);
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn openai_server_navigation_protects_unsaved_switches(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        open_settings(
+            view,
+            Section::Server,
+            json!({"server_port":7614,"enabled":false,"localhost_only":true,"require_api_key":true,
+                "access":{"openai_server":{}}}),
+            w,
+            cx,
+        );
+        w.click("enabled", cx);
+        view.update(cx, |view, cx| {
+            view.execute(&Entry::Visit(Page::Preferences(Section::Engine)), w, cx)
+        });
+        w.render_frame(cx);
+        w.click("keep-settings", cx);
         assert!(requests.try_recv().is_err());
     })
     .await;
@@ -608,6 +839,37 @@ async fn generation_enter_submits_multiline_prompt(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn generation_history_only_replaces_the_draft_on_reuse(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"data": [{
+                "id": "older",
+                "modality": "video",
+                "blob": {"mime_type": "video/mp4"},
+                "metadata": {"prompt": "reused prompt", "fps": 24, "guidance": 2.5, "seed": 42}
+            }]});
+            v.fields.generate.update(cx, |field, cx| {
+                field.set_value("new draft", w, cx);
+            });
+            cx.notify();
+        });
+        w.click(("generation-history", 0usize), cx);
+        assert_eq!(view.read(cx).fields.generate.read(cx).value(), "new draft");
+        assert!(requests.try_recv().is_err());
+        w.click("reuse-gen", cx);
+        assert_eq!(view.read(cx).fields.generate.read(cx).value(), "reused prompt");
+        view.update(cx, |v, cx| v.submit_generation(cx));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Generate(kind, _, body, _)))
+                if kind == "video" && body["fps"] == 24 && body["guidance"] == 2.5 && body["seed"] == 42
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn enter_continues_idle_agent_once(cx: &mut TestAppContext) {
     let mut requests = in_workspace(cx, |view, _, w, cx| {
         view.update(cx, |v, cx| {
@@ -639,6 +901,9 @@ async fn agent_starters_fill_the_draft_without_running(cx: &mut TestAppContext) 
             "Run the test suite and report what fails."
         );
         assert!(draft.focus_handle(cx).is_focused(w));
+        assert!(requests.try_recv().is_err());
+        w.click(("agent-suggestion", 2usize), cx);
+        assert_eq!(view.read(cx).fields.agent_settings.worktree, Some(false));
         assert!(requests.try_recv().is_err());
     })
     .await;

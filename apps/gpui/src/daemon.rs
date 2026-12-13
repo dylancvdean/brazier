@@ -12,6 +12,7 @@ pub struct Daemon {
     client: Client,
     origin: String,
     key: String,
+    is_local: bool,
     local_control: Option<String>,
     _owner: Option<Owner>,
 }
@@ -23,18 +24,12 @@ impl Drop for Owner {
         if self.0.try_wait().is_ok_and(|status| status.is_some()) {
             return;
         }
-        #[cfg(unix)]
-        {
-            // The child has not been reaped, so its PID cannot be reused.
-            unsafe {
-                libc::kill(self.0.id() as _, libc::SIGTERM);
+        drop(self.0.stdin.take());
+        for _ in 0..60 {
+            if let Ok(Some(_)) = self.0.try_wait() {
+                return;
             }
-            for _ in 0..60 {
-                if let Ok(Some(_)) = self.0.try_wait() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            std::thread::sleep(Duration::from_millis(50));
         }
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -102,6 +97,7 @@ impl Daemon {
             client,
             origin,
             key,
+            is_local: false,
             _owner: None,
         };
         let info = checked(
@@ -129,13 +125,21 @@ impl Daemon {
             client: self.client.clone(),
             origin: self.origin.clone(),
             key: self.key.clone(),
+            is_local: self.is_local,
             local_control: None,
             _owner: None,
         }
     }
 
+    pub(crate) fn computer_client(&self) -> Self {
+        Self {
+            local_control: self.local_control.clone(),
+            ..self.background_client()
+        }
+    }
+
     pub fn preference_scope(&self) -> String {
-        if self.local_control.is_some() || self.origin.starts_with("http://") {
+        if self.is_local() {
             return "local".into();
         }
         use sha2::{Digest, Sha256};
@@ -147,6 +151,9 @@ impl Daemon {
     }
     pub fn owns_child(&self) -> bool {
         self._owner.is_some()
+    }
+    pub fn is_local(&self) -> bool {
+        self.is_local
     }
     pub fn origin(&self) -> &str {
         &self.origin
@@ -187,6 +194,7 @@ impl Daemon {
                     client,
                     origin: origin.to_owned(),
                     key,
+                    is_local: true,
                     local_control: info["local_control_key"].as_str().map(str::to_owned),
                     _owner: owner,
                 });
@@ -194,10 +202,11 @@ impl Daemon {
             if !started {
                 let child = Command::new(binary)
                     .arg("--desktop")
+                    .arg("--shutdown-on-stdin-close")
                     .arg("--data-dir")
                     .arg(dir)
                     .env_remove("BRAZIER_API_KEY")
-                    .stdin(Stdio::null())
+                    .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .spawn()
                     .with_context(|| format!("Start {}", binary.display()))?;
@@ -215,12 +224,29 @@ impl Daemon {
     }
 
     pub fn local_request(&self, path: &str) -> Result<RequestBuilder> {
+        self.local_control_request(Method::POST, path)
+    }
+    pub fn has_local_control(&self) -> bool {
+        self.local_control.is_some()
+    }
+    #[cfg(test)]
+    pub fn test_daemon(proof: Option<&str>) -> Self {
+        Self {
+            client: Client::new(),
+            origin: "http://127.0.0.1:1234".into(),
+            key: "fixture".into(),
+            is_local: true,
+            local_control: proof.map(str::to_owned),
+            _owner: None,
+        }
+    }
+    pub fn local_control_request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
         let proof = self
             .local_control
             .as_ref()
             .context("Desktop control requires a local daemon")?;
         Ok(self
-            .request(Method::POST, path)
+            .request(method, path)
             .header("x-brazier-local-control", proof))
     }
     pub async fn access(&self, enabled: bool) -> Result<()> {

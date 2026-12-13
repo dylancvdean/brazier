@@ -1564,7 +1564,7 @@ fn extract_release_archive(archive_path: &Path, bin_dir: &Path) -> anyhow::Resul
 
 /// Best-effort check that a binary can start (shared libraries resolve).
 pub fn binary_appears_runnable(binary: &Path) -> bool {
-    let mut command = std::process::Command::new(binary);
+    let mut command = crate::runtime_process::std_command(binary);
     command
         .arg("--version")
         .stdout(Stdio::null())
@@ -2312,7 +2312,7 @@ impl LlamaServer {
         let port = listener.local_addr()?.port();
         drop(listener);
 
-        let mut command = Command::new(binary);
+        let mut command = crate::runtime_process::command(binary);
         command
             .arg("-m")
             .arg(model_path)
@@ -2853,17 +2853,16 @@ pub fn loopback_url(addr: SocketAddr) -> String {
 fn prepend_library_path(command: &mut std::process::Command, dir: &Path) {
     #[cfg(unix)]
     {
-        let key = if cfg!(target_os = "macos") {
-            "DYLD_LIBRARY_PATH"
-        } else {
-            "LD_LIBRARY_PATH"
-        };
+        let key = crate::runtime_process::library_path_key();
         let mut paths = vec![dir.to_path_buf()];
         if let Some(existing) = std::env::var_os(key) {
             paths.extend(std::env::split_paths(&existing));
         }
         if let Ok(joined) = std::env::join_paths(paths) {
-            command.env(key, joined);
+            command.env(
+                crate::runtime_process::library_path_key_for(command),
+                joined,
+            );
         }
     }
     #[cfg(windows)]

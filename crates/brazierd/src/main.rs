@@ -35,6 +35,9 @@ struct Args {
     /// Publish owner-only readiness for local desktop launchers.
     #[arg(long, conflicts_with = "service")]
     desktop: bool,
+    /// Shut down when the launching desktop closes its private stdin pipe.
+    #[arg(long, requires = "desktop", conflicts_with = "api_keys_stdin")]
+    shutdown_on_stdin_close: bool,
     /// Override where service readiness metadata is written. It contains no
     /// credential and is owner-only on Unix.
     #[arg(long, requires = "service")]
@@ -144,6 +147,7 @@ fn engine_command(action: EngineCommand) -> anyhow::Result<()> {
         }],
     };
     let plan = extensions::plan(data.path(), request.clone())?;
+    brazier_runtime::runtime_process::contain_children()?;
     tokio::runtime::Runtime::new()?.block_on(async {
         let package = extensions::confirm(data.path().into(), request, plan.plan_hash).await?;
         let id = package.descriptor(&package.request.models[0]).id;
@@ -209,6 +213,14 @@ fn parse_stdin_api_keys(contents: &str) -> anyhow::Result<Vec<String>> {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if let Some(result) = brazier_runtime::runtime_process::run_helper() {
+        if let Err(error) = result {
+            eprintln!("runtime launch failed: {error:#}");
+            std::process::exit(brazier_runtime::runtime_process::LAUNCH_FAILED);
+        }
+        return Ok(());
+    }
     #[cfg(windows)]
     if let Some(code) = brazier_agent::agent_sandbox::maybe_run_windows_helper() {
         std::process::exit(code);
@@ -224,15 +236,15 @@ fn main() -> anyhow::Result<()> {
         return match command {
             Command::Engine { action } => engine_command(action),
             Command::DesktopConnections => {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 {
                     brazierd::desktop_connections::command(
                         &args.data_dir.unwrap_or_else(default_data_dir),
                     )
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                 {
-                    anyhow::bail!("shared desktop connections are available on macOS")
+                    anyhow::bail!("no OS credential store is supported on this platform")
                 }
             }
         };
@@ -258,6 +270,7 @@ fn main() -> anyhow::Result<()> {
         );
         std::process::exit(brazierd::local_daemon::DATA_DIR_BUSY_EXIT_CODE);
     };
+    brazier_runtime::runtime_process::contain_children()?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -353,7 +366,9 @@ async fn serve(
         agent_runs: Arc::default(),
         computer_broker: Arc::new(computer_broker),
         gpu_queue: Arc::default(),
+        video_requests: Arc::default(),
         automations: Arc::default(),
+        client_requests: Arc::default(),
     };
     // Gated-model access is watched on a daemon timer (every five minutes, up
     // to twenty-four checks) rather than on the settings page poll, so a grant
@@ -476,8 +491,8 @@ async fn serve(
     let agent_runs = state.agent_runs.clone();
     let automations = state.automations.clone();
     let result = axum::serve(
-        axum::serve::ListenerExt::tap_io(listener, |_| {}),
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        brazierd::tls::TrackedListener::new(listener),
+        app.into_make_service_with_connect_info::<brazierd::tls::Connection>(),
     )
     .with_graceful_shutdown(shutdown_signal(
         runtime,
@@ -486,6 +501,7 @@ async fn serve(
         automations_scheduler,
         hf_access_shutdown,
         hf_access_checker,
+        args.shutdown_on_stdin_close,
     ))
     .await;
     state.computer_broker.close_browsers().await;
@@ -499,6 +515,7 @@ async fn shutdown_signal(
     automations_scheduler: tokio::task::JoinHandle<()>,
     hf_access_shutdown: Arc<tokio::sync::Notify>,
     hf_access_checker: tokio::task::JoinHandle<()>,
+    shutdown_on_stdin_close: bool,
 ) {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
@@ -514,10 +531,28 @@ async fn shutdown_signal(
     };
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
+    let stdin_closed = async {
+        if !shutdown_on_stdin_close {
+            return std::future::pending::<()>().await;
+        }
+        let (closed, receiver) = tokio::sync::oneshot::channel();
+        // A blocking stdin read must not keep the Tokio runtime alive if another signal wins.
+        std::thread::spawn(move || {
+            if std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).is_ok() {
+                let _ = closed.send(());
+            }
+        });
+        if receiver.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::select! {
         () = ctrl_c => {},
         () = terminate => {},
+        () = stdin_closed => {},
     }
+    #[cfg(unix)]
+    brazier_runtime::runtime_process::stop_children();
     hf_access_shutdown.notify_one();
     hf_access_checker.abort();
     if let Err(error) = hf_access_checker.await

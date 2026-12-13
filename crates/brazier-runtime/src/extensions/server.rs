@@ -3,7 +3,7 @@ use std::{path::Path, process::Stdio, time::Duration};
 use anyhow::{Context, ensure};
 use tokio::{
     net::TcpListener,
-    process::{Child, Command},
+    process::Child,
     time::{sleep, timeout},
 };
 
@@ -170,7 +170,7 @@ impl Server {
                 })
             })
         };
-        let mut command = Command::new(&executable);
+        let mut command = crate::runtime_process::command(&executable);
         command
             .env_clear()
             .stdin(Stdio::null())

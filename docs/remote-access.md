@@ -234,8 +234,11 @@ Scopes stay per device: a user's phone can hold `inference` alone while their
 laptop also holds `management`.
 
 The daemon stores only SHA-256 digests of high-entropy client credentials. A
-credential is returned once when pairing is claimed. Revocation is effective
-on the next request and does not require a daemon restart.
+credential is returned once when pairing is claimed. Removing a device in
+Connections revokes its credential and closes its open connections without
+restarting the daemon. Turning off pairing cancels outstanding invitations
+without disconnecting paired devices. Turning off the OpenAI server closes its
+connections; paired devices can still use the pairing listener.
 
 ## Connect a desktop
 

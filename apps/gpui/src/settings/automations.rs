@@ -2,6 +2,186 @@ use super::*;
 use reqwest::Method;
 use schema::Kind::*;
 
+const DEFAULT_CADENCE_MINUTES: u64 = 720;
+
+fn schedule_defaults() -> Value {
+    json!({
+        "schedule_kind":"daily", "daily_hour":9, "daily_minute":0,
+        "interval_minutes":DEFAULT_CADENCE_MINUTES, "missed_policy":"coalesce", "enabled":true
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn schedule_defaults_to_nine_am_and_has_a_twelve_hour_interval_option() -> Result<()> {
+        let source = schedule_defaults();
+        for (kind, hour, minute, interval) in [
+            ("daily", json!(9), json!(0), Value::Null),
+            ("interval", Value::Null, Value::Null, json!(720)),
+        ] {
+            let change = Record::Job.command(
+                &source,
+                json!({"name":"Briefing","prompt":"Summarize.","schedule_kind":kind}),
+            )?;
+            let Some(Change::Automation(Method::POST, path, body)) = change else {
+                panic!("Expected a new job");
+            };
+            assert_eq!(path, "jobs");
+            assert_eq!(body["enabled"], true);
+            assert_eq!(body["daily_hour"], hour);
+            assert_eq!(body["daily_minute"], minute);
+            assert_eq!(body["interval_minutes"], interval);
+        }
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn new_schedules_inherit_zot_tools() -> Result<()> {
+        for agent_id in [Some("restricted-zot"), None] {
+            let Some(Change::Automation(Method::POST, _, body)) = Record::Job.command(
+                &schedule_defaults(),
+                json!({"name":"Briefing","prompt":"Summarize.","agent_id":agent_id}),
+            )?
+            else {
+                panic!("Expected a new job");
+            };
+            let job: brazier_protocol::automations::CreateScheduledJob =
+                serde_json::from_value(body)?;
+            assert_eq!(job.agent_id.as_deref(), agent_id);
+            assert_eq!(
+                job.allowed_tools,
+                if agent_id.is_some() {
+                    vec![]
+                } else {
+                    brazier_protocol::automations::default_zot_tools()
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn reassigning_a_standalone_schedule_clears_its_tool_override() -> Result<()> {
+        let mut source = schedule_defaults();
+        source["id"] = json!("job");
+        source["prompt"] = json!("Summarize.");
+        source["allowed_tools"] = json!(brazier_protocol::automations::default_zot_tools());
+        let Some(Change::Automation(Method::PATCH, path, body)) =
+            Record::Job.command(&source, json!({"agent_id":"restricted-zot"}))?
+        else {
+            panic!("Expected a schedule update");
+        };
+        assert_eq!(path, "jobs/job");
+        let patch: brazier_protocol::automations::UpdateScheduledJob =
+            serde_json::from_value(body)?;
+        assert_eq!(patch.agent_id, Some(Some("restricted-zot".into())));
+        assert_eq!(patch.allowed_tools, Some(Vec::new()));
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn making_a_zot_schedule_standalone_restores_default_tools() -> Result<()> {
+        let mut source = schedule_defaults();
+        source["id"] = json!("job");
+        source["prompt"] = json!("Summarize.");
+        source["agent_id"] = json!("restricted-zot");
+        source["allowed_tools"] = json!([]);
+        let Some(Change::Automation(Method::PATCH, _, body)) =
+            Record::Job.command(&source, json!({"agent_id":null}))?
+        else {
+            panic!("Expected a schedule update");
+        };
+        let patch: brazier_protocol::automations::UpdateScheduledJob =
+            serde_json::from_value(body)?;
+        assert_eq!(patch.agent_id, Some(None));
+        assert_eq!(
+            patch.allowed_tools,
+            Some(brazier_protocol::automations::default_zot_tools())
+        );
+
+        let Some(Change::Automation(Method::PATCH, _, body)) =
+            Record::Job.command(&source, json!({"name":"Renamed"}))?
+        else {
+            panic!("Expected a schedule update");
+        };
+        assert!(body.get("allowed_tools").is_none());
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn webhook_changes_stay_in_host_automation_settings() -> Result<()> {
+        for invalid in ["ftp://example.com", "https://", "not a URL"] {
+            assert!(settings_change(&Value::Null, json!({"notify_webhook_url":invalid})).is_err());
+        }
+        assert!(
+            settings_change(
+                &Value::Null,
+                json!({"notify_webhook_url":"https://api.pushover.net/1/messages.json"})
+            )
+            .is_err()
+        );
+        let pushover = format!(
+            "https://api.pushover.net/1/messages.json#{}:{}",
+            "a".repeat(30),
+            "b".repeat(30)
+        );
+        for valid in [
+            json!("https://ntfy.sh/my-topic"),
+            json!(pushover),
+            Value::Null,
+        ] {
+            let changes = json!({"notify_webhook_url":valid});
+            let Change::Settings(Section::Automations, original, patch) =
+                settings_change(&Value::Null, changes.clone())?
+            else {
+                panic!("Expected host Automation settings");
+            };
+            assert_eq!(original, Value::Null);
+            assert_eq!(patch, changes);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn settings_change(source: &Value, mut patch: Value) -> Result<Change> {
+    if patch["enabled"] == true || patch["persistent_agent_enabled"] == true {
+        patch["onboarding_completed"] = json!(true);
+    }
+    let empty = |key: &str| patch.get(key).unwrap_or(&source[key]).is_null();
+    ensure!(
+        empty("window_start_hour") == empty("window_end_hour"),
+        "Set both hours or leave both blank."
+    );
+    if let Some(webhook) = patch["notify_webhook_url"].as_str() {
+        ensure!(
+            webhook.len() <= 2048
+                && reqwest::Url::parse(webhook)
+                    .is_ok_and(
+                        |url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+                    ),
+            "Enter an HTTP or HTTPS notification webhook URL with a host."
+        );
+        let url = reqwest::Url::parse(webhook)?;
+        if url.host_str() == Some("api.pushover.net") {
+            let valid_key =
+                |key: &str| key.len() == 30 && key.bytes().all(|b| b.is_ascii_alphanumeric());
+            ensure!(
+                url.scheme() == "https"
+                    && url.path() == "/1/messages.json"
+                    && url
+                        .fragment()
+                        .and_then(|fragment| fragment.split_once(':'))
+                        .is_some_and(|(token, user)| valid_key(token) && valid_key(user)),
+                "For Pushover, enter https://api.pushover.net/1/messages.json#APP_TOKEN:USER_KEY."
+            );
+        }
+    }
+    Ok(Change::Settings(Automations, Value::Null, patch))
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Record {
     Zot,
@@ -115,19 +295,46 @@ impl Record {
             Self::Goal if create => format!("agents/{}/goals", text(&source["agent_id"])),
             Self::Goal => "goals".to_string(),
             Self::Job => {
+                if create && merged["agent_id"].is_string() {
+                    merged["allowed_tools"] = json!([]);
+                } else if changes["agent_id"].is_string()
+                    && changes["agent_id"] != source["agent_id"]
+                {
+                    changes["allowed_tools"] = json!([]);
+                } else if source["agent_id"].is_string()
+                    && changes.get("agent_id") == Some(&Value::Null)
+                {
+                    changes["allowed_tools"] =
+                        json!(brazier_protocol::automations::default_zot_tools());
+                }
                 ensure!(
                     source["kind"] == "dreaming" || !text(&merged["prompt"]).is_empty(),
                     "Enter a task prompt."
                 );
+                let kind_changed = changes.get("schedule_kind").is_some();
                 match merged["schedule_kind"].as_str() {
-                    Some("daily") => ensure!(
-                        merged["daily_hour"].is_number() && merged["daily_minute"].is_number(),
-                        "Enter the hour and minute for the daily run."
-                    ),
-                    Some("interval") => ensure!(
-                        merged["interval_minutes"].is_number(),
-                        "Enter the interval in minutes."
-                    ),
+                    Some("daily") => {
+                        ensure!(
+                            merged["daily_hour"].is_number() && merged["daily_minute"].is_number(),
+                            "Enter the hour and minute for the daily run."
+                        );
+                        merged["interval_minutes"] = Value::Null;
+                        if kind_changed {
+                            changes["interval_minutes"] = Value::Null;
+                        }
+                    }
+                    Some("interval") => {
+                        ensure!(
+                            merged["interval_minutes"].is_number(),
+                            "Enter the interval in minutes."
+                        );
+                        for key in ["daily_hour", "daily_minute"] {
+                            merged[key] = Value::Null;
+                            if kind_changed {
+                                changes[key] = Value::Null;
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 "jobs".into()
@@ -333,14 +540,18 @@ impl Desktop {
                         }
                     }
                 }
-                body.child(self.settings_fields(fields, cx))
+                body.child(caption(
+                    "Notification destinations: an ntfy topic or a compatible HTTP(S) webhook.",
+                    cx,
+                ))
+                .child(self.settings_fields(fields, cx))
             }
             1 => {
                 body = body.child(self.automation_editor(
                     "new-zot",
                     "New Zot…",
                     Record::Zot,
-                    json!({"use_shared_memory":false,"allowed_tools":[]}),
+                    json!({"use_shared_memory":true}),
                     cx,
                 ));
                 for (i, zot) in entries(&data["agents"]).iter().enumerate() {
@@ -375,7 +586,7 @@ impl Desktop {
                             ("new-goal", i),
                             "New Goal…",
                             Record::Goal,
-                            json!({"agent_id":id,"cadence_minutes":720}),
+                            json!({"agent_id":id,"cadence_minutes":DEFAULT_CADENCE_MINUTES}),
                             cx,
                         ));
                         if zot["is_primary"] != true {
@@ -408,15 +619,11 @@ impl Desktop {
                 body
             }
             2 => {
-                let defaults = json!({
-                    "schedule_kind":"interval", "interval_minutes":1440, "allowed_tools":[],
-                    "missed_policy":"coalesce", "enabled":false
-                });
                 body = body.child(self.automation_editor(
                     "new-job",
                     "New Task…",
                     Record::Job,
-                    defaults,
+                    schedule_defaults(),
                     cx,
                 ));
                 for (i, job) in entries(&data["jobs"]).iter().enumerate() {

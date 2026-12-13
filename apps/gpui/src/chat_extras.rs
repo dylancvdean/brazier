@@ -3,6 +3,7 @@ use crate::daemon::checked;
 use reqwest::Method;
 use serde_json::json;
 
+#[derive(Clone)]
 pub struct ToolTrace {
     pub name: String,
     pub args: String,
@@ -101,15 +102,32 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
 ];
 
 pub fn matching_slash_commands(draft: &str) -> Vec<&'static SlashCommand> {
-    let trimmed = draft.trim_start();
-    if !trimmed.starts_with('/') || trimmed.contains('\n') || trimmed.contains(' ') {
+    let Some((_, word)) = trailing_command(draft) else {
         return Vec::new();
-    }
-    let q = trimmed.to_lowercase();
+    };
+    let q = word.to_ascii_lowercase();
     SLASH_COMMANDS
         .iter()
         .filter(|cmd| cmd.name.starts_with(&q))
         .collect()
+}
+
+fn trailing_command(draft: &str) -> Option<(usize, &str)> {
+    let index = draft.rfind(char::is_whitespace).map_or(0, |index| {
+        index + draft[index..].chars().next().unwrap().len_utf8()
+    });
+    let word = &draft[index..];
+    let query = word.strip_prefix('/').unwrap_or(word);
+    (!word.is_empty()
+        && query
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+    .then_some((index, word))
+}
+
+fn complete_slash_command(draft: &str, name: &str) -> Option<String> {
+    let (index, _) = trailing_command(draft)?;
+    Some(format!("{}{name} ", &draft[..index]))
 }
 
 pub fn render_trace(trace: &TurnTrace, cx: &App) -> Div {
@@ -169,6 +187,42 @@ pub fn render_trace(trace: &TurnTrace, cx: &App) -> Div {
 }
 
 impl Desktop {
+    pub(crate) fn complete_chat_command(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Chat
+            || self.picker.is_some()
+            || self.after_discard.is_some()
+            || !matches!(key.key.as_str(), "tab" | "enter")
+            || key.modifiers.modified()
+        {
+            return;
+        }
+        let draft = self.draft.read(cx);
+        if draft.is_composing() || !draft.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let value = draft.value();
+        let matches = matching_slash_commands(&value);
+        let Some(command) = matches.first() else {
+            return;
+        };
+        if key.key == "enter" && value.trim().eq_ignore_ascii_case(command.name) {
+            return;
+        }
+        let Some(completion) = complete_slash_command(&value, command.name) else {
+            return;
+        };
+        self.draft
+            .update(cx, |draft, cx| draft.set_value(completion, window, cx));
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     pub fn is_near_bottom(&self) -> bool {
         let max = self.scroll.max_offset().y;
         if max <= px(0.) {
@@ -259,7 +313,14 @@ impl Desktop {
                     .px_2()
                     .cursor_pointer()
                     .on_click(cx.listener(move |v, _, window, cx| {
-                        v.try_run_slash_command(name, window, cx);
+                        let draft = v.draft.read(cx).value().to_string();
+                        if let Some(completion) = complete_slash_command(&draft, name) {
+                            v.draft.update(cx, |state, cx| {
+                                state.set_value(completion, window, cx);
+                                state.focus_handle(cx).focus(window, cx);
+                            });
+                            cx.notify();
+                        }
                     }))
                     .child(
                         row()
@@ -277,35 +338,6 @@ impl Desktop {
             );
         }
         Some(list)
-    }
-
-    pub fn paste_clipboard_image(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else {
-            self.status = "Clipboard is empty.".into();
-            cx.notify();
-            return;
-        };
-        for entry in item.entries() {
-            if let ClipboardEntry::Image(img_data) = entry {
-                let ext = match img_data.format() {
-                    ImageFormat::Png => "png",
-                    ImageFormat::Jpeg => "jpg",
-                    ImageFormat::Webp => "webp",
-                    ImageFormat::Gif => "gif",
-                    _ => "png",
-                };
-                let path = std::env::temp_dir()
-                    .join(format!("brazier-paste-{}.{ext}", uuid::Uuid::new_v4()));
-                if std::fs::write(&path, img_data.bytes()).is_ok() {
-                    self.options.files.push(path);
-                    self.status.clear();
-                    cx.notify();
-                    return;
-                }
-            }
-        }
-        self.status = "No image found in clipboard.".into();
-        cx.notify();
     }
 
     pub fn ensure_inline_image(&mut self, blob: &Value, cx: &mut Context<Self>) {
@@ -557,16 +589,23 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{SLASH_COMMANDS, matching_slash_commands, structured_display};
+    use super::{
+        SLASH_COMMANDS, complete_slash_command, matching_slash_commands, structured_display,
+    };
     use serde_json::json;
 
     #[::core::prelude::v1::test]
-    fn slash_commands_match_prefix_only() {
+    fn slash_commands_match_trailing_word() {
         assert_eq!(matching_slash_commands("/mo").len(), 1);
         assert_eq!(matching_slash_commands("/mo")[0].name, "/model");
-        assert!(matching_slash_commands("hello /model").is_empty());
+        assert_eq!(matching_slash_commands("hello /model")[0].name, "/model");
         assert!(matching_slash_commands("/model extra").is_empty());
         assert_eq!(matching_slash_commands("/").len(), SLASH_COMMANDS.len());
+        assert!(matching_slash_commands("https://example.test/mo").is_empty());
+        assert_eq!(
+            complete_slash_command("réponse\n  /mo", "/model").as_deref(),
+            Some("réponse\n  /model ")
+        );
     }
 
     #[::core::prelude::v1::test]

@@ -22,6 +22,8 @@ brazier-storage = { path = "../brazier-storage" }
 clap.workspace = true
 futures.workspace = true
 hex.workspace = true
+http-body = "1"
+if-addrs = "0.14"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
 reqwest.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std"] }
@@ -36,13 +38,18 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+x509-parser = "0.18"
 tempfile = "3.20"
 zip = { version = "4.3", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["async-secret-service", "async-io", "crypto-rust"] }
+
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
