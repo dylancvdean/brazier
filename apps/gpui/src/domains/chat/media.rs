@@ -37,7 +37,7 @@ fn image_format(mime: &str) -> Option<ImageFormat> {
 
 fn playback_format(mime: &str) -> Option<(&'static str, bool)> {
     Some(match mime {
-        "video/mp4" => ("mov", false),
+        "video/mp4" | "video/quicktime" => ("mov", false),
         "video/webm" => ("matroska", false),
         "audio/mpeg" => ("mp3", true),
         "audio/mp4" | "audio/x-m4a" => ("mov", true),
@@ -511,6 +511,11 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn quicktime_uses_the_mov_video_player() {
+        assert_eq!(playback_format("video/quicktime"), Some(("mov", false)));
+    }
 
     #[::core::prelude::v1::test]
     fn attachment_names_do_not_escape_downloads() {
