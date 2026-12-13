@@ -215,12 +215,28 @@ impl Daemon {
     }
 
     pub fn local_request(&self, path: &str) -> Result<RequestBuilder> {
+        self.local_control_request(Method::POST, path)
+    }
+    pub fn has_local_control(&self) -> bool {
+        self.local_control.is_some()
+    }
+    #[cfg(test)]
+    pub fn test_daemon(proof: Option<&str>) -> Self {
+        Self {
+            client: Client::new(),
+            origin: "http://127.0.0.1:1234".into(),
+            key: "fixture".into(),
+            local_control: proof.map(str::to_owned),
+            _owner: None,
+        }
+    }
+    pub fn local_control_request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
         let proof = self
             .local_control
             .as_ref()
             .context("Desktop control requires a local daemon")?;
         Ok(self
-            .request(Method::POST, path)
+            .request(method, path)
             .header("x-brazier-local-control", proof))
     }
     pub async fn access(&self, enabled: bool) -> Result<()> {

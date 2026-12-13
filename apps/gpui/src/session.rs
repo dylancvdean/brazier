@@ -131,6 +131,7 @@ pub enum Event {
     Reasoning(String),
     Stats(Value),
     AgentCreated(String),
+    ZotCreated(String),
     AgentSent(String, Value),
     AgentSnapshot(String, Value),
     Polled(Option<String>),
@@ -148,6 +149,7 @@ type Events = UnboundedSender<Event>;
 /// Queue checks are independent of the foreground stream and its control channel.
 pub struct QueueClient {
     pub default_chat: String,
+    pub local_control: bool,
     api: std::sync::Arc<Daemon>,
     runtime: tokio::runtime::Handle,
     events: Events,
@@ -387,6 +389,7 @@ pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
         api.preference_scope(),
         Box::new(QueueClient {
             default_chat,
+            local_control: api.has_local_control(),
             api: std::sync::Arc::new(api.background_client()),
             runtime: tokio::runtime::Handle::current(),
             events: events.clone(),

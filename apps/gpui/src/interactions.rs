@@ -45,6 +45,83 @@ async fn in_workspace(
 }
 
 #[gpui_kit::test]
+async fn disabled_zots_offer_a_path_to_automations_settings(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(
+                    Page::Zots,
+                    json!({
+                        "settings":{"persistent_agent_enabled":false},
+                        "agents":[{"id":"primary","name":"Zot","status":"active","unread_count":2}]
+                    }),
+                    String::new(),
+                ),
+                w,
+                cx,
+            );
+        });
+        assert!(view.read(cx).zots.selected_id.is_none());
+        w.render_frame(cx);
+        assert!(w.try_find(("zot-nav", 0usize)).is_none());
+        w.click("zot-setup-automations", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Preferences(
+                crate::settings::Section::Automations
+            ))))
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn selecting_a_zot_closes_the_creation_form(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Zots;
+            v.panel = json!({
+                "settings":{"persistent_agent_enabled":true},
+                "access":{"additional_agents_allowed":true,"available_additional_slots":1},
+                "agents":[{"id":"primary","name":"Zot","status":"active"}]
+            });
+            cx.notify();
+        });
+        w.click("new-zot-workspace", cx);
+        w.click(("zot-nav", 0usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("zot-tab-settings").is_some());
+        assert_eq!(view.read(cx).zots.selected_id.as_deref(), Some("primary"));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn a_zot_reply_is_cached_in_chat_mode_without_marking_it_read(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        let overview = json!({
+            "settings":{"persistent_agent_enabled":true},
+            "agents":[{"id":"primary","name":"Zot","status":"active"}]
+        });
+        let messages = vec![json!({"content":"Saved reply"})];
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(Page::Zots, overview.clone(), String::new()),
+                w,
+                cx,
+            );
+            v.page = Page::Chat;
+            assert!(!v.zot_detail_loaded("primary", messages.clone(), vec![]));
+            assert_eq!(v.zots.messages, messages);
+            v.receive(Event::Panel(Page::Zots, overview, String::new()), w, cx);
+            assert_eq!(v.zots.messages, messages);
+            assert!(v.zot_detail_loaded("primary", messages, vec![]));
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn sidebar_toggle_preserves_width_and_workspace(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         assert_eq!(view.read(cx).sidebar_width, crate::shell::SIDEBAR_IDEAL);
@@ -639,6 +716,9 @@ async fn agent_starters_fill_the_draft_without_running(cx: &mut TestAppContext) 
             "Run the test suite and report what fails."
         );
         assert!(draft.focus_handle(cx).is_focused(w));
+        assert!(requests.try_recv().is_err());
+        w.click(("agent-suggestion", 2usize), cx);
+        assert_eq!(view.read(cx).fields.agent_settings.worktree, Some(false));
         assert!(requests.try_recv().is_err());
     })
     .await;

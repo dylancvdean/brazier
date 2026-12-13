@@ -1,0 +1,530 @@
+use super::*;
+use crate::daemon::{Daemon, checked};
+use crate::workspace::{AGENTS, segment as path_segment};
+use anyhow::Result;
+use reqwest::Method;
+use serde_json::json;
+use std::{future::Future, sync::Arc};
+
+const WORKSPACE_PROMPT: &str = "/api/v1/agent/workspaces/prompt";
+pub(super) const SKIP_PERMISSIONS_WARNING: &str =
+    "No prompts for sandboxed work. Host actions still need the separate opt-in.";
+const SKIP_PERMISSIONS_PROMPT: &str =
+    "No prompts for sandboxed work.\nHost actions still need\nthe separate opt-in.";
+
+pub(super) const PERMISSIONS: [(&str, &str); 4] = [
+    ("ask", "Ask first"),
+    ("approve-for-me", "Approve for me"),
+    ("sandbox-only", "Sandbox only"),
+    ("skip-permissions", "Skip permissions"),
+];
+
+#[derive(Default)]
+pub(crate) struct Editor {
+    pub(crate) scroll: ScrollHandle,
+    pub(super) expanded_tool: Option<String>,
+    scope: Option<Scope>,
+    content: Option<Content>,
+    pending: bool,
+    error: Option<String>,
+}
+
+struct Scope {
+    api: Arc<Daemon>,
+    page: Page,
+    workspace: String,
+}
+
+enum Content {
+    Prompt(Value, Entity<TextareaState>),
+    Tools(Vec<Value>, Vec<String>),
+    Artifact(String),
+    Worktree(Value, bool),
+}
+
+pub(super) fn session_patch(id: &str, patch: Value, api: &Daemon) -> Result<reqwest::RequestBuilder> {
+    permission_request(api, Method::PATCH, &format!("{AGENTS}/{}", path_segment(id)?), patch)
+}
+
+pub(super) fn permission_request(api: &Daemon, method: Method, path: &str, mut body: Value) -> Result<reqwest::RequestBuilder> {
+    if body["permission_mode"] == "skip-permissions" {
+        body["confirm_elevated_permissions"] = json!(true);
+        return Ok(api.local_control_request(method, path)?.json(&body));
+    }
+    Ok(api.request(method, path).json(&body))
+}
+
+fn workspace(view: &Desktop, cx: &App) -> String {
+    match &view.page {
+        Page::Agents => view.fields.folder.read(cx).value().trim().to_string(),
+        Page::Agent(_) => {
+            let session = &view.panel["session"];
+            text(
+                session["runtime_metadata"]["worktree"]
+                    .get("source_path")
+                    .unwrap_or(&session["workspace_path"]),
+            )
+        }
+        _ => String::new(),
+    }
+}
+
+impl Scope {
+    fn current(&self, view: &Desktop, cx: &App) -> bool {
+        view.page == self.page
+            && view
+                .queue_client
+                .as_ref()
+                .is_some_and(|client| Arc::ptr_eq(&client.api(), &self.api))
+            && workspace(view, cx) == self.workspace
+    }
+}
+
+impl Desktop {
+    pub(super) fn can_skip_agent_permissions(&self) -> bool {
+        self.queue_client.as_ref().is_some_and(|client| client.local_control)
+    }
+
+    pub(super) fn change_agent_permission(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.agent_options_pending()
+            || entries(&self.panel["runs"]).iter().any(session::active_run)
+        {
+            return;
+        }
+        if mode != "skip-permissions" {
+            self.set_agent_permission(mode, window, cx);
+            return;
+        }
+        let Some(api) = self.queue_client.as_ref().filter(|client| client.local_control).map(|client| client.api()) else {
+            self.notice = "Skip permissions requires the local desktop.".into();
+            cx.notify();
+            return;
+        };
+        let scope = Scope { api, page: self.page.clone(), workspace: workspace(self, cx) };
+        let answer = window.prompt(PromptLevel::Warning, "Skip permissions?", Some(SKIP_PERMISSIONS_PROMPT),
+            &[PromptButton::Cancel("Cancel".into()), PromptButton::Other("Skip permissions".into())], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(1) {
+                let _ = this.update_in(cx, |view, window, cx| {
+                    if scope.current(view, cx) && !view.busy && !view.agent_options_pending()
+                        && !entries(&view.panel["runs"]).iter().any(session::active_run) {
+                        view.set_agent_permission(mode, window, cx);
+                    }
+                });
+            }
+        }).detach();
+    }
+
+    fn set_agent_permission(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.page {
+            Page::Agents => {
+                self.fields.agent_settings.permission_mode = mode;
+                cx.notify();
+            }
+            Page::Agent(id) if mode == "skip-permissions" => self.start(Job::Work(A::AgentPermission(id.clone(), mode))),
+            Page::Agent(id) => self.patch_agent_session(id.clone(), json!({"permission_mode":mode}), window, cx),
+            _ => {}
+        }
+    }
+
+    fn agent_request<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        request: impl FnOnce(Arc<Daemon>) -> F,
+        handler: impl FnOnce(&mut Desktop, T, &mut Window, &mut Context<Desktop>) + 'static,
+    ) {
+        let Some(api) = self.queue_client.as_ref().map(|client| client.api()) else {
+            return;
+        };
+        if self.busy || self.agent_editor.pending {
+            return;
+        }
+        let scope = Scope {
+            api: api.clone(),
+            page: self.page.clone(),
+            workspace: workspace(self, cx),
+        };
+        self.agent_editor.pending = true;
+        self.agent_editor.error = None;
+        self.agent_editor.scope = None;
+        let handle = self.runtime.spawn(request(api));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.agent_editor.pending = false;
+                if scope.current(view, cx) {
+                    view.agent_editor.scope = Some(scope);
+                    match result {
+                        Ok(result) => handler(view, result, window, cx),
+                        Err(error) => view.agent_editor.error = Some(format!("{error:#}")),
+                    }
+                } else {
+                    view.agent_editor = Editor::default();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn agent_options_pending(&self) -> bool {
+        self.agent_editor.pending
+    }
+
+    pub(super) fn open_agent_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = workspace(self, cx);
+        let id = match &self.page {
+            Page::Agent(id) => Some(id.clone()),
+            _ => None,
+        };
+        if path.is_empty() {
+            self.notice = "Choose a workspace folder before opening its system prompt.".into();
+            cx.notify();
+            return;
+        }
+        self.agent_editor.content = None;
+        self.agent_request(
+            window,
+            cx,
+            move |api| async move {
+                let mut request = api
+                    .request(Method::GET, WORKSPACE_PROMPT)
+                    .query(&[("workspace_path", path)]);
+                if let Some(id) = id {
+                    request = request.query(&[("session_id", id)]);
+                }
+                Ok(checked(request).await?.json::<Value>().await?)
+            },
+            Desktop::show_agent_prompt,
+        );
+    }
+
+    fn show_agent_prompt(&mut self, prompt: Value, window: &mut Window, cx: &mut Context<Self>) {
+        let area = cx.new(|cx| TextareaState::new(window, cx).rows(9));
+        area.update(cx, |state, cx| {
+            state.set_value(text(&prompt["system_prompt"]), window, cx)
+        });
+        self.agent_editor.content = Some(Content::Prompt(prompt, area));
+    }
+
+    fn save_agent_prompt(&mut self, prompt: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace_path = workspace(self, cx);
+        self.agent_request(
+            window,
+            cx,
+            move |api| async move {
+                let response = checked(
+                    api.request(Method::PUT, WORKSPACE_PROMPT)
+                        .json(&json!({"workspace_path":workspace_path,"system_prompt":prompt})),
+                )
+                .await?;
+                Ok(response.json::<Value>().await?)
+            },
+            Desktop::show_agent_prompt,
+        );
+    }
+
+    pub(super) fn open_agent_artifact(&mut self, artifact: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_editor.content = None;
+        self.agent_request(
+            window,
+            cx,
+            move |api| async move {
+                let path = format!("/api/v1/agent/artifacts/{}", path_segment(&artifact)?);
+                Ok(checked(api.request(Method::GET, &path)).await?.text().await?)
+            },
+            |view, output, _, _| view.agent_editor.content = Some(Content::Artifact(output)),
+        );
+        self.agent_editor.scroll.set_offset(Point::default());
+    }
+
+    pub(super) fn patch_agent_session(&mut self, id: String, patch: Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_request(
+            window,
+            cx,
+            move |api| async move {
+                Ok(checked(session_patch(&id, patch, &api)?).await?.json::<Value>().await?)
+            },
+            |view, session, _, _| {
+                view.panel["session"] = session;
+                view.agent_editor.content = None;
+            },
+        );
+    }
+
+    pub(super) fn inspect_agent_worktree(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_editor.content = None;
+        self.agent_request(
+            window,
+            cx,
+            move |api| async move {
+                let path = format!("{AGENTS}/{}/worktree", path_segment(&id)?);
+                Ok(checked(api.request(Method::GET, &path)).await?.json::<Value>().await?)
+            },
+            |view, response, _, _| view.agent_editor.content = Some(Content::Worktree(response["worktree"].clone(), false)),
+        );
+    }
+
+    pub(super) fn open_agent_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new = self.page == Page::Agents;
+        let model_id = if new { self.model.clone() } else { text(&self.panel["session"]["model"]) };
+        let power = if new {
+            self.fields.agent_settings.powerful
+        } else {
+            self.panel["session"]["runtime_id"] == "powerful"
+        };
+        let vision = self.models.iter().any(|m| {
+            m["id"] == model_id
+                && entries(&m["capabilities"]["input_modalities"]).iter().any(|mode| mode == "image")
+        });
+        let selection = if new {
+            self.fields.agent_settings.enabled_tools.clone()
+        } else {
+            self.panel["session"]["enabled_tools"].as_array().map(|items| items.iter().map(text).collect())
+        };
+        self.agent_editor.content = None;
+        self.agent_request(window, cx, move |api| async move {
+                let catalog = api.list("/api/v1/agent/tools").await?;
+                let selection = if power && selection.is_none() {
+                    let pref = crate::workspace::get(&api, crate::workspace::preferences::AGENT).await?;
+                    let host_tools = entries(&pref["power_tools"]);
+                    Some(catalog.iter().filter(|tool| tool["opt_in"] != true &&
+                        (tool["power_tool"] != true || host_tools.contains(&tool["name"])))
+                        .map(|tool| text(&tool["name"])).collect())
+                } else {
+                    selection
+                };
+                Ok(tool_selection(catalog, selection, power, vision))
+            },
+            move |view, (tools, selected), _, _| {
+                view.agent_editor.content = Some(Content::Tools(tools, selected));
+            },
+        );
+    }
+
+    pub(super) fn agent_session_options(&self, id: &str, cx: &Context<Self>) -> Div {
+        let session = &self.panel["session"];
+        if session.is_null() {
+            return div();
+        }
+        let busy = self.busy
+            || self.agent_editor.pending
+            || entries(&self.panel["runs"]).iter().any(session::active_run);
+        let worktree = &session["runtime_metadata"]["worktree"];
+        let source = worktree["source_path"].as_str().or_else(|| session["workspace_path"].as_str());
+        let mut permissions = row().gap(px(space::XS)).flex_wrap();
+        if let Some(mode) = session["permission_mode"].as_str() {
+            permissions = permissions.child(caption("Session permissions", cx));
+            for (i, (value, label)) in PERMISSIONS.into_iter().enumerate() {
+                permissions = permissions.child(
+                    segment(("agent-session-permission", i), label, mode == value, cx)
+                        .disabled(busy || (value == "skip-permissions" && !self.can_skip_agent_permissions())
+                            || (value == "sandbox-only" && self.panel["sandbox"]["sandboxed_execution"] != true))
+                        .when(value == "skip-permissions", |button| button.tooltip(
+                            SKIP_PERMISSIONS_WARNING
+                        ))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.change_agent_permission(value, window, cx)
+                        })),
+                );
+            }
+        }
+        let key = id.to_owned();
+        let mut workspace_controls = row().gap(px(space::SM)).flex_wrap()
+            .child(control("agent-session-prompt", "System prompt", false, cx)
+                .disabled(busy || source.is_none())
+                .on_click(cx.listener(|view, _, window, cx| view.open_agent_prompt(window, cx))))
+            .child(control("agent-session-tools", "Session tools", false, cx)
+                .disabled(busy)
+                .on_click(cx.listener(|view, _, window, cx| view.open_agent_tools(window, cx))));
+        if let Some(source) = source {
+            workspace_controls = workspace_controls.child(
+                control("agent-session-worktree", if worktree.is_object() { "Worktree details" } else { "Isolate in a worktree" }, false, cx)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.panel["session"]["runtime_metadata"]["worktree"].is_object() {
+                            view.inspect_agent_worktree(key.clone(), window, cx);
+                        } else {
+                            view.patch_agent_session(key.clone(), json!({"confine_to_worktree":true}), window, cx);
+                        }
+                    })),
+            );
+            workspace_controls = workspace_controls.child(caption(source.to_owned(), cx));
+        }
+        column().gap(px(space::SM))
+            .child(row().gap(px(space::SM))
+                .child(Icon::new(Glyph::Bot).small().text_color(cx.theme().primary))
+                .child(heading(text(&session["title"])))
+                .child(caption(model_name(&text(&session["model"])), cx)))
+            .child(workspace_controls)
+            .child(permissions)
+    }
+
+    pub(super) fn agent_editor_panel(&self, cx: &Context<Self>) -> Option<Div> {
+        if self.agent_editor.pending {
+            return Some(section_card(cx).child(caption("Loading agent options…", cx)));
+        }
+        let state = &self.agent_editor;
+        if !state.scope.as_ref().is_some_and(|scope| scope.current(self, cx)) {
+            return None;
+        }
+        let mut panel = section_card(cx);
+        if let Some(error) = &state.error {
+            panel = panel.child(notice(error, cx));
+        }
+        panel = panel.child(control("close-agent-editor", "Close", false, cx).on_click(
+            cx.listener(|view, _, _, cx| {
+                view.agent_editor = Editor::default();
+                cx.notify();
+            }),
+        ));
+        Some(match state.content.as_ref() {
+            None => panel,
+            Some(Content::Prompt(prompt, area)) => {
+                let input = area.clone();
+                panel.child(heading("Workspace system prompt"))
+                    .child(caption(if prompt["customized"] == true {
+                        "Workspace override · shared by agent tasks in this folder"
+                    } else {
+                        "Generated default · shared by agent tasks in this folder"
+                    }, cx))
+                    .child(Textarea::new(area))
+                    .child(row().gap(px(space::SM)).flex_wrap()
+                        .child(control("save-agent-prompt", "Save workspace prompt", true, cx)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.save_agent_prompt(Some(input.read(cx).value().to_string()), window, cx)
+                            })))
+                        .child(control("reset-agent-prompt", "Reset to default", false, cx)
+                            .disabled(prompt["customized"] != true)
+                            .on_click(cx.listener(|view, _, window, cx| view.save_agent_prompt(None, window, cx)))))
+                    .children(entries(&prompt["components"]).iter().map(|part| {
+                        column().gap(px(space::XS))
+                            .child(heading(text(&part["placeholder"])))
+                            .child(caption(text(&part["name"]), cx))
+                            .child(div().text_size(px(type_scale::BODY)).child(text(&part["content"])))
+                    }))
+            }
+            Some(Content::Tools(catalog, selected)) => panel
+                .child(heading("Agent tools"))
+                .child(caption("Changes apply to this task only. Tool approvals still follow its permission policy.", cx))
+                .children(catalog.iter().enumerate().map(|(index, tool)| {
+                    let name = text(&tool["name"]);
+                    let enabled = selected.contains(&name);
+                    let label = format!("{} · {}", text(&tool["label"]), text(&tool["risk"]));
+                    let description = text(&tool["description"]);
+                    row().gap(px(space::SM)).child(
+                        control(("agent-tool-toggle", index), label, enabled, cx)
+                            .tooltip(description)
+                            .toggled(enabled)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if let Some(Content::Tools(_, tools)) = &mut view.agent_editor.content {
+                                    if let Some(position) = tools.iter().position(|tool| tool == &name) {
+                                        tools.remove(position);
+                                    } else {
+                                        tools.push(name.clone());
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                }))
+                .child(control("save-agent-tools", "Save tool selection", true, cx).on_click(
+                    cx.listener(|view, _, window, cx| {
+                        if let Some(Content::Tools(_, tools)) = &view.agent_editor.content {
+                            let tools = tools.clone();
+                            match view.page.clone() {
+                                Page::Agent(id) => view.patch_agent_session(id, json!({"enabled_tools":tools}), window, cx),
+                                Page::Agents => {
+                                    view.fields.agent_settings.enabled_tools = Some(tools);
+                                    view.agent_editor = Editor::default();
+                                    cx.notify();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }),
+                )),
+            Some(Content::Artifact(output)) => panel
+                .child(heading("Full tool output"))
+                .child(control("copy-agent-artifact", "Copy output", false, cx).on_click({
+                    let output = output.clone();
+                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(output.clone()))
+                }))
+                .child(div().text_size(px(type_scale::BODY)).child(output.clone())),
+            Some(Content::Worktree(tree, confirm_discard)) => {
+                let Page::Agent(key) = &self.page else { return None };
+                let key = key.clone();
+                let discard_key = key.clone();
+                let dirty = tree["has_discardable_changes"] == true;
+                panel.child(heading(text(&tree["branch"])))
+                    .child(caption(format!("Source: {}", text(&tree["source_path"])), cx))
+                    .child(caption(format!("Worktree: {}", text(&tree["path"])), cx))
+                    .child(caption(if dirty { "This worktree has unapplied changes." } else { "No unapplied changes." }, cx))
+                    .child(row().gap(px(space::SM)).flex_wrap()
+                        .child(control("apply-worktree-details", "Apply to source checkout", false, cx)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.agent_editor.content = None;
+                                view.start(Job::Work(A::ApplyAgentWorktree(key.clone())));
+                                cx.notify();
+                            })))
+                        .child(control("leave-agent-worktree", if *confirm_discard {
+                            "Discard unapplied changes and switch"
+                        } else {
+                            "Switch to source checkout"
+                        }, false, cx)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if let Some(Content::Worktree(tree, confirm)) = &mut view.agent_editor.content {
+                                    let dirty = tree["has_discardable_changes"] == true;
+                                    if dirty && !*confirm {
+                                        *confirm = true;
+                                        cx.notify();
+                                    } else {
+                                        view.patch_agent_session(discard_key.clone(), json!({"confine_to_worktree":false,"discard_unapplied":dirty}), window, cx);
+                                    }
+                                }
+                            }))))
+            }
+        })
+    }
+}
+
+fn tool_selection(catalog: Vec<Value>, selection: Option<Vec<String>>, powerful: bool, vision: bool) -> (Vec<Value>, Vec<String>) {
+    let has_simple = catalog.iter().any(|tool| tool["simple_tool"] == true);
+    let tools: Vec<_> = catalog.into_iter().filter(|tool| {
+        let name = text(&tool["name"]);
+        (tool["needs_vision"] != true || vision)
+            && (powerful || if has_simple {
+                tool["simple_tool"] == true || tool["opt_in"] == true || name.starts_with("mcp/")
+                    || selection.as_ref().is_some_and(|tools| tools.contains(&name))
+            } else {
+                tool["power_tool"] != true
+            })
+    }).collect();
+    let selected = selection.unwrap_or_else(|| tools.iter()
+        .filter(|tool| tool["opt_in"] != true)
+        .map(|tool| text(&tool["name"])).collect());
+    (tools, selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn skip_permissions_requires_local_desktop_authority() -> Result<()> {
+        let api = Daemon::test_daemon(None);
+        assert!(session_patch("task", json!({"permission_mode":"skip-permissions"}), &api).is_err());
+        let normal = session_patch("task", json!({"permission_mode":"ask"}), &api)?.build()?;
+        assert!(!normal.headers().contains_key("x-brazier-local-control"));
+        let local = Daemon::test_daemon(Some("fixture-proof"));
+        let elevated = session_patch("task", json!({"permission_mode":"skip-permissions"}), &local)?.build()?;
+        assert_eq!(elevated.headers()["x-brazier-local-control"], "fixture-proof");
+        let body: Value = serde_json::from_slice(elevated.body().and_then(reqwest::Body::as_bytes).unwrap())?;
+        assert_eq!(body["confirm_elevated_permissions"], true);
+        Ok(())
+    }
+}
