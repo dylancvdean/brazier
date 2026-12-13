@@ -22,20 +22,16 @@ fn voice_catalog<'a>(payload: &'a Value, legacy_key: &str) -> &'a [Value] {
 fn voice_agent_tool_options<'a>(
     panel: &'a Value,
     session_id: Option<&str>,
-) -> (Vec<&'a Value>, Vec<String>) {
+) -> Option<(Vec<&'a Value>, Vec<String>)> {
     let prefs = &panel["_voice_agent_preferences"];
-    let session = session_id.and_then(|id| {
-        entries(&panel["_voice_agent_sessions"]["data"])
+    let (runtime, existing) = if let Some(id) = session_id {
+        let session = entries(&panel["_voice_agent_sessions"]["data"])
             .iter()
-            .find(|session| session["id"] == id)
-    });
-    let Some(runtime) = session
-        .and_then(|session| session["runtime_id"].as_str())
-        .or_else(|| prefs["default_runtime_id"].as_str())
-    else {
-        return (vec![], vec![]);
+            .find(|session| session["id"] == id)?;
+        (session["runtime_id"].as_str()?, Some(session["enabled_tools"].as_array()?))
+    } else {
+        (prefs["default_runtime_id"].as_str()?, None)
     };
-    let existing = session.and_then(|session| session["enabled_tools"].as_array());
     let tools: Vec<_> = entries(&panel["_voice_agent_tools"]["data"])
         .iter()
         .filter(|tool| {
@@ -58,7 +54,7 @@ fn voice_agent_tool_options<'a>(
             .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
             .collect()
     };
-    (tools, enabled)
+    Some((tools, enabled))
 }
 
 #[derive(Clone, Debug)]
@@ -1140,12 +1136,22 @@ impl Desktop {
             }
 
             let agent = self.voice.target == VoiceTarget::Agent;
-            let (tools, agent_defaults) = if agent {
-                voice_agent_tool_options(&self.panel, self.voice.agent_sessions.get(&self.chat).map(String::as_str))
+            let agent_session = self.voice.agent_sessions.get(&self.chat).map(String::as_str);
+            let tool_options = if agent {
+                voice_agent_tool_options(&self.panel, agent_session)
             } else {
-                (voice_catalog(&self.panel["_voice_tools"], "tools").iter().collect(), vec![])
+                Some((voice_catalog(&self.panel["_voice_tools"], "tools").iter().collect(), vec![]))
             };
-            if !tools.is_empty() {
+            let can_edit_agent_tools = agent && tool_options.is_some();
+            if agent && agent_session.is_some() && !can_edit_agent_tools {
+                config = config.child(caption(
+                    "Tools are unavailable here. Open the bound session in Agents to edit its tools.",
+                    cx,
+                ));
+            }
+            if let Some((tools, agent_defaults)) = tool_options
+                && !tools.is_empty()
+            {
                 let mut tools_row = row().gap(px(space::SM)).flex_wrap();
                 let limit = if agent { tools.len() } else { 10 };
                 for (i, t) in tools.iter().take(limit).enumerate() {
@@ -1267,7 +1273,7 @@ impl Desktop {
                                 .child(perm_group)
                                 .child(
                                     control("voice-bind-agent", "Bind agent session", false, cx)
-                                        .on_click(cx.listener(|v, _, _, cx| {
+                                        .on_click(cx.listener(move |v, _, _, cx| {
                                             let ws = v
                                                 .fields
                                                 .voice_workspace
@@ -1275,7 +1281,11 @@ impl Desktop {
                                                 .value()
                                                 .trim()
                                                 .to_owned();
-                                            let tools = v.voice.agent_tool_overrides.get(&v.chat).cloned();
+                                            let tools = if can_edit_agent_tools {
+                                                v.voice.agent_tool_overrides.get(&v.chat).cloned()
+                                            } else {
+                                                None
+                                            };
                                             v.start(Job::Work(A::Voice(
                                                 VoiceAction::BindAgentSession {
                                                     session_id: v
@@ -1466,7 +1476,7 @@ mod tests {
                 {"name":"mcp/disabled/search", "source":"mcp"}
             ]}
         });
-        let (_, saved) = voice_agent_tool_options(&panel, Some(&voice.agent_sessions["chat"]));
+        let (_, saved) = voice_agent_tool_options(&panel, Some(&voice.agent_sessions["chat"])).unwrap();
         assert_eq!(voice.agent_tool_overrides.get("chat").unwrap_or(&saved), &["write"]);
     }
 
@@ -1495,9 +1505,25 @@ mod tests {
                 {"name":"web_search", "power_tool":true}
             ]}
         });
-        let (tools, defaults) = voice_agent_tool_options(&panel, None);
+        let (tools, defaults) = voice_agent_tool_options(&panel, None).unwrap();
         assert_eq!(tools.len(), 2);
         assert_eq!(defaults, ["read", "write"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn bound_agent_tool_picker_never_falls_back_to_global_defaults() {
+        let panel = serde_json::json!({
+            "_voice_agent_preferences": {"default_runtime_id":"simple"},
+            "_voice_agent_sessions": {"data":[
+                {"id":"legacy", "runtime_id":"simple", "enabled_tools":null},
+                {"id":"empty", "runtime_id":"simple", "enabled_tools":[]}
+            ]},
+            "_voice_agent_tools": {"data":[{"name":"read", "simple_tool":true}]}
+        });
+        assert!(voice_agent_tool_options(&panel, Some("missing")).is_none());
+        assert!(voice_agent_tool_options(&panel, Some("legacy")).is_none());
+        assert!(voice_agent_tool_options(&panel, Some("empty")).unwrap().1.is_empty());
+        assert_eq!(voice_agent_tool_options(&panel, None).unwrap().1, ["read"]);
     }
 
     #[core::prelude::v1::test]
