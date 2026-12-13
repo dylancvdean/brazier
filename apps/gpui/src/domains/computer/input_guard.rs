@@ -32,7 +32,7 @@ pub(super) use linux::{setup, status};
 mod linux {
     use super::*;
     use anyhow::{Context as _, ensure};
-    use std::{os::unix::fs::MetadataExt as _, path::Path, process::Stdio, time::Duration};
+    use std::{fs::File, io, os::unix::fs::MetadataExt as _, path::Path, process::Stdio, time::Duration};
     use tokio::{process::Command, time::timeout};
 
     const INSTALLED_PATH: &str = "/usr/lib/brazier-input-guard";
@@ -101,15 +101,23 @@ mod linux {
         }
     }
 
+    fn stage_helper(source: &Path) -> Result<tempfile::NamedTempFile> {
+        let mut helper = File::open(source).context("Open the bundled Input Guard")?;
+        let mut staged = tempfile::NamedTempFile::new().context("Create a temporary Input Guard file")?;
+        io::copy(&mut helper, staged.as_file_mut()).context("Stage the bundled Input Guard")?;
+        Ok(staged)
+    }
+
     pub(in crate::domains::computer) async fn setup() -> Result<InputGuardStatus> {
         let source = std::env::current_exe()?.with_file_name("brazier-input-guard");
         ensure!(source.is_file(), "This Brazier installation does not contain brazier-input-guard. For a development build, run cargo build -p brazier-input-guard.");
+        let staged = stage_helper(&source)?;
         let pkexec = if Path::new("/usr/bin/pkexec").is_file() { "/usr/bin/pkexec" } else { "pkexec" };
         let output = timeout(
             Duration::from_secs(120),
             Command::new(pkexec)
                 .args(["/usr/bin/install", "-o", "root", "-g", "input", "-m", "2755"])
-                .arg(source)
+                .arg(staged.path())
                 .arg(INSTALLED_PATH)
                 .stdin(Stdio::null())
                 .kill_on_drop(true)
@@ -130,6 +138,21 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn staged_helper_copies_bytes_and_is_removed_on_drop() -> Result<()> {
+            let source = tempfile::NamedTempFile::new()?;
+            std::fs::write(source.path(), b"bundled helper bytes")?;
+            let staged = stage_helper(source.path())?;
+            let path = staged.path().to_path_buf();
+            assert_ne!(path, source.path());
+            assert_eq!(std::fs::read(&path)?, b"bundled helper bytes");
+            assert_eq!(staged.as_file().metadata()?.mode() & 0o077, 0);
+            drop(staged);
+            assert!(!path.exists());
+            assert!(stage_helper(&path).is_err());
+            Ok(())
+        }
 
         #[test]
         fn only_secure_regular_root_owned_setgid_files_pass() {
