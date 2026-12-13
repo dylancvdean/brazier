@@ -540,11 +540,19 @@ async fn certificate_mismatch_requires_explicit_confirmation(cx: &mut TestAppCon
     in_workspace(cx, |view, requests, w, cx| {
         let data = json!({"server_port":7614,"enabled":true,"localhost_only":false,
             "access":{"openai_server":{},"listening":true,"tls_advertised_address":"192.168.1.7",
-            "tls_address_mismatch":true}});
+            "tls_address_mismatch":true,"tls_certificate_sha256":"ab".repeat(32)}});
         open_settings(view, Section::Server, data, w, cx);
         w.click("enabled", cx);
         view.update(cx, |v, cx| {
             v.receive(Event::ApiKey(json!({}), "test uncopied key".into()), w, cx);
+            let invite = json!({"pairingId":"pending","expiresAt":4102444800u64,
+                "origin":"https://custom.example:7614","certificateSha256":"ab".repeat(32)});
+            let qr = super::pairing::qr("test").unwrap();
+            v.receive(
+                Event::Invitation(invite, qr, crate::pairing::InvitationEndpoint::External),
+                w,
+                cx,
+            );
         });
         w.click("reissue-certificate", cx);
         assert!(requests.try_recv().is_err());
@@ -557,7 +565,8 @@ async fn certificate_mismatch_requires_explicit_confirmation(cx: &mut TestAppCon
         ));
         view.update(cx, |v, cx| {
             v.receive(
-                Event::CertificateReissued(json!({"tls_address_mismatch":false})),
+                Event::CertificateReissued(json!({"tls_address_mismatch":false,
+                    "tls_certificate_sha256":"cd".repeat(32)})),
                 w,
                 cx,
             );
@@ -566,6 +575,7 @@ async fn certificate_mismatch_requires_explicit_confirmation(cx: &mut TestAppCon
         });
         w.render_frame(cx);
         assert!(w.try_find("reissue-certificate").is_none());
+        assert!(view.read(cx).connections.invite.is_none());
         assert_eq!(
             view.read(cx).settings.issued_key.as_deref(),
             Some("test uncopied key")

@@ -130,7 +130,8 @@ impl Connections {
         self.devices = data;
     }
 
-    pub fn update_certificate_status(&mut self, status: &serde_json::Map<String, Value>) {
+    pub fn certificate_reissued(&mut self, status: &serde_json::Map<String, Value>) {
+        self.invite = None;
         let mut devices = self.devices.clone();
         if let Some(access) = devices["access"].as_object_mut() {
             access.extend(status.clone());

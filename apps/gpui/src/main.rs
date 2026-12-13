@@ -592,7 +592,7 @@ impl Desktop {
                     {
                         panel.extend(status.clone());
                     }
-                    self.connections.update_certificate_status(status);
+                    self.connections.certificate_reissued(status);
                 }
                 self.notice =
                     "Certificate re-issued. Create a new invitation for each paired device.".into();
