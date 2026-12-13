@@ -592,11 +592,7 @@ impl Desktop {
                     {
                         panel.extend(status.clone());
                     }
-                    let mut devices = self.connections.devices.clone();
-                    if let Some(saved) = devices["access"].as_object_mut() {
-                        saved.extend(status.clone());
-                        self.connections.update_devices(devices);
-                    }
+                    self.connections.update_certificate_status(status);
                 }
                 self.notice =
                     "Certificate re-issued. Create a new invitation for each paired device.".into();

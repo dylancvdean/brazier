@@ -128,6 +128,14 @@ impl Connections {
         self.devices = data;
     }
 
+    pub fn update_certificate_status(&mut self, status: &serde_json::Map<String, Value>) {
+        let mut devices = self.devices.clone();
+        if let Some(access) = devices["access"].as_object_mut() {
+            access.extend(status.clone());
+            self.update_devices(devices);
+        }
+    }
+
     pub fn update_users(&mut self, data: &Value, w: &mut Window, cx: &mut Context<Desktop>) {
         self.confirm = None;
         self.new_user.update(cx, |s, cx| s.set_value("", w, cx));
