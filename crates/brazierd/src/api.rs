@@ -1086,21 +1086,19 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         )
             .into_response();
     }
-    if let Some(ConnectInfo(connection)) = request
-        .extensions()
-        .get::<ConnectInfo<crate::tls::Connection>>()
+    if !paired_device
+        && let Some(ConnectInfo(connection)) = request
+            .extensions()
+            .get::<ConnectInfo<crate::tls::Connection>>()
+        && let Some(shared) = request
+            .extensions()
+            .get::<Arc<crate::remote_access::SharedApi>>()
+        && !shared.authorize(
+            connection,
+            is_direct_loopback(&ClientAddr(Some(connection.addr)), request.headers()),
+        )
     {
-        if !paired_device
-            && let Some(shared) = request
-                .extensions()
-                .get::<Arc<crate::remote_access::SharedApi>>()
-            && !shared.authorize(
-                connection,
-                is_direct_loopback(&ClientAddr(Some(connection.addr)), request.headers()),
-            )
-        {
-            return StatusCode::NOT_FOUND.into_response();
-        }
+        return StatusCode::NOT_FOUND.into_response();
     }
     let permit = context.client_id.as_deref().and_then(|id| {
         let is_self_revocation = request.method() == axum::http::Method::DELETE
@@ -15692,8 +15690,9 @@ mod tests {
             .claim_pairing_request(&invite.request.id, &invite.code)
             .await
             .unwrap();
+        const STREAM_PATH: &str = "/api/v1/voice/sessions/{owner}/stream";
         let app = Router::new().route(
-            "/voice/{owner}",
+            STREAM_PATH,
             get({
                 let db = db.clone();
                 move |Path(owner): Path<String>,
@@ -15727,7 +15726,8 @@ mod tests {
             allow_insecure_remote: false,
         };
         controller.configure_server(&db, settings).await.unwrap();
-        let url = |owner: &str| format!("ws://127.0.0.1:{port}/voice/{owner}");
+        let url =
+            |owner: &str| format!("ws://127.0.0.1:{port}/api/v1/voice/sessions/{owner}/stream");
         let (mut app, _) = tokio_tungstenite::connect_async(url(&app_key.client.id))
             .await
             .unwrap();

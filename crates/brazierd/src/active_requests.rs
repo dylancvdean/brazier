@@ -96,9 +96,9 @@ impl HttpBody for ProtectedBody {
         }
         if self.permit.signal.as_mut().poll(cx).is_ready() {
             self.ended = true;
-            return Poll::Ready(Some(Err(axum::Error::new(
+            return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::from(
                 std::io::ErrorKind::ConnectionAborted,
-            ))));
+            )))));
         }
         Pin::new(&mut self.body).poll_frame(cx)
     }
