@@ -494,8 +494,27 @@ async fn openai_server_requires_keys_when_listening_on_the_network(cx: &mut Test
         w.click("require_api_key", cx);
         w.click("save-server", cx);
         assert!(requests.try_recv().is_err());
-        view.update(cx, |view, cx| view.execute(&Entry::Visit(Page::Preferences(Section::Engine)), w, cx));
-        assert!(w.try_find("keep-settings").is_some());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn openai_server_navigation_protects_unsaved_switches(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        open_settings(
+            view,
+            Section::Server,
+            json!({"server_port":7614,"enabled":false,"localhost_only":true,"require_api_key":true,
+                "access":{"openai_server":{}}}),
+            w,
+            cx,
+        );
+        w.click("enabled", cx);
+        view.update(cx, |view, cx| {
+            view.execute(&Entry::Visit(Page::Preferences(Section::Engine)), w, cx)
+        });
+        w.render_frame(cx);
+        w.click("keep-settings", cx);
         assert!(requests.try_recv().is_err());
     })
     .await;
