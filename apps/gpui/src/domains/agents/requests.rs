@@ -258,7 +258,7 @@ mod tests {
                 }
                 let mut body = vec![0; length];
                 stream.read_exact(&mut body).await?;
-                if request == ("POST".into(), "/api/v1/agent/workspace".into()) {
+                if request.0 == "POST" && request.1 == "/api/v1/agent/workspace" {
                     stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
                     continue;
                 }
@@ -315,7 +315,7 @@ mod tests {
             &events,
             &mut jobs,
             &mut String::new(),
-        ).await.unwrap_err();
+        ).await.err().context("Worktree Auto should reject a failed probe")?;
         assert!(error.to_string().contains("Could not verify Worktree Auto"));
         execute(
             &api,
