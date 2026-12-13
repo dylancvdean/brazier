@@ -55,7 +55,7 @@ saved profiles. **Manage Connections…** opens a sheet over the workspace.
 Escape or Done returns to your draft. Switching hosts clears the current draft
 and attachments. An incognito chat requires confirmation before switching.
 
-- **Add Host** accepts an HTTPS origin, API key and optional certificate fingerprint. Connect once or verify and save to the shared macOS Keychain. Edit and forget saved hosts here.
+- **Add Host** accepts an HTTPS origin, API key and optional certificate fingerprint. Connect once or verify and save. Saved credentials use the shared Keychain on macOS and a private local credentials file on other platforms. Edit and forget saved hosts here.
 - **Pair** lets you paste a one-time invitation. Bundled Mac builds also support **Scan QR Code**. Review the address, account and permissions before connecting.
 - **Invite Devices** is also available under **Manage → Pairing**. Chat and generation are selected by default. Choose additional permissions only for trusted devices. Automatic prefers a local network address, then Tailscale. Use Advanced for a custom HTTPS endpoint.
 - Creating a local invitation with automatic addressing opens the HTTPS listener on all interfaces. Invitations expire after five minutes or a single use. The listener stays open until you disable network access. Cancel a pending invite or revoke a paired device separately.
@@ -88,7 +88,31 @@ Choose a host before opening **Manage**. Use **Save Changes** to apply edits and
 ## Remaining differences
 
 The GPUI client processes one interactive request at a time. It uses prompted
-JSON for computer actions and requires manual approval for input. Saved host profiles are macOS-only. OpenAI Server always requires authentication and issues individually revocable inference keys. A key also grants access to that user's chat history and memories through the host's regular API. GPUI keeps a separate Desktop Updates page.
+JSON for computer actions and requires manual approval for input. OpenAI Server always requires authentication and issues individually revocable inference keys. A key also grants access to that user's chat history and memories through the host's regular API. GPUI keeps a separate Desktop Updates page.
+
+## Contributing to GPUI
+
+Register pages and workspace actions in the owning entry in `src/domains.rs`.
+The registry routes rendering, page loads, and requests to each domain; the
+domain's `requests.rs` contains daemon operations. `main.rs` owns the root view
+and shared session lifecycle, `panels.rs` the shared workspace frame and forms,
+and `workspace.rs` the shared page/action types and request lifecycle.
+
+| Domain module (under `src/domains`) | Owner |
+| --- | --- |
+| `chat.rs` | Chat, composer, tools and memory |
+| `models.rs` | Models, runtimes, downloads and knowledge |
+| `platform.rs` | Connections, pairing, preferences, appearance and updates |
+| `agents.rs` | Agent sessions, Zots and automations |
+| `generate.rs` | Image and video generation |
+| `voice.rs` | Live voice and transcription |
+| `computer.rs` | Computer use and approval UI |
+
+Use `ember.rs` semantics (`type_scale`, `space`, `radius`, `motion`) and theme
+colors rather than introducing per-page values. Use the shared buttons for
+keyboard focus, pressed and disabled states, and give icon-only buttons
+accessible labels. Reuse the shell's Lucide glyphs for the same concepts.
+Use motion helpers that respect the system reduced-motion preference.
 
 ## Checks
 

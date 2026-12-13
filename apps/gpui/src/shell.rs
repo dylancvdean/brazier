@@ -1,6 +1,14 @@
 use super::*;
+use gpui_kit::base::{HandleEdge, resize_handle};
 use gpui_kit::component::TitleBar;
 use settings::Section;
+
+const SIDEBAR_MIN: Pixels = px(220.);
+pub(super) const SIDEBAR_IDEAL: Pixels = px(248.);
+const SIDEBAR_MAX: Pixels = px(320.);
+
+#[derive(Clone, Copy)]
+struct SidebarDrag;
 
 const MODES: &[Page] = &[
     Page::Chat,
@@ -28,7 +36,7 @@ const MANAGE: &[(&str, Glyph, Page)] = &[
         Glyph::MessagesSquare,
         Page::Preferences(Section::Chat),
     ),
-    ("Agent", Glyph::Brain, Page::Preferences(Section::Agent)),
+    ("Agent", Glyph::Bot, Page::Preferences(Section::Agent)),
     (
         "Computer Use",
         Glyph::Monitor,
@@ -36,15 +44,11 @@ const MANAGE: &[(&str, Glyph, Page)] = &[
     ),
     (
         "Generate",
-        Glyph::Star,
+        Glyph::Sparkles,
         Page::Preferences(Section::Generate),
     ),
     #[cfg(voice_enabled)]
-    (
-        "Voice",
-        Glyph::MessagesSquare,
-        Page::Preferences(Section::Voice),
-    ),
+    ("Voice", Glyph::Mic, Page::Preferences(Section::Voice)),
     (
         "Automations",
         Glyph::RefreshCw,
@@ -74,8 +78,8 @@ const MANAGE: &[(&str, Glyph, Page)] = &[
         Glyph::Monitor,
         Page::Preferences(Section::Server),
     ),
-    ("Pairing", Glyph::Monitor, Page::Devices),
-    ("Users & Devices", Glyph::MessagesSquare, Page::Users),
+    ("Pairing", Glyph::Link2, Page::Devices),
+    ("Users & Devices", Glyph::Users, Page::Users),
     ("Connections", Glyph::Cloud, Page::Host),
     (
         "Customization",
@@ -94,7 +98,9 @@ impl Page {
     pub(super) fn panel_icon(&self) -> Glyph {
         let section = self.section();
         match section {
-            Page::Agents => Glyph::Cpu,
+            Page::Chat | Page::Settings => Glyph::MessagesSquare,
+            Page::Agents => Glyph::Bot,
+            Page::Generate => Glyph::Sparkles,
             Page::Voice => Glyph::Mic,
             Page::Computer => Glyph::Monitor,
             _ => MANAGE
@@ -1058,11 +1064,12 @@ impl Desktop {
         let section = self.visible_section();
         let compact = window.viewport_size().width < px(860.);
         let width = if self.sidebar_visible {
-            240.
+            self.sidebar_width
         } else if cfg!(target_os = "macos") {
-            132.
+            // This slot also replaces the native traffic-light inset removed below.
+            px(132.)
         } else {
-            52.
+            px(44.)
         };
         let mut modes = group(cx);
         for (i, page) in enabled_modes(&self.modes).enumerate() {
@@ -1073,7 +1080,7 @@ impl Desktop {
             };
             modes = modes.child(
                 segment(("mode", i), label, section == page, cx)
-                    .when(compact, |b| b.px(px(6.)))
+                    .when(compact, |b| b.px(px(space::XS + space::HAIR)))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         v.execute(&Entry::Visit(page.clone()), w, cx)
                     })),
@@ -1087,7 +1094,7 @@ impl Desktop {
                     .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Commands, w, cx))),
             )
             .child(
-                icon_button("downloads", Glyph::CircleArrowDown, "Downloads")
+                icon_button("downloads", Glyph::Download, "Downloads")
                     .ghost()
                     .when(downloading || section == Page::Downloads, |b| {
                         b.text_color(cx.theme().primary)
@@ -1104,34 +1111,43 @@ impl Desktop {
             );
         let bar = row()
             .w_full()
-            .h(px(52.))
+            .h(px(48.))
             .flex_shrink_0()
+            .bg(cx.theme().background.opacity(0.82))
+            .border_b_1()
+            .border_color(cx.theme().border)
             .child(
                 row()
-                    .w(px(width))
+                    .w(width)
                     .flex_shrink_0()
                     .h_full()
                     .justify_end()
-                    .pr(px(8.))
+                    .pr(px(space::SM))
                     .when(self.sidebar_visible, |d| d.bg(cx.theme().sidebar))
                     .child(
-                        icon_button("sidebar", Glyph::PanelLeft, "Toggle Sidebar")
-                            .ghost()
-                            .size(px(36.))
-                            .rounded(px(18.))
-                            .bg(cx.theme().secondary)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.sidebar_visible = !v.sidebar_visible;
-                                cx.notify()
-                            })),
+                        icon_button(
+                            "sidebar",
+                            if self.sidebar_visible {
+                                Glyph::PanelLeftClose
+                            } else {
+                                Glyph::PanelLeftOpen
+                            },
+                            if self.sidebar_visible {
+                                "Hide Sidebar"
+                            } else {
+                                "Show Sidebar"
+                            },
+                        )
+                        .ghost()
+                        .on_click(cx.listener(|v, _, w, cx| v.execute(&Entry::Sidebar, w, cx))),
                     ),
             )
             .child(
                 row()
                     .flex_1()
                     .min_w_0()
-                    .px(px(5.))
-                    .gap_2()
+                    .px(px(space::SM))
+                    .gap(px(space::SM))
                     .child(modes)
                     .child(
                         div()
@@ -1139,7 +1155,7 @@ impl Desktop {
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::BOLD)
-                            .text_size(px(15.))
+                            .text_size(px(type_scale::HEADING))
                             .when(!compact, |d| d.child("Brazier")),
                     )
                     .child(actions),
@@ -1147,7 +1163,7 @@ impl Desktop {
         if cfg!(target_os = "macos") {
             TitleBar::new()
                 .pl_0()
-                .h(px(52.))
+                .h(px(48.))
                 .border_0()
                 .bg(transparent_black())
                 .child(bar)
@@ -1307,8 +1323,9 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(14.))
-            .gap(px(2.));
+            .px(px(space::MD))
+            .pb(px(space::SM))
+            .gap(px(space::HAIR));
         let section = self.visible_section();
         for (i, (label, glyph, page)) in MANAGE.iter().enumerate() {
             if let Some(header) = match page {
@@ -1319,11 +1336,18 @@ impl Desktop {
                 Page::Customization => Some("App"),
                 _ => None,
             } {
-                nav = nav.child(caption(header, cx).mt_2().mb_1());
+                nav = nav.child(
+                    caption(header, cx)
+                        .px(px(space::SM))
+                        .mt(px(space::SM))
+                        .mb(px(space::HAIR)),
+                );
             }
             nav = nav.child(
                 list_button(("manage", i), label.to_string(), section == *page, cx)
-                    .icon(Icon::new(*glyph).text_color(cx.theme().primary))
+                    .h(px(26.))
+                    .px(px(space::SM))
+                    .icon(Icon::new(*glyph).with_size(px(14.)))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         v.execute(&Entry::Visit(page.clone()), w, cx)
                     })),
@@ -1350,14 +1374,27 @@ impl Desktop {
             _ => self.management(cx).into_any_element(),
         };
         column()
-            .w(px(240.))
+            .w(self.sidebar_width)
             .h_full()
+            .relative()
             .flex_shrink_0()
             .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .on_drag_move(
+                cx.listener(|view, event: &DragMoveEvent<SidebarDrag>, _, cx| {
+                    let width = (event.event.position.x - event.bounds.left())
+                        .clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+                    if view.sidebar_width != width {
+                        view.sidebar_width = width;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(content)
             .child(
                 div()
-                    .p(px(10.))
+                    .p(px(space::LG - space::XS))
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child(
@@ -1400,6 +1437,17 @@ impl Desktop {
                             )
                             .on_click(cx.listener(|v, _, w, cx| v.open_hosts(w, cx))),
                     ),
+            )
+            .child(
+                resize_handle("sidebar-edge", Axis::Horizontal)
+                    .inside(HandleEdge::Trailing)
+                    .on_drag(SidebarDrag, |_, _, _, cx| cx.new(|_| EmptyView))
+                    .on_click(cx.listener(|view, event: &ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            view.sidebar_width = SIDEBAR_IDEAL;
+                            cx.notify();
+                        }
+                    })),
             )
     }
 }

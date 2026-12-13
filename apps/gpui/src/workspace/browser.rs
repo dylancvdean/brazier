@@ -4,7 +4,7 @@ use super::*;
 use base64::Engine;
 use brazier_protocol::computer_types::ComputerAction;
 
-pub(super) async fn create(
+pub(crate) async fn create(
     api: &Daemon,
     goal: String,
     model: String,
@@ -29,7 +29,7 @@ pub(super) async fn create(
     Ok(id)
 }
 
-pub(super) async fn history(api: &Daemon, id: &str) -> Result<Value> {
+pub(crate) async fn history(api: &Daemon, id: &str) -> Result<Value> {
     let path = format!("{COMPUTER}/{}", segment(id)?);
     let session = get(api, &path).await?;
     let mut data = get(api, &format!("{path}/steps")).await?;
@@ -70,7 +70,7 @@ fn require_browser(session: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn parse(reply: &str) -> Result<ComputerAction> {
+pub(crate) fn parse(reply: &str) -> Result<ComputerAction> {
     let reply = reply.trim();
     let json = reply
         .strip_prefix("```json")
@@ -98,7 +98,7 @@ pub(super) fn parse(reply: &str) -> Result<ComputerAction> {
     Ok(action)
 }
 
-pub(super) async fn suggest(
+pub(crate) async fn suggest(
     api: &Daemon,
     id: String,
     events: &UnboundedSender<Event>,
@@ -154,7 +154,7 @@ pub(super) async fn suggest(
     events.unbounded_send(Event::Preview(id, std::sync::Arc::new(image)))?;
     Ok(())
 }
-pub(super) async fn predict(
+pub(crate) async fn predict(
     api: &Daemon,
     model: &str,
     instructions: &str,
@@ -184,7 +184,7 @@ pub(super) async fn predict(
     parse(&text(&response["choices"][0]["message"]["content"]))
 }
 
-pub(super) async fn submit(
+pub(crate) async fn submit(
     api: &Daemon,
     id: String,
     proposal: Value,

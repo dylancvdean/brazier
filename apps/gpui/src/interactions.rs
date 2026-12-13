@@ -45,6 +45,28 @@ async fn in_workspace(
 }
 
 #[gpui_kit::test]
+async fn sidebar_toggle_preserves_width_and_workspace(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        assert_eq!(view.read(cx).sidebar_width, crate::shell::SIDEBAR_IDEAL);
+        view.update(cx, |v, cx| {
+            v.sidebar_width = gpui_kit::px(300.);
+            v.sidebar_visible = true;
+            cx.notify();
+        });
+        w.click("sidebar", cx);
+        assert!(!view.read(cx).sidebar_visible);
+        #[cfg(target_os = "macos")]
+        assert!(w.find("sidebar").bounds().left() >= gpui_kit::px(90.));
+        w.click("sidebar", cx);
+        assert!(view.read(cx).sidebar_visible);
+        assert_eq!(view.read(cx).sidebar_width, gpui_kit::px(300.));
+        assert!(view.read(cx).page == Page::Chat);
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn quick_switch_preserves_the_workspace(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         w.input("draft", cx);

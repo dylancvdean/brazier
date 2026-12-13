@@ -33,7 +33,7 @@ impl Marker {
     }
 }
 
-pub(super) async fn run(
+pub(crate) async fn run(
     api: &Daemon,
     goal: String,
     model: String,
