@@ -28,8 +28,8 @@ pub struct Profile {
     pub agent_on_this_computer: bool,
     #[serde(default)]
     pub follows_host_name: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub allow_private_http: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_private_http: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credential_id: Option<String>,
 }
@@ -302,11 +302,14 @@ fn execute(
                 .iter()
                 .find(|previous| previous.id == profile.id)
             {
+                let same_origin = reqwest::Url::parse(&previous.base_url)?.origin()
+                    == reqwest::Url::parse(&profile.base_url)?.origin();
+                if same_origin && profile.allow_private_http.is_none() {
+                    profile.allow_private_http = previous.allow_private_http;
+                }
                 if profile.api_key.is_none() {
                     ensure!(
-                        reqwest::Url::parse(&previous.base_url)?.origin()
-                            == reqwest::Url::parse(&profile.base_url)?.origin()
-                            || previous.credential_id.is_none(),
+                        same_origin || previous.credential_id.is_none(),
                         "enter the credential again when changing the remote origin"
                     );
                     profile.credential_id = previous.credential_id.clone();
@@ -433,6 +436,49 @@ mod tests {
             "daemonInstanceId": "host-1", "agentOnThisComputer": true
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_legacy_upsert_keeps_http_opt_in_only_for_the_same_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = MemoryCredentials::default();
+        let mut saved = profile("first");
+        saved.base_url = "http://100.64.0.2:7614".into();
+        saved.certificate_sha256 = None;
+        saved.allow_private_http = Some(true);
+        execute(
+            dir.path(),
+            Request::Save {
+                profile: saved.clone(),
+            },
+            &keys,
+        )
+        .unwrap();
+
+        let mut legacy = saved.clone();
+        legacy.base_url.push('/');
+        legacy.name = "Renamed by Electron".into();
+        legacy.allow_private_http = None;
+        let renamed = execute(
+            dir.path(),
+            Request::Upsert {
+                profile: legacy.clone(),
+            },
+            &keys,
+        )
+        .unwrap();
+        assert_eq!(renamed.profiles[0].name, legacy.name);
+        assert_eq!(renamed.profiles[0].allow_private_http, Some(true));
+
+        let mut moved = legacy.clone();
+        moved.base_url = "http://100.64.0.3:7614".into();
+        let changed = execute(dir.path(), Request::Upsert { profile: moved }, &keys).unwrap();
+        assert_eq!(changed.profiles[0].allow_private_http, None);
+
+        execute(dir.path(), Request::Save { profile: saved }, &keys).unwrap();
+        legacy.allow_private_http = Some(false);
+        let disabled = execute(dir.path(), Request::Upsert { profile: legacy }, &keys).unwrap();
+        assert_eq!(disabled.profiles[0].allow_private_http, Some(false));
     }
 
     #[test]
