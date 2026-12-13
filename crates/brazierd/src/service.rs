@@ -342,8 +342,7 @@ pub fn service_api_key(data_dir: &Path, configured: Option<String>) -> anyhow::R
     Ok(stored)
 }
 
-pub(crate) fn write_new_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write as _;
+pub(crate) fn open_new_private(path: &Path) -> io::Result<fs::File> {
     #[cfg(not(windows))]
     let mut options = fs::OpenOptions::new();
     #[cfg(not(windows))]
@@ -357,7 +356,12 @@ pub(crate) fn write_new_private(path: &Path, contents: &[u8]) -> anyhow::Result<
     let opened = windows_acl::create_new_private(path);
     #[cfg(not(windows))]
     let opened = options.open(path);
-    match opened {
+    opened
+}
+
+pub(crate) fn write_new_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    match open_new_private(path) {
         Ok(mut file) => {
             file.write_all(contents)
                 .with_context(|| format!("write service API key at {}", path.display()))?;
@@ -495,6 +499,18 @@ mod tests {
         let ready = ready_path(dir.path());
         write_ready_descriptor(&ready, "http://127.0.0.1:7614").unwrap();
         windows_acl::ensure_owner_only(&ready).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rotated_tls_identity_has_a_protected_owner_only_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        windows_acl::set_acl_for_test(dir.path(), "D:P(A;OICI;FA;;;OW)(A;OICI;GR;;;WD)").unwrap();
+        let identity = dir.path().join("tls/daemon-identity-v4.json");
+        for _ in 0..2 {
+            crate::tls::rotate(dir.path()).unwrap();
+            windows_acl::ensure_owner_only(&identity).unwrap();
+        }
     }
 
     #[cfg(windows)]

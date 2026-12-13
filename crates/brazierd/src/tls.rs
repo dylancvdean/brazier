@@ -124,7 +124,8 @@ pub(crate) fn rotate(data_dir: &Path) -> anyhow::Result<()> {
     let identity = generate(advertised_address(
         active_interfaces().map(|interface| (interface.ip(), interface.name)),
     ))?;
-    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    let mut file =
+        tempfile::Builder::new().make_in(&directory, crate::service::open_new_private)?;
     serde_json::to_writer(file.as_file_mut(), &identity)?;
     file.as_file().sync_all()?;
     file.persist(directory.join(ROTATED_IDENTITY_FILE))?;
