@@ -148,7 +148,7 @@ fn active_interfaces() -> impl Iterator<Item = if_addrs::Interface> {
         .filter(|interface| interface.is_oper_up() && !interface.is_loopback())
 }
 
-fn advertised_address(interfaces: impl Iterator<Item = (IpAddr, String)>) -> Option<Ipv4Addr> {
+fn advertised_address(mut interfaces: impl Iterator<Item = (IpAddr, String)>) -> Option<Ipv4Addr> {
     interfaces.find_map(|(ip, name)| {
         let prefixes: &[_] = if cfg!(windows) {
             &["Ethernet", "Wi-Fi"]
