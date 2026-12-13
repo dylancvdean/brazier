@@ -1151,6 +1151,30 @@ impl Desktop {
                     None => "No agent session bound yet. Bind a workspace before routing to Agent."
                         .into(),
                 };
+                let local_host = self.hosts.current.is_none();
+                let browse = control("voice-browse-workspace", "Browse…", false, cx).on_click(
+                    cx.listener(|_v, _, window, cx| {
+                        let picker = cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: None,
+                        });
+                        cx.spawn_in(window, async move |this, cx| {
+                            if let Ok(Ok(Some(paths))) = picker.await
+                                && let Some(dir) = paths.into_iter().next()
+                            {
+                                let _ = this.update_in(cx, |v, window, cx| {
+                                    v.fields.voice_workspace.update(cx, |s, cx| {
+                                        s.set_value(dir.display().to_string(), window, cx)
+                                    });
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    }),
+                );
                 config = config.child(
                     column()
                         .gap(px(space::SM))
@@ -1158,7 +1182,17 @@ impl Desktop {
                             "Agent actions run in the selected workspace and still require explicit approval.",
                             cx,
                         ))
-                        .child(Input::new(&self.fields.voice_workspace))
+                        .child(
+                            row()
+                                .gap(px(space::SM))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.fields.voice_workspace)),
+                                )
+                                .when(local_host, |r| r.child(browse)),
+                        )
                         .child(
                             row()
                                 .justify_between()
