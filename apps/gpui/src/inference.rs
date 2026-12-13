@@ -493,7 +493,12 @@ fn reasoning_support(capabilities: &Value) -> (bool, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    #[cfg(not(sparkle))]
+    use super::{FIELDS, Form, host_changes};
+    use super::{context_presets, inference_source, model_context_presets, reasoning_support};
+    #[cfg(not(sparkle))]
+    use gpui_kit::TestAppContext;
+    use serde_json::json;
 
     #[::core::prelude::v1::test]
     fn shows_context_presets_and_reasoning_supported_by_the_model() {
@@ -533,18 +538,20 @@ mod tests {
     #[cfg(not(sparkle))]
     #[gpui_kit::test]
     async fn sampling_edit_leaves_context_and_reasoning_unchanged(cx: &mut TestAppContext) {
-        crate::interactions::in_workspace(cx, |_, _, w, cx| {
-            let source = json!({
-                "context_size":8192,"enable_reasoning":true,"reasoning_budget_tokens":512,
-                "temperature":0.699999988079071,"top_p":0.95
+        crate::interactions::in_workspace(cx, |view, _, w, cx| {
+            view.update(cx, |_, cx| {
+                let source = json!({
+                    "context_size":8192,"enable_reasoning":true,"reasoning_budget_tokens":512,
+                    "temperature":0.699999988079071,"top_p":0.95
+                });
+                let form = Form::new(FIELDS, &source, w, cx);
+                form.inputs["top_p"].update(cx, |input, cx| input.set_value("0.9", w, cx));
+                form.inputs["temperature"].update(cx, |input, cx| input.set_value("0.7", w, cx));
+                assert_eq!(
+                    host_changes(&form, &source, cx).unwrap(),
+                    json!({"top_p":0.9})
+                );
             });
-            let form = Form::new(FIELDS, &source, w, cx);
-            form.inputs["top_p"].update(cx, |input, cx| input.set_value("0.9", w, cx));
-            form.inputs["temperature"].update(cx, |input, cx| input.set_value("0.7", w, cx));
-            assert_eq!(
-                host_changes(&form, &source, cx).unwrap(),
-                json!({"top_p":0.9})
-            );
         })
         .await;
     }

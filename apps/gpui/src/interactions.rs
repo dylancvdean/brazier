@@ -1031,7 +1031,7 @@ async fn chat_slash_command_does_not_interrupt_a_stream(cx: &mut TestAppContext)
         w.render_frame(cx);
         assert!(w.try_find("interrupt-chat").is_none());
         w.press("enter", cx);
-        assert_eq!(view.read(cx).picker, Some(Picker::Models));
+        assert!(view.read(cx).picker == Some(Picker::Models));
         assert!(view.read(cx).streaming);
         assert!(requests.try_recv().is_err());
     })
