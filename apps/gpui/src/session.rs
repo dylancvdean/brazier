@@ -819,18 +819,24 @@ pub(crate) async fn user_content(
 }
 
 const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BLOB_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
 pub(crate) fn validate_clipboard_image(image: &gpui_kit::Image) -> Result<()> {
     anyhow::ensure!(
         crate::domains::chat::clipboard_image_type(image.format()).is_some(),
         "Choose a PNG, JPEG, WebP, GIF or BMP image"
     );
-    anyhow::ensure!(
-        image.bytes().len() <= MAX_ATTACHMENT_BYTES,
-        "Select files up to 32 MB"
-    );
     if image.format() == gpui_kit::ImageFormat::Bmp {
+        anyhow::ensure!(
+            image.bytes().len() <= MAX_ATTACHMENT_BYTES,
+            "Select clipboard bitmaps up to 32 MB"
+        );
         clipboard_bitmap_decoder(image.bytes())?;
+    } else {
+        anyhow::ensure!(
+            image.bytes().len() <= MAX_BLOB_IMAGE_BYTES,
+            "Choose a clipboard image up to 10 MiB"
+        );
     }
     Ok(())
 }
@@ -858,12 +864,16 @@ fn clipboard_image_bytes(image: &gpui_kit::Image) -> Result<std::borrow::Cow<'_,
     bitmap
         .write_to(&mut png, image::ImageFormat::Png)
         .context("Encode clipboard bitmap as PNG")?;
-    if png.get_ref().len() > MAX_ATTACHMENT_BYTES {
+    if png.get_ref().len() > MAX_BLOB_IMAGE_BYTES {
         png = std::io::Cursor::new(Vec::new());
         bitmap
-            .thumbnail(2048, 2048)
+            .thumbnail(1536, 1536)
             .write_to(&mut png, image::ImageFormat::Png)
             .context("Encode resized clipboard bitmap as PNG")?;
+        anyhow::ensure!(
+            png.get_ref().len() <= MAX_BLOB_IMAGE_BYTES,
+            "Could not fit the clipboard image within 10 MiB"
+        );
     }
     Ok(std::borrow::Cow::Owned(png.into_inner()))
 }
@@ -1276,11 +1286,36 @@ mod tests {
         let clipboard = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp.into_inner());
         validate_clipboard_image(&clipboard)?;
         let bytes = clipboard_image_bytes(&clipboard)?;
-        assert!(bytes.len() <= MAX_ATTACHMENT_BYTES);
+        assert!(bytes.len() <= MAX_BLOB_IMAGE_BYTES);
         let png = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?;
         assert_eq!(png.to_rgb8(), expected);
         Ok(())
     }
+
+    #[test]
+    fn clipboard_bitmap_is_downscaled_to_fit_the_blob_store_limit() -> Result<()> {
+        let mut random = 1u32;
+        let pixels = (0..2048 * 2048 * 3)
+            .map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as u8
+            })
+            .collect();
+        let image = image::RgbImage::from_raw(2048, 2048, pixels).unwrap();
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bmp, image::ImageFormat::Bmp)?;
+        let clipboard = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp.into_inner());
+        validate_clipboard_image(&clipboard)?;
+
+        let bytes = clipboard_image_bytes(&clipboard)?;
+        assert!(bytes.len() <= MAX_BLOB_IMAGE_BYTES);
+        let png = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?;
+        assert_eq!((png.width(), png.height()), (1536, 1536));
+        Ok(())
+    }
+
     #[test]
     fn options_are_opt_in_and_carry_turn_context() {
         let mut options = Options::default();
