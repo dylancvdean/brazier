@@ -31,21 +31,8 @@ pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<D
 }
 
 impl Desktop {
-    pub(crate) fn refresh_model_files(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Page::Files(repo) = &self.page {
-            let engine = if self.panel["engine"] == "whisper.cpp" {
-                "whisper.cpp"
-            } else {
-                "llama.cpp"
-            };
-            self.start(Job::Work(A::ModelManage(requests::Edit::HubFiles(
-                repo.clone(),
-                engine,
-            ))));
-            cx.notify();
-            return true;
-        }
-        false
+    pub(crate) fn refresh_model_files(&self, page: &Page) -> Option<Command> {
+        requests::refresh_model_files(&self.page, page, &self.panel)
     }
 
     fn models(&self, cx: &Context<Self>) -> impl IntoElement {

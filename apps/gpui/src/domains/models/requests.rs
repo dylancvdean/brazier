@@ -16,6 +16,20 @@ mod tests;
 
 const RUNTIME: &str = "/api/v1/runtime/settings";
 
+pub(super) fn refresh_model_files(current: &Page, page: &Page, panel: &Value) -> Option<Action> {
+    match page {
+        Page::Files(repo) if current == page => Some(Action::ModelManage(Edit::HubFiles(
+            repo.clone(),
+            if panel["engine"] == "whisper.cpp" {
+                "whisper.cpp"
+            } else {
+                "llama.cpp"
+            },
+        ))),
+        _ => None,
+    }
+}
+
 fn build_platform(hardware: &Value) -> Result<String> {
     let os = hardware["os"].as_str().unwrap_or_default();
     let arch = match hardware["architecture"].as_str() {

@@ -349,9 +349,7 @@ impl Desktop {
                                     icon_button("refresh", Glyph::RefreshCw, "Refresh")
                                         .disabled(self.busy)
                                         .on_click(cx.listener(|v, _, w, cx| {
-                                            if !v.refresh_model_files(cx) {
-                                                v.execute(&shell::Entry::Refresh, w, cx)
-                                            }
+                                            v.execute(&shell::Entry::Refresh, w, cx)
                                         })),
                                 ),
                         )

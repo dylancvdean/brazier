@@ -4,6 +4,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[test]
+fn refreshing_model_files_preserves_whisper_engine() {
+    let page = Page::Files("org/asr".into());
+    let panel = json!({"engine":"whisper.cpp"});
+    assert!(matches!(
+        refresh_model_files(&page, &page, &panel),
+        Some(Action::ModelManage(Edit::HubFiles(repo, "whisper.cpp"))) if repo == "org/asr"
+    ));
+    assert!(refresh_model_files(&Page::Discover, &page, &panel).is_none());
+}
+
+#[test]
 fn build_plan_platform_uses_selected_hosts_os_and_architecture() {
     assert_eq!(
         build_platform(&json!({"os":"linux","architecture":"x86_64"})).unwrap(),

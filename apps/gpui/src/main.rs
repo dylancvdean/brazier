@@ -400,12 +400,15 @@ impl Desktop {
     }
 
     fn start(&mut self, job: Job) {
-        let job =
-            if matches!(job, Job::Refresh) && self.page == Page::Models && !self.options.private {
+        let job = match &job {
+            Job::Refresh if self.page == Page::Models && !self.options.private => {
                 Job::Work(Command::Visit(Page::Models))
-            } else {
-                job
-            };
+            }
+            Job::Work(Command::Visit(page)) => {
+                self.refresh_model_files(page).map_or(job, Job::Work)
+            }
+            _ => job,
+        };
         if matches!(&job,Job::Work(Command::Visit(page)) if !page.available_in_build())
             || (!cfg!(voice_enabled) && matches!(job, Job::Work(Command::Live(..))))
         {
