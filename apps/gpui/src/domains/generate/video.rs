@@ -1,63 +1,16 @@
+use crate::workspace::video::{VideoSource, demuxer, executable};
 use anyhow::{Context, Result, ensure};
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt, process::Command};
 
-fn executable(name: &str) -> PathBuf {
-    #[cfg(target_os = "macos")]
-    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        let path = Path::new(dir).join(name);
-        if path.is_file() {
-            return path;
-        }
-    }
-    name.into()
-}
-
-fn demuxer(ext: &str) -> Result<&'static str> {
-    Ok(match ext {
-        "mp4" => "mov",
-        "webm" => "matroska",
-        _ => anyhow::bail!("Unsupported video format"),
-    })
-}
-
-fn player(path: &Path, ext: &str) -> Result<Command> {
-    let mut command = Command::new(executable("ffplay"));
-    command
-        .kill_on_drop(true)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-f",
-            demuxer(ext)?,
-            "-threads",
-            "2",
-            "-max_pixels",
-            "16777216",
-            "-seek_interval",
-            "5",
-            "-autoexit",
-            "-window_title",
-            "Brazier video · Space: pause · Arrows: seek · M: mute · F: fullscreen",
-            "-i",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    Ok(command)
-}
-
-async fn download(mut response: reqwest::Response) -> Result<tempfile::TempPath> {
+async fn download(mut response: reqwest::Response, ext: &str) -> Result<tempfile::TempPath> {
+    demuxer(ext)?;
     tokio::time::timeout(Duration::from_secs(60), async {
-        let (file, path) = tempfile::NamedTempFile::new()?.into_parts();
+        let (file, path) = tempfile::Builder::new().suffix(&format!(".{ext}")).tempfile()?.into_parts();
         let mut writer = tokio::fs::File::from_std(file);
         let mut remaining = 256 * 1024 * 1024usize;
         while let Some(chunk) = response.chunk().await? {
@@ -73,26 +26,12 @@ async fn download(mut response: reqwest::Response) -> Result<tempfile::TempPath>
     .context("Video download timed out")?
 }
 
-pub(super) async fn play(response: reqwest::Response, ext: &str) -> Result<()> {
-    let path = download(response).await?;
-    let mut process = player(&path, ext)?.spawn().context(
-        "Video playback requires FFplay (part of FFmpeg). You can still save the original.",
-    )?;
-    // Catch startup failures without blocking the workspace for the whole movie.
-    match tokio::time::timeout(Duration::from_millis(300), process.wait()).await {
-        Ok(status) => ensure!(status?.success(), "Could not open the video player"),
-        Err(_) => {
-            tokio::spawn(async move {
-                let _ = process.wait().await;
-                drop(path);
-            });
-        }
-    }
-    Ok(())
+pub(super) async fn source(response: reqwest::Response, ext: &str) -> Result<VideoSource> {
+    VideoSource::downloaded(download(response, ext).await?)
 }
 
 pub(super) async fn preview(response: reqwest::Response, ext: &str) -> Result<Vec<u8>> {
-    let path = download(response).await?;
+    let path = download(response, ext).await?;
     tokio::time::timeout(Duration::from_secs(60), decode_preview(&path, ext))
         .await
         .context("Video preview timed out")?
@@ -192,14 +131,14 @@ mod tests {
                 .status()
                 .await?;
             ensure!(status.success(), "Creating {ext} sample");
-            let mut command = player(&path, ext)?;
+            let mut command = crate::workspace::video::ffplay(&VideoSource::local(path)?, 1.);
             let status = tokio::time::timeout(
                 Duration::from_secs(15),
                 command
                     .env("SDL_VIDEODRIVER", "dummy")
                     .env("SDL_AUDIODRIVER", "dummy")
                     .env("SDL_RENDER_DRIVER", "software")
-                    .args(["-ss", "1", "-fs"])
+                    .arg("-fs")
                     .status(),
             )
             .await??;

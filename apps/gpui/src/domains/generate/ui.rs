@@ -23,6 +23,7 @@ impl Desktop {
             .payload(&self.panel, models, &model, prompt, cx);
         match result {
             Ok(body) => {
+                self.video_player = None;
                 self.generation.history_id = None;
                 self.generation.show_output = true;
                 self.start(Job::Work(A::Generate(
@@ -60,6 +61,7 @@ impl Desktop {
                     .on_click(cx.listener(|v, _, window, cx| {
                         let state = &mut v.generation;
                         state.history_id = None;
+                        v.video_player = None;
                         state.show_output = false;
                         state.fullscreen_image = false;
                         state.references = Default::default();
@@ -554,6 +556,9 @@ impl Desktop {
         let reuse = item.clone();
         let blob = &item["blob"];
         let image = self.generation_preview(item);
+        let player = self.video_player.as_ref()
+            .filter(|(hash, _)| blob["sha256"] == hash.as_str())
+            .map(|(_, player)| player.clone());
         let expand = image.is_some() && !is_video(item);
         section_card(cx)
             .child(
@@ -586,6 +591,7 @@ impl Desktop {
                         .object_fit(ObjectFit::Contain),
                 )
             })
+            .when_some(player.clone(), |card, player| card.child(player))
             .child(
                 row()
                     .flex_wrap()
@@ -619,19 +625,20 @@ impl Desktop {
                             }),
                         ))
                     })
-                    .when(is_video(item), |row| {
+                    .when(is_video(item) && player.is_none(), |row| {
                         row.child(
                             task(
                                 "play-gen",
-                                "Open video player",
+                                "Play video",
                                 A::PlayVideo(blob.clone()),
                                 cx,
                             )
-                            .tooltip(
-                                "FFplay · Space: pause · Arrows: seek · M: mute · F: fullscreen",
-                            ),
                         )
                     })
+                    .when(player.is_some(), |row| row.child(
+                        control("close-video", "Close player", false, cx)
+                            .on_click(cx.listener(|v, _, _, cx| { v.video_player = None; cx.notify(); }))
+                    ))
                     .child(task(
                         "save-gen",
                         "Save to Downloads",
@@ -642,6 +649,9 @@ impl Desktop {
     }
 
     fn select_generation(&mut self, item: &Value) {
+        if self.video_player.as_ref().is_some_and(|(hash, _)| item["blob"]["sha256"] != hash.as_str()) {
+            self.video_player = None;
+        }
         self.generation.history_id = item["id"].as_str().map(str::to_owned);
         self.generation.show_output = true;
         self.generation.fullscreen_image = false;

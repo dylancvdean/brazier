@@ -1,6 +1,7 @@
 pub(crate) mod browser;
 pub(crate) mod control;
 pub mod preferences;
+pub(crate) mod video;
 use crate::session::{Job, TranscriptTarget};
 use crate::settings::Section;
 use crate::{

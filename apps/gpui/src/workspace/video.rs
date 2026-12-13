@@ -1,0 +1,879 @@
+use crate::{
+    column,
+    ember::{caption, control, radius, space},
+    row,
+};
+use anyhow::{Context as _, Result, ensure};
+use cpal::{
+    Device, FromSample, SampleFormat, SizedSample, Stream, SupportedStreamConfig,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+use gpui_kit::{
+    AppContext, Context, Entity, EventEmitter, IntoElement, ObjectFit, ParentElement, Render,
+    RenderImage, Styled, StyledImage, Window,
+    component::{
+        Disableable,
+        slider::{Slider, SliderEvent, SliderState, SliderValue},
+    },
+    div, img,
+    prelude::FluentBuilder,
+    px,
+};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::AsyncReadExt,
+    process::Command,
+    sync::{mpsc, watch},
+};
+
+const WIDTH: u32 = 960;
+const HEIGHT: u32 = 540;
+const FPS: f64 = 24.;
+
+/// A local MP4 or WebM. A downloaded source retains its temporary file for playback.
+#[derive(Clone)]
+pub(crate) struct VideoSource {
+    path: Arc<Path>,
+    temporary: Option<Arc<tempfile::TempPath>>,
+    demuxer: &'static str,
+}
+
+impl VideoSource {
+    pub(crate) fn local(path: PathBuf) -> Result<Self> {
+        let demuxer = demuxer(
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or_default(),
+        )?;
+        Ok(Self {
+            path: path.into(),
+            temporary: None,
+            demuxer,
+        })
+    }
+
+    pub(crate) fn downloaded(file: tempfile::TempPath) -> Result<Self> {
+        let mut source = Self::local(file.to_path_buf())?;
+        source.temporary = Some(Arc::new(file));
+        Ok(source)
+    }
+
+    fn path(&self) -> &Path {
+        self.temporary.as_deref().map_or(&self.path, AsRef::as_ref)
+    }
+}
+
+pub(crate) fn executable(name: &str) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let path = Path::new(dir).join(name);
+        if path.is_file() {
+            return path;
+        }
+    }
+    name.into()
+}
+
+pub(crate) fn demuxer(ext: &str) -> Result<&'static str> {
+    Ok(match ext {
+        "mp4" => "mov",
+        "webm" => "matroska",
+        _ => anyhow::bail!("Unsupported video format"),
+    })
+}
+
+fn command(name: &str) -> Command {
+    let mut command = Command::new(executable(name));
+    command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped());
+    command
+}
+
+async fn probe(source: &VideoSource) -> Result<(f64, bool)> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        command("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                source.demuxer,
+                "-show_entries",
+                "format=duration:stream=codec_type",
+                "-of",
+                "json",
+            ])
+            .arg(source.path())
+            .output(),
+    )
+    .await
+    .context("Video probe timed out")?
+    .context("Embedded playback requires FFmpeg and FFprobe")?;
+    ensure!(output.status.success(), "Could not read the video");
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let duration = info["format"]["duration"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|n| n.is_finite() && *n > 0.)
+        .context("Video duration is unavailable")?;
+    let streams = info["streams"].as_array().context("Video has no streams")?;
+    ensure!(
+        streams.iter().any(|s| s["codec_type"] == "video"),
+        "No video track"
+    );
+    Ok((duration, streams.iter().any(|s| s["codec_type"] == "audio")))
+}
+
+fn decoder(source: &VideoSource, at: f64) -> Command {
+    let mut cmd = command("ffmpeg");
+    cmd.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        source.demuxer,
+        "-threads",
+        "2",
+        "-max_pixels",
+        "16777216",
+        "-ss",
+    ])
+    .arg(format!("{at:.6}"))
+    .arg("-i")
+    .arg(source.path());
+    cmd
+}
+
+fn frames(source: &VideoSource, at: f64) -> Result<tokio::process::Child> {
+    Ok(decoder(source, at).args(["-map", "0:v:0", "-an", "-filter_threads", "1",
+        "-vf", "fps=24,scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=960:540:(ow-iw)/2:(oh-ih)/2",
+        "-pix_fmt", "rgba", "-threads", "1", "-f", "rawvideo", "pipe:1"]).spawn()?)
+}
+
+pub(crate) fn ffplay(source: &VideoSource, at: f64) -> Command {
+    let mut player = command("ffplay");
+    player
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            source.demuxer,
+            "-threads",
+            "2",
+            "-max_pixels",
+            "16777216",
+            "-seek_interval",
+            "5",
+            "-autoexit",
+            "-ss",
+        ])
+        .arg(format!("{at:.6}"))
+        .arg("-i")
+        .arg(source.path())
+        .stdout(Stdio::null());
+    player
+}
+
+fn external(source: VideoSource, at: f64) -> Result<()> {
+    let mut child = ffplay(&source, at)
+        .into_std()
+        .spawn()
+        .context("Install FFplay to open this video externally")?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        drop(source);
+    });
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Playback {
+    at: f64,
+    playing: bool,
+    revision: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Volume {
+    level: f32,
+    muted: bool,
+}
+
+impl Volume {
+    fn gain(self) -> f32 {
+        if self.muted {
+            0.
+        } else {
+            self.level.clamp(0., 1.)
+        }
+    }
+}
+
+enum Update {
+    Ready(f64, bool),
+    Frame(u64, f64, Vec<u8>),
+    End(u64),
+    Error(String),
+}
+
+struct AudioClock {
+    frames: AtomicU64,
+    failed: AtomicBool,
+    video_ready: AtomicBool,
+    rate: u32,
+}
+
+fn stream<T: SizedSample + FromSample<f32>>(
+    device: &Device,
+    config: &SupportedStreamConfig,
+    channels: usize,
+    gain: Arc<AtomicU32>,
+    mut pcm: mpsc::Receiver<Vec<f32>>,
+    clock: Arc<AudioClock>,
+) -> Result<Stream> {
+    let output_channels = usize::from(config.channels());
+    let mut samples = Vec::new().into_iter();
+    let mut started = false;
+    let error_clock = clock.clone();
+    Ok(device.build_output_stream(
+        &config.config(),
+        move |out: &mut [T], _| {
+            if !clock.video_ready.load(Relaxed) {
+                out.fill(T::from_sample(0.));
+                return;
+            }
+            let gain = f32::from_bits(gain.load(Relaxed));
+            for frame in out.chunks_exact_mut(output_channels) {
+                let mut next = || {
+                    samples.next().or_else(|| {
+                        samples = pcm.try_recv().ok()?.into_iter();
+                        samples.next()
+                    })
+                };
+                let left = next();
+                let right = if channels == 2 { next() } else { left };
+                started |= left.is_some();
+                for (index, sample) in frame.iter_mut().enumerate() {
+                    *sample = T::from_sample(match index {
+                        0 => left.unwrap_or_default() * gain,
+                        1 => right.unwrap_or_default() * gain,
+                        _ => 0.,
+                    });
+                }
+                if started {
+                    clock.frames.fetch_add(1, Relaxed);
+                }
+            }
+        },
+        move |_| {
+            error_clock.failed.store(true, Relaxed);
+        },
+        None,
+    )?)
+}
+
+async fn audio(
+    source: &VideoSource,
+    at: f64,
+    rate: u32,
+    channels: usize,
+    tx: mpsc::Sender<Vec<f32>>,
+) -> Result<()> {
+    let mut child = decoder(source, at)
+        .args([
+            "-vn",
+            "-map",
+            "0:a:0",
+            "-af",
+            "aresample=async=1:first_pts=0",
+            "-ar",
+        ])
+        .arg(rate.to_string())
+        .arg("-ac")
+        .arg(channels.to_string())
+        .args(["-f", "f32le", "pipe:1"])
+        .spawn()?;
+    let mut pipe = child.stdout.take().context("Missing audio pipe")?;
+    let mut bytes = vec![0; rate as usize / 100 * channels * 4];
+    loop {
+        let mut filled = 0;
+        while filled < bytes.len() {
+            let n = pipe.read(&mut bytes[filled..]).await?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled > 0 {
+            let samples = bytes[..filled]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect();
+            if tx.send(samples).await.is_err() {
+                return Ok(());
+            }
+        }
+        if filled < bytes.len() {
+            break;
+        }
+    }
+    ensure!(child.wait().await?.success(), "Could not decode audio");
+    Ok(())
+}
+
+async fn video(
+    source: &VideoSource,
+    request: Playback,
+    duration: f64,
+    updates: &mpsc::Sender<Update>,
+    clock: Option<Arc<AudioClock>>,
+) -> Result<()> {
+    let mut child = frames(source, request.at)?;
+    let mut pipe = child.stdout.take().context("Missing video pipe")?;
+    let mut frame = 0;
+    let mut start = Instant::now();
+    loop {
+        let mut rgba = vec![0; (WIDTH * HEIGHT * 4) as usize];
+        match tokio::time::timeout(Duration::from_secs(10), pipe.read_exact(&mut rgba))
+            .await
+            .context("Video decoder stalled")?
+        {
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(error.into()),
+        }
+        if frame == 0 {
+            start = Instant::now();
+            if let Some(clock) = &clock {
+                clock.video_ready.store(true, Relaxed);
+            }
+        }
+        let offset = f64::from(frame) / FPS;
+        loop {
+            let elapsed = if let Some(clock) = &clock {
+                ensure!(!clock.failed.load(Relaxed), "Audio output stopped");
+                let frames = clock.frames.load(Relaxed);
+                if frames == 0 && start.elapsed() < Duration::from_secs(1) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                }
+                if frames > 0 {
+                    frames as f64 / f64::from(clock.rate)
+                } else {
+                    start.elapsed().as_secs_f64()
+                }
+            } else {
+                start.elapsed().as_secs_f64()
+            };
+            if elapsed + 0.005 >= offset {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs_f64((offset - elapsed).min(0.01))).await;
+        }
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        if updates
+            .send(Update::Frame(
+                request.revision,
+                (request.at + offset).min(duration),
+                rgba,
+            ))
+            .await
+            .is_err()
+            || !request.playing
+        {
+            return Ok(());
+        }
+        frame += 1;
+    }
+    ensure!(
+        child.wait().await?.success() && frame > 0,
+        "Could not decode video frames"
+    );
+    let _ = updates.send(Update::End(request.revision)).await;
+    Ok(())
+}
+
+async fn segment(
+    source: &VideoSource,
+    request: Playback,
+    duration: f64,
+    has_audio: bool,
+    updates: &mpsc::Sender<Update>,
+    gain: Arc<AtomicU32>,
+) -> Result<()> {
+    if !has_audio || !request.playing {
+        return video(source, request, duration, updates, None).await;
+    }
+    let device = cpal::default_host()
+        .default_output_device()
+        .context("No audio output device")?;
+    let config = device.default_output_config()?;
+    let rate = config.sample_rate().0;
+    let channels = usize::from(config.channels()).min(2);
+    let clock = Arc::new(AudioClock {
+        frames: AtomicU64::new(0),
+        failed: AtomicBool::new(false),
+        video_ready: AtomicBool::new(false),
+        rate,
+    });
+    let (tx, rx) = mpsc::channel(12);
+    let speaker = match config.sample_format() {
+        SampleFormat::F32 => stream::<f32>(&device, &config, channels, gain, rx, clock.clone()),
+        SampleFormat::I16 => stream::<i16>(&device, &config, channels, gain, rx, clock.clone()),
+        SampleFormat::U16 => stream::<u16>(&device, &config, channels, gain, rx, clock.clone()),
+        SampleFormat::I32 => stream::<i32>(&device, &config, channels, gain, rx, clock.clone()),
+        _ => anyhow::bail!("Unsupported audio output format"),
+    }?;
+    speaker.play()?;
+    let video = video(source, request, duration, updates, Some(clock));
+    tokio::pin!(video);
+    tokio::select! {
+        result = &mut video => result,
+        result = audio(source, request.at, rate, channels, tx) => {
+            result?;
+            video.await
+        }
+    }
+}
+
+async fn playback(
+    source: &VideoSource,
+    mut requests: watch::Receiver<Playback>,
+    updates: &mpsc::Sender<Update>,
+    gain: Arc<AtomicU32>,
+) -> Result<()> {
+    let (duration, audio) = tokio::select! {
+        result = probe(source) => result?,
+        _ = updates.closed() => return Ok(()),
+    };
+    if updates.send(Update::Ready(duration, audio)).await.is_err() {
+        return Ok(());
+    }
+    loop {
+        let request = *requests.borrow_and_update();
+        tokio::select! {
+            result = segment(source, request, duration, audio, updates, gain.clone()) => {
+                result?;
+                if requests.changed().await.is_err() { return Ok(()); }
+            }
+            changed = requests.changed() => if changed.is_err() { return Ok(()); },
+            _ = updates.closed() => return Ok(()),
+        }
+    }
+}
+
+/// A self-contained video view. Render the same entity in your fullscreen
+/// surface when `is_fullscreen` is true, and drop it to stop playback.
+pub(crate) struct VideoPlayer {
+    source: VideoSource,
+    request: watch::Sender<Playback>,
+    position: f64,
+    duration: f64,
+    playing: bool,
+    has_audio: bool,
+    scrubbing: bool,
+    fullscreen: bool,
+    owns_native_fullscreen: bool,
+    frame: Option<Arc<RenderImage>>,
+    error: Option<String>,
+    seek: Entity<SliderState>,
+    volume_slider: Entity<SliderState>,
+    volume: Volume,
+    gain: Arc<AtomicU32>,
+    _listener: gpui_kit::Task<()>,
+}
+
+pub(crate) struct FullscreenChanged;
+
+impl EventEmitter<FullscreenChanged> for VideoPlayer {}
+
+impl VideoPlayer {
+    pub(crate) fn new(source: VideoSource, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let initial = Playback {
+            at: 0.,
+            playing: true,
+            revision: 0,
+        };
+        let (request, requests) = watch::channel(initial);
+        let (updates, mut incoming) = mpsc::channel(2);
+        let gain = Arc::new(AtomicU32::new(1_f32.to_bits()));
+        let (worker_source, worker_gain) = (source.clone(), gain.clone());
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(anyhow::Error::from)
+                .and_then(|runtime| {
+                    runtime.block_on(playback(&worker_source, requests, &updates, worker_gain))
+                });
+            if let Err(error) = result {
+                let _ = updates.blocking_send(Update::Error(error.to_string()));
+            }
+        });
+
+        let seek = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.1));
+        let volume_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(1.)
+                .step(0.05)
+                .default_value(1.)
+        });
+        cx.subscribe_in(&seek, window, |player, _, event, _, cx| match event {
+            SliderEvent::Change(_) => player.scrubbing = true,
+            SliderEvent::Release(SliderValue::Single(at)) => {
+                player.scrubbing = false;
+                player.restart(f64::from(*at), player.playing);
+                cx.notify();
+            }
+            _ => (),
+        })
+        .detach();
+        cx.subscribe(&volume_slider, |player, _, event, cx| {
+            if let SliderEvent::Change(SliderValue::Single(level))
+            | SliderEvent::Release(SliderValue::Single(level)) = event
+            {
+                player.volume.level = *level;
+                if *level > 0. {
+                    player.volume.muted = false;
+                }
+                player.update_gain();
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.on_release_in(window, |player, window, _| {
+            if let Some(frame) = player.frame.take() {
+                let _ = window.drop_image(frame);
+            }
+            if player.owns_native_fullscreen && window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        })
+        .detach();
+        let listener = cx.spawn_in(window, async move |player, cx| {
+            while let Some(update) = incoming.recv().await {
+                if cx
+                    .update(|window, cx| {
+                        player.update(cx, |player, cx| {
+                            player.receive(update, window, cx);
+                        })
+                    })
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_none()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            source,
+            request,
+            position: 0.,
+            duration: 0.,
+            playing: true,
+            has_audio: false,
+            scrubbing: false,
+            fullscreen: false,
+            owns_native_fullscreen: false,
+            frame: None,
+            error: None,
+            seek,
+            volume_slider,
+            volume: Volume {
+                level: 1.,
+                muted: false,
+            },
+            gain,
+            _listener: listener,
+        }
+    }
+
+    pub(crate) fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    fn restart(&mut self, at: f64, playing: bool) {
+        self.position = at.clamp(0., (self.duration - 1. / FPS).max(0.));
+        self.playing = playing;
+        self.request.send_modify(|request| {
+            *request = Playback {
+                at: self.position,
+                playing,
+                revision: request.revision.wrapping_add(1),
+            };
+        });
+    }
+
+    fn update_gain(&self) {
+        self.gain.store(self.volume.gain().to_bits(), Relaxed);
+    }
+
+    fn receive(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        match update {
+            Update::Ready(duration, has_audio) => {
+                self.duration = duration;
+                self.has_audio = has_audio;
+                self.seek
+                    .update(cx, |slider, cx| slider.set_max(duration as f32, window, cx));
+            }
+            Update::Frame(revision, at, pixels) if revision == self.request.borrow().revision => {
+                let buffer = image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+                    .expect("fixed-size video frame");
+                let frame = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
+                if let Some(old) = self.frame.replace(frame) {
+                    let _ = window.drop_image(old);
+                }
+                self.position = at;
+                if !self.scrubbing {
+                    self.seek
+                        .update(cx, |slider, cx| slider.set_value(at as f32, window, cx));
+                }
+            }
+            Update::End(revision) if revision == self.request.borrow().revision => {
+                self.playing = false;
+                self.position = self.duration;
+                self.seek.update(cx, |slider, cx| {
+                    slider.set_value(self.duration as f32, window, cx)
+                });
+            }
+            Update::Error(error) => {
+                self.playing = false;
+                self.error = Some(error);
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+}
+
+fn timestamp(seconds: f64) -> String {
+    let seconds = seconds as u64;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+impl Render for VideoPlayer {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ready = self.duration > 0. && self.error.is_none();
+        column()
+            .w_full()
+            .when(self.fullscreen, |layout| {
+                layout.size_full().min_h_0().p(px(space::MD))
+            })
+            .gap(px(space::SM))
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(radius::GROUP))
+                    .overflow_hidden()
+                    .bg(gpui_kit::black())
+                    .when(self.fullscreen, |surface| surface.flex_1().min_h_0())
+                    .when(!self.fullscreen, |surface| surface.h(px(300.)))
+                    .when_some(self.frame.clone(), |surface, frame| {
+                        surface.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                    }),
+            )
+            .when_some(self.error.as_ref(), |layout, error| {
+                layout.child(caption(error.clone(), cx))
+            })
+            .when(self.duration == 0. && self.error.is_none(), |layout| {
+                layout.child(caption("Preparing embedded video…", cx))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .child(Slider::new(&self.seek).disabled(!ready).w_full()),
+            )
+            .child(
+                row()
+                    .flex_none()
+                    .flex_wrap()
+                    .gap(px(space::SM))
+                    .child(
+                        control(
+                            "video-play-pause",
+                            if self.playing { "Pause" } else { "Play" },
+                            true,
+                            cx,
+                        )
+                        .disabled(!ready)
+                        .on_click(cx.listener(|player, _, _, cx| {
+                            let at = if player.position >= player.duration {
+                                0.
+                            } else {
+                                player.position
+                            };
+                            player.restart(at, !player.playing);
+                            cx.notify();
+                        })),
+                    )
+                    .child(caption(
+                        format!(
+                            "{} / {}",
+                            timestamp(self.position),
+                            timestamp(self.duration)
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        control(
+                            "video-mute",
+                            if self.volume.muted { "Unmute" } else { "Mute" },
+                            false,
+                            cx,
+                        )
+                        .disabled(!self.has_audio || !ready)
+                        .on_click(cx.listener(|player, _, _, cx| {
+                            player.volume.muted = !player.volume.muted;
+                            player.update_gain();
+                            cx.notify();
+                        })),
+                    )
+                    .child(div().flex_none().w(px(90.)).child(
+                        Slider::new(&self.volume_slider).disabled(!self.has_audio || !ready),
+                    ))
+                    .child(
+                        control(
+                            "video-fullscreen",
+                            if self.fullscreen {
+                                "Exit fullscreen"
+                            } else {
+                                "Fullscreen"
+                            },
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|player, _, window, cx| {
+                            player.fullscreen = !player.fullscreen;
+                            if player.fullscreen && !window.is_fullscreen() {
+                                player.owns_native_fullscreen = true;
+                                window.toggle_fullscreen();
+                            } else if !player.fullscreen && player.owns_native_fullscreen {
+                                player.owns_native_fullscreen = false;
+                                if window.is_fullscreen() {
+                                    window.toggle_fullscreen();
+                                }
+                            }
+                            cx.emit(FullscreenChanged);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        control("video-external", "Open externally", false, cx).on_click(
+                            cx.listener(|player, _, _, cx| {
+                                let at = if player.position >= player.duration {
+                                    0.
+                                } else {
+                                    player.position
+                                };
+                                match external(player.source.clone(), at) {
+                                    Ok(()) if player.error.is_none() => player.restart(at, false),
+                                    Ok(()) => (),
+                                    Err(error) => player.error = Some(error.to_string()),
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mute_preserves_volume() {
+        let mut volume = Volume {
+            level: 0.4,
+            muted: false,
+        };
+        assert_eq!(volume.gain(), 0.4);
+        volume.muted = true;
+        assert_eq!(volume.gain(), 0.);
+        volume.muted = false;
+        assert_eq!(volume.gain(), 0.4);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg and FFprobe"]
+    async fn probes_and_seeks_rgba_video_and_pcm_audio() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for ext in ["mp4", "webm"] {
+            let path = dir.path().join(format!("sample.{ext}"));
+            let status = command("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x180:duration=2",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=2",
+                ])
+                .arg(&path)
+                .status()
+                .await?;
+            ensure!(status.success(), "Creating {ext} sample");
+            let source = VideoSource::local(path)?;
+            let (duration, has_audio) = probe(&source).await?;
+            assert!((1.95..2.1).contains(&duration));
+            assert!(has_audio);
+            let (tx, mut rx) = mpsc::channel(1);
+            let request = Playback {
+                at: 1.,
+                playing: false,
+                revision: 3,
+            };
+            video(&source, request, duration, &tx, None).await?;
+            let Some(Update::Frame(3, at, rgba)) = rx.recv().await else {
+                panic!("No sought frame");
+            };
+            assert_eq!(at, 1.);
+            assert_eq!(rgba.len(), (WIDTH * HEIGHT * 4) as usize);
+            assert!(
+                rgba.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel[0..3] != [0, 0, 0])
+            );
+            let (tx, mut rx) = mpsc::channel(1);
+            let decode = audio(&source, 1., 48_000, 2, tx);
+            tokio::pin!(decode);
+            tokio::select! {
+                samples = rx.recv() => assert!(samples.unwrap().iter().any(|sample| sample.abs() > 0.01)),
+                result = &mut decode => panic!("No PCM samples: {result:?}"),
+            }
+        }
+        Ok(())
+    }
+}

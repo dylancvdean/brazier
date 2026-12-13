@@ -110,6 +110,7 @@ pub enum Event {
     VoiceText(String),
     Transcript(String, TranscriptTarget),
     Preview(String, std::sync::Arc<gpui_kit::Image>),
+    Video(String, crate::workspace::video::VideoSource),
     Panel(crate::workspace::Page, Value, String),
     Library(
         Vec<Value>,

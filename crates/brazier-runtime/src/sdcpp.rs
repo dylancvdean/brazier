@@ -13,7 +13,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering},
+        atomic::{AtomicU32, Ordering as AtomicOrdering},
     },
     time::{Duration, Instant},
 };
@@ -23,7 +23,11 @@ use flate2::read::GzDecoder;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tar::Archive;
-use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex as AsyncMutex, sync::Notify};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    sync::{Mutex as AsyncMutex, watch},
+};
 
 use crate::{
     model_settings::DiffusionProfile,
@@ -1016,6 +1020,34 @@ impl std::fmt::Display for CancelledError {
 
 impl std::error::Error for CancelledError {}
 
+#[derive(Clone)]
+pub struct GenerationCancellation(watch::Sender<bool>);
+
+impl Default for GenerationCancellation {
+    fn default() -> Self {
+        Self(watch::channel(false).0)
+    }
+}
+
+impl GenerationCancellation {
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn check(&self) -> Result<(), CancelledError> {
+        if *self.0.borrow() {
+            Err(CancelledError)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn cancelled(&self) {
+        let mut receiver = self.0.subscribe();
+        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
 /// Who asked for a generation, so the interface can say whose prompt it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1061,8 +1093,7 @@ pub struct ActiveGeneration {
 struct RunningJob {
     info: ActiveGeneration,
     started: Instant,
-    cancel: Arc<AtomicBool>,
-    notify: Arc<Notify>,
+    cancel: GenerationCancellation,
     current_step: Arc<AtomicU32>,
 }
 
@@ -1094,8 +1125,7 @@ pub fn cancel_generation(id: Option<&str>) -> bool {
     let guard = running().lock().expect("generation lock");
     match guard.as_ref() {
         Some(job) if id.is_none_or(|id| job.info.id == id) => {
-            job.cancel.store(true, AtomicOrdering::SeqCst);
-            job.notify.notify_waiters();
+            job.cancel.cancel();
             true
         }
         _ => false,
@@ -1105,35 +1135,26 @@ pub fn cancel_generation(id: Option<&str>) -> bool {
 /// Registers a generation for the lifetime of the job and clears it on drop,
 /// so a panic cannot leave the interface showing a job that is not running.
 struct JobRegistration {
-    cancel: Arc<AtomicBool>,
-    notify: Arc<Notify>,
+    cancel: GenerationCancellation,
     current_step: Arc<AtomicU32>,
     total_steps: u32,
 }
 
 impl JobRegistration {
-    fn open(info: ActiveGeneration) -> Self {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(Notify::new());
+    fn open(info: ActiveGeneration, cancel: GenerationCancellation) -> Self {
         let current_step = Arc::new(AtomicU32::new(info.current_step));
         let total_steps = info.total_steps;
         *running().lock().expect("generation lock") = Some(RunningJob {
             info,
             started: Instant::now(),
-            cancel: Arc::clone(&cancel),
-            notify: Arc::clone(&notify),
+            cancel: cancel.clone(),
             current_step: Arc::clone(&current_step),
         });
         Self {
             cancel,
-            notify,
             current_step,
             total_steps,
         }
-    }
-
-    fn cancelled(&self) -> bool {
-        self.cancel.load(AtomicOrdering::SeqCst)
     }
 }
 
@@ -1882,6 +1903,7 @@ async fn run_sd_cli(
     timeout: Duration,
     job: &JobRegistration,
 ) -> anyhow::Result<()> {
+    job.cancel.check()?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1909,21 +1931,16 @@ async fn run_sd_cli(
         ));
     }
 
-    let status = loop {
-        // Register the cancellation future before checking `job.cancelled()`
-        // so a cancel arriving during spawn or between loop iterations cannot
-        // be missed by `Notify::notify_waiters()`.
-        let cancelled = job.notify.notified();
-        tokio::pin!(cancelled);
-        if job.cancelled() {
+    let status = tokio::select! {
+        biased;
+        _ = job.cancel.cancelled() => {
             let _ = child.kill().await;
             for reader in readers {
                 let _ = reader.await;
             }
             return Err(CancelledError.into());
         }
-        tokio::select! {
-            finished = child.wait() => break finished.context("wait for sd-cli")?,
+            finished = child.wait() => finished.context("wait for sd-cli")?,
             _ = tokio::time::sleep_until((started + timeout).into()) => {
                 let _ = child.kill().await;
                 for reader in readers {
@@ -1938,25 +1955,13 @@ async fn run_sd_cli(
                     format_tail(&tail.text()),
                 );
             }
-            _ = &mut cancelled => {
-                if job.cancelled() {
-                    let _ = child.kill().await;
-                    for reader in readers {
-                        let _ = reader.await;
-                    }
-                    return Err(CancelledError.into());
-                }
-            }
-        }
     };
 
     for reader in readers {
         let _ = reader.await;
     }
     // A stop that lands as the process exits still counts as a stop.
-    if job.cancelled() {
-        return Err(CancelledError.into());
-    }
+    job.cancel.check()?;
     if !status.success() {
         anyhow::bail!(
             "sd-cli failed with {status} after {}.{}",
@@ -2149,21 +2154,24 @@ pub async fn generate_image(
     }
 
     let timeout = effective_timeout(IMAGE_TIMEOUT, request.timeout_secs);
-    let job = JobRegistration::open(ActiveGeneration {
-        id: uuid::Uuid::new_v4().simple().to_string(),
-        modality: Modality::Image,
-        model_id: request.model_id.clone(),
-        prompt: request.prompt.clone(),
-        negative_prompt: negative.clone(),
-        init_image_blob: request.init_image_blob.clone(),
-        end_image_blob: None,
-        conditioning_blobs: Vec::new(),
-        origin: request.origin,
-        elapsed_secs: 0,
-        timeout_secs: timeout.as_secs(),
-        current_step: 0,
-        total_steps: steps,
-    });
+    let job = JobRegistration::open(
+        ActiveGeneration {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            modality: Modality::Image,
+            model_id: request.model_id.clone(),
+            prompt: request.prompt.clone(),
+            negative_prompt: negative.clone(),
+            init_image_blob: request.init_image_blob.clone(),
+            end_image_blob: None,
+            conditioning_blobs: Vec::new(),
+            origin: request.origin,
+            elapsed_secs: 0,
+            timeout_secs: timeout.as_secs(),
+            current_step: 0,
+            total_steps: steps,
+        },
+        GenerationCancellation::default(),
+    );
     run_sd_cli(command, timeout, &job).await?;
     anyhow::ensure!(
         output_path.is_file(),
@@ -2248,6 +2256,24 @@ pub async fn generate_video(
     request: &GenerateVideoRequest,
     profile: Option<&DiffusionProfile>,
 ) -> anyhow::Result<GenerateResult> {
+    generate_video_cancellable(
+        data_dir,
+        binary_override,
+        request,
+        profile,
+        GenerationCancellation::default(),
+    )
+    .await
+}
+
+pub async fn generate_video_cancellable(
+    data_dir: &Path,
+    binary_override: Option<&str>,
+    request: &GenerateVideoRequest,
+    profile: Option<&DiffusionProfile>,
+    cancel: GenerationCancellation,
+) -> anyhow::Result<GenerateResult> {
+    cancel.check()?;
     let _permit = job_lock().try_lock().map_err(|_| BusyError)?;
 
     let binary = resolve_binary(data_dir, binary_override)
@@ -2369,7 +2395,11 @@ pub async fn generate_video(
     for path in &request.ref_audios {
         command.arg("--ref-audio").arg(path);
     }
-    let prompt = apply_diffusion_profile(&mut command, data_dir, profile, &request.prompt).await?;
+    let prompt = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CancelledError.into()),
+        prompt = apply_diffusion_profile(&mut command, data_dir, profile, &request.prompt) => prompt?,
+    };
     command.arg("-p").arg(&prompt);
     apply_manifest_args(&mut command, &model_dir, &manifest)?;
     if let Some(dir) = binary.parent() {
@@ -2377,29 +2407,36 @@ pub async fn generate_video(
     }
 
     let timeout = effective_timeout(video_timeout(steps, video_frames), request.timeout_secs);
-    let job = JobRegistration::open(ActiveGeneration {
-        id: uuid::Uuid::new_v4().simple().to_string(),
-        modality: Modality::Video,
-        model_id: request.model_id.clone(),
-        prompt: request.prompt.clone(),
-        negative_prompt: negative.clone(),
-        init_image_blob: request.init_image_blob.clone(),
-        end_image_blob: request.end_image_blob.clone(),
-        conditioning_blobs: request
-            .ref_image_blobs
-            .iter()
-            .chain(request.ref_video_blobs.iter())
-            .chain(request.ref_audio_blobs.iter())
-            .cloned()
-            .collect(),
-        origin: request.origin,
-        elapsed_secs: 0,
-        timeout_secs: timeout.as_secs(),
-        current_step: 0,
-        total_steps: steps,
-    });
+    let job = JobRegistration::open(
+        ActiveGeneration {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            modality: Modality::Video,
+            model_id: request.model_id.clone(),
+            prompt: request.prompt.clone(),
+            negative_prompt: negative.clone(),
+            init_image_blob: request.init_image_blob.clone(),
+            end_image_blob: request.end_image_blob.clone(),
+            conditioning_blobs: request
+                .ref_image_blobs
+                .iter()
+                .chain(request.ref_video_blobs.iter())
+                .chain(request.ref_audio_blobs.iter())
+                .cloned()
+                .collect(),
+            origin: request.origin,
+            elapsed_secs: 0,
+            timeout_secs: timeout.as_secs(),
+            current_step: 0,
+            total_steps: steps,
+        },
+        cancel.clone(),
+    );
     run_sd_cli(command, timeout, &job).await?;
-    let output_path = finalize_video_output(&output_path).await?;
+    let output_path = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CancelledError.into()),
+        output = finalize_video_output(&output_path) => output?,
+    };
 
     Ok(GenerateResult {
         output_path,

@@ -369,6 +369,7 @@ pub async fn extract_reference_video_frames(
         .context("create reference frame directory")?;
     let pattern = frame_dir.join("frame-%04d.jpg");
     let status = ffmpeg_command()
+        .kill_on_drop(true)
         .args([
             "-y",
             "-i",

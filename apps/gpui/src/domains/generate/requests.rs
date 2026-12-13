@@ -99,10 +99,23 @@ pub(crate) async fn execute(
                     body["model_id"] = json!(model);
                 }
                 let path = format!("/api/v1/generate/{kind}");
+                let request_id = (kind == "video").then(uuid::Uuid::new_v4);
+                if let Some(id) = request_id {
+                    body["request_id"] = json!(id);
+                }
+                let generate = post(api, &path, body);
+                tokio::pin!(generate);
                 tokio::select! {
-                    result = post(api, &path, body) => result,
+                    result = &mut generate => result,
                     stop = jobs.recv() => {
                         if matches!(stop, Some(Job::Stop)) {
+                            if let Some(id) = request_id {
+                                return tokio::select! {
+                                    biased;
+                                    result = cancel_video(api, id) => result,
+                                    result = &mut generate => result,
+                                };
+                            }
                             post(api, "/api/v1/generate/cancel", json!({})).await?;
                         }
                         Ok(())
@@ -138,10 +151,11 @@ pub(crate) async fn execute(
                 _ = jobs.recv() => return Ok(None),
             };
             if matches!(action, PlayVideo(_)) {
-                tokio::select! {
-                    result = video::play(response, ext) => result?,
+                let source = tokio::select! {
+                    result = video::source(response, ext) => result?,
                     _ = jobs.recv() => return Ok(None),
                 };
+                events.unbounded_send(Event::Video(hash, source))?;
                 return Ok(None);
             }
             if matches!(action, Preview(_)) {
@@ -184,4 +198,20 @@ pub(crate) async fn execute(
         _ => unreachable!(),
     };
     Ok(Some(page))
+}
+
+async fn cancel_video(api: &Daemon, id: uuid::Uuid) -> Result<()> {
+    let retry = async {
+        loop {
+            let result: Value = checked(api.request(Method::POST, "/api/v1/generate/cancel")
+                .json(&json!({"request_id": id})))
+                .await?.json().await?;
+            if result["cancelled"] == true {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), retry)
+        .await.context("The host did not confirm video cancellation; generation may still finish")?
 }
