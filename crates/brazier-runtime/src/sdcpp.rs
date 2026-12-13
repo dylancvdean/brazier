@@ -2049,9 +2049,6 @@ async fn finalize_video_output(requested_output: &Path) -> anyhow::Result<PathBu
     Ok(requested_output.to_path_buf())
 }
 
-/// Generate a single image with sd-cli. Resolves the binary and the model's
-/// manifest, writes output under a fresh temp directory, and serializes GPU
-/// access via a process-global lock.
 fn generation_seed(requested: Option<i64>, profile: Option<&DiffusionProfile>) -> i64 {
     requested
         .or_else(|| profile.and_then(|profile| profile.seed))
@@ -2059,6 +2056,9 @@ fn generation_seed(requested: Option<i64>, profile: Option<&DiffusionProfile>) -
         .unwrap_or_else(|| (uuid::Uuid::new_v4().as_u128() % i32::MAX as u128) as i64)
 }
 
+/// Generate a single image with sd-cli. Resolves the binary and the model's
+/// manifest, writes output under a fresh temp directory, and serializes GPU
+/// access via a process-global lock.
 pub async fn generate_image(
     data_dir: &Path,
     binary_override: Option<&str>,

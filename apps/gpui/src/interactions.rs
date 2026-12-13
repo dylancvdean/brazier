@@ -606,6 +606,37 @@ async fn generation_enter_submits_multiline_prompt(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn generation_history_only_replaces_the_draft_on_reuse(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"data": [{
+                "id": "older",
+                "modality": "video",
+                "blob": {"mime_type": "video/mp4"},
+                "metadata": {"prompt": "reused prompt", "fps": 24, "guidance": 2.5, "seed": 42}
+            }]});
+            v.fields.generate.update(cx, |field, cx| {
+                field.set_value("new draft", w, cx);
+            });
+            cx.notify();
+        });
+        w.click(("generation-history", 0usize), cx);
+        assert_eq!(view.read(cx).fields.generate.read(cx).value(), "new draft");
+        assert!(requests.try_recv().is_err());
+        w.click("reuse-gen", cx);
+        assert_eq!(view.read(cx).fields.generate.read(cx).value(), "reused prompt");
+        view.update(cx, |v, cx| v.submit_generation(cx));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Generate(kind, _, body, _)))
+                if kind == "video" && body["fps"] == 24 && body["guidance"] == 2.5 && body["seed"] == 42
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn enter_continues_idle_agent_once(cx: &mut TestAppContext) {
     let mut requests = in_workspace(cx, |view, _, w, cx| {
         view.update(cx, |v, cx| {
