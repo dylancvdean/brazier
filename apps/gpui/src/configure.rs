@@ -137,6 +137,13 @@ pub struct Build {
     jobs: Entity<InputState>,
     name: Entity<InputState>,
 }
+
+fn build_preview_is_current(request: &Value, source: &Value) -> bool {
+    ["engine", "target", "repository", "revision"]
+        .into_iter()
+        .all(|key| request[key] == source[key])
+}
+
 impl Build {
     pub fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let mut input =
@@ -150,6 +157,10 @@ impl Build {
             name: input("Optional build name"),
         };
         build.choose(0, window, cx);
+        for input in [&build.repo, &build.revision] {
+            cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify())
+                .detach();
+        }
         build
     }
     fn choose(&mut self, i: usize, window: &mut Window, cx: &mut Context<Desktop>) {
@@ -160,10 +171,18 @@ impl Build {
         self.revision
             .update(cx, |s, cx| s.set_value(ENGINES[i].2, window, cx));
     }
+    fn source(&self, cx: &App) -> Value {
+        json!({
+            "engine": ENGINES[self.engine].0,
+            "target": self.target,
+            "repository": self.repo.read(cx).value().trim(),
+            "revision": self.revision.read(cx).value().trim(),
+        })
+    }
+
     fn plan(&self, cx: &App) -> Result<Value> {
-        let read = |f: &Entity<InputState>| f.read(cx).value().trim().to_owned();
-        let repository = read(&self.repo);
-        let url = reqwest::Url::parse(&repository)?;
+        let mut plan = self.source(cx);
+        let url = reqwest::Url::parse(plan["repository"].as_str().unwrap_or_default())?;
         ensure!(
             url.scheme() == "https"
                 && url.username().is_empty()
@@ -172,12 +191,13 @@ impl Build {
                 && url.fragment().is_none(),
             "Use an HTTPS repository without credentials"
         );
-        let revision = read(&self.revision);
+        let revision = plan["revision"].as_str().unwrap_or_default();
         ensure!(
             !revision.is_empty() && !revision.starts_with('-'),
             "Enter a branch, tag or commit"
         );
-        let jobs = read(&self.jobs);
+        let jobs = self.jobs.read(cx).value();
+        let jobs = jobs.trim();
         let jobs = if jobs.is_empty() {
             None
         } else {
@@ -186,10 +206,11 @@ impl Build {
                     .context("Use a positive job count")?,
             )
         };
-        let name = read(&self.name);
-        Ok(
-            json!({"engine":ENGINES[self.engine].0,"target":self.target,"name":(!name.is_empty()).then_some(name),"jobs":jobs,"revision":revision,"repository":repository}),
-        )
+        let name = self.name.read(cx).value();
+        let name = name.trim();
+        plan["name"] = json!((!name.is_empty()).then_some(name));
+        plan["jobs"] = json!(jobs);
+        Ok(plan)
     }
 }
 
@@ -297,7 +318,7 @@ impl Desktop {
                         cx.notify();
                     })),
             );
-        if self.panel["request"].is_object() {
+        if build_preview_is_current(&self.panel["request"], &self.build.source(cx)) {
             let plan = &self.panel;
             if let Some(warning) = plan["warning"].as_str() {
                 plan_card = plan_card.child(notice(warning, cx));
@@ -332,7 +353,25 @@ impl Desktop {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Flag, Number, Value, convert, json, schema};
+    use super::{Flag, Number, Value, build_preview_is_current, convert, json, schema};
+
+    #[test]
+    fn build_preview_matches_only_the_current_source_and_target() {
+        let source = json!({"engine":"llama.cpp","target":"cpu","repository":"https://github.com/example/repo","revision":"main"});
+        let mut request = source.clone();
+        request["jobs"] = json!(4);
+        assert!(build_preview_is_current(&request, &source));
+        for (key, edited) in [
+            ("engine", "vllm"),
+            ("target", "metal"),
+            ("repository", "https://github.com/example/fork"),
+            ("revision", "another-branch"),
+        ] {
+            let mut edited_source = source.clone();
+            edited_source[key] = json!(edited);
+            assert!(!build_preview_is_current(&request, &edited_source));
+        }
+    }
     #[test]
     fn typed_fields() {
         assert_eq!(convert("", Number).unwrap(), Value::Null);
