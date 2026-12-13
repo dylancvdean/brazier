@@ -373,6 +373,18 @@ impl Desktop {
             && !entries(&self.panel["runs"]).iter().any(session::active_run)
     }
 
+    fn agent_model_settings(&self, cx: &Context<Self>) -> Button {
+        let model = self.picker_model().to_owned();
+        icon_button("agent-model-settings", Glyph::SlidersHorizontal, "Model settings")
+            .disabled(model.is_empty() || !self.can_change_agent_model())
+            .on_click(cx.listener(move |v, _, _, cx| {
+                if v.can_change_agent_model() && v.picker_model() == model && !model.is_empty() {
+                    v.start(Job::Work(A::Visit(Page::Profile(model.clone()))));
+                    cx.notify();
+                }
+            }))
+    }
+
     fn agent_composer(&self, cx: &Context<Self>) -> Div {
         let active = entries(&self.panel["runs"])
             .iter()
@@ -382,6 +394,7 @@ impl Desktop {
             && !self.fields.agent.read(cx).value().trim().is_empty();
         let mut actions = row().w_full().gap(px(space::SM)).flex_wrap()
             .child(self.composer_trigger(Picker::Models, self.model_button(cx)))
+            .child(self.agent_model_settings(cx))
             .child(
             icon_button("dictate-task", Glyph::Mic, "Dictate follow-up").on_click(cx.listener(
                 |v, _, _, cx| {
@@ -648,6 +661,7 @@ impl Desktop {
                                 .w_full()
                                 .gap_2()
                                 .child(div().flex_1().min_w_0().child(self.composer_trigger(Picker::Models, self.model_button(cx))))
+                                .child(self.agent_model_settings(cx))
                                 .child(
                                     icon_button("dictate-task", Glyph::Mic, "Dictate task")
                                         .on_click(cx.listener(|v, _, _, cx| {

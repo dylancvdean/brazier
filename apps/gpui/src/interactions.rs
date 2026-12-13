@@ -914,6 +914,30 @@ async fn agent_model_picker_targets_the_idle_session_without_changing_chat(
 }
 
 #[gpui_kit::test]
+async fn agent_model_settings_open_the_session_model_profile(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({"session":{"model":"agent-model"},"runs":[{"status":"running"}]});
+            v.model = "chat-model".into();
+            cx.notify();
+        });
+        w.click("agent-model-settings", cx);
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.panel["runs"] = json!([]);
+            cx.notify();
+        });
+        w.click("agent-model-settings", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Profile(model)))) if model == "agent-model"
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn enter_continues_idle_agent_once(cx: &mut TestAppContext) {
     let mut requests = in_workspace(cx, |view, _, w, cx| {
         view.update(cx, |v, cx| {

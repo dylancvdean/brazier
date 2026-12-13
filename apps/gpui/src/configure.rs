@@ -223,7 +223,7 @@ impl Desktop {
     ) -> Stateful<Div> {
         let editor = &self.editor;
         let model = id.to_owned();
-        body=body.child(id.to_owned()).child("Settings apply on the selected host. Clear a field to inherit its default. Launch changes can restart the runtime.")
+        body=body.child(id.to_owned()).child("Settings apply whenever this model is used on the selected host. Clear a field to inherit its default. Launch changes can restart the runtime.")
  .child(row().gap_2().child(task("back","Models",Command::Visit(Page::Models),cx))
  .child(control("save-profile","Save changes",true,cx).on_click(cx.listener(move|v,_,_,cx|{
  match v.editor.collect(cx){Ok(p)=>v.start(Job::Work(Command::Profile(model.clone(),p,v.editor.original.clone()))),Err(e)=>v.status=format!("{e:#}")}
