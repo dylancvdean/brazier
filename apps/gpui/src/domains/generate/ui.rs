@@ -143,8 +143,8 @@ impl Desktop {
                                     .child(caption(history_kind(&item), cx)),
                             ),
                     )
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        v.reuse_generation(&item, window, cx);
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.select_generation(&item);
                         if !is_video(&item) {
                             v.start(Job::Work(A::Preview(item["blob"].clone())));
                         }
@@ -613,12 +613,16 @@ impl Desktop {
             )
     }
 
+    fn select_generation(&mut self, item: &Value) {
+        self.generation.history_id = item["id"].as_str().map(str::to_owned);
+        self.generation.show_output = true;
+        self.generation.fullscreen_image = false;
+    }
+
     fn reuse_generation(&mut self, item: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_generation(item);
         let metadata = &item["metadata"];
         let state = &mut self.generation;
-        state.history_id = item["id"].as_str().map(str::to_owned);
-        state.show_output = true;
-        state.fullscreen_image = false;
         state.video = is_video(item);
         state.model = text(&metadata["model_id"]);
         state.references = Default::default();
