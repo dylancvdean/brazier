@@ -2466,7 +2466,7 @@ pub async fn generate_video_cancellable(
     run_sd_cli(command, timeout, &job).await?;
     let output_path = finalize_video_output(&output_path, &cancel).await?;
     cancel.check()?;
-    job_dir.keep();
+    let _ = job_dir.keep();
 
     Ok(GenerateResult {
         output_path,
