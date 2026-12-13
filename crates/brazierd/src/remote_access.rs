@@ -98,6 +98,7 @@ pub struct Status {
     pub tls_address_mismatch: bool,
     /// The launching app opened the network listener itself; change it there.
     pub managed_by_launcher: bool,
+    pub bound_to_single_address: bool,
 }
 
 struct Open {
@@ -365,6 +366,7 @@ impl RemoteAccess {
                 tls_advertised_address: advertised,
                 tls_address_mismatch: mismatch,
                 managed_by_launcher: true,
+                bound_to_single_address: !address.ip().is_unspecified(),
             };
         }
         let open = self.open.lock().await;
@@ -384,6 +386,7 @@ impl RemoteAccess {
             tls_advertised_address: advertised,
             tls_address_mismatch: mismatch,
             managed_by_launcher: false,
+            bound_to_single_address: false,
         }
     }
 

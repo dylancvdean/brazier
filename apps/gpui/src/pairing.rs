@@ -522,6 +522,21 @@ pub struct Invitation {
     pub user: Option<String>,
 }
 
+fn invitation_address(
+    access: &Value,
+    route: Route,
+    local_address: impl FnOnce(Route) -> Result<std::net::Ipv4Addr>,
+) -> Result<std::net::IpAddr> {
+    if (access["bound_to_single_address"] == true || route == Route::Automatic)
+        && let Some(ip) = access["tls_advertised_address"]
+            .as_str()
+            .and_then(|ip| ip.parse().ok())
+    {
+        return Ok(ip);
+    }
+    local_address(route).map(Into::into)
+}
+
 fn shareable(address: &str) -> Result<String> {
     let origin = remote_origin(address)?;
     let url = reqwest::Url::parse(&origin)?;
@@ -569,16 +584,7 @@ pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
             pin = access["tls_certificate_sha256"].clone();
             ensure!(pin.is_string(), "Missing host certificate fingerprint");
         }
-        let ip = if access["managed_by_launcher"] == true || form.route == Route::Automatic {
-            access["tls_advertised_address"]
-                .as_str()
-                .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
-        } else {
-            None
-        };
-        let ip = ip
-            .map(Ok)
-            .unwrap_or_else(|| form.route.local_address().map(Into::into))?;
+        let ip = invitation_address(&access, form.route, Route::local_address)?;
         let port = u16::try_from(port)?;
         format!("https://{}", std::net::SocketAddr::new(ip, port))
     };
@@ -777,6 +783,36 @@ mod tests {
         }
         assert!(certificate_pin("aa").is_err());
         assert_eq!(certificate_pin(&"AB".repeat(32)).unwrap(), "ab".repeat(32));
+    }
+
+    #[test]
+    fn wildcard_launcher_listener_honors_explicit_tailscale_route() {
+        let mut access = json!({
+            "managed_by_launcher":true,"bound_to_single_address":false,
+            "tls_advertised_address":"192.168.0.2"
+        });
+        let resolve = |route: Route| {
+            route.address([("tailscale0".into(), "100.64.0.2".parse().unwrap())].into_iter())
+        };
+        assert_eq!(
+            invitation_address(&access, Route::Tailscale, resolve)
+                .unwrap()
+                .to_string(),
+            "100.64.0.2"
+        );
+        assert_eq!(
+            invitation_address(&access, Route::Automatic, resolve)
+                .unwrap()
+                .to_string(),
+            "192.168.0.2"
+        );
+        access["bound_to_single_address"] = json!(true);
+        assert_eq!(
+            invitation_address(&access, Route::Tailscale, resolve)
+                .unwrap()
+                .to_string(),
+            "192.168.0.2"
+        );
     }
 
     #[test]
