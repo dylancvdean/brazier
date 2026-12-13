@@ -102,12 +102,7 @@ mod linux {
     }
 
     pub(in crate::domains::computer) async fn setup() -> Result<InputGuardStatus> {
-        let beside_app = std::env::current_exe()?.with_file_name("brazier-input-guard");
-        let source = if beside_app.is_file() {
-            beside_app
-        } else {
-            std::env::current_dir()?.join("target/debug/brazier-input-guard")
-        };
+        let source = std::env::current_exe()?.with_file_name("brazier-input-guard");
         ensure!(source.is_file(), "This Brazier installation does not contain brazier-input-guard. For a development build, run cargo build -p brazier-input-guard.");
         let pkexec = if Path::new("/usr/bin/pkexec").is_file() { "/usr/bin/pkexec" } else { "pkexec" };
         let output = timeout(
