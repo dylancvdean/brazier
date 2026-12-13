@@ -7509,6 +7509,7 @@ async fn stream_voice_session(
     Path(id): Path<String>,
     Query(query): Query<VoiceStreamQuery>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     upgrade: axum::extract::WebSocketUpgrade,
 ) -> ApiResult<Response> {
     let voice_state = state.runtime.voice_state().await;
@@ -7531,6 +7532,7 @@ async fn stream_voice_session(
             fork_hints: None,
         });
     }
+    authorize_voice_listener(&state.db, session.owner_client_id(), &headers, &extensions).await?;
     let mut upstream_url =
         reqwest::Url::parse(&session.proxy_url().await).map_err(ApiError::internal)?;
     {
@@ -7550,6 +7552,37 @@ async fn stream_voice_session(
         session.owner_client_id().to_owned(),
     )
     .await
+}
+
+async fn authorize_voice_listener(
+    db: &crate::db::Database,
+    owner: &str,
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+) -> ApiResult<()> {
+    if let Some(shared) = extensions.get::<Arc<crate::remote_access::SharedApi>>() {
+        let paired_device = owner != "owner"
+            && db
+                .api_client(owner)
+                .await
+                .map_err(ApiError::internal)?
+                .is_some_and(|client| !client.is_app_key());
+        if !paired_device
+            && !extensions
+                .get::<ConnectInfo<crate::tls::Connection>>()
+                .is_some_and(|ConnectInfo(connection)| {
+                    shared.authorize(
+                        connection,
+                        is_direct_loopback(&ClientAddr(Some(connection.addr)), headers),
+                    )
+                })
+        {
+            return Err(ApiError::not_found(
+                "The OpenAI server is disabled on this listener.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn voice_owner_is_active(db: &crate::db::Database, owner: &str) -> bool {
@@ -15644,6 +15677,86 @@ mod tests {
         ));
         assert!(voice_owner_is_active(&state.db, "owner").await);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn ticketed_voice_streams_follow_the_shared_listener_policy() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).await.unwrap();
+        let app_key = db.create_app_key("Voice app").await.unwrap();
+        let invite = db
+            .create_pairing_request("Tablet", &[crate::client_auth::ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let device = db
+            .claim_pairing_request(&invite.request.id, &invite.code)
+            .await
+            .unwrap();
+        let app = Router::new().route(
+            "/voice/{owner}",
+            get({
+                let db = db.clone();
+                move |Path(owner): Path<String>,
+                      headers: HeaderMap,
+                      extensions: axum::http::Extensions,
+                      upgrade: axum::extract::WebSocketUpgrade| {
+                    let db = db.clone();
+                    async move {
+                        authorize_voice_listener(&db, &owner, &headers, &extensions).await?;
+                        Ok::<_, ApiError>(upgrade.on_upgrade(|mut socket| async move {
+                            while let Some(Ok(message)) = socket.next().await {
+                                if socket.send(message).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+        let controller =
+            crate::remote_access::RemoteAccess::new(dir.path().into(), app, None, None);
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut settings = crate::remote_access::OpenAiServer {
+            enabled: true,
+            localhost_only: false,
+            require_api_key: true,
+            port,
+            allow_insecure_remote: false,
+        };
+        controller.configure_server(&db, settings).await.unwrap();
+        let url = |owner: &str| format!("ws://127.0.0.1:{port}/voice/{owner}");
+        let (mut app, _) = tokio_tungstenite::connect_async(url(&app_key.client.id))
+            .await
+            .unwrap();
+        let (mut paired, _) = tokio_tungstenite::connect_async(url(&device.client.id))
+            .await
+            .unwrap();
+        settings.enabled = false;
+        controller.configure_server(&db, settings).await.unwrap();
+        let timeout = std::time::Duration::from_secs(3);
+        assert!(matches!(
+            tokio::time::timeout(timeout, app.next()).await.unwrap(),
+            None | Some(Err(_))
+        ));
+        let reconnect = tokio_tungstenite::connect_async(url(&app_key.client.id))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(reconnect, tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == StatusCode::NOT_FOUND)
+        );
+        let message = tokio_tungstenite::tungstenite::Message::Binary(vec![1].into());
+        paired.send(message.clone()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(timeout, paired.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            message
+        );
     }
 
     #[tokio::test]
