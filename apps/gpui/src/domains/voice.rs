@@ -133,6 +133,17 @@ impl VoiceState {
         self.agent_tool_overrides.remove("");
     }
 
+    fn sync_bound_agent_tools(&mut self, chat_id: &str, session: &Value) {
+        if let Some(tools) = session["enabled_tools"].as_array() {
+            self.agent_tool_overrides.insert(
+                chat_id.to_owned(),
+                tools.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+            );
+        } else {
+            self.agent_tool_overrides.remove(chat_id);
+        }
+    }
+
     fn tool_enabled(&self, chat: &session::Options, name: &str) -> bool {
         if self.custom_tools_configured {
             self.enabled_tools.iter().any(|tool| tool == name)
@@ -300,6 +311,7 @@ impl Desktop {
             VoiceEvent::AgentSessionBound(chat_id, session) => {
                 let id = text(&session["id"]);
                 if !id.is_empty() {
+                    self.voice.sync_bound_agent_tools(&chat_id, &session);
                     self.voice.agent_sessions.insert(chat_id, id);
                 }
                 if let Some(mode) = session["permission_mode"].as_str() {
@@ -1441,6 +1453,18 @@ fn toggle_voice_tool(tools: &mut Vec<String>, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::{VoicePhase, VoiceState, meter_percent, voice_agent_tool_options, voice_catalog};
+
+    #[core::prelude::v1::test]
+    fn successful_bind_replaces_stale_tool_selection_with_saved_tools() {
+        let mut voice = VoiceState::default();
+        voice.agent_tool_overrides.insert("chat".into(), vec!["mcp/disabled/search".into()]);
+        voice.sync_bound_agent_tools("chat", &serde_json::json!({"enabled_tools":["read"]}));
+        assert_eq!(voice.agent_tool_overrides["chat"], ["read"]);
+        voice.sync_bound_agent_tools("chat", &serde_json::json!({"enabled_tools":[]}));
+        assert!(voice.agent_tool_overrides["chat"].is_empty());
+        voice.sync_bound_agent_tools("chat", &serde_json::json!({"enabled_tools":null}));
+        assert!(!voice.agent_tool_overrides.contains_key("chat"));
+    }
 
     #[core::prelude::v1::test]
     fn resetting_chat_clears_only_the_unsaved_agent_tool_draft() {
