@@ -47,9 +47,11 @@ function crates(binaries) {
     const item = packages.get(id);
     return {
       name: item.name, version: item.version, license: item.license ?? 'see text', source: item.repository ?? '',
-      // audiopus_sys may link its bundled libopus into the native executable.
+      // Include notices for assets that are embedded in the native executable.
       text: [textIn(dirname(item.manifest_path)), item.name === 'audiopus_sys'
-        ? readFileSync(join(dirname(item.manifest_path), 'opus/COPYING'), 'utf8') : ''].filter(Boolean).join('\n\n'),
+        ? readFileSync(join(dirname(item.manifest_path), 'opus/COPYING'), 'utf8') : '', item.name === 'ratex-katex-fonts'
+        ? ['OFL.txt', 'FONT_NOTICE.txt'].map((file) => readFileSync(join(dirname(item.manifest_path), 'fonts', file), 'utf8')).join('\n\n')
+        : ''].filter(Boolean).join('\n\n'),
     };
   });
 }

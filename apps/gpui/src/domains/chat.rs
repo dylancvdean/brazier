@@ -1,9 +1,22 @@
+pub(crate) mod media;
 pub(crate) mod requests;
+pub(crate) mod rich_text;
 
-use crate::*;
-use crate::workspace::Action as A;
 use crate::panels::{entries, form};
 use crate::shell::Picker;
+use crate::workspace::Action as A;
+use crate::*;
+
+pub(crate) fn clipboard_image_type(format: ImageFormat) -> Option<(&'static str, &'static str)> {
+    Some(match format {
+        ImageFormat::Png => ("image/png", "png"),
+        ImageFormat::Jpeg => ("image/jpeg", "jpg"),
+        ImageFormat::Webp => ("image/webp", "webp"),
+        ImageFormat::Gif => ("image/gif", "gif"),
+        ImageFormat::Bmp => ("image/png", "png"),
+        _ => return None,
+    })
+}
 
 pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<Desktop>) -> Div {
     match view.page {
@@ -23,12 +36,13 @@ impl Desktop {
             .id("thread")
             .track_scroll(&self.scroll)
             .overflow_y_scroll()
+            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
             .flex_1()
             .min_h_0()
             .items_center()
-            .gap(px(26.))
-            .px(px(28.))
-            .py(px(22.));
+            .gap(px(space::LG + space::SM))
+            .px(px(space::LG + space::SM))
+            .py(px(space::LG));
         if self.messages.is_empty() && !self.busy && self.reply.is_empty() {
             let private = self.options.private;
             thread = thread.child(
@@ -36,12 +50,12 @@ impl Desktop {
                     .flex_1()
                     .items_center()
                     .justify_center()
-                    .gap(px(14.))
+                    .gap(px(space::MD))
                     .child(tile(private, cx))
                     .child(
                         div()
-                            .text_size(px(24.))
-                            .line_height(px(29.))
+                            .text_size(px(type_scale::TITLE))
+                            .line_height(relative(1.2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if private {
                                 "Incognito chat"
@@ -79,57 +93,7 @@ impl Desktop {
         }
         let rows = chat_extras::structured_display(branch(&self.messages, self.leaf.as_deref()));
         for (i, (m, trace)) in rows.into_iter().enumerate() {
-            let body = text(&m["content"]);
-            let mut media = column().gap_1();
-            if let Some(parts) = m["content"].as_array() {
-                for (j, part) in parts.iter().enumerate() {
-                    let blob = &part["brazier_blob"];
-                    let mime = blob["mime_type"].as_str();
-                    if !matches!(
-                        mime,
-                        Some(
-                            "image/png"
-                                | "image/jpeg"
-                                | "image/webp"
-                                | "image/gif"
-                                | "video/mp4"
-                                | "video/webm"
-                        )
-                    ) {
-                        continue;
-                    }
-                    let index = (i as u64) << 32 | j as u64;
-                    let hash = text(&blob["sha256"]);
-                    if let Some(image) = self.image_cache.get(&hash) {
-                        media = media.child(
-                            img(image.clone())
-                                .id(("inline-media", index))
-                                .max_w(px(440.))
-                                .max_h(px(320.))
-                                .rounded(px(8.))
-                                .object_fit(ObjectFit::Contain),
-                        );
-                    } else {
-                        media = media.child(task(
-                            ("show-media", index),
-                            format!("Preview {}", blob["name"].as_str().unwrap_or("media")),
-                            Command::Preview(blob.clone()),
-                            cx,
-                        ));
-                        if let Some((phash, image)) = &self.preview
-                            && blob["sha256"] == *phash
-                        {
-                            media = media.child(
-                                img(image.clone())
-                                    .id(("media", index))
-                                    .w_full()
-                                    .h(px(320.))
-                                    .object_fit(ObjectFit::Contain),
-                            );
-                        }
-                    }
-                }
-            }
+            let body = session::message_text(&m["content"]);
             let user = m["role"] == "user";
             let id = text(&m["id"]);
             let label = if user { "You" } else { "Brazier" };
@@ -175,7 +139,7 @@ impl Desktop {
                         .size(px(22.))
                         .text_color(cx.theme().muted_foreground)
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            if !view.busy {
+                            if !view.busy && !view.streaming && !view.watching {
                                 view.leaf = Some(id.clone());
                                 cx.notify()
                             }
@@ -233,8 +197,7 @@ impl Desktop {
                             .text_color(cx.theme().muted_foreground)
                             .on_click(cx.listener(move |v, _, window, cx| {
                                 if !v.draft.read(cx).value().is_empty()
-                                    || !v.options.files.is_empty()
-                                    || !v.options.restored.is_empty()
+                                    || v.options.has_attachments()
                                 {
                                     v.status =
                                         "Clear your draft and attachments before editing.".into();
@@ -288,10 +251,13 @@ impl Desktop {
                     icon_button((id, i), glyph, label)
                         .ghost()
                         .size(px(22.))
-                        .disabled(self.busy || self.watching || next.is_none())
+                        .disabled(self.busy || self.streaming || self.watching || next.is_none())
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(next) = &next {
                                 v.leaf = Some(session::descendant(&v.messages, next));
+                                if !v.is_near_bottom() {
+                                    v.scroll.scroll_to_item(i);
+                                }
                                 cx.notify()
                             }
                         }))
@@ -313,6 +279,7 @@ impl Desktop {
             }
             thread = thread.child(
                 row()
+                    .id(("chat-row", i))
                     .w_full()
                     .max_w(px(780.))
                     .flex_shrink_0()
@@ -323,67 +290,83 @@ impl Desktop {
                         column()
                             .min_w_0()
                             .flex_1()
-                            .gap_1()
+                            .gap(px(space::XS))
                             .child(header)
-                            .child(media)
                             .when(show, |d| d.child(chat_extras::render_trace(&trace, cx)))
-                            .when_else(
-                                user,
-                                |d| d.child(markdown(("user-msg", i), &body)),
-                                |d| d.child(markdown(("message", i), &body)),
-                            ),
-                    ),
-            );
-        }
-        if self.streaming_here() && (!self.reasoning.is_empty() || !self.reply.is_empty()) {
-            thread = thread.child(
-                row()
-                    .items_start()
-                    .gap_3()
-                    .w_full()
-                    .max_w(px(780.))
-                    .flex_shrink_0()
-                    .child(avatar(false, cx))
-                    .child(
-                        column()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_2()
-                            .child(
-                                row()
-                                    .h(px(26.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Brazier"),
-                            )
-                            .when(!self.reasoning.is_empty(), |d| {
-                                d.child(
-                                    card(cx, 9.)
-                                        .p_3()
-                                        .text_color(cx.theme().secondary_foreground)
-                                        .child(self.reasoning.clone()),
-                                )
+                            .when(!body.is_empty(), |d| {
+                                d.child(markdown(("message", i), &body))
                             })
-                            .when(!self.reply.is_empty(), |d| {
-                                d.child(markdown("reply", &self.reply))
+                            .when(m["content"].is_array(), |d| {
+                                d.child(self.chat_attachments(&m, cx))
                             }),
                     ),
             );
+        }
+        let live_trace = chat_extras::TurnTrace {
+            reasoning: self.reasoning.clone(),
+            tools: self.chat_tools.clone(),
+        };
+        if self.streaming_here() && (!live_trace.is_empty() || !self.reply.is_empty()) {
+            let expanded = self.details.contains("live-trace");
+            thread =
+                thread.child(
+                    row()
+                        .items_start()
+                        .gap_3()
+                        .w_full()
+                        .max_w(px(780.))
+                        .flex_shrink_0()
+                        .child(avatar(false, cx))
+                        .child(
+                            column()
+                                .min_w_0()
+                                .flex_1()
+                                .gap_2()
+                                .child(
+                                    row()
+                                        .h(px(space::LG + space::MD))
+                                        .gap(px(space::SM))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Brazier")
+                                        .child(caption(self.model.clone(), cx))
+                                        .when(!live_trace.is_empty(), |header| {
+                                            header.child(
+                                                control(
+                                                    "live-details",
+                                                    live_trace.summary(),
+                                                    expanded,
+                                                    cx,
+                                                )
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    if !view.details.remove("live-trace") {
+                                                        view.details.insert("live-trace".into());
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                            )
+                                        }),
+                                )
+                                .when(expanded, |d| {
+                                    d.child(chat_extras::render_trace(&live_trace, cx))
+                                })
+                                .when(!self.reply.is_empty(), |d| {
+                                    d.child(markdown("reply", &self.reply))
+                                }),
+                        ),
+                );
         }
         if !self.stats.is_empty() {
             thread = thread.child(div().text_xs().child(self.stats.clone()));
         }
         if self.watching {
-            thread = thread.child("Waiting for the host to finish…");
+            thread = thread.child(caption("Finishing the reply on the host…", cx));
         }
         column()
             .id("chat-drop")
+            .relative()
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().accent))
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
-                if !v.busy {
-                    v.options
-                        .files
-                        .extend(paths.paths().iter().filter(|p| p.is_file()).cloned());
-                    cx.notify()
-                }
+                v.attach_paths(paths.paths().iter().cloned(), cx);
             }))
             .flex_1()
             .min_h_0()
@@ -419,7 +402,8 @@ impl Desktop {
 
     fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
         let private = self.options.private;
-        let attached = !self.options.files.is_empty() || !self.options.restored.is_empty();
+        let attached = self.options.has_attachments();
+        let composer = cx.weak_entity();
         let focused = self.draft.read(cx).focus_handle(cx).is_focused(window);
         let stopping = self.streaming_here() || self.watching;
         let disabled = !stopping
@@ -433,12 +417,12 @@ impl Desktop {
             .w_full()
             .child(
                 icon_button("file", Glyph::Paperclip, "Attach files")
-                    .disabled(self.busy)
+                    .disabled(!self.can_attach())
                     .on_click(cx.listener(|v, _, _, cx| v.pick_file(false, cx))),
             )
             .child(
                 icon_button("paste-img", Glyph::Image, "Paste image from clipboard")
-                    .disabled(self.busy)
+                    .disabled(!self.can_attach())
                     .on_click(cx.listener(|v, _, _, cx| v.paste_clipboard_image(cx))),
             )
             .when(!private, |d| {
@@ -556,18 +540,18 @@ impl Desktop {
         column()
             .w_full()
             .items_center()
-            .px(px(22.))
-            .pt_2()
+            .px(px(space::LG + space::SM))
+            .pt(px(space::SM))
             .flex_shrink_0()
             .child(
-                card(cx, 14.)
+                card(cx, radius::CARD)
                     .flex()
                     .flex_col()
                     .gap_2()
                     .w_full()
                     .max_w(px(780.))
-                    .px(px(14.))
-                    .py(px(12.))
+                    .px(px(space::MD))
+                    .py(px(space::SM))
                     .border_color(if focused {
                         cx.theme().primary.opacity(0.45)
                     } else {
@@ -584,17 +568,22 @@ impl Desktop {
                     })
                     .child(
                         Textarea::new(&self.draft)
+                            .on_paste(move |item, _, cx| {
+                                composer
+                                    .update(cx, |view, cx| view.attach_clipboard(item, cx))
+                                    .unwrap_or_default()
+                            })
                             .appearance(false)
                             .p_0()
                             .bordered(false)
-                            .h(px(98.))
-                            .text_size(px(14.)),
+                            .h(px(space::LG * 4.))
+                            .text_size(px(type_scale::BODY)),
                     )
                     .child(bar),
             )
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::CAPTION))
                     .pt(px(3.))
                     .h(px(26.))
                     .text_color(cx.theme().muted_foreground)
@@ -644,6 +633,9 @@ impl Desktop {
     }
 
     pub(crate) fn pick_file(&mut self, import: bool, cx: &mut Context<Self>) {
+        if !import && !self.can_attach() {
+            return;
+        }
         let context = self.chat_revision;
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -652,24 +644,101 @@ impl Desktop {
             prompt: None,
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(mut files))) = paths.await
-                && let Some(file) = files.pop()
-            {
+            if let Ok(Ok(Some(files))) = paths.await {
                 let _ = this.update(cx, |view, cx| {
                     if view.busy || context != view.chat_revision {
                         return;
                     }
                     if import {
-                        view.start(Job::Work(A::Import(file.to_string_lossy().into_owned())))
+                        if let Some(file) = files.first() {
+                            view.start(Job::Work(A::Import(file.to_string_lossy().into_owned())));
+                        }
                     } else {
-                        files.push(file);
-                        view.options.files.extend(files)
+                        view.attach_paths(files, cx);
                     }
                     cx.notify()
                 });
             }
         })
         .detach();
+    }
+
+    fn can_attach(&self) -> bool {
+        self.page == Page::Chat && !self.busy && !self.streaming && self.after_discard.is_none()
+    }
+
+    fn attach_paths(
+        &mut self,
+        paths: impl IntoIterator<Item = std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_attach() {
+            return;
+        }
+        let mut skipped = 0;
+        for path in paths {
+            if path
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() <= 32 * 1024 * 1024)
+            {
+                if !self.options.files.contains(&path) {
+                    self.options.files.push(path);
+                }
+            } else {
+                skipped += 1;
+            }
+        }
+        self.status = if skipped == 0 {
+            String::new()
+        } else {
+            format!("Skipped {skipped} unavailable or oversized items. Select files up to 32 MB.")
+        };
+        cx.notify();
+    }
+
+    fn attach_clipboard(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let mut handled = false;
+        let mut skipped = None;
+        let mut paths = Vec::new();
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    handled = true;
+                    if self.can_attach() {
+                        match session::validate_clipboard_image(image) {
+                            Ok(()) => self
+                                .options
+                                .clipboard_images
+                                .push(std::sync::Arc::new(image.clone())),
+                            Err(error) => skipped = Some(error.to_string()),
+                        }
+                    }
+                }
+                ClipboardEntry::ExternalPaths(files) => {
+                    handled = true;
+                    paths.extend_from_slice(files.paths());
+                }
+                _ => {}
+            }
+        }
+        if handled && self.can_attach() {
+            self.attach_paths(paths, cx);
+            if let Some(error) = skipped {
+                self.status = error;
+            }
+            cx.notify();
+        }
+        handled
+    }
+
+    fn paste_clipboard_image(&mut self, cx: &mut Context<Self>) {
+        if !cx
+            .read_from_clipboard()
+            .is_some_and(|item| self.attach_clipboard(&item, cx))
+        {
+            self.status = "No image or files found in the clipboard.".into();
+            cx.notify();
+        }
     }
 
     pub(crate) fn composer_tools(&self, cx: &Context<Self>) -> Div {
@@ -690,7 +759,7 @@ impl Desktop {
             bar = bar.child(
                 control(("remove", i), format!("Remove {name}"), false, cx).on_click(cx.listener(
                     move |v, _, _, cx| {
-                        if !v.busy && i < v.options.files.len() {
+                        if v.can_attach() && i < v.options.files.len() {
                             v.options.files.remove(i);
                             cx.notify()
                         }
@@ -710,6 +779,27 @@ impl Desktop {
                 ))
             }
         }
+        for (i, image) in self.options.clipboard_images.iter().enumerate() {
+            bar = bar.child(
+                row()
+                    .gap_1()
+                    .child(
+                        img(image.clone())
+                            .w(px(space::LG * 2.))
+                            .h(px(space::LG * 2.))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        control(("clipboard-image", i), "Remove clipboard image", false, cx)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if v.can_attach() && i < v.options.clipboard_images.len() {
+                                    v.options.clipboard_images.remove(i);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
         for (i, part) in self.options.restored.iter().enumerate() {
             let name = part["brazier_blob"]["name"]
                 .as_str()
@@ -718,7 +808,7 @@ impl Desktop {
             bar = bar.child(
                 control(("restored", i), format!("Remove {name}"), false, cx).on_click(
                     cx.listener(move |v, _, _, cx| {
-                        if !v.busy && i < v.options.restored.len() {
+                        if v.can_attach() && i < v.options.restored.len() {
                             v.options.restored.remove(i);
                             cx.notify()
                         }
@@ -837,7 +927,39 @@ impl Desktop {
                     cx,
                 ));
             }
-            body = body.child(recall).child(dreaming);
+            body = body
+                .child(recall)
+                .child(
+                    row()
+                        .gap(px(space::SM))
+                        .child(caption("Recall character budget", cx))
+                        .child(
+                            div()
+                                .max_w(px(space::LG * 8.))
+                                .child(Input::new(&self.recall_chars)),
+                        )
+                        .child(
+                            control("save-recall-budget", "Save budget", false, cx).on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    let value = view.recall_chars.read(cx).value();
+                                    match value.trim().parse::<u32>() {
+                                    Ok(chars) if chars <= 40_000 => {
+                                        view.start(Job::Work(A::MemoryPreference(
+                                            serde_json::json!({"recall_chars":chars}),
+                                        )))
+                                    }
+                                    _ => {
+                                        view.status =
+                                            "Enter a recall budget between 0 and 40,000 characters."
+                                                .into()
+                                    }
+                                }
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+                .child(dreaming);
         }
         if let Some(id) = self.fields.editing_memory.clone() {
             body = body
@@ -918,7 +1040,11 @@ impl Desktop {
         body
     }
 
-    pub(crate) fn settings_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+    pub(crate) fn settings_panel(
+        &self,
+        mut body: Stateful<Div>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let label_for = |name: &'static str| {
             div()
                 .text_size(px(13.))

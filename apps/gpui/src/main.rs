@@ -25,6 +25,7 @@ mod voice;
 mod workspace;
 mod zots;
 
+use domains::chat::rich_text::markdown;
 use ember::*;
 use futures::{FutureExt, StreamExt};
 use gpui_kit::{
@@ -88,6 +89,7 @@ struct Desktop {
     sync_error: Option<String>,
     paused_queues: std::collections::HashSet<String>,
     reasoning: String,
+    chat_tools: Vec<chat_extras::ToolTrace>,
     stats: String,
     chat: String,
     model: String,
@@ -122,6 +124,8 @@ struct Desktop {
     video_player: Option<(String, Entity<workspace::video::VideoPlayer>)>,
     image_cache: std::collections::HashMap<String, std::sync::Arc<Image>>,
     image_loading: std::collections::HashSet<String>,
+    chat_media: domains::chat::media::ChatMedia,
+    recall_chars: Entity<InputState>,
     residency: Value,
     dream_status: Value,
     dream_dismissed: bool,
@@ -132,12 +136,14 @@ struct Desktop {
     busy: bool,
     streaming: bool,
     streaming_chat: String,
+    streaming_revision: u64,
     status: String,
     reply: String,
     search: Entity<InputState>,
     repo: Entity<InputState>,
     file: Entity<InputState>,
     draft: Entity<TextareaState>,
+    _command_keys: Subscription,
     scroll: ScrollHandle,
 }
 
@@ -179,6 +185,17 @@ impl Desktop {
         cx.subscribe(&draft, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
         draft.read(cx).focus_handle(cx).focus(window, cx);
+        let window_id = window.window_handle().window_id();
+        let view = cx.weak_entity();
+        let command_keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() == window_id
+                && let Some(view) = view.upgrade()
+            {
+                view.update(cx, |view, cx| {
+                    view.complete_chat_command(&event.keystroke, window, cx)
+                });
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = events.next().await {
                 if this
@@ -279,6 +296,7 @@ impl Desktop {
             sync_error: None,
             paused_queues: Default::default(),
             reasoning: String::new(),
+            chat_tools: Vec::new(),
             stats: String::new(),
             chat: String::new(),
             model: String::new(),
@@ -303,8 +321,11 @@ impl Desktop {
             generation: domains::generate::State::new(window, cx),
             preview: None,
             video_player: None,
+            chat_media: Default::default(),
             image_cache: Default::default(),
             image_loading: Default::default(),
+            recall_chars: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Recall character budget")),
             residency: Value::Null,
             dream_status: Value::Null,
             dream_dismissed: false,
@@ -324,6 +345,7 @@ impl Desktop {
             busy: false,
             streaming: false,
             streaming_chat: String::new(),
+            streaming_revision: 0,
             status: String::new(),
             reply: String::new(),
             search,
@@ -340,6 +362,7 @@ impl Desktop {
             picker_scroll: ScrollHandle::new(),
             agent_sessions: vec![],
             draft,
+            _command_keys: command_keys,
             scroll: ScrollHandle::new(),
         };
         view.start(Job::Refresh);
@@ -380,16 +403,17 @@ impl Desktop {
         self.details.clear();
         self.leaf = None;
         self.reasoning.clear();
+        self.chat_tools.clear();
         self.stats.clear();
         self.watching = false;
         self.preview = None;
+        self.chat_media = Default::default();
         self.status.clear();
         self.notice.clear();
         self.after_discard = None;
         self.sync_error = None;
         self.options.private = private;
-        self.options.files.clear();
-        self.options.restored.clear();
+        self.options.clear_attachments();
         self.draft.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.set_placeholder("Message Brazier…", window, cx)
@@ -398,7 +422,10 @@ impl Desktop {
         self.page = Page::Chat;
     }
     fn streaming_here(&self) -> bool {
-        self.streaming && self.page == Page::Chat && self.chat == self.streaming_chat
+        self.streaming
+            && self.streaming_revision == self.chat_revision
+            && self.page == Page::Chat
+            && self.chat == self.streaming_chat
     }
 
     fn start(&mut self, job: Job) {
@@ -424,11 +451,13 @@ impl Desktop {
             self.notice.clear();
             self.stats.clear();
             self.reasoning.clear();
+            self.chat_tools.clear();
             self.reply.clear();
             self.status = "Sending…".into();
             self.streaming = self.jobs.send(job).is_ok();
             if self.streaming {
                 self.streaming_chat = chat_id;
+                self.streaming_revision = self.chat_revision;
             } else {
                 self.status = "Session ended. Restart Brazier.".into();
             }
@@ -621,12 +650,15 @@ impl Desktop {
                 }
             }
             Event::Created(id, title) => {
-                self.new_title = Some(title);
-                self.fast_model = false;
                 if self.streaming && self.streaming_chat.is_empty() {
                     self.streaming_chat = id.clone();
                 }
-                if self.page == Page::Chat && self.chat.is_empty() {
+                if self.streaming_revision != self.chat_revision {
+                    return;
+                }
+                self.new_title = Some(title);
+                self.fast_model = false;
+                if !self.options.private && self.page == Page::Chat && self.chat.is_empty() {
                     self.chat = id;
                 }
             }
@@ -643,10 +675,9 @@ impl Desktop {
                     }
                 }
             }
-            Event::Watching(active) => {
-                self.watching = active;
-                if active {
-                    self.leaf = None;
+            Event::Watching(id, active) => {
+                if id == self.chat && !self.options.private {
+                    self.watching = active;
                 }
             }
             Event::BrowserResolved(id) => {
@@ -660,7 +691,9 @@ impl Desktop {
             Event::Snapshot(id, messages, active) => {
                 if id == self.chat && !self.options.private {
                     if self.messages != messages {
+                        let follow = self.is_near_bottom();
                         self.messages = messages;
+                        self.load_chat_images(cx);
                         if self.leaf.as_ref().is_some_and(|id| {
                             !id.is_empty() && !self.messages.iter().any(|m| m["id"] == *id)
                         }) {
@@ -668,16 +701,35 @@ impl Desktop {
                         }
                         self.reply.clear();
                         self.reasoning.clear();
-                        if self.watching && !active {
-                            self.status.clear();
+                        if follow {
                             self.scroll.scroll_to_bottom();
                         }
+                    }
+                    if self.watching && !active {
+                        self.status.clear();
                     }
                     self.watching = active;
                 }
             }
             Event::Matches(q, items) => self.matches = Some((q, items)),
-            Event::Reasoning(t) => self.reasoning.push_str(&t),
+            Event::Reasoning(t) => {
+                if self.streaming_revision == self.chat_revision {
+                    let follow = self.is_near_bottom();
+                    self.reasoning.push_str(&t);
+                    if follow {
+                        self.scroll.scroll_to_bottom();
+                    }
+                }
+            }
+            Event::ChatTool(tool) => {
+                if self.streaming_here() && !self.options.private {
+                    let follow = self.is_near_bottom();
+                    self.chat_tools.push(tool);
+                    if follow {
+                        self.scroll.scroll_to_bottom();
+                    }
+                }
+            }
             Event::Stats(v) => {
                 self.fast_model = session::fast_model(&v);
                 self.stats = format!(
@@ -817,6 +869,11 @@ impl Desktop {
                     }
                 }
                 if page == Page::Memories {
+                    if let Some(chars) = data["preferences"]["recall_chars"].as_u64() {
+                        self.recall_chars.update(cx, |input, cx| {
+                            input.set_value(chars.to_string(), window, cx);
+                        });
+                    }
                     self.fields.deleting_memory = None;
                     if self.fields.editing_memory.take().is_some() {
                         self.fields
@@ -960,14 +1017,17 @@ impl Desktop {
                         .unwrap_or_default();
                 }
             }
-            Event::Thread(id, messages) => {
-                if self.streaming
-                    && id == self.streaming_chat
-                    && (self.page != Page::Chat || (!self.chat.is_empty() && self.chat != id))
-                {
+            Event::StreamThread(id, _)
+                if self.page != Page::Chat
+                    || self.chat != id
+                    || (id.is_empty() && self.streaming_revision != self.chat_revision) => {}
+            Event::Thread(id, messages) | Event::StreamThread(id, messages) => {
+                if self.options.private && !id.is_empty() {
                     return;
                 }
-                if self.chat != id {
+                let changed = self.chat != id;
+                let follow = changed || self.is_near_bottom();
+                if changed {
                     self.search.update(cx, |s, cx| s.set_value("", window, cx));
                     self.matches = None;
                     self.reset_chat(false, window, cx);
@@ -981,24 +1041,9 @@ impl Desktop {
                 } else {
                     self.messages = messages;
                 }
-                let blobs: Vec<Value> = self
-                    .messages
-                    .iter()
-                    .filter_map(|m| m["content"].as_array())
-                    .flatten()
-                    .filter_map(|p| {
-                        let b = &p["brazier_blob"];
-                        matches!(
-                            b["mime_type"].as_str(),
-                            Some("image/png" | "image/jpeg" | "image/webp" | "image/gif")
-                        )
-                        .then(|| b.clone())
-                    })
-                    .collect();
-                for blob in blobs {
-                    self.ensure_inline_image(&blob, cx);
-                }
+                self.load_chat_images(cx);
                 self.reasoning.clear();
+                self.chat_tools.clear();
                 self.chat = id;
                 self.draft.update(cx, |s, cx| {
                     s.set_placeholder(
@@ -1014,11 +1059,15 @@ impl Desktop {
                 self.reply.clear();
                 self.leaf = None;
                 self.page = Page::Chat;
-                self.scroll.scroll_to_bottom();
+                if follow {
+                    self.scroll.scroll_to_bottom();
+                }
             }
             Event::Saved(prompt) => {
-                self.options.files.clear();
-                self.options.restored.clear();
+                if self.streaming_revision != self.chat_revision {
+                    return;
+                }
+                self.options.clear_attachments();
                 if self.draft.read(cx).value().trim() == prompt {
                     self.draft
                         .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1026,6 +1075,9 @@ impl Desktop {
             }
             Event::Status(msg) => self.status = msg,
             Event::Delta(delta) => {
+                if self.streaming_revision != self.chat_revision {
+                    return;
+                }
                 let stick = self.is_near_bottom();
                 self.reply.push_str(&delta);
                 self.status.clear();
@@ -1035,7 +1087,9 @@ impl Desktop {
             }
             Event::Ready => {
                 self.streaming = true;
-                self.status = "Generating…".into()
+                if self.streaming_revision == self.chat_revision {
+                    self.status = "Generating…".into();
+                }
             }
             Event::StreamFinished(chat_id, result) => {
                 if let Some(expected) = self.new_title.take()
@@ -1068,7 +1122,10 @@ impl Desktop {
                 self.streaming_chat.clear();
                 self.reply.clear();
                 self.reasoning.clear();
-                self.status = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                self.chat_tools.clear();
+                if self.streaming_revision == self.chat_revision {
+                    self.status = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                }
             }
             Event::Finished(result) => {
                 self.loading_page = None;
@@ -1172,15 +1229,15 @@ impl Desktop {
         if self.busy || self.watching || self.page != Page::Chat || self.after_discard.is_some() {
             return;
         }
-        if self.model.is_empty() {
-            self.show_picker(Picker::Models, window, cx);
-            return;
-        }
         let prompt = self.draft.read(cx).value().trim().to_owned();
         if self.try_run_slash_command(&prompt, window, cx) {
             return;
         }
-        if prompt.is_empty() && self.options.files.is_empty() && self.options.restored.is_empty() {
+        if self.model.is_empty() {
+            self.show_picker(Picker::Models, window, cx);
+            return;
+        }
+        if prompt.is_empty() && !self.options.has_attachments() {
             return;
         }
         self.start(Job::Send {
@@ -1195,19 +1252,6 @@ impl Desktop {
     }
 }
 
-fn markdown(id: impl Into<ElementId>, body: &str) -> impl IntoElement {
-    // Untrusted messages cannot fetch arbitrary images or launch custom URL schemes.
-    gpui_kit::component::text::TextView::markdown(id, body.to_owned())
-        .selectable(true)
-        .image_source(|_| ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
-        .on_link_click(|link, _, _, cx| {
-            if let Ok(url) = reqwest::Url::parse(link)
-                && matches!(url.scheme(), "https" | "http")
-            {
-                cx.open_url(url.as_str())
-            }
-        })
-}
 fn row() -> Div {
     div().flex().items_center()
 }
@@ -1387,6 +1431,7 @@ impl Render for Desktop {
                     .child(pane),
             )
             .when(self.picker.is_some(), |d| d.child(self.picker_overlay(cx)))
+            .when_some(self.chat_image_overlay(cx), |d, preview| d.child(preview))
     }
 }
 
