@@ -4,6 +4,7 @@ use crate::settings::{
     schema::{Field, Kind},
 };
 use crate::workspace::{PROFILES, get, preferences};
+use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -42,6 +43,9 @@ pub(crate) struct State {
     pub(crate) model: String,
     source: Value,
     capabilities: Value,
+    context_presets: Vec<u64>,
+    context_slider: Option<Entity<SliderState>>,
+    residency: Value,
     form: Option<Form>,
     profile: Option<configure::Editor>,
     advanced: bool,
@@ -89,11 +93,15 @@ impl Desktop {
             .map(|entry| entry["capabilities"].clone())
             .unwrap_or_default();
         let api = self.queue_client.as_ref().map(|client| client.api());
+        let presets = context_presets(capabilities["max_context_length"].as_u64());
         self.inference = Some(State {
             request,
             model: model.clone(),
             source: Value::Null,
             capabilities,
+            context_presets: presets,
+            context_slider: None,
+            residency: Value::Null,
             form: None,
             profile: None,
             advanced: false,
@@ -116,7 +124,8 @@ impl Desktop {
             } else {
                 get(&api, PROFILES).await?["models"][&model].take()
             };
-            anyhow::Ok((inference_source(&settings), profile))
+            let residency = get(&api, "/api/v1/models/loaded").await.unwrap_or_default();
+            anyhow::Ok((inference_source(&settings), profile, residency))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
@@ -132,8 +141,39 @@ impl Desktop {
                     return;
                 };
                 match result {
-                    Ok((source, profile)) => {
+                    Ok((source, profile, residency)) => {
                         let form = Form::new(FIELDS, &source, w, cx);
+                        let selected = source["context_size"].as_u64().unwrap_or_default();
+                        let index = state
+                            .context_presets
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, preset)| preset.abs_diff(selected))
+                            .map_or(0, |(i, _)| i);
+                        let slider =
+                            cx.new(|_| {
+                                SliderState::new().min(0.)
+                            .max(state.context_presets.len().saturating_sub(1).max(1) as f32)
+                            .step(1.).default_value(index as f32)
+                            });
+                        cx.subscribe_in(&slider, w, move |v, _, event, w, cx| {
+                            if let SliderEvent::Change(SliderValue::Single(index)) = event
+                                && let Some(state) = v
+                                    .inference
+                                    .as_ref()
+                                    .filter(|s| s.request == request && !s.saving)
+                                && let Some(form) = &state.form
+                                && let Some(value) = state.context_presets.get(*index as usize)
+                            {
+                                form.inputs["context_size"].update(cx, |input, cx| {
+                                    input.set_value(value.to_string(), w, cx)
+                                });
+                                cx.notify();
+                            }
+                        })
+                        .detach();
+                        state.context_slider = Some(slider);
+                        state.residency = residency;
                         for key in ["temperature", "top_p"] {
                             if let Some(value) = source[key].as_f64() {
                                 form.inputs[key].update(cx, |input, cx| {
@@ -274,10 +314,18 @@ impl Desktop {
             });
         };
         let disabled = state.saving || self.busy;
-        body = body.child(heading("Host defaults")).child(caption(
-            "Applies to Chat and Agent on this host, unless the model profile overrides it.",
-            cx,
-        ));
+        body = body
+            .child(self.model_residency_card(
+                &state.residency,
+                Some(&state.model),
+                state.saving,
+                cx,
+            ))
+            .child(heading("Host defaults"))
+            .child(caption(
+                "Applies to Chat and Agent on this host, unless the model profile overrides it.",
+                cx,
+            ));
         let mut presets = row().gap_1().flex_wrap();
         for (index, (label, temp, top_p)) in [
             ("Coding", "0.15", "0.9"),
@@ -310,8 +358,44 @@ impl Desktop {
             );
         }
         body = body.child(presets);
+        let (reasoning, budget) = reasoning_support(&state.capabilities);
         for field in FIELDS {
             body = match *field {
+                Field::Input("context_size", label, _) => {
+                    let current = form.inputs["context_size"].read(cx).value();
+                    let mut context = column()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(row().justify_between().child(label).child(current));
+                    if let Some(slider) = &state.context_slider {
+                        context = context.child(
+                            crate::ember::slider(slider)
+                                .accessibility_label(label)
+                                .disabled(disabled || state.context_presets.len() == 1),
+                        );
+                    }
+                    if let (Some(first), Some(last)) =
+                        (state.context_presets.first(), state.context_presets.last())
+                    {
+                        context = context.child(
+                            row()
+                                .justify_between()
+                                .child(caption(first.to_string(), cx))
+                                .child(caption(last.to_string(), cx)),
+                        );
+                    }
+                    body.child(context)
+                }
+                Field::Flag("enable_reasoning" | "drop_reasoning_between_turns", _)
+                    if !reasoning =>
+                {
+                    body
+                }
+                Field::Input("reasoning_budget_tokens", _, _)
+                    if !budget || form.draft["enable_reasoning"] != true =>
+                {
+                    body
+                }
                 Field::Input(key, label, _) => {
                     body.child(
                         row()
@@ -379,6 +463,23 @@ impl Desktop {
     }
 }
 
+fn context_presets(max: Option<u64>) -> Vec<u64> {
+    let mut presets = vec![2048, 4096, 8192, 16384, 32768, 65536, 131072];
+    if let Some(max) = max.filter(|max| *max > 0) {
+        presets.retain(|preset| *preset < max);
+        presets.push(max);
+    }
+    presets
+}
+
+fn reasoning_support(capabilities: &Value) -> (bool, bool) {
+    let modes = capabilities["reasoning_modes"].as_array();
+    (
+        modes.map_or(capabilities["reasoning"] == true, |modes| !modes.is_empty()),
+        modes.is_some_and(|modes| modes.iter().any(|mode| mode == "budget")),
+    )
+}
+
 fn normalize_defaults(patch: &mut Value, source: &Value, capabilities: &Value) {
     let context = patch["context_size"]
         .as_u64()
@@ -392,12 +493,11 @@ fn normalize_defaults(patch: &mut Value, source: &Value, capabilities: &Value) {
     if capabilities.is_null() {
         return;
     }
-    let modes = capabilities["reasoning_modes"].as_array();
-    let supported = modes.map_or(capabilities["reasoning"] == true, |modes| !modes.is_empty());
+    let (supported, budget) = reasoning_support(capabilities);
     if !supported {
         patch["enable_reasoning"] = json!(false);
     }
-    if !modes.is_some_and(|modes| modes.iter().any(|mode| mode == "budget")) {
+    if !budget {
         patch["reasoning_budget_tokens"] = Value::Null;
     }
 }
@@ -405,6 +505,21 @@ fn normalize_defaults(patch: &mut Value, source: &Value, capabilities: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn shows_context_presets_and_reasoning_supported_by_the_model() {
+        assert_eq!(context_presets(Some(6000)), [2048, 4096, 6000]);
+        assert_eq!(context_presets(Some(1024)), [1024]);
+        assert_eq!(
+            reasoning_support(&json!({"reasoning_modes":["off","on","budget"]})),
+            (true, true)
+        );
+        assert_eq!(reasoning_support(&json!({"reasoning":true})), (true, false));
+        assert_eq!(
+            reasoning_support(&json!({"reasoning":true,"reasoning_modes":[]})),
+            (false, false)
+        );
+    }
 
     #[::core::prelude::v1::test]
     fn inference_draft_excludes_unrelated_and_private_host_settings() {

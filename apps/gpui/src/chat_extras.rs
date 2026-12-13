@@ -517,16 +517,30 @@ impl Desktop {
     }
 
     pub fn residency_card(&self, cx: &Context<Self>) -> Div {
-        let loaded_id = text(&self.residency["model_id"]);
+        self.model_residency_card(&self.residency, None, false, cx)
+    }
+
+    pub(crate) fn model_residency_card(
+        &self,
+        residency: &Value,
+        model: Option<&str>,
+        saving: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let loaded_id = text(&residency["model_id"]);
+        let residency = if model.is_some_and(|id| id != loaded_id) {
+            &Value::Null
+        } else {
+            residency
+        };
+        let loaded_id = text(&residency["model_id"]);
         let loaded = !loaded_id.is_empty();
-        let gpu = self.residency["gpu"].as_bool().unwrap_or(true)
-            && self.residency["cpu_offload"].as_bool() != Some(true);
-        let weights_mb = self.residency["weights_mb"].as_u64().or_else(|| {
-            self.residency["memory_bytes"]
-                .as_u64()
-                .map(|b| b / 1_048_576)
-        });
-        let kv_mb = self.residency["kv_cache_mb"].as_u64();
+        let gpu = residency["gpu"].as_bool().unwrap_or(true)
+            && residency["cpu_offload"].as_bool() != Some(true);
+        let weights_mb = residency["weights_mb"]
+            .as_u64()
+            .or_else(|| residency["memory_bytes"].as_u64().map(|b| b / 1_048_576));
+        let kv_mb = residency["kv_cache_mb"].as_u64();
         let detail = match (weights_mb, kv_mb) {
             (Some(w), Some(k)) => format!("{w} MB weights · {k} MB KV cache"),
             (Some(w), None) => format!("{w} MB resident"),
@@ -543,6 +557,9 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap_2()
+            .when(model.is_some(), |card| {
+                card.child(caption("Memory residency", cx))
+            })
             .child(
                 row()
                     .justify_between()
@@ -573,10 +590,10 @@ impl Desktop {
                                     }),
                             ),
                     )
-                    .when(loaded, |r| {
+                    .when(loaded && model.is_none(), |r| {
                         r.child(
                             control("unload-resident", "Unload", false, cx)
-                                .disabled(self.busy)
+                                .disabled(self.busy || saving)
                                 .on_click(cx.listener(|v, _, _, _| {
                                     v.start(Job::Work(Command::Unload));
                                 })),

@@ -979,6 +979,7 @@ impl Desktop {
             let status = text(&goal["status"]);
             let summary = text(&goal["progress_summary"]);
             let criteria = text(&goal["success_criteria"]);
+            let next_review = goal_review_label(goal, chrono::Utc::now().timestamp_millis());
             let steering = self.zots.steer_goal.as_deref() == Some(gid.as_str());
             let run_id = gid.clone();
             let steer_open_id = gid.clone();
@@ -997,6 +998,7 @@ impl Desktop {
                             .child(caption(status, cx)),
                     )
                     .when(!summary.is_empty(), |d| d.child(caption(summary, cx)))
+                    .children(next_review.map(|label| caption(label, cx)))
                     .when(!criteria.is_empty(), |d| d.child(caption(format!("Success criteria: {criteria}"), cx)))
                     .child(
                         row()
@@ -1566,6 +1568,21 @@ impl Desktop {
     }
 }
 
+fn goal_review_label(goal: &Value, now_ms: i64) -> Option<String> {
+    if goal["status"] != "active" {
+        return None;
+    }
+    let due = goal["next_review_at_ms"].as_i64()?;
+    if due <= now_ms {
+        return Some("Review due".into());
+    }
+    let local = chrono::DateTime::from_timestamp_millis(due)?.with_timezone(&chrono::Local);
+    Some(format!(
+        "Next review {}",
+        local.format("%b %-d, %Y at %-I:%M %p")
+    ))
+}
+
 fn zot_goal_body(title: &str, instructions: &str, criteria: &str, cadence: u64) -> Value {
     let instructions = instructions.trim();
     json!({
@@ -1589,6 +1606,24 @@ fn zot_creation_body(
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn review_label_is_shown_only_for_scheduled_active_goals() {
+        use super::{goal_review_label, json};
+        assert_eq!(
+            goal_review_label(&json!({"status":"paused","next_review_at_ms":100}), 0),
+            None
+        );
+        assert_eq!(goal_review_label(&json!({"status":"active"}), 0), None);
+        assert_eq!(
+            goal_review_label(&json!({"status":"active","next_review_at_ms":100}), 100).as_deref(),
+            Some("Review due")
+        );
+        assert!(
+            goal_review_label(&json!({"status":"active","next_review_at_ms":100}), 0)
+                .unwrap()
+                .starts_with("Next review ")
+        );
+    }
     use super::*;
 
     #[::core::prelude::v1::test]

@@ -168,6 +168,24 @@ impl Desktop {
                                 "Chat with your models on this computer or a connected host."
                             }),
                     )
+                    .when(!private && !self.model.is_empty() && self.draft.read(cx).value().is_empty(), |d| {
+                        d.child(row().gap_2().flex_wrap().justify_center().children(
+                            [
+                                "Explain a concept",
+                                "Brainstorm ideas",
+                                "Help me write",
+                            ].into_iter().enumerate().map(|(index, prompt)| {
+                                control(("chat-starter", index), prompt, false, cx)
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.draft.update(cx, |draft, cx| {
+                                            draft.set_value(prompt, w, cx);
+                                        });
+                                        v.draft.read(cx).focus_handle(cx).focus(w, cx);
+                                        cx.notify();
+                                    }))
+                            }),
+                        ))
+                    })
                     .when(self.model.is_empty(), |d| {
                         d.child(
                             task(
@@ -633,6 +651,12 @@ impl Desktop {
                 .disabled(self.busy)
                 .on_click(cx.listener(|v, _, w, cx| v.new_chat(!v.options.private, w, cx))),
             )
+            .when(self.can_interrupt_chat(cx), |bar| bar.child(
+                icon_button("interrupt-chat", Glyph::Zap, "Interrupt")
+                    .tooltip("Stop the current reply and send this now (Ctrl/⌘+Enter)")
+                    .primary()
+                    .on_click(cx.listener(|v, _, _, cx| v.interrupt_and_send(cx))),
+            ))
             .child(
                 icon_button(
                     "send",
