@@ -68,6 +68,7 @@ pub struct AppState {
     pub computer_broker: Arc<computer_exec::ComputerBroker>,
     /// Whose requests the GPU is serving, and who is waiting for a turn.
     pub gpu_queue: Arc<fair_queue::FairQueue>,
+    pub video_requests: Arc<api::VideoRequests>,
     /// Background scheduler and cancellation registry for Zot, scheduled tasks, and dreaming.
     pub automations: Arc<automations::AutomationsRuntime>,
 }

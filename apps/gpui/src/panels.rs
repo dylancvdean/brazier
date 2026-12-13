@@ -38,9 +38,6 @@ pub struct Fields {
     pub(crate) browser: Entity<InputState>,
     pub(super) agent: Entity<InputState>,
     pub(super) generate: Entity<TextareaState>,
-    pub(crate) media_params: Vec<(&'static str, Entity<InputState>)>,
-    pub(crate) reference: Option<std::path::PathBuf>,
-    pub(crate) video: bool,
     pub(crate) memory_search: Entity<InputState>,
     pub(crate) search: Entity<InputState>,
     pub memory: Entity<InputState>,
@@ -75,31 +72,6 @@ impl Fields {
             desktop: field("Task for this computer"),
             browser: field("What should the browser do?"),
             agent,
-            media_params: [
-                "negative_prompt",
-                "width",
-                "height",
-                "steps",
-                "seed",
-                "cfg_scale",
-                "guidance",
-                "video_frames",
-                "fps",
-            ]
-            .into_iter()
-            .map(|name| {
-                (
-                    name,
-                    field(match name {
-                        "negative_prompt" => "Negative prompt (optional)",
-                        "seed" => "Random",
-                        _ => "Model default",
-                    }),
-                )
-            })
-            .collect(),
-            video: false,
-            reference: None,
             memory_search: field("Search memories"),
             generate,
             search: field("Search Hugging Face for GGUF models"),
@@ -178,9 +150,11 @@ pub(crate) fn form(
 
 impl Desktop {
     pub fn workspace_history(&self, cx: &Context<Self>) -> Stateful<Div> {
+        if self.page == Page::Generate {
+            return self.generation_history(cx);
+        }
         let (title, items) = match &self.page {
             Page::Agents | Page::Agent(_) => ("Agent Sessions", self.agent_sessions.as_slice()),
-            Page::Generate => ("Generation History", entries(&self.panel["data"])),
             Page::Zots => ("Zots", entries(&self.panel["agents"])),
             _ => ("Computer Sessions", entries(&self.panel["sessions"])),
         };
@@ -214,14 +188,12 @@ impl Desktop {
         for (i, item) in items.iter().enumerate() {
             let id = text(&item["id"]);
             let label = match self.page {
-                Page::Generate => text(&item["metadata"]["prompt"]),
                 Page::Zots => text(&item["name"]),
                 _ => text(&item["title"]),
             };
             let action = match self.page {
                 Page::Agents | Page::Agent(_) => A::Visit(Page::Agent(id.clone())),
                 Page::Computer => A::Visit(Page::Steps(id.clone())),
-                Page::Generate => A::Preview(item["blob"].clone()),
                 _ => {
                     list = list.child(
                         row()

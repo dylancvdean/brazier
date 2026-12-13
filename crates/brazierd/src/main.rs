@@ -353,6 +353,7 @@ async fn serve(
         agent_runs: Arc::default(),
         computer_broker: Arc::new(computer_broker),
         gpu_queue: Arc::default(),
+        video_requests: Arc::default(),
         automations: Arc::default(),
     };
     // Gated-model access is watched on a daemon timer (every five minutes, up
