@@ -99,7 +99,11 @@ pub enum TranscriptTarget {
 
 pub enum Event {
     Downloads(Vec<Value>),
-    Invitation(Value, std::sync::Arc<gpui_kit::Image>),
+    Invitation(
+        Value,
+        std::sync::Arc<gpui_kit::Image>,
+        crate::pairing::InvitationEndpoint,
+    ),
     Devices(Value),
     CertificateReissued(Value),
     Forgotten(String),

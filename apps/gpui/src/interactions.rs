@@ -165,6 +165,8 @@ async fn composer_popovers_and_return(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn invite_sheet_limits_access_and_retires_claimed_codes(cx: &mut TestAppContext) {
+    use crate::pairing::InvitationEndpoint::{External, LocalListener};
+
     in_workspace(cx, |view, requests, w, cx| {
         w.input("unsent", cx);
         w.click("host", cx);
@@ -216,7 +218,7 @@ async fn invite_sheet_limits_access_and_retires_claimed_codes(cx: &mut TestAppCo
             let invite = json!({"pairingId":"pending","expiresAt":4102444800u64,
                 "certificateSha256":"ab".repeat(32)});
             let qr = super::pairing::qr("test").unwrap();
-            v.receive(Event::Invitation(invite, qr), w, cx);
+            v.receive(Event::Invitation(invite, qr, External), w, cx);
             v.receive(
                 Event::Panel(Page::Devices, data.clone(), String::new()),
                 w,
@@ -236,6 +238,32 @@ async fn invite_sheet_limits_access_and_retires_claimed_codes(cx: &mut TestAppCo
             });
             assert!(view.read(cx).connections.invite.is_some());
         }
+        for access in [
+            json!({"listening":false}),
+            json!({"listening":true,"tls_certificate_sha256":"cd".repeat(32)}),
+        ] {
+            let mut status = data.clone();
+            status["access"] = json!({"listening":true,"tls_certificate_sha256":"ab".repeat(32)});
+            view.update(cx, |v, cx| {
+                let invite = json!({"pairingId":"pending","expiresAt":4102444800u64,
+                    "certificateSha256":"ab".repeat(32)});
+                let qr = super::pairing::qr("test").unwrap();
+                v.receive(Event::Invitation(invite, qr, LocalListener), w, cx);
+                v.receive(Event::Devices(status.clone()), w, cx);
+                assert!(v.connections.invite.is_some());
+                status["access"] = access;
+                v.receive(Event::Devices(status), w, cx);
+                assert!(v.connections.invite.is_none());
+                cx.notify();
+            });
+        }
+        view.update(cx, |v, cx| {
+            let invite = json!({"pairingId":"pending","expiresAt":4102444800u64,
+                "certificateSha256":"ab".repeat(32)});
+            let qr = super::pairing::qr("test").unwrap();
+            v.receive(Event::Invitation(invite, qr, External), w, cx);
+            assert!(v.connections.invite.is_some());
+        });
         data["invites"][0]["consumed_at"] = json!("today");
         view.update(cx, |v, cx| {
             v.receive(Event::Devices(data), w, cx);

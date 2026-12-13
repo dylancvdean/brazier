@@ -597,9 +597,9 @@ impl Desktop {
                 self.notice =
                     "Certificate re-issued. Create a new invitation for each paired device.".into();
             }
-            Event::Invitation(invite, qr) => {
+            Event::Invitation(invite, qr, endpoint) => {
                 self.connections.copied = false;
-                self.connections.invite = Some((invite, qr));
+                self.connections.invite = Some((invite, qr, endpoint));
             }
             Event::Forgotten(id) => {
                 self.connections.clear_edit(&id, window, cx);

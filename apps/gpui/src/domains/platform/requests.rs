@@ -77,7 +77,7 @@ pub(crate) async fn execute(
             return Ok(None);
         }
         Invite(form) => {
-            let invite = match crate::pairing::invite(api, form).await {
+            let (invite, endpoint) = match crate::pairing::invite(api, form).await {
                 Ok(invite) => invite,
                 Err(error) => {
                     // The listener may already be open even if endpoint verification failed.
@@ -90,7 +90,7 @@ pub(crate) async fn execute(
             };
             let encoded = format!("brazier-pairing:{invite}");
             let qr = crate::pairing::qr(&encoded)?;
-            events.unbounded_send(Event::Invitation(invite, qr))?;
+            events.unbounded_send(Event::Invitation(invite, qr, endpoint))?;
             Page::Devices
         }
         Revoke(kind, id, page) => {

@@ -522,6 +522,12 @@ pub struct Invitation {
     pub user: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvitationEndpoint {
+    LocalListener,
+    External,
+}
+
 fn invitation_address(
     access: &Value,
     route: Route,
@@ -557,7 +563,7 @@ fn shareable(address: &str) -> Result<String> {
     Ok(origin)
 }
 
-pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
+pub async fn invite(api: &Daemon, form: Invitation) -> Result<(Value, InvitationEndpoint)> {
     invite_with_address(api, form, |route| route.local_address().map(Into::into)).await
 }
 
@@ -565,7 +571,7 @@ pub(crate) async fn invite_with_address(
     api: &Daemon,
     form: Invitation,
     local_address: impl FnOnce(Route) -> Result<std::net::IpAddr>,
-) -> Result<Value> {
+) -> Result<(Value, InvitationEndpoint)> {
     ensure!(!form.scopes.is_empty(), "Select at least one permission");
     let mut pin = certificate_pin(&form.pin)?;
     let info = checked(api.request(Method::GET, "/api/v1/daemon/info"))
@@ -573,10 +579,10 @@ pub(crate) async fn invite_with_address(
         .json::<Value>()
         .await?;
     let daemon = &info["daemon"];
-    let origin = if !form.address.is_empty() {
-        shareable(&form.address)?
+    let (origin, endpoint) = if !form.address.is_empty() {
+        (shareable(&form.address)?, InvitationEndpoint::External)
     } else if !api.is_local() {
-        shareable(api.origin())?
+        (shareable(api.origin())?, InvitationEndpoint::External)
     } else {
         let mut access = access_status(api).await?;
         let mut ip = invitation_address(&access, form.route, local_address)?;
@@ -595,7 +601,10 @@ pub(crate) async fn invite_with_address(
             ensure!(pin.is_string(), "Missing host certificate fingerprint");
         }
         let port = u16::try_from(port)?;
-        format!("https://{}", std::net::SocketAddr::new(ip, port))
+        (
+            format!("https://{}", std::net::SocketAddr::new(ip, port)),
+            InvitationEndpoint::LocalListener,
+        )
     };
     // Prove the advertised endpoint reaches this daemon before issuing any code.
     let probe = checked(
@@ -634,7 +643,7 @@ pub(crate) async fn invite_with_address(
         "expiresAt": p["expires_at"], "certificateSha256": pin
     });
     validate(&invite)?;
-    Ok(invite)
+    Ok((invite, endpoint))
 }
 
 pub fn qr(input: &str) -> Result<Arc<gpui_kit::Image>> {

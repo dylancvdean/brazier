@@ -1,7 +1,7 @@
 //! The sidebar sheet and Manage pages use the same connection forms. Keep their
 //! server responses separate from the chat, model or agent panel under the sheet.
 use super::*;
-use pairing::{Connection, Invitation, Profile, Route, remaining};
+use pairing::{Connection, Invitation, InvitationEndpoint, Profile, Route, remaining};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -37,7 +37,7 @@ pub struct Connections {
     host_name: Entity<InputState>,
     new_user: Entity<InputState>,
     devices: Value,
-    pub invite: Option<(Value, Arc<Image>)>,
+    pub invite: Option<(Value, Arc<Image>, InvitationEndpoint)>,
     pub copied: bool,
     pub confirm: Option<String>,
     pub error: Option<String>,
@@ -105,7 +105,7 @@ impl Connections {
     }
 
     pub fn expire(&mut self) {
-        if let Some((invite, _)) = &self.invite
+        if let Some((invite, _, _)) = &self.invite
             && seconds_left(&invite["expiresAt"]) == 0
         {
             self.invite = None;
@@ -113,13 +113,15 @@ impl Connections {
     }
 
     pub fn update_devices(&mut self, data: Value) {
-        let previous = self.devices["access"]["tls_certificate_sha256"].as_str();
-        let current = data["access"]["tls_certificate_sha256"].as_str();
-        if let Some((invite, _)) = &self.invite
-            && ((previous.is_some()
-                && current.is_some()
-                && invite["certificateSha256"].as_str() == previous
-                && previous != current)
+        let access = &data["access"];
+        if let Some((invite, _, endpoint)) = &self.invite
+            && ((*endpoint == InvitationEndpoint::LocalListener
+                && (access["listening"] == false
+                    || access["tls_certificate_sha256"]
+                        .as_str()
+                        .is_some_and(|fingerprint| {
+                            invite["certificateSha256"].as_str() != Some(fingerprint)
+                        })))
                 || !items(&data["invites"])
                     .any(|p| p["id"] == invite["pairingId"] && remaining(p).is_some()))
         {
@@ -532,7 +534,7 @@ impl Desktop {
         let mut body = section_card(cx).when(local, |body| {
             body.children(self.certificate_notice(&data["access"], cx))
         });
-        if let Some((invite, image)) = &c.invite {
+        if let Some((invite, image, _)) = &c.invite {
             let encoded = format!("brazier-pairing:{invite}");
             let seconds = seconds_left(&invite["expiresAt"]);
             if seconds > 0 {
