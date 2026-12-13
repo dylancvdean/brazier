@@ -169,13 +169,6 @@ fn validate_remote_transport(args: &Args) -> anyhow::Result<()> {
         !args.no_auth || args.host.is_loopback(),
         "--no-auth is only permitted on a loopback listener"
     );
-    anyhow::ensure!(
-        !args.desktop
-            || args.host.is_unspecified()
-            || matches!(args.host, IpAddr::V4(ip) if ip == Ipv4Addr::LOCALHOST)
-            || args.host == IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        "--desktop needs a listener reachable at 127.0.0.1 or ::1"
-    );
     Ok(())
 }
 
@@ -388,7 +381,22 @@ async fn serve(
         .context("bind daemon listener")?;
     let address = listener.local_addr()?;
     let address_url = format!("http://{address}");
-    let desktop_address = if address.ip().is_unspecified() {
+    let desktop_listener = if args.desktop
+        && !args.no_auth
+        && !address.ip().is_unspecified()
+        && !address.ip().is_loopback()
+    {
+        Some(
+            tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .context("bind desktop control on loopback")?,
+        )
+    } else {
+        None
+    };
+    let desktop_address = if let Some(listener) = &desktop_listener {
+        format!("http://{}", listener.local_addr()?)
+    } else if address.ip().is_unspecified() {
         let loopback = if address.is_ipv4() {
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         } else {
@@ -403,7 +411,9 @@ async fn serve(
     let certificate = if args.host.is_loopback() {
         None
     } else {
-        Some(brazierd::tls::load_or_create(&data_dir)?)
+        Some(brazierd::tls::LiveCertificate::new(
+            brazierd::tls::load_or_create(&data_dir, address.ip())?,
+        ))
     };
     // Checked on every start, not only when serving HTTPS: the daemon may now
     // sit on loopback behind a proxy that still forwards the old credentials.
@@ -415,13 +425,13 @@ async fn serve(
             "the host certificate was replaced for post-quantum key exchange; paired devices must pair again"
         );
     }
-    let tls_certificate_sha256 = certificate.as_ref().map(|value| value.sha256.clone());
+    let tls_certificate_sha256 = certificate.as_ref().map(|value| value.fingerprint());
     if let Some(sha256) = &tls_certificate_sha256 {
         tracing::info!(%sha256, "serving HTTPS to other devices");
     }
     let listener = brazierd::tls::DaemonListener::new(
         listener,
-        certificate.map(|value| value.acceptor),
+        certificate.clone(),
         args.allow_insecure_remote,
     )?;
     if args.service {
@@ -436,9 +446,7 @@ async fn serve(
     if args.desktop && !args.no_auth {
         // Pairing opens HTTPS for other devices on demand, whichever app
         // launched this daemon, so neither app has to restart it.
-        let primary = tls_certificate_sha256
-            .clone()
-            .map(|sha256| (address.port(), sha256));
+        let primary = certificate.map(|certificate| (address, certificate));
         let controller =
             brazierd::remote_access::install(brazierd::remote_access::RemoteAccess::new(
                 data_dir.clone(),
@@ -486,6 +494,19 @@ async fn serve(
         );
     }
     tracing::info!(%address, data_dir = %data_dir.display(), "brazier daemon ready");
+    let desktop_task = desktop_listener.map(|listener| {
+        let app = app.clone();
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            {
+                tracing::warn!(%error, "desktop control listener stopped");
+            }
+        })
+    });
     let agent_runs = state.agent_runs.clone();
     let automations = state.automations.clone();
     let result = axum::serve(
@@ -502,6 +523,9 @@ async fn serve(
         args.shutdown_on_stdin_close,
     ))
     .await;
+    if let Some(task) = desktop_task {
+        task.abort();
+    }
     state.computer_broker.close_browsers().await;
     result.context("serve daemon")
 }

@@ -316,6 +316,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             get(list_pairing_requests).post(create_pairing_request),
         )
         .route("/api/v1/daemon/local-api", post(set_local_api))
+        .route(
+            "/api/v1/daemon/reissue-certificate",
+            post(reissue_certificate),
+        )
         .route("/api/v1/auth/pairings/{id}", delete(cancel_pairing_request))
         .route(
             "/api/v1/auth/clients",
@@ -946,7 +950,10 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
     }
     if matches!(
         path,
-        "/api/v1/daemon/name" | "/api/v1/daemon/remote-access" | "/api/v1/daemon/local-api"
+        "/api/v1/daemon/name"
+            | "/api/v1/daemon/remote-access"
+            | "/api/v1/daemon/local-api"
+            | "/api/v1/daemon/reissue-certificate"
     ) {
         return Some(AuthRequirement::Scoped(Management));
     }
@@ -1781,6 +1788,39 @@ async fn set_local_api(
     }
     .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ReissueCertificate {
+    confirm_repair: bool,
+}
+
+async fn reissue_certificate(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    client: ClientAddr,
+    headers: HeaderMap,
+    Json(body): Json<ReissueCertificate>,
+) -> ApiResult<Json<crate::remote_access::Status>> {
+    require_local_control(
+        &state,
+        &auth,
+        &headers,
+        is_direct_loopback(&client, &headers),
+    )?;
+    if !body.confirm_repair {
+        return Err(ApiError::bad_request(
+            "Confirm that every paired device must re-pair",
+        ));
+    }
+    let controller = crate::remote_access::controller()
+        .ok_or_else(|| ApiError::conflict("Certificate re-issue requires the desktop daemon"))?;
+    Ok(Json(
+        controller
+            .reissue_certificate()
+            .await
+            .map_err(ApiError::from_anyhow)?,
+    ))
 }
 
 /// Opens or closes the HTTPS listener for other devices without a restart.
@@ -12933,6 +12973,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reissuing_certificate_requires_local_owner_proof_and_confirmation() {
+        let dir = tempdir().unwrap();
+        let app = router(test_state(dir.path()).await);
+        let endpoint = "/api/v1/daemon/reissue-certificate";
+        for peer in [[127, 0, 0, 1], [192, 168, 1, 20]] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(endpoint)
+                        .header("content-type", "application/json")
+                        .extension(ConnectInfo(SocketAddr::from((peer, 42000))))
+                        .body(Body::from(r#"{"confirm_repair":true}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let (status, _) =
+            json_request(&app, "POST", endpoint, json!({"confirm_repair": false})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn only_the_local_desktop_can_open_remote_access() {
         let dir = tempdir().unwrap();
         let app = router(test_state(dir.path()).await);
@@ -12972,11 +13038,17 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let state = test_state(dir.path()).await;
-        let cert = crate::tls::load_or_create(dir.path()).unwrap();
+        let cert =
+            crate::tls::load_or_create(dir.path(), std::net::Ipv4Addr::LOCALHOST.into()).unwrap();
+        let fingerprint = cert.sha256.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let listener =
-            crate::tls::DaemonListener::new(listener, Some(cert.acceptor), false).unwrap();
+        let listener = crate::tls::DaemonListener::new(
+            listener,
+            Some(crate::tls::LiveCertificate::new(cert)),
+            false,
+        )
+        .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let recorded = calls.clone();
         let inference = Router::new().route("/v1/models", get(|| async {
@@ -12992,7 +13064,7 @@ mod tests {
             }
         }));
         let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
-        for (pin, success) in [(cert.sha256, true), ("00".repeat(32), false)] {
+        for (pin, success) in [(fingerprint, true), ("00".repeat(32), false)] {
             let connection = remote::StoredConnection {
                 id: "pinned".into(),
                 label: "Pinned".into(),

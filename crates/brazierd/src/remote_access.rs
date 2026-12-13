@@ -94,13 +94,15 @@ pub struct Status {
     pub port: Option<u16>,
     pub tls_certificate_sha256: Option<String>,
     pub tls_local_addresses: Vec<std::net::IpAddr>,
+    pub tls_advertised_address: Option<std::net::IpAddr>,
+    pub tls_address_mismatch: bool,
     /// The launching app opened the network listener itself; change it there.
     pub managed_by_launcher: bool,
 }
 
 struct Open {
     port: u16,
-    sha256: String,
+    certificate: tls::LiveCertificate,
     task: JoinHandle<()>,
     accept_task: JoinHandle<()>,
 }
@@ -133,7 +135,7 @@ pub struct RemoteAccess {
     data_dir: PathBuf,
     router: axum::Router,
     /// The main listener's port and certificate when it already serves other devices.
-    primary: Option<(u16, String)>,
+    primary: Option<(SocketAddr, tls::LiveCertificate)>,
     discovery: Option<DiscoveryPublisher>,
     open: Mutex<Option<Open>>,
     configuring: Mutex<()>,
@@ -155,7 +157,7 @@ impl RemoteAccess {
     pub fn new(
         data_dir: PathBuf,
         router: axum::Router,
-        primary: Option<(u16, String)>,
+        primary: Option<(SocketAddr, tls::LiveCertificate)>,
         discovery: Option<DiscoveryPublisher>,
     ) -> Self {
         let network_listening = Arc::new(AtomicBool::new(primary.is_some()));
@@ -296,9 +298,10 @@ impl RemoteAccess {
         );
         settings.allow_insecure_remote &= !settings.localhost_only;
         let _guard = self.configuring.lock().await;
-        if let Some((port, _)) = self.primary {
+        if let Some((address, _)) = &self.primary {
             anyhow::bail!(
-                "This listener is managed by the app that started the daemon on port {port}."
+                "This listener is managed by the app that started the daemon on port {}.",
+                address.port()
             );
         }
         let previous = self.server_settings(db).await?;
@@ -351,25 +354,35 @@ impl RemoteAccess {
 
     pub async fn status(&self) -> Status {
         let saved = load(&self.data_dir);
-        if let Some((port, sha256)) = &self.primary {
+        if let Some((address, certificate)) = &self.primary {
+            let (advertised, certified, mismatch) = certificate.address_status(address.ip());
             return Status {
                 enabled: true,
                 listening: true,
-                port: Some(*port),
-                tls_certificate_sha256: Some(sha256.clone()),
-                tls_local_addresses: tls::certified_local_addresses(&self.data_dir, sha256),
+                port: Some(address.port()),
+                tls_certificate_sha256: Some(certificate.fingerprint()),
+                tls_local_addresses: certified,
+                tls_advertised_address: advertised,
+                tls_address_mismatch: mismatch,
                 managed_by_launcher: true,
             };
         }
         let open = self.open.lock().await;
+        let (advertised, certified, mismatch) = open.as_ref().map_or_else(
+            || (None, Vec::new(), false),
+            |open| {
+                open.certificate
+                    .address_status(Ipv4Addr::UNSPECIFIED.into())
+            },
+        );
         Status {
             enabled: saved.enabled,
             listening: open.is_some(),
             port: Some(open.as_ref().map_or(saved.port, |open| open.port)),
-            tls_certificate_sha256: open.as_ref().map(|open| open.sha256.clone()),
-            tls_local_addresses: open.as_ref().map_or_else(Vec::new, |open| {
-                tls::certified_local_addresses(&self.data_dir, &open.sha256)
-            }),
+            tls_certificate_sha256: open.as_ref().map(|open| open.certificate.fingerprint()),
+            tls_local_addresses: certified,
+            tls_advertised_address: advertised,
+            tls_address_mismatch: mismatch,
             managed_by_launcher: false,
         }
     }
@@ -377,6 +390,22 @@ impl RemoteAccess {
     /// The certificate other devices are currently served, if any.
     pub async fn certificate(&self) -> Option<String> {
         self.status().await.tls_certificate_sha256
+    }
+
+    pub async fn reissue_certificate(&self) -> anyhow::Result<Status> {
+        let _guard = self.configuring.lock().await;
+        if let Some((address, certificate)) = &self.primary {
+            certificate.reissue(&self.data_dir, address.ip())?;
+        } else {
+            let open = self.open.lock().await;
+            let open = open
+                .as_ref()
+                .context("Start the network listener before re-issuing its certificate")?;
+            open.certificate
+                .reissue(&self.data_dir, Ipv4Addr::UNSPECIFIED.into())?;
+        }
+        self.republish().await;
+        Ok(self.status().await)
     }
 
     pub async fn enable(&self, port: Option<u16>) -> anyhow::Result<Status> {
@@ -408,10 +437,14 @@ impl RemoteAccess {
                 ))
                 .await
                 .with_context(|| format!("port {port} is unavailable for other devices"))?;
-                let certificate = tls::load_or_create(&self.data_dir)?;
+                let certificate = tls::LiveCertificate::new(tls::load_or_create(
+                    &self.data_dir,
+                    listener.local_addr()?.ip(),
+                )?);
+                let sha256 = certificate.fingerprint();
                 let mut listener = tls::DaemonListener::with_plaintext_policy(
                     listener,
-                    Some(certificate.acceptor),
+                    Some(certificate.clone()),
                     self.allow_remote_plaintext.clone(),
                 )?;
                 let accept_task = listener.take_accept_task();
@@ -429,14 +462,14 @@ impl RemoteAccess {
                 });
                 if let Some(previous) = open.replace(Open {
                     port,
-                    sha256: certificate.sha256.clone(),
+                    certificate,
                     task,
                     accept_task,
                 }) {
                     previous.task.abort();
                     previous.accept_task.abort();
                 }
-                tracing::info!(port, sha256 = %certificate.sha256, "serving HTTPS to other devices for pairing");
+                tracing::info!(port, %sha256, "serving HTTPS to other devices for pairing");
             }
             save(
                 &self.data_dir,
@@ -614,7 +647,12 @@ mod tests {
         let controller = RemoteAccess::new(
             dir.path().to_owned(),
             axum::Router::new(),
-            Some((7614, "ab".repeat(32))),
+            Some((
+                "127.0.0.1:7614".parse().unwrap(),
+                tls::LiveCertificate::new(
+                    tls::load_or_create(dir.path(), Ipv4Addr::LOCALHOST.into()).unwrap(),
+                ),
+            )),
             None,
         );
         let status = controller.disable().await.unwrap();

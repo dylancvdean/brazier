@@ -31,7 +31,9 @@ impl ServerCertVerifier for Leaf {
         _: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         if Sha256::digest(leaf).as_slice() != self.0 {
-            return Err(rustls::Error::General("Brazier certificate changed".into()));
+            return Err(rustls::Error::General(
+                "The saved Brazier certificate no longer matches. Verify the change with the host owner, then ask for a new invitation and re-pair in Connections → Pair.".into(),
+            ));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -553,7 +555,6 @@ pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
     } else if !api.is_local() {
         shareable(api.origin())?
     } else {
-        let ip = form.route.local_address()?;
         let mut access = access_status(api).await?;
         if access["listening"] != true {
             api.access(true).await?;
@@ -568,7 +569,18 @@ pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
             pin = access["tls_certificate_sha256"].clone();
             ensure!(pin.is_string(), "Missing host certificate fingerprint");
         }
-        format!("https://{ip}:{port}")
+        let ip = if access["managed_by_launcher"] == true || form.route == Route::Automatic {
+            access["tls_advertised_address"]
+                .as_str()
+                .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+        } else {
+            None
+        };
+        let ip = ip
+            .map(Ok)
+            .unwrap_or_else(|| form.route.local_address().map(Into::into))?;
+        let port = u16::try_from(port)?;
+        format!("https://{}", std::net::SocketAddr::new(ip, port))
     };
     // Prove the advertised endpoint reaches this daemon before issuing any code.
     let probe = checked(

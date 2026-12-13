@@ -114,8 +114,10 @@ impl Connections {
 
     pub fn update_devices(&mut self, data: Value) {
         if let Some((invite, _)) = &self.invite
-            && !items(&data["invites"])
-                .any(|p| p["id"] == invite["pairingId"] && remaining(p).is_some())
+            && ((!invite["certificateSha256"].is_null()
+                && invite["certificateSha256"] != data["access"]["tls_certificate_sha256"])
+                || !items(&data["invites"])
+                    .any(|p| p["id"] == invite["pairingId"] && remaining(p).is_some()))
         {
             self.invite = None;
         }
@@ -515,7 +517,9 @@ impl Desktop {
         let data = &c.devices;
         let local = self.host == "This computer";
         let listening = data["access"]["listening"] == true;
-        let mut body = section_card(cx);
+        let mut body = section_card(cx).when(local, |body| {
+            body.children(self.certificate_notice(&data["access"], Page::Devices, cx))
+        });
         if let Some((invite, image)) = &c.invite {
             let encoded = format!("brazier-pairing:{invite}");
             let seconds = seconds_left(&invite["expiresAt"]);
@@ -744,6 +748,65 @@ impl Desktop {
             )
             .disabled(self.busy),
         )
+    }
+
+    pub(crate) fn certificate_notice(
+        &self,
+        access: &Value,
+        page: Page,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let address = access["tls_advertised_address"].as_str()?;
+        if access["tls_address_mismatch"] != true {
+            return None;
+        }
+        let confirming = self.connections.confirm.as_deref() == Some("reissue-certificate");
+        let mut body = column().gap_2().child(notice(
+            &format!("The HTTPS certificate does not cover {address}. Clients that verify the host name or IP address will fail to connect."),
+            cx,
+        ));
+        if confirming {
+            body = body
+                .child("Every paired device must re-pair with a new invitation. Continue?")
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            control("cancel-reissue-certificate", "Cancel", false, cx).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.connections.confirm = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            control(
+                                "confirm-reissue-certificate",
+                                "Re-issue and require re-pairing",
+                                true,
+                                cx,
+                            )
+                            .disabled(self.busy)
+                            .on_click(cx.listener(
+                                move |v, _, _, cx| {
+                                    v.connections.confirm = None;
+                                    v.start(Job::Work(Command::ReissueCertificate(page.clone())));
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                );
+        } else {
+            body = body.child(
+                control("reissue-certificate", "Re-issue certificate…", false, cx)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.connections.confirm = Some("reissue-certificate".into());
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(body)
     }
 
     pub fn device_list(&self, data: &Value, page: Page, cx: &Context<Self>) -> Div {

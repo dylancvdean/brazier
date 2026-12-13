@@ -121,6 +121,7 @@ pub enum Action {
     Claim(Value, bool),
     Reconnect(String),
     Access(bool),
+    ReissueCertificate(Page),
     Invite(crate::pairing::Invitation),
     Revoke(&'static str, String, Page),
     Forget(String),

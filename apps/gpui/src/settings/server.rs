@@ -91,7 +91,9 @@ impl Desktop {
         });
         let keys_missing = enabled && require_key && !has_keys;
         let paired = access["paired_remote_access"] == true;
-        let lan = self.panel["lan_address"].as_str();
+        let lan = access["tls_advertised_address"]
+            .as_str()
+            .or(self.panel["lan_address"].as_str());
         let certified = entries(&access["tls_local_addresses"]);
         let base = if !enabled {
             Some("Private to Brazier desktop".into())
@@ -148,6 +150,7 @@ impl Desktop {
                     "The current certificate does not cover this network address. Use a trusted HTTPS proxy for clients that require hostname verification."
                 }, cx))
             })
+            .children(self.certificate_notice(access, Page::Preferences(Server), cx))
             .when(enabled && !localhost && base.is_some(), |card| card.child(caption(
                 "Clients must explicitly trust Brazier’s self-signed certificate to use this HTTPS URL.", cx,
             )))

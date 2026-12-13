@@ -499,6 +499,32 @@ async fn openai_server_requires_keys_when_listening_on_the_network(cx: &mut Test
 }
 
 #[gpui_kit::test]
+async fn certificate_mismatch_requires_explicit_confirmation(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let data = json!({"server_port":7614,"enabled":true,"localhost_only":false,
+            "access":{"openai_server":{},"listening":true,"tls_advertised_address":"192.168.1.7",
+            "tls_address_mismatch":true}});
+        open_settings(view, Section::Server, data.clone(), w, cx);
+        w.click("reissue-certificate", cx);
+        assert!(requests.try_recv().is_err());
+        w.click("cancel-reissue-certificate", cx);
+        w.click("reissue-certificate", cx);
+        w.click("confirm-reissue-certificate", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::ReissueCertificate(Page::Preferences(
+                Section::Server
+            ))))
+        ));
+        let mut data = data;
+        data["access"]["tls_address_mismatch"] = json!(false);
+        open_settings(view, Section::Server, data, w, cx);
+        assert!(w.try_find("reissue-certificate").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn openai_server_navigation_protects_unsaved_switches(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         open_settings(

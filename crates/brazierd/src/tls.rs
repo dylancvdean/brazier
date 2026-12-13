@@ -15,7 +15,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, RwLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -44,10 +44,60 @@ const MAX_PENDING_HANDSHAKES: usize = 256;
 pub struct DaemonCertificate {
     pub sha256: String,
     pub acceptor: TlsAcceptor,
+    der: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct LiveCertificate(Arc<RwLock<DaemonCertificate>>);
+
+impl LiveCertificate {
+    pub fn new(certificate: DaemonCertificate) -> Self {
+        Self(Arc::new(RwLock::new(certificate)))
+    }
+
+    pub fn fingerprint(&self) -> String {
+        self.0.read().unwrap().sha256.clone()
+    }
+
+    pub(crate) fn address_status(&self, bound: IpAddr) -> (Option<IpAddr>, Vec<IpAddr>, bool) {
+        let address = advertised(bound);
+        let certificate = self.0.read().unwrap();
+        let mismatch = address.is_some_and(|ip| !covers(&certificate.der, ip));
+        let certified = if bound.is_unspecified() {
+            active_interfaces()
+                .map(|interface| interface.ip())
+                .filter(|ip| covers(&certificate.der, *ip))
+                .collect()
+        } else if !mismatch {
+            vec![bound]
+        } else {
+            Vec::new()
+        };
+        (address, certified, mismatch)
+    }
+
+    pub(crate) fn reissue(&self, data_dir: &Path, bound: IpAddr) -> anyhow::Result<()> {
+        let address =
+            advertised(bound).context("No network address is available for the certificate")?;
+        let directory = data_dir.join("tls");
+        let (_, key) = read_identity(&directory)?;
+        let key_pair = rcgen::KeyPair::try_from(key.as_slice())?;
+        let der = sign(Some(address), &key_pair)?;
+        let certificate = build_certificate(der.clone(), key.clone())?;
+        let key_path = directory.join(KEY_FILE);
+        if !key_path.exists() {
+            crate::service::write_new_private(&key_path, &key)?;
+        }
+        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+        std::io::Write::write_all(&mut file, &der)?;
+        file.persist(directory.join(CERTIFICATE_FILE))?;
+        *self.0.write().unwrap() = certificate;
+        Ok(())
+    }
 }
 
 /// Load the data directory's certificate, creating it on first use.
-pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
+pub fn load_or_create(data_dir: &Path, bound: IpAddr) -> anyhow::Result<DaemonCertificate> {
     let directory = data_dir.join("tls");
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("create {}", directory.display()))?;
@@ -58,15 +108,17 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
         _ => {
             let _ = std::fs::remove_file(&certificate_path);
             let _ = std::fs::remove_file(&key_path);
-            let (certificate, key) = generate(advertised_address(
-                active_interfaces().map(|interface| (interface.ip(), interface.name)),
-            ))?;
+            let (certificate, key) = generate(advertised(bound))?;
             crate::service::write_new_private(&key_path, &key)?;
             std::fs::write(&certificate_path, &certificate)
                 .with_context(|| format!("write {}", certificate_path.display()))?;
             (certificate, key)
         }
     };
+    build_certificate(certificate, key)
+}
+
+fn build_certificate(certificate: Vec<u8>, key: Vec<u8>) -> anyhow::Result<DaemonCertificate> {
     let sha256 = hex::encode(Sha256::digest(&certificate));
     let provider = Arc::new(rustls::crypto::CryptoProvider {
         kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
@@ -77,13 +129,14 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
         .context("configure TLS protocol versions")?
         .with_no_client_auth()
         .with_single_cert(
-            vec![CertificateDer::from(certificate)],
+            vec![CertificateDer::from(certificate.clone())],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
         )
         .context("load daemon TLS certificate")?;
     Ok(DaemonCertificate {
         sha256,
         acceptor: TlsAcceptor::from(Arc::new(config)),
+        der: certificate,
     })
 }
 
@@ -160,44 +213,44 @@ fn advertised_address(mut interfaces: impl Iterator<Item = (IpAddr, String)>) ->
     })
 }
 
-pub(crate) fn certified_local_addresses(data_dir: &Path, fingerprint: &str) -> Vec<IpAddr> {
-    let tls = data_dir.join("tls");
-    let Ok(der) = std::fs::read(tls.join(CERTIFICATE_FILE))
-        .or_else(|_| std::fs::read(tls.join(PREVIOUS_CERTIFICATE_FILE)))
-    else {
-        return Vec::new();
-    };
-    if hex::encode(Sha256::digest(&der)) != fingerprint {
-        return Vec::new();
+fn advertised(bound: IpAddr) -> Option<IpAddr> {
+    if bound.is_unspecified() {
+        advertised_address(active_interfaces().map(|interface| (interface.ip(), interface.name)))
+            .map(Into::into)
+    } else {
+        Some(bound)
     }
-    let der = CertificateDer::from(der);
-    let Ok(cert) = rustls::server::ParsedCertificate::try_from(&der) else {
-        return Vec::new();
-    };
-    active_interfaces()
-        .map(|interface| interface.ip())
-        .filter(|ip| rustls::client::verify_server_name(&cert, &(*ip).into()).is_ok())
-        .collect()
 }
 
-fn generate(address: Option<Ipv4Addr>) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+fn covers(der: &[u8], ip: IpAddr) -> bool {
+    let der = CertificateDer::from(der);
+    rustls::server::ParsedCertificate::try_from(&der)
+        .is_ok_and(|cert| rustls::client::verify_server_name(&cert, &ip.into()).is_ok())
+}
+
+fn generate(address: Option<IpAddr>) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     let key = rcgen::KeyPair::generate().context("generate daemon TLS key")?;
+    Ok((sign(address, &key)?, key.serialize_der()))
+}
+
+fn sign(address: Option<IpAddr>, key: &rcgen::KeyPair) -> anyhow::Result<Vec<u8>> {
     let mut params = rcgen::CertificateParams::new(vec!["brazier.local".to_owned()])
         .context("build daemon TLS certificate")?;
     if let Some(ip) = address {
-        params
-            .subject_alt_names
-            .push(rcgen::SanType::IpAddress(ip.into()));
+        params.subject_alt_names.push(rcgen::SanType::IpAddress(ip));
     }
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "Brazier daemon");
     params.not_before = rcgen::date_time_ymd(2024, 1, 1);
     params.not_after = rcgen::date_time_ymd(2124, 1, 1);
+    params.serial_number = Some(rcgen::SerialNumber::from_slice(
+        uuid::Uuid::new_v4().as_bytes(),
+    ));
     let certificate = params
-        .self_signed(&key)
+        .self_signed(key)
         .context("sign daemon TLS certificate")?;
-    Ok((certificate.der().to_vec(), key.serialize_der()))
+    Ok(certificate.der().to_vec())
 }
 
 pub enum DaemonStream {
@@ -331,19 +384,19 @@ impl DaemonListener {
     /// unless `allow_remote_plaintext` is set.
     pub fn new(
         listener: TcpListener,
-        acceptor: Option<TlsAcceptor>,
+        certificate: Option<LiveCertificate>,
         allow_remote_plaintext: bool,
     ) -> io::Result<Self> {
         Self::with_plaintext_policy(
             listener,
-            acceptor,
+            certificate,
             PlaintextPolicy::new(allow_remote_plaintext),
         )
     }
 
     pub(crate) fn with_plaintext_policy(
         listener: TcpListener,
-        acceptor: Option<TlsAcceptor>,
+        certificate: Option<LiveCertificate>,
         allow_remote_plaintext: PlaintextPolicy,
     ) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
@@ -359,7 +412,7 @@ impl DaemonListener {
                         continue;
                     }
                 };
-                let Some(acceptor) = acceptor.clone() else {
+                let Some(certificate) = certificate.clone() else {
                     if sender
                         .send((DaemonStream::Plain(stream), peer))
                         .await
@@ -385,7 +438,7 @@ impl DaemonListener {
                 let allow_remote_plaintext = allow_remote_plaintext.clone();
                 tokio::spawn(async move {
                     let classified =
-                        classify(stream, acceptor, &allow_remote_plaintext, loopback).await;
+                        classify(stream, certificate, &allow_remote_plaintext, loopback).await;
                     drop(permit);
                     if let Some(stream) = classified {
                         let _ = sender.send((stream, peer)).await;
@@ -409,7 +462,7 @@ impl DaemonListener {
 
 async fn classify(
     stream: TcpStream,
-    acceptor: TlsAcceptor,
+    certificate: LiveCertificate,
     allow_remote_plaintext: &PlaintextPolicy,
     loopback: bool,
 ) -> Option<DaemonStream> {
@@ -419,6 +472,7 @@ async fn classify(
         return None;
     }
     if first[0] == TLS_HANDSHAKE_RECORD {
+        let acceptor = certificate.0.read().unwrap().acceptor.clone();
         return match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
             Ok(Ok(stream)) => Some(DaemonStream::Tls(Box::new(stream))),
             Ok(Err(error)) => {
@@ -465,6 +519,30 @@ impl axum::serve::Listener for DaemonListener {
 mod tests {
     use super::*;
 
+    fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
+        super::load_or_create(data_dir, Ipv4Addr::LOCALHOST.into())
+    }
+
+    #[test]
+    fn binding_a_different_address_requires_explicit_reissue() {
+        let directory = tempfile::tempdir().unwrap();
+        let ethernet = "192.168.1.5".parse().unwrap();
+        let wifi = "192.168.2.7".parse().unwrap();
+        let original = super::load_or_create(directory.path(), ethernet).unwrap();
+        assert!(covers(&original.der, ethernet));
+        assert!(!covers(&original.der, wifi));
+        let fingerprint = original.sha256;
+        let live = LiveCertificate::new(super::load_or_create(directory.path(), wifi).unwrap());
+        assert_eq!(live.fingerprint(), fingerprint);
+        assert_eq!(live.address_status(wifi), (Some(wifi), Vec::new(), true));
+        live.reissue(directory.path(), wifi).unwrap();
+        assert_ne!(live.fingerprint(), fingerprint);
+        assert_eq!(live.address_status(wifi), (Some(wifi), vec![wifi], false));
+        let persisted = super::load_or_create(directory.path(), wifi).unwrap();
+        assert_eq!(live.fingerprint(), persisted.sha256);
+        assert!(!covers(&persisted.der, ethernet));
+    }
+
     #[test]
     fn certificate_is_created_once_and_reused() {
         let directory = tempfile::tempdir().unwrap();
@@ -484,7 +562,7 @@ mod tests {
     fn certificate_covers_only_the_configured_ip_addresses_and_brazier_hostname() {
         let ip: Ipv4Addr = "192.168.1.5".parse().unwrap();
         let other: IpAddr = "192.168.1.7".parse().unwrap();
-        let (der, _) = generate(Some(ip)).unwrap();
+        let (der, _) = generate(Some(ip.into())).unwrap();
         let der = CertificateDer::from(der);
         let cert = rustls::server::ParsedCertificate::try_from(&der).unwrap();
         assert!(rustls::client::verify_server_name(&cert, &ip.into()).is_ok());
@@ -500,7 +578,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let tls = directory.path().join("tls");
             std::fs::create_dir(&tls).unwrap();
-            let (der, key) = generate(ip).unwrap();
+            let (der, key) = generate(ip.map(Into::into)).unwrap();
             let original = hex::encode(Sha256::digest(&der));
             std::fs::write(tls.join(PREVIOUS_CERTIFICATE_FILE), der).unwrap();
             std::fs::write(tls.join(PREVIOUS_KEY_FILE), key).unwrap();
