@@ -1520,14 +1520,7 @@ async fn revoke_api_client(
             "client does not exist or is already revoked",
         ));
     }
-    state.client_requests.cancel(&id);
-    let voice = state.runtime.voice_state().await;
-    if let Some(session) = voice.sessions.active_session().await
-        && session.owner_client_id() == id
-        && let Err(error) = voice.sessions.end_session(&session.id).await
-    {
-        tracing::warn!(%error, "could not stop revoked client's voice session");
-    }
+    crate::disconnect_revoked_clients(&state.client_requests, &state.runtime, &[id]).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1851,7 +1844,7 @@ async fn repair_devices(
     let controller = crate::remote_access::controller()
         .ok_or_else(|| ApiError::conflict("re-pairing requires the desktop daemon"))?;
     controller
-        .repair(&state.db, &state.client_requests)
+        .repair(&state.db, &state.client_requests, &state.runtime)
         .await
         .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     Ok(StatusCode::NO_CONTENT)

@@ -551,6 +551,7 @@ impl RemoteAccess {
         &self,
         db: &Database,
         requests: &crate::active_requests::ClientRequests,
+        runtime: &crate::engine::Runtime,
     ) -> anyhow::Result<()> {
         let _guard = self.configuring.lock().await;
         anyhow::ensure!(
@@ -566,9 +567,7 @@ impl RemoteAccess {
         self.disable().await?;
         let reset = db.reset_pairing().await;
         if let Ok(ids) = &reset {
-            for id in ids {
-                requests.cancel(id);
-            }
+            crate::disconnect_revoked_clients(requests, runtime, ids).await;
         }
         let restored = self.apply_server(db, settings).await;
         reset?;
@@ -728,8 +727,9 @@ mod tests {
         let controller = RemoteAccess::new(dir.path().to_owned(), axum::Router::new(), None, None);
         assert!(controller.status().await.can_repair);
         let requests = crate::active_requests::ClientRequests::default();
+        let runtime = crate::engine::Runtime::new(dir.path().to_owned(), reqwest::Client::new());
         let mut permit = requests.register(&device.client.id);
-        controller.repair(&db, &requests).await.unwrap();
+        controller.repair(&db, &requests, &runtime).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(1), permit.cancelled())
             .await
             .unwrap();
@@ -780,8 +780,9 @@ mod tests {
         let before = controller.enable(Some(port)).await.unwrap();
         std::fs::create_dir(dir.path().join("tls/daemon-identity-v4.json")).unwrap();
         let requests = crate::active_requests::ClientRequests::default();
+        let runtime = crate::engine::Runtime::new(dir.path().to_owned(), reqwest::Client::new());
 
-        assert!(controller.repair(&db, &requests).await.is_err());
+        assert!(controller.repair(&db, &requests, &runtime).await.is_err());
         let after = controller.status().await;
         assert!(after.enabled && after.listening);
         assert_eq!(before.tls_certificate_sha256, after.tls_certificate_sha256);
@@ -796,5 +797,69 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repair_stops_a_paired_devices_voice_session_but_keeps_an_app_keys() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::client_auth::ClientScope;
+        use brazier_runtime::voice::VoiceSessionRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).await.unwrap();
+        let invite = db
+            .create_pairing_request("Tablet", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let device = db
+            .claim_pairing_request(&invite.request.id, &invite.code)
+            .await
+            .unwrap();
+        let app = db.create_app_key("App").await.unwrap();
+        tls::load_or_create(dir.path()).unwrap();
+        let controller = RemoteAccess::new(dir.path().to_owned(), axum::Router::new(), None, None);
+        let requests = crate::active_requests::ClientRequests::default();
+        let runtime = crate::engine::Runtime::new(dir.path().to_owned(), reqwest::Client::new());
+        let interpreter = dir.path().join("fake-python");
+        std::fs::write(
+            &interpreter,
+            r#"#!/bin/sh
+if [ "$1" = "-c" ]; then
+    exit 0
+fi
+while [ "$1" != "--port" ]; do shift; done
+exec python3 -m http.server --bind 127.0.0.1 "$2"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&interpreter, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        for (owner_client_id, should_survive) in [(device.client.id, false), (app.client.id, true)]
+        {
+            {
+                let voice = runtime.voice_state().await;
+                voice
+                    .sessions
+                    .create_session(VoiceSessionRequest {
+                        owner_client_id,
+                        python: &interpreter,
+                        model_path: None,
+                        persona_text: "Test".into(),
+                        voice_prompt: None,
+                        hf_token: None,
+                        profile: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            controller.repair(&db, &requests, &runtime).await.unwrap();
+            let voice = runtime.voice_state().await;
+            assert_eq!(
+                voice.sessions.active_session().await.is_some(),
+                should_survive
+            );
+        }
     }
 }
