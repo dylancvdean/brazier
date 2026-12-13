@@ -1,5 +1,7 @@
 use super::*;
 
+const NO_KEY_WARNING: &str = "Anyone who can reach this server can call Brazier, including agent and management APIs. Keep this off only on an isolated, trusted network.";
+
 fn copy(id: &'static str, label: &'static str, value: String, cx: &Context<Desktop>) -> Button {
     control(id, label, false, cx).on_click(cx.listener(move |v, _, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
@@ -28,129 +30,144 @@ impl Desktop {
         let access = &self.panel["access"];
         let fields = schema::fields(Server);
         let input = |key: &str| self.settings.inputs[key].read(cx).value().trim().to_owned();
-        let port = |key: &str| input(key).parse::<u16>().ok().filter(|p| *p > 0);
-        let local = port("local_port");
-        let current = access["local_api_port"].as_u64();
-        let mut local_section = section_card(cx)
-            .child(heading("Apps on this computer"))
-            .child(caption("Use the loopback address for apps on this computer. An API key is always required.", cx));
-        if access.get("local_api_port").is_none() {
-            local_section = local_section
-                .child("Restart with the latest desktop daemon to configure a fixed local port.");
+        let port = input("server_port")
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0);
+        let draft = &self.settings.draft;
+        let enabled = draft["enabled"] == true;
+        let localhost = draft["localhost_only"] != false;
+        let require_key = !localhost || draft["require_api_key"] != false;
+        let managed = access["managed_by_launcher"] == true;
+        let editable = access["openai_server"].is_object() && !managed;
+        let has_keys = self.panel["clients"].as_array().is_some_and(|clients| {
+            clients.iter().any(|client| {
+                client["revoked_at"].is_null()
+                    && client["scopes"]
+                        .as_array()
+                        .is_some_and(|scopes| scopes.iter().any(|scope| scope == "inference"))
+            })
+        });
+        let keys_missing = enabled && require_key && !has_keys;
+        let paired = access["paired_remote_access"] == true;
+        let base = if !enabled {
+            Some("Private to Brazier desktop".into())
         } else {
-            if let Some(n) = current {
-                let url = format!("http://127.0.0.1:{n}/v1");
-                local_section = local_section.child(
-                    row()
-                        .gap_2()
-                        .child(url.clone())
-                        .child(copy("copy-url", "Copy URL", url, cx)),
-                );
-            }
-            local_section = local_section
-                .child(self.settings_fields(&fields[..1], cx))
-                .child(
-                    row()
-                        .gap_2()
-                        .child(
-                            action(
-                                "open-local",
-                                if current.is_some() {
-                                    "Change Port"
-                                } else {
-                                    "Start Local Server"
-                                },
-                                Change::LocalPort(local),
-                                cx,
-                            )
-                            .disabled(
-                                self.busy || local.is_none() || local.map(u64::from) == current,
-                            ),
-                        )
-                        .when(current.is_some(), |bar| {
-                            bar.child(
-                                action(
-                                    "stop-local",
-                                    "Stop Local Server",
-                                    Change::LocalPort(None),
-                                    cx,
-                                )
-                                .disabled(self.busy),
-                            )
-                        }),
-                );
-        }
-        let mut network_section = section_card(cx).child(heading("Other devices"))
-            .child(caption("Use the HTTPS address and an API key from a trusted device. This is the same listener used for pairing.", cx));
-        if access["listening"] == true {
-            network_section = network_section.child(format!(
-                "HTTPS on port {} · OpenAI API at /v1",
-                access["port"]
-            ));
-            let fingerprint = text(&access["tls_certificate_sha256"]);
-            if !fingerprint.is_empty() {
-                network_section = network_section.child(copy(
-                    "copy-cert",
-                    "Copy Certificate Fingerprint",
-                    fingerprint,
-                    cx,
-                ));
-            }
-            if access["managed_by_launcher"] == true {
-                network_section = network_section.child(caption(
-                    "Network access is controlled by the app that started this host.",
-                    cx,
-                ));
-            } else {
-                network_section = network_section.child(self.confirm_action(
-                    "stop-network".into(),
-                    "Disable network access",
-                    Change::NetworkPort(false, 0),
-                    cx,
-                ));
-            }
-        } else {
-            let network = port("network_port");
-            let enable = action(
-                "network",
-                "Enable HTTPS Access",
-                Change::NetworkPort(true, network.unwrap_or_default()),
+            port.map(|port| {
+                if localhost {
+                    format!("http://127.0.0.1:{port}/v1")
+                } else {
+                    format!("https://<this-machine>:{port}/v1")
+                }
+            })
+        };
+        let switch = |key, label, checked, disabled| {
+            Switch::new(key)
+                .label(label)
+                .checked(checked)
+                .disabled(self.busy || !editable || disabled)
+                .on_change(cx.listener(move |v, on: &bool, _, cx| {
+                    v.settings.draft[key] = json!(*on);
+                    if key == "localhost_only" && !*on {
+                        v.settings.draft["require_api_key"] = json!(true);
+                    }
+                    if key == "localhost_only" {
+                        v.settings.draft["allow_insecure_remote"] = json!(false);
+                    }
+                    cx.notify()
+                }))
+        };
+        let network = section_card(cx)
+            .child(heading("Network access"))
+            .child(caption("Serve local models to any app that speaks the OpenAI API.", cx))
+            .child(switch("enabled", "Enable network server", enabled, false))
+            .child(caption("Serves the OpenAI-compatible API on the port below.", cx))
+            .child(switch("localhost_only", "Listen on localhost only", localhost, !enabled))
+            .child(caption("Only this machine can connect. Off listens on every network interface.", cx))
+            .when(enabled && !localhost, |card| card
+                .child(switch("allow_insecure_remote", "Also allow plaintext HTTP from other devices",
+                    draft["allow_insecure_remote"] == true, false))
+                .child(caption("Only for clients that cannot use HTTPS. API keys are sent unencrypted.", cx)
+                    .text_color(cx.theme().danger)))
+            .when(paired && (!enabled || localhost), |card| card.child(caption(
+                format!("Paired devices keep this computer reachable from your network over HTTPS on port {}. After you revoke the last one in Connections, Brazier returns to local-only at next launch.", access["port"]),
                 cx,
-            );
-            network_section=network_section.child(caption(
-                    "Opening HTTPS lets other devices reach this host on all network interfaces. Clients need a key and the host certificate.",cx))
-                .child(self.settings_fields(&fields[1..2],cx))
-                .child(enable.disabled(self.busy||network.is_none()));
-        }
-        let mut keys = section_card(cx).child(heading("API keys")).child(caption(
-            concat!(
-                "Use a separate key for each trusted app. A key grants inference access, ",
-                "including your conversations and memories on this host."
-            ),
-            cx,
-        ));
+            )))
+            .when(!editable, |card| card.child(caption(
+                if managed {
+                    "Network access is controlled by the app that started this host."
+                } else {
+                    "Restart with the latest desktop daemon to configure this server."
+                },
+                cx,
+            )))
+            .when(enabled && editable, |card| card.child(self.settings_fields(&fields[..1], cx)))
+            .when_some(base, |card, url| card.child(row().gap_2().flex_wrap().child(url.clone())
+                .when(enabled, |bar| bar.child(copy("copy-url", "Copy URL", url, cx)))))
+            .when(access["listening"] == true, |card| card.child(copy(
+                "copy-cert",
+                "Copy Certificate Fingerprint",
+                text(&access["tls_certificate_sha256"]),
+                cx,
+            )));
+
+        let mut auth =
+            section_card(cx)
+                .child(heading("Authentication"))
+                .child(switch(
+                    "require_api_key",
+                    "Require API key",
+                    require_key,
+                    !enabled || !localhost,
+                ))
+                .child(caption(
+                    "Keys are shown in full only once, when created.",
+                    cx,
+                ))
+                .when(enabled && !require_key, |card| {
+                    card.child(caption(NO_KEY_WARNING, cx).text_color(cx.theme().danger))
+                })
+                .when(enabled && !require_key && paired, |card| {
+                    card.child(caption(
+                "Authentication stays on while paired devices keep the network listener open.",
+                cx,
+            ))
+                })
+                .when(keys_missing, |card| {
+                    card.child(caption(
+                "Add at least one API key before enabling the server with authentication.",
+                cx,
+            ).text_color(cx.theme().danger))
+                });
         if let Some(key) = &self.settings.issued_key {
-            keys = keys
+            auth = auth
                 .child(
                     "Copy this key now. You can revoke it later, but it cannot be displayed again.",
                 )
                 .child(copy("copy-key", "Copy New API Key", key.clone(), cx));
-        } else {
+        } else if enabled && require_key {
             let name = input("client_name");
-            keys = keys.child(self.settings_fields(&fields[2..], cx)).child(
+            auth = auth.child(self.settings_fields(&fields[1..], cx)).child(
                 task(
                     "new-key",
-                    "Create API Key",
+                    "Generate key",
                     Command::IssueKey(name.clone()),
                     cx,
                 )
                 .disabled(self.busy || name.is_empty()),
             );
         }
-        body.child(local_section)
-            .child(network_section)
-            .child(keys)
-            .child(self.device_list(&self.panel, Page::Preferences(Server), cx))
+        body.child(network)
+            .child(auth)
+            .child(action(
+                "save-server",
+                "Save server settings",
+                Change::OpenAiServer(json!({"enabled":enabled,"localhost_only":localhost,
+                    "require_api_key":require_key,"port":port,
+                    "allow_insecure_remote":enabled && !localhost && draft["allow_insecure_remote"] == true})),
+                cx,
+            ).disabled(self.busy || !editable || port.is_none() || keys_missing))
+            .when(require_key, |body| body.child(self.device_list(&self.panel, Page::Preferences(Server), cx)))
             .child(task(
                 "jit-settings",
                 "Model loading settings…",

@@ -28,8 +28,10 @@ pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
         let access = crate::pairing::access_status(api).await?;
         let clients = api.list("/api/v1/auth/clients").await?;
         return Ok(
-            json!({"local_port":access["local_api_port"].as_u64().unwrap_or(7615),
-            "network_port":access["port"].as_u64().unwrap_or(7614),"access":access,"clients":clients}),
+            json!({"server_port":access["openai_server"]["port"].as_u64().unwrap_or(7614),
+            "enabled":access["openai_server"]["enabled"],"localhost_only":access["openai_server"]["localhost_only"],
+            "require_api_key":access["openai_server"]["require_api_key"],
+            "allow_insecure_remote":access["openai_server"]["allow_insecure_remote"],"access":access,"clients":clients}),
         );
     }
     let mut data = get(api, section.path()).await?;
@@ -68,8 +70,7 @@ pub enum Change {
     Probe(Section, String),
     Automation(Method, String, Value),
     DreamSettings(Value),
-    LocalPort(Option<u16>),
-    NetworkPort(bool, u16),
+    OpenAiServer(Value),
 }
 
 fn merge(mut current: Value, original: &Value, patch: &Value) -> Result<Value> {
@@ -152,10 +153,6 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
             };
             return Ok((section, result));
         }
-        NetworkPort(enabled, port) => {
-            api.set_network_port(enabled, port).await?;
-            Server
-        }
         DreamSettings(patch) => {
             checked(
                 api.request(Method::PUT, "/api/v1/memories/settings")
@@ -164,10 +161,10 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
             .await?;
             Automations
         }
-        LocalPort(port) => {
+        OpenAiServer(settings) => {
             checked(
                 api.local_request("/api/v1/daemon/local-api")?
-                    .json(&json!({"port":port})),
+                    .json(&settings),
             )
             .await?;
             Server
@@ -349,7 +346,12 @@ mod daemon_tests {
             .port();
         let client = reqwest::Client::builder().no_proxy().build()?;
         let url = format!("http://127.0.0.1:{port}/v1/models");
-        save(&api, Change::LocalPort(Some(port))).await?;
+        let configure = |enabled, localhost_only, require_api_key, port| {
+            Change::OpenAiServer(json!({"enabled":enabled,"localhost_only":localhost_only,
+                "require_api_key":require_api_key,"port":port}))
+        };
+        assert_eq!(load(&api, Server).await?["enabled"], false);
+        save(&api, configure(true, true, true, port)).await?;
         assert!(!client.get(&url).send().await?.status().is_success());
         let (device, key) = issue_key(&api, "Test client").await?;
         let management = client
@@ -366,13 +368,48 @@ mod daemon_tests {
         assert_eq!(access["local_api_port"], port);
         let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
         assert!(
-            save(&api, Change::LocalPort(Some(occupied.local_addr()?.port())))
+            save(
+                &api,
+                configure(true, true, true, occupied.local_addr()?.port())
+            )
+            .await
+            .is_err()
+        );
+        assert!(request().send().await?.status().is_success());
+        assert!(
+            save(&api, configure(true, false, false, port))
                 .await
                 .is_err()
         );
-        assert!(request().send().await?.status().is_success());
+        assert!(!client.get(&url).send().await?.status().is_success());
+        save(&api, configure(true, true, false, port)).await?;
+        let settings = load(&api, Server).await?;
+        assert_eq!(settings["require_api_key"], false);
+        assert_eq!(settings["localhost_only"], true);
+        assert!(client.get(&url).send().await?.status().is_success());
+        assert_eq!(
+            client
+                .get(&url)
+                .header("X-Forwarded-For", "192.0.2.1")
+                .send()
+                .await?
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert!(
+            client
+                .get(format!("http://127.0.0.1:{port}/api/v1/daemon/info"))
+                .send()
+                .await?
+                .status()
+                .is_success()
+        );
         drop(api);
         let api = Daemon::connect(dir.path(), &bin).await?;
+        assert_eq!(load(&api, Server).await?["require_api_key"], false);
+        assert!(client.get(&url).send().await?.status().is_success());
+        save(&api, configure(true, true, true, port)).await?;
+        assert!(!client.get(&url).send().await?.status().is_success());
         assert!(request().send().await?.status().is_success());
         checked(api.request(
             Method::DELETE,
@@ -380,7 +417,7 @@ mod daemon_tests {
         ))
         .await?;
         assert!(!request().send().await?.status().is_success());
-        save(&api, Change::LocalPort(None)).await?;
+        save(&api, configure(false, true, true, port)).await?;
         assert!(request().send().await.is_err());
         Ok(())
     }

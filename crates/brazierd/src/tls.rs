@@ -14,7 +14,10 @@ use std::{
     net::SocketAddr,
     path::Path,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -169,6 +172,13 @@ impl AsyncWrite for DaemonStream {
 pub struct DaemonListener {
     local_addr: SocketAddr,
     accepted: mpsc::Receiver<(DaemonStream, SocketAddr)>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DaemonListener {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
 }
 
 impl DaemonListener {
@@ -180,10 +190,22 @@ impl DaemonListener {
         acceptor: Option<TlsAcceptor>,
         allow_remote_plaintext: bool,
     ) -> io::Result<Self> {
+        Self::with_plaintext_policy(
+            listener,
+            acceptor,
+            Arc::new(AtomicBool::new(allow_remote_plaintext)),
+        )
+    }
+
+    pub(crate) fn with_plaintext_policy(
+        listener: TcpListener,
+        acceptor: Option<TlsAcceptor>,
+        allow_remote_plaintext: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let (sender, accepted) = mpsc::channel(64);
         let pending = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
-        tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
             loop {
                 let (stream, peer) = match listener.accept().await {
                     Ok(connection) => connection,
@@ -216,9 +238,10 @@ impl DaemonListener {
                     }
                 };
                 let sender = sender.clone();
+                let allow_remote_plaintext = allow_remote_plaintext.clone();
                 tokio::spawn(async move {
-                    let plaintext_allowed = allow_remote_plaintext || loopback;
-                    let classified = classify(stream, acceptor, plaintext_allowed).await;
+                    let classified =
+                        classify(stream, acceptor, &allow_remote_plaintext, loopback).await;
                     drop(permit);
                     if let Some(stream) = classified {
                         let _ = sender.send((stream, peer)).await;
@@ -229,6 +252,7 @@ impl DaemonListener {
         Ok(Self {
             local_addr,
             accepted,
+            accept_task,
         })
     }
 }
@@ -236,7 +260,8 @@ impl DaemonListener {
 async fn classify(
     stream: TcpStream,
     acceptor: TlsAcceptor,
-    plaintext_allowed: bool,
+    allow_remote_plaintext: &AtomicBool,
+    loopback: bool,
 ) -> Option<DaemonStream> {
     let mut first = [0_u8; 1];
     let peeked = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await;
@@ -253,7 +278,7 @@ async fn classify(
             Err(_) => None,
         };
     }
-    if plaintext_allowed {
+    if loopback || allow_remote_plaintext.load(Ordering::SeqCst) {
         return Some(DaemonStream::Plain(stream));
     }
     let mut stream = stream;

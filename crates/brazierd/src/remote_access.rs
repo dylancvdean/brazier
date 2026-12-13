@@ -10,7 +10,10 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::Context as _;
@@ -101,9 +104,24 @@ struct Open {
 }
 
 const LOOPBACK_PORT: &str = "desktop_loopback_port";
+const OPENAI_SERVER: &str = "desktop_openai_server";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct OpenAiServer {
+    pub enabled: bool,
+    pub localhost_only: bool,
+    pub require_api_key: bool,
+    pub port: u16,
+    #[serde(default)]
+    pub allow_insecure_remote: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct NoKeyLoopback;
 
 struct Loopback {
     port: u16,
+    require_key: Arc<AtomicBool>,
     shutdown: tokio::sync::oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -116,6 +134,9 @@ pub struct RemoteAccess {
     primary: Option<(u16, String)>,
     discovery: Option<DiscoveryPublisher>,
     open: Mutex<Option<Open>>,
+    configuring: Mutex<()>,
+    network_listening: Arc<AtomicBool>,
+    allow_remote_plaintext: Arc<AtomicBool>,
 }
 
 static CONTROLLER: OnceLock<RemoteAccess> = OnceLock::new();
@@ -135,6 +156,7 @@ impl RemoteAccess {
         primary: Option<(u16, String)>,
         discovery: Option<DiscoveryPublisher>,
     ) -> Self {
+        let network_listening = Arc::new(AtomicBool::new(primary.is_some()));
         Self {
             data_dir,
             router,
@@ -142,6 +164,9 @@ impl RemoteAccess {
             discovery,
             open: Mutex::new(None),
             loopback: Mutex::new(None),
+            configuring: Mutex::new(()),
+            network_listening,
+            allow_remote_plaintext: Arc::default(),
         }
     }
 
@@ -157,11 +182,21 @@ impl RemoteAccess {
     /// A stable address for other apps on this computer. Keep the private desktop
     /// connection and any HTTPS pairing listener alive across port changes.
     pub async fn set_loopback(&self, db: &Database, port: Option<u16>) -> anyhow::Result<()> {
+        self.set_loopback_auth(db, port, true).await
+    }
+
+    async fn set_loopback_auth(
+        &self,
+        db: &Database,
+        port: Option<u16>,
+        require_key: bool,
+    ) -> anyhow::Result<()> {
         let mut active = self.loopback.lock().await;
         if let Some(current) = active.as_ref()
             && Some(current.port) == port
             && !current.task.is_finished()
         {
+            current.require_key.store(require_key, Ordering::SeqCst);
             return Ok(());
         }
         let listener = if let Some(port) = port {
@@ -178,21 +213,31 @@ impl RemoteAccess {
         // Bind before persisting. A port collision leaves the previous API usable.
         db.set_application_preference(LOOPBACK_PORT, &serde_json::json!({"port":port}))
             .await?;
-        if let Some(previous) = active.take() {
+        if let Some(mut previous) = active.take() {
+            previous.require_key.store(true, Ordering::SeqCst);
             // Stop accepting connections and drain keep-alive clients. A long
             // in-flight generation may still finish after the port is closed.
             let _ = previous.shutdown.send(());
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_millis(500), previous.task).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), &mut previous.task)
+                .await;
         }
         if let Some((port, listener)) = listener {
+            let require_key = Arc::new(AtomicBool::new(require_key));
+            let auth = require_key.clone();
+            let network = self.network_listening.clone();
             let app = self.router.clone().layer(axum::middleware::from_fn(
-                |req: axum::extract::Request, next: axum::middleware::Next| async move {
-                    use axum::response::IntoResponse;
-                    if req.uri().path().starts_with("/v1/") {
-                        next.run(req).await
-                    } else {
-                        axum::http::StatusCode::NOT_FOUND.into_response()
+                move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                    let no_key = !auth.load(Ordering::SeqCst) && !network.load(Ordering::SeqCst);
+                    async move {
+                        use axum::response::IntoResponse;
+                        if no_key {
+                            req.extensions_mut().insert(NoKeyLoopback);
+                            next.run(req).await
+                        } else if req.uri().path().starts_with("/v1/") {
+                            next.run(req).await
+                        } else {
+                            axum::http::StatusCode::NOT_FOUND.into_response()
+                        }
                     }
                 },
             ));
@@ -212,9 +257,92 @@ impl RemoteAccess {
             });
             *active = Some(Loopback {
                 port,
+                require_key,
                 shutdown,
                 task,
             });
+        }
+        Ok(())
+    }
+
+    pub async fn server_settings(&self, db: &Database) -> anyhow::Result<OpenAiServer> {
+        if let Some(value) = db.application_preference(OPENAI_SERVER).await? {
+            return Ok(serde_json::from_value(value)?);
+        }
+        let port = self.loopback_port().await;
+        Ok(OpenAiServer {
+            enabled: port.is_some(),
+            localhost_only: true,
+            require_api_key: true,
+            port: port.unwrap_or(DEFAULT_PORT),
+            allow_insecure_remote: false,
+        })
+    }
+
+    pub async fn configure_server(
+        &self,
+        db: &Database,
+        mut settings: OpenAiServer,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            settings.port > 0,
+            "Server port must be between 1 and 65535."
+        );
+        anyhow::ensure!(
+            !settings.enabled || settings.localhost_only || settings.require_api_key,
+            "A non-loopback server must require an API key."
+        );
+        settings.allow_insecure_remote &= !settings.localhost_only;
+        let _guard = self.configuring.lock().await;
+        if let Some((port, _)) = self.primary {
+            anyhow::bail!(
+                "This listener is managed by the app that started the daemon on port {port}."
+            );
+        }
+        let previous = self.server_settings(db).await?;
+        let result = async {
+            self.apply_server(db, settings).await?;
+            db.set_application_preference(OPENAI_SERVER, &serde_json::to_value(settings)?)
+                .await
+        }
+        .await;
+        if let Err(error) = result {
+            if let Err(rollback) = self.apply_server(db, previous).await {
+                tracing::warn!(%rollback, "could not restore OpenAI server settings");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn apply_server(&self, db: &Database, settings: OpenAiServer) -> anyhow::Result<()> {
+        let status = self.status().await;
+        let paired = status.enabled && still_needed(db).await?;
+        if settings.enabled && !settings.localhost_only {
+            anyhow::ensure!(
+                !paired || status.port == Some(settings.port),
+                "Paired devices still use port {}.",
+                status.port.unwrap_or(DEFAULT_PORT)
+            );
+            if self.loopback_port().await == Some(settings.port) {
+                self.set_loopback(db, None).await?;
+            }
+            if !paired && status.enabled && status.port != Some(settings.port) {
+                self.disable().await?;
+            }
+            self.enable(Some(settings.port)).await?;
+            self.allow_remote_plaintext
+                .store(settings.allow_insecure_remote, Ordering::SeqCst);
+            self.set_loopback(db, None).await?;
+        } else {
+            self.allow_remote_plaintext.store(false, Ordering::SeqCst);
+            if !paired && status.enabled {
+                self.disable().await?;
+            }
+            let port = (settings.enabled && (!paired || status.port != Some(settings.port)))
+                .then_some(settings.port);
+            self.set_loopback_auth(db, port, settings.require_api_key)
+                .await?;
         }
         Ok(())
     }
@@ -253,12 +381,19 @@ impl RemoteAccess {
         let mut open = self.open.lock().await;
         // Paired devices and open invites already point at the saved port, so a
         // requested port only applies the first time the listener is enabled.
-        let port = match open.as_ref() {
+        let mut port = match open.as_ref() {
             Some(current) => current.port,
             None if saved.enabled => saved.port,
             None => port.unwrap_or(saved.port),
         };
         anyhow::ensure!(port != 0, "choose a port between 1 and 65535");
+        if open.is_none() && !saved.enabled && self.loopback_port().await == Some(port) {
+            port = if port == DEFAULT_PORT {
+                DEFAULT_PORT + 1
+            } else {
+                DEFAULT_PORT
+            };
+        }
         {
             if open.is_none() {
                 let listener = tokio::net::TcpListener::bind(SocketAddr::new(
@@ -268,8 +403,12 @@ impl RemoteAccess {
                 .await
                 .with_context(|| format!("port {port} is unavailable for other devices"))?;
                 let certificate = tls::load_or_create(&self.data_dir)?;
-                let listener =
-                    tls::DaemonListener::new(listener, Some(certificate.acceptor), false)?;
+                let listener = tls::DaemonListener::with_plaintext_policy(
+                    listener,
+                    Some(certificate.acceptor),
+                    self.allow_remote_plaintext.clone(),
+                )?;
+                self.network_listening.store(true, Ordering::SeqCst);
                 let router = self.router.clone();
                 let task = tokio::spawn(async move {
                     if let Err(error) = axum::serve(
@@ -315,9 +454,14 @@ impl RemoteAccess {
             )?;
         }
         if self.primary.is_none() {
-            if let Some(open) = self.open.lock().await.take() {
+            let mut active = self.open.lock().await;
+            if let Some(open) = active.take() {
                 open.task.abort();
+                let _ = open.task.await;
             }
+            self.network_listening.store(false, Ordering::SeqCst);
+            self.allow_remote_plaintext.store(false, Ordering::SeqCst);
+            drop(active);
             self.republish().await;
         }
         Ok(self.status().await)
@@ -325,7 +469,17 @@ impl RemoteAccess {
 
     /// Reopen the saved listener at launch, or forget it once nothing needs it.
     pub async fn restore(&self, db: &Database) {
-        if let Ok(Some(pref)) = db.application_preference(LOOPBACK_PORT).await
+        if self.primary.is_none()
+            && let Ok(Some(value)) = db.application_preference(OPENAI_SERVER).await
+            && let Ok(settings) = serde_json::from_value(value)
+        {
+            if let Err(error) = self.apply_server(db, settings).await {
+                tracing::warn!(%error, "could not reopen OpenAI server");
+            }
+            if settings.enabled && !settings.localhost_only {
+                return;
+            }
+        } else if let Ok(Some(pref)) = db.application_preference(LOOPBACK_PORT).await
             && let Some(port) = pref["port"].as_u64().and_then(|n| u16::try_from(n).ok())
             && let Err(error) = self.set_loopback(db, Some(port)).await
         {

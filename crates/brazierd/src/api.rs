@@ -996,7 +996,20 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         }
     };
 
-    if state.api_keys.is_empty() {
+    let direct_no_key = request
+        .extensions()
+        .get::<crate::remote_access::NoKeyLoopback>()
+        .is_some()
+        && is_direct_loopback(
+            &ClientAddr(
+                request
+                    .extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|ConnectInfo(addr)| *addr),
+            ),
+            request.headers(),
+        );
+    if state.api_keys.is_empty() || direct_no_key {
         request
             .extensions_mut()
             .insert(AuthContext::owner("authentication disabled"));
@@ -1675,7 +1688,10 @@ struct SetRemoteAccess {
 }
 
 /// Whether other devices can reach this daemon for pairing.
-async fn remote_access_status(Extension(auth): Extension<AuthContext>) -> ApiResult<Json<Value>> {
+async fn remote_access_status(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
     if !auth.owner {
         return Err(ApiError::forbidden(
             "only the host can change remote access",
@@ -1685,6 +1701,18 @@ async fn remote_access_status(Extension(auth): Extension<AuthContext>) -> ApiRes
         Some(controller) => {
             let mut status = json!(controller.status().await);
             status["local_api_port"] = json!(controller.loopback_port().await);
+            status["openai_server"] = json!(
+                controller
+                    .server_settings(&state.db)
+                    .await
+                    .map_err(ApiError::from_anyhow)?
+            );
+            status["paired_remote_access"] = json!(
+                status["listening"] == true
+                    && crate::remote_access::still_needed(&state.db)
+                        .await
+                        .map_err(ApiError::from_anyhow)?
+            );
             status
         }
         None => json!({ "enabled": false, "listening": false, "port": null,
@@ -1694,7 +1722,15 @@ async fn remote_access_status(Extension(auth): Extension<AuthContext>) -> ApiRes
 }
 
 #[derive(Deserialize)]
-struct LocalApi {
+#[serde(untagged)]
+enum LocalApi {
+    Server(crate::remote_access::OpenAiServer),
+    Legacy(LegacyLocalApi),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyLocalApi {
     port: Option<u16>,
 }
 
@@ -1708,10 +1744,11 @@ async fn set_local_api(
     require_local_control(&state, &auth, &headers, client_is_loopback(&client))?;
     let controller = crate::remote_access::controller()
         .ok_or_else(|| ApiError::conflict("local API requires the desktop daemon"))?;
-    controller
-        .set_loopback(&state.db, body.port)
-        .await
-        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    match body {
+        LocalApi::Server(settings) => controller.configure_server(&state.db, settings).await,
+        LocalApi::Legacy(body) => controller.set_loopback(&state.db, body.port).await,
+    }
+    .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
