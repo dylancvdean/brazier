@@ -1019,7 +1019,7 @@ impl Runtime {
             let mut current = self.settings.lock().await;
             *current = settings.clone();
         }
-        if library_paths_changed {
+        if library_paths_changed || vllm_needs_restart {
             self.invalidate_models_cache().await;
         }
         Ok(settings)
@@ -3922,6 +3922,29 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn updating_vllm_repositories_refreshes_the_cached_model_list() {
+        let dir = tempdir().unwrap();
+        let runtime = Runtime::new(dir.path().to_path_buf(), reqwest::Client::new());
+        assert!(runtime.cached_models().await.unwrap().is_empty());
+        let mut settings = runtime.settings().await;
+        settings
+            .vllm_models
+            .push(runtime_settings::VllmModelSettings {
+                repository: "org/model".into(),
+                ..Default::default()
+            });
+        runtime.update_settings(settings).await.unwrap();
+        assert!(
+            runtime
+                .cached_models()
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| m.id == "vllm:org/model")
+        );
+    }
 
     #[test]
     fn a_round_of_only_failed_calls_does_not_count_toward_the_limit() {

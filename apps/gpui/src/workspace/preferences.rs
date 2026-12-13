@@ -44,6 +44,7 @@ pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
             settings["notify_webhook_url"].take();
         }
         Engine => data["hardware"] = get(api, "/api/v1/hardware").await?,
+        Mcp => data["catalog"] = get(api, "/api/v1/tools").await.unwrap_or_default()["data"].take(),
         Agent => {
             data["catalog"] = get(api, "/api/v1/agent/tools").await?["data"].take();
             data["capabilities"] = get(api, "/api/v1/agent/capabilities").await?;
@@ -65,7 +66,6 @@ pub enum Change {
     Settings(Section, Value, Value),
     Integration(Section, Option<Value>, Value),
     Remove(Section, String),
-    Probe(Section, String),
     Automation(Method, String, Value),
     DreamSettings(Value),
     LocalPort(Option<u16>),
@@ -122,35 +122,6 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
             ))
             .await?;
             return Ok((section, "Removed server".into()));
-        }
-        Probe(section, id) => {
-            let op = if section == Mcp { "refresh" } else { "test" };
-            let response = checked(
-                api.request(
-                    Method::POST,
-                    &format!("{}/{}/{op}", section.path(), segment(&id)?),
-                )
-                .json(&json!({})),
-            )
-            .await?;
-            let result = if section == Mcp {
-                "Refreshed tools".into()
-            } else {
-                let data = response.json::<Value>().await?;
-                ensure!(
-                    data["reachable"] == true,
-                    "Connection failed · {}",
-                    text(&data["error"])
-                );
-                let names = data["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>();
-                format!("Connected · {} models · {}", names.len(), names.join(", "))
-            };
-            return Ok((section, result));
         }
         NetworkPort(enabled, port) => {
             api.set_network_port(enabled, port).await?;

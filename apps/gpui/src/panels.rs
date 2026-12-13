@@ -300,6 +300,12 @@ impl Desktop {
                 | Page::Computer
                 | Page::Voice
                 | Page::Agent(_)
+                | Page::Runtimes
+                | Page::Knowledge
+                | Page::Archives(_)
+                | Page::Discover
+                | Page::Files(_)
+                | Page::Profile(_)
                 | Page::Customization
                 | Page::Preferences(
                     settings::Section::Engine
@@ -309,6 +315,8 @@ impl Desktop {
                         | settings::Section::Generate
                         | settings::Section::Voice
                         | settings::Section::Web
+                        | settings::Section::Mcp
+                        | settings::Section::Remote
                 )
         ) {
             column().gap_4().flex_shrink_0()

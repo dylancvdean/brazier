@@ -618,6 +618,31 @@ impl Desktop {
             body = body.child(card.child(self.settings_fields(fields, cx)));
         }
         match section {
+            Engine => body.child(
+                section_card(cx)
+                    .child(heading("Model folders and served models"))
+                    .child(caption(
+                        "Manage shared model folders and vLLM launch options on this host.",
+                        cx,
+                    ))
+                    .child(
+                        row()
+                            .gap(px(ember::space::SM))
+                            .flex_wrap()
+                            .child(task(
+                                "engine-library",
+                                "External Model Folders",
+                                Command::Visit(Page::Models),
+                                cx,
+                            ))
+                            .child(task(
+                                "engine-vllm",
+                                "vLLM Served Models",
+                                Command::Visit(Page::Runtimes),
+                                cx,
+                            )),
+                    ),
+            ),
             Chat => body.child(
                 row()
                     .flex_wrap()
