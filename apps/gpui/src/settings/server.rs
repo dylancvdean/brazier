@@ -11,12 +11,19 @@ fn server_url(
     if localhost {
         Some(format!("http://127.0.0.1:{port}/v1"))
     } else {
-        lan.filter(|ip| {
-            certified
-                .iter()
-                .any(|address| address.as_str() == Some(*ip))
-        })
-        .map(|ip| format!("https://{ip}:{port}/v1"))
+        let addresses = certified
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|address| address.parse::<std::net::IpAddr>().ok());
+        let preferred = lan.and_then(|ip| ip.parse().ok());
+        let ip = addresses
+            .clone()
+            .find(|&ip| Some(ip) == preferred)
+            .or_else(|| addresses.into_iter().next())?;
+        Some(format!(
+            "https://{}/v1",
+            std::net::SocketAddr::new(ip, port)
+        ))
     }
 }
 
@@ -224,13 +231,16 @@ mod tests {
     use super::server_url;
 
     #[test]
-    fn network_url_requires_the_detected_address_to_be_certified() {
+    fn network_url_prefers_the_detected_address_but_falls_back_to_a_certified_address() {
         assert_eq!(
             server_url(
                 false,
                 7614,
                 Some("192.168.1.5"),
-                &[serde_json::json!("192.168.1.5")]
+                &[
+                    serde_json::json!("100.64.0.1"),
+                    serde_json::json!("192.168.1.5")
+                ]
             )
             .as_deref(),
             Some("https://192.168.1.5:7614/v1")
@@ -240,9 +250,14 @@ mod tests {
                 false,
                 7614,
                 Some("192.168.1.5"),
-                &[serde_json::json!("192.168.1.7")]
-            ),
-            None
+                &[serde_json::json!("100.64.0.1")]
+            )
+            .as_deref(),
+            Some("https://100.64.0.1:7614/v1")
+        );
+        assert_eq!(
+            server_url(false, 7614, None, &[serde_json::json!("fd00::1")]).as_deref(),
+            Some("https://[fd00::1]:7614/v1")
         );
         assert_eq!(server_url(false, 7614, None, &[]), None);
         assert_eq!(
