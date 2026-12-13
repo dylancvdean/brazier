@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 #[derive(Default)]
 pub(crate) struct ChatMedia {
@@ -141,7 +141,7 @@ async fn play(
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .args([
             "-autoexit",
             "-loglevel",
@@ -156,13 +156,27 @@ async fn play(
     } else {
         player.args(["-window_title", name]);
     }
-    let status = player
+    let mut player = player
         .arg("-i")
         .arg(&path)
-        .status()
-        .await
+        .spawn()
         .context("Playback requires FFplay. You can still save the attachment.")?;
-    ensure!(status.success(), "Could not play this attachment.");
+    let mut stderr = player.stderr.take().context("Missing FFplay error output")?;
+    let read_errors = async {
+        let mut diagnostics = Vec::new();
+        (&mut stderr).take(4096).read_to_end(&mut diagnostics).await?;
+        tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
+        Ok(diagnostics)
+    };
+    let (status, diagnostics) = tokio::try_join!(player.wait(), read_errors)?;
+    playback_result(status.success(), &diagnostics)
+}
+
+fn playback_result(success: bool, diagnostics: &[u8]) -> Result<()> {
+    let details = String::from_utf8_lossy(diagnostics);
+    let details = details.trim();
+    ensure!(details.is_empty(), "FFplay reported an error: {details}");
+    ensure!(success, "Could not play this attachment.");
     Ok(())
 }
 
@@ -515,6 +529,14 @@ mod tests {
     #[::core::prelude::v1::test]
     fn quicktime_uses_the_mov_video_player() {
         assert_eq!(playback_format("video/quicktime"), Some(("mov", false)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn ffplay_errors_are_visible_even_with_a_zero_exit_status() {
+        let err = playback_result(true, b"Invalid data found when processing input\n").unwrap_err();
+        assert!(err.to_string().contains("Invalid data found"));
+        assert!(playback_result(true, b"").is_ok());
+        assert!(playback_result(false, b"").is_err());
     }
 
     #[::core::prelude::v1::test]
