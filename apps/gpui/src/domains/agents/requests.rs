@@ -122,15 +122,20 @@ pub(crate) async fn execute(
         CreateAgent(model, prompt, folder, settings) => {
             ensure!(!model.is_empty(), "Select a chat model first");
             let git = if settings.worktree.is_none() && !folder.is_empty() {
-                let response = checked(
-                    api.request(Method::POST, "/api/v1/agent/workspace")
-                        .json(&json!({"path":folder})),
-                )
-                .await
-                .context("Could not verify Worktree Auto; choose Isolated or Source explicitly")?;
-                response.json::<Value>().await?["git_repository"]
-                    .as_bool()
-                    .context("Worktree Auto could not determine whether the folder is a Git repository; choose Isolated or Source explicitly")?
+                let response = api.request(Method::POST, "/api/v1/agent/workspace")
+                    .json(&json!({"path":folder})).send().await?;
+                let status = response.status();
+                let result: Value = response.json().await.unwrap_or_default();
+                if status == reqwest::StatusCode::FORBIDDEN
+                    && result["error"]["message"] == "only the owner may probe arbitrary workspace paths"
+                {
+                    *notice = "Worktree Auto is unavailable to paired members. This task is running in the source checkout; choose Isolated for an isolated worktree.".into();
+                    false
+                } else {
+                    ensure!(status.is_success(), "Could not verify Worktree Auto ({status}); choose Isolated or Source explicitly");
+                    result["git_repository"].as_bool()
+                        .context("Worktree Auto could not determine whether the folder is a Git repository; choose Isolated or Source explicitly")?
+                }
             } else {
                 false
             };
@@ -236,7 +241,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut pending = true;
             let mut accepted = false;
-            for _ in 0..11 {
+            for _ in 0..13 {
                 let (stream, _) = listener.accept().await?;
                 let mut stream = BufReader::new(stream);
                 let mut line = String::new();
@@ -259,10 +264,22 @@ mod tests {
                 let mut body = vec![0; length];
                 stream.read_exact(&mut body).await?;
                 if request.0 == "POST" && request.1 == "/api/v1/agent/workspace" {
-                    stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+                    let body = r#"{"error":{"message":"only the owner may probe arbitrary workspace paths"}}"#;
+                    stream.write_all(format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                    ).as_bytes()).await?;
                     continue;
                 }
                 let response = match (request.0.as_str(), request.1.as_str()) {
+                    ("POST", "/api/v1/agent/sessions") => {
+                        let body: Value = serde_json::from_slice(&body)?;
+                        assert_eq!(body["workspace_path"], "/allowed/repo");
+                        assert_eq!(body["confine_to_worktree"], false);
+                        json!({"id":"member-task"})
+                    }
+                    ("POST", "/api/v1/agent/sessions/member-task/runs") => {
+                        json!({"id":"member-run","status":"running"})
+                    }
                     ("GET", "/api/v1/daemon/info") => json!({"product":"brazier", "management_api":{"major":1}}),
                     ("GET", "/api/v1/agent/sessions/task") => json!({"session":{"id":"task"},"messages":[]}),
                     ("GET", "/api/v1/agent/approvals/review") => {
@@ -307,16 +324,18 @@ mod tests {
         let page = Page::Agent("task".into());
         let snapshot = visit(&api, &page).await?;
         assert!(try_followup(&api, "task", token, "next").await?.is_none());
-        let (events, _) = futures::channel::mpsc::unbounded();
+        let (events, _feedback) = futures::channel::mpsc::unbounded();
         let (_, mut jobs) = tokio::sync::mpsc::unbounded_channel();
-        let error = execute(
+        let mut notice = String::new();
+        let created = execute(
             &api,
             Action::CreateAgent("model".into(), "Review".into(), "/allowed/repo".into(), Default::default()),
             &events,
             &mut jobs,
-            &mut String::new(),
-        ).await.err().context("Worktree Auto should reject a failed probe")?;
-        assert!(error.to_string().contains("Could not verify Worktree Auto"));
+            &mut notice,
+        ).await?;
+        assert!(matches!(created, Some(Page::Agent(id)) if id == "member-task"));
+        assert!(notice.contains("running in the source checkout"));
         execute(
             &api,
             Action::Decide("task".into(), "first".into(), snapshot["approvals"]["review"].clone(), true, "once"),
