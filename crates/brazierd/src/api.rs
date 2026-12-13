@@ -1767,7 +1767,7 @@ async fn set_remote_access(
     let status = if body.enabled {
         controller.enable(body.port).await
     } else {
-        controller.disable().await
+        controller.disable_from_connections(&state.db).await
     }
     .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     Ok(Json(json!(status)))

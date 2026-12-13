@@ -419,6 +419,14 @@ mod daemon_tests {
         assert!(!request().send().await?.status().is_success());
         save(&api, configure(false, true, true, port)).await?;
         assert!(request().send().await.is_err());
+        save(&api, configure(true, false, true, port)).await?;
+        assert_eq!(load(&api, Server).await?["access"]["listening"], true);
+        api.access(false).await?;
+        drop(api);
+        let api = Daemon::connect(dir.path(), &bin).await?;
+        let settings = load(&api, Server).await?;
+        assert_eq!(settings["enabled"], false);
+        assert_eq!(settings["access"]["listening"], false);
         Ok(())
     }
 }

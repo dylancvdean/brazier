@@ -467,12 +467,29 @@ impl RemoteAccess {
         Ok(self.status().await)
     }
 
+    pub async fn disable_from_connections(&self, db: &Database) -> anyhow::Result<Status> {
+        let _guard = self.configuring.lock().await;
+        if self.primary.is_none() {
+            let mut settings = self.server_settings(db).await?;
+            if settings.enabled && !settings.localhost_only {
+                settings.enabled = false;
+                settings.allow_insecure_remote = false;
+                db.set_application_preference(OPENAI_SERVER, &serde_json::to_value(settings)?)
+                    .await?;
+            }
+        }
+        self.disable().await
+    }
+
     /// Reopen the saved listener at launch, or forget it once nothing needs it.
     pub async fn restore(&self, db: &Database) {
         if self.primary.is_none()
             && let Ok(Some(value)) = db.application_preference(OPENAI_SERVER).await
-            && let Ok(settings) = serde_json::from_value(value)
+            && let Ok(mut settings) = serde_json::from_value::<OpenAiServer>(value)
         {
+            if !settings.localhost_only && !load(&self.data_dir).enabled {
+                settings.enabled = false;
+            }
             if let Err(error) = self.apply_server(db, settings).await {
                 tracing::warn!(%error, "could not reopen OpenAI server");
             }
