@@ -11,7 +11,7 @@ use base64::Engine as _;
 use serde::Deserialize;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout},
     sync::mpsc,
 };
 
@@ -47,7 +47,7 @@ pub fn python_appears_runnable(python: &Path) -> bool {
     if !python.is_file() {
         return false;
     }
-    std::process::Command::new(python)
+    crate::runtime_process::std_command(python)
         .args(["-c", "import brazier_streaming_asr, transformers"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -282,7 +282,7 @@ impl Worker {
         anyhow::ensure!(python.is_file(), "streaming ASR Python missing");
         anyhow::ensure!(model.is_dir(), "streaming ASR model directory missing");
 
-        let mut child = Command::new(python)
+        let mut child = crate::runtime_process::command(python)
             .arg("-m")
             .arg("brazier_streaming_asr")
             .arg("--model")

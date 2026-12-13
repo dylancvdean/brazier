@@ -147,6 +147,7 @@ fn engine_command(action: EngineCommand) -> anyhow::Result<()> {
         }],
     };
     let plan = extensions::plan(data.path(), request.clone())?;
+    brazier_runtime::runtime_process::contain_children()?;
     tokio::runtime::Runtime::new()?.block_on(async {
         let package = extensions::confirm(data.path().into(), request, plan.plan_hash).await?;
         let id = package.descriptor(&package.request.models[0]).id;
@@ -212,6 +213,14 @@ fn parse_stdin_api_keys(contents: &str) -> anyhow::Result<Vec<String>> {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if let Some(result) = brazier_runtime::runtime_process::run_helper() {
+        if let Err(error) = result {
+            eprintln!("runtime launch failed: {error:#}");
+            std::process::exit(brazier_runtime::runtime_process::LAUNCH_FAILED);
+        }
+        return Ok(());
+    }
     #[cfg(windows)]
     if let Some(code) = brazier_agent::agent_sandbox::maybe_run_windows_helper() {
         std::process::exit(code);
@@ -261,6 +270,7 @@ fn main() -> anyhow::Result<()> {
         );
         std::process::exit(brazierd::local_daemon::DATA_DIR_BUSY_EXIT_CODE);
     };
+    brazier_runtime::runtime_process::contain_children()?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
