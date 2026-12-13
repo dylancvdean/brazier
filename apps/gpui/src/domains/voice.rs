@@ -19,6 +19,48 @@ fn voice_catalog<'a>(payload: &'a Value, legacy_key: &str) -> &'a [Value] {
         .unwrap_or_default()
 }
 
+fn voice_agent_tool_options<'a>(
+    panel: &'a Value,
+    session_id: Option<&str>,
+) -> (Vec<&'a Value>, Vec<String>) {
+    let prefs = &panel["_voice_agent_preferences"];
+    let session = session_id.and_then(|id| {
+        entries(&panel["_voice_agent_sessions"]["data"])
+            .iter()
+            .find(|session| session["id"] == id)
+    });
+    let Some(runtime) = session
+        .and_then(|session| session["runtime_id"].as_str())
+        .or_else(|| prefs["default_runtime_id"].as_str())
+    else {
+        return (vec![], vec![]);
+    };
+    let existing = session.and_then(|session| session["enabled_tools"].as_array());
+    let tools: Vec<_> = entries(&panel["_voice_agent_tools"]["data"])
+        .iter()
+        .filter(|tool| {
+            runtime == "powerful"
+                || tool["simple_tool"] == true
+                || tool["opt_in"] == true
+                || tool["source"] == "mcp"
+                || existing.is_some_and(|names| names.contains(&tool["name"]))
+        })
+        .collect();
+    let enabled = if let Some(names) = existing {
+        names.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+    } else {
+        tools.iter()
+            .filter(|tool| {
+                tool["opt_in"] != true
+                    && (tool["power_tool"] != true
+                        || entries(&prefs["power_tools"]).contains(&tool["name"]))
+            })
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    (tools, enabled)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct VoiceState {
     pub phase: VoicePhase,
@@ -45,6 +87,7 @@ pub(crate) struct VoiceState {
     pub agent_permission_mode: String,
     pub enabled_tools: Vec<String>,
     pub custom_tools_configured: bool,
+    agent_tool_overrides: std::collections::HashMap<String, Vec<String>>,
     pub show_config: bool,
     pub show_model_transcript: bool,
     pub notice: String,
@@ -77,6 +120,7 @@ impl Default for VoiceState {
             agent_permission_mode: "ask".into(),
             enabled_tools: Vec::new(),
             custom_tools_configured: false,
+            agent_tool_overrides: Default::default(),
             show_config: true,
             show_model_transcript: false,
             notice: String::new(),
@@ -98,11 +142,7 @@ impl VoiceState {
             self.enabled_tools = chat.tools.iter().cloned().collect();
             self.custom_tools_configured = true;
         }
-        if let Some(index) = self.enabled_tools.iter().position(|tool| tool == name) {
-            self.enabled_tools.remove(index);
-        } else {
-            self.enabled_tools.push(name.into());
-        }
+        toggle_voice_tool(&mut self.enabled_tools, name);
     }
 
     pub(crate) fn on_start(&mut self) {
@@ -1090,8 +1130,12 @@ impl Desktop {
                 );
             }
 
-            // Tool selection from host `/api/v1/tools`
-            let tools = voice_catalog(&self.panel["_voice_tools"], "tools");
+            let agent = self.voice.target == VoiceTarget::Agent;
+            let (tools, agent_defaults) = if agent {
+                voice_agent_tool_options(&self.panel, self.voice.agent_sessions.get(&self.chat).map(String::as_str))
+            } else {
+                (voice_catalog(&self.panel["_voice_tools"], "tools").iter().collect(), vec![])
+            };
             if !tools.is_empty() {
                 let mut tools_row = row().gap(px(space::SM)).flex_wrap();
                 for (i, t) in tools.iter().take(10).enumerate() {
@@ -1104,12 +1148,23 @@ impl Desktop {
                     if name.is_empty() {
                         continue;
                     }
-                    let enabled = self.voice.tool_enabled(&self.options, &name);
+                    let enabled = if agent {
+                        self.voice.agent_tool_overrides.get(&self.chat).unwrap_or(&agent_defaults).contains(&name)
+                    } else {
+                        self.voice.tool_enabled(&self.options, &name)
+                    };
                     let toggle_name = name.clone();
+                    let agent_defaults = agent_defaults.clone();
                     tools_row = tools_row.child(
                         choice_button(("voice-tool", i), name, enabled, cx).on_click(cx.listener(
                             move |v, _, _, cx| {
-                                v.voice.toggle_tool(&v.options, &toggle_name);
+                                if agent {
+                                    let tools = v.voice.agent_tool_overrides.entry(v.chat.clone())
+                                        .or_insert_with(|| agent_defaults.clone());
+                                    toggle_voice_tool(tools, &toggle_name);
+                                } else {
+                                    v.voice.toggle_tool(&v.options, &toggle_name);
+                                }
                                 cx.notify();
                             },
                         )),
@@ -1210,10 +1265,7 @@ impl Desktop {
                                                 .value()
                                                 .trim()
                                                 .to_owned();
-                                            let tools = v
-                                                .voice
-                                                .custom_tools_configured
-                                                .then(|| v.voice.enabled_tools.clone());
+                                            let tools = v.voice.agent_tool_overrides.get(&v.chat).cloned();
                                             v.start(Job::Work(A::Voice(
                                                 VoiceAction::BindAgentSession {
                                                     session_id: v
@@ -1373,9 +1425,37 @@ impl Desktop {
     }
 }
 
+fn toggle_voice_tool(tools: &mut Vec<String>, name: &str) {
+    if let Some(index) = tools.iter().position(|tool| tool == name) {
+        tools.remove(index);
+    } else {
+        tools.push(name.into());
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{VoicePhase, VoiceState, meter_percent, voice_catalog};
+    use super::{VoicePhase, VoiceState, meter_percent, voice_agent_tool_options, voice_catalog};
+
+    #[core::prelude::v1::test]
+    fn voice_chat_tool_override_cannot_empty_a_simple_agent_tool_selection() {
+        let mut voice = VoiceState::default();
+        voice.toggle_tool(&crate::session::Options::default(), "web_search");
+        assert_eq!(voice.enabled_tools, ["web_search"]);
+        assert!(!voice.agent_tool_overrides.contains_key("chat"));
+
+        let panel = serde_json::json!({
+            "_voice_agent_preferences": {"default_runtime_id":"simple", "power_tools":["web_search"]},
+            "_voice_agent_tools":{"data":[
+                {"name":"read", "simple_tool":true},
+                {"name":"write", "simple_tool":true},
+                {"name":"web_search", "power_tool":true}
+            ]}
+        });
+        let (tools, defaults) = voice_agent_tool_options(&panel, None);
+        assert_eq!(tools.len(), 2);
+        assert_eq!(defaults, ["read", "write"]);
+    }
 
     #[core::prelude::v1::test]
     fn first_voice_toggle_inherits_only_the_chat_selection() {

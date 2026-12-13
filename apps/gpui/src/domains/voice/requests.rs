@@ -30,12 +30,14 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     if !matches!(page, Page::Voice) {
         return Ok(Value::Null);
     }
-    let (caps, runtimes, settings, tools, sessions) = tokio::join!(
+    let (caps, runtimes, settings, tools, sessions, agent_tools, agent_preferences) = tokio::join!(
         get(api, "/api/v1/capabilities"),
         get(api, "/api/v1/runtimes"),
         get(api, "/api/v1/runtime/settings"),
         get(api, "/api/v1/tools"),
         get(api, "/api/v1/agent/sessions"),
+        get(api, "/api/v1/agent/tools"),
+        get(api, crate::workspace::preferences::AGENT),
     );
     let mut payload = caps?;
     if let Value::Object(map) = &mut payload {
@@ -50,6 +52,12 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
         }
         if let Ok(v) = sessions {
             map.insert("_voice_agent_sessions".into(), v);
+        }
+        if let Ok(v) = agent_tools {
+            map.insert("_voice_agent_tools".into(), v);
+        }
+        if let Ok(v) = agent_preferences {
+            map.insert("_voice_agent_preferences".into(), v);
         }
     }
     Ok(payload)
