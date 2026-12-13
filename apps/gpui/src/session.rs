@@ -1,5 +1,11 @@
 use crate::daemon::{Daemon, checked};
+use crate::domains::computer::chat_hook::{
+    self as computer, ChatComputerDecision, ChatComputerGrants, ChatComputerProposal,
+    tool_for_target,
+};
+use crate::workspace::{COMPUTER, control::SafetyOverlay};
 use anyhow::{Context, Result, bail};
+use brazier_protocol::computer_types::ComputerPermissionMode;
 use futures::channel::mpsc::UnboundedSender;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -11,6 +17,8 @@ const CHATS: &str = "/api/v1/conversations";
 #[derive(Clone, Default, Debug)]
 pub struct Options {
     pub tools: std::collections::BTreeSet<String>,
+    pub chat_computer: Option<&'static str>,
+    pub(crate) chat_computer_grants: ChatComputerGrants,
     pub memory: bool,
     pub reasoning: Option<bool>,
     pub temperature: Option<f32>,
@@ -46,7 +54,10 @@ impl Options {
             body["brazier_memory"] =
                 json!({"source_conversation_id":id,"source_message_id":parent});
         }
-        if self.memory || !self.tools.is_empty() {
+        if let Some(target) = self.chat_computer {
+            body["tools"] = json!([tool_for_target(target)]);
+        }
+        if self.memory || !self.tools.is_empty() || self.chat_computer.is_some() {
             body["tool_choice"] = json!("auto");
         }
         if let Some(on) = self.reasoning {
@@ -146,6 +157,12 @@ pub enum Event {
     Matches(String, Vec<Value>),
     Reasoning(String),
     ChatTool(crate::chat_extras::ToolTrace),
+    ChatComputer(
+        String,
+        ChatComputerProposal,
+        tokio::sync::oneshot::Sender<ChatComputerDecision>,
+    ),
+    ChatComputerResolved(String),
     Stats(Value),
     AgentCreated(String),
     ZotCreated(String),
@@ -364,11 +381,21 @@ pub fn branch(items: &[Value], leaf: Option<&str>) -> Vec<Value> {
 }
 
 fn completion(history: &[Value], private: bool) -> Vec<Value> {
-    history
+    let mut screenshots = 0;
+    let mut messages: Vec<_> = history
         .iter()
+        .rev()
         .filter(|m| m["status"] != "superseded" && m["metadata"]["generated_media_display"] != true)
         .map(|m| {
             let mut item = json!({"role":m["role"],"content":m["content"]});
+            if is_computer_screenshot(m) {
+                screenshots += 1;
+                if screenshots > 3 {
+                    item["content"] = json!(format!(
+                        "{COMPUTER_SCREENSHOT_NOTE} (An older screenshot, no longer shown.)"
+                    ));
+                }
+            }
             if private && let Some(parts) = m["content"].as_array() {
                 let mut content = vec![];
                 for part in parts {
@@ -392,7 +419,9 @@ fn completion(history: &[Value], private: bool) -> Vec<Value> {
             }
             item
         })
-        .collect()
+        .collect();
+    messages.reverse();
+    messages
 }
 
 pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
@@ -479,7 +508,23 @@ async fn cancel(api: &Daemon, id: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct Round {
+    calls: Vec<Value>,
+    saved: Vec<Value>,
+}
+
+#[cfg(test)]
 fn frame(line: &[u8], events: &Events, answer: &mut String) -> Result<bool> {
+    round_frame(line, events, answer, &mut Round::default())
+}
+
+fn round_frame(
+    line: &[u8],
+    events: &Events,
+    answer: &mut String,
+    round: &mut Round,
+) -> Result<bool> {
     let Some(data) = std::str::from_utf8(line)?
         .strip_prefix("data:")
         .map(str::trim)
@@ -492,9 +537,17 @@ fn frame(line: &[u8], events: &Events, answer: &mut String) -> Result<bool> {
     if data.is_empty() {
         return Ok(false);
     }
-    let v: Value = serde_json::from_str(data)?;
+    let mut v: Value = serde_json::from_str(data)?;
     if let Some(msg) = v["error"]["message"].as_str() {
         bail!("{msg}")
+    }
+    if v["choices"][0]["finish_reason"] == "tool_calls"
+        && let Value::Array(calls) = v["choices"][0]["delta"]["tool_calls"].take()
+    {
+        round.calls = calls;
+    }
+    if let Value::Array(saved) = v["brazier"]["saved_messages"].take() {
+        round.saved = saved;
     }
     if let Some(msg) = v["brazier"]["load"]["message"].as_str() {
         events.unbounded_send(Event::Status(msg.into()))?
@@ -588,8 +641,10 @@ async fn recall(api: &Daemon, options: &Options, prompt: &str) -> Result<Option<
         .and_then(|items| recall_context(items, count, budget)))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_cancelable(
     api: &Daemon,
+    computer_api: Option<&Daemon>,
     events: &Events,
     id: &str,
     model: &str,
@@ -597,6 +652,43 @@ async fn stream_cancelable(
     options: &Options,
     cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
+    if let (Some(target), Some(computer_api)) = (
+        options.chat_computer.filter(|_| !options.private),
+        computer_api,
+    ) {
+        let mut computer = ComputerTurn::default();
+        let (result, cancelled) = tokio::select! {
+            biased;
+            _ = &mut *cancel_rx => {
+                (Ok(()), true)
+            }
+            result = computer.run(api, computer_api, events, id, model, history, options, target) => (result, false),
+        };
+        computer.close(computer_api).await;
+        if cancelled {
+            let _ = cancel(api, id).await;
+        }
+        let _ = events.unbounded_send(Event::ChatComputerResolved(id.into()));
+        return result;
+    }
+    tokio::select! {
+        biased;
+        _ = &mut *cancel_rx => {
+            if !options.private { cancel(api, id).await?; }
+            Ok(())
+        }
+        result = stream_round(api, events, id, model, history, options) => result.map(|_| ()),
+    }
+}
+
+async fn stream_round(
+    api: &Daemon,
+    events: &Events,
+    id: &str,
+    model: &str,
+    history: &[Value],
+    options: &Options,
+) -> Result<Round> {
     let parent = history.last().context("Empty turn")?["id"]
         .as_str()
         .context("Missing message ID")?;
@@ -609,12 +701,17 @@ async fn stream_cancelable(
             .header("x-brazier-conversation", id)
             .header("x-brazier-parent-message", parent);
     }
-    let prompt = message_text(&history.last().context("Empty turn")?["content"]);
+    if options.chat_computer.is_some() && !options.private {
+        request = request.header("x-brazier-persist-client-tool-calls", "1");
+    }
+    let prompt = history
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user" && m["source"] != "tool")
+        .map(|m| message_text(&m["content"]))
+        .unwrap_or_default();
     let mut body = options.body(model, history, id, parent);
-    let recalled = tokio::select! {
-        _ = &mut *cancel_rx => return Ok(()),
-        recalled = recall(api, options, &prompt) => recalled.ok().flatten(),
-    };
+    let recalled = recall(api, options, &prompt).await.ok().flatten();
     if let Some(content) = recalled
         && let Some(messages) = body["messages"].as_array_mut()
     {
@@ -624,38 +721,385 @@ async fn stream_cancelable(
     let mut answer = String::new();
     events.unbounded_send(Event::Ready)?;
     let mut pending = Vec::new();
+    let mut round = Round::default();
     loop {
-        tokio::select! {
-            _ = &mut *cancel_rx => {
-                if options.private {
-                    return Ok(());
-                }
-                cancel(api, id).await?;
-                return Ok(());
-            },
-            chunk=response.chunk()=>{
-                let Some(bytes)=chunk? else{bail!("Reply stream interrupted.")};
-                for part in bytes.split_inclusive(|b|*b==b'\n'){
-                    pending.extend_from_slice(part);
-                    if part.ends_with(b"\n"){
-                        if frame(&pending,events,&mut answer)?{
-                            if options.private{
-                                let mut messages=history.to_vec();
-                                messages.push(json!({"id":uuid::Uuid::new_v4(),"parent_id":parent,"role":"assistant","content":answer,"model":model}));
-                                events.unbounded_send(Event::StreamThread(id.into(),messages))?;
-                            }
-                            return Ok(())
-                        }
-                        pending.clear();
+        let Some(bytes) = response.chunk().await? else {
+            bail!("Reply stream interrupted.")
+        };
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            pending.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                let finished = round_frame(&pending, events, &mut answer, &mut round)?;
+                if finished {
+                    if options.private {
+                        let mut messages = history.to_vec();
+                        messages.push(json!({"id":uuid::Uuid::new_v4(),"parent_id":parent,"role":"assistant","content":answer,"model":model}));
+                        events.unbounded_send(Event::StreamThread(id.into(), messages))?;
                     }
+                    return Ok(round);
                 }
+                pending.clear();
             }
         }
     }
 }
 
+#[derive(Default)]
+struct ComputerTurn {
+    session: Option<String>,
+    overlay: Option<SafetyOverlay>,
+}
+
+impl ComputerTurn {
+    async fn close(&mut self, api: &Daemon) {
+        self.overlay = None;
+        if let Some(id) = self.session.take() {
+            let _ = checked(
+                api.request(Method::POST, &format!("{COMPUTER}/{id}/stop"))
+                    .timeout(std::time::Duration::from_secs(3)),
+            )
+            .await;
+            let _ = checked(
+                api.request(Method::DELETE, &format!("{COMPUTER}/{id}"))
+                    .timeout(std::time::Duration::from_secs(5)),
+            )
+            .await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run(
+        &mut self,
+        api: &Daemon,
+        computer_api: &Daemon,
+        events: &Events,
+        chat: &str,
+        model: &str,
+        history: &[Value],
+        options: &Options,
+        target: &'static str,
+    ) -> Result<()> {
+        let settings = if api.is_local() {
+            crate::workspace::get(api, "/api/v1/runtime/settings").await?
+        } else {
+            crate::workspace::get(api, "/api/v1/agent/capabilities")
+                .await
+                .unwrap_or_default()
+        };
+        let limit = settings["max_tool_rounds"].as_u64().unwrap_or(u64::MAX);
+        let mut options = options.clone();
+        let mut history = history.to_vec();
+        for index in 0..=limit {
+            if index == limit {
+                options.chat_computer = None;
+            }
+            let round = until_overlay_stops(
+                &mut self.overlay,
+                stream_round(api, events, chat, model, &history, &options),
+            )
+            .await??;
+            if round.calls.is_empty() || index == limit {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                !round.saved.is_empty(),
+                "The host did not save the Computer Use proposal"
+            );
+            history.extend(round.saved);
+            events.unbounded_send(Event::StreamThread(chat.into(), history.clone()))?;
+            let mut screenshots = Vec::new();
+            for call in round.calls {
+                let call_id = call["id"].as_str().context("Missing tool call ID")?;
+                let local_config = computer::ChatComputerConfig::load(
+                    &brazier_protocol::desktop::default_data_dir(),
+                );
+                let trusted = computer_api.has_local_control()
+                    && local_config.as_ref().is_ok_and(|config| {
+                        config.enabled
+                            && config.target == target
+                            && (config.without_asking
+                                || options.chat_computer_grants.allows(target, chat))
+                    });
+                let outcome =
+                    if local_config.is_ok_and(|config| config.enabled && config.target == target) {
+                        self.action(
+                            computer_api,
+                            api,
+                            events,
+                            chat,
+                            model,
+                            target,
+                            &call,
+                            trusted,
+                            &options.chat_computer_grants,
+                        )
+                        .await
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "Computer Use is no longer enabled for this target"
+                        ))
+                    };
+                let (output, screenshot) = match outcome {
+                    Ok(outcome) => outcome,
+                    Err(error) if error.is::<DesktopSafetyStopped>() => return Err(error),
+                    Err(error) => (format!("Error: {error}"), None),
+                };
+                append_tool_context(
+                    api,
+                    chat,
+                    &mut history,
+                    json!({"role":"tool","content":output,"tool_call_id": call_id}),
+                )
+                .await?;
+                if let Some(mut screenshot) = screenshot {
+                    screenshot["brazier_blob"]["call_id"] = json!(call_id);
+                    screenshots.push(screenshot);
+                }
+            }
+            for screenshot in screenshots {
+                append_tool_context(
+                    api,
+                    chat,
+                    &mut history,
+                    json!({"role":"user","content":[
+                        {"type":"text","text": COMPUTER_SCREENSHOT_NOTE}, screenshot
+                    ]}),
+                )
+                .await?;
+            }
+            events.unbounded_send(Event::StreamThread(chat.into(), history.clone()))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn action(
+        &mut self,
+        api: &Daemon,
+        chat_api: &Daemon,
+        events: &Events,
+        chat: &str,
+        model: &str,
+        target: &'static str,
+        call: &Value,
+        trusted: bool,
+        grants: &ChatComputerGrants,
+    ) -> Result<(String, Option<Value>)> {
+        let action = computer::parse_action(call, target)?;
+        let action_json = serde_json::to_value(&action)?;
+        if self.session.is_none() {
+            let session = computer::create_session(api, model, target).await?;
+            self.session = Some(session);
+        }
+        let id = self.session.as_deref().unwrap();
+        let base = format!("{COMPUTER}/{id}");
+        let requires_approval = action.requires_approval(ComputerPermissionMode::Ask);
+        if !requires_approval && !trusted {
+            let decision = ask_computer(
+                events,
+                chat,
+                target,
+                &action_json,
+                &Value::Null,
+                &mut self.overlay,
+            )
+            .await?;
+            if decision == ChatComputerDecision::Deny {
+                bail!("The user declined this action. Do not retry it.");
+            }
+            if decision == ChatComputerDecision::Session {
+                grants.allow(target, chat);
+            }
+        }
+        if target == "desktop" && self.overlay.is_none() {
+            let overlay = SafetyOverlay::start().await?;
+            checked(
+                api.local_request(&format!("{base}/safety-authority"))?
+                    .json(&json!({"active":true})),
+            )
+            .await?;
+            self.overlay = Some(overlay);
+        }
+        let exec = computer::post(
+            api,
+            "/api/v1/computer/exec",
+            json!({"session_id":id,"action":action}),
+        );
+        let mut result = until_overlay_stops(&mut self.overlay, exec).await??;
+        let needs_approval = result["needs_approval"] == true;
+        anyhow::ensure!(
+            !requires_approval
+                || needs_approval
+                || !matches!(result["status"].as_str(), Some("ok" | "finished")),
+            "Computer Use approval was not returned by the host"
+        );
+        if needs_approval {
+            let decision = if trusted {
+                ChatComputerDecision::Once
+            } else {
+                ask_computer(
+                    events,
+                    chat,
+                    target,
+                    &action_json,
+                    &result["execution_location"],
+                    &mut self.overlay,
+                )
+                .await?
+            };
+            let allowed = decision != ChatComputerDecision::Deny;
+            if allowed && !trusted && target == "desktop" {
+                events.unbounded_send(Event::Status(
+                    "Switch back to the target window. Executing in 4 seconds…".into(),
+                ))?;
+                until_overlay_stops(
+                    &mut self.overlay,
+                    tokio::time::sleep(std::time::Duration::from_secs(4)),
+                )
+                .await?;
+            }
+            result =
+                until_overlay_stops(&mut self.overlay, computer::review(api, &result, allowed))
+                    .await??;
+            if !allowed {
+                bail!("The user declined this action. Do not retry it.");
+            }
+            if decision == ChatComputerDecision::Session {
+                grants.allow(target, chat);
+            }
+        }
+        anyhow::ensure!(
+            matches!(result["status"].as_str(), Some("ok" | "finished")),
+            "Action stopped: {}",
+            text(&result["message"])
+        );
+        if !result["screenshot_base64"].is_string()
+            && let Ok(shot) = until_overlay_stops(
+                &mut self.overlay,
+                computer::post(api, &format!("{base}/screenshot"), json!({})),
+            )
+            .await?
+        {
+            result["screenshot_base64"] = shot["screenshot_base64"].clone();
+            result["mime_type"] = shot["mime_type"].clone();
+        }
+        let screenshot = if let (Some(encoded), Some(mime @ ("image/png" | "image/jpeg"))) = (
+            result["screenshot_base64"].as_str(),
+            result["mime_type"].as_str(),
+        ) {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+            let name = if mime == "image/png" {
+                "screenshot.png"
+            } else {
+                "screenshot.jpg"
+            };
+            Some(
+                until_overlay_stops(
+                    &mut self.overlay,
+                    attachment_part(chat_api, false, model, name, mime, &bytes),
+                )
+                .await??,
+            )
+        } else {
+            None
+        };
+        let mut output = if action_json["type"] == "screenshot" {
+            "Screenshot taken.".to_owned()
+        } else {
+            "Done.".to_owned()
+        };
+        let page = ["title", "url"]
+            .into_iter()
+            .filter_map(|key| result[key].as_str().filter(|value| !value.is_empty()))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if !page.is_empty() {
+            output.push_str(&format!(" Now showing: {page}."));
+        }
+        output.push_str(if screenshot.is_some() {
+            " The screenshot follows."
+        } else {
+            " No screenshot could be taken."
+        });
+        Ok((output, screenshot))
+    }
+}
+
+async fn ask_computer(
+    events: &Events,
+    chat: &str,
+    target: &'static str,
+    action: &Value,
+    location: &Value,
+    overlay: &mut Option<SafetyOverlay>,
+) -> Result<ChatComputerDecision> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    events.unbounded_send(Event::ChatComputer(
+        chat.into(),
+        ChatComputerProposal {
+            action: action.clone(),
+            target,
+            location: location.clone(),
+        },
+        send,
+    ))?;
+    let response = until_overlay_stops(overlay, receive).await;
+    events.unbounded_send(Event::ChatComputerResolved(chat.into()))?;
+    Ok(response?.unwrap_or(ChatComputerDecision::Deny))
+}
+
+async fn until_overlay_stops<T>(
+    overlay: &mut Option<SafetyOverlay>,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    if let Some(overlay) = overlay {
+        tokio::select! {
+            biased;
+            _ = overlay.stopped() => Err(DesktopSafetyStopped.into()),
+            value = future => Ok(value),
+        }
+    } else {
+        Ok(future.await)
+    }
+}
+
+#[derive(Debug)]
+struct DesktopSafetyStopped;
+
+impl std::fmt::Display for DesktopSafetyStopped {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("Desktop safety overlay stopped")
+    }
+}
+
+impl std::error::Error for DesktopSafetyStopped {}
+
+const COMPUTER_SCREENSHOT_NOTE: &str =
+    "[Automatic note from Brazier, not written by the user] Screenshot after the computer action.";
+
+pub(crate) fn is_computer_screenshot(message: &Value) -> bool {
+    message["role"] == "user"
+        && message["source"] == "tool"
+        && message["content"][0]["text"] == COMPUTER_SCREENSHOT_NOTE
+}
+
+async fn append_tool_context(
+    api: &Daemon,
+    chat: &str,
+    history: &mut Vec<Value>,
+    mut body: Value,
+) -> Result<()> {
+    body["parent_id"] = history.last().context("Missing Computer Use parent")?["id"].clone();
+    body["source"] = json!("tool");
+    let saved = computer::post(api, &format!("{CHATS}/{chat}/messages"), body).await?;
+    history.push(saved);
+    Ok(())
+}
+
 async fn run_stream_job(
     api: Daemon,
+    computer_api: Option<Daemon>,
     job: Job,
     events: Events,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
@@ -679,7 +1123,7 @@ async fn run_stream_job(
                     bail!("Wait for the current response before regenerating")
                 }
                 let result =
-                    stream_cancelable(&api, &events, &chat, &model, &history, &options, &mut cancel_rx)
+                    stream_cancelable(&api, computer_api.as_ref(), &events, &chat, &model, &history, &options, &mut cancel_rx)
                         .await;
                 if options.private {
                     return result;
@@ -717,6 +1161,7 @@ async fn run_stream_job(
                     events.unbounded_send(Event::StreamThread(chat.clone(), history.clone()))?;
                     return stream_cancelable(
                         &api,
+                        None,
                         &events,
                         &chat,
                         &model,
@@ -754,7 +1199,7 @@ async fn run_stream_job(
                 events.unbounded_send(Event::Saved(prompt))?;
                 events.unbounded_send(Event::StreamThread(chat.clone(), history.clone()))?;
                 let result =
-                    stream_cancelable(&api, &events, &chat, &model, &history, &options, &mut cancel_rx)
+                    stream_cancelable(&api, computer_api.as_ref(), &events, &chat, &model, &history, &options, &mut cancel_rx)
                         .await;
                 events.unbounded_send(Event::Watching(chat.clone(), true))?;
                 load_thread(&api, &events, &chat, Event::StreamThread).await?;
@@ -985,8 +1430,7 @@ async fn local() -> Result<Daemon> {
 pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
     let mut api: Option<Daemon> = None;
     let mut remote: Option<Daemon> = None;
-    let mut active_stream: Option<(tokio::sync::oneshot::Sender<()>, tokio::task::AbortHandle)> =
-        None;
+    let mut active_stream: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut next = jobs.recv().await;
     while let Some(job) = next {
         if let Job::Poll(poll) = job {
@@ -1051,40 +1495,49 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             continue;
         }
         if matches!(job, Job::Stop) {
-            if let Some((tx, _)) = active_stream.take() {
+            if let Some(tx) = active_stream.take() {
                 let _ = tx.send(());
             }
             next = jobs.recv().await;
             continue;
         }
         if matches!(job, Job::Send { .. } | Job::Regenerate { .. }) {
-            let bg = if let Some(host) = remote.as_ref() {
-                host.background_client()
-            } else {
-                if api.is_none() {
-                    match local().await {
-                        Ok(host) => api = Some(host),
-                        Err(err) => {
-                            let chat_id = match &job {
-                                Job::Send { chat, .. } | Job::Regenerate { chat, .. } => {
-                                    chat.clone()
-                                }
-                                _ => String::new(),
-                            };
-                            let _ = events.unbounded_send(Event::StreamFinished(chat_id, Err(err)));
-                            next = jobs.recv().await;
-                            continue;
-                        }
+            let computer = match &job {
+                Job::Send { options, .. } | Job::Regenerate { options, .. } => {
+                    options.chat_computer.is_some()
+                }
+                _ => false,
+            };
+            if (remote.is_none() || computer) && api.is_none() {
+                match local().await {
+                    Ok(host) => api = Some(host),
+                    Err(err) => {
+                        let chat_id = match &job {
+                            Job::Send { chat, .. } | Job::Regenerate { chat, .. } => chat.clone(),
+                            _ => String::new(),
+                        };
+                        let _ = events.unbounded_send(Event::StreamFinished(chat_id, Err(err)));
+                        next = jobs.recv().await;
+                        continue;
                     }
                 }
-                api.as_ref().unwrap().background_client()
+            }
+            let bg = remote
+                .as_ref()
+                .or(api.as_ref())
+                .unwrap()
+                .background_client();
+            let computer_api = if computer {
+                api.as_ref().map(Daemon::computer_client)
+            } else {
+                None
             };
-            if let Some((_, handle)) = active_stream.take() {
-                handle.abort();
+            if let Some(tx) = active_stream.take() {
+                let _ = tx.send(());
             }
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let handle = tokio::spawn(run_stream_job(bg, job, events.clone(), rx));
-            active_stream = Some((tx, handle.abort_handle()));
+            tokio::spawn(run_stream_job(bg, computer_api, job, events.clone(), rx));
+            active_stream = Some(tx);
             next = jobs.recv().await;
             continue;
         }
@@ -1099,9 +1552,9 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                 | Job::Work(
                     crate::workspace::Action::Claim(..) | crate::workspace::Action::Reconnect(_)
                 )
-        ) && let Some((_, handle)) = active_stream.take()
+        ) && let Some(tx) = active_stream.take()
         {
-            handle.abort();
+            let _ = tx.send(());
         }
         // A rejected remote connection must not tear down the working local daemon.
         let connecting = matches!(
@@ -1200,6 +1653,26 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
 mod tests {
     use super::*;
     #[test]
+    fn continuation_retains_three_screenshots_without_mutating_history() {
+        let history = (0..5)
+            .map(|id| {
+                json!({
+                    "role": "user", "source": "tool", "content": [
+                        {"type":"text","text":COMPUTER_SCREENSHOT_NOTE},
+                        {"type":"brazier_blob","brazier_blob":{"call_id":id}},
+                    ],
+                })
+            })
+            .collect::<Vec<_>>();
+        let request = completion(&history, false);
+        assert_eq!(
+            request.iter().filter(|m| m["content"].is_array()).count(),
+            3
+        );
+        assert_eq!(request[2]["content"][1]["brazier_blob"]["call_id"], 2);
+        assert!(history[0]["content"].is_array());
+    }
+    #[test]
     fn waiting_for_a_decision_still_needs_polling() {
         for status in ["running", "awaiting-approval"] {
             assert!(active_run(&json!({"status":status})))
@@ -1221,17 +1694,40 @@ mod tests {
             private: true,
             memory: true,
             tools: ["web".into()].into(),
+            chat_computer: Some("browser"),
             ..Default::default()
         };
         let body = options.body("model", &[], "chat", "parent");
         for key in [
             "builtin_tools",
+            "tools",
             "builtin_tool_names",
             "tool_choice",
             "brazier_memory",
         ] {
             assert!(body.get(key).is_none())
         }
+    }
+
+    #[test]
+    fn chat_computer_tool_uses_the_selected_target() {
+        let options = Options {
+            chat_computer: Some("desktop"),
+            ..Default::default()
+        };
+        let body = options.body("vision", &[], "chat", "parent");
+        assert_eq!(body["tools"][0]["function"]["name"], "computer_use");
+        assert_eq!(
+            body["tools"][0]["function"]["parameters"]["properties"]["action"]["enum"][0],
+            "screenshot"
+        );
+        assert!(
+            !body["tools"][0]["function"]["parameters"]["properties"]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("visit_url"))
+        );
+        assert_eq!(body["tool_choice"], "auto");
     }
     #[test]
     fn tool_results_group_only_for_display() {
@@ -1705,7 +2201,14 @@ mod tests {
             branching: false,
         };
         let (_cancel, cancel_rx) = tokio::sync::oneshot::channel();
-        run_stream_job(api.background_client(), stale, events.clone(), cancel_rx).await;
+        run_stream_job(
+            api.background_client(),
+            None,
+            stale,
+            events.clone(),
+            cancel_rx,
+        )
+        .await;
         assert!(matches!(
             responses.try_recv(),
             Ok(Event::Snapshot(chat, messages, false)) if chat == id && messages[0]["content"] == "Hello"

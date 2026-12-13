@@ -3,6 +3,7 @@ pub(crate) mod requests;
 pub(crate) mod rich_text;
 
 use crate::panels::{entries, form};
+use crate::domains::computer::chat_hook::{ChatComputerConfig, ChatComputerDecision, can_use_desktop_target};
 use crate::shell::Picker;
 use crate::workspace::Action as A;
 use crate::*;
@@ -31,6 +32,58 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
 }
 
 impl Desktop {
+    pub(crate) fn chat_computer_available(&self) -> bool {
+        !self.options.private
+            && !cfg!(windows)
+            && self.models.iter().any(|model| {
+                let caps = &model["capabilities"];
+                model["id"] == self.model
+                    && caps["tools"] != false
+                    && entries(&caps["input_modalities"]).iter().any(|mode| mode == "image")
+            })
+    }
+
+    pub(crate) fn load_chat_computer(&mut self) {
+        match ChatComputerConfig::load(&brazier_protocol::desktop::default_data_dir()) {
+            Ok(config) => self.chat_computer = config,
+            Err(error) => self.status = format!("{error:#}"),
+        }
+    }
+
+    pub(crate) fn chat_turn_options(&self) -> session::Options {
+        let mut options = self.options.clone();
+        options.chat_computer = self.chat_computer_target();
+        options.chat_computer_grants = self.chat_computer_grants.clone();
+        options
+    }
+
+    fn chat_computer_target(&self) -> Option<&'static str> {
+        if !self.chat_computer.enabled || !self.chat_computer_available() {
+            return None;
+        }
+        match self.chat_computer.target.as_str() {
+            "browser" => Some("browser"),
+            "desktop" if self.chat_desktop_available() => Some("desktop"),
+            _ => None,
+        }
+    }
+
+    fn chat_desktop_available(&self) -> bool {
+        self.queue_client.as_ref().is_some_and(|client| {
+            can_use_desktop_target(client.local_control || !client.api().is_local(), cfg!(windows))
+        })
+    }
+
+    fn update_chat_computer(&mut self, config: ChatComputerConfig) {
+        match config.save(&brazier_protocol::desktop::default_data_dir()) {
+            Ok(()) => {
+                self.chat_computer = config;
+                self.chat_computer_proposal = None;
+            }
+            Err(error) => self.status = format!("{error:#}"),
+        }
+    }
+
     fn conversation(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let mut thread = column()
             .id("thread")
@@ -93,6 +146,9 @@ impl Desktop {
         }
         let rows = chat_extras::structured_display(branch(&self.messages, self.leaf.as_deref()));
         for (i, (m, trace)) in rows.into_iter().enumerate() {
+            if session::is_computer_screenshot(&m) {
+                continue;
+            }
             let body = session::message_text(&m["content"]);
             let user = m["role"] == "user";
             let id = text(&m["id"]);
@@ -178,7 +234,7 @@ impl Desktop {
                                     chat: v.chat.clone(),
                                     model: v.model.clone(),
                                     history: branch(&v.messages, Some(&parent_turn)),
-                                    options: v.options.clone(),
+                                    options: v.chat_turn_options(),
                                 });
                                 cx.notify()
                             })),
@@ -227,7 +283,7 @@ impl Desktop {
                                     chat: v.chat.clone(),
                                     model: v.model.clone(),
                                     history: branch(&v.messages, Some(&turn)),
-                                    options: v.options.clone(),
+                                    options: v.chat_turn_options(),
                                 });
                                 cx.notify()
                             })),
@@ -358,6 +414,36 @@ impl Desktop {
         if !self.stats.is_empty() {
             thread = thread.child(div().text_xs().child(self.stats.clone()));
         }
+        if let Some((proposal, _)) = &self.chat_computer_proposal {
+            thread = thread.child(
+                card(cx, radius::GROUP)
+                    .w_full()
+                    .max_w(px(780.))
+                    .flex_shrink_0()
+                    .p(px(space::MD))
+                    .child(
+                        column().gap(px(space::SM))
+                            .child(format!("Computer Use · {}", proposal.target))
+                            .child(super::computer::execution_location(&proposal.location, "This computer", cx))
+                            .child(super::computer::format_computer_action(&proposal.action, cx))
+                            .child(
+                                row().gap(px(space::SM)).flex_wrap().children([
+                                    (ChatComputerDecision::Deny, "Deny"),
+                                    (ChatComputerDecision::Once, "Allow once"),
+                                    (ChatComputerDecision::Session, "Allow for this session"),
+                                ].into_iter().map(|(decision, label)| {
+                                    control(label, label, decision == ChatComputerDecision::Once, cx)
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if let Some((_, answer)) = v.chat_computer_proposal.take() {
+                                                let _ = answer.send(decision);
+                                            }
+                                            cx.notify();
+                                        }))
+                                })),
+                            ),
+                    ),
+            );
+        }
         if self.watching {
             thread = thread.child(caption("Finishing the reply on the host…", cx));
         }
@@ -411,7 +497,7 @@ impl Desktop {
                 || self.streaming
                 || self.model.is_empty()
                 || (!attached && self.draft.read(cx).value().trim().is_empty()));
-        let tools = self.options.tools.len();
+        let tools = self.options.tools.len() + usize::from(self.chat_computer_target().is_some());
         let bar = row()
             .gap(px(12.))
             .w_full()
@@ -844,6 +930,51 @@ impl Desktop {
             .when(self.picker.is_none(), |d| {
                 d.child(task("done", "Back to chat", A::Visit(Page::Chat), cx))
             });
+        if self.chat_computer_available() {
+            let enabled = self.chat_computer.enabled;
+            let desktop_available = self.chat_desktop_available();
+            body = body.child(
+                column().gap(px(space::XS))
+                    .child(control("chat-computer", "Computer Use", enabled, cx)
+                        .toggled(enabled)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.update_chat_computer(ChatComputerConfig {
+                                enabled: !v.chat_computer.enabled,
+                                ..v.chat_computer.clone()
+                            });
+                            cx.notify();
+                        })))
+                    .child(caption("Review Computer Use actions here in Chat.", cx))
+                    .when(enabled, |settings| {
+                        settings.child(row().gap(px(space::XS)).children(
+                            [("browser", "Browser"), ("desktop", "This Computer")].into_iter()
+                                .map(|(target, label)| {
+                                    let selected = self.chat_computer.target == target;
+                                    control(target, label, selected, cx)
+                                        .toggled(selected)
+                                        .disabled(target == "desktop" && !desktop_available)
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.update_chat_computer(ChatComputerConfig {
+                                                target: target.into(),
+                                                ..v.chat_computer.clone()
+                                            });
+                                            cx.notify();
+                                        }))
+                                }),
+                        )).child(control("chat-computer-without-asking", "Allow without asking",
+                            self.chat_computer.without_asking, cx)
+                            .toggled(self.chat_computer.without_asking)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.update_chat_computer(ChatComputerConfig {
+                                    without_asking: !v.chat_computer.without_asking,
+                                    ..v.chat_computer.clone()
+                                });
+                                cx.notify();
+                            })))
+                            .child(caption("When on, actions run without a separate Chat prompt.", cx))
+                    }),
+            );
+        }
         for (i, t) in rows.iter().enumerate() {
             let name = text(&t["name"]);
             let enabled = self.options.tools.contains(&name);

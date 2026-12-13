@@ -96,7 +96,7 @@ pub(crate) async fn execute(
         }
         Remove(id) => {
             checked(api.request(Method::DELETE, &format!("{CHATS}/{}", segment(&id)?))).await?;
-            events.unbounded_send(Event::Thread(String::new(), vec![]))?;
+            events.unbounded_send(Event::Removed(id))?;
             Page::Chat
         }
         Export(id) => {

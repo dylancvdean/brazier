@@ -33,6 +33,40 @@ impl Marker {
     }
 }
 
+pub(crate) struct SafetyOverlay {
+    _child: tokio::process::Child,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    _marker: Marker,
+}
+
+impl SafetyOverlay {
+    pub(crate) async fn start() -> Result<Self> {
+        let helper = std::env::current_exe()?.with_file_name("brazier-safety");
+        let mut child = Command::new(helper)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("Start the desktop safety helper")?;
+        let mut lines = BufReader::new(child.stdout.take().context("Missing safety pipe")?).lines();
+        let ready = timeout(Duration::from_secs(30), lines.next_line()).await??;
+        ensure!(
+            ready.as_deref() == Some("READY"),
+            "Could not show the safety indicator and reserve Escape"
+        );
+        let marker = Marker::acquire(&brazier_protocol::desktop::default_data_dir())?;
+        Ok(Self {
+            _child: child,
+            lines,
+            _marker: marker,
+        })
+    }
+
+    pub(crate) async fn stopped(&mut self) {
+        let _ = self.lines.next_line().await;
+    }
+}
+
 pub(crate) async fn run(
     api: &Daemon,
     goal: String,
@@ -53,23 +87,10 @@ pub(crate) async fn run(
         permissions["screen_capture"] == "granted" && permissions["input_injection"] == "granted",
         "Request screen capture and input permissions before starting"
     );
-    let helper = std::env::current_exe()?.with_file_name("brazier-safety");
-    let mut child = Command::new(helper)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("Start the desktop safety helper")?;
-    let mut lines = BufReader::new(child.stdout.take().context("Missing safety pipe")?).lines();
-    let ready = tokio::select! {
-    r=timeout(Duration::from_secs(30),lines.next_line())=>r??,
+    let mut overlay = tokio::select! {
+    r=SafetyOverlay::start()=>r?,
     _=jobs.recv()=>return Ok("Stopped".into())
     };
-    ensure!(
-        ready.as_deref() == Some("READY"),
-        "Could not show the safety indicator and reserve Escape"
-    );
-    let marker = Marker::acquire(&brazier_protocol::desktop::default_data_dir())?;
     let id = browser::create(api, goal.clone(), model.clone(), "desktop", mode).await?;
     let base = format!("{COMPUTER}/{}", segment(&id)?);
     let auth = format!("{base}/safety-authority");
@@ -82,7 +103,7 @@ pub(crate) async fn run(
     let result = match start {
         Ok(_) => tokio::select! {
         biased;
-        _=lines.next_line()=>Ok("Emergency stop".into()),
+        _=overlay.stopped()=>Ok("Emergency stop".into()),
         _=jobs.recv()=>Ok("Desktop stopped".into()),
         r=timeout(Duration::from_secs(600),steps(api,&id,&goal,&model,adapter,mode,events))=>r.unwrap_or_else(|_|Err(anyhow::anyhow!("Desktop session timed out"))),
         },
@@ -102,8 +123,6 @@ pub(crate) async fn run(
         .await
         .context("Could not revoke control. Quit the daemon immediately")?;
     }
-    drop(marker);
-    let _ = child.kill().await;
     result
 }
 

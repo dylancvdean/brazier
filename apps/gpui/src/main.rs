@@ -111,6 +111,12 @@ struct Desktop {
     build: configure::Build,
     fields: Fields,
     computer: domains::computer::Controls,
+    chat_computer: domains::computer::chat_hook::ChatComputerConfig,
+    chat_computer_proposal: Option<(
+        domains::computer::chat_hook::ChatComputerProposal,
+        tokio::sync::oneshot::Sender<domains::computer::chat_hook::ChatComputerDecision>,
+    )>,
+    chat_computer_grants: domains::computer::chat_hook::ChatComputerGrants,
     confirm_delete: bool,
     options: session::Options,
     decision: Option<tokio::sync::oneshot::Sender<bool>>,
@@ -284,6 +290,9 @@ impl Desktop {
             manage_page: Page::Models,
             modes: Value::Null,
             tools_request: false,
+            chat_computer: Default::default(),
+            chat_computer_proposal: None,
+            chat_computer_grants: Default::default(),
             underlying_connections: None,
             jobs,
             chats: vec![],
@@ -409,6 +418,7 @@ impl Desktop {
         self.leaf = None;
         self.reasoning.clear();
         self.chat_tools.clear();
+        self.chat_computer_proposal = None;
         self.stats.clear();
         self.watching = false;
         self.preview = None;
@@ -470,6 +480,7 @@ impl Desktop {
             self.stats.clear();
             self.reasoning.clear();
             self.chat_tools.clear();
+            self.chat_computer_proposal = None;
             self.reply.clear();
             self.status = "Sending…".into();
             self.streaming = self.jobs.send(job).is_ok();
@@ -656,6 +667,7 @@ impl Desktop {
                 }
             }
             Event::Removed(id) => {
+                self.chat_computer_grants.forget(&id);
                 self.chats.retain(|c| c["id"] != id);
                 self.matches = None;
                 if self.chat == id {
@@ -752,6 +764,17 @@ impl Desktop {
                     }
                 }
             }
+            Event::ChatComputer(chat, proposal, answer) => {
+                if self.streaming_here() && !self.options.private && chat == self.chat {
+                    self.chat_computer_proposal = Some((proposal, answer));
+                    self.scroll.scroll_to_bottom();
+                }
+            }
+            Event::ChatComputerResolved(chat) => {
+                if chat == self.chat {
+                    self.chat_computer_proposal = None;
+                }
+            }
             Event::Stats(v) => {
                 self.fast_model = session::fast_model(&v);
                 self.stats = format!(
@@ -816,6 +839,8 @@ impl Desktop {
             }
             Event::Host(host, profile, warning) => {
                 self.computer.reset_permissions();
+                self.chat_computer_proposal = None;
+                self.chat_computer_grants = Default::default();
                 for (_, (_, task)) in self.queued_in_flight.drain() {
                     task.abort();
                 }
@@ -1157,6 +1182,9 @@ impl Desktop {
                 }
             }
             Event::StreamFinished(chat_id, result) => {
+                if result.is_err() {
+                    self.chat_computer_proposal = None;
+                }
                 if let Some(expected) = self.new_title.take()
                     && result.is_ok()
                     && self.streaming
@@ -1284,6 +1312,7 @@ impl Desktop {
     fn stop_response(&mut self) {
         if self.streaming {
             let _ = self.jobs.send(Job::Stop);
+            self.chat_computer_proposal = None;
             self.streaming = false;
             self.status = "Stopping…".into();
         } else if self.watching && self.page == Page::Chat {
@@ -1310,7 +1339,7 @@ impl Desktop {
             chat: self.chat.clone(),
             model: self.model.clone(),
             prompt,
-            options: self.options.clone(),
+            options: self.chat_turn_options(),
             branching: self.leaf.is_some(),
             history: branch(&self.messages, self.leaf.as_deref()),
         });
@@ -1581,7 +1610,11 @@ fn main() {
             }
             #[cfg(target_os = "linux")]
             window.set_app_id("brazier");
-            let view = cx.new(|cx| Desktop::new(window, cx, handle, jobs, events));
+            let view = cx.new(|cx| {
+                let mut view = Desktop::new(window, cx, handle, jobs, events);
+                view.load_chat_computer();
+                view
+            });
             background::attach(&view, window, cx, requests, inbox);
             view
         })

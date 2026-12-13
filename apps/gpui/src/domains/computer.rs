@@ -89,7 +89,7 @@ fn target_label(target: &Value) -> (&'static str, Glyph) {
     }
 }
 
-fn execution_location(location: &Value, host: &str, cx: &App) -> Div {
+pub(crate) fn execution_location(location: &Value, host: &str, cx: &App) -> Div {
     let label = location["daemon_display_name"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -727,7 +727,7 @@ fn previous_url<'a>(steps: &'a Value, current: &str) -> Option<&'a str> {
     }
 }
 
-fn format_computer_action(action: &Value, cx: &App) -> Div {
+pub(crate) fn format_computer_action(action: &Value, cx: &App) -> Div {
     let kind = action["type"]
         .as_str()
         .or_else(|| action["action"].as_str())

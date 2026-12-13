@@ -131,6 +131,13 @@ impl Daemon {
         }
     }
 
+    pub(crate) fn computer_client(&self) -> Self {
+        Self {
+            local_control: self.local_control.clone(),
+            ..self.background_client()
+        }
+    }
+
     pub fn preference_scope(&self) -> String {
         if self.is_local() {
             return "local".into();
