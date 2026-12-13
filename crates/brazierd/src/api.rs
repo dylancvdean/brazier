@@ -9775,6 +9775,9 @@ async fn chat_completions(
                 conversation_id,
                 parent_id,
                 model: model.clone(),
+                persist_client_tool_calls: headers
+                    .get("x-brazier-persist-client-tool-calls")
+                    .is_some_and(|value| value == "1"),
             })
         }
         None => None,
@@ -10028,6 +10031,7 @@ struct PersistedTurn {
     conversation_id: String,
     parent_id: Option<String>,
     model: String,
+    persist_client_tool_calls: bool,
 }
 
 /// How often a waiting stream is told it is still waiting.
@@ -10182,7 +10186,7 @@ fn relay_turn(
         let mut answer = String::new();
         let mut reasoning = String::new();
         let mut media = Vec::new();
-        let mut client_tools = false;
+        let mut client_tools = None;
         // Why the turn ended early, and the error the client is still owed.
         let (unfinished, failure) = loop {
             let item = tokio::select! {
@@ -10216,8 +10220,8 @@ fn relay_turn(
                     }
                     false
                 }
-                Ok(StreamEvent::ClientToolCalls(_)) => {
-                    client_tools = true;
+                Ok(StreamEvent::ClientToolCalls(calls)) => {
+                    client_tools = Some(llama::tool_calls_to_json(calls));
                     false
                 }
                 Ok(StreamEvent::End) => true,
@@ -10225,9 +10229,18 @@ fn relay_turn(
                 Err(_) => break ("failed", Some(item)),
             };
             if ended {
-                // A turn that hands tool calls back to the client is not complete.
-                if !client_tools {
-                    match save_turn(&turn, transcript, answer, reasoning, media, None).await {
+                if client_tools.is_none() || turn.persist_client_tool_calls {
+                    match save_turn(
+                        &turn,
+                        transcript,
+                        answer,
+                        reasoning,
+                        media,
+                        client_tools,
+                        None,
+                    )
+                    .await
+                    {
                         Ok(saved) => {
                             *saved_turn
                                 .lock()
@@ -10249,7 +10262,7 @@ fn relay_turn(
         };
         // What was written before a stop or a failure is kept, marked as unfinished,
         // so the reply on screen does not vanish. The client reads it once the turn is over.
-        if !client_tools {
+        if client_tools.is_none() {
             let (transcript, cut) = finished_rounds(transcript);
             if let Some((text, thinking)) = cut {
                 answer = text;
@@ -10266,6 +10279,7 @@ fn relay_turn(
                 answer,
                 reasoning,
                 media,
+                None,
                 Some(unfinished),
             )
             .await
@@ -10332,6 +10346,7 @@ async fn save_turn(
     answer: String,
     reasoning: String,
     media: Vec<(String, brazier_runtime::tools::ToolMedia)>,
+    client_tool_calls: Option<Value>,
     // "cancelled" or "failed" for a reply that did not run to its end.
     unfinished: Option<&str>,
 ) -> anyhow::Result<Vec<Value>> {
@@ -10381,6 +10396,7 @@ async fn save_turn(
     // and one cut off after its tools ran, before any text, is still marked as cut off.
     if !answer.trim().is_empty()
         || !reasoning.trim().is_empty()
+        || client_tool_calls.is_some()
         || (unfinished.is_some() && !drafts.is_empty())
     {
         drafts.push(CreateMessage {
@@ -10388,7 +10404,7 @@ async fn save_turn(
             role: brazier_protocol::types::Role::Assistant,
             content: json!(answer),
             model: Some(turn.model.clone()),
-            tool_calls: None,
+            tool_calls: client_tool_calls,
             tool_call_id: None,
             source: None,
             correlation_id: None,
@@ -14742,6 +14758,7 @@ mod tests {
             conversation_id: conversation.id.clone(),
             parent_id: Some(parent.to_owned()),
             model: "test-model".to_owned(),
+            persist_client_tool_calls: false,
         };
         let slot = || Arc::new(std::sync::Mutex::new(None::<Value>));
 
@@ -14994,6 +15011,55 @@ mod tests {
             after_partial[13].content[0]["brazier_blob"]["sha256"],
             image.sha256
         );
+
+        for persist in [false, true] {
+            let (tx, source) = mpsc::channel(8);
+            let saved = slot();
+            let mut handoff = turn(&stored[3].id);
+            handoff.persist_client_tool_calls = persist;
+            let mut relayed = relay_turn(source, Some(handoff), Arc::clone(&saved));
+            for event in [
+                StreamEvent::Content("Let me look at the page.".into()),
+                StreamEvent::Reasoning("I need a screenshot.".into()),
+                StreamEvent::ClientToolCalls(vec![llama::AccumulatedToolCall {
+                    id: "chat-computer-1".into(),
+                    name: "computer_use".into(),
+                    arguments: r#"{"action":"screenshot"}"#.into(),
+                }]),
+                StreamEvent::End,
+            ] {
+                tx.send(Ok(event)).await.unwrap();
+            }
+            while relayed.recv().await.is_some() {}
+            let reported = saved.lock().unwrap().take();
+            let messages = state
+                .db
+                .user(ADMIN)
+                .list_messages(&conversation.id)
+                .await
+                .unwrap();
+            assert_eq!(messages.len(), 14 + usize::from(persist));
+            if persist {
+                let reported = reported.unwrap();
+                assert_eq!(reported[0]["id"], messages[14].id);
+                assert_eq!(reported[0]["parent_id"], stored[3].id);
+                assert_eq!(reported[0]["content"], "Let me look at the page.");
+                assert_eq!(
+                    reported[0]["metadata"]["reasoning_content"],
+                    "I need a screenshot."
+                );
+                assert_eq!(reported[0]["tool_calls"][0]["id"], "chat-computer-1");
+                assert_eq!(
+                    reported[0]["tool_calls"][0]["function"]["name"],
+                    "computer_use"
+                );
+            } else {
+                assert!(
+                    reported.is_none(),
+                    "legacy clients still save their own handoff"
+                );
+            }
+        }
     }
 
     #[tokio::test]
