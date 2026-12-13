@@ -19,6 +19,7 @@ pub(crate) enum Operation {
 }
 
 pub(super) async fn run(api: &Daemon, op: Operation, query: &str) -> Result<Value> {
+    let keep_preview = matches!(op, Operation::Settings(_));
     let mut preview = Value::Null;
     match op {
         Operation::Refresh => {}
@@ -71,10 +72,12 @@ pub(super) async fn run(api: &Daemon, op: Operation, query: &str) -> Result<Valu
     let key_path = format!("{ROOT}/key");
     let (catalogue, client, key) =
         tokio::try_join!(catalogue, get(api, &torrents_path), get(api, &key_path))?;
-    Ok(
-        json!({"catalogue":catalogue.json::<Value>().await?,"client":client,
-        "key_configured":key["configured"],"preview":preview}),
-    )
+    let mut data = json!({"catalogue":catalogue.json::<Value>().await?,"client":client,
+        "key_configured":key["configured"]});
+    if !keep_preview {
+        data["preview"] = preview;
+    }
+    Ok(data)
 }
 
 pub(crate) struct Form {
@@ -130,19 +133,19 @@ impl Form {
         }
     }
 
-    pub fn open(&mut self, data: &Value, w: &mut Window, cx: &mut Context<Desktop>) {
-        self.acknowledged = false;
-        self.selected.clear();
-        let files = entries(&data["preview"]["files"]);
-        if files
-            .iter()
-            .any(|file| text(&file["path"]).to_lowercase().ends_with(".gguf"))
-        {
-            self.engine = "llama.cpp";
+    pub fn open(
+        &mut self,
+        data: &mut Value,
+        previous: &Value,
+        w: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        if data.get("preview").is_some() {
+            self.reset_preview(&data["preview"]);
+        } else if let Some(preview) = previous.get("preview") {
+            data["preview"] = preview.clone();
         } else {
-            self.engine = "files";
-            self.selected
-                .extend(files.iter().map(|file| text(&file["path"])));
+            self.reset_preview(&Value::Null);
         }
         let settings = &data["client"]["settings"];
         for (i, (key, _)) in LIMITS.iter().enumerate() {
@@ -158,6 +161,22 @@ impl Form {
                     cx,
                 )
             });
+        }
+    }
+
+    fn reset_preview(&mut self, preview: &Value) {
+        self.acknowledged = false;
+        self.selected.clear();
+        let files = entries(&preview["files"]);
+        if files
+            .iter()
+            .any(|file| text(&file["path"]).to_lowercase().ends_with(".gguf"))
+        {
+            self.engine = "llama.cpp";
+        } else {
+            self.engine = "files";
+            self.selected
+                .extend(files.iter().map(|file| text(&file["path"])));
         }
     }
 }

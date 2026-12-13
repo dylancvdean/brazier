@@ -837,8 +837,10 @@ impl Desktop {
                 if matches!(page, Page::Files(_)) {
                     self.manage.hub_selected.clear();
                 }
-                if let Some(pirate) = data.get("pirate") {
-                    self.manage.pirate.open(pirate, window, cx);
+                if let Some(pirate) = data.get_mut("pirate") {
+                    self.manage
+                        .pirate
+                        .open(pirate, &self.panel["pirate"], window, cx);
                 }
                 if matches!(page, Page::Agents | Page::Agent(_)) && self.page != page {
                     self.fields
