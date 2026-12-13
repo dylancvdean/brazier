@@ -113,9 +113,13 @@ impl Connections {
     }
 
     pub fn update_devices(&mut self, data: Value) {
+        let previous = self.devices["access"]["tls_certificate_sha256"].as_str();
+        let current = data["access"]["tls_certificate_sha256"].as_str();
         if let Some((invite, _)) = &self.invite
-            && ((!invite["certificateSha256"].is_null()
-                && invite["certificateSha256"] != data["access"]["tls_certificate_sha256"])
+            && ((previous.is_some()
+                && current.is_some()
+                && invite["certificateSha256"].as_str() == previous
+                && previous != current)
                 || !items(&data["invites"])
                     .any(|p| p["id"] == invite["pairingId"] && remaining(p).is_some()))
         {

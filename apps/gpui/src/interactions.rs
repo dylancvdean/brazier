@@ -213,7 +213,8 @@ async fn invite_sheet_limits_access_and_retires_claimed_codes(cx: &mut TestAppCo
         data["invites"] =
             json!([{"id":"pending","expires_at":4102444800u64,"scopes":["inference"]}]);
         view.update(cx, |v, cx| {
-            let invite = json!({"pairingId":"pending","expiresAt":4102444800u64});
+            let invite = json!({"pairingId":"pending","expiresAt":4102444800u64,
+                "certificateSha256":"ab".repeat(32)});
             let qr = super::pairing::qr("test").unwrap();
             v.receive(Event::Invitation(invite, qr), w, cx);
             v.receive(
@@ -227,6 +228,14 @@ async fn invite_sheet_limits_access_and_retires_claimed_codes(cx: &mut TestAppCo
         assert!(view.read(cx).connections.pending());
         w.render_frame(cx);
         assert!(w.try_find("copy-invite").is_some());
+        for fingerprint in ["cd".repeat(32), "ef".repeat(32)] {
+            data["access"]["tls_certificate_sha256"] = json!(fingerprint);
+            view.update(cx, |v, cx| {
+                v.receive(Event::Devices(data.clone()), w, cx);
+                cx.notify();
+            });
+            assert!(view.read(cx).connections.invite.is_some());
+        }
         data["invites"][0]["consumed_at"] = json!("today");
         view.update(cx, |v, cx| {
             v.receive(Event::Devices(data), w, cx);
