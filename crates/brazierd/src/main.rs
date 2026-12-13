@@ -385,7 +385,8 @@ async fn serve(
     } else {
         0
     });
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(args.host, port))
+    let (listen_address, certificate) = listener_identity(&args, port, &data_dir)?;
+    let listener = tokio::net::TcpListener::bind(listen_address)
         .await
         .context("bind daemon listener")?;
     let address = listener.local_addr()?;
@@ -399,13 +400,6 @@ async fn serve(
         format!("http://{}", SocketAddr::new(loopback, address.port()))
     } else {
         address_url.clone()
-    };
-    // Loopback callers keep plaintext on the same port; other devices get the
-    // pinned self-signed certificate unless plaintext was explicitly allowed.
-    let certificate = if args.host.is_loopback() {
-        None
-    } else {
-        Some(brazierd::tls::load_or_create(&data_dir)?)
     };
     // Checked on every start, not only when serving HTTPS: the daemon may now
     // sit on loopback behind a proxy that still forwards the old credentials.
@@ -506,6 +500,33 @@ async fn serve(
     .await;
     state.computer_broker.close_browsers().await;
     result.context("serve daemon")
+}
+
+fn listener_identity(
+    args: &Args,
+    port: u16,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<(SocketAddr, Option<brazierd::tls::DaemonCertificate>)> {
+    let address = SocketAddr::new(args.host, port);
+    if args.host.is_loopback() {
+        return Ok((address, None));
+    }
+    match brazierd::tls::load_or_create(data_dir) {
+        Ok(certificate) => Ok((address, Some(certificate))),
+        Err(error) if brazierd::tls::repair_available(data_dir) => {
+            tracing::warn!(error = %format!("{error:#}"), "pairing TLS identity is damaged; serving only on loopback");
+            let loopback = if args.host.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            };
+            Ok((
+                SocketAddr::new(loopback, if args.desktop { 0 } else { port }),
+                None,
+            ))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn shutdown_signal(
@@ -614,6 +635,32 @@ mod tests {
     fn loopback_plaintext_remains_the_safe_default() {
         let args = Args::try_parse_from(["brazierd"]).unwrap();
         assert!(validate_remote_transport(&args).is_ok());
+    }
+
+    #[tokio::test]
+    async fn damaged_network_identity_falls_back_to_a_private_desktop_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tls")).unwrap();
+        let key = dir.path().join("tls/daemon-key-v3.der");
+        std::fs::write(&key, b"damaged").unwrap();
+        let args = Args::try_parse_from([
+            "brazierd",
+            "--desktop",
+            "--host",
+            "0.0.0.0",
+            "--allow-insecure-remote",
+        ])
+        .unwrap();
+        let (address, certificate) = listener_identity(&args, 7614, dir.path()).unwrap();
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        assert!(listener.local_addr().unwrap().ip().is_loopback());
+        assert_eq!(
+            address.port(),
+            0,
+            "leave the configured port free for repair"
+        );
+        assert!(certificate.is_none());
+        assert_eq!(std::fs::read(&key).unwrap(), b"damaged");
     }
 
     #[test]

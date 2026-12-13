@@ -106,7 +106,7 @@ fn read_identity(directory: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
     }
 }
 
-pub(crate) fn repair_available(data_dir: &Path) -> bool {
+pub fn repair_available(data_dir: &Path) -> bool {
     [
         ROTATED_IDENTITY_FILE,
         CERTIFICATE_FILE,
@@ -116,6 +116,14 @@ pub(crate) fn repair_available(data_dir: &Path) -> bool {
     ]
     .iter()
     .any(|name| data_dir.join("tls").join(name).symlink_metadata().is_ok())
+}
+
+pub(crate) fn identity_damaged(data_dir: &Path) -> bool {
+    repair_available(data_dir)
+        && read_identity(&data_dir.join("tls"))
+            .map_err(anyhow::Error::from)
+            .and_then(|(certificate, key)| build_identity(certificate, key))
+            .is_err()
 }
 
 pub(crate) fn rotate(data_dir: &Path) -> anyhow::Result<()> {

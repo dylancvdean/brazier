@@ -97,6 +97,7 @@ pub struct Status {
     /// The launching app opened the network listener itself; change it there.
     pub managed_by_launcher: bool,
     pub can_repair: bool,
+    pub identity_damaged: bool,
 }
 
 struct Open {
@@ -397,6 +398,7 @@ impl RemoteAccess {
                 tls_local_addresses: tls::certified_local_addresses(&self.data_dir, sha256),
                 managed_by_launcher: true,
                 can_repair: false,
+                identity_damaged: false,
             };
         }
         let open = self.open.lock().await;
@@ -410,6 +412,7 @@ impl RemoteAccess {
             }),
             managed_by_launcher: false,
             can_repair: tls::repair_available(&self.data_dir),
+            identity_damaged: open.is_none() && tls::identity_damaged(&self.data_dir),
         }
     }
 

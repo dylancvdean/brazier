@@ -520,6 +520,12 @@ impl Desktop {
         let local = self.host == "This computer";
         let listening = data["access"]["listening"] == true;
         let mut body = section_card(cx);
+        if local && data["access"]["identity_damaged"] == true {
+            body = body.child(notice(
+                "The pairing certificate is damaged. HTTPS is off. Use Re-pair to replace it.",
+                cx,
+            ));
+        }
         if let Some((invite, image)) = &c.invite {
             let encoded = format!("brazier-pairing:{invite}");
             let seconds = seconds_left(&invite["expiresAt"]);
