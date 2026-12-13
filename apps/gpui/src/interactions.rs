@@ -79,6 +79,42 @@ async fn chat_reconnect_follows_only_the_selected_non_private_turn(cx: &mut Test
 }
 
 #[gpui_kit::test]
+async fn reopening_a_streaming_conversation_selects_it_again(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            let id = "running";
+            v.receive(Event::Thread(id.into(), vec![]), w, cx);
+            v.start(Job::Send {
+                chat: id.into(),
+                model: "test".into(),
+                prompt: "Question".into(),
+                history: vec![],
+                options: Default::default(),
+                branching: false,
+            });
+            assert!(matches!(requests.try_recv(), Ok(Job::Send { .. })));
+            v.new_chat(false, w, cx);
+            let reply = vec![json!({"id":"a","role":"assistant","content":"Answer"})];
+            v.receive(Event::StreamThread(id.into(), reply.clone()), w, cx);
+            assert!(v.chat.is_empty() && v.messages.is_empty());
+
+            v.start(Job::Open(id.into()));
+            assert!(matches!(requests.try_recv(), Ok(Job::Open(chat)) if chat == id));
+            v.receive(Event::Thread(id.into(), vec![]), w, cx);
+            assert_eq!(v.chat, id);
+            v.receive(Event::Watching(id.into(), true), w, cx);
+            assert!(v.watching);
+            v.receive(Event::StreamThread(id.into(), reply), w, cx);
+            v.receive(Event::Watching(id.into(), false), w, cx);
+            v.receive(Event::StreamFinished(id.into(), Ok(())), w, cx);
+            assert_eq!(v.messages[0]["content"], "Answer");
+            assert!(!v.streaming && !v.watching);
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn trailing_chat_completion_preserves_the_rest_of_the_draft(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         w.input("Explain /mo", cx);

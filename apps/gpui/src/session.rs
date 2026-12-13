@@ -132,6 +132,7 @@ pub enum Event {
     ),
     Followup(String, uuid::Uuid, Result<Option<Value>>),
     Thread(String, Vec<Value>),
+    StreamThread(String, Vec<Value>),
     ApiKey(Value, String),
     Created(String, String),
     Title(String, String, String, Option<String>),
@@ -426,10 +427,19 @@ fn download_list(api: &Daemon, jobs: Result<Vec<Value>>) -> Result<Vec<Value>> {
 }
 
 pub async fn open(api: &Daemon, events: &Events, id: &str) -> Result<()> {
+    load_thread(api, events, id, Event::Thread).await
+}
+
+async fn load_thread(
+    api: &Daemon,
+    events: &Events,
+    id: &str,
+    thread_event: fn(String, Vec<Value>) -> Event,
+) -> Result<()> {
     let active = active_turn(api, id).await?;
     let messages = api.list(&format!("{CHATS}/{id}/messages")).await?;
 
-    events.unbounded_send(Event::Thread(id.to_owned(), messages))?;
+    events.unbounded_send(thread_event(id.to_owned(), messages))?;
     events.unbounded_send(Event::Watching(id.into(), active))?;
     Ok(())
 }
@@ -630,7 +640,7 @@ async fn stream_cancelable(
                             if options.private{
                                 let mut messages=history.to_vec();
                                 messages.push(json!({"id":uuid::Uuid::new_v4(),"parent_id":parent,"role":"assistant","content":answer,"model":model}));
-                                events.unbounded_send(Event::Thread(id.into(),messages))?;
+                                events.unbounded_send(Event::StreamThread(id.into(),messages))?;
                             }
                             return Ok(())
                         }
@@ -673,7 +683,7 @@ async fn run_stream_job(
                     return result;
                 }
                 events.unbounded_send(Event::Watching(chat.clone(), true))?;
-                open(&api, &events, &chat).await?;
+                load_thread(&api, &events, &chat, Event::StreamThread).await?;
                 refresh(&api, &events).await?;
                 result?;
             }
@@ -702,7 +712,7 @@ async fn run_stream_job(
                     let saved = json!({"id":uuid::Uuid::new_v4(),"role":"user","content":content,"parent_id":history.last().map(|m|&m["id"])});
                     history.push(saved);
                     events.unbounded_send(Event::Saved(prompt))?;
-                    events.unbounded_send(Event::Thread(chat.clone(), history.clone()))?;
+                    events.unbounded_send(Event::StreamThread(chat.clone(), history.clone()))?;
                     return stream_cancelable(
                         &api,
                         &events,
@@ -740,12 +750,12 @@ async fn run_stream_job(
                 .await?;
                 history.push(saved);
                 events.unbounded_send(Event::Saved(prompt))?;
-                events.unbounded_send(Event::Thread(chat.clone(), history.clone()))?;
+                events.unbounded_send(Event::StreamThread(chat.clone(), history.clone()))?;
                 let result =
                     stream_cancelable(&api, &events, &chat, &model, &history, &options, &mut cancel_rx)
                         .await;
                 events.unbounded_send(Event::Watching(chat.clone(), true))?;
-                open(&api, &events, &chat).await?;
+                load_thread(&api, &events, &chat, Event::StreamThread).await?;
                 refresh(&api, &events).await?;
                 return result;
             }

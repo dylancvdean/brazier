@@ -1001,16 +1001,15 @@ impl Desktop {
                         .unwrap_or_default();
                 }
             }
-            Event::Thread(id, messages) => {
+            Event::StreamThread(id, _)
+                if self.page != Page::Chat
+                    || self.chat != id
+                    || (id.is_empty() && self.streaming_revision != self.chat_revision) =>
+            {
+                return;
+            }
+            Event::Thread(id, messages) | Event::StreamThread(id, messages) => {
                 if self.options.private && !id.is_empty() {
-                    return;
-                }
-                if self.streaming
-                    && id == self.streaming_chat
-                    && (self.streaming_revision != self.chat_revision
-                        || self.page != Page::Chat
-                        || (!self.chat.is_empty() && self.chat != id))
-                {
                     return;
                 }
                 let changed = self.chat != id;
