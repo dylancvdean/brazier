@@ -472,6 +472,12 @@ impl Desktop {
 
     fn browser_viewport(&self, id: &str, cx: &Context<Self>) -> Div {
         let pending = !self.panel["pending"].is_null();
+        let refresh = A::RefreshPreview(
+            id.to_owned(),
+            self.panel["proposal"]
+                .is_object()
+                .then(|| self.panel["proposal"].clone()),
+        );
         let current = self.panel["url"]
             .as_str()
             .or_else(|| self.panel["session"]["url"].as_str())
@@ -490,9 +496,9 @@ impl Desktop {
                         icon_button("refresh-preview", Glyph::RefreshCw, "Refresh preview")
                             .disabled(pending)
                             .on_click(cx.listener({
-                                let id = id.to_owned();
+                                let refresh = refresh.clone();
                                 move |v, _, _, cx| {
-                                    v.start(Job::Work(A::RefreshPreview(id.clone())));
+                                    v.start(Job::Work(refresh.clone()));
                                     cx.notify();
                                 }
                             })),
@@ -598,12 +604,7 @@ impl Desktop {
                     )
                     .child(task("scroll-up", "Scroll Up", scroll(-480.), cx))
                     .child(task("scroll-down", "Scroll Down", scroll(480.), cx))
-                    .child(task(
-                        "capture-preview",
-                        "Capture preview",
-                        A::RefreshPreview(id.to_owned()),
-                        cx,
-                    )),
+                    .child(task("capture-preview", "Capture preview", refresh, cx)),
             );
         }
         viewport

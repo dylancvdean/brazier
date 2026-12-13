@@ -205,12 +205,22 @@ async fn preview_frame(api: &Daemon, id: &str) -> Result<Value> {
 pub(crate) async fn refresh_preview(
     api: &Daemon,
     id: String,
+    proposal: Option<Value>,
     events: &UnboundedSender<Event>,
 ) -> Result<()> {
-    let data = history(api, &id).await?;
+    let mut data = history(api, &id).await?;
     require_browser(&data["session"])?;
     let frame = preview_frame(api, &id).await?;
+    retain_proposal(&mut data, proposal);
     publish_preview(id, data, frame, events)
+}
+
+fn retain_proposal(data: &mut Value, proposal: Option<Value>) {
+    if data["proposal"].is_null()
+        && let Some(proposal) = proposal
+    {
+        data["proposal"] = proposal;
+    }
 }
 
 pub(crate) fn publish_preview(
@@ -359,6 +369,27 @@ fn publish_pending_approval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_refresh_preserves_drafts_but_prefers_daemon_approvals() {
+        let draft = json!({"type":"left_click","x":250,"y":500});
+        let approved_candidate = json!({"type":"type","text":"pending"});
+        let session = json!({"target":"browser","permission_mode":"ask"});
+        let mut data = json!({"steps":[]});
+        retain_proposal(&mut data, None);
+        assert!(data["proposal"].is_null());
+        retain_proposal(&mut data, Some(draft.clone()));
+        assert_eq!(data["proposal"], draft);
+
+        data["pending_browser_approval"] = json!({
+            "id":"a","session_id":"s","execution_location":{"kind":"daemon"},
+            "action":approved_candidate
+        });
+        restore_approval(&mut data, &session, "s").unwrap();
+        retain_proposal(&mut data, Some(draft));
+        assert_eq!(data["proposal"], approved_candidate);
+        assert_eq!(data["pending"]["approval_id"], "a");
+    }
 
     #[test]
     fn pending_approval_publishes_with_or_without_a_preview() -> Result<()> {

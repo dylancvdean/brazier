@@ -83,7 +83,7 @@ register_domains! {
         pages: [Page::Computer, Page::Control, Page::Steps(_)],
         actions: [Action::Permissions, Action::RevokeDesktop, Action::Desktop(..),
             Action::StartBrowser(..), Action::BrowserTask(..), Action::Suggest(..),
-            Action::RefreshPreview(_), Action::Submit(..), Action::Review(..),
+            Action::RefreshPreview(..), Action::Submit(..), Action::Review(..),
             Action::StopComputer(_), Action::DeleteComputer(_)]
     },
 }

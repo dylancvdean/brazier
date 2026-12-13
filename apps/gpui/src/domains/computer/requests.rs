@@ -66,8 +66,8 @@ pub(crate) async fn execute(
                 .await
                 .map(|()| None);
         }
-        RefreshPreview(id) => {
-            return browser::refresh_preview(api, id, events)
+        RefreshPreview(id, proposal) => {
+            return browser::refresh_preview(api, id, proposal, events)
                 .await
                 .map(|()| None);
         }

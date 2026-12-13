@@ -163,7 +163,7 @@ pub enum Action {
     RevokeDesktop,
     BrowserTask(String, String),
     Suggest(String, browser::Adapter),
-    RefreshPreview(String),
+    RefreshPreview(String, Option<Value>),
     Submit(String, Value),
     Review(String, Value, bool),
     StopComputer(String),
