@@ -136,7 +136,7 @@ pub struct RemoteAccess {
     open: Mutex<Option<Open>>,
     configuring: Mutex<()>,
     network_listening: Arc<AtomicBool>,
-    allow_remote_plaintext: Arc<AtomicBool>,
+    allow_remote_plaintext: tls::PlaintextPolicy,
 }
 
 static CONTROLLER: OnceLock<RemoteAccess> = OnceLock::new();
@@ -166,7 +166,7 @@ impl RemoteAccess {
             loopback: Mutex::new(None),
             configuring: Mutex::new(()),
             network_listening,
-            allow_remote_plaintext: Arc::default(),
+            allow_remote_plaintext: tls::PlaintextPolicy::new(false),
         }
     }
 
@@ -332,10 +332,10 @@ impl RemoteAccess {
             }
             self.enable(Some(settings.port)).await?;
             self.allow_remote_plaintext
-                .store(settings.allow_insecure_remote, Ordering::SeqCst);
+                .set(settings.allow_insecure_remote);
             self.set_loopback(db, None).await?;
         } else {
-            self.allow_remote_plaintext.store(false, Ordering::SeqCst);
+            self.allow_remote_plaintext.set(false);
             if !paired && status.enabled {
                 self.disable().await?;
             }
@@ -460,7 +460,7 @@ impl RemoteAccess {
                 let _ = open.task.await;
             }
             self.network_listening.store(false, Ordering::SeqCst);
-            self.allow_remote_plaintext.store(false, Ordering::SeqCst);
+            self.allow_remote_plaintext.set(false);
             drop(active);
             self.republish().await;
         }

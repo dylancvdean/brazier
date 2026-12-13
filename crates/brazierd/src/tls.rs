@@ -10,14 +10,12 @@
 //! other devices.
 
 use std::{
+    future::Future,
     io,
     net::SocketAddr,
     path::Path,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -28,7 +26,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, watch},
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
@@ -124,7 +122,24 @@ fn generate() -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
 
 pub enum DaemonStream {
     Plain(TcpStream),
+    RemotePlain(TcpStream, Pin<Box<dyn Future<Output = ()> + Send>>, bool),
     Tls(Box<TlsStream<TcpStream>>),
+}
+
+fn check_plaintext_policy(
+    revoked: &mut Pin<Box<dyn Future<Output = ()> + Send>>,
+    closed: &mut bool,
+    cx: &mut Context<'_>,
+) -> io::Result<()> {
+    *closed = *closed || revoked.as_mut().poll(cx).is_ready();
+    if *closed {
+        Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "Remote HTTP was disabled",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 impl AsyncRead for DaemonStream {
@@ -135,6 +150,10 @@ impl AsyncRead for DaemonStream {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::RemotePlain(stream, revoked, closed) => {
+                check_plaintext_policy(revoked, closed, cx)?;
+                Pin::new(stream).poll_read(cx, buf)
+            }
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
         }
     }
@@ -148,6 +167,10 @@ impl AsyncWrite for DaemonStream {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::RemotePlain(stream, revoked, closed) => {
+                check_plaintext_policy(revoked, closed, cx)?;
+                Pin::new(stream).poll_write(cx, buf)
+            }
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
         }
     }
@@ -155,6 +178,10 @@ impl AsyncWrite for DaemonStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::RemotePlain(stream, revoked, closed) => {
+                check_plaintext_policy(revoked, closed, cx)?;
+                Pin::new(stream).poll_flush(cx)
+            }
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
         }
     }
@@ -162,8 +189,43 @@ impl AsyncWrite for DaemonStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::RemotePlain(stream, ..) => Pin::new(stream).poll_shutdown(cx),
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PlaintextPolicy(watch::Sender<(bool, u64)>);
+
+impl PlaintextPolicy {
+    pub(crate) fn new(allowed: bool) -> Self {
+        Self(watch::channel((allowed, 0)).0)
+    }
+
+    pub(crate) fn set(&self, allowed: bool) {
+        self.0.send_if_modified(|state| {
+            if state.0 == allowed {
+                return false;
+            }
+            *state = (allowed, state.1.wrapping_add(1));
+            true
+        });
+    }
+
+    fn remote_stream(&self, stream: TcpStream) -> Result<DaemonStream, TcpStream> {
+        let mut policy = self.0.subscribe();
+        let (allowed, version) = *policy.borrow_and_update();
+        if !allowed {
+            return Err(stream);
+        }
+        Ok(DaemonStream::RemotePlain(
+            stream,
+            Box::pin(async move {
+                let _ = policy.wait_for(|state| state.1 != version).await;
+            }),
+            false,
+        ))
     }
 }
 
@@ -193,14 +255,14 @@ impl DaemonListener {
         Self::with_plaintext_policy(
             listener,
             acceptor,
-            Arc::new(AtomicBool::new(allow_remote_plaintext)),
+            PlaintextPolicy::new(allow_remote_plaintext),
         )
     }
 
     pub(crate) fn with_plaintext_policy(
         listener: TcpListener,
         acceptor: Option<TlsAcceptor>,
-        allow_remote_plaintext: Arc<AtomicBool>,
+        allow_remote_plaintext: PlaintextPolicy,
     ) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let (sender, accepted) = mpsc::channel(64);
@@ -260,7 +322,7 @@ impl DaemonListener {
 async fn classify(
     stream: TcpStream,
     acceptor: TlsAcceptor,
-    allow_remote_plaintext: &AtomicBool,
+    allow_remote_plaintext: &PlaintextPolicy,
     loopback: bool,
 ) -> Option<DaemonStream> {
     let mut first = [0_u8; 1];
@@ -278,10 +340,13 @@ async fn classify(
             Err(_) => None,
         };
     }
-    if loopback || allow_remote_plaintext.load(Ordering::SeqCst) {
+    if loopback {
         return Some(DaemonStream::Plain(stream));
     }
-    let mut stream = stream;
+    let mut stream = match allow_remote_plaintext.remote_stream(stream) {
+        Ok(stream) => return Some(stream),
+        Err(stream) => stream,
+    };
     let body = "This Brazier daemon requires HTTPS from other devices.\n";
     let response = format!(
         "HTTP/1.1 426 Upgrade Required\r\nUpgrade: TLS/1.2, HTTP/1.1\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
@@ -374,6 +439,31 @@ mod tests {
         // The client stays open while the server finishes its side.
         let accepted = server.await.unwrap();
         connected.is_ok() && accepted
+    }
+
+    #[tokio::test]
+    async fn disabling_http_revokes_an_existing_remote_stream() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let policy = PlaintextPolicy::new(true);
+        let mut stream = policy.remote_stream(socket).unwrap();
+        peer.write_all(b"a").await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'a');
+        policy.set(false);
+        policy.set(true);
+        assert_eq!(
+            stream.read_u8().await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(
+            stream.write_all(b"b").await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
     }
 
     #[tokio::test]
