@@ -159,10 +159,33 @@ fn decoder(source: &VideoSource, at: f64) -> Command {
     cmd
 }
 
-fn frames(source: &VideoSource, at: f64) -> Result<tokio::process::Child> {
-    Ok(decoder(source, at).args(["-map", "0:v:0", "-an", "-filter_threads", "1",
-        "-vf", "fps=24,scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=960:540:(ow-iw)/2:(oh-ih)/2",
-        "-pix_fmt", "rgba", "-threads", "1", "-f", "rawvideo", "pipe:1"]).spawn()?)
+fn frames(source: &VideoSource, at: f64, paced: bool) -> Result<tokio::process::Child> {
+    let scale = "scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=960:540:(ow-iw)/2:(oh-ih)/2";
+    let filters = if paced {
+        format!("fps={FPS},{scale}")
+    } else {
+        scale.to_owned()
+    };
+    Ok(decoder(source, at)
+        .args([
+            "-map",
+            "0:v:0",
+            "-an",
+            "-filter_threads",
+            "1",
+            "-vf",
+            &filters,
+            "-vsync",
+            "0",
+            "-pix_fmt",
+            "rgba",
+            "-threads",
+            "1",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .spawn()?)
 }
 
 pub(crate) fn ffplay(source: &VideoSource, at: f64) -> Command {
@@ -349,7 +372,10 @@ async fn video(
     updates: &mpsc::Sender<Update>,
     clock: Option<Arc<AudioClock>>,
 ) -> Result<()> {
-    let mut child = frames(source, request.at)?;
+    if request.at >= duration {
+        return show_end_frame(source, request.revision, duration, updates).await;
+    }
+    let mut child = frames(source, request.at, true)?;
     let mut pipe = child.stdout.take().context("Missing video pipe")?;
     let mut frame = 0;
     let mut start = Instant::now();
@@ -409,11 +435,59 @@ async fn video(
         frame += 1;
     }
     ensure!(
-        child.wait().await?.success() && (frame > 0 || request.at > 0.),
+        child.wait().await?.success(),
         "Could not decode video frames"
     );
+    if frame == 0 {
+        ensure!(request.at > 0., "Could not decode video frames");
+        return show_end_frame(source, request.revision, duration, updates).await;
+    }
     let _ = updates.send(Update::End(request.revision)).await;
     Ok(())
+}
+
+async fn show_end_frame(
+    source: &VideoSource,
+    revision: u64,
+    duration: f64,
+    updates: &mpsc::Sender<Update>,
+) -> Result<()> {
+    let mut lookback = 1.;
+    loop {
+        let start = (duration - lookback).max(0.);
+        let mut child = frames(source, start, false)?;
+        let mut pipe = child.stdout.take().context("Missing video pipe")?;
+        let mut last = vec![0; (WIDTH * HEIGHT * 4) as usize];
+        let mut next = last.clone();
+        let mut found = false;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), pipe.read_exact(&mut next))
+                .await
+                .context("Video decoder stalled")?
+            {
+                Ok(_) => {
+                    std::mem::swap(&mut last, &mut next);
+                    found = true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        ensure!(
+            child.wait().await?.success(),
+            "Could not decode video frames"
+        );
+        if found {
+            for pixel in last.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            let _ = updates.send(Update::Frame(revision, duration, last)).await;
+            let _ = updates.send(Update::End(revision)).await;
+            return Ok(());
+        }
+        ensure!(start > 0., "Could not decode video frames");
+        lookback *= 2.;
+    }
 }
 
 async fn segment(
@@ -424,7 +498,7 @@ async fn segment(
     updates: &mpsc::Sender<Update>,
     gain: Arc<AtomicU32>,
 ) -> Result<()> {
-    if !has_audio || !request.playing {
+    if !has_audio || !request.playing || request.at >= duration {
         return video(source, request, duration, updates, None).await;
     }
     let device = cpal::default_host()
@@ -926,7 +1000,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires FFmpeg"]
-    async fn seek_past_last_frame_ends_without_a_playback_error() -> Result<()> {
+    async fn seek_past_last_frame_displays_the_last_source_frame() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("slow.mp4");
         ensure!(
@@ -944,13 +1018,39 @@ mod tests {
             "Creating 16 fps sample"
         );
         let source = VideoSource::local(path)?;
-        let (tx, mut rx) = mpsc::channel(1);
+        let expected = decoder(&source, 0.)
+            .args([
+                "-vf",
+                "select=eq(n\\,31),scale=540:540,pad=960:540:210:0",
+                "-filter_threads",
+                "1",
+                "-pix_fmt",
+                "bgra",
+                "-threads",
+                "1",
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()
+            .await?;
+        ensure!(
+            expected.status.success() && !expected.stdout.is_empty(),
+            "Decoding reference frame"
+        );
+        let (tx, mut rx) = mpsc::channel(2);
         let request = Playback {
             at: 2. - 1. / FPS,
             playing: false,
             revision: 1,
         };
         video(&source, request, 2., &tx, None).await?;
+        let Some(Update::Frame(1, 2., last)) = rx.recv().await else {
+            panic!("Seeking to the tail did not display a frame");
+        };
+        assert_eq!(last, expected.stdout);
         assert!(matches!(rx.recv().await, Some(Update::End(1))));
         let request = Playback {
             at: 0.,
