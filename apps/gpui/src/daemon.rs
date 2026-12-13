@@ -24,18 +24,12 @@ impl Drop for Owner {
         if self.0.try_wait().is_ok_and(|status| status.is_some()) {
             return;
         }
-        #[cfg(unix)]
-        {
-            // The child has not been reaped, so its PID cannot be reused.
-            unsafe {
-                libc::kill(self.0.id() as _, libc::SIGTERM);
+        drop(self.0.stdin.take());
+        for _ in 0..60 {
+            if let Ok(Some(_)) = self.0.try_wait() {
+                return;
             }
-            for _ in 0..60 {
-                if let Ok(Some(_)) = self.0.try_wait() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            std::thread::sleep(Duration::from_millis(50));
         }
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -201,10 +195,11 @@ impl Daemon {
             if !started {
                 let child = Command::new(binary)
                     .arg("--desktop")
+                    .arg("--shutdown-on-stdin-close")
                     .arg("--data-dir")
                     .arg(dir)
                     .env_remove("BRAZIER_API_KEY")
-                    .stdin(Stdio::null())
+                    .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .spawn()
                     .with_context(|| format!("Start {}", binary.display()))?;

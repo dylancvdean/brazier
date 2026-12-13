@@ -35,6 +35,9 @@ struct Args {
     /// Publish owner-only readiness for local desktop launchers.
     #[arg(long, conflicts_with = "service")]
     desktop: bool,
+    /// Shut down when the launching desktop closes its private stdin pipe.
+    #[arg(long, requires = "desktop", conflicts_with = "api_keys_stdin")]
+    shutdown_on_stdin_close: bool,
     /// Override where service readiness metadata is written. It contains no
     /// credential and is owner-only on Unix.
     #[arg(long, requires = "service")]
@@ -486,6 +489,7 @@ async fn serve(
         automations_scheduler,
         hf_access_shutdown,
         hf_access_checker,
+        args.shutdown_on_stdin_close,
     ))
     .await;
     state.computer_broker.close_browsers().await;
@@ -499,6 +503,7 @@ async fn shutdown_signal(
     automations_scheduler: tokio::task::JoinHandle<()>,
     hf_access_shutdown: Arc<tokio::sync::Notify>,
     hf_access_checker: tokio::task::JoinHandle<()>,
+    shutdown_on_stdin_close: bool,
 ) {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
@@ -514,9 +519,25 @@ async fn shutdown_signal(
     };
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
+    let stdin_closed = async {
+        if !shutdown_on_stdin_close {
+            return std::future::pending::<()>().await;
+        }
+        let (closed, receiver) = tokio::sync::oneshot::channel();
+        // A blocking stdin read must not keep the Tokio runtime alive if another signal wins.
+        std::thread::spawn(move || {
+            if std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).is_ok() {
+                let _ = closed.send(());
+            }
+        });
+        if receiver.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::select! {
         () = ctrl_c => {},
         () = terminate => {},
+        () = stdin_closed => {},
     }
     hf_access_shutdown.notify_one();
     hf_access_checker.abort();
