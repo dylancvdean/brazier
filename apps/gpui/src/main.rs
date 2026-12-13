@@ -57,6 +57,7 @@ struct Desktop {
     connections: connections::Connections,
     welcome: onboarding::Welcome,
     zots: zots::ZotsState,
+    agent_editor: domains::agents::Editor,
     manage: manage_extras::ManageState,
     manage_page: Page,
     modes: Value,
@@ -259,6 +260,7 @@ impl Desktop {
             connections: connections::Connections::new(window, cx),
             welcome: onboarding::Welcome::new(window, cx),
             zots: zots::ZotsState::new(window, cx),
+            agent_editor: Default::default(),
             manage: manage_extras::ManageState::new(window, cx),
             manage_page: Page::Models,
             modes: Value::Null,
@@ -1343,7 +1345,11 @@ impl Render for Desktop {
             .line_height(relative(1.35))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .capture_key_down(cx.listener(Self::key_down))
+            .capture_key_down(cx.listener(|view, event, window, cx| {
+                if !view.agent_key_down(event, window, cx) {
+                    view.key_down(event, window, cx);
+                }
+            }))
             .on_action(cx.listener(Self::execute))
             .child(backdrop(cx))
             .child(self.toolbar(window, cx))

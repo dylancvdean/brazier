@@ -90,7 +90,8 @@ impl Page {
 pub struct AgentSettings {
     pub powerful: bool,
     pub permission_mode: &'static str,
-    pub worktree: bool,
+    pub worktree: Option<bool>,
+    pub enabled_tools: Option<Vec<String>>,
 }
 
 impl Default for AgentSettings {
@@ -98,7 +99,8 @@ impl Default for AgentSettings {
         Self {
             powerful: false,
             permission_mode: "ask",
-            worktree: false,
+            worktree: None,
+            enabled_tools: None,
         }
     }
 }
@@ -134,7 +136,7 @@ pub enum Action {
     Dictate(TranscriptTarget),
     Transcribe(std::path::PathBuf),
     CreateAgent(String, String, String, AgentSettings),
-    Worktree(String, bool),
+    ApplyAgentWorktree(String),
     EditMemory(String, String),
     DeleteMemory(String),
     FindMemory(String),

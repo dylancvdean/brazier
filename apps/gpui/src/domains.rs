@@ -69,7 +69,7 @@ register_domains! {
         pages: [Page::Agents, Page::Agent(_), Page::Zots],
         actions: [Action::Decide(..), Action::CompactAgent(_), Action::DeleteAgent(_),
             Action::Resume(..), Action::NewZot(..), Action::CreateAgent(..), Action::Run(..),
-            Action::CancelRun(..), Action::Worktree(..)]
+            Action::CancelRun(..), Action::ApplyAgentWorktree(_)]
     },
     generate => {
         pages: [Page::Generate],

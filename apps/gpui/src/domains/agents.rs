@@ -1,15 +1,18 @@
 pub(crate) mod requests;
+mod commands;
+mod editor;
+pub(crate) use editor::Editor;
 
 use crate::*;
 use crate::workspace::Action as A;
-use crate::panels::{entries, form, heading_role};
+use crate::panels::{entries, heading_role};
 
 pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<Desktop>) -> Div {
     match &view.page {
         Page::Agents => pane.child(view.workspace_scroll().child(view.new_agent(cx))),
         Page::Zots => pane.child(view.workspace_scroll().child(view.zots_workspace(cx))),
-        Page::Agent(id) => pane.child(view.workspace_panel(cx, |body| view.agents_panel(body, cx)))
-            .child(view.agent_composer(id, cx)),
+        Page::Agent(_) => pane.child(view.workspace_panel(cx, |body| view.agents_panel(body, cx)))
+            .child(view.agent_composer(cx)),
         _ => unreachable!(),
     }
 }
@@ -63,6 +66,10 @@ impl Desktop {
                             )),
                     ),
             );
+            body = body.child(self.agent_session_options(id, cx));
+            if let Some(editor) = self.agent_editor_panel(cx) {
+                body = body.child(editor);
+            }
             for (i, run) in entries(&data["runs"]).iter().enumerate() {
                 let status = text(&run["status"]);
                 if run["canResume"] == true {
@@ -278,6 +285,22 @@ impl Desktop {
                     );
                 }
             }
+            for (index, output) in entries(&data["tool_executions"]).iter().enumerate() {
+                if let Some(artifact) = output["artifact_id"].as_str() {
+                    let artifact = artifact.to_owned();
+                    body = body.child(
+                        control(
+                            ("agent-artifact", index),
+                            format!("Full output · {}", text(&output["tool"])),
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.open_agent_artifact(artifact.clone(), window, cx);
+                        })),
+                    );
+                }
+            }
             if let Some(q) = self.followups.get(id).filter(|q| !q.is_empty()) {
                 if self.paused_queues.contains(id) {
                     let key = id.clone();
@@ -310,80 +333,14 @@ impl Desktop {
                             }),
                         ));
             }
-            if !entries(&data["runs"]).iter().any(session::active_run) {
-                body = body.child(task(
-                    "tree",
-                    "Check worktree",
-                    A::Worktree(id.clone(), false),
-                    cx,
-                ));
-                if let Some(tree) = data.get("tree") {
-                    if tree.is_null() {
-                        body = body.child(caption("No managed worktree", cx));
-                    } else {
-                        let branch_name = text(&tree["branch"]);
-                        let changed = tree["changed_files"]
-                            .as_array()
-                            .or_else(|| tree["files"].as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| {
-                                        v.as_str()
-                                            .map(str::to_owned)
-                                            .or_else(|| v["path"].as_str().map(str::to_owned))
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        let diff_text = text(&tree["diff"]);
-                        let mut tree_card =
-                            section_card(cx).child(div().font_weight(FontWeight::SEMIBOLD).child(
-                                if branch_name.is_empty() {
-                                    "Worktree status".into()
-                                } else {
-                                    format!("Worktree · {branch_name}")
-                                },
-                            ));
-                        if changed.is_empty() {
-                            tree_card = tree_card.child(caption("No changed files detected.", cx));
-                        } else {
-                            tree_card = tree_card
-                                .child(caption(format!("{} changed files", changed.len()), cx))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(cx.theme().secondary_foreground)
-                                        .child(changed.join("\n")),
-                                );
-                        }
-                        if !diff_text.is_empty() {
-                            let preview: String = diff_text.chars().take(1500).collect();
-                            tree_card = tree_card.child(
-                                card(cx, 6.)
-                                    .p_2()
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(preview),
-                            );
-                        }
-                        body = body.child(tree_card).child(task(
-                            "apply",
-                            "Apply worktree changes to workspace",
-                            A::Worktree(id.clone(), true),
-                            cx,
-                        ));
-                    }
-                }
-            }
         }
         body
     }
 
-    pub(crate) fn agent_composer(&self, id: &str, cx: &Context<Self>) -> Div {
+    fn agent_composer(&self, cx: &Context<Self>) -> Div {
         let active = entries(&self.panel["runs"])
             .iter()
             .find(|r| session::active_run(r));
-        let key = id.to_owned();
         let mut actions = row().gap_2().child(
             icon_button("dictate-task", Glyph::Mic, "Dictate follow-up").on_click(cx.listener(
                 |v, _, _, cx| {
@@ -392,48 +349,37 @@ impl Desktop {
                 },
             )),
         );
-        let editor = if let Some(run) = active {
+        if active.is_some() {
             for interrupt in [true, false] {
-                let key = key.clone();
-                let run_id = text(&run["id"]);
                 let label = if interrupt {
                     "Interrupt and send"
                 } else {
                     "Queue follow-up"
                 };
                 actions = actions.child(control(label, label, !interrupt, cx).on_click(
-                    cx.listener(move |v, _, w, cx| {
-                        v.queue_agent(key.clone(), interrupt.then(|| run_id.clone()), w, cx)
-                    }),
+                    cx.listener(move |v, _, w, cx| v.send_agent_input(interrupt, w, cx)),
                 ));
             }
-            div().child(
-                Input::new(&self.fields.agent)
-                    .appearance(false)
-                    .bordered(false),
-            )
         } else {
-            form(
-                &self.fields.agent,
-                "Continue",
-                move |_, p, _| A::Run(key.clone(), p),
-                cx,
-            )
-        };
+            actions = actions.child(control("continue-agent", "Continue", true, cx)
+                .disabled(self.busy || self.agent_options_pending())
+                .on_click(cx.listener(|v, _, window, cx| v.send_agent_input(false, window, cx))));
+        }
         row().justify_center().px_4().pb_4().flex_shrink_0().child(
             section_card(cx)
                 .w_full()
                 .max_w(px(820.))
                 .border_color(cx.theme().input)
                 .p_3()
-                .child(editor)
+                .child(Input::new(&self.fields.agent).appearance(false).bordered(false))
+                .child(self.agent_command_suggestions(cx))
                 .child(actions),
         )
     }
 
     pub(crate) fn submit_agent(&mut self, cx: &mut Context<Self>) {
         let task = self.fields.agent.read(cx).value().trim().to_owned();
-        if !task.is_empty() && !self.model.is_empty() {
+        if !self.busy && !self.agent_options_pending() && !task.is_empty() && !self.model.is_empty() {
             self.start(Job::Work(A::CreateAgent(
                 self.model.clone(),
                 task,
@@ -457,22 +403,17 @@ impl Desktop {
             cx,
         )
         .tooltip("Toggle powerful runtime")
+        .disabled(self.busy || self.agent_options_pending())
         .toggled(settings.powerful)
         .on_click(cx.listener(|v, _, _, cx| {
             let s = &mut v.fields.agent_settings;
             s.powerful = !s.powerful;
+            s.enabled_tools = None;
+            v.agent_editor = Editor::default();
             cx.notify()
         }));
         let mut perm_row = row().gap_2().flex_wrap();
-        for (idx, (mode_id, label)) in [
-            ("ask", "Ask first"),
-            ("approve-for-me", "Approve for me"),
-            ("sandbox-only", "Sandbox only"),
-            ("skip-permissions", "Skip permissions"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (idx, (mode_id, label)) in editor::PERMISSIONS.into_iter().enumerate() {
             perm_row = perm_row.child(
                 control(
                     ("perm-mode", idx),
@@ -480,18 +421,29 @@ impl Desktop {
                     settings.permission_mode == mode_id,
                     cx,
                 )
+                .disabled(self.busy || mode_id == "skip-permissions")
+                .when(mode_id == "skip-permissions", |button| button.tooltip(
+                    "This mode needs an elevated-permission confirmation that this client does not support."
+                ))
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.fields.agent_settings.permission_mode = mode_id;
                     cx.notify();
                 })),
             );
         }
-        let tree = control("worktree", "Git worktree", settings.worktree, cx)
-            .toggled(settings.worktree)
-            .tooltip("Use a separate Git worktree")
+        let tree = control("worktree", match settings.worktree {
+            None => "Worktree · Auto",
+            Some(true) => "Worktree · Isolated",
+            Some(false) => "Worktree · Source",
+        }, settings.worktree == Some(true), cx)
+            .tooltip("Auto isolates Git folders. Click to cycle automatic, isolated, and source checkout.")
             .on_click(cx.listener(|v, _, _, cx| {
                 let s = &mut v.fields.agent_settings;
-                s.worktree = !s.worktree;
+                s.worktree = match s.worktree {
+                    None => Some(true),
+                    Some(true) => Some(false),
+                    Some(false) => None,
+                };
                 cx.notify()
             }));
         let local_host = self.hosts.current.is_none();
@@ -518,16 +470,16 @@ impl Desktop {
                 .detach();
             },
         ));
-        let settings = column()
-            .px_4()
-            .py_3()
-            .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
+        let settings = section_card(cx)
+            .w_full()
+            .max_w(px(820.))
+            .gap(px(space::SM))
             .flex_shrink_0()
+            .child(heading("Task workspace"))
             .child(
                 row()
-                    .gap_2()
+                    .gap(px(space::SM))
+                    .flex_wrap()
                     .child(
                         div()
                             .flex_1()
@@ -535,8 +487,17 @@ impl Desktop {
                             .child(Input::new(&self.fields.folder).small()),
                     )
                     .when(local_host, |r| r.child(browse))
+            )
+            .child(
+                row().gap(px(space::SM)).flex_wrap()
                     .child(tree)
-                    .child(mode),
+                    .child(mode)
+                    .child(control("new-agent-prompt", "System prompt", false, cx)
+                        .disabled(self.busy || self.agent_options_pending())
+                        .on_click(cx.listener(|v, _, window, cx| v.open_agent_prompt(window, cx))))
+                    .child(control("new-agent-tools", "Session tools", false, cx)
+                        .disabled(self.busy || self.agent_options_pending())
+                        .on_click(cx.listener(|v, _, window, cx| v.open_agent_tools(window, cx)))),
             )
             .child(perm_row);
         let mut prompts = row().justify_center().flex_wrap().gap_2().mt_2();
@@ -570,6 +531,7 @@ impl Desktop {
             folder.trim()
         };
         let disabled = self.busy
+            || self.agent_options_pending()
             || self.model.is_empty()
             || self.fields.agent.read(cx).value().trim().is_empty();
         let run = control("run-agent", "Run", true, cx)
@@ -579,13 +541,18 @@ impl Desktop {
                 b.bg(cx.theme().muted)
                     .text_color(cx.theme().muted_foreground)
             })
-            .on_click(cx.listener(|v, _, _, cx| {
-                v.submit_agent(cx);
+            .on_click(cx.listener(|v, _, window, cx| {
+                v.send_agent_input(false, window, cx);
             }));
         column()
             .w_full()
             .h_full()
-            .child(settings)
+            .child(row().justify_center().p(px(space::LG)).child(settings))
+            .when_some(self.agent_editor_panel(cx), |body, panel| {
+                body.child(row().justify_center().px(px(space::LG)).child(
+                    div().w_full().max_w(px(820.)).child(panel),
+                ))
+            })
             .child(
                 column()
                     .flex_1()
@@ -598,10 +565,10 @@ impl Desktop {
                         row()
                             .justify_center()
                             .size(px(54.))
-                            .rounded(px(14.))
+                            .rounded(px(radius::CARD))
                             .bg(cx.theme().accent)
                             .text_color(cx.theme().primary)
-                            .text_size(px(23.))
+                            .text_size(px(type_scale::TITLE))
                             .font_weight(FontWeight::BOLD)
                             .child(">_"),
                     )
@@ -616,19 +583,19 @@ impl Desktop {
                             )),
                     )
                     .when(self.model.is_empty(), |d| {
-                        d.child(
+                        d.child(row().justify_center().child(
                             control("agent-choose-model", "Choose a model", true, cx).on_click(
                                 cx.listener(|v, _, w, cx| v.show_picker(Picker::Models, w, cx)),
                             ),
-                        )
+                        ))
                     })
                     .child(prompts),
             )
             .child(
                 row().justify_center().px_4().pb_4().child(
-                    card(cx, 14.)
+                    card(cx, radius::CARD)
                         .border_color(cx.theme().input)
-                        .p(px(14.))
+                        .p(px(space::MD))
                         .flex()
                         .gap_2()
                         .w_full()
@@ -642,6 +609,7 @@ impl Desktop {
                                     .bordered(false),
                             ),
                         )
+                        .child(self.agent_command_suggestions(cx))
                         .child(
                             row()
                                 .w_full()

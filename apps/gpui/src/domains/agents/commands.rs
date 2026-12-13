@@ -1,0 +1,122 @@
+use super::*;
+use serde_json::json;
+
+const COMMANDS: [(&str, &str); 8] = [
+    ("/new", "Start a new task"),
+    ("/compact", "Compact the session context"),
+    ("/prompt", "Open the workspace system prompt"),
+    ("/worktree", "Inspect or isolate the workspace"),
+    ("/ask", "Ask before actions"),
+    ("/approve", "Approve safe actions for me"),
+    ("/sandbox", "Sandbox only"),
+    ("/skip", "Requires elevated-permission confirmation"),
+];
+
+fn completions(input: &str) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+    COMMANDS.into_iter().filter(move |(command, _)| {
+        input.starts_with('/') && command.starts_with(input)
+    })
+}
+
+impl Desktop {
+    pub(crate) fn agent_key_down(
+        &mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let key = &event.keystroke;
+        if !matches!(self.page, Page::Agents | Page::Agent(_))
+            || !matches!(key.key.as_str(), "enter" | "tab")
+            || key.modifiers.shift
+            || key.modifiers.alt
+            || self.picker.is_some()
+            || self.after_discard.is_some()
+            || !self.fields.agent.read(cx).focus_handle(cx).is_focused(window)
+            || self.fields.agent.read(cx).is_composing()
+        {
+            return false;
+        }
+        if key.key == "tab" {
+            let input = self.fields.agent.read(cx).value().to_ascii_lowercase();
+            let Some((command, _)) = completions(&input).next() else { return false };
+            self.fields.agent.update(cx, |field, cx| field.set_value(command, window, cx));
+        } else {
+            self.send_agent_input(key.modifiers.control, window, cx);
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        true
+    }
+
+    pub(super) fn send_agent_input(&mut self, interrupt: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.agent_options_pending() {
+            return;
+        }
+        let prompt = self.fields.agent.read(cx).value().trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        let active = entries(&self.panel["runs"]).iter()
+            .find(|run| session::active_run(run)).map(|run| text(&run["id"]));
+        let typed_command = prompt.to_ascii_lowercase();
+        if let Some((command, _)) = COMMANDS.into_iter().find(|(name, _)| typed_command == *name) {
+            if active.is_some() {
+                self.notice = "Stop the running task before using an agent command.".into();
+                cx.notify();
+                return;
+            }
+            let permission = match command {
+                "/ask" => Some("ask"),
+                "/approve" => Some("approve-for-me"),
+                "/sandbox" => Some("sandbox-only"),
+                _ => None,
+            };
+            match (command, self.page.clone()) {
+                ("/skip", _) => {
+                    self.notice = "Skip permissions requires an elevated-permission confirmation that this client does not support.".into();
+                }
+                ("/prompt", _) => self.open_agent_prompt(window, cx),
+                ("/new", Page::Agent(_)) => self.start(Job::Work(A::Visit(Page::Agents))),
+                ("/compact", Page::Agent(id)) => self.start(Job::Work(A::CompactAgent(id))),
+                ("/worktree", Page::Agent(id)) => {
+                    if self.panel["session"]["runtime_metadata"]["worktree"].is_object() {
+                        self.inspect_agent_worktree(id, window, cx);
+                    } else {
+                        self.patch_agent_session(id, json!({"confine_to_worktree":true}), window, cx);
+                    }
+                }
+                ("/worktree", Page::Agents) => {
+                    let settings = &mut self.fields.agent_settings;
+                    settings.worktree = Some(!settings.worktree.unwrap_or(true));
+                }
+                (_, Page::Agent(id)) if permission.is_some() => {
+                    self.patch_agent_session(id, json!({"permission_mode":permission}), window, cx);
+                }
+                (_, Page::Agents) if let Some(permission) = permission => {
+                    self.fields.agent_settings.permission_mode = permission;
+                }
+                _ => self.notice = "This command requires an existing agent session.".into(),
+            }
+            self.fields.agent.update(cx, |field, cx| field.set_value("", window, cx));
+        } else if let Page::Agent(id) = self.page.clone() {
+            if let Some(run) = active {
+                self.queue_agent(id, interrupt.then_some(run), window, cx);
+            } else {
+                self.start(Job::Work(A::Run(id, prompt)));
+            }
+        } else {
+            self.submit_agent(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn agent_command_suggestions(&self, cx: &Context<Self>) -> Div {
+        let value = self.fields.agent.read(cx).value().to_ascii_lowercase();
+        row().gap(px(space::XS)).flex_wrap().children(completions(&value).map(|(name, detail)| {
+            control(name, name, false, cx).tooltip(detail).on_click(cx.listener(
+                move |view, _, window, cx| {
+                    view.fields.agent.update(cx, |field, cx| field.set_value(name, window, cx));
+                    view.fields.agent.read(cx).focus_handle(cx).focus(window, cx);
+                },
+            ))
+        }))
+    }
+}

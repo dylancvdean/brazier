@@ -276,6 +276,9 @@ impl Desktop {
     pub(crate) fn workspace_scroll(&self) -> Stateful<Div> {
         column()
             .id(self.page.label())
+            .when(matches!(self.page, Page::Agents | Page::Agent(_)), |body| {
+                body.track_scroll(&self.agent_editor.scroll)
+            })
             .overflow_y_scroll()
             .flex_1()
             .min_h_0()
