@@ -12,7 +12,7 @@
 use std::{
     future::Future,
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -29,9 +29,12 @@ use tokio::{
     sync::{Semaphore, mpsc, watch},
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
-const CERTIFICATE_FILE: &str = "daemon-certificate-v2.der";
-const KEY_FILE: &str = "daemon-key-v2.der";
+const CERTIFICATE_FILE: &str = "daemon-certificate-v3.der";
+const PREVIOUS_CERTIFICATE_FILE: &str = "daemon-certificate-v2.der";
+const KEY_FILE: &str = "daemon-key-v3.der";
+const PREVIOUS_KEY_FILE: &str = "daemon-key-v2.der";
 /// The certificate served while the key exchange was elliptic-curve only.
 const CLASSICAL_FILES: [&str; 2] = ["daemon-certificate.der", "daemon-key.der"];
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,12 +53,14 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
         .with_context(|| format!("create {}", directory.display()))?;
     let certificate_path = directory.join(CERTIFICATE_FILE);
     let key_path = directory.join(KEY_FILE);
-    let (certificate, key) = match (std::fs::read(&certificate_path), std::fs::read(&key_path)) {
-        (Ok(certificate), Ok(key)) => (certificate, key),
+    let (certificate, key) = match read_identity(&directory) {
+        Ok(identity) => identity,
         _ => {
             let _ = std::fs::remove_file(&certificate_path);
             let _ = std::fs::remove_file(&key_path);
-            let (certificate, key) = generate(local_addresses())?;
+            let (certificate, key) = generate(advertised_address(
+                active_interfaces().map(|interface| (interface.ip(), interface.name)),
+            ))?;
             crate::service::write_new_private(&key_path, &key)?;
             std::fs::write(&certificate_path, &certificate)
                 .with_context(|| format!("write {}", certificate_path.display()))?;
@@ -82,6 +87,37 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
     })
 }
 
+fn read_identity(directory: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    match std::fs::read(directory.join(CERTIFICATE_FILE)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let der = std::fs::read(directory.join(PREVIOUS_CERTIFICATE_FILE))?;
+            if legacy_certificate_has_ip(&der) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "obsolete IP SAN policy",
+                ));
+            }
+            Ok((der, std::fs::read(directory.join(PREVIOUS_KEY_FILE))?))
+        }
+        Ok(der) => Ok((der, std::fs::read(directory.join(KEY_FILE))?)),
+        Err(error) => Err(error),
+    }
+}
+
+fn legacy_certificate_has_ip(der: &[u8]) -> bool {
+    parse_x509_certificate(der)
+        .ok()
+        .and_then(|(_, cert)| {
+            cert.subject_alternative_name().ok().flatten().map(|san| {
+                san.value
+                    .general_names
+                    .iter()
+                    .any(|name| matches!(name, GeneralName::IPAddress(_)))
+            })
+        })
+        .unwrap_or(true)
+}
+
 /// Whether the certificate from before the hybrid key exchange is still on
 /// disk. Credentials sent under it may have been recorded: revoke them, then
 /// call `forget_classical`.
@@ -105,16 +141,30 @@ pub fn forget_classical(data_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn local_addresses() -> impl Iterator<Item = IpAddr> {
+fn active_interfaces() -> impl Iterator<Item = if_addrs::Interface> {
     if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter(|interface| interface.is_oper_up() && !interface.is_loopback())
-        .map(|interface| interface.ip())
+}
+
+fn advertised_address(interfaces: impl Iterator<Item = (IpAddr, String)>) -> Option<Ipv4Addr> {
+    interfaces.find_map(|(ip, name)| {
+        let prefixes: &[_] = if cfg!(windows) {
+            &["Ethernet", "Wi-Fi"]
+        } else {
+            &["en", "eth", "wl"]
+        };
+        let IpAddr::V4(ip) = ip else { return None };
+        (ip.is_private() && prefixes.iter().any(|prefix| name.starts_with(prefix))).then_some(ip)
+    })
 }
 
 pub(crate) fn certified_local_addresses(data_dir: &Path, fingerprint: &str) -> Vec<IpAddr> {
-    let Ok(der) = std::fs::read(data_dir.join("tls").join(CERTIFICATE_FILE)) else {
+    let tls = data_dir.join("tls");
+    let Ok(der) = std::fs::read(tls.join(CERTIFICATE_FILE))
+        .or_else(|_| std::fs::read(tls.join(PREVIOUS_CERTIFICATE_FILE)))
+    else {
         return Vec::new();
     };
     if hex::encode(Sha256::digest(&der)) != fingerprint {
@@ -124,18 +174,21 @@ pub(crate) fn certified_local_addresses(data_dir: &Path, fingerprint: &str) -> V
     let Ok(cert) = rustls::server::ParsedCertificate::try_from(&der) else {
         return Vec::new();
     };
-    local_addresses()
+    active_interfaces()
+        .map(|interface| interface.ip())
         .filter(|ip| rustls::client::verify_server_name(&cert, &(*ip).into()).is_ok())
         .collect()
 }
 
-fn generate(addresses: impl IntoIterator<Item = IpAddr>) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+fn generate(address: Option<Ipv4Addr>) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     let key = rcgen::KeyPair::generate().context("generate daemon TLS key")?;
     let mut params = rcgen::CertificateParams::new(vec!["brazier.local".to_owned()])
         .context("build daemon TLS certificate")?;
-    params
-        .subject_alt_names
-        .extend(addresses.into_iter().map(rcgen::SanType::IpAddress));
+    if let Some(ip) = address {
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(ip.into()));
+    }
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "Brazier daemon");
@@ -429,15 +482,49 @@ mod tests {
 
     #[test]
     fn certificate_covers_only_the_configured_ip_addresses_and_brazier_hostname() {
-        let ip: IpAddr = "192.168.1.5".parse().unwrap();
+        let ip: Ipv4Addr = "192.168.1.5".parse().unwrap();
         let other: IpAddr = "192.168.1.7".parse().unwrap();
-        let (der, _) = generate([ip]).unwrap();
+        let (der, _) = generate(Some(ip)).unwrap();
         let der = CertificateDer::from(der);
         let cert = rustls::server::ParsedCertificate::try_from(&der).unwrap();
         assert!(rustls::client::verify_server_name(&cert, &ip.into()).is_ok());
         assert!(rustls::client::verify_server_name(&cert, &other.into()).is_err());
         assert!(
             rustls::client::verify_server_name(&cert, &"brazier.local".try_into().unwrap()).is_ok()
+        );
+    }
+
+    #[test]
+    fn only_dns_only_legacy_certificates_keep_their_fingerprint() {
+        for ip in [None, Some(Ipv4Addr::new(192, 168, 1, 5))] {
+            let directory = tempfile::tempdir().unwrap();
+            let tls = directory.path().join("tls");
+            std::fs::create_dir(&tls).unwrap();
+            let (der, key) = generate(ip).unwrap();
+            let original = hex::encode(Sha256::digest(&der));
+            std::fs::write(tls.join(PREVIOUS_CERTIFICATE_FILE), der).unwrap();
+            std::fs::write(tls.join(PREVIOUS_KEY_FILE), key).unwrap();
+            let certificate = load_or_create(directory.path()).unwrap();
+            assert_eq!(certificate.sha256 == original, ip.is_none());
+        }
+    }
+
+    #[test]
+    fn advertised_address_skips_vpn_and_selects_one_lan_address() {
+        let physical = if cfg!(windows) { "Wi-Fi" } else { "eth0" };
+        let ip = Ipv4Addr::new(192, 168, 1, 5);
+        let vpn = ("10.21.0.5".parse().unwrap(), "utun0".into());
+        assert_eq!(advertised_address([vpn.clone()].into_iter()), None);
+        assert_eq!(
+            advertised_address(
+                [
+                    vpn,
+                    (ip.into(), physical.into()),
+                    ("192.168.2.6".parse().unwrap(), physical.into())
+                ]
+                .into_iter()
+            ),
+            Some(ip)
         );
     }
 
