@@ -83,6 +83,35 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn making_a_zot_schedule_standalone_restores_default_tools() -> Result<()> {
+        let mut source = schedule_defaults();
+        source["id"] = json!("job");
+        source["prompt"] = json!("Summarize.");
+        source["agent_id"] = json!("restricted-zot");
+        source["allowed_tools"] = json!([]);
+        let Some(Change::Automation(Method::PATCH, _, body)) =
+            Record::Job.command(&source, json!({"agent_id":null}))?
+        else {
+            panic!("Expected a schedule update");
+        };
+        let patch: brazier_protocol::automations::UpdateScheduledJob =
+            serde_json::from_value(body)?;
+        assert_eq!(patch.agent_id, Some(None));
+        assert_eq!(
+            patch.allowed_tools,
+            Some(brazier_protocol::automations::default_zot_tools())
+        );
+
+        let Some(Change::Automation(Method::PATCH, _, body)) =
+            Record::Job.command(&source, json!({"name":"Renamed"}))?
+        else {
+            panic!("Expected a schedule update");
+        };
+        assert!(body.get("allowed_tools").is_none());
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
     fn webhook_changes_stay_in_host_automation_settings() -> Result<()> {
         for invalid in ["ftp://example.com", "https://", "not a URL"] {
             assert!(settings_change(&Value::Null, json!({"notify_webhook_url":invalid})).is_err());
@@ -242,6 +271,11 @@ impl Record {
                     && changes["agent_id"] != source["agent_id"]
                 {
                     changes["allowed_tools"] = json!([]);
+                } else if source["agent_id"].is_string()
+                    && changes.get("agent_id") == Some(&Value::Null)
+                {
+                    changes["allowed_tools"] =
+                        json!(brazier_protocol::automations::default_zot_tools());
                 }
                 ensure!(
                     source["kind"] == "dreaming" || !text(&merged["prompt"]).is_empty(),
