@@ -77,7 +77,7 @@ register_domains! {
     },
     voice => {
         pages: [Page::Voice],
-        actions: [Action::Live(..), Action::Dictate(_), Action::Transcribe(_)]
+        actions: [Action::Voice(_), Action::Dictate(_), Action::Transcribe(_)]
     },
     computer => {
         pages: [Page::Computer, Page::Control, Page::Steps(_)],
