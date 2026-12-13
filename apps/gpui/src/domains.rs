@@ -1,0 +1,88 @@
+use crate::{
+    Desktop, Page,
+    daemon::Daemon,
+    session::{Event, Job},
+    workspace::Action,
+};
+use anyhow::Result;
+use futures::channel::mpsc::UnboundedSender;
+use gpui_kit::{Context, Div, Window};
+use serde_json::Value;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+macro_rules! register_domains {
+    ($($domain:ident => { pages: [$($page:pat_param),+], actions: [$($(#[$attr:meta])* $action:pat_param),+] }),+ $(,)?) => {
+        $(pub(crate) mod $domain;)+
+
+        pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<Desktop>) -> Div {
+            match view.page {
+                $($($page)|+ => $domain::render(view, pane, window, cx),)+
+            }
+        }
+
+        pub(super) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
+            match page {
+                $($($page)|+ => $domain::requests::visit(api, page).await,)+
+            }
+        }
+
+        pub(super) async fn execute(
+            api: &Daemon,
+            action: Action,
+            events: &UnboundedSender<Event>,
+            jobs: &mut UnboundedReceiver<Job>,
+            notice: &mut String,
+        ) -> Result<Option<Page>> {
+            match action {
+                Action::Visit(page) => Ok(Some(page)),
+                $($($(#[$attr])* $action => $domain::requests::execute(api, action, events, jobs, notice).await,)+)+
+            }
+        }
+    };
+}
+
+register_domains! {
+    chat => {
+        pages: [Page::Chat, Page::Tools, Page::Memories, Page::Settings],
+        actions: [Action::FindMemory(_), Action::EditMemory(..), Action::DeleteMemory(_),
+            Action::MemoryPreference(_), Action::Memory(_), Action::Pin(..), Action::Rename(..),
+            Action::Remove(_), Action::Export(_), Action::Import(_)]
+    },
+    models => {
+        pages: [Page::Models, Page::Downloads, Page::Build, Page::Profile(_), Page::Recommendations,
+            Page::Archives(_), Page::Knowledge, Page::Runtimes, Page::Discover, Page::Files(_)],
+        actions: [Action::Profile(..), Action::Build(_), Action::CancelBuild(_), Action::Bundle(_),
+            Action::Recommended(..), Action::FindKnowledge(_), Action::InstallArchive(..),
+            Action::Search(..), Action::Download(..), Action::Transfer(..), Action::Load(_),
+            Action::Unload, Action::Runtime(..), Action::Install(_),
+            #[cfg(voice_enabled)] Action::Snapshot(..)]
+    },
+    platform => {
+        pages: [Page::Host, Page::Devices, Page::Users, Page::Updates, Page::Preferences(_),
+            Page::Customization, Page::Modes, Page::Support],
+        actions: [Action::Configure(_), Action::CheckInvite(_), Action::Claim(..),
+            Action::Reconnect(_), Action::Forget(_), Action::SetModes(_), Action::SupportBundle,
+            Action::Access(_), Action::Invite(_), Action::Revoke(..), Action::EditUser(..),
+            Action::IssueKey(_), Action::AddUser(_), Action::RenameHost(_)]
+    },
+    agents => {
+        pages: [Page::Agents, Page::Agent(_), Page::Zots],
+        actions: [Action::Decide(..), Action::CompactAgent(_), Action::DeleteAgent(_),
+            Action::Resume(..), Action::NewZot(..), Action::CreateAgent(..), Action::Run(..),
+            Action::CancelRun(..), Action::Worktree(..)]
+    },
+    generate => {
+        pages: [Page::Generate],
+        actions: [Action::Generate(..), Action::Preview(_), Action::Save(_)]
+    },
+    voice => {
+        pages: [Page::Voice],
+        actions: [Action::Live(..), Action::Dictate(_), Action::Transcribe(_)]
+    },
+    computer => {
+        pages: [Page::Computer, Page::Control, Page::Steps(_)],
+        actions: [Action::Permissions, Action::Desktop(..), Action::StartBrowser(..),
+            Action::BrowserTask(..), Action::Suggest(_), Action::Submit(..),
+            Action::Review(..), Action::StopComputer(_)]
+    },
+}

@@ -4,7 +4,7 @@ use Section::*;
 
 const RUNTIME: &str = "/api/v1/runtime/settings";
 const AUTOMATIONS: &str = "/api/v1/automations";
-pub(super) const AGENT: &str = "/api/v1/preferences/agent";
+pub(crate) const AGENT: &str = "/api/v1/preferences/agent";
 
 impl Section {
     fn path(self) -> &'static str {
@@ -20,7 +20,7 @@ impl Section {
     }
 }
 
-pub(super) async fn load(api: &Daemon, section: Section) -> Result<Value> {
+pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
     if section == Server {
         if !api.origin().starts_with("http://") {
             return Ok(json!({"remote":true}));
@@ -84,7 +84,7 @@ fn merge(mut current: Value, original: &Value, patch: &Value) -> Result<Value> {
     Ok(current)
 }
 
-pub(super) async fn save(api: &Daemon, change: Change) -> Result<(Section, String)> {
+pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, String)> {
     use Change::*;
     let section = match change {
         Settings(section, original, patch) => {
@@ -189,7 +189,7 @@ pub(super) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
 
 // Issue a normal revocable inference client. The host keeps the hash and
 // returns the secret once. No additional listener is needed for issuance.
-pub(super) async fn issue_key(api: &Daemon, name: &str) -> Result<(Value, String)> {
+pub(crate) async fn issue_key(api: &Daemon, name: &str) -> Result<(Value, String)> {
     ensure!(
         api.origin().starts_with("http://"),
         "Switch to this computer to create a key"

@@ -2,6 +2,63 @@
 use super::*;
 use gpui_kit::component::Sizable;
 
+pub mod type_scale {
+    pub const CAPTION: f32 = 11.;
+    pub const LABEL: f32 = 12.5;
+    pub const BODY: f32 = 13.;
+    pub const HEADING: f32 = 15.;
+    pub const TITLE: f32 = 21.;
+}
+
+pub mod space {
+    pub const HAIR: f32 = 2.;
+    pub const XS: f32 = 4.;
+    pub const SM: f32 = 8.;
+    pub const MD: f32 = 12.;
+    pub const LG: f32 = 16.;
+}
+
+pub mod radius {
+    pub const CONTROL: f32 = 7.;
+    pub const GROUP: f32 = 9.;
+    pub const CARD: f32 = 14.;
+}
+
+pub mod motion {
+    use super::*;
+    use std::time::Duration;
+
+    pub const CHROME_ENTER: Duration = Duration::from_millis(180);
+
+    pub fn reveal(id: &'static str, surface: Div, cx: &App) -> AnyElement {
+        if cx.reduce_motion() {
+            surface.into_any_element()
+        } else {
+            surface
+                .with_animation(id, Animation::new(CHROME_ENTER), |d, progress| {
+                    d.opacity(progress)
+                })
+                .into_any_element()
+        }
+    }
+}
+
+pub fn backdrop(cx: &App) -> AnyElement {
+    let tint = cx
+        .theme()
+        .primary
+        .opacity(if cx.theme().is_dark() { 0.07 } else { 0.045 });
+    motion::reveal(
+        "workspace-backdrop",
+        div().absolute().inset_0().bg(linear_gradient(
+            205.,
+            linear_color_stop(tint, 0.),
+            linear_color_stop(transparent_black(), 0.72),
+        )),
+        cx,
+    )
+}
+
 pub fn sync(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
     let (accent, light, ink, fill) =
@@ -29,7 +86,7 @@ pub fn sync(window: &mut Window, cx: &mut App) {
             theme.primary.opacity(0.12)
         };
         theme.accent_foreground = theme.primary;
-        theme.ring = theme.primary.opacity(0.5);
+        theme.ring = theme.primary.opacity(0.8);
         theme.caret = theme.primary;
         theme.button = theme.group_box;
         theme.button_hover = theme.muted;
@@ -43,7 +100,12 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.tokens.primary = theme.primary.into();
         theme.tokens.switch = color(0x424248, 0xbcbcc4).into();
         theme.tokens.switch_thumb = color(0x161618, 0xffffff).into();
-        theme.radius = px(7.);
+        theme.tokens.button_hover = theme.button_hover.into();
+        theme.tokens.button_active = theme.button_active.into();
+        theme.tokens.button_primary_hover = theme.button_primary_hover.into();
+        theme.tokens.button_primary_active = theme.button_primary_active.into();
+        theme.tokens.accent = theme.accent.into();
+        theme.radius = px(radius::CONTROL);
         theme.shadow = false;
     });
 }
@@ -58,10 +120,10 @@ pub fn card(cx: &App, radius: f32) -> Div {
 
 pub fn group(cx: &App) -> Div {
     row()
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().secondary)
+        .p(px(space::HAIR))
+        .gap(px(space::HAIR))
+        .rounded(px(radius::GROUP))
+        .bg(cx.theme().muted)
 }
 
 pub fn segment(id: impl Into<ElementId>, label: &'static str, active: bool, cx: &App) -> Button {
@@ -69,7 +131,7 @@ pub fn segment(id: impl Into<ElementId>, label: &'static str, active: bool, cx: 
         .ghost()
         .h(px(28.))
         .px(px(10.))
-        .rounded(px(6.))
+        .rounded(px(radius::CONTROL))
         .cursor_pointer()
         .toggled(active)
         .accessibility_label(label)
@@ -79,7 +141,7 @@ pub fn segment(id: impl Into<ElementId>, label: &'static str, active: bool, cx: 
         })
         .child(
             div()
-                .text_size(px(12.5))
+                .text_size(px(type_scale::LABEL))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -93,6 +155,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: Glyph, hint: &'static str) ->
     Button::new(id)
         .small()
         .size(px(28.))
+        .rounded(px(radius::CONTROL))
         .icon(name)
         .accessibility_label(hint)
         .tooltip(hint)
@@ -117,7 +180,7 @@ pub fn list_button(id: impl Into<ElementId>, title: String, active: bool, cx: &A
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(13.))
+                .text_size(px(type_scale::BODY))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -129,7 +192,7 @@ pub fn list_button(id: impl Into<ElementId>, title: String, active: bool, cx: &A
 
 pub fn caption(label: impl Into<SharedString>, cx: &App) -> Div {
     div()
-        .text_size(px(11.))
+        .text_size(px(type_scale::CAPTION))
         .text_color(cx.theme().muted_foreground)
         .font_weight(FontWeight::SEMIBOLD)
         .child(label.into())
@@ -225,7 +288,7 @@ pub fn choice_button(
 }
 
 pub fn section_card(cx: &App) -> Div {
-    card(cx, 14.)
+    card(cx, radius::CARD)
         .flex()
         .flex_col()
         .gap_3()
@@ -253,7 +316,7 @@ pub fn panel_title(icon: Glyph, title: &'static str, cx: &App) -> Div {
 
 pub fn page_title(title: &'static str) -> Div {
     div()
-        .text_size(px(21.))
+        .text_size(px(type_scale::TITLE))
         .font_weight(FontWeight::SEMIBOLD)
         .child(title)
 }

@@ -246,7 +246,9 @@ impl QueueClient {
         let events = self.events.clone();
         self.runtime
             .spawn(async move {
-                let result = crate::workspace::try_followup(&api, &session, run, &prompt).await;
+                let result =
+                    crate::domains::agents::requests::try_followup(&api, &session, run, &prompt)
+                        .await;
                 let _ = events.unbounded_send(Event::Followup(session, run, result));
             })
             .abort_handle()

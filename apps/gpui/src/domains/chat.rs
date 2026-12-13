@@ -1,0 +1,1068 @@
+pub(crate) mod requests;
+
+use crate::*;
+use crate::workspace::Action as A;
+use crate::panels::{entries, form};
+use crate::shell::Picker;
+
+pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<Desktop>) -> Div {
+    match view.page {
+        Page::Chat => pane.child(view.conversation(window, cx)),
+        _ => pane.child(view.workspace_panel(cx, |body| match view.page {
+            Page::Tools => view.tools_panel(body, cx),
+            Page::Memories => view.memories_panel(body, cx),
+            Page::Settings => view.settings_panel(body, cx),
+            _ => unreachable!(),
+        })),
+    }
+}
+
+impl Desktop {
+    fn conversation(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let mut thread = column()
+            .id("thread")
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .gap(px(26.))
+            .px(px(28.))
+            .py(px(22.));
+        if self.messages.is_empty() && !self.busy && self.reply.is_empty() {
+            let private = self.options.private;
+            thread = thread.child(
+                column()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(14.))
+                    .child(tile(private, cx))
+                    .child(
+                        div()
+                            .text_size(px(24.))
+                            .line_height(px(29.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if private {
+                                "Incognito chat"
+                            } else {
+                                "What’s on your mind?"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_color(cx.theme().secondary_foreground.opacity(0.8))
+                            .child(if private {
+                                "This conversation won’t appear in your history."
+                            } else if cfg!(target_os = "macos") {
+                                "Chat with your models on this Mac or a connected host."
+                            } else {
+                                "Chat with your models on this computer or a connected host."
+                            }),
+                    )
+                    .when(self.model.is_empty(), |d| {
+                        d.child(
+                            task(
+                                "setup",
+                                "Set Up a Model…",
+                                Command::Visit(Page::Recommendations),
+                                cx,
+                            )
+                            .primary()
+                            .self_center()
+                            .mt_1()
+                            .text_color(cx.theme().primary_foreground)
+                            .bg(cx.theme().primary),
+                        )
+                    }),
+            );
+        }
+        let rows = chat_extras::structured_display(branch(&self.messages, self.leaf.as_deref()));
+        for (i, (m, trace)) in rows.into_iter().enumerate() {
+            let body = text(&m["content"]);
+            let mut media = column().gap_1();
+            if let Some(parts) = m["content"].as_array() {
+                for (j, part) in parts.iter().enumerate() {
+                    let blob = &part["brazier_blob"];
+                    let mime = blob["mime_type"].as_str();
+                    if !matches!(
+                        mime,
+                        Some(
+                            "image/png"
+                                | "image/jpeg"
+                                | "image/webp"
+                                | "image/gif"
+                                | "video/mp4"
+                                | "video/webm"
+                        )
+                    ) {
+                        continue;
+                    }
+                    let index = (i as u64) << 32 | j as u64;
+                    let hash = text(&blob["sha256"]);
+                    if let Some(image) = self.image_cache.get(&hash) {
+                        media = media.child(
+                            img(image.clone())
+                                .id(("inline-media", index))
+                                .max_w(px(440.))
+                                .max_h(px(320.))
+                                .rounded(px(8.))
+                                .object_fit(ObjectFit::Contain),
+                        );
+                    } else {
+                        media = media.child(task(
+                            ("show-media", index),
+                            format!("Preview {}", blob["name"].as_str().unwrap_or("media")),
+                            Command::Preview(blob.clone()),
+                            cx,
+                        ));
+                        if let Some((phash, image)) = &self.preview
+                            && blob["sha256"] == *phash
+                        {
+                            media = media.child(
+                                img(image.clone())
+                                    .id(("media", index))
+                                    .w_full()
+                                    .h(px(320.))
+                                    .object_fit(ObjectFit::Contain),
+                            );
+                        }
+                    }
+                }
+            }
+            let user = m["role"] == "user";
+            let id = text(&m["id"]);
+            let label = if user { "You" } else { "Brazier" };
+            let copy = body.clone();
+            let copy_id = id.clone();
+            let copied = self.copied_id.as_ref().is_some_and(|(cid, at)| {
+                cid == &id && at.elapsed() < std::time::Duration::from_millis(1500)
+            });
+            let show = self.details.contains(&id);
+            let details_id = id.clone();
+            let mut header = row()
+                .gap_1()
+                .h(px(26.))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .ml_1()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .when(!user, |d| d.child(text(&m["model"]))),
+                )
+                .when(!trace.is_empty(), |d| {
+                    d.child(control(("details", i), trace.summary(), show, cx).on_click(
+                        cx.listener(move |view, _, _, cx| {
+                            if !view.details.remove(&details_id) {
+                                view.details.insert(details_id.clone());
+                            }
+                            cx.notify()
+                        }),
+                    ))
+                })
+                .child(
+                    icon_button(("fork", i), Glyph::GitBranch, "Branch here")
+                        .ghost()
+                        .size(px(22.))
+                        .text_color(cx.theme().muted_foreground)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if !view.busy {
+                                view.leaf = Some(id.clone());
+                                cx.notify()
+                            }
+                        })),
+                )
+                .child(
+                    icon_button(
+                        ("copy", i),
+                        if copied { Glyph::Check } else { Glyph::Copy },
+                        if copied { "Copied" } else { "Copy" },
+                    )
+                    .ghost()
+                    .size(px(22.))
+                    .text_color(if copied {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                        v.copied_id = Some((copy_id.clone(), std::time::Instant::now()));
+                        cx.notify();
+                    })),
+                );
+            if !user && !self.busy && !self.watching && !self.streaming && !self.model.is_empty() {
+                let parent_turn = text(&m["parent_id"]);
+                if !parent_turn.is_empty() {
+                    header = header.child(
+                        icon_button(("retry-asst", i), Glyph::RotateCw, "Regenerate")
+                            .ghost()
+                            .size(px(22.))
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.leaf = Some(parent_turn.clone());
+                                v.start(Job::Regenerate {
+                                    chat: v.chat.clone(),
+                                    model: v.model.clone(),
+                                    history: branch(&v.messages, Some(&parent_turn)),
+                                    options: v.options.clone(),
+                                });
+                                cx.notify()
+                            })),
+                    );
+                }
+            }
+            if user && !self.busy && !self.watching {
+                let turn = text(&m["id"]);
+                {
+                    let (original, restored) = session::edit_content(&m["content"]);
+                    let parent = text(&m["parent_id"]);
+                    header = header.child(
+                        icon_button(("edit", i), Glyph::Pencil, "Edit")
+                            .ghost()
+                            .size(px(22.))
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                if !v.draft.read(cx).value().is_empty()
+                                    || !v.options.files.is_empty()
+                                    || !v.options.restored.is_empty()
+                                {
+                                    v.status =
+                                        "Clear your draft and attachments before editing.".into();
+                                } else {
+                                    // An empty parent selects a new root in the same conversation.
+                                    v.options.restored = restored.clone();
+                                    v.leaf = Some(parent.clone());
+                                    v.draft.update(cx, |s, cx| {
+                                        s.set_value(original.clone(), window, cx)
+                                    });
+                                    v.draft.read(cx).focus_handle(cx).focus(window, cx);
+                                    v.status.clear();
+                                }
+                                cx.notify()
+                            })),
+                    );
+                }
+                if !self.model.is_empty() {
+                    header = header.child(
+                        icon_button(("retry", i), Glyph::RotateCw, "Regenerate")
+                            .ghost()
+                            .size(px(22.))
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.leaf = Some(turn.clone());
+                                v.start(Job::Regenerate {
+                                    chat: v.chat.clone(),
+                                    model: v.model.clone(),
+                                    history: branch(&v.messages, Some(&turn)),
+                                    options: v.options.clone(),
+                                });
+                                cx.notify()
+                            })),
+                    );
+                }
+            }
+            let siblings: Vec<_> = self
+                .messages
+                .iter()
+                .filter(|other| {
+                    other["parent_id"] == m["parent_id"]
+                        && other["role"] == m["role"]
+                        && other["status"] != "superseded"
+                })
+                .collect();
+            if siblings.len() > 1
+                && let Some(idx) = siblings.iter().position(|other| other["id"] == m["id"])
+            {
+                let step = |id: &'static str, glyph, label, target: Option<usize>| {
+                    let next = target.and_then(|n| siblings.get(n)).map(|m| text(&m["id"]));
+                    icon_button((id, i), glyph, label)
+                        .ghost()
+                        .size(px(22.))
+                        .disabled(self.busy || self.watching || next.is_none())
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(next) = &next {
+                                v.leaf = Some(session::descendant(&v.messages, next));
+                                cx.notify()
+                            }
+                        }))
+                };
+                header = header
+                    .child(step(
+                        "previous",
+                        Glyph::ChevronLeft,
+                        "Previous branch",
+                        idx.checked_sub(1),
+                    ))
+                    .child(caption(format!("{} / {}", idx + 1, siblings.len()), cx))
+                    .child(step(
+                        "next",
+                        Glyph::ChevronRight,
+                        "Next branch",
+                        Some(idx + 1),
+                    ));
+            }
+            thread = thread.child(
+                row()
+                    .w_full()
+                    .max_w(px(780.))
+                    .flex_shrink_0()
+                    .items_start()
+                    .gap_3()
+                    .child(avatar(user, cx))
+                    .child(
+                        column()
+                            .min_w_0()
+                            .flex_1()
+                            .gap_1()
+                            .child(header)
+                            .child(media)
+                            .when(show, |d| d.child(chat_extras::render_trace(&trace, cx)))
+                            .when_else(
+                                user,
+                                |d| d.child(markdown(("user-msg", i), &body)),
+                                |d| d.child(markdown(("message", i), &body)),
+                            ),
+                    ),
+            );
+        }
+        if self.streaming_here() && (!self.reasoning.is_empty() || !self.reply.is_empty()) {
+            thread = thread.child(
+                row()
+                    .items_start()
+                    .gap_3()
+                    .w_full()
+                    .max_w(px(780.))
+                    .flex_shrink_0()
+                    .child(avatar(false, cx))
+                    .child(
+                        column()
+                            .min_w_0()
+                            .flex_1()
+                            .gap_2()
+                            .child(
+                                row()
+                                    .h(px(26.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Brazier"),
+                            )
+                            .when(!self.reasoning.is_empty(), |d| {
+                                d.child(
+                                    card(cx, 9.)
+                                        .p_3()
+                                        .text_color(cx.theme().secondary_foreground)
+                                        .child(self.reasoning.clone()),
+                                )
+                            })
+                            .when(!self.reply.is_empty(), |d| {
+                                d.child(markdown("reply", &self.reply))
+                            }),
+                    ),
+            );
+        }
+        if !self.stats.is_empty() {
+            thread = thread.child(div().text_xs().child(self.stats.clone()));
+        }
+        if self.watching {
+            thread = thread.child("Waiting for the host to finish…");
+        }
+        column()
+            .id("chat-drop")
+            .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
+                if !v.busy {
+                    v.options
+                        .files
+                        .extend(paths.paths().iter().filter(|p| p.is_file()).cloned());
+                    cx.notify()
+                }
+            }))
+            .flex_1()
+            .min_h_0()
+            .child(thread)
+            .when(!self.is_near_bottom() && !self.messages.is_empty(), |d| {
+                d.child(
+                    row().justify_center().pb_1().child(
+                        control("jump-bottom", "Jump to latest", false, cx)
+                            .icon(Glyph::ArrowDown)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.scroll.scroll_to_bottom();
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
+            .when_some(self.slash_popup(cx), |d, popup| d.child(popup))
+            .child(self.composer(window, cx))
+    }
+
+    fn composer_trigger(&self, picker: Picker, button: Button) -> Div {
+        let bounds = self.composer_bounds.clone();
+        div()
+            .max_w_full()
+            .min_w_0()
+            .child(button)
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(child) = children.first() {
+                    bounds.borrow_mut().insert(picker, *child);
+                }
+            })
+    }
+
+    fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let private = self.options.private;
+        let attached = !self.options.files.is_empty() || !self.options.restored.is_empty();
+        let focused = self.draft.read(cx).focus_handle(cx).is_focused(window);
+        let stopping = self.streaming_here() || self.watching;
+        let disabled = !stopping
+            && (self.busy
+                || self.streaming
+                || self.model.is_empty()
+                || (!attached && self.draft.read(cx).value().trim().is_empty()));
+        let tools = self.options.tools.len();
+        let bar = row()
+            .gap(px(12.))
+            .w_full()
+            .child(
+                icon_button("file", Glyph::Paperclip, "Attach files")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|v, _, _, cx| v.pick_file(false, cx))),
+            )
+            .child(
+                icon_button("paste-img", Glyph::Image, "Paste image from clipboard")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|v, _, _, cx| v.paste_clipboard_image(cx))),
+            )
+            .when(!private, |d| {
+                d.child(
+                    self.composer_trigger(
+                        Picker::Tools,
+                        icon_button("tools", Glyph::Wrench, "Tools and memory")
+                            .disabled(self.busy)
+                            .w_auto()
+                            .label(if tools > 0 {
+                                tools.to_string()
+                            } else {
+                                "Tools".to_owned()
+                            })
+                            .when(tools > 0 || self.options.memory, |b| {
+                                b.bg(cx.theme().accent).text_color(cx.theme().primary)
+                            })
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.start(Job::Work(Command::Visit(Page::Tools)));
+                                if v.busy {
+                                    v.loading_page = None;
+                                    v.tools_request = true;
+                                    v.picker = Some(Picker::Tools);
+                                    v.overlay_focus.focus(w, cx);
+                                }
+                                cx.notify()
+                            })),
+                    ),
+                )
+            })
+            .child(
+                div()
+                    .w(relative(0.37))
+                    .min_w_0()
+                    .max_w(px(280.))
+                    .flex()
+                    .justify_center()
+                    .child(self.composer_trigger(Picker::Models, self.model_button(cx))),
+            )
+            .when(!private, |d| {
+                d.child(
+                    self.composer_trigger(
+                        Picker::Settings,
+                        icon_button("settings", Glyph::SlidersHorizontal, "Chat settings")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.refresh_residency(cx);
+                                v.picker = Some(Picker::Settings);
+                                v.overlay_focus.focus(w, cx);
+                                cx.notify()
+                            })),
+                    ),
+                )
+            })
+            .child(div().flex_grow(1.))
+            .child(
+                icon_button("dictate", Glyph::Mic, "Dictate")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.start(Job::Work(Command::Dictate(TranscriptTarget::Chat)));
+                        cx.notify()
+                    })),
+            )
+            .child(
+                icon_button(
+                    "private",
+                    Glyph::EyeOff,
+                    if private {
+                        "Exit incognito"
+                    } else {
+                        "New incognito chat"
+                    },
+                )
+                .when(private, |b| {
+                    b.bg(cx.theme().accent).text_color(cx.theme().primary)
+                })
+                .disabled(self.busy)
+                .on_click(cx.listener(|v, _, w, cx| v.new_chat(!v.options.private, w, cx))),
+            )
+            .child(
+                icon_button(
+                    "send",
+                    if stopping {
+                        Glyph::Square
+                    } else {
+                        Glyph::ArrowUp
+                    },
+                    if stopping { "Stop" } else { "Send" },
+                )
+                .primary()
+                .when(!stopping, |b| {
+                    b.tooltip("Send (Return) · Shift+Return for a new line")
+                })
+                .disabled(disabled)
+                .when(disabled, |b| {
+                    b.bg(cx.theme().muted)
+                        .text_color(cx.theme().muted_foreground)
+                })
+                .on_click(cx.listener(|v, _, w, cx| {
+                    if v.watching || v.streaming {
+                        v.stop_response();
+                    } else {
+                        v.send(w, cx);
+                    }
+                    cx.notify()
+                })),
+            );
+        let hint = if self.leaf.is_some() {
+            "Next message starts a new branch"
+        } else if private {
+            "Incognito: this chat is not saved to history. Tools and memory are off."
+        } else {
+            "Local models can be inaccurate. Verify important information."
+        };
+        column()
+            .w_full()
+            .items_center()
+            .px(px(22.))
+            .pt_2()
+            .flex_shrink_0()
+            .child(
+                card(cx, 14.)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .w_full()
+                    .max_w(px(780.))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .border_color(if focused {
+                        cx.theme().primary.opacity(0.45)
+                    } else {
+                        cx.theme().input
+                    })
+                    .when(attached, |d| {
+                        d.child(
+                            column()
+                                .id("attachments")
+                                .overflow_y_scroll()
+                                .max_h(px(90.))
+                                .child(self.composer_tools(cx)),
+                        )
+                    })
+                    .child(
+                        Textarea::new(&self.draft)
+                            .appearance(false)
+                            .p_0()
+                            .bordered(false)
+                            .h(px(98.))
+                            .text_size(px(14.)),
+                    )
+                    .child(bar),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .pt(px(3.))
+                    .h(px(26.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(hint),
+            )
+    }
+
+    pub(crate) fn model_button(&self, cx: &Context<Self>) -> Button {
+        let name = model_name(&self.model);
+        Button::new("picker")
+            .disabled(self.busy)
+            .max_w_full()
+            .min_w_0()
+            .cursor_pointer()
+            .h(px(30.))
+            .rounded(px(8.))
+            .accessibility_label("Choose Model")
+            .tooltip(if self.model.is_empty() {
+                "Choose Model".to_owned()
+            } else {
+                self.model.clone()
+            })
+            .child(
+                Icon::new(Glyph::Box)
+                    .with_size(px(15.))
+                    .text_color(cx.theme().primary),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().foreground)
+                    .child(if name.is_empty() {
+                        "No Model Selected".to_owned()
+                    } else {
+                        name
+                    }),
+            )
+            .child(
+                Icon::new(Glyph::ChevronsUpDown)
+                    .with_size(px(11.))
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Models, w, cx)))
+    }
+
+    pub(crate) fn pick_file(&mut self, import: bool, cx: &mut Context<Self>) {
+        let context = self.chat_revision;
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: !import,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut files))) = paths.await
+                && let Some(file) = files.pop()
+            {
+                let _ = this.update(cx, |view, cx| {
+                    if view.busy || context != view.chat_revision {
+                        return;
+                    }
+                    if import {
+                        view.start(Job::Work(A::Import(file.to_string_lossy().into_owned())))
+                    } else {
+                        files.push(file);
+                        view.options.files.extend(files)
+                    }
+                    cx.notify()
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn composer_tools(&self, cx: &Context<Self>) -> Div {
+        let mut bar = row().gap_1().flex_wrap();
+        for (i, path) in self.options.files.iter().enumerate() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if mime_guess::from_path(path)
+                .first()
+                .is_some_and(|m| m.type_() == "image")
+            {
+                bar = bar.child(
+                    img(path.clone())
+                        .w(px(52.))
+                        .h(px(52.))
+                        .object_fit(ObjectFit::Contain),
+                );
+            }
+            bar = bar.child(
+                control(("remove", i), format!("Remove {name}"), false, cx).on_click(cx.listener(
+                    move |v, _, _, cx| {
+                        if !v.busy && i < v.options.files.len() {
+                            v.options.files.remove(i);
+                            cx.notify()
+                        }
+                    },
+                )),
+            );
+            if !self.options.private
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            {
+                bar = bar.child(task(
+                    ("transcribe", i),
+                    "Transcribe WAV",
+                    A::Transcribe(path.clone()),
+                    cx,
+                ))
+            }
+        }
+        for (i, part) in self.options.restored.iter().enumerate() {
+            let name = part["brazier_blob"]["name"]
+                .as_str()
+                .or_else(|| part["name"].as_str())
+                .unwrap_or("image");
+            bar = bar.child(
+                control(("restored", i), format!("Remove {name}"), false, cx).on_click(
+                    cx.listener(move |v, _, _, cx| {
+                        if !v.busy && i < v.options.restored.len() {
+                            v.options.restored.remove(i);
+                            cx.notify()
+                        }
+                    }),
+                ),
+            );
+        }
+        bar
+    }
+
+    pub(crate) fn tools_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        let rows = entries(&self.panel["data"]);
+        body = body
+            .child(
+                control("recall", "Recall memory", self.options.memory, cx)
+                    .toggled(self.options.memory)
+                    .icon(if self.options.memory {
+                        Glyph::CircleCheck
+                    } else {
+                        Glyph::Circle
+                    })
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.options.memory = !v.options.memory;
+                        cx.notify()
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().secondary_foreground)
+                    .child("Enabled tools are available to the model for subsequent chat turns."),
+            )
+            .when(self.picker.is_none(), |d| {
+                d.child(task("done", "Back to chat", A::Visit(Page::Chat), cx))
+            });
+        for (i, t) in rows.iter().enumerate() {
+            let name = text(&t["name"]);
+            let enabled = self.options.tools.contains(&name);
+            let label = format!(
+                "{}  {}",
+                name,
+                if t["network"] == true {
+                    "· network"
+                } else {
+                    ""
+                }
+            );
+            body = body.child(
+                column()
+                    .pt_2()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        control(("tool", i), label, enabled, cx)
+                            .toggled(enabled)
+                            .icon(if enabled {
+                                Glyph::CircleCheck
+                            } else {
+                                Glyph::Circle
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if !v.options.tools.remove(&name) {
+                                    v.options.tools.insert(name.clone());
+                                }
+                                v.remember();
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().secondary_foreground)
+                            .child(text(&t["description"])),
+                    ),
+            );
+        }
+        body
+    }
+
+    fn memories_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        let rows = entries(&self.panel["data"]);
+        if let Some(enabled) = self.panel["preferences"]["enabled"].as_bool() {
+            body = body.child(task(
+                "memory-enabled",
+                if enabled {
+                    "Disable memory"
+                } else {
+                    "Enable memory"
+                },
+                A::MemoryPreference(serde_json::json!({"enabled":!enabled})),
+                cx,
+            ));
+        }
+        let pref = &self.panel["preferences"];
+        if pref.is_object() {
+            let mut recall = row()
+                .gap_1()
+                .child(format!("Recall · {} memories", pref["recall_count"]));
+            for count in [0usize, 3, 6, 12] {
+                recall = recall.child(task(
+                    ("recall-count", count),
+                    count.to_string(),
+                    A::MemoryPreference(serde_json::json!({"recall_count":count})),
+                    cx,
+                ));
+            }
+            let mut dreaming = row()
+                .gap_1()
+                .child(format!("Memory dreaming · {}", text(&pref["dreaming"])));
+            for mode in ["off", "ask", "auto"] {
+                dreaming = dreaming.child(task(
+                    mode,
+                    mode,
+                    A::MemoryPreference(serde_json::json!({"dreaming":mode})),
+                    cx,
+                ));
+            }
+            body = body.child(recall).child(dreaming);
+        }
+        if let Some(id) = self.fields.editing_memory.clone() {
+            body = body
+                .child(form(
+                    &self.fields.memory,
+                    "Save edit",
+                    move |_, v, _| A::EditMemory(id.clone(), v),
+                    cx,
+                ))
+                .child(
+                    control("cancel-edit", "Cancel edit", false, cx).on_click(cx.listener(
+                        |v, _, w, cx| {
+                            v.fields.editing_memory = None;
+                            v.fields.memory.update(cx, |s, cx| s.set_value("", w, cx));
+                            cx.notify()
+                        },
+                    )),
+                );
+        } else {
+            body = body
+                .child(form(
+                    &self.fields.memory,
+                    "Remember",
+                    |_, v, _| A::Memory(v),
+                    cx,
+                ))
+                .child(form(
+                    &self.fields.memory_search,
+                    "Search memories",
+                    |_, v, _| A::FindMemory(v),
+                    cx,
+                ))
+                .child(task("all-memory", "Show all", A::Visit(Page::Memories), cx));
+        }
+        for (i, m) in rows.iter().enumerate() {
+            let pinned = m["pinned"] == true;
+            let key = text(&m["id"]);
+            let val = text(&m["text"]);
+            let del_key = key.clone();
+            let delete = if self.fields.deleting_memory.as_ref() == Some(&key) {
+                task(
+                    ("delete-mem", i),
+                    "Confirm delete",
+                    A::DeleteMemory(key.clone()),
+                    cx,
+                )
+            } else {
+                control(("delete-mem", i), "Delete", false, cx).on_click(cx.listener(
+                    move |v, _, _, cx| {
+                        v.fields.deleting_memory = Some(del_key.clone());
+                        cx.notify()
+                    },
+                ))
+            };
+            let edit = control(("edit-mem", i), "Edit", false, cx).on_click(cx.listener(
+                move |v, _, w, cx| {
+                    v.fields.editing_memory = Some(key.clone());
+                    v.fields
+                        .memory
+                        .update(cx, |s, cx| s.set_value(val.clone(), w, cx));
+                    cx.notify()
+                },
+            ));
+            body = body.child(
+                row()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(text(&m["text"])))
+                    .child(edit)
+                    .child(delete)
+                    .child(task(
+                        ("pin", i),
+                        if pinned { "Unpin" } else { "Pin" },
+                        A::Pin(text(&m["id"]), !pinned),
+                        cx,
+                    )),
+            )
+        }
+        body
+    }
+
+    pub(crate) fn settings_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        let label_for = |name: &'static str| {
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .pt_3()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(name)
+        };
+        body = body
+            .child(self.residency_card(cx))
+            .child(label_for("Sampling preset"));
+        let mut presets = row().gap_1().flex_wrap();
+        for (id, label, temp) in [
+            ("preset-coding", "Coding · 0.15", Some(0.15f32)),
+            ("preset-balanced", "Balanced · 0.7", Some(0.7f32)),
+            ("preset-creative", "Creative · 1.0", Some(1.0f32)),
+            ("preset-greedy", "Greedy · 0.0", Some(0.0f32)),
+        ] {
+            let active = self.options.temperature == temp;
+            presets = presets.child(choice_button(id, label, active, cx).on_click(cx.listener(
+                move |v, _, _, cx| {
+                    v.options.temperature = temp;
+                    cx.notify()
+                },
+            )));
+        }
+        body = body.child(presets).child(label_for("Context length"));
+        let mut ctx_row = row().gap_1().flex_wrap();
+        for (label, len) in [
+            ("Default", None),
+            ("4K", Some(4096u32)),
+            ("8K", Some(8192)),
+            ("16K", Some(16384)),
+            ("32K", Some(32768)),
+            ("64K", Some(65536)),
+            ("128K", Some(131072)),
+        ] {
+            ctx_row = ctx_row.child(
+                choice_button(
+                    ("ctx-len", len.unwrap_or_default() as usize),
+                    label,
+                    self.options.context_length == len,
+                    cx,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.options.context_length = len;
+                    cx.notify()
+                })),
+            );
+        }
+        body = body.child(ctx_row).child(label_for("Reasoning"));
+        let mut line = row().gap_1().flex_wrap();
+        for (label, value) in [
+            ("Model default", None),
+            ("On", Some(true)),
+            ("Off", Some(false)),
+        ] {
+            line = line.child(
+                choice_button(label, label, self.options.reasoning == value, cx).on_click(
+                    cx.listener(move |v, _, _, cx| {
+                        v.options.reasoning = value;
+                        cx.notify()
+                    }),
+                ),
+            )
+        }
+        body = body.child(line).child(label_for("Maximum reply tokens"));
+        let mut line = row().gap_1().flex_wrap();
+        for n in [None, Some(512), Some(2048), Some(8192)] {
+            line = line.child(
+                choice_button(
+                    ("limit", n.unwrap_or_default() as usize),
+                    n.map(|x| x.to_string()).unwrap_or_else(|| "Default".into()),
+                    self.options.tokens == n,
+                    cx,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.options.tokens = n;
+                    cx.notify()
+                })),
+            )
+        }
+        body = body.child(line).child(label_for("Temperature"));
+        let mut line = row().gap_1().flex_wrap();
+        for (i, value) in [None, Some(0.0f32), Some(0.3), Some(0.7), Some(1.)]
+            .into_iter()
+            .enumerate()
+        {
+            let label = value
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "Default".into());
+            line = line.child(
+                choice_button(
+                    ("temperature", i),
+                    label,
+                    self.options.temperature == value,
+                    cx,
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.options.temperature = value;
+                    cx.notify()
+                })),
+            );
+        }
+        body = body.child(line).child(label_for("Conversations")).child(
+            control("import", "Import JSON", false, cx)
+                .on_click(cx.listener(|v, _, _, cx| v.pick_file(true, cx))),
+        );
+        if !self.chat.is_empty() {
+            body = body
+                .child(form(
+                    &self.fields.title,
+                    "Rename",
+                    |v, t, _| A::Rename(v.chat.clone(), t),
+                    cx,
+                ))
+                .child(task(
+                    "export",
+                    "Export JSON to Downloads",
+                    A::Export(self.chat.clone()),
+                    cx,
+                ));
+            body = if self.confirm_delete {
+                body.child(task(
+                    "confirm",
+                    "Confirm permanent deletion",
+                    A::Remove(self.chat.clone()),
+                    cx,
+                ))
+            } else {
+                body.child(
+                    control("delete", "Delete chat…", false, cx)
+                        .text_color(cx.theme().danger)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.confirm_delete = true;
+                            cx.notify()
+                        })),
+                )
+            };
+        }
+        body = body.when(self.picker.is_none(), |d| {
+            d.child(task("done", "Back to chat", A::Visit(Page::Chat), cx))
+        });
+        body
+    }
+}
