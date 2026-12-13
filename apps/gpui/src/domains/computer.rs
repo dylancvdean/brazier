@@ -1,307 +1,685 @@
+pub(crate) mod chat_hook;
 pub(super) mod requests;
 
+use crate::panels::{entries, form};
+use crate::workspace::{
+    Action as A,
+    browser::{self, Adapter},
+};
 use crate::*;
-use crate::workspace::Action as A;
-use crate::panels::{entries, form, heading_role};
+use serde_json::json;
+use std::{cell::Cell, rc::Rc};
+
+pub(crate) struct Controls {
+    desktop: bool,
+    browser_only: bool,
+    adapter: Adapter,
+    address: Entity<InputState>,
+}
+
+impl Controls {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
+        Self {
+            desktop: false,
+            browser_only: false,
+            adapter: Adapter::Auto,
+            address: cx.new(|cx| InputState::new(window, cx).placeholder("https://")),
+        }
+    }
+}
 
 pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<Desktop>) -> Div {
-    pane.child(view.workspace_panel(cx, |body| match &view.page {
+    let body = column().gap(px(space::LG)).id("computer-workspace");
+    let body = match &view.page {
         Page::Control => view.control_panel(body, cx),
         Page::Computer => view.computer_panel(body, cx),
         Page::Steps(id) => view.steps_panel(body, id, cx),
         _ => unreachable!(),
-    }))
+    };
+    pane.child(
+        view.workspace_scroll().child(
+            column()
+                .w_full()
+                .max_w(px(868.))
+                .p(px(space::LG + space::SM))
+                .flex_shrink_0()
+                .child(body),
+        ),
+    )
+}
+
+fn toolbar() -> Div {
+    row().flex_wrap().gap(px(space::SM))
+}
+
+fn section_title(title: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(type_scale::HEADING))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title.into())
+}
+
+fn pill(label: impl Into<SharedString>, highlighted: bool, cx: &App) -> Div {
+    caption(label, cx)
+        .rounded(px(radius::CONTROL))
+        .px(px(space::SM))
+        .py(px(space::XS))
+        .bg(if highlighted {
+            cx.theme().accent
+        } else {
+            cx.theme().muted
+        })
+        .when(highlighted, |d| d.text_color(cx.theme().primary))
+}
+
+fn target_label(target: &Value) -> (&'static str, Glyph) {
+    if target == "desktop" {
+        ("This Computer", Glyph::Monitor)
+    } else {
+        ("Browser", Glyph::Globe)
+    }
+}
+
+fn execution_location(location: &Value, host: &str, cx: &App) -> Div {
+    let label = location["daemon_display_name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(host);
+    let kind = location["kind"].as_str().unwrap_or("unknown");
+    toolbar()
+        .child(pill(format!("Execution host · {label}"), true, cx))
+        .child(pill(format!("Location · {kind}"), false, cx))
+}
+
+fn image_preview(image: std::sync::Arc<Image>) -> Img {
+    img(image)
+        .w_full()
+        .h(px(320.))
+        .flex_shrink_0()
+        .object_fit(ObjectFit::Contain)
 }
 
 impl Desktop {
-    fn control_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
-        body = body.child(
-            control("end-control", "Stop desktop control", true, cx).on_click(cx.listener(
-                |v, _, _, cx| {
-                    v.decision = None;
-                    let _ = v.jobs.send(Job::Stop);
-                    cx.notify()
-                },
-            )),
-        );
-        if self.decision.is_some() {
-            body = body
-                .child(text(&self.panel["goal"]))
-                .child(caption(
-                    format!("Execution host · {}", self.panel["location"]),
-                    cx,
-                ))
-                .child(format_computer_action(&self.panel["action"], cx));
-            if let Some((_, image)) = &self.preview {
-                body = body.child(
-                    img(image.clone())
-                        .w_full()
-                        .h(px(280.))
-                        .flex_shrink_0()
-                        .object_fit(ObjectFit::Contain),
-                );
-            }
-            body=body.child("After approving, switch to the intended window within four seconds. The action uses the current screen and focus.");
-            let mut line = row().gap_2();
-            for (label, allow) in [("Deny and stop", false), ("Approve once", true)] {
-                line = line.child(control(label, label, false, cx).on_click(cx.listener(
-                    move |v, _, _, cx| {
-                        if let Some(sender) = v.decision.take() {
-                            let _ = sender.send(allow);
-                        }
-                        v.preview = None;
-                        cx.notify()
-                    },
-                )));
-            }
-            body = body.child(line);
+    fn adapter_selector(&self, cx: &Context<Self>) -> Div {
+        let mut choices = toolbar();
+        for (adapter, label) in [
+            (Adapter::Auto, "Auto"),
+            (Adapter::PromptedJson, "Prompted JSON"),
+            (Adapter::Fara, "Fara"),
+        ] {
+            choices = choices.child(
+                choice_button(label, label, self.computer.adapter == adapter, cx).on_click(
+                    cx.listener(move |v, _, _, cx| {
+                        v.computer.adapter = adapter;
+                        cx.notify();
+                    }),
+                ),
+            );
         }
-        body
+        column()
+            .gap(px(space::XS))
+            .child(caption("Model adapter", cx))
+            .child(choices)
     }
 
-    fn computer_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+    fn control_panel(&self, body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        let mut body = body.child(
+            toolbar()
+                .justify_between()
+                .child(panel_title(Glyph::Monitor, "Desktop Control Review", cx))
+                .child(
+                    control("end-control", "Stop desktop control", true, cx).on_click(cx.listener(
+                        |v, _, _, cx| {
+                            v.decision = None;
+                            let _ = v.jobs.send(Job::Stop);
+                            cx.notify();
+                        },
+                    )),
+                ),
+        );
+        if let Some(step) = self.panel["step"].as_u64() {
+            body = body.child(
+                toolbar()
+                    .child(pill(format!("Step {step} of 12"), true, cx))
+                    .child(execution_location(
+                        &self.panel["location"],
+                        self.host_name(),
+                        cx,
+                    )),
+            );
+        } else {
+            body = body.child(pill(
+                format!("Execution host · {}", self.host_name()),
+                true,
+                cx,
+            ));
+        }
+        if self.decision.is_none() {
+            return body.child(caption(self.status.clone(), cx));
+        }
+        let mut review = section_card(cx)
+            .child(section_title(text(&self.panel["goal"])))
+            .child(format_computer_action(&self.panel["action"], cx));
+        if let Some((_, image)) = &self.preview {
+            review = review.child(
+                card(cx, radius::GROUP)
+                    .overflow_hidden()
+                    .child(image_preview(image.clone())),
+            );
+        }
+        let mut decisions = toolbar();
+        for (label, allow) in [("Deny and stop", false), ("Approve once", true)] {
+            decisions = decisions.child(control(label, label, allow, cx).on_click(cx.listener(
+                move |v, _, _, cx| {
+                    if let Some(sender) = v.decision.take() {
+                        let _ = sender.send(allow);
+                    }
+                    v.preview = None;
+                    cx.notify();
+                },
+            )));
+        }
+        body.child(review
+            .child(notice("After approving, switch to the intended window within four seconds. The action uses the current screen and focus.", cx).mx_0())
+            .child(decisions))
+    }
+
+    fn computer_panel(&self, body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;
-        let start_browser = form(
-            &self.fields.browser,
-            "Start session",
-            |v, goal, _| A::StartBrowser(goal, v.model.clone()),
-            cx,
-        );
-        let help = "Each suggestion sends a screenshot to the selected vision model. Review one step at a time.";
-        body = body.child(
-            section_card(cx)
-                .child(heading("Supervised browser").mt_0())
-                .child(
-                    row()
-                        .gap_2()
-                        .child("Vision model")
-                        .child(div().flex_1().min_w_0().child(self.model_button(cx))),
-                )
-                .child(caption(
-                    format!("Execution host · {}", self.host_name()),
-                    cx,
-                ))
-                .child(
-                    div()
-                        .text_color(cx.theme().secondary_foreground)
-                        .child(help),
-                )
-                .child(start_browser),
-        );
         let permissions = &data["permissions"];
-        if permissions.is_object() {
-            let start_desktop = form(
+        let local = permissions.is_object();
+        let desktop = local && self.computer.desktop && !self.computer.browser_only;
+        let mut target = toolbar();
+        for (is_desktop, label) in [(false, "Browser"), (true, "This Computer")] {
+            target = target.child(
+                choice_button(label, label, desktop == is_desktop, cx)
+                    .disabled(is_desktop && (!local || self.computer.browser_only))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.computer.desktop = is_desktop;
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut modes = toolbar();
+        for (index, label) in ["Ask first", "Browser only", "Skip low-risk", "Allow all"]
+            .into_iter()
+            .enumerate()
+        {
+            modes = modes.child(
+                choice_button(
+                    label,
+                    label,
+                    index == usize::from(self.computer.browser_only),
+                    cx,
+                )
+                .disabled(index >= 2)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.computer.browser_only = index == 1;
+                    if v.computer.browser_only {
+                        v.computer.desktop = false;
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        let permission_detail = if self.computer.browser_only {
+            "No desktop control. Browser actions still ask."
+        } else {
+            "Approve each click, keystroke, and page load."
+        };
+        let start = if desktop {
+            form(
                 &self.fields.desktop,
                 "Start desktop task",
-                |v, goal, _| A::Desktop(goal, v.model.clone()),
+                |v, goal, _| A::Desktop(goal, v.model.clone(), v.computer.adapter),
                 cx,
-            );
-            let warning = "Your model receives screenshots of the whole desktop. Hide sensitive windows. Review each input. Esc stops the run. Limit of 12 steps or 10 minutes.";
-            body = body.child(
-                section_card(cx)
-                    .child(heading("Control this desktop").mt_0())
-                    .child(format!(
-                        "Screen capture · {}    Input · {}",
-                        text(&permissions["screen_capture"]),
-                        text(&permissions["input_injection"])
-                    ))
-                    .child(text(&permissions["detail"]))
-                    .child(task(
-                        "permissions",
-                        "Request OS permissions",
-                        A::Permissions,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .rounded(px(8.))
-                            .p_3()
-                            .bg(cx.theme().accent)
-                            .child(warning),
-                    )
-                    .child(start_desktop),
-            );
+            )
+        } else {
+            form(
+                &self.fields.browser,
+                "Start session",
+                |v, goal, _| A::StartBrowser(goal, v.model.clone()),
+                cx,
+            )
+        };
+        let mut body = body
+            .child(toolbar().justify_between()
+                .child(panel_title(Glyph::Monitor, "Computer Use", cx))
+                .child(toolbar()
+                    .child(pill(format!("Execution host · {}", self.host_name()), true, cx))
+                    .child(icon_button("refresh-computer", Glyph::RefreshCw, "Refresh Computer Use")
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.start(Job::Work(A::Visit(Page::Computer)));
+                            cx.notify();
+                        })))))
+            .child(section_card(cx)
+                .child(section_title("New session"))
+                .child(toolbar().gap(px(space::LG))
+                    .child(column().gap(px(space::XS)).child(caption("Target", cx)).child(target))
+                    .child(self.adapter_selector(cx)))
+                .when(!local, |d| d.child(caption("Desktop control requires a local macOS or Linux host.", cx)))
+                .child(toolbar().child(caption("Vision model", cx)).child(div().flex_1().min_w_0().child(self.model_button(cx))))
+                .child(column().gap(px(space::XS)).child(caption("Permission mode", cx)).child(modes)
+                    .child(caption(permission_detail, cx))
+                    .child(caption("Skip low-risk runs routine browser actions without asking. Allow all runs every action without asking. Both are unavailable in GPUI.", cx)))
+                .child(start));
+        if local {
+            body = body.child(section_card(cx)
+                .child(section_title("OS Permissions & Desktop Safety"))
+                .child(toolbar()
+                    .child(pill(format!("Screen capture · {}", text(&permissions["screen_capture"])), permissions["screen_capture"] == "granted", cx))
+                    .child(pill(format!("Input injection · {}", text(&permissions["input_injection"])), permissions["input_injection"] == "granted", cx)))
+                .when(permissions["detail"].is_string(), |d| d.child(caption(text(&permissions["detail"]), cx)))
+                .child(toolbar()
+                    .child(task("permissions", "Request OS permissions", A::Permissions, cx))
+                    .child(task("check-permissions", "Check again", A::Visit(Page::Computer), cx))
+                    .child(task("revoke-desktop", "Revoke desktop access", A::RevokeDesktop, cx)))
+                .child(notice("Desktop screenshots show your whole screen. Hide sensitive windows. Esc stops control independently of the app. Each run is limited to 12 steps or 10 minutes.", cx).mx_0()));
         }
-        let mut sessions = section_card(cx).child(heading("Computer sessions").mt_0());
+        let mut sessions = section_card(cx).child(section_title("Saved Sessions"));
         for (i, item) in entries(&data["sessions"]).iter().enumerate() {
             let id = text(&item["id"]);
+            let (label, icon) = target_label(&item["target"]);
             sessions = sessions.child(
-                row()
-                    .gap_2()
-                    .justify_between()
-                    .child(task(
-                        ("session", i),
-                        format!("{} · {}", text(&item["target"]), text(&item["title"])),
-                        A::Visit(Page::Steps(id.clone())),
-                        cx,
-                    ))
-                    .child(task(("stop", i), "Stop", A::StopComputer(id), cx)),
+                card(cx, radius::GROUP).p(px(space::MD)).child(
+                    toolbar()
+                        .justify_between()
+                        .child(
+                            row()
+                                .gap(px(space::SM))
+                                .child(Icon::new(icon).text_color(cx.theme().primary))
+                                .child(column().child(section_title(text(&item["title"]))).child(
+                                    caption(format!("{label} · {}", text(&item["model_id"])), cx),
+                                )),
+                        )
+                        .child(
+                            toolbar()
+                                .child(task(
+                                    ("open", i),
+                                    "Open",
+                                    A::Visit(Page::Steps(id.clone())),
+                                    cx,
+                                ))
+                                .child(task(("stop", i), "Stop", A::StopComputer(id.clone()), cx))
+                                .child(task(("delete", i), "Delete", A::DeleteComputer(id), cx)),
+                        ),
+                ),
             );
         }
-        if entries(&data["sessions"]).is_empty() {
-            sessions = sessions.child("No saved sessions on this host.")
-        };
-        body.child(sessions)
+        body.child(sessions.when(entries(&data["sessions"]).is_empty(), |d| {
+            d.child(caption("No saved sessions on this host.", cx))
+        }))
     }
 
     fn steps_panel(&self, mut body: Stateful<Div>, id: &str, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;
         let session = &data["session"];
-        body = body.child(
-            row()
-                .gap_2()
-                .child(task(
-                    "sessions",
-                    "All sessions",
-                    A::Visit(Page::Computer),
-                    cx,
-                ))
-                .child(task(
-                    "stop-session",
-                    "Stop session",
-                    A::StopComputer(id.to_owned()),
-                    cx,
-                )),
-        );
-        if session["target"] == "browser" && session["permission_mode"] == "ask" {
-            body = body.child(format!(
-                "{} · {} on {}",
-                text(&session["title"]),
-                text(&session["model_id"]),
-                self.host
-            ));
-            if let Some((key, image)) = &self.preview
-                && key == id
-            {
-                body = body.child(text(&data["url"])).child(
-                    img(image.clone())
-                        .w_full()
-                        .h(px(320.))
-                        .flex_shrink_0()
-                        .object_fit(ObjectFit::Contain),
-                );
-            }
-            if !data["proposal"].is_null() {
-                body = body
-                    .child(heading("Proposed step"))
-                    .child(format_computer_action(&data["proposal"], cx));
-            }
-            let nav_id = id.to_owned();
-            body = body.child(form(
-                &self.fields.browser,
-                "Navigate URL",
-                move |_, url, _| {
-                    A::Submit(
-                        nav_id.clone(),
-                        serde_json::json!({"action": "navigate", "url": url}),
-                    )
-                },
-                cx,
-            ));
-            let pending = &data["pending"];
-            if !pending.is_null() {
-                body = body
-                    .child(heading("Execution location"))
-                    .child(pending["execution_location"].to_string())
+        let (target, _) = target_label(&session["target"]);
+        body = body
+            .child(
+                toolbar()
+                    .justify_between()
+                    .child(task(
+                        "sessions",
+                        "All sessions",
+                        A::Visit(Page::Computer),
+                        cx,
+                    ))
                     .child(
-                        row()
-                            .gap_2()
+                        toolbar()
                             .child(task(
-                                "deny",
-                                "Deny",
-                                A::Review(id.to_owned(), pending.clone(), false),
+                                "stop-session",
+                                "Stop session",
+                                A::StopComputer(id.to_owned()),
                                 cx,
                             ))
                             .child(task(
-                                "approve",
-                                "Approve once",
-                                A::Review(id.to_owned(), pending.clone(), true),
+                                "delete-session",
+                                "Delete session",
+                                A::DeleteComputer(id.to_owned()),
                                 cx,
                             )),
-                    );
+                    ),
+            )
+            .child(
+                column()
+                    .gap(px(space::XS))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::TITLE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(text(&session["title"])),
+                    )
+                    .child(
+                        toolbar()
+                            .child(pill(target, false, cx))
+                            .child(pill(text(&session["model_id"]), false, cx))
+                            .child(pill(
+                                format!("Execution host · {}", self.host_name()),
+                                true,
+                                cx,
+                            )),
+                    ),
+            );
+        if session["target"] == "browser" && session["permission_mode"] == "ask" {
+            body = body.child(self.browser_viewport(id, cx));
+            let pending = &data["pending"];
+            let proposal = &data["proposal"];
+            if !pending.is_null() {
+                body = body.child(
+                    section_card(cx)
+                        .border_color(cx.theme().primary.opacity(0.5))
+                        .child(section_title("Pending Approval"))
+                        .child(execution_location(
+                            &pending["execution_location"],
+                            self.host_name(),
+                            cx,
+                        ))
+                        .child(format_computer_action(proposal, cx))
+                        .child(
+                            toolbar()
+                                .child(task(
+                                    "deny",
+                                    "Deny",
+                                    A::Review(id.to_owned(), pending.clone(), false),
+                                    cx,
+                                ))
+                                .child(control("approve", "Approve once", true, cx).on_click(
+                                    cx.listener({
+                                        let review =
+                                            A::Review(id.to_owned(), pending.clone(), true);
+                                        move |v, _, _, cx| {
+                                            v.start(Job::Work(review.clone()));
+                                            cx.notify();
+                                        }
+                                    }),
+                                )),
+                        ),
+                );
             } else {
-                if !data["proposal"].is_null() {
-                    body = body.child(task(
+                let mut next = section_card(cx).child(section_title(if proposal.is_null() {
+                    "Next step"
+                } else {
+                    "Proposed step"
+                }));
+                if !proposal.is_null() {
+                    next = next.child(format_computer_action(proposal, cx)).child(task(
                         "submit",
                         "Submit step to host",
-                        A::Submit(id.to_owned(), data["proposal"].clone()),
+                        A::Submit(id.to_owned(), proposal.clone()),
                         cx,
                     ));
                 }
-                body = body.child(task(
-                    "suggest",
-                    "Capture and suggest next step",
-                    A::Suggest(id.to_owned()),
-                    cx,
-                ));
                 let session_id = id.to_owned();
-                body = body.child(form(
-                    &self.fields.browser,
-                    "Set new task",
-                    move |_, goal, _| A::BrowserTask(session_id.clone(), goal),
-                    cx,
-                ));
+                body = body.child(
+                    next.child(self.adapter_selector(cx))
+                        .child(task(
+                            "suggest",
+                            "Capture and suggest next step",
+                            A::Suggest(id.to_owned(), self.computer.adapter),
+                            cx,
+                        ))
+                        .child(form(
+                            &self.fields.browser,
+                            "Set new task",
+                            move |_, goal, _| A::BrowserTask(session_id.clone(), goal),
+                            cx,
+                        )),
+                );
             }
         }
-        body = body.child(heading("History"));
+        let mut history = section_card(cx).child(section_title("Step & Approval History"));
         for step in entries(&data["steps"]) {
-            body = body
-                .child(heading_role(text(&step["role"])))
-                .child(text(&step["content"]))
-                .child(text(&step["result"]["message"]))
+            let status = text(&step["result"]["status"]);
+            let status = if status == "refused" {
+                "denied"
+            } else {
+                &status
+            };
+            history = history.child(
+                card(cx, radius::GROUP)
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::SM))
+                    .p(px(space::MD))
+                    .child(
+                        toolbar()
+                            .child(pill(text(&step["role"]), false, cx))
+                            .when(!status.is_empty(), |d| {
+                                d.child(pill(status.to_owned(), status == "ok", cx))
+                            }),
+                    )
+                    .when(
+                        step["content"].as_str().is_some_and(|s| !s.is_empty()),
+                        |d| d.child(text(&step["content"])),
+                    )
+                    .when(step["thought"].is_string(), |d| {
+                        d.child(caption(text(&step["thought"]), cx))
+                    })
+                    .when(step["action"].is_object(), |d| {
+                        d.child(format_computer_action(&step["action"], cx))
+                    })
+                    .when(step["result"]["message"].is_string(), |d| {
+                        d.child(caption(text(&step["result"]["message"]), cx))
+                    }),
+            );
         }
-        body
+        body.child(history.when(entries(&data["steps"]).is_empty(), |d| {
+            d.child(caption("No recorded steps yet.", cx))
+        }))
+    }
+
+    fn browser_viewport(&self, id: &str, cx: &Context<Self>) -> Div {
+        let pending = !self.panel["pending"].is_null();
+        let current = self.panel["url"]
+            .as_str()
+            .or_else(|| self.panel["session"]["url"].as_str())
+            .unwrap_or("");
+        let nav_id = id.to_owned();
+        let mut viewport = card(cx, radius::CARD)
+            .flex()
+            .flex_col()
+            .gap(px(space::SM))
+            .p(px(space::MD))
+            .child(
+                toolbar()
+                    .justify_between()
+                    .child(section_title("Viewport"))
+                    .child(
+                        icon_button("refresh-preview", Glyph::RefreshCw, "Refresh preview")
+                            .disabled(pending)
+                            .on_click(cx.listener({
+                                let id = id.to_owned();
+                                move |v, _, _, cx| {
+                                    v.start(Job::Work(A::RefreshPreview(id.clone())));
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .when(!pending, |d| {
+                d.child(form(
+                    &self.computer.address,
+                    "Navigate",
+                    move |_, url, _| navigate(&nav_id, &url),
+                    cx,
+                ))
+            })
+            .when(!current.is_empty(), |d| {
+                d.child(caption(current.to_owned(), cx))
+            });
+        if let Some((_, image)) = self.preview.as_ref().filter(|(key, _)| key == id) {
+            let viewport_size = &self.panel["viewport"];
+            let image_width = viewport_size["width"].as_f64().unwrap_or(0.) as f32;
+            let image_height = viewport_size["height"].as_f64().unwrap_or(0.) as f32;
+            let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+            let prepaint_bounds = bounds.clone();
+            let id = id.to_owned();
+            viewport = viewport.child(
+                div()
+                    .overflow_hidden()
+                    .rounded(px(radius::GROUP))
+                    .on_children_prepainted(move |children, _, _| {
+                        prepaint_bounds.set(children.first().copied())
+                    })
+                    .child(image_preview(image.clone()))
+                    .id("browser-preview")
+                    .when(!pending && image_width > 0. && image_height > 0., |d| {
+                        d.cursor_pointer().on_click(cx.listener(
+                            move |v, event: &ClickEvent, _, cx| {
+                                if matches!(event, ClickEvent::Keyboard(_)) {
+                                    return;
+                                }
+                                if let Some(bounds) = bounds.get() {
+                                    let point = event.position() - bounds.origin;
+                                    if let Some((x, y)) = browser::map_viewport_click(
+                                        point.x.as_f32(),
+                                        point.y.as_f32(),
+                                        bounds.size.width.as_f32(),
+                                        bounds.size.height.as_f32(),
+                                        image_width,
+                                        image_height,
+                                    ) {
+                                        v.start(Job::Work(A::Submit(
+                                            id.clone(),
+                                            json!({"type":"left_click","x":x,"y":y}),
+                                        )));
+                                        cx.notify();
+                                    }
+                                }
+                            },
+                        ))
+                    }),
+            );
+        } else {
+            viewport = viewport.child(
+                column()
+                    .items_center()
+                    .justify_center()
+                    .h(px(155.))
+                    .gap(px(space::SM))
+                    .rounded(px(radius::GROUP))
+                    .bg(cx.theme().muted)
+                    .child(Icon::new(Glyph::Globe).text_color(cx.theme().primary))
+                    .child(section_title(format!(
+                        "Isolated browser on {}",
+                        self.host_name()
+                    )))
+                    .child(caption(
+                        "Capture a preview or navigate to an HTTPS address.",
+                        cx,
+                    )),
+            );
+        }
+        if !pending {
+            let previous = previous_url(&self.panel["steps"], current);
+            let reload = is_https(current);
+            let scroll = |delta_y| {
+                A::Submit(
+                    id.to_owned(),
+                    json!({"type":"scroll","x":500.0,"y":500.0,"delta_x":0.0,"delta_y":delta_y}),
+                )
+            };
+            viewport = viewport.child(
+                toolbar()
+                    .child(
+                        task(
+                            "browser-back",
+                            "Back",
+                            navigate(id, previous.unwrap_or_default()),
+                            cx,
+                        )
+                        .disabled(previous.is_none()),
+                    )
+                    .child(
+                        task("browser-reload", "Reload", navigate(id, current), cx)
+                            .disabled(!reload),
+                    )
+                    .child(task("scroll-up", "Scroll Up", scroll(-480.), cx))
+                    .child(task("scroll-down", "Scroll Down", scroll(480.), cx))
+                    .child(task(
+                        "capture-preview",
+                        "Capture preview",
+                        A::RefreshPreview(id.to_owned()),
+                        cx,
+                    )),
+            );
+        }
+        viewport
     }
 }
 
+fn navigate(id: &str, url: &str) -> A {
+    A::Submit(id.to_owned(), json!({"type":"visit_url","url":url}))
+}
+
+fn is_https(url: &str) -> bool {
+    browser::parse(&json!({"type":"visit_url","url":url}).to_string()).is_ok()
+}
+
+fn previous_url<'a>(steps: &'a Value, current: &str) -> Option<&'a str> {
+    entries(steps)
+        .iter()
+        .rev()
+        .filter(|step| step["result"]["status"] == "ok")
+        .filter_map(|step| step["result"]["url"].as_str())
+        .find(|url| *url != current && is_https(url))
+}
+
 fn format_computer_action(action: &Value, cx: &App) -> Div {
-    let kind = action["action"]
+    let kind = action["type"]
         .as_str()
-        .or_else(|| action["type"].as_str())
+        .or_else(|| action["action"].as_str())
         .unwrap_or("action");
     let mut details = Vec::new();
-    if let Some(url) = action["url"].as_str() {
-        details.push(format!("URL: {url}"));
+    for (key, label) in [
+        ("url", "URL"),
+        ("text", "Text"),
+        ("query", "Query"),
+        ("response", "Response"),
+        ("thought", "Thought"),
+        ("reason", "Reason"),
+    ] {
+        if let Some(value) = action[key].as_str() {
+            details.push(format!("{label}: {value}"));
+        }
     }
     if let (Some(x), Some(y)) = (action["x"].as_f64(), action["y"].as_f64()) {
         details.push(format!("Position: ({x:.0}, {y:.0})"));
     }
-    if let Some(t) = action["text"].as_str() {
-        details.push(format!("Text: \"{t}\""));
+    if let (Some(x), Some(y)) = (action["delta_x"].as_f64(), action["delta_y"].as_f64()) {
+        details.push(format!("Scroll: ({x:.0}, {y:.0})"));
     }
-    if let Some(key) = action["key"].as_str() {
-        details.push(format!("Key: {key}"));
+    if let Some(keys) = action["keys"].as_array() {
+        details.push(format!(
+            "Keys: {}",
+            keys.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" + ")
+        ));
     }
-    if let Some(reason) = action["reason"]
-        .as_str()
-        .or_else(|| action["thought"].as_str())
+    let summary = if details.is_empty()
+        && action.is_object()
+        && action.as_object().is_some_and(|fields| fields.len() > 1)
     {
-        details.push(reason.to_owned());
-    }
-    let summary = if details.is_empty() {
         serde_json::to_string_pretty(action).unwrap_or_else(|_| action.to_string())
     } else {
         details.join("\n")
     };
-    card(cx, 9.)
-        .p_3()
+    card(cx, radius::GROUP)
+        .p(px(space::MD))
         .flex()
         .flex_col()
-        .gap_1()
-        .child(
-            row().gap_2().child(
-                caption(kind.to_uppercase(), cx)
-                    .rounded(px(4.))
-                    .bg(cx.theme().accent)
-                    .text_color(cx.theme().primary)
-                    .px_2()
-                    .py(px(2.)),
-            ),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
-                .text_color(cx.theme().secondary_foreground)
-                .child(summary),
-        )
+        .gap(px(space::XS))
+        .child(toolbar().child(pill(kind.replace('_', " ").to_uppercase(), true, cx)))
+        .when(!summary.is_empty(), |d| {
+            d.child(
+                div()
+                    .text_size(px(type_scale::LABEL))
+                    .text_color(cx.theme().secondary_foreground)
+                    .child(summary),
+            )
+        })
 }
