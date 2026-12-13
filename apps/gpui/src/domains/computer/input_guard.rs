@@ -108,16 +108,30 @@ mod linux {
         Ok(staged)
     }
 
+    fn needs_staging(uid: u32, mode: u32) -> Result<bool> {
+        if uid != 0 {
+            return Ok(true);
+        }
+        ensure!(mode & 0o022 == 0, "The root-owned Input Guard must not be writable by group or other users.");
+        Ok(false)
+    }
+
     pub(in crate::domains::computer) async fn setup() -> Result<InputGuardStatus> {
         let source = std::env::current_exe()?.with_file_name("brazier-input-guard");
-        ensure!(source.is_file(), "This Brazier installation does not contain brazier-input-guard. For a development build, run cargo build -p brazier-input-guard.");
-        let staged = stage_helper(&source)?;
+        let metadata = std::fs::metadata(&source).context("Find the bundled Input Guard. For a development build, run cargo build -p brazier-input-guard")?;
+        ensure!(metadata.is_file(), "The bundled Input Guard is not a regular file.");
+        let staged = if needs_staging(metadata.uid(), metadata.mode())? {
+            Some(stage_helper(&source)?)
+        } else {
+            None
+        };
+        let install_source = staged.as_ref().map_or(source.as_path(), tempfile::NamedTempFile::path);
         let pkexec = if Path::new("/usr/bin/pkexec").is_file() { "/usr/bin/pkexec" } else { "pkexec" };
         let output = timeout(
             Duration::from_secs(120),
             Command::new(pkexec)
                 .args(["/usr/bin/install", "-o", "root", "-g", "input", "-m", "2755"])
-                .arg(staged.path())
+                .arg(install_source)
                 .arg(INSTALLED_PATH)
                 .stdin(Stdio::null())
                 .kill_on_drop(true)
@@ -138,6 +152,16 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn stages_only_non_root_sources_and_rejects_writable_root_sources() -> Result<()> {
+            assert!(!needs_staging(0, 0o755)?);
+            assert!(needs_staging(1000, 0o755)?);
+            for mode in [0o775, 0o757] {
+                assert!(needs_staging(0, mode).is_err());
+            }
+            Ok(())
+        }
 
         #[test]
         fn staged_helper_copies_bytes_and_is_removed_on_drop() -> Result<()> {
