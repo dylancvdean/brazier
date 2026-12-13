@@ -549,6 +549,8 @@ async fn shutdown_signal(
         () = terminate => {},
         () = stdin_closed => {},
     }
+    #[cfg(unix)]
+    brazier_runtime::runtime_process::stop_children();
     hf_access_shutdown.notify_one();
     hf_access_checker.abort();
     if let Err(error) = hf_access_checker.await

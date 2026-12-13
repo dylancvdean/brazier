@@ -12,7 +12,7 @@ pub(crate) fn probe_launched(status: std::process::ExitStatus) -> bool {
 }
 
 #[cfg(unix)]
-pub use unix::{contain_children, run_helper};
+pub use unix::{contain_children, run_helper, stop_children};
 #[cfg(unix)]
 pub(crate) use unix::{library_path_key, library_path_key_for};
 
@@ -39,7 +39,7 @@ mod unix {
         },
         path::PathBuf,
         process::Stdio,
-        sync::OnceLock,
+        sync::{Mutex, OnceLock},
     };
 
     use anyhow::{Context, ensure};
@@ -48,13 +48,19 @@ mod unix {
     const EXEC: &str = "--internal-runtime-exec";
     const WATCH: &str = "--internal-runtime-watch";
     const RUNTIME_LIBRARY_PATH: &str = "BRAZIER_INTERNAL_RUNTIME_LIBRARY_PATH";
-    static LIFETIME: OnceLock<(PathBuf, PipeReader, PipeWriter)> = OnceLock::new();
+    static LIFETIME: OnceLock<(PathBuf, PipeReader, Mutex<Option<PipeWriter>>)> = OnceLock::new();
 
     pub fn contain_children() -> anyhow::Result<()> {
         let (reader, writer) = io::pipe().context("create runtime lifetime pipe")?;
         LIFETIME
-            .set((std::env::current_exe()?, reader, writer))
+            .set((std::env::current_exe()?, reader, Mutex::new(Some(writer))))
             .map_err(|_| anyhow::anyhow!("runtime containment already initialized"))
+    }
+
+    pub fn stop_children() {
+        if let Some((_, _, writer)) = LIFETIME.get() {
+            writer.lock().unwrap().take();
+        }
     }
 
     pub(super) fn guarded_command(program: &OsStr) -> Option<Command> {

@@ -17,6 +17,13 @@ fn main() -> io::Result<()> {
     if args[1] == "--worker" {
         return witness(b'W');
     }
+    if args[1] == "-M" {
+        let mut worker = Command::new(env::current_exe()?).arg("--worker").spawn()?;
+        let result = witness(b'S');
+        let _ = worker.kill();
+        let _ = worker.wait();
+        return result;
+    }
 
     let listener = TcpListener::bind((
         "127.0.0.1",

@@ -37,7 +37,18 @@ async fn closing_the_desktop_pipe_exits_the_daemon_gracefully() -> anyhow::Resul
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test]
 async fn force_killing_the_daemon_stops_llama_and_its_worker() -> anyhow::Result<()> {
-    use brazier_runtime::{llama, models_store, runtime_settings::RuntimeSettings};
+    shutdown_stops_runtime_tree(true).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn graceful_shutdown_interrupts_an_in_flight_video_render() -> anyhow::Result<()> {
+    shutdown_stops_runtime_tree(false).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+async fn shutdown_stops_runtime_tree(force_kill: bool) -> anyhow::Result<()> {
+    use brazier_runtime::{llama, models_store, runtime_settings::RuntimeSettings, sdcpp};
     use tokio::{io::AsyncReadExt, net::TcpListener};
 
     let directory = tempfile::tempdir()?;
@@ -59,24 +70,41 @@ async fn force_killing_the_daemon_stops_llama_and_its_worker() -> anyhow::Result
         directory.path(),
         &RuntimeSettings {
             binary_override: Some(binary.display().to_string()),
+            sdcpp_binary: Some(binary.display().to_string()),
             ..Default::default()
         },
     )
     .await?;
-    let model = models_store::download_destination(directory.path(), "test/local", "fake.gguf")?;
-    std::fs::create_dir_all(model.parent().unwrap())?;
-    std::fs::write(model, b"not a real GGUF")?;
+    if force_kill {
+        let model =
+            models_store::download_destination(directory.path(), "test/local", "fake.gguf")?;
+        std::fs::create_dir_all(model.parent().unwrap())?;
+        std::fs::write(model, b"not a real GGUF")?;
+    } else {
+        let model = sdcpp::video_root(directory.path()).join("test/local");
+        std::fs::create_dir_all(&model)?;
+        std::fs::write(model.join("model.gguf"), b"not a real GGUF")?;
+        std::fs::write(
+            model.join("manifest.json"),
+            br#"{"modality":"video","args":{},"single_file":"model.gguf"}"#,
+        )?;
+    }
 
     let witness = TcpListener::bind("127.0.0.1:0").await?;
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_brazierd"))
-        .args(["--no-auth", "--data-dir"])
+        .args([
+            "--desktop",
+            "--shutdown-on-stdin-close",
+            "--no-auth",
+            "--data-dir",
+        ])
         .arg(directory.path())
         .env_remove("BRAZIER_API_KEY")
         .env(
             "BRAZIER_TEST_RUNTIME_WITNESS",
             witness.local_addr()?.to_string(),
         )
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
@@ -91,20 +119,31 @@ async fn force_killing_the_daemon_stops_llama_and_its_worker() -> anyhow::Result
         anyhow::bail!("daemon exited before announcing readiness")
     })
     .await??;
-    let response = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(30))
-        .build()?
-        .post(format!("{address}/api/v1/models/prepare"))
-        .json(&serde_json::json!({"model_id": "gguf:test/local/fake.gguf"}))
-        .send()
-        .await?;
-    let status = response.status();
-    anyhow::ensure!(
-        status.is_success(),
-        "prepare fake llama-server: {status}: {}",
-        response.text().await?
-    );
+        .build()?;
+    let video = if force_kill {
+        let response = client
+            .post(format!("{address}/api/v1/models/prepare"))
+            .json(&serde_json::json!({"model_id": "gguf:test/local/fake.gguf"}))
+            .send()
+            .await?;
+        let status = response.status();
+        anyhow::ensure!(
+            status.is_success(),
+            "prepare fake llama-server: {status}: {}",
+            response.text().await?
+        );
+        None
+    } else {
+        Some(tokio::spawn(
+            client
+                .post(format!("{address}/api/v1/generate/video"))
+                .json(&serde_json::json!({"model_id":"sdcpp-video:test/local","prompt":"test"}))
+                .send(),
+        ))
+    };
 
     let mut processes = Vec::new();
     for _ in 0..2 {
@@ -115,7 +154,18 @@ async fn force_killing_the_daemon_stops_llama_and_its_worker() -> anyhow::Result
     processes.sort_by_key(|(role, _)| *role);
     assert_eq!([processes[0].0, processes[1].0], *b"SW");
 
-    daemon.kill().await?;
+    if force_kill {
+        daemon.kill().await?;
+    } else {
+        drop(daemon.stdin.take());
+        let response = timeout(Duration::from_secs(10), video.unwrap()).await???;
+        assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            timeout(Duration::from_secs(10), daemon.wait())
+                .await??
+                .success()
+        );
+    }
     for (role, mut socket) in processes {
         let mut byte = [0];
         match timeout(Duration::from_secs(5), socket.read(&mut byte)).await {
