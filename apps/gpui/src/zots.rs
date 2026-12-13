@@ -32,6 +32,7 @@ pub struct ZotsState {
     pub draft: Entity<TextareaState>,
     pub goal_title: Entity<InputState>,
     pub goal_prompt: Entity<InputState>,
+    goal_criteria: Entity<InputState>,
     pub goal_cadence_mins: u64,
     pub steer_goal: Option<String>,
     pub steer_input: Entity<InputState>,
@@ -79,6 +80,8 @@ impl ZotsState {
             goal_prompt: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("What should this Zot monitor or work on?")
             }),
+            goal_criteria: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Success criteria (optional)")),
             goal_cadence_mins: 720,
             steer_goal: None,
             steer_input: cx.new(|cx| {
@@ -880,12 +883,25 @@ impl Desktop {
             .gap_3();
 
         let aid_create = agent_id.to_owned();
-        let mut cadence_row = row().gap_2();
+        let mut cadence_row = row().gap_2().flex_wrap();
         for (label, mins) in [
             ("4h", 240u64),
+            ("6h", 360),
+            ("8h", 480),
+            ("10h", 600),
             ("12h", 720),
+            ("16h", 960),
+            ("20h", 1200),
             ("Daily", 1440),
+            ("2 days", 2880),
+            ("3 days", 4320),
+            ("4 days", 5760),
+            ("5 days", 7200),
+            ("6 days", 8640),
             ("Weekly", 10080),
+            ("2 weeks", 20160),
+            ("3 weeks", 30240),
+            ("4 weeks", 40320),
         ] {
             cadence_row = cadence_row.child(
                 control(
@@ -902,9 +918,15 @@ impl Desktop {
         }
         body = body.child(
             section_card(cx)
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("New Task / Goal"))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("New Task / Goal"),
+                )
                 .child(crate::ember::field(&self.zots.goal_title, cx))
                 .child(crate::ember::field(&self.zots.goal_prompt, cx))
+                .child(crate::ember::field(&self.zots.goal_criteria, cx))
+                .child(caption("Review cadence", cx))
                 .child(cadence_row)
                 .child(
                     control("zot-add-goal", "Create Task", true, cx)
@@ -913,23 +935,25 @@ impl Desktop {
                                 || self.zots.goal_title.read(cx).value().trim().is_empty(),
                         )
                         .on_click(cx.listener(move |v, _, window, cx| {
-                            let title = v.zots.goal_title.read(cx).value().trim().to_owned();
-                            let prompt = v.zots.goal_prompt.read(cx).value().trim().to_owned();
-                            let mins = v.zots.goal_cadence_mins;
+                            let body = zot_goal_body(
+                                &v.zots.goal_title.read(cx).value(),
+                                &v.zots.goal_prompt.read(cx).value(),
+                                &v.zots.goal_criteria.read(cx).value(),
+                                v.zots.goal_cadence_mins,
+                            );
                             v.zots
                                 .goal_title
                                 .update(cx, |s, cx| s.set_value("", window, cx));
                             v.zots
                                 .goal_prompt
                                 .update(cx, |s, cx| s.set_value("", window, cx));
+                            v.zots
+                                .goal_criteria
+                                .update(cx, |s, cx| s.set_value("", window, cx));
                             v.zot_mutate(
                                 Method::POST,
                                 format!("/api/v1/automations/agents/{aid_create}/goals"),
-                                json!({
-                                    "title": title,
-                                    "instructions": if prompt.is_empty() { title.clone() } else { prompt },
-                                    "cadence_minutes": mins,
-                                }),
+                                body,
                                 cx,
                             );
                         })),
@@ -954,6 +978,7 @@ impl Desktop {
             let title = text(&goal["title"]);
             let status = text(&goal["status"]);
             let summary = text(&goal["progress_summary"]);
+            let criteria = text(&goal["success_criteria"]);
             let steering = self.zots.steer_goal.as_deref() == Some(gid.as_str());
             let run_id = gid.clone();
             let steer_open_id = gid.clone();
@@ -972,6 +997,7 @@ impl Desktop {
                             .child(caption(status, cx)),
                     )
                     .when(!summary.is_empty(), |d| d.child(caption(summary, cx)))
+                    .when(!criteria.is_empty(), |d| d.child(caption(format!("Success criteria: {criteria}"), cx)))
                     .child(
                         row()
                             .gap_2()
@@ -1540,6 +1566,16 @@ impl Desktop {
     }
 }
 
+fn zot_goal_body(title: &str, instructions: &str, criteria: &str, cadence: u64) -> Value {
+    let instructions = instructions.trim();
+    json!({
+        "title":title.trim(),
+        "instructions":if instructions.is_empty() { title.trim() } else { instructions },
+        "success_criteria":criteria.trim(),
+        "cadence_minutes":cadence,
+    })
+}
+
 fn zot_creation_body(
     name: &str,
     model: Option<&str>,
@@ -1554,6 +1590,18 @@ fn zot_creation_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn zot_goal_request_preserves_success_criteria_and_cadence() -> anyhow::Result<()> {
+        let request: brazier_protocol::automations::CreatePersistentGoal = serde_json::from_value(
+            zot_goal_body(" Releases ", "", " A new stable release ", 30240),
+        )?;
+        assert_eq!(request.title, "Releases");
+        assert_eq!(request.instructions, "Releases");
+        assert_eq!(request.success_criteria, "A new stable release");
+        assert_eq!(request.cadence_minutes, 30240);
+        Ok(())
+    }
 
     #[::core::prelude::v1::test]
     fn named_zot_uses_the_host_model_and_preserves_creation_policy() -> anyhow::Result<()> {
