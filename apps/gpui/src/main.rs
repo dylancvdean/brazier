@@ -117,8 +117,9 @@ struct Desktop {
     voice_model: String,
     dictating: bool,
     media_cancel: Option<&'static str>,
-    media_model: String,
+    generation: domains::generate::State,
     preview: Option<(String, std::sync::Arc<Image>)>,
+    video_player: Option<(String, Entity<workspace::video::VideoPlayer>)>,
     image_cache: std::collections::HashMap<String, std::sync::Arc<Image>>,
     image_loading: std::collections::HashSet<String>,
     residency: Value,
@@ -299,8 +300,9 @@ impl Desktop {
             voice_model: String::new(),
             dictating: false,
             media_cancel: None,
-            media_model: String::new(),
+            generation: domains::generate::State::new(window, cx),
             preview: None,
+            video_player: None,
             image_cache: Default::default(),
             image_loading: Default::default(),
             residency: Value::Null,
@@ -555,6 +557,10 @@ impl Desktop {
                 self.dictating = true;
                 "Opening microphone…"
             }
+            Job::Work(Command::PlayVideo(_)) => {
+                self.media_cancel = Some("Cancel download");
+                "Preparing video playback…"
+            }
             Job::Work(Command::Preview(ref blob))
                 if matches!(blob["mime_type"].as_str(), Some("video/mp4" | "video/webm")) =>
             {
@@ -707,6 +713,16 @@ impl Desktop {
                 }
             }
             Event::Preview(hash, image) => self.preview = Some((hash, image)),
+            Event::Video(hash, source) if self.page == Page::Generate => {
+                let player = cx.new(|cx| workspace::video::VideoPlayer::new(source, window, cx));
+                cx.subscribe(
+                    &player,
+                    |_, _, _: &workspace::video::FullscreenChanged, cx| cx.notify(),
+                )
+                .detach();
+                self.video_player = Some((hash, player));
+            }
+            Event::Video(..) => (),
             Event::Transcript(t, TranscriptTarget::Agent) => {
                 self.fields.agent.update(cx, |s, cx| {
                     s.set_value(format!("{} {}", s.value(), t).trim().to_owned(), window, cx)
@@ -751,7 +767,7 @@ impl Desktop {
                 self.editor = Default::default();
                 self.build = configure::Build::new(window, cx);
                 self.fields = Fields::new(window, cx);
-                self.media_model.clear();
+                self.generation = domains::generate::State::new(window, cx);
                 self.voice_model.clear();
                 self.voice_text.clear();
                 self.draft.update(cx, |s, cx| s.set_value("", window, cx));
@@ -1207,6 +1223,22 @@ fn heading(label: impl Into<SharedString>) -> Div {
 }
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.page != Page::Generate
+            || self
+                .loading_page
+                .as_ref()
+                .is_some_and(|page| *page != Page::Generate)
+        {
+            self.video_player = None;
+        }
+        if let Some((_, player)) = &self.video_player
+            && player.read(cx).is_fullscreen()
+        {
+            return div()
+                .size_full()
+                .bg(cx.theme().background)
+                .child(player.clone());
+        }
         let mut pane = column().flex_1().min_w_0().h_full();
         if self.options.private && self.after_discard.is_some() {
             pane = pane.child(

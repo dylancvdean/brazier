@@ -13,7 +13,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering},
+        atomic::{AtomicU32, Ordering as AtomicOrdering},
     },
     time::{Duration, Instant},
 };
@@ -23,7 +23,11 @@ use flate2::read::GzDecoder;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tar::Archive;
-use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex as AsyncMutex, sync::Notify};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    sync::{Mutex as AsyncMutex, watch},
+};
 
 use crate::{
     model_settings::DiffusionProfile,
@@ -1016,6 +1020,34 @@ impl std::fmt::Display for CancelledError {
 
 impl std::error::Error for CancelledError {}
 
+#[derive(Clone)]
+pub struct GenerationCancellation(watch::Sender<bool>);
+
+impl Default for GenerationCancellation {
+    fn default() -> Self {
+        Self(watch::channel(false).0)
+    }
+}
+
+impl GenerationCancellation {
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn check(&self) -> Result<(), CancelledError> {
+        if *self.0.borrow() {
+            Err(CancelledError)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn cancelled(&self) {
+        let mut receiver = self.0.subscribe();
+        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
 /// Who asked for a generation, so the interface can say whose prompt it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1061,8 +1093,7 @@ pub struct ActiveGeneration {
 struct RunningJob {
     info: ActiveGeneration,
     started: Instant,
-    cancel: Arc<AtomicBool>,
-    notify: Arc<Notify>,
+    cancel: GenerationCancellation,
     current_step: Arc<AtomicU32>,
 }
 
@@ -1094,8 +1125,7 @@ pub fn cancel_generation(id: Option<&str>) -> bool {
     let guard = running().lock().expect("generation lock");
     match guard.as_ref() {
         Some(job) if id.is_none_or(|id| job.info.id == id) => {
-            job.cancel.store(true, AtomicOrdering::SeqCst);
-            job.notify.notify_waiters();
+            job.cancel.cancel();
             true
         }
         _ => false,
@@ -1105,35 +1135,26 @@ pub fn cancel_generation(id: Option<&str>) -> bool {
 /// Registers a generation for the lifetime of the job and clears it on drop,
 /// so a panic cannot leave the interface showing a job that is not running.
 struct JobRegistration {
-    cancel: Arc<AtomicBool>,
-    notify: Arc<Notify>,
+    cancel: GenerationCancellation,
     current_step: Arc<AtomicU32>,
     total_steps: u32,
 }
 
 impl JobRegistration {
-    fn open(info: ActiveGeneration) -> Self {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(Notify::new());
+    fn open(info: ActiveGeneration, cancel: GenerationCancellation) -> Self {
         let current_step = Arc::new(AtomicU32::new(info.current_step));
         let total_steps = info.total_steps;
         *running().lock().expect("generation lock") = Some(RunningJob {
             info,
             started: Instant::now(),
-            cancel: Arc::clone(&cancel),
-            notify: Arc::clone(&notify),
+            cancel: cancel.clone(),
             current_step: Arc::clone(&current_step),
         });
         Self {
             cancel,
-            notify,
             current_step,
             total_steps,
         }
-    }
-
-    fn cancelled(&self) -> bool {
-        self.cancel.load(AtomicOrdering::SeqCst)
     }
 }
 
@@ -1882,6 +1903,7 @@ async fn run_sd_cli(
     timeout: Duration,
     job: &JobRegistration,
 ) -> anyhow::Result<()> {
+    job.cancel.check()?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1909,21 +1931,16 @@ async fn run_sd_cli(
         ));
     }
 
-    let status = loop {
-        // Register the cancellation future before checking `job.cancelled()`
-        // so a cancel arriving during spawn or between loop iterations cannot
-        // be missed by `Notify::notify_waiters()`.
-        let cancelled = job.notify.notified();
-        tokio::pin!(cancelled);
-        if job.cancelled() {
+    let status = tokio::select! {
+        biased;
+        _ = job.cancel.cancelled() => {
             let _ = child.kill().await;
             for reader in readers {
                 let _ = reader.await;
             }
             return Err(CancelledError.into());
         }
-        tokio::select! {
-            finished = child.wait() => break finished.context("wait for sd-cli")?,
+            finished = child.wait() => finished.context("wait for sd-cli")?,
             _ = tokio::time::sleep_until((started + timeout).into()) => {
                 let _ = child.kill().await;
                 for reader in readers {
@@ -1938,25 +1955,13 @@ async fn run_sd_cli(
                     format_tail(&tail.text()),
                 );
             }
-            _ = &mut cancelled => {
-                if job.cancelled() {
-                    let _ = child.kill().await;
-                    for reader in readers {
-                        let _ = reader.await;
-                    }
-                    return Err(CancelledError.into());
-                }
-            }
-        }
     };
 
     for reader in readers {
         let _ = reader.await;
     }
     // A stop that lands as the process exits still counts as a stop.
-    if job.cancelled() {
-        return Err(CancelledError.into());
-    }
+    job.cancel.check()?;
     if !status.success() {
         anyhow::bail!(
             "sd-cli failed with {status} after {}.{}",
@@ -1998,7 +2003,11 @@ fn format_tail(tail: &str) -> String {
 /// MiniMax-H3 muxes its generated stereo soundtrack into the AVI, so the
 /// conversion maps every input stream and re-encodes audio as AAC — dropping
 /// the audio track would silently remove half of what the model generated.
-async fn finalize_video_output(requested_output: &Path) -> anyhow::Result<PathBuf> {
+async fn finalize_video_output(
+    requested_output: &Path,
+    cancel: &GenerationCancellation,
+) -> anyhow::Result<PathBuf> {
+    cancel.check()?;
     if requested_output.is_file() {
         return Ok(requested_output.to_path_buf());
     }
@@ -2018,8 +2027,8 @@ async fn finalize_video_output(requested_output: &Path) -> anyhow::Result<PathBu
             crate::media::ffmpeg_missing_message(),
         )
     })?;
-    let output = Command::new(ffmpeg)
-        .kill_on_drop(true)
+    let mut command = Command::new(ffmpeg);
+    command
         .arg("-y")
         .arg("-i")
         .arg(&avi_output)
@@ -2035,18 +2044,51 @@ async fn finalize_video_output(requested_output: &Path) -> anyhow::Result<PathBu
             "-movflags",
             "+faststart",
         ])
-        .arg(requested_output)
-        .output()
-        .await
-        .context("convert sd-cli AVI output to MP4 with ffmpeg")?;
+        .arg(requested_output);
+    let (status, stderr) = run_video_conversion(command, cancel).await?;
     anyhow::ensure!(
-        output.status.success() && requested_output.is_file(),
+        status.success() && requested_output.is_file(),
         "sd-cli produced {}, but ffmpeg could not convert it to MP4: {}",
         avi_output.display(),
-        String::from_utf8_lossy(&output.stderr).trim(),
+        String::from_utf8_lossy(&stderr).trim(),
     );
     let _ = tokio::fs::remove_file(&avi_output).await;
     Ok(requested_output.to_path_buf())
+}
+
+async fn run_video_conversion(
+    mut command: Command,
+    cancel: &GenerationCancellation,
+) -> anyhow::Result<(std::process::ExitStatus, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut child = command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("convert sd-cli AVI output to MP4 with ffmpeg")?;
+    let mut stderr = child.stderr.take().context("missing ffmpeg stderr")?;
+    let mut stderr_bytes = Vec::new();
+    let (status, _) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            return Err(CancelledError.into());
+        }
+        result = async { tokio::try_join!(child.wait(), stderr.read_to_end(&mut stderr_bytes)) } => {
+            result.context("wait for ffmpeg video conversion")?
+        }
+    };
+    Ok((status, stderr_bytes))
+}
+
+fn generation_seed(requested: Option<i64>, profile: Option<&DiffusionProfile>) -> i64 {
+    requested
+        .or_else(|| profile.and_then(|profile| profile.seed))
+        .filter(|seed| *seed >= 0)
+        .unwrap_or_else(|| (uuid::Uuid::new_v4().as_u128() % i32::MAX as u128) as i64)
 }
 
 /// Generate a single image with sd-cli. Resolves the binary and the model's
@@ -2100,7 +2142,7 @@ pub async fn generate_image(
         .steps
         .or(profile.and_then(|profile| profile.steps))
         .unwrap_or(FALLBACK_STEPS);
-    let seed = request.seed.or(profile.and_then(|profile| profile.seed));
+    let seed = generation_seed(request.seed, profile);
     let cfg_scale = request
         .cfg_scale
         .or(profile.and_then(|profile| profile.cfg_scale));
@@ -2123,9 +2165,7 @@ pub async fn generate_image(
         .arg(steps.to_string())
         .arg("-o")
         .arg(&output_path);
-    if let Some(seed) = seed {
-        command.arg("-s").arg(seed.to_string());
-    }
+    command.arg("-s").arg(seed.to_string());
     if let Some(cfg_scale) = cfg_scale {
         command.arg("--cfg-scale").arg(cfg_scale.to_string());
     }
@@ -2144,21 +2184,24 @@ pub async fn generate_image(
     }
 
     let timeout = effective_timeout(IMAGE_TIMEOUT, request.timeout_secs);
-    let job = JobRegistration::open(ActiveGeneration {
-        id: uuid::Uuid::new_v4().simple().to_string(),
-        modality: Modality::Image,
-        model_id: request.model_id.clone(),
-        prompt: request.prompt.clone(),
-        negative_prompt: negative.clone(),
-        init_image_blob: request.init_image_blob.clone(),
-        end_image_blob: None,
-        conditioning_blobs: Vec::new(),
-        origin: request.origin,
-        elapsed_secs: 0,
-        timeout_secs: timeout.as_secs(),
-        current_step: 0,
-        total_steps: steps,
-    });
+    let job = JobRegistration::open(
+        ActiveGeneration {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            modality: Modality::Image,
+            model_id: request.model_id.clone(),
+            prompt: request.prompt.clone(),
+            negative_prompt: negative.clone(),
+            init_image_blob: request.init_image_blob.clone(),
+            end_image_blob: None,
+            conditioning_blobs: Vec::new(),
+            origin: request.origin,
+            elapsed_secs: 0,
+            timeout_secs: timeout.as_secs(),
+            current_step: 0,
+            total_steps: steps,
+        },
+        GenerationCancellation::default(),
+    );
     run_sd_cli(command, timeout, &job).await?;
     anyhow::ensure!(
         output_path.is_file(),
@@ -2177,6 +2220,7 @@ pub async fn generate_image(
             "steps": steps,
             "seed": seed,
             "cfg_scale": cfg_scale,
+            "guidance": guidance,
         }),
     })
 }
@@ -2242,6 +2286,24 @@ pub async fn generate_video(
     request: &GenerateVideoRequest,
     profile: Option<&DiffusionProfile>,
 ) -> anyhow::Result<GenerateResult> {
+    generate_video_cancellable(
+        data_dir,
+        binary_override,
+        request,
+        profile,
+        GenerationCancellation::default(),
+    )
+    .await
+}
+
+pub async fn generate_video_cancellable(
+    data_dir: &Path,
+    binary_override: Option<&str>,
+    request: &GenerateVideoRequest,
+    profile: Option<&DiffusionProfile>,
+    cancel: GenerationCancellation,
+) -> anyhow::Result<GenerateResult> {
+    cancel.check()?;
     let _permit = job_lock().try_lock().map_err(|_| BusyError)?;
 
     let binary = resolve_binary(data_dir, binary_override)
@@ -2282,8 +2344,10 @@ pub async fn generate_video(
     }
     let conditioning = check_conditioning(&manifest, request)?;
 
-    let job_dir = job_output_dir(data_dir).await?;
-    let output_path = job_dir.join("output.mp4");
+    let output_root = data_dir.join("tmp").join("sdcpp");
+    tokio::fs::create_dir_all(&output_root).await?;
+    let job_dir = tempfile::tempdir_in(output_root)?;
+    let output_path = job_dir.path().join("output.mp4");
     let profile = effective_diffusion_profile(
         data_dir,
         &request.model_id,
@@ -2310,7 +2374,7 @@ pub async fn generate_video(
         .or(profile.and_then(|profile| profile.video_frames))
         .unwrap_or(FALLBACK_VIDEO_FRAMES);
     let fps = request.fps.or(profile.and_then(|profile| profile.fps));
-    let seed = request.seed.or(profile.and_then(|profile| profile.seed));
+    let seed = generation_seed(request.seed, profile);
     let cfg_scale = request
         .cfg_scale
         .or(profile.and_then(|profile| profile.cfg_scale));
@@ -2335,9 +2399,7 @@ pub async fn generate_video(
         .arg(video_frames.to_string())
         .arg("-o")
         .arg(&output_path);
-    if let Some(seed) = seed {
-        command.arg("-s").arg(seed.to_string());
-    }
+    command.arg("-s").arg(seed.to_string());
     if let Some(cfg_scale) = cfg_scale {
         command.arg("--cfg-scale").arg(cfg_scale.to_string());
     }
@@ -2365,7 +2427,11 @@ pub async fn generate_video(
     for path in &request.ref_audios {
         command.arg("--ref-audio").arg(path);
     }
-    let prompt = apply_diffusion_profile(&mut command, data_dir, profile, &request.prompt).await?;
+    let prompt = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CancelledError.into()),
+        prompt = apply_diffusion_profile(&mut command, data_dir, profile, &request.prompt) => prompt?,
+    };
     command.arg("-p").arg(&prompt);
     apply_manifest_args(&mut command, &model_dir, &manifest)?;
     if let Some(dir) = binary.parent() {
@@ -2373,29 +2439,34 @@ pub async fn generate_video(
     }
 
     let timeout = effective_timeout(video_timeout(steps, video_frames), request.timeout_secs);
-    let job = JobRegistration::open(ActiveGeneration {
-        id: uuid::Uuid::new_v4().simple().to_string(),
-        modality: Modality::Video,
-        model_id: request.model_id.clone(),
-        prompt: request.prompt.clone(),
-        negative_prompt: negative.clone(),
-        init_image_blob: request.init_image_blob.clone(),
-        end_image_blob: request.end_image_blob.clone(),
-        conditioning_blobs: request
-            .ref_image_blobs
-            .iter()
-            .chain(request.ref_video_blobs.iter())
-            .chain(request.ref_audio_blobs.iter())
-            .cloned()
-            .collect(),
-        origin: request.origin,
-        elapsed_secs: 0,
-        timeout_secs: timeout.as_secs(),
-        current_step: 0,
-        total_steps: steps,
-    });
+    let job = JobRegistration::open(
+        ActiveGeneration {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            modality: Modality::Video,
+            model_id: request.model_id.clone(),
+            prompt: request.prompt.clone(),
+            negative_prompt: negative.clone(),
+            init_image_blob: request.init_image_blob.clone(),
+            end_image_blob: request.end_image_blob.clone(),
+            conditioning_blobs: request
+                .ref_image_blobs
+                .iter()
+                .chain(request.ref_video_blobs.iter())
+                .chain(request.ref_audio_blobs.iter())
+                .cloned()
+                .collect(),
+            origin: request.origin,
+            elapsed_secs: 0,
+            timeout_secs: timeout.as_secs(),
+            current_step: 0,
+            total_steps: steps,
+        },
+        cancel.clone(),
+    );
     run_sd_cli(command, timeout, &job).await?;
-    let output_path = finalize_video_output(&output_path).await?;
+    let output_path = finalize_video_output(&output_path, &cancel).await?;
+    cancel.check()?;
+    let _ = job_dir.keep();
 
     Ok(GenerateResult {
         output_path,
@@ -2408,6 +2479,8 @@ pub async fn generate_video(
             "steps": steps,
             "seed": seed,
             "cfg_scale": cfg_scale,
+            "guidance": guidance,
+            "fps": fps,
             "video_frames": video_frames,
             "conditioning": match conditioning {
                 VideoConditioning::None => "text",
@@ -2423,6 +2496,57 @@ pub async fn generate_video(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_video_conversion_removes_partial_outputs() -> anyhow::Result<()> {
+        let root = tempdir()?;
+        let job_dir = tempfile::tempdir_in(root.path())?;
+        let output = job_dir.path().join("output.mp4");
+        let avi = job_dir.path().join("output.mp4.avi");
+        tokio::fs::write(&avi, b"source").await?;
+        let cancel = GenerationCancellation::default();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "printf partial > \"$1\"; exec sleep 60", "ffmpeg"])
+            .arg(&output);
+        let stopped = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !output.is_file() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                cancel.cancel();
+            })
+            .await
+        };
+        let (result, stopped) = tokio::join!(run_video_conversion(command, &cancel), stopped);
+        stopped?;
+        assert!(
+            result
+                .unwrap_err()
+                .downcast_ref::<CancelledError>()
+                .is_some()
+        );
+        drop(job_dir);
+        assert!(!output.exists());
+        assert!(!avi.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn effective_seed_can_be_replayed_even_without_a_configured_seed() {
+        let profile = DiffusionProfile {
+            seed: Some(42),
+            ..Default::default()
+        };
+        assert_eq!(generation_seed(Some(0), Some(&profile)), 0);
+        assert_eq!(generation_seed(None, Some(&profile)), 42);
+        for requested in [None, Some(-1)] {
+            let seed = generation_seed(requested, None);
+            assert!((0..i64::from(i32::MAX)).contains(&seed));
+            assert_eq!(generation_seed(Some(seed), Some(&profile)), seed);
+        }
+    }
 
     #[test]
     fn video_timeout_grows_with_the_work_requested() {

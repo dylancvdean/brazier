@@ -12,6 +12,7 @@ use async_stream::stream;
 use axum::http::header;
 use axum::{
     Extension, Json, Router,
+    body::Bytes,
     extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, request::Parts},
     middleware::{self, Next},
@@ -1894,12 +1895,14 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                 "image_gen": {
                     "id": "image_gen",
                     "available": image_gen_available,
+                    "default_model_id": settings.default_image_gen_model,
                     "engine": "stable-diffusion.cpp",
                     "summary": "Local image generation via sd-cli (SD/Flux/Qwen-Image). Chat tool or Generate mode."
                 },
                 "video_gen": {
                     "id": "video_gen",
                     "available": video_gen_available,
+                    "default_model_id": settings.default_video_gen_model,
                     "engine": "stable-diffusion.cpp",
                     "summary": "Local video generation via sd-cli (Wan/LTX). Chat tool or Generate mode."
                 }
@@ -6562,6 +6565,8 @@ struct GenerateImageApiRequest {
 struct GenerateVideoApiRequest {
     prompt: String,
     #[serde(default)]
+    request_id: Option<Uuid>,
+    #[serde(default)]
     model_id: Option<String>,
     #[serde(default)]
     negative_prompt: Option<String>,
@@ -6598,6 +6603,77 @@ struct GenerateVideoApiRequest {
     /// Standalone audio references for Ref2VA conditioning.
     #[serde(default)]
     ref_audio_blobs: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct VideoRequests {
+    active: std::sync::Mutex<HashMap<(String, Uuid), sdcpp::GenerationCancellation>>,
+}
+
+impl VideoRequests {
+    fn start(&self, user: &str, id: Option<Uuid>) -> ApiResult<VideoRequest<'_>> {
+        let key = (user.to_owned(), id.unwrap_or_else(Uuid::new_v4));
+        let mut active = self.active.lock().expect("video requests lock");
+        if active.contains_key(&key) {
+            return Err(ApiError::bad_request("duplicate video request id"));
+        }
+        let cancel = sdcpp::GenerationCancellation::default();
+        active.insert(key.clone(), cancel.clone());
+        Ok(VideoRequest {
+            registry: self,
+            key: Some(key),
+            cancel,
+        })
+    }
+
+    fn cancel(&self, user: &str, id: Option<Uuid>) -> bool {
+        let requests = self.active.lock().expect("video requests lock");
+        let mut cancelled = false;
+        for ((owner, request), cancel) in requests.iter() {
+            if owner == user && id.is_none_or(|id| id == *request) {
+                cancel.cancel();
+                cancelled = true;
+            }
+        }
+        cancelled
+    }
+}
+
+struct VideoRequest<'a> {
+    registry: &'a VideoRequests,
+    key: Option<(String, Uuid)>,
+    cancel: sdcpp::GenerationCancellation,
+}
+
+impl Drop for VideoRequest<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.registry
+                .active
+                .lock()
+                .expect("video requests lock")
+                .remove(&key);
+        }
+    }
+}
+
+impl VideoRequest<'_> {
+    fn finish(mut self) -> ApiResult<()> {
+        let mut active = self.registry.active.lock().expect("video requests lock");
+        active.remove(&self.key.take().expect("registered video request"));
+        self.cancel.check().map_err(ApiError::cancelled)
+    }
+}
+
+async fn video_preparation<T>(
+    cancel: &sdcpp::GenerationCancellation,
+    prepare: impl std::future::Future<Output = ApiResult<T>>,
+) -> ApiResult<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ApiError::cancelled(sdcpp::CancelledError)),
+        result = prepare => result,
+    }
 }
 
 /// On-disk size of a generation checkpoint, used as a memory proxy for
@@ -6836,12 +6912,30 @@ fn own_active_generation(state: &AppState, auth: &AuthContext) -> Option<sdcpp::
 async fn cancel_generation(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
-) -> Json<Value> {
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let request_id = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Option<CancelGenerationRequest>>(&body)
+            .map_err(ApiError::bad_request)?
+            .and_then(|request| request.request_id)
+    };
+    let video = state.video_requests.cancel(&auth.user_id, request_id);
+    if request_id.is_some() {
+        return Ok(Json(json!({ "cancelled": video })));
+    }
     let waiting = state.gpu_queue.stop_waiting(&auth.user_id);
     // By id, so a job that took over since the look is not the one stopped.
     let running = own_active_generation(&state, &auth)
         .is_some_and(|job| sdcpp::cancel_generation(Some(&job.id)));
-    Json(json!({ "cancelled": waiting || running }))
+    Ok(Json(json!({ "cancelled": video || waiting || running })))
+}
+
+#[derive(Deserialize)]
+struct CancelGenerationRequest {
+    #[serde(default)]
+    request_id: Option<Uuid>,
 }
 
 /// Make a finished generation the caller's. A job that outlived its user
@@ -6942,6 +7036,9 @@ async fn generate_video_job(
     auth: AuthContext,
     request: GenerateVideoApiRequest,
 ) -> ApiResult<Json<Value>> {
+    let pending = state
+        .video_requests
+        .start(&auth.user_id, request.request_id)?;
     // Ref2VA accepts at most 9 reference images, 3 videos, 3 audio clips, and
     // 12 files in total. Enforce here so a malformed request fails before
     // sd-cli spends minutes loading a 40 GB checkpoint.
@@ -6973,144 +7070,141 @@ async fn generate_video_job(
         "MiniMax-H3 Ref2VA accepts at most 12 reference files in total",
     )?;
 
-    let inputs = generation_inputs(
-        &state,
-        &auth,
-        request
-            .init_image_blob
-            .iter()
-            .chain(&request.end_image_blob)
-            .chain(&request.ref_image_blobs)
-            .chain(&request.ref_video_blobs)
-            .chain(&request.ref_video_audio_blobs)
-            .chain(&request.ref_audio_blobs)
-            .collect(),
+    let inputs = video_preparation(
+        &pending.cancel,
+        generation_inputs(
+            &state,
+            &auth,
+            request
+                .init_image_blob
+                .iter()
+                .chain(&request.end_image_blob)
+                .chain(&request.ref_image_blobs)
+                .chain(&request.ref_video_blobs)
+                .chain(&request.ref_video_audio_blobs)
+                .chain(&request.ref_audio_blobs)
+                .collect(),
+        ),
     )
     .await?;
     let input_root = inputs
         .as_ref()
         .map_or(state.data_dir.as_path(), tempfile::TempDir::path);
-    let _turn = generation_turn(&state, &auth).await?;
+    let _turn = video_preparation(&pending.cancel, generation_turn(&state, &auth)).await?;
     let settings = state.runtime.settings().await;
     let model_id = request
         .model_id
         .or(settings.default_video_gen_model.clone())
         .ok_or_else(|| ApiError::bad_request("model_id or default_video_gen_model is required"))?;
 
-    let init_image = if let Some(blob) = &request.init_image_blob {
-        Some(
-            blob_store::blob_path(input_root, blob)
-                .map_err(|e| ApiError::bad_request(e.to_string()))?,
-        )
-    } else {
-        None
-    };
-    let end_image = if let Some(blob) = &request.end_image_blob {
-        Some(
-            blob_store::blob_path(input_root, blob)
-                .map_err(|e| ApiError::bad_request(e.to_string()))?,
-        )
-    } else {
-        None
-    };
-    let ref_images = {
-        let mut paths = Vec::with_capacity(request.ref_image_blobs.len());
-        for blob in &request.ref_image_blobs {
-            paths.push(
+    let job = video_preparation(&pending.cancel, async {
+        let init_image = if let Some(blob) = &request.init_image_blob {
+            Some(
                 blob_store::blob_path(input_root, blob)
                     .map_err(|e| ApiError::bad_request(e.to_string()))?,
-            );
-        }
-        paths
-    };
-    let ref_audios = {
-        let mut paths = Vec::with_capacity(request.ref_audio_blobs.len());
-        for blob in &request.ref_audio_blobs {
-            paths.push(
-                media::materialize_wav_from_blob(input_root, blob, "audio/wav")
-                    .await
+            )
+        } else {
+            None
+        };
+        let end_image = if let Some(blob) = &request.end_image_blob {
+            Some(
+                blob_store::blob_path(input_root, blob)
                     .map_err(|e| ApiError::bad_request(e.to_string()))?,
-            );
-        }
-        paths
-    };
-    let ref_video_audios = {
-        let mut paths = Vec::with_capacity(request.ref_video_audio_blobs.len());
-        for blob in &request.ref_video_audio_blobs {
-            paths.push(
-                media::materialize_wav_from_blob(input_root, blob, "audio/wav")
-                    .await
-                    .map_err(|e| ApiError::bad_request(e.to_string()))?,
-            );
-        }
-        paths
-    };
+            )
+        } else {
+            None
+        };
+        let ref_images = {
+            let mut paths = Vec::with_capacity(request.ref_image_blobs.len());
+            for blob in &request.ref_image_blobs {
+                paths.push(
+                    blob_store::blob_path(input_root, blob)
+                        .map_err(|e| ApiError::bad_request(e.to_string()))?,
+                );
+            }
+            paths
+        };
+        let ref_audios = {
+            let mut paths = Vec::with_capacity(request.ref_audio_blobs.len());
+            for blob in &request.ref_audio_blobs {
+                paths.push(
+                    media::materialize_wav_from_blob(input_root, blob, "audio/wav")
+                        .await
+                        .map_err(|e| ApiError::bad_request(e.to_string()))?,
+                );
+            }
+            paths
+        };
+        let ref_video_audios = {
+            let mut paths = Vec::with_capacity(request.ref_video_audio_blobs.len());
+            for blob in &request.ref_video_audio_blobs {
+                paths.push(
+                    media::materialize_wav_from_blob(input_root, blob, "audio/wav")
+                        .await
+                        .map_err(|e| ApiError::bad_request(e.to_string()))?,
+                );
+            }
+            paths
+        };
 
-    // Reference videos are handed to sd-cli as a directory of 24 fps frames,
-    // so each source clip is sampled into its own temp directory first. The
-    // directories are removed once the job has finished, whether it succeeded
-    // or not.
-    let mut ref_frame_dirs = Vec::new();
-    let mut ref_videos = Vec::new();
-    for blob in &request.ref_video_blobs {
-        let input = blob_store::blob_path(input_root, blob)
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        let frame_dir = state
-            .data_dir
-            .join("tmp")
-            .join("sdcpp")
-            .join(format!("ref-{blob}-frames"));
-        let extracted = media::extract_reference_video_frames(&input, &frame_dir)
-            .await
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        if extracted == 0 {
-            return Err(ApiError::bad_request("reference video produced no frames"));
+        // Reference videos are handed to sd-cli as a directory of 24 fps frames,
+        // so each source clip is sampled into its own directory in the request's
+        // temporary input tree. The tree is removed on success, failure or stop.
+        let mut ref_videos = Vec::new();
+        for blob in &request.ref_video_blobs {
+            let input = blob_store::blob_path(input_root, blob)
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            let frame_dir = input_root.join(format!("ref-{blob}-frames"));
+            let extracted = media::extract_reference_video_frames(&input, &frame_dir)
+                .await
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            if extracted == 0 {
+                return Err(ApiError::bad_request("reference video produced no frames"));
+            }
+            ref_videos.push(frame_dir);
         }
-        ref_videos.push(frame_dir.clone());
-        ref_frame_dirs.push(frame_dir);
-    }
 
+        Ok(sdcpp::GenerateVideoRequest {
+            prompt: request.prompt,
+            model_id: model_id.clone(),
+            negative_prompt: request.negative_prompt,
+            width: request.width,
+            height: request.height,
+            steps: request.steps,
+            seed: request.seed,
+            cfg_scale: request.cfg_scale,
+            guidance: request.guidance,
+            init_image,
+            init_image_blob: request.init_image_blob.clone(),
+            origin: sdcpp::GenerationOrigin::User,
+            timeout_secs: Some(settings.generation_timeout_secs),
+            video_frames: request.video_frames,
+            fps: request.fps,
+            end_image,
+            end_image_blob: request.end_image_blob.clone(),
+            ref_images,
+            ref_image_blobs: request.ref_image_blobs.clone(),
+            ref_videos,
+            ref_video_blobs: request.ref_video_blobs.clone(),
+            ref_video_audios,
+            ref_audios,
+            ref_audio_blobs: request.ref_audio_blobs.clone(),
+        })
+    })
+    .await?;
     let gen_bytes = generation_model_bytes(&state.data_dir, &model_id);
     let profiles = model_settings::load(&state.data_dir);
     let profile = profiles.diffusion(&model_id).cloned();
-    let job = sdcpp::GenerateVideoRequest {
-        prompt: request.prompt,
-        model_id,
-        negative_prompt: request.negative_prompt,
-        width: request.width,
-        height: request.height,
-        steps: request.steps,
-        seed: request.seed,
-        cfg_scale: request.cfg_scale,
-        guidance: request.guidance,
-        init_image,
-        init_image_blob: request.init_image_blob.clone(),
-        origin: sdcpp::GenerationOrigin::User,
-        timeout_secs: Some(settings.generation_timeout_secs),
-        video_frames: request.video_frames,
-        fps: request.fps,
-        end_image,
-        end_image_blob: request.end_image_blob.clone(),
-        ref_images,
-        ref_image_blobs: request.ref_image_blobs.clone(),
-        ref_videos,
-        ref_video_blobs: request.ref_video_blobs.clone(),
-        ref_video_audios,
-        ref_audios,
-        ref_audio_blobs: request.ref_audio_blobs.clone(),
-    };
     let memory_plan = state.runtime.prepare_generation_memory(gen_bytes).await;
-    let generated = sdcpp::generate_video(
+    let generated = sdcpp::generate_video_cancellable(
         &state.data_dir,
         settings.sdcpp_binary.as_deref(),
         &job,
         profile.as_ref(),
+        pending.cancel.clone(),
     )
     .await;
     state.runtime.restore_after_generation(memory_plan).await;
-    for dir in ref_frame_dirs {
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
     let result = generated.map_err(|e| {
         if e.downcast_ref::<sdcpp::BusyError>().is_some() {
             ApiError::bad_request(e.to_string())
@@ -7120,6 +7214,10 @@ async fn generate_video_job(
             ApiError::engine_failure(e)
         }
     })?;
+    if let Err(error) = pending.finish() {
+        let _ = tokio::fs::remove_file(&result.output_path).await;
+        return Err(error);
+    }
     let bytes = tokio::fs::read(&result.output_path)
         .await
         .map_err(ApiError::internal)?;
@@ -8450,6 +8548,7 @@ async fn list_models(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                 "repo_id": models_store::managed_repo_id(&model.id),
                 "projectors": projectors,
                 "conditioning": conditioning,
+                "supports_init_image": model.id.starts_with("sdcpp-image:") && sdcpp::supports_init_image(&state.data_dir, &model.id),
             })
         })
         .collect::<Vec<_>>();
@@ -12451,6 +12550,7 @@ mod tests {
                 .unwrap(),
             ),
             gpu_queue: Arc::default(),
+            video_requests: Arc::default(),
             automations: Arc::default(),
         }
     }
@@ -15010,6 +15110,101 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn request_cancel_interrupts_video_preparation_before_engine_registration() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let auth = AuthContext::owner("Test");
+        let active = generation_turn(&state, &auth).await.unwrap();
+        let id = Uuid::new_v4();
+        let request = state.video_requests.start(&auth.user_id, Some(id)).unwrap();
+        let other = state.video_requests.start(&auth.user_id, None).unwrap();
+        let app = router(state.clone());
+        let mut prepared = Box::pin(video_preparation(
+            &request.cancel,
+            std::future::pending::<ApiResult<()>>(),
+        ));
+        assert!(futures::poll!(&mut prepared).is_pending());
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/generate/cancel",
+            json!({"request_id": id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["cancelled"], true);
+        assert_eq!(prepared.await.unwrap_err().status, StatusCode::CONFLICT);
+        assert!(other.cancel.check().is_ok());
+        drop((active, request));
+        let (_, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/generate/cancel",
+            json!({"request_id": id}),
+        )
+        .await;
+        assert_eq!(body["cancelled"], false);
+    }
+
+    #[tokio::test]
+    async fn paired_inference_client_can_read_default_model_conditioning() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+        let model = sdcpp::image_root(dir.path()).join("test/model");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.gguf"), b"weights").unwrap();
+        std::fs::write(
+            model.join("manifest.json"),
+            br#"{"modality":"image","args":{},"single_file":"model.gguf","supports_init_image":false}"#,
+        )
+        .unwrap();
+        let id = "sdcpp-image:test/model";
+        let mut settings = state.runtime.settings().await;
+        settings.default_image_gen_model = Some(id.into());
+        state.runtime.update_settings(settings).await.unwrap();
+
+        let pairing = state
+            .db
+            .create_pairing_request(
+                "Generate",
+                &[crate::client_auth::ClientScope::Inference],
+                60,
+            )
+            .await
+            .unwrap();
+        let client = state
+            .db
+            .claim_pairing_request(&pairing.request.id, &pairing.code)
+            .await
+            .unwrap();
+        let app = router(state);
+        let (status, capabilities) = request_with_api_key(
+            &app,
+            "GET",
+            "/api/v1/capabilities",
+            Value::Null,
+            &client.api_key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{capabilities}");
+        assert_eq!(
+            capabilities["features"]["generation_interfaces"]["image_gen"]["default_model_id"],
+            id
+        );
+        let (status, models) =
+            request_with_api_key(&app, "GET", "/v1/models", Value::Null, &client.api_key).await;
+        assert_eq!(status, StatusCode::OK, "{models}");
+        assert!(
+            models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| { model["id"] == id && model["supports_init_image"] == false })
+        );
     }
 
     #[tokio::test]

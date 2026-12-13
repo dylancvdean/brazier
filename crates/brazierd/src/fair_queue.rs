@@ -222,7 +222,7 @@ impl Drop for Ticket {
         let mut inner = self.queue.lock();
         let before = inner.waiting.len();
         inner.waiting.retain(|waiter| waiter.id != self.id);
-        if inner.waiting.len() == before {
+        if inner.waiting.len() == before && self.granted.try_recv().is_ok() {
             // The turn was already handed over; pass it on.
             FairQueue::release(&mut inner);
         }
@@ -257,6 +257,17 @@ mod tests {
         assert_eq!(queue.status("ana").running, 1, "ana's turn is untouched");
         drop(running);
         assert_eq!(queue.active_user(), None);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stopped_ticket_does_not_release_another_users_turn() {
+        let queue = Arc::new(FairQueue::default());
+        let ana = queue.try_enter("ana").ok().unwrap();
+        let ben = queue.try_enter_as("ben", true).err().unwrap();
+        assert!(queue.stop_waiting("ben"));
+        drop(ben);
+        assert_eq!(queue.status("ana").running, 1);
+        drop(ana);
     }
 
     #[tokio::test]
