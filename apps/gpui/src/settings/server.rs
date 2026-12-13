@@ -2,11 +2,21 @@ use super::*;
 
 const NO_KEY_WARNING: &str = "Anyone who can reach this server can call Brazier, including agent and management APIs. Keep this off only on an isolated, trusted network.";
 
-fn server_url(localhost: bool, port: u16, lan: Option<&str>) -> Option<String> {
+fn server_url(
+    localhost: bool,
+    port: u16,
+    lan: Option<&str>,
+    certified: &[Value],
+) -> Option<String> {
     if localhost {
         Some(format!("http://127.0.0.1:{port}/v1"))
     } else {
-        lan.map(|ip| format!("https://{ip}:{port}/v1"))
+        lan.filter(|ip| {
+            certified
+                .iter()
+                .any(|address| address.as_str() == Some(*ip))
+        })
+        .map(|ip| format!("https://{ip}:{port}/v1"))
     }
 }
 
@@ -74,10 +84,12 @@ impl Desktop {
         });
         let keys_missing = enabled && require_key && !has_keys;
         let paired = access["paired_remote_access"] == true;
+        let lan = self.panel["lan_address"].as_str();
+        let certified = entries(&access["tls_local_addresses"]);
         let base = if !enabled {
             Some("Private to Brazier desktop".into())
         } else {
-            port.and_then(|port| server_url(localhost, port, self.panel["lan_address"].as_str()))
+            port.and_then(|port| server_url(localhost, port, lan, certified))
         };
         let switch = |key, label, checked, disabled| {
             Switch::new(key)
@@ -121,8 +133,17 @@ impl Desktop {
             )))
             .when(enabled && editable, |card| card.child(self.settings_fields(&fields[..1], cx)))
             .when(enabled && !localhost && port.is_some() && base.is_none(), |card| {
-                card.child(caption("Connect to a local network or Tailscale to copy the server URL.", cx))
+                card.child(caption(if lan.is_none() {
+                    "Connect to a local network or Tailscale to copy the server URL."
+                } else if access["listening"] != true {
+                    "Save these settings to start the server and check its HTTPS address."
+                } else {
+                    "The current certificate does not cover this network address. Use a trusted HTTPS proxy for clients that require hostname verification."
+                }, cx))
             })
+            .when(enabled && !localhost && base.is_some(), |card| card.child(caption(
+                "Clients must explicitly trust Brazier’s self-signed certificate to use this HTTPS URL.", cx,
+            )))
             .when_some(base, |card, url| card.child(row().gap_2().flex_wrap().child(url.clone())
                 .when(enabled, |bar| bar.child(copy("copy-url", "Copy URL", url, cx)))))
             .when(access["listening"] == true, |card| card.child(copy(
@@ -203,14 +224,29 @@ mod tests {
     use super::server_url;
 
     #[test]
-    fn network_url_uses_the_detected_address_or_is_unavailable() {
+    fn network_url_requires_the_detected_address_to_be_certified() {
         assert_eq!(
-            server_url(false, 7614, Some("192.168.1.5")).as_deref(),
+            server_url(
+                false,
+                7614,
+                Some("192.168.1.5"),
+                &[serde_json::json!("192.168.1.5")]
+            )
+            .as_deref(),
             Some("https://192.168.1.5:7614/v1")
         );
-        assert_eq!(server_url(false, 7614, None), None);
         assert_eq!(
-            server_url(true, 7614, None).as_deref(),
+            server_url(
+                false,
+                7614,
+                Some("192.168.1.5"),
+                &[serde_json::json!("192.168.1.7")]
+            ),
+            None
+        );
+        assert_eq!(server_url(false, 7614, None, &[]), None);
+        assert_eq!(
+            server_url(true, 7614, None, &[]).as_deref(),
             Some("http://127.0.0.1:7614/v1")
         );
     }

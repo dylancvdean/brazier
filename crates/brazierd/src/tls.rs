@@ -12,7 +12,7 @@
 use std::{
     future::Future,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -55,7 +55,7 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
         _ => {
             let _ = std::fs::remove_file(&certificate_path);
             let _ = std::fs::remove_file(&key_path);
-            let (certificate, key) = generate()?;
+            let (certificate, key) = generate(local_addresses())?;
             crate::service::write_new_private(&key_path, &key)?;
             std::fs::write(&certificate_path, &certificate)
                 .with_context(|| format!("write {}", certificate_path.display()))?;
@@ -105,10 +105,37 @@ pub fn forget_classical(data_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn generate() -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+fn local_addresses() -> impl Iterator<Item = IpAddr> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|interface| interface.is_oper_up() && !interface.is_loopback())
+        .map(|interface| interface.ip())
+}
+
+pub(crate) fn certified_local_addresses(data_dir: &Path, fingerprint: &str) -> Vec<IpAddr> {
+    let Ok(der) = std::fs::read(data_dir.join("tls").join(CERTIFICATE_FILE)) else {
+        return Vec::new();
+    };
+    if hex::encode(Sha256::digest(&der)) != fingerprint {
+        return Vec::new();
+    }
+    let der = CertificateDer::from(der);
+    let Ok(cert) = rustls::server::ParsedCertificate::try_from(&der) else {
+        return Vec::new();
+    };
+    local_addresses()
+        .filter(|ip| rustls::client::verify_server_name(&cert, &(*ip).into()).is_ok())
+        .collect()
+}
+
+fn generate(addresses: impl IntoIterator<Item = IpAddr>) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     let key = rcgen::KeyPair::generate().context("generate daemon TLS key")?;
     let mut params = rcgen::CertificateParams::new(vec!["brazier.local".to_owned()])
         .context("build daemon TLS certificate")?;
+    params
+        .subject_alt_names
+        .extend(addresses.into_iter().map(rcgen::SanType::IpAddress));
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "Brazier daemon");
@@ -397,6 +424,20 @@ mod tests {
                 .sha256
                 .chars()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn certificate_covers_only_the_configured_ip_addresses_and_brazier_hostname() {
+        let ip: IpAddr = "192.168.1.5".parse().unwrap();
+        let other: IpAddr = "192.168.1.7".parse().unwrap();
+        let (der, _) = generate([ip]).unwrap();
+        let der = CertificateDer::from(der);
+        let cert = rustls::server::ParsedCertificate::try_from(&der).unwrap();
+        assert!(rustls::client::verify_server_name(&cert, &ip.into()).is_ok());
+        assert!(rustls::client::verify_server_name(&cert, &other.into()).is_err());
+        assert!(
+            rustls::client::verify_server_name(&cert, &"brazier.local".try_into().unwrap()).is_ok()
         );
     }
 

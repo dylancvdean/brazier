@@ -1318,6 +1318,7 @@ dependencies = [
  "futures",
  "hex",
  "http-body-util",
+ "if-addrs",
  "keyring",
  "rcgen",
  "reqwest 0.12.28",

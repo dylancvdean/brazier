@@ -93,6 +93,7 @@ pub struct Status {
     pub listening: bool,
     pub port: Option<u16>,
     pub tls_certificate_sha256: Option<String>,
+    pub tls_local_addresses: Vec<std::net::IpAddr>,
     /// The launching app opened the network listener itself; change it there.
     pub managed_by_launcher: bool,
 }
@@ -356,6 +357,7 @@ impl RemoteAccess {
                 listening: true,
                 port: Some(*port),
                 tls_certificate_sha256: Some(sha256.clone()),
+                tls_local_addresses: tls::certified_local_addresses(&self.data_dir, sha256),
                 managed_by_launcher: true,
             };
         }
@@ -365,6 +367,9 @@ impl RemoteAccess {
             listening: open.is_some(),
             port: Some(open.as_ref().map_or(saved.port, |open| open.port)),
             tls_certificate_sha256: open.as_ref().map(|open| open.sha256.clone()),
+            tls_local_addresses: open.as_ref().map_or_else(Vec::new, |open| {
+                tls::certified_local_addresses(&self.data_dir, &open.sha256)
+            }),
             managed_by_launcher: false,
         }
     }
