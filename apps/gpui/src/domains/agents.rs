@@ -6,6 +6,7 @@ pub(crate) use editor::Editor;
 use crate::*;
 use crate::workspace::Action as A;
 use crate::panels::{entries, heading_role};
+use std::collections::HashSet;
 
 const WORKSPACE_WIDTH: f32 = 820.;
 
@@ -185,7 +186,7 @@ impl Desktop {
                     live = live.child(notice(error, cx))
                 }
             }
-            let mut placed_outputs = std::collections::HashSet::new();
+            let mut placed_outputs = HashSet::new();
             for (mi, msg) in rows.iter().enumerate() {
                 let role = text(&msg["role"]);
                 let content = {
@@ -198,10 +199,9 @@ impl Desktop {
                 };
                 if role == "tool" {
                     let (call_id, tool_name, preview) = tool_result(&msg["payload"], &content);
-                    if let Some((index, output)) = tool_execution(outputs, call_id) {
-                        if placed_outputs.insert(index) {
-                            body = body.child(self.agent_tool_card(index, output, preview, cx));
-                        }
+                    if let Some((index, output)) = next_tool_execution(outputs, call_id, &placed_outputs) {
+                        placed_outputs.insert(index);
+                        body = body.child(self.agent_tool_card(index, output, preview, cx));
                         continue;
                     }
                     let preview: String = preview.chars().take(900).collect();
@@ -249,7 +249,7 @@ impl Desktop {
                             }));
                     if let Some(calls) = msg["payload"]["tool_calls"].as_array() {
                         for call in calls {
-                            if tool_execution(outputs, call["id"].as_str()).is_some() {
+                            if next_tool_execution(outputs, call["id"].as_str(), &placed_outputs).is_some() {
                                 continue;
                             }
                             let name = text(&call["function"]["name"]);
@@ -662,9 +662,15 @@ fn tool_result<'a>(payload: &'a Value, content: &'a str) -> (Option<&'a str>, &'
     (id, name, payload["output"].as_str().unwrap_or(content))
 }
 
-fn tool_execution<'a>(outputs: &'a [Value], call_id: Option<&str>) -> Option<(usize, &'a Value)> {
+fn next_tool_execution<'a>(
+    outputs: &'a [Value],
+    call_id: Option<&str>,
+    placed: &HashSet<usize>,
+) -> Option<(usize, &'a Value)> {
     let call_id = call_id?;
-    outputs.iter().enumerate().find(|(_, output)| output["tool_call_id"] == call_id)
+    outputs.iter().enumerate().find(|(index, output)| {
+        !placed.contains(index) && output["tool_call_id"] == call_id
+    })
 }
 
 #[cfg(test)]
@@ -682,13 +688,30 @@ mod tests {
         let payload = json!({"role":"tool","tool":"read_file","toolCallId":"second","output":"file contents","isError":false});
         let (id, name, preview) = tool_result(&payload, "");
         assert_eq!((name, preview), ("read_file", "file contents"));
-        let (index, output) = tool_execution(&outputs, id).unwrap();
+        let placed = HashSet::new();
+        let (index, output) = next_tool_execution(&outputs, id, &placed).unwrap();
         assert_eq!(index, 1);
         assert_eq!(output["artifact_id"], "artifact");
         let legacy = json!({"tool_call_id":"first","tool_name":"read_file"});
         let (id, name, preview) = tool_result(&legacy, "legacy contents");
         assert_eq!((name, preview), ("read_file", "legacy contents"));
-        assert_eq!(tool_execution(&outputs, id).unwrap().0, 0);
-        assert!(tool_execution(&outputs, None).is_none());
+        assert_eq!(next_tool_execution(&outputs, id, &placed).unwrap().0, 0);
+        assert!(next_tool_execution(&outputs, None, &placed).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn timeline_consumes_executions_in_order_when_turns_reuse_tool_call_ids() {
+        let outputs = [
+            json!({"tool_call_id":"call_1","artifact_id":"first"}),
+            json!({"tool_call_id":"call_2","artifact_id":"other"}),
+            json!({"tool_call_id":"call_1","artifact_id":"second"}),
+        ];
+        let mut placed = HashSet::new();
+        for (call_id, artifact) in [("call_1", "first"), ("call_1", "second"), ("call_2", "other")] {
+            let (index, output) = next_tool_execution(&outputs, Some(call_id), &placed).unwrap();
+            assert_eq!(output["artifact_id"], artifact);
+            assert!(placed.insert(index));
+        }
+        assert!(next_tool_execution(&outputs, Some("call_1"), &placed).is_none());
     }
 }
