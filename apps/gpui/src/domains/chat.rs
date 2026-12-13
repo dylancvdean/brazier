@@ -517,7 +517,7 @@ impl Desktop {
             .child(self.composer(window, cx))
     }
 
-    fn composer_trigger(&self, picker: Picker, button: Button) -> Div {
+    pub(crate) fn composer_trigger(&self, picker: Picker, button: Button) -> Div {
         let bounds = self.composer_bounds.clone();
         div()
             .max_w_full()
@@ -723,7 +723,8 @@ impl Desktop {
     }
 
     pub(crate) fn model_button(&self, cx: &Context<Self>) -> Button {
-        let name = model_name(&self.model);
+        let model = self.picker_model();
+        let name = model_name(model);
         crate::ember::select(
             "picker",
             if name.is_empty() {
@@ -734,13 +735,13 @@ impl Desktop {
             Some(Glyph::Box),
             cx,
         )
-            .disabled(self.busy)
+            .disabled(self.busy || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model())
             .max_w_full()
             .accessibility_label("Choose Model")
-            .tooltip(if self.model.is_empty() {
+            .tooltip(if model.is_empty() {
                 "Choose Model".to_owned()
             } else {
-                self.model.clone()
+                model.to_owned()
             })
             .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Models, w, cx)))
     }

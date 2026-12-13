@@ -344,13 +344,21 @@ fn move_highlight(index: usize, count: usize, up: bool, wrap: bool) -> usize {
 }
 
 impl Desktop {
+    pub(crate) fn picker_model(&self) -> &str {
+        if matches!(self.page, Page::Agent(_)) {
+            self.panel["session"]["model"].as_str().unwrap_or_default()
+        } else {
+            &self.model
+        }
+    }
+
     pub fn reset_highlight(&mut self, cx: &App) {
         self.selected_index =
             if self.picker == Some(Picker::Models) && self.filter.read(cx).value().is_empty() {
                 self.models
                     .iter()
                     .filter(|m| chat_model(m))
-                    .position(|m| m["id"] == self.model)
+                    .position(|m| m["id"] == self.picker_model())
                     .unwrap_or_default()
             } else {
                 0
@@ -545,6 +553,15 @@ impl Desktop {
             }
             Entry::Chat(id) => self.start(Job::Open(id.clone())),
             Entry::Model(id) => {
+                if picking_model && let Page::Agent(session) = &self.page {
+                    if id != self.picker_model() && self.can_change_agent_model() {
+                        self.start(Job::Work(Command::SetAgentModel(
+                            session.clone(),
+                            id.clone(),
+                        )));
+                    }
+                    return;
+                }
                 self.model = id.clone();
                 self.remember();
                 if !picking_model {
@@ -914,7 +931,12 @@ impl Desktop {
                     0
                 };
             let button = if let Entry::Model(id) = &entry {
-                let selected = id == &self.model;
+                let selected = id
+                    == if models {
+                        self.picker_model()
+                    } else {
+                        &self.model
+                    };
                 crate::ember::button(("entry", i))
                     .ghost()
                     .h(px(52.))

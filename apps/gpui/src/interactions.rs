@@ -882,6 +882,38 @@ async fn generation_history_only_replaces_the_draft_on_reuse(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+async fn agent_model_picker_targets_the_idle_session_without_changing_chat(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({"session":{"model":"agent-old"},"runs":[{"status":"running"}]});
+            v.model = "chat-model".into();
+            v.models = vec![json!({"id":"agent-new"}), json!({"id":"agent-old"})];
+            cx.notify();
+        });
+        w.click("picker", cx);
+        assert!(view.read(cx).picker.is_none());
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.panel["runs"] = json!([]);
+            cx.notify();
+        });
+        w.click("picker", cx);
+        assert_eq!(view.read(cx).selected_index, 1);
+        w.click(("entry", 0usize), cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::SetAgentModel(session, model)))
+                if session == "session" && model == "agent-new"
+        ));
+        assert_eq!(view.read(cx).model, "chat-model");
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn enter_continues_idle_agent_once(cx: &mut TestAppContext) {
     let mut requests = in_workspace(cx, |view, _, w, cx| {
         view.update(cx, |v, cx| {
