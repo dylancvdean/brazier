@@ -33,7 +33,7 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     let (caps, runtimes, settings, tools, sessions) = tokio::join!(
         get(api, "/api/v1/capabilities"),
         get(api, "/api/v1/runtimes"),
-        get(api, "/api/v1/settings"),
+        get(api, "/api/v1/runtime/settings"),
         get(api, "/api/v1/tools"),
         get(api, "/api/v1/agent/sessions"),
     );
@@ -86,7 +86,7 @@ pub(crate) async fn execute(
                     },
                 );
                 let updated = checked(
-                    api.request(Method::PATCH, "/api/v1/settings")
+                    api.request(Method::PUT, "/api/v1/runtime/settings")
                         .json(&Value::Object(patch)),
                 )
                 .await?
