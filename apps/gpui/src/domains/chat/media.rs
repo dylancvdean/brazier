@@ -1,0 +1,523 @@
+use crate::*;
+use anyhow::{Context as _, Result, ensure};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::io::AsyncWriteExt as _;
+
+#[derive(Default)]
+pub(crate) struct ChatMedia {
+    images: HashMap<String, Result<Arc<Image>, String>>,
+    loading: HashSet<String>,
+    saves: HashMap<String, Result<(), String>>,
+    saving: HashSet<String>,
+    fullscreen: Option<(String, Arc<Image>, FocusHandle)>,
+    player: Option<(String, tokio::task::AbortHandle)>,
+}
+
+impl Drop for ChatMedia {
+    fn drop(&mut self) {
+        if let Some((_, player)) = self.player.take() {
+            player.abort();
+        }
+    }
+}
+
+fn image_format(mime: &str) -> Option<ImageFormat> {
+    Some(match mime {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" => ImageFormat::Jpeg,
+        "image/webp" => ImageFormat::Webp,
+        "image/gif" => ImageFormat::Gif,
+        _ => return None,
+    })
+}
+
+fn playback_format(mime: &str) -> Option<(&'static str, bool)> {
+    Some(match mime {
+        "video/mp4" => ("mov", false),
+        "video/webm" => ("matroska", false),
+        "audio/mpeg" => ("mp3", true),
+        "audio/mp4" | "audio/x-m4a" => ("mov", true),
+        "audio/wav" | "audio/x-wav" => ("wav", true),
+        "audio/flac" | "audio/x-flac" => ("flac", true),
+        "audio/ogg" | "audio/opus" | "application/ogg" => ("ogg", true),
+        "audio/webm" => ("matroska", true),
+        _ => return None,
+    })
+}
+
+fn filename(blob: &Value) -> String {
+    let name = blob["name"].as_str().unwrap_or("attachment");
+    let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let sanitized: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .scan(0, |bytes, ch| {
+            *bytes += ch.len_utf8();
+            (*bytes <= 150).then_some(ch)
+        })
+        .collect();
+    let sanitized = sanitized.trim_matches([' ', '.']);
+    if sanitized.is_empty() {
+        "attachment".into()
+    } else {
+        sanitized.into()
+    }
+}
+
+async fn blob_response(api: &daemon::Daemon, hash: &str) -> Result<reqwest::Response> {
+    ensure!(
+        hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Invalid attachment identifier."
+    );
+    daemon::checked(
+        api.request(reqwest::Method::GET, &format!("/api/v1/blobs/{hash}"))
+            .timeout(Duration::from_secs(90)),
+    )
+    .await
+}
+
+async fn image(api: &daemon::Daemon, hash: &str, format: ImageFormat) -> Result<Arc<Image>> {
+    let mut response = blob_response(api, hash).await?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            bytes.len() + chunk.len() <= 32 * 1024 * 1024,
+            "Preview exceeds 32 MB."
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+async fn download(api: &daemon::Daemon, hash: &str, file: &mut tokio::fs::File) -> Result<()> {
+    let mut response = blob_response(api, hash).await?;
+    let mut remaining = 256 * 1024 * 1024usize;
+    while let Some(chunk) = response.chunk().await? {
+        remaining = remaining
+            .checked_sub(chunk.len())
+            .context("Attachment exceeds 256 MB.")?;
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    Ok(())
+}
+
+async fn save(api: &daemon::Daemon, hash: &str, name: &str) -> Result<()> {
+    let dir = std::env::home_dir()
+        .context("Missing home directory")?
+        .join("Downloads");
+    tokio::fs::create_dir_all(&dir).await?;
+    let (file, pending) = tempfile::NamedTempFile::new_in(&dir)?.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    download(api, hash, &mut file).await?;
+    drop(file);
+    pending.persist_noclobber(dir.join(format!("Brazier-{}-{name}", uuid::Uuid::new_v4())))?;
+    Ok(())
+}
+
+async fn play(
+    api: &daemon::Daemon,
+    hash: &str,
+    name: &str,
+    format: &str,
+    audio: bool,
+) -> Result<()> {
+    let (file, path) = tempfile::NamedTempFile::new()?.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    download(api, hash, &mut file).await?;
+    drop(file);
+    let mut player = tokio::process::Command::new("ffplay");
+    player
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .args([
+            "-autoexit",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            format,
+        ]);
+    if audio {
+        player.arg("-nodisp");
+    } else {
+        player.args(["-window_title", name]);
+    }
+    let status = player
+        .arg("-i")
+        .arg(&path)
+        .status()
+        .await
+        .context("Playback requires FFplay. You can still save the attachment.")?;
+    ensure!(status.success(), "Could not play this attachment.");
+    Ok(())
+}
+
+impl Desktop {
+    pub(crate) fn load_chat_images(&mut self, cx: &mut Context<Self>) {
+        if self.options.private {
+            return;
+        }
+        let blobs: Vec<_> = self
+            .messages
+            .iter()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter_map(|part| {
+                let blob = &part["brazier_blob"];
+                Some((
+                    blob["sha256"].as_str()?.to_owned(),
+                    image_format(blob["mime_type"].as_str()?)?,
+                ))
+            })
+            .collect();
+        for (hash, format) in blobs {
+            if !self.chat_media.images.contains_key(&hash) {
+                self.load_chat_image(hash, format, cx);
+            }
+        }
+    }
+
+    fn load_chat_image(&mut self, hash: String, format: ImageFormat, cx: &mut Context<Self>) {
+        if self.options.private {
+            return;
+        }
+        let Some(api) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        if !self.chat_media.loading.insert(hash.clone()) {
+            return;
+        }
+        let revision = self.chat_revision;
+        let request_hash = hash.clone();
+        let task = self
+            .runtime
+            .spawn(async move { image(&api, &request_hash, format).await });
+        cx.spawn(async move |view, cx| {
+            let result = task
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|inner| inner);
+            let _ = view.update(cx, |view, cx| {
+                if revision != view.chat_revision || view.options.private {
+                    return;
+                }
+                view.chat_media.loading.remove(&hash);
+                view.chat_media
+                    .images
+                    .insert(hash, result.map_err(|e| e.to_string()));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn save_chat_blob(&mut self, hash: String, name: String, cx: &mut Context<Self>) {
+        if self.options.private {
+            return;
+        }
+        let Some(api) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        if !self.chat_media.saving.insert(hash.clone()) {
+            return;
+        }
+        let revision = self.chat_revision;
+        let request_hash = hash.clone();
+        let task = self
+            .runtime
+            .spawn(async move { save(&api, &request_hash, &name).await });
+        cx.spawn(async move |view, cx| {
+            let result = task
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|inner| inner);
+            let _ = view.update(cx, |view, cx| {
+                if revision != view.chat_revision || view.options.private {
+                    return;
+                }
+                view.chat_media.saving.remove(&hash);
+                view.chat_media
+                    .saves
+                    .insert(hash, result.map_err(|e| e.to_string()));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn toggle_chat_playback(
+        &mut self,
+        hash: String,
+        name: String,
+        format: &'static str,
+        audio: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.options.private {
+            return;
+        }
+        let Some(api) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        if let Some((playing, task)) = self.chat_media.player.take() {
+            task.abort();
+            if playing == hash {
+                cx.notify();
+                return;
+            }
+        }
+        let revision = self.chat_revision;
+        let request_hash = hash.clone();
+        let task = self
+            .runtime
+            .spawn(async move { play(&api, &request_hash, &name, format, audio).await });
+        self.chat_media.player = Some((hash.clone(), task.abort_handle()));
+        self.status.clear();
+        cx.spawn(async move |view, cx| {
+            let Ok(result) = task.await else {
+                return;
+            };
+            let _ = view.update(cx, |view, cx| {
+                if revision != view.chat_revision
+                    || view.options.private
+                    || !view
+                        .chat_media
+                        .player
+                        .as_ref()
+                        .is_some_and(|(playing, _)| *playing == hash)
+                {
+                    return;
+                }
+                view.chat_media.player = None;
+                if let Err(error) = result {
+                    view.status = format!("{error:#}");
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn chat_attachments(&self, message: &Value, cx: &Context<Self>) -> impl IntoElement {
+        let mut cards = column().gap(px(space::SM));
+        if self.options.private {
+            for part in message["content"].as_array().into_iter().flatten() {
+                let label = match part["type"].as_str() {
+                    Some("image_url") => "Private image",
+                    Some("private_attachment") => part["name"].as_str().unwrap_or("Private attachment"),
+                    _ => continue,
+                };
+                cards = cards.child(
+                    row().gap(px(space::SM))
+                        .child(Icon::new(Glyph::Paperclip).small())
+                        .child(caption(label.to_owned(), cx)),
+                );
+            }
+            return cards;
+        }
+        for (index, part) in message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let blob = &part["brazier_blob"];
+            let Some(hash) = blob["sha256"].as_str() else {
+                continue;
+            };
+            let name = filename(blob);
+            let mime = blob["mime_type"].as_str().unwrap_or_default();
+            let save_hash = hash.to_owned();
+            let save_name = name.clone();
+            let saving = self.chat_media.saving.contains(hash);
+            let saved = self.chat_media.saves.get(hash);
+            let mut attachment = card(cx, radius::GROUP)
+                .id(("chat-attachment", index))
+                .p(px(space::SM))
+                .flex()
+                .flex_col()
+                .gap(px(space::SM))
+                .child(
+                    row()
+                        .gap(px(space::SM))
+                        .child(Icon::new(Glyph::Paperclip).small())
+                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .when_some(playback_format(mime), |header, (format, audio)| {
+                            let playing = self
+                                .chat_media
+                                .player
+                                .as_ref()
+                                .is_some_and(|(current, _)| current == hash);
+                            let (hash, name) = (hash.to_owned(), name.clone());
+                            header.child(
+                                control("play", if playing { "Stop" } else { "Play" }, false, cx)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.toggle_chat_playback(
+                                            hash.clone(),
+                                            name.clone(),
+                                            format,
+                                            audio,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .child(
+                            control(
+                                "save",
+                                match (saving, saved) {
+                                    (true, _) => "Saving…",
+                                    (_, Some(Ok(()))) => "Saved to Downloads",
+                                    (_, Some(Err(_))) => "Retry save",
+                                    _ => "Save",
+                                },
+                                false,
+                                cx,
+                            )
+                            .disabled(saving)
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.save_chat_blob(save_hash.clone(), save_name.clone(), cx);
+                                },
+                            )),
+                        ),
+                );
+            if let Some(Err(error)) = saved {
+                attachment = attachment.child(caption(error.clone(), cx));
+            }
+            if let Some(format) = image_format(mime) {
+                let loading = self.chat_media.loading.contains(hash);
+                match self.chat_media.images.get(hash) {
+                    Some(Ok(image)) => {
+                        let image = image.clone();
+                        let preview = image.clone();
+                        attachment = attachment.child(
+                            div()
+                                .id("expand-image")
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    let focus = cx.focus_handle();
+                                    focus.focus(window, cx);
+                                    view.chat_media.fullscreen =
+                                        Some((name.clone(), preview.clone(), focus));
+                                    cx.notify();
+                                }))
+                                .child(
+                                    img(image)
+                                        .max_w_full()
+                                        .max_h(px(space::LG * 14.))
+                                        .rounded(px(radius::CONTROL))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        );
+                    }
+                    result => {
+                        let hash = hash.to_owned();
+                        let error = result.and_then(|value| value.as_ref().err());
+                        attachment = attachment
+                            .when_some(error, |card, error| card.child(caption(error.clone(), cx)))
+                            .child(
+                                control(
+                                    "preview",
+                                    if loading {
+                                        "Loading preview…"
+                                    } else if error.is_some() {
+                                        "Retry preview"
+                                    } else {
+                                        "Preview"
+                                    },
+                                    false,
+                                    cx,
+                                )
+                                .disabled(loading)
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        view.load_chat_image(hash.clone(), format, cx)
+                                    },
+                                )),
+                            );
+                    }
+                }
+            }
+            cards = cards.child(attachment);
+        }
+        cards
+    }
+
+    pub(crate) fn chat_image_overlay(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let (name, image, focus) = self.chat_media.fullscreen.as_ref()?;
+        Some(
+            column()
+                .id("chat-image-overlay")
+                .track_focus(focus)
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(cx.theme().background)
+                .p(px(space::LG))
+                .gap(px(space::MD))
+                .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        view.close_chat_image(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    row()
+                        .gap(px(space::MD))
+                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .child(
+                            icon_button("close-image", Glyph::X, "Close image preview").on_click(
+                                cx.listener(|view, _, window, cx| {
+                                    view.close_chat_image(window, cx)
+                                }),
+                            ),
+                        ),
+                )
+                .child(
+                    img(image.clone())
+                        .size_full()
+                        .flex_1()
+                        .min_h_0()
+                        .object_fit(ObjectFit::Contain),
+                ),
+        )
+    }
+
+    fn close_chat_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_media.fullscreen = None;
+        self.draft.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn attachment_names_do_not_escape_downloads() {
+        assert_eq!(
+            filename(&serde_json::json!({"name":"../a/b\\note?.txt"})),
+            "note_.txt"
+        );
+        assert_eq!(filename(&serde_json::json!({"name":"../.."})), "attachment");
+    }
+}

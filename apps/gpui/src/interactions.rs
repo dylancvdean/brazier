@@ -45,6 +45,54 @@ async fn in_workspace(
 }
 
 #[gpui_kit::test]
+async fn chat_reconnect_follows_only_the_selected_non_private_turn(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.receive(Event::Thread("chat".into(), vec![]), w, cx);
+            v.receive(Event::Watching("different-chat".into(), true), w, cx);
+            assert!(!v.watching);
+            v.receive(Event::Watching("chat".into(), true), w, cx);
+            assert!(v.watching);
+            v.receive(Event::Polled(Some("Host offline".into())), w, cx);
+            assert!(v.watching);
+            assert!(v.sync_error.is_some());
+            v.receive(
+                Event::Snapshot("chat".into(), vec![
+                    json!({"id":"p","role":"user","content":"Question"}),
+                    json!({"id":"a","role":"assistant","parent_id":"p","content":"Saved response"}),
+                ], false),
+                w,
+                cx,
+            );
+            v.receive(Event::Polled(None), w, cx);
+            assert!(!v.watching);
+            assert!(v.sync_error.is_none());
+            assert_eq!(v.messages[1]["content"], "Saved response");
+            v.reset_chat(true, w, cx);
+            v.receive(Event::Thread("chat".into(), vec![json!({"id":"a"})]), w, cx);
+            v.receive(Event::Watching("chat".into(), true), w, cx);
+            assert!(v.options.private && v.messages.is_empty() && !v.watching);
+        });
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn trailing_chat_completion_preserves_the_rest_of_the_draft(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        w.input("Explain /mo", cx);
+        w.press("tab", cx);
+        assert_eq!(
+            view.read(cx).draft.read(cx).value().as_ref(),
+            "Explain /model "
+        );
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn sidebar_toggle_preserves_width_and_workspace(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         assert_eq!(view.read(cx).sidebar_width, crate::shell::SIDEBAR_IDEAL);
