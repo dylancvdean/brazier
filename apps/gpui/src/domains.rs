@@ -61,7 +61,7 @@ register_domains! {
         pages: [Page::Host, Page::Devices, Page::Users, Page::Updates, Page::Preferences(_),
             Page::Customization, Page::Modes, Page::Support],
         actions: [Action::Configure(_), Action::CheckInvite(_), Action::Claim(..),
-            Action::Reconnect(_), Action::Forget(_), Action::SetModes(_), Action::SupportBundle,
+            Action::Reconnect(_), Action::Forget(_), Action::SetModes(_), Action::SupportBundle(_),
             Action::Access(_), Action::Invite(_), Action::Revoke(..), Action::EditUser(..),
             Action::IssueKey(_), Action::AddUser(_), Action::RenameHost(_)]
     },

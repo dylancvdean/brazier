@@ -301,6 +301,11 @@ impl Desktop {
                 | Page::Voice
                 | Page::Agent(_)
                 | Page::Customization
+                | Page::Host
+                | Page::Devices
+                | Page::Users
+                | Page::Updates
+                | Page::Support
                 | Page::Preferences(
                     settings::Section::Engine
                         | settings::Section::Chat
@@ -309,6 +314,7 @@ impl Desktop {
                         | settings::Section::Generate
                         | settings::Section::Voice
                         | settings::Section::Web
+                        | settings::Section::Server
                 )
         ) {
             column().gap_4().flex_shrink_0()

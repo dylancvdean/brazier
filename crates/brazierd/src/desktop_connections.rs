@@ -1,4 +1,4 @@
-//! Local desktop profile storage shared by the two macOS clients. The CLI uses
+//! Local desktop profile storage shared by desktop clients. The CLI uses
 //! private pipes, so credentials never appear in arguments or network APIs.
 
 use std::{
@@ -28,6 +28,8 @@ pub struct Profile {
     pub agent_on_this_computer: bool,
     #[serde(default)]
     pub follows_host_name: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_private_http: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credential_id: Option<String>,
 }
@@ -50,10 +52,20 @@ struct Response {
 #[serde(tag = "operation", rename_all = "kebab-case")]
 pub enum Request {
     List,
+    Metadata,
+    Get {
+        id: String,
+    },
     Upsert {
         profile: Profile,
     },
+    Save {
+        profile: Profile,
+    },
     Delete {
+        id: String,
+    },
+    Forget {
         id: String,
     },
     Import {
@@ -94,50 +106,71 @@ impl Credentials for Keychain {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-struct PrivateFileCredentials {
-    path: std::path::PathBuf,
-}
+#[cfg(any(target_os = "linux", windows))]
+struct SystemCredentials;
 
-#[cfg(not(target_os = "macos"))]
-impl PrivateFileCredentials {
-    fn new(directory: &Path) -> Self {
-        Self {
-            path: directory.join("desktop-credentials.json"),
-        }
-    }
-
-    fn load(&self) -> anyhow::Result<std::collections::HashMap<String, String>> {
-        match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .context("read saved desktop credentials; original file preserved"),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
-            Err(error) => Err(error).context("read saved desktop credentials"),
-        }
+#[cfg(any(target_os = "linux", windows))]
+impl SystemCredentials {
+    fn entry(id: &str) -> keyring::Result<keyring::Entry> {
+        keyring::Entry::new("com.brazier.desktop.remote", id)
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-impl Credentials for PrivateFileCredentials {
+#[cfg(any(target_os = "linux", windows))]
+impl Credentials for SystemCredentials {
     fn read(&self, id: &str) -> anyhow::Result<String> {
-        self.load()?
-            .remove(id)
-            .context("saved remote credential not found")
+        Self::entry(id)
+            .and_then(|entry| entry.get_password())
+            .map_err(|_| {
+                anyhow::anyhow!("could not read the remote credential from the OS credential store")
+            })
     }
 
     fn write(&self, id: &str, key: &str) -> anyhow::Result<()> {
-        let mut map = self.load()?;
-        map.insert(id.to_owned(), key.to_owned());
-        crate::service::publish_private_json(&self.path, &map)
+        Self::entry(id)
+            .and_then(|entry| entry.set_password(key))
+            .map_err(|_| {
+                anyhow::anyhow!("could not save the remote credential to the OS credential store")
+            })
     }
 
     fn remove(&self, id: &str) {
-        if let Ok(mut map) = self.load()
-            && map.remove(id).is_some()
-        {
-            let _ = crate::service::publish_private_json(&self.path, &map);
+        if let Ok(entry) = Self::entry(id) {
+            let _ = entry.delete_credential();
         }
     }
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+fn migrate_legacy(
+    directory: &Path,
+    store: &Store,
+    credentials: &impl Credentials,
+) -> anyhow::Result<()> {
+    let path = directory.join("desktop-credentials.json");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("read legacy desktop credentials"),
+    };
+    let mut legacy: std::collections::HashMap<String, String> = serde_json::from_slice(&bytes)
+        .map_err(|_| {
+            anyhow::anyhow!("could not decode legacy desktop credentials; original file preserved")
+        })?;
+    for id in store
+        .profiles
+        .iter()
+        .filter_map(|p| p.credential_id.as_ref())
+    {
+        if let Some(key) = legacy.remove(id) {
+            credentials.write(id, &key)?;
+            ensure!(
+                credentials.read(id)? == key,
+                "could not verify migrated desktop credential"
+            );
+        }
+    }
+    fs::remove_file(path).context("remove migrated legacy desktop credentials")
 }
 
 pub fn command(directory: &Path) -> anyhow::Result<()> {
@@ -151,8 +184,8 @@ pub fn command(directory: &Path) -> anyhow::Result<()> {
     let request = serde_json::from_slice(&input).context("decode desktop connection request")?;
     #[cfg(target_os = "macos")]
     let profiles = execute(directory, request, &Keychain)?;
-    #[cfg(not(target_os = "macos"))]
-    let profiles = execute(directory, request, &PrivateFileCredentials::new(directory))?;
+    #[cfg(any(target_os = "linux", windows))]
+    let profiles = execute(directory, request, &SystemCredentials)?;
     serde_json::to_writer(io::stdout(), &profiles)?;
     Ok(())
 }
@@ -232,11 +265,25 @@ fn execute(
         Err(error) if error.kind() == io::ErrorKind::NotFound => Store::default(),
         Err(error) => return Err(error).context("read shared desktop connections"),
     };
+    #[cfg(any(target_os = "linux", windows, test))]
+    migrate_legacy(directory, &store, credentials)?;
+    let include_keys = matches!(
+        &request,
+        Request::List
+            | Request::Upsert { .. }
+            | Request::Delete { .. }
+            | Request::Import { .. }
+            | Request::Get { .. }
+    );
+    let filter = match &request {
+        Request::Get { id } => Some(id.clone()),
+        _ => None,
+    };
     let mut obsolete = Vec::new();
     let mut fresh = Vec::new();
     let changed = match request {
-        Request::List => false,
-        Request::Delete { id } => {
+        Request::List | Request::Metadata | Request::Get { .. } => false,
+        Request::Delete { id } | Request::Forget { id } => {
             store.profiles.retain(|profile| {
                 if profile.id != id {
                     return true;
@@ -246,7 +293,7 @@ fn execute(
             });
             true
         }
-        Request::Upsert { mut profile } => {
+        Request::Upsert { mut profile } | Request::Save { mut profile } => {
             validate(&profile)?;
             // Credential references come only from our locked store, never the caller.
             profile.credential_id = None;
@@ -319,12 +366,17 @@ fn execute(
     let profiles = store
         .profiles
         .into_iter()
+        .filter(|p| filter.as_ref().is_none_or(|id| &p.id == id))
         .map(|mut profile| {
-            profile.api_key = profile
-                .credential_id
-                .as_ref()
-                .map(|id| credentials.read(id))
-                .transpose()?;
+            profile.api_key = if include_keys {
+                profile
+                    .credential_id
+                    .as_ref()
+                    .map(|id| credentials.read(id))
+                    .transpose()?
+            } else {
+                None
+            };
             profile.credential_id = None;
             Ok(profile)
         })
@@ -384,6 +436,65 @@ mod tests {
     }
 
     #[test]
+    fn migrates_plaintext_credentials_before_reading_and_removes_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saved = profile("first");
+        let key = saved.api_key.take().unwrap();
+        saved.credential_id = Some("legacy-id".into());
+        let metadata = dir.path().join("desktop-connections.json");
+        crate::service::publish_private_json(
+            &metadata,
+            &Store {
+                profiles: vec![saved],
+                ..Store::default()
+            },
+        )
+        .unwrap();
+        let legacy = dir.path().join("desktop-credentials.json");
+        fs::write(
+            &legacy,
+            serde_json::to_vec(&HashMap::from([("legacy-id", &key)])).unwrap(),
+        )
+        .unwrap();
+        let keys = MemoryCredentials::default();
+        let response = execute(dir.path(), Request::List, &keys).unwrap();
+        assert_eq!(response.profiles[0].api_key.as_deref(), Some(key.as_str()));
+        assert!(!legacy.exists());
+        assert!(!fs::read_to_string(metadata).unwrap().contains(&key));
+        execute(dir.path(), Request::Delete { id: "first".into() }, &keys).unwrap();
+        assert!(keys.0.lock().unwrap().is_empty());
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn failing_secure_migration_preserves_the_original_without_exposing_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saved = profile("first");
+        saved.api_key = None;
+        saved.credential_id = Some("legacy-id".into());
+        let store = Store {
+            profiles: vec![saved],
+            ..Store::default()
+        };
+        let legacy = dir.path().join("desktop-credentials.json");
+        let bytes = br#"{"legacy-id":"private-paired-key"}"#;
+        fs::write(&legacy, bytes).unwrap();
+        struct Unavailable;
+        impl Credentials for Unavailable {
+            fn read(&self, _: &str) -> anyhow::Result<String> {
+                bail!("credential store unavailable")
+            }
+            fn write(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                bail!("credential store unavailable")
+            }
+            fn remove(&self, _: &str) {}
+        }
+        let error = migrate_legacy(dir.path(), &store, &Unavailable).unwrap_err();
+        assert_eq!(error.to_string(), "credential store unavailable");
+        assert_eq!(fs::read(&legacy).unwrap(), bytes);
+    }
+
+    #[test]
     fn independent_clients_share_profiles_and_credentials_without_plaintext_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         let keys = MemoryCredentials::default();
@@ -414,6 +525,26 @@ mod tests {
         let disk = fs::read_to_string(dir.path().join("desktop-connections.json")).unwrap();
         assert!(!disk.contains("private-paired-key"));
         assert!(!disk.contains("apiKey"));
+        let stored = execute(dir.path(), Request::Metadata, &keys)
+            .unwrap()
+            .profiles;
+        assert!(
+            stored
+                .iter()
+                .all(|p| p.api_key.is_none() && p.credential_id.is_none())
+        );
+        let selected = execute(
+            dir.path(),
+            Request::Get {
+                id: "second".into(),
+            },
+            &keys,
+        )
+        .unwrap()
+        .profiles;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "second");
+        assert_eq!(selected[0].api_key.as_deref(), Some("private-paired-key"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

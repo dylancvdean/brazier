@@ -12,6 +12,7 @@ pub struct Daemon {
     client: Client,
     origin: String,
     key: String,
+    is_local: bool,
     local_control: Option<String>,
     _owner: Option<Owner>,
 }
@@ -102,6 +103,7 @@ impl Daemon {
             client,
             origin,
             key,
+            is_local: false,
             _owner: None,
         };
         let info = checked(
@@ -129,13 +131,14 @@ impl Daemon {
             client: self.client.clone(),
             origin: self.origin.clone(),
             key: self.key.clone(),
+            is_local: self.is_local,
             local_control: None,
             _owner: None,
         }
     }
 
     pub fn preference_scope(&self) -> String {
-        if self.local_control.is_some() || self.origin.starts_with("http://") {
+        if self.is_local() {
             return "local".into();
         }
         use sha2::{Digest, Sha256};
@@ -147,6 +150,9 @@ impl Daemon {
     }
     pub fn owns_child(&self) -> bool {
         self._owner.is_some()
+    }
+    pub fn is_local(&self) -> bool {
+        self.is_local
     }
     pub fn origin(&self) -> &str {
         &self.origin
@@ -187,6 +193,7 @@ impl Daemon {
                     client,
                     origin: origin.to_owned(),
                     key,
+                    is_local: true,
                     local_control: info["local_control_key"].as_str().map(str::to_owned),
                     _owner: owner,
                 });

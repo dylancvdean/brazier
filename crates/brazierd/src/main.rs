@@ -224,15 +224,15 @@ fn main() -> anyhow::Result<()> {
         return match command {
             Command::Engine { action } => engine_command(action),
             Command::DesktopConnections => {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 {
                     brazierd::desktop_connections::command(
                         &args.data_dir.unwrap_or_else(default_data_dir),
                     )
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                 {
-                    anyhow::bail!("shared desktop connections are available on macOS")
+                    anyhow::bail!("no OS credential store is supported on this platform")
                 }
             }
         };

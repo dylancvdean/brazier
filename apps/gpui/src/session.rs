@@ -64,6 +64,7 @@ pub enum Poll {
 pub enum Job {
     Refresh,
     Connect(Option<crate::pairing::Connection>),
+    RecoverLocal,
     Open(String),
     Sync(String),
     Poll(Poll),
@@ -101,7 +102,7 @@ pub enum Event {
     Invitation(Value, std::sync::Arc<gpui_kit::Image>),
     Devices(Value),
     Forgotten(String),
-    Host(String, Option<crate::pairing::Profile>),
+    Host(String, Option<crate::pairing::Profile>, Option<String>),
     DesktopReview(
         Value,
         std::sync::Arc<gpui_kit::Image>,
@@ -397,12 +398,7 @@ pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
 
 fn download_list(api: &Daemon, jobs: Result<Vec<Value>>) -> Result<Vec<Value>> {
     match jobs {
-        Err(e)
-            if e.downcast_ref::<reqwest::Error>().is_none()
-                && api.origin().starts_with("https:") =>
-        {
-            Ok(vec![])
-        }
+        Err(e) if e.downcast_ref::<reqwest::Error>().is_none() && !api.is_local() => Ok(vec![]),
         other => other,
     }
 }
@@ -761,6 +757,7 @@ async fn execute(
         | Job::UseRecording
         | Job::Mute(_)
         | Job::Stop
+        | Job::RecoverLocal
         | Job::Connect(_) => return Ok(()),
         Job::Refresh => {}
     }
@@ -886,6 +883,7 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
         if matches!(
             job,
             Job::Connect(_)
+                | Job::RecoverLocal
                 | Job::Work(
                     crate::workspace::Action::Claim(..) | crate::workspace::Action::Reconnect(_)
                 )
@@ -905,6 +903,26 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
         );
         let result = async {
             use crate::workspace::{Action, Page};
+            if matches!(job, Job::RecoverLocal) {
+                anyhow::ensure!(
+                    remote.is_none(),
+                    "Switch to this computer before recovering its daemon"
+                );
+                let owned = api.as_ref().is_some_and(Daemon::owns_child);
+                // Only dropping our own child can stop a daemon. A daemon
+                // started by another app is reconnected, never terminated.
+                drop(api.take());
+                let candidate = api.insert(local().await?);
+                refresh(candidate, &events).await?;
+                let data = crate::workspace::visit(candidate, &Page::Support).await?;
+                let message = if owned {
+                    "Restarted the local daemon."
+                } else {
+                    "Reconnected to the local daemon."
+                };
+                events.unbounded_send(Event::Panel(Page::Support, data, message.into()))?;
+                return Ok(());
+            }
             let candidate = match &job {
                 Job::Connect(Some(form)) => Some(crate::pairing::connect(form).await?),
                 Job::Work(Action::Forget(id)) => {
@@ -923,10 +941,14 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                 Job::Work(Action::Reconnect(id)) => Some(crate::pairing::reconnect(id).await?),
                 _ => None,
             };
-            if let Some((candidate, profile)) = candidate {
-                refresh(&candidate, &events).await?;
-                events.unbounded_send(Event::Host(candidate.origin().to_owned(), profile))?;
-                remote = Some(candidate);
+            if let Some(connected) = candidate {
+                refresh(&connected.daemon, &events).await?;
+                events.unbounded_send(Event::Host(
+                    connected.daemon.origin().to_owned(),
+                    connected.profile,
+                    connected.warning,
+                ))?;
+                remote = Some(connected.daemon);
                 return Ok(());
             }
             if let Some(host) = remote.as_ref()
@@ -940,7 +962,7 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             if matches!(job, Job::Connect(None)) {
                 refresh(api.as_ref().unwrap(), &events).await?;
                 remote = None;
-                events.unbounded_send(Event::Host("This computer".into(), None))?;
+                events.unbounded_send(Event::Host("This computer".into(), None, None))?;
                 return Ok(());
             }
             execute(api.as_ref().unwrap(), job, &events, &mut jobs).await

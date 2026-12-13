@@ -22,7 +22,7 @@ impl Section {
 
 pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
     if section == Server {
-        if !api.origin().starts_with("http://") {
+        if !api.is_local() {
             return Ok(json!({"remote":true}));
         }
         let access = crate::pairing::access_status(api).await?;
@@ -190,10 +190,7 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
 // Issue a normal revocable inference client. The host keeps the hash and
 // returns the secret once. No additional listener is needed for issuance.
 pub(crate) async fn issue_key(api: &Daemon, name: &str) -> Result<(Value, String)> {
-    ensure!(
-        api.origin().starts_with("http://"),
-        "Switch to this computer to create a key"
-    );
+    ensure!(api.is_local(), "Switch to this computer to create a key");
     let name = name.trim();
     ensure!(!name.is_empty(), "Enter an app name");
     let info = get(api, "/api/v1/daemon/info").await?;
