@@ -32,7 +32,7 @@ pub(crate) struct VoiceState {
     pub agent_working: bool,
     pub agent_stream: String,
     pub pending_approval: Option<Value>,
-    pub agent_session_id: Option<String>,
+    pub agent_sessions: std::collections::HashMap<String, String>,
     pub agent_permission_mode: String,
     pub enabled_tools: Vec<String>,
     pub custom_tools_configured: bool,
@@ -64,7 +64,7 @@ impl Default for VoiceState {
             agent_working: false,
             agent_stream: String::new(),
             pending_approval: None,
-            agent_session_id: None,
+            agent_sessions: std::collections::HashMap::new(),
             agent_permission_mode: "ask".into(),
             enabled_tools: Vec::new(),
             custom_tools_configured: false,
@@ -218,10 +218,10 @@ impl Desktop {
             VoiceEvent::ApprovalResolved => {
                 self.voice.pending_approval = None;
             }
-            VoiceEvent::AgentSessionBound(session) => {
+            VoiceEvent::AgentSessionBound(chat_id, session) => {
                 let id = text(&session["id"]);
                 if !id.is_empty() {
-                    self.voice.agent_session_id = Some(id);
+                    self.voice.agent_sessions.insert(chat_id, id);
                 }
                 if let Some(mode) = session["permission_mode"].as_str() {
                     self.voice.agent_permission_mode = mode.to_owned();
@@ -531,7 +531,7 @@ impl Desktop {
                         recent_messages: session::branch(&v.messages, v.leaf.as_deref()),
                         chat_model: v.model.clone(),
                         chat_options,
-                        agent_session_id: v.voice.agent_session_id.clone(),
+                        agent_session_id: v.voice.agent_sessions.get(&v.chat).cloned(),
                     };
                     v.start(Job::Work(A::Voice(VoiceAction::Start(Box::new(cfg)))));
                     cx.notify();
@@ -1140,7 +1140,7 @@ impl Desktop {
                         })),
                     );
                 }
-                let bound_caption = match self.voice.agent_session_id.as_deref() {
+                let bound_caption = match self.voice.agent_sessions.get(&self.chat).map(String::as_str) {
                     Some(id) => format!("Bound agent session: {id}"),
                     None => "No agent session bound yet. Bind a workspace before routing to Agent."
                         .into(),
@@ -1175,7 +1175,11 @@ impl Desktop {
                                                 .then(|| v.voice.enabled_tools.clone());
                                             v.start(Job::Work(A::Voice(
                                                 VoiceAction::BindAgentSession {
-                                                    session_id: v.voice.agent_session_id.clone(),
+                                                    session_id: v
+                                                        .voice
+                                                        .agent_sessions
+                                                        .get(&v.chat)
+                                                        .cloned(),
                                                     conversation_id: v.chat.clone(),
                                                     model: v.model.clone(),
                                                     workspace_path: (!ws.is_empty()).then_some(ws),

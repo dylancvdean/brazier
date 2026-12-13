@@ -101,7 +101,7 @@ pub enum VoiceEvent {
     AgentDelta(String),
     ApprovalRequired(Value),
     ApprovalResolved,
-    AgentSessionBound(Value),
+    AgentSessionBound(String, Value),
     SettingsUpdated(Value),
     Notice(String),
 }

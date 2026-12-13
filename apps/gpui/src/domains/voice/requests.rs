@@ -125,15 +125,15 @@ pub(crate) async fn execute(
                     .json::<Value>()
                     .await?
                 } else {
-                    if !conversation_id.is_empty() {
-                        body["conversation_id"] = json!(conversation_id);
-                    }
                     checked(api.request(Method::POST, "/api/v1/agent/sessions").json(&body))
                         .await?
                         .json::<Value>()
                         .await?
                 };
-                let _ = events.unbounded_send(Event::Voice(VoiceEvent::AgentSessionBound(session)));
+                let _ = events.unbounded_send(Event::Voice(VoiceEvent::AgentSessionBound(
+                    conversation_id,
+                    session,
+                )));
                 *notice = "Updated voice agent session".into();
                 Ok(Some(Page::Voice))
             }
