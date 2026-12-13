@@ -120,7 +120,7 @@ pub enum Action {
     Build(Value),
     CancelBuild(String),
     Profile(String, Value, Value),
-    Live(String, String, String),
+    Voice(crate::domains::voice::types::VoiceAction),
     CheckInvite(String),
     Claim(Value, bool),
     Reconnect(String),

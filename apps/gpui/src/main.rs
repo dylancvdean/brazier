@@ -118,6 +118,7 @@ struct Desktop {
     muted: bool,
     voice_text: String,
     voice_model: String,
+    voice: domains::voice::VoiceState,
     dictating: bool,
     media_cancel: Option<&'static str>,
     generation: domains::generate::State,
@@ -318,6 +319,7 @@ impl Desktop {
             muted: false,
             voice_text: String::new(),
             voice_model: String::new(),
+            voice: Default::default(),
             dictating: false,
             media_cancel: None,
             generation: domains::generate::State::new(window, cx),
@@ -442,7 +444,11 @@ impl Desktop {
             _ => job,
         };
         if matches!(&job,Job::Work(Command::Visit(page)) if !page.available_in_build())
-            || (!cfg!(voice_enabled) && matches!(job, Job::Work(Command::Live(..))))
+            || (!cfg!(voice_enabled)
+                && matches!(
+                    job,
+                    Job::Work(Command::Voice(domains::voice::types::VoiceAction::Start(_)))
+                ))
         {
             return;
         }
@@ -591,10 +597,11 @@ impl Desktop {
                 self.panel = Value::Null;
                 "Starting safety indicator and Escape shortcut…"
             }
-            Job::Work(Command::Live(..)) => {
+            Job::Work(Command::Voice(domains::voice::types::VoiceAction::Start(_))) => {
                 self.voice_live = true;
                 self.muted = false;
                 self.voice_text.clear();
+                self.voice.on_start();
                 "Starting voice…"
             }
             Job::Work(Command::Dictate(_)) => {
@@ -782,6 +789,7 @@ impl Desktop {
                     self.voice_text.drain(..cut);
                 }
             }
+            Event::Voice(ev) => self.handle_voice_event(ev),
             Event::Preview(hash, image) => self.preview = Some((hash, image)),
             Event::Video(hash, source) if self.page == Page::Generate => {
                 let player = cx.new(|cx| workspace::video::VideoPlayer::new(source, window, cx));
@@ -1215,6 +1223,7 @@ impl Desktop {
                     self.preview = None
                 }
                 self.voice_live = false;
+                self.voice.on_done();
                 self.dictating = false;
                 self.media_cancel = None;
                 self.status = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
