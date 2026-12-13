@@ -2,6 +2,11 @@ use crate::*;
 use gpui_kit::component::text::{
     MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView, markdown_ast::Node,
 };
+use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
+use ratex_parser::{ParseNode, parser::parse};
+use ratex_render::{RenderOptions, render_to_png};
+use ratex_types::{color::Color, math_style::MathStyle};
+use std::sync::{Arc, Mutex};
 
 pub(crate) fn markdown(id: impl Into<ElementId>, body: &str) -> TextView {
     TextView::markdown(id, body.to_owned())
@@ -27,6 +32,61 @@ pub(crate) fn markdown(id: impl Into<ElementId>, body: &str) -> TextView {
 }
 
 struct Formula(bool);
+
+type FormulaImage = (Arc<Image>, f32, f32);
+
+struct ParsedFormula {
+    ast: Vec<ParseNode>,
+    image: Mutex<Option<(Rgba, Option<FormulaImage>)>>,
+}
+
+impl ParsedFormula {
+    fn new(source: &str) -> Option<Self> {
+        if source.len() > 8192 {
+            return None;
+        }
+        Some(Self {
+            ast: parse(source).ok()?,
+            image: Mutex::default(),
+        })
+    }
+
+    fn render(&self, display: bool, color: Rgba) -> Option<FormulaImage> {
+        let mut cache = self.image.lock().ok()?;
+        if let Some((previous, image)) = &*cache
+            && *previous == color
+        {
+            return image.clone();
+        }
+        let image = self.rasterize(display, color);
+        *cache = Some((color, image.clone()));
+        image
+    }
+
+    fn rasterize(&self, display: bool, color: Rgba) -> Option<FormulaImage> {
+        let style = if display { MathStyle::Display } else { MathStyle::Text };
+        let options = LayoutOptions::default()
+            .with_style(style)
+            .with_color(Color::new(color.r, color.g, color.b, color.a));
+        let math = layout(&self.ast, &options);
+        validate_layout(&math).ok()?;
+        let display_list = to_display_list(&math);
+        let font_size = ember::type_scale::BODY;
+        let width = display_list.width as f32 * font_size + 2.;
+        let height = (display_list.height + display_list.depth) as f32 * font_size + 2.;
+        if !(1.0..=4096.).contains(&width) || !(1.0..=1024.).contains(&height) {
+            return None;
+        }
+        let png = render_to_png(&display_list, &RenderOptions {
+            font_size,
+            padding: 1.,
+            background_color: Color::new(0., 0., 0., 0.),
+            device_pixel_ratio: 2.,
+            ..Default::default()
+        }).ok()?;
+        Some((Arc::new(Image::from_bytes(ImageFormat::Png, png)), width, height))
+    }
+}
 
 impl MarkdownPlugin for Formula {
     fn name(&self) -> &str {
@@ -54,16 +114,30 @@ impl MarkdownPlugin for Formula {
             }
             _ => return None,
         };
-        let rendered = format_formula(source)?;
+        if !self.0 && source.starts_with(|c: char| c.is_ascii_digit())
+            && source.chars().any(|c| c.is_ascii_alphabetic())
+            && !source.contains(['\\', '^', '_', '=', '+', '*', '/'])
+        {
+            return None;
+        }
         Some(
-            MarkdownNode::new(self.name(), ())
-                .text(rendered)
+            MarkdownNode::new(self.name(), ParsedFormula::new(source)?)
+                .text(markdown.clone())
+                .accessibility_label(source.to_owned())
                 .markdown(markdown),
         )
     }
 
     fn render(&self, node: &MarkdownNode, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let formula = div().italic().child(node.as_text().to_owned());
+        let mut formula = div();
+        if let Some((image, width, height)) = node.data::<ParsedFormula>()
+            .and_then(|parsed| parsed.render(self.0, cx.theme().foreground.into()))
+        {
+            formula = formula.child(img(image).w(px(width)).h(px(height)).max_w_full()
+                .object_fit(ObjectFit::Contain));
+        } else {
+            formula = formula.child(node.as_text().to_owned());
+        }
         if self.0 {
             formula
                 .w_full()
@@ -84,92 +158,6 @@ fn valid_inline_delimiters(original: &str, after: &str) -> bool {
         && !after.starts_with(|ch: char| ch.is_ascii_digit())
 }
 
-fn format_formula(source: &str) -> Option<String> {
-    if source.starts_with(|c: char| c.is_ascii_digit())
-        && source.chars().any(|c| c.is_ascii_alphabetic())
-        && !source.contains(['\\', '^', '_', '=', '+', '*', '/'])
-    {
-        return None;
-    }
-    let mut chars = source.chars().peekable();
-    let mut result = String::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                let mut command = String::new();
-                while chars.peek().is_some_and(char::is_ascii_alphabetic) {
-                    command.push(chars.next()?);
-                }
-                result.push_str(match command.as_str() {
-                    "alpha" => "α",
-                    "beta" => "β",
-                    "gamma" => "γ",
-                    "delta" => "δ",
-                    "epsilon" => "ε",
-                    "theta" => "θ",
-                    "lambda" => "λ",
-                    "mu" => "μ",
-                    "pi" => "π",
-                    "rho" => "ρ",
-                    "sigma" => "σ",
-                    "phi" => "φ",
-                    "omega" => "ω",
-                    "Delta" => "Δ",
-                    "Sigma" => "Σ",
-                    "Omega" => "Ω",
-                    "cos" => "cos",
-                    "sin" => "sin",
-                    "tan" => "tan",
-                    "log" => "log",
-                    "ln" => "ln",
-                    "exp" => "exp",
-                    "pm" => "±",
-                    "times" => "×",
-                    "div" => "÷",
-                    "cdot" => "·",
-                    "le" | "leq" => "≤",
-                    "ge" | "geq" => "≥",
-                    "neq" => "≠",
-                    "approx" => "≈",
-                    "infty" => "∞",
-                    "to" => "→",
-                    "sum" => "∑",
-                    "prod" => "∏",
-                    "int" => "∫",
-                    "partial" => "∂",
-                    "nabla" => "∇",
-                    "quad" => "　",
-                    "qquad" => "　　",
-                    _ => return None,
-                });
-            }
-            '^' | '_' => {
-                let first = chars.next()?;
-                let grouped = first == '{';
-                let mut script = if grouped { chars.next()? } else { first };
-                let glyphs = if c == '^' {
-                    "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿ"
-                } else {
-                    "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₙ"
-                };
-                loop {
-                    let index = "0123456789+-=()n".find(script)?;
-                    result.push(glyphs.chars().nth(index)?);
-                    if !grouped {
-                        break;
-                    }
-                    script = chars.next()?;
-                    if script == '}' {
-                        break;
-                    }
-                }
-            }
-            '{' | '}' | '$' => return None,
-            c => result.push(c),
-        }
-    }
-    Some(result)
-}
 
 #[cfg(test)]
 mod tests {
@@ -185,12 +173,19 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn formulas_render_commands_and_scripts_and_preserve_unsupported_input() {
-        assert_eq!(
-            format_formula(r"x_{12}^2 = \cos(\theta)").as_deref(),
-            Some("x₁₂² = cos(θ)")
-        );
-        assert_eq!(format_formula(r"\unknown{x}"), None);
-        assert_eq!(format_formula("x^{12"), None);
-        assert_eq!(format_formula("5 and $10"), None);
+        let black = Rgba { r: 0., g: 0., b: 0., a: 1. };
+        for (formula, display) in [
+            (r"x_{12}^2 = \cos(\theta)", false),
+            (r"\frac{1}{\sqrt{2}}+\begin{pmatrix}a&b\\c&d\end{pmatrix}", true),
+            (r"\begin{aligned} f(x)&=x^2\\ f'(x)&=2x\end{aligned}", true),
+        ] {
+            let (_, width, height) = ParsedFormula::new(formula)
+                .and_then(|f| f.render(display, black))
+                .expect("valid formula rasterizes");
+            assert!(width > ember::type_scale::BODY && height > 1.);
+        }
+        assert!(ParsedFormula::new(r"\unknown{x}").is_none());
+        assert!(ParsedFormula::new("x^{12").is_none());
+        assert!(ParsedFormula::new("5 and $10").is_none());
     }
 }
