@@ -116,7 +116,23 @@ mod tests {
         for invalid in ["ftp://example.com", "https://", "not a URL"] {
             assert!(settings_change(&Value::Null, json!({"notify_webhook_url":invalid})).is_err());
         }
-        for valid in [json!("https://ntfy.sh/my-topic"), Value::Null] {
+        assert!(
+            settings_change(
+                &Value::Null,
+                json!({"notify_webhook_url":"https://api.pushover.net/1/messages.json"})
+            )
+            .is_err()
+        );
+        let pushover = format!(
+            "https://api.pushover.net/1/messages.json#{}:{}",
+            "a".repeat(30),
+            "b".repeat(30)
+        );
+        for valid in [
+            json!("https://ntfy.sh/my-topic"),
+            json!(pushover),
+            Value::Null,
+        ] {
             let changes = json!({"notify_webhook_url":valid});
             let Change::Settings(Section::Automations, original, patch) =
                 settings_change(&Value::Null, changes.clone())?
@@ -148,6 +164,20 @@ pub(super) fn settings_change(source: &Value, mut patch: Value) -> Result<Change
                     ),
             "Enter an HTTP or HTTPS notification webhook URL with a host."
         );
+        let url = reqwest::Url::parse(webhook)?;
+        if url.host_str() == Some("api.pushover.net") {
+            let valid_key =
+                |key: &str| key.len() == 30 && key.bytes().all(|b| b.is_ascii_alphanumeric());
+            ensure!(
+                url.scheme() == "https"
+                    && url.path() == "/1/messages.json"
+                    && url
+                        .fragment()
+                        .and_then(|fragment| fragment.split_once(':'))
+                        .is_some_and(|(token, user)| valid_key(token) && valid_key(user)),
+                "For Pushover, enter https://api.pushover.net/1/messages.json#APP_TOKEN:USER_KEY."
+            );
+        }
     }
     Ok(Change::Settings(Automations, Value::Null, patch))
 }
