@@ -724,12 +724,10 @@ impl Desktop {
                         format!("HTTPS open on port {}", data["access"]["port"]),
                         cx,
                     ))
-                    .when(pending > 0, |row| {
-                        row.child(
-                            task("access", "Turn off pairing", Command::Access(false), cx)
-                                .disabled(self.busy),
-                        )
-                    }),
+                    .child(
+                        task("access", "Turn off pairing", Command::Access(false), cx)
+                            .disabled(self.busy),
+                    ),
             );
         }
         body.child(
