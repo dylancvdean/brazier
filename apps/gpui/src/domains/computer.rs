@@ -47,10 +47,29 @@ pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<D
     if let Page::Steps(id) = &view.page
         && view.computer.fullscreen.as_ref().is_some_and(|(session, _)| session == id)
     {
-        return pane.child(row().flex_1().min_h_0().items_start().gap_3().p_3()
-            .child(column().flex_1().min_w_0().child(view.browser_viewport(id, true, cx)))
-            .child(column().id("computer-fullscreen-steps").w(relative(0.36)).h_full()
-                .overflow_y_scroll().child(view.steps_panel(column().gap_3().id("computer-workspace"), id, true, cx))));
+        return pane.child(
+            row()
+                .flex_1()
+                .min_h_0()
+                .items_stretch()
+                .gap_3()
+                .p_3()
+                .child(view.browser_viewport(id, true, cx).flex_1().min_w_0())
+                .child(
+                    card(cx, radius::CARD)
+                        .id("computer-fullscreen-steps")
+                        .w(relative(0.36))
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(space::MD))
+                        .child(view.steps_panel(
+                            column().gap_3().id("computer-workspace"),
+                            id,
+                            true,
+                            cx,
+                        )),
+                ),
+        );
     }
     let body = column().gap(px(space::LG)).id("computer-workspace");
     let body = match &view.page {
@@ -677,12 +696,15 @@ impl Desktop {
             let scroll_coords = coords.clone();
             viewport = viewport.child(
                 div()
+                    .when(split, |d| d.relative().flex_1().min_h_0())
                     .overflow_hidden()
                     .rounded(px(radius::GROUP))
                     .on_children_prepainted(move |children, _, _| {
                         prepaint_bounds.set(children.first().copied())
                     })
-                    .child(image_preview(image.clone()).when(split, |img| img.h(relative(0.72))))
+                    .child(image_preview(image.clone()).when(split, |img| {
+                        img.absolute().inset_0().h_full()
+                    }))
                     .id("browser-preview")
                     .when(!pending && !self.busy && image_width > 0. && image_height > 0., |d| {
                         d.cursor_pointer().on_click(cx.listener(
@@ -728,7 +750,8 @@ impl Desktop {
                 column()
                     .items_center()
                     .justify_center()
-                    .h(px(155.))
+                    .when(!split, |d| d.h(px(155.)))
+                    .when(split, |d| d.flex_1().min_h_0().overflow_hidden())
                     .gap(px(space::SM))
                     .rounded(px(radius::GROUP))
                     .bg(cx.theme().muted)
