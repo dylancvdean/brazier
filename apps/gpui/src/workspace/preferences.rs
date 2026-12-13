@@ -190,27 +190,13 @@ pub(crate) async fn issue_key(api: &Daemon, name: &str) -> Result<(Value, String
     ensure!(api.is_local(), "Switch to this computer to create a key");
     let name = name.trim();
     ensure!(!name.is_empty(), "Enter an app name");
-    let info = get(api, "/api/v1/daemon/info").await?;
-    let pairs = "/api/v1/auth/pairings";
-    let pair = checked(api.request(Method::POST, pairs).json(&json!({
-        "client_name":name,"scopes":["inference"],"ttl_seconds":60
-    })))
+    let mut issued = checked(
+        api.local_request("/api/v1/auth/clients")?
+            .json(&json!({"name":name})),
+    )
     .await?
     .json::<Value>()
     .await?;
-    let id = segment(pair["pairing"]["id"].as_str().context("Invalid pairing")?)?;
-    let url = format!("{pairs}/{id}");
-    let claim = checked(
-        api.request(Method::POST, &format!("{url}/claim"))
-            .json(&json!({
-                "code":pair["code"],"expected_daemon_instance_id":info["daemon"]["instance_id"]
-            })),
-    )
-    .await;
-    if claim.is_err() {
-        let _ = api.request(Method::DELETE, &url).send().await;
-    }
-    let mut issued = claim?.json::<Value>().await?;
     let key = issued["api_key"]
         .as_str()
         .context("Missing API key")?
@@ -411,6 +397,16 @@ mod daemon_tests {
         save(&api, configure(true, true, true, port)).await?;
         assert!(!client.get(&url).send().await?.status().is_success());
         assert!(request().send().await?.status().is_success());
+        let network_port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        save(&api, configure(true, false, true, network_port)).await?;
+        let other_port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        save(&api, configure(true, false, true, other_port)).await?;
+        assert_eq!(load(&api, Server).await?["access"]["port"], other_port);
+        save(&api, configure(true, true, true, port)).await?;
         checked(api.request(
             Method::DELETE,
             &format!("/api/v1/auth/clients/{}", text(&device["id"])),

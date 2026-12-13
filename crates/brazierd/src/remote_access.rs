@@ -70,7 +70,7 @@ pub async fn still_needed(db: &Database) -> anyhow::Result<bool> {
         .list_api_clients()
         .await?
         .iter()
-        .any(|client| client.revoked_at.is_none())
+        .any(|client| client.revoked_at.is_none() && !client.is_app_key())
     {
         return Ok(true);
     }

@@ -317,7 +317,10 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         )
         .route("/api/v1/daemon/local-api", post(set_local_api))
         .route("/api/v1/auth/pairings/{id}", delete(cancel_pairing_request))
-        .route("/api/v1/auth/clients", get(list_api_clients))
+        .route(
+            "/api/v1/auth/clients",
+            get(list_api_clients).post(create_app_key),
+        )
         .route("/api/v1/auth/clients/{id}", delete(revoke_api_client))
         .route("/api/v1/auth/users", get(list_users).post(create_user))
         .route(
@@ -1435,6 +1438,34 @@ async fn list_api_clients(
         clients.retain(|client| client.user_id == auth.user_id);
     }
     Ok(Json(json!({ "data": clients })))
+}
+
+#[derive(Deserialize)]
+struct CreateAppKey {
+    name: String,
+}
+
+async fn create_app_key(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    client: ClientAddr,
+    headers: HeaderMap,
+    Json(body): Json<CreateAppKey>,
+) -> ApiResult<impl IntoResponse> {
+    require_local_control(
+        &state,
+        &auth,
+        &headers,
+        is_direct_loopback(&client, &headers),
+    )?;
+    let issued = state
+        .db
+        .create_app_key(&body.name)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(pairing_response(
+        json!({"client": issued.client, "api_key": issued.api_key}),
+    ))
 }
 
 async fn revoke_api_client(
