@@ -10,7 +10,7 @@ const WORKSPACE_PROMPT: &str = "/api/v1/agent/workspaces/prompt";
 pub(super) const SKIP_PERMISSIONS_WARNING: &str =
     "No prompts for sandboxed work. Host actions still need the separate opt-in.";
 const SKIP_PERMISSIONS_PROMPT: &str =
-    "No prompts for sandboxed work.\nHost actions still need the separate opt-in.";
+    "No prompts for sandboxed work.\nHost actions still need\nthe separate opt-in.";
 
 pub(super) const PERMISSIONS: [(&str, &str); 4] = [
     ("ask", "Ask first"),
