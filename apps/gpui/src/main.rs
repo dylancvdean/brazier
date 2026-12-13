@@ -1214,7 +1214,9 @@ impl Desktop {
                 .filter(|(_, m)| {
                     filter_q.is_empty()
                         || text(&m["id"]).to_lowercase().contains(&filter_q)
-                        || model_name(&text(&m["id"])).to_lowercase().contains(&filter_q)
+                        || model_name(&text(&m["id"]))
+                            .to_lowercase()
+                            .contains(&filter_q)
                 })
                 .collect();
             match self.manage.model_sort {
@@ -1224,13 +1226,25 @@ impl Desktop {
                         .cmp(&model_name(&text(&b["id"])).to_lowercase())
                 }),
                 manage_extras::ModelSort::Largest => filtered.sort_by(|(_, a), (_, b)| {
-                    let sa = a["size_bytes"].as_u64().or_else(|| a["bytes"].as_u64()).unwrap_or(0);
-                    let sb = b["size_bytes"].as_u64().or_else(|| b["bytes"].as_u64()).unwrap_or(0);
+                    let sa = a["size_bytes"]
+                        .as_u64()
+                        .or_else(|| a["bytes"].as_u64())
+                        .unwrap_or(0);
+                    let sb = b["size_bytes"]
+                        .as_u64()
+                        .or_else(|| b["bytes"].as_u64())
+                        .unwrap_or(0);
                     sb.cmp(&sa)
                 }),
                 manage_extras::ModelSort::Smallest => filtered.sort_by(|(_, a), (_, b)| {
-                    let sa = a["size_bytes"].as_u64().or_else(|| a["bytes"].as_u64()).unwrap_or(0);
-                    let sb = b["size_bytes"].as_u64().or_else(|| b["bytes"].as_u64()).unwrap_or(0);
+                    let sa = a["size_bytes"]
+                        .as_u64()
+                        .or_else(|| a["bytes"].as_u64())
+                        .unwrap_or(0);
+                    let sb = b["size_bytes"]
+                        .as_u64()
+                        .or_else(|| b["bytes"].as_u64())
+                        .unwrap_or(0);
                     sa.cmp(&sb)
                 }),
             }
@@ -1263,7 +1277,11 @@ impl Desktop {
                 .child(
                     row()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(&self.manage.model_filter).small()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.manage.model_filter).small()),
+                        )
                         .child(
                             control(
                                 "sort-name",
@@ -1511,17 +1529,15 @@ impl Desktop {
                             )
                             .when(completed && !model_id.is_empty(), |r| {
                                 let use_id = model_id.clone();
-                                r.child(
-                                    control(("use-dl", i), "Use model", true, cx).on_click(
-                                        cx.listener(move |v, _, _, cx| {
-                                            v.model = use_id.clone();
-                                            v.remember();
-                                            v.picker = None;
-                                            v.page = Page::Chat;
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
+                                r.child(control(("use-dl", i), "Use model", true, cx).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.model = use_id.clone();
+                                        v.remember();
+                                        v.picker = None;
+                                        v.page = Page::Chat;
+                                        cx.notify();
+                                    }),
+                                ))
                             })
                             .child(self.transfer(i, job, cx)),
                     )
@@ -1696,10 +1712,9 @@ impl Desktop {
             let label = if user { "You" } else { "Brazier" };
             let copy = body.clone();
             let copy_id = id.clone();
-            let copied = self
-                .copied_id
-                .as_ref()
-                .is_some_and(|(cid, at)| cid == &id && at.elapsed() < std::time::Duration::from_millis(1500));
+            let copied = self.copied_id.as_ref().is_some_and(|(cid, at)| {
+                cid == &id && at.elapsed() < std::time::Duration::from_millis(1500)
+            });
             let show = self.details.contains(&id);
             let details_id = id.clone();
             let mut header = row()
@@ -1722,16 +1737,14 @@ impl Desktop {
                         .when(!user, |d| d.child(text(&m["model"]))),
                 )
                 .when(!trace.is_empty(), |d| {
-                    d.child(
-                        control(("details", i), trace.summary(), show, cx).on_click(cx.listener(
-                            move |view, _, _, cx| {
-                                if !view.details.remove(&details_id) {
-                                    view.details.insert(details_id.clone());
-                                }
-                                cx.notify()
-                            },
-                        )),
-                    )
+                    d.child(control(("details", i), trace.summary(), show, cx).on_click(
+                        cx.listener(move |view, _, _, cx| {
+                            if !view.details.remove(&details_id) {
+                                view.details.insert(details_id.clone());
+                            }
+                            cx.notify()
+                        }),
+                    ))
                 })
                 .child(
                     icon_button(("fork", i), Glyph::GitBranch, "Branch here")
@@ -1954,17 +1967,14 @@ impl Desktop {
             .child(thread)
             .when(!self.is_near_bottom() && !self.messages.is_empty(), |d| {
                 d.child(
-                    row()
-                        .justify_center()
-                        .pb_1()
-                        .child(
-                            control("jump-bottom", "Jump to latest", false, cx)
-                                .icon(Glyph::ArrowDown)
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.scroll.scroll_to_bottom();
-                                    cx.notify();
-                                })),
-                        ),
+                    row().justify_center().pb_1().child(
+                        control("jump-bottom", "Jump to latest", false, cx)
+                            .icon(Glyph::ArrowDown)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.scroll.scroll_to_bottom();
+                                cx.notify();
+                            })),
+                    ),
                 )
             })
             .when_some(self.slash_popup(cx), |d, popup| d.child(popup))

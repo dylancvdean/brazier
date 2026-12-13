@@ -101,7 +101,12 @@ impl Desktop {
         cx.notify();
     }
 
-    pub fn finish_welcome(&mut self, show_downloads: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn finish_welcome(
+        &mut self,
+        show_downloads: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut settings = self.appearance.clone();
         if !settings.is_object() {
             settings = json!({});
@@ -179,18 +184,13 @@ impl Desktop {
             anyhow::Ok(status)
         });
         cx.spawn(async move |this, cx| {
-            let result = handle
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r);
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
                 v.welcome.loading = false;
                 match result {
                     Ok(status) => {
-                        v.welcome.token_source = status["source"]
-                            .as_str()
-                            .unwrap_or("stored")
-                            .to_owned();
+                        v.welcome.token_source =
+                            status["source"].as_str().unwrap_or("stored").to_owned();
                         v.welcome.recommendations = Value::Null;
                     }
                     Err(e) => v.welcome.error = Some(format!("{e:#}")),
@@ -211,10 +211,14 @@ impl Desktop {
         self.welcome.error = None;
         let handle = self.runtime.spawn(async move {
             let resp = if install {
-                checked(client.request(Method::POST, "/api/v1/toolchain").json(&body))
-                    .await?
-                    .json::<Value>()
-                    .await?
+                checked(
+                    client
+                        .request(Method::POST, "/api/v1/toolchain")
+                        .json(&body),
+                )
+                .await?
+                .json::<Value>()
+                .await?
             } else {
                 checked(client.request(Method::GET, &query))
                     .await?
@@ -224,10 +228,7 @@ impl Desktop {
             anyhow::Ok(resp)
         });
         cx.spawn(async move |this, cx| {
-            let result = handle
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r);
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
                 v.welcome.loading = false;
                 match result {
@@ -240,7 +241,8 @@ impl Desktop {
                             }
                             v.welcome.setup_output = text(&data["output"]);
                             if v.welcome.setup_output.is_empty() {
-                                v.welcome.setup_output = "Setup finished. Recheck to verify tools.".into();
+                                v.welcome.setup_output =
+                                    "Setup finished. Recheck to verify tools.".into();
                             }
                         } else {
                             v.welcome.toolchain = data;
@@ -268,10 +270,7 @@ impl Desktop {
             anyhow::Ok(data)
         });
         cx.spawn(async move |this, cx| {
-            let result = handle
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r);
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
                 v.welcome.loading = false;
                 match result {
@@ -300,7 +299,9 @@ impl Desktop {
         };
         let subtitle = match w.stage {
             Stage::Features => "What do you want to use it for? You can change this later.",
-            Stage::Token => "Optional. A free token unlocks license-gated models, including image models.",
+            Stage::Token => {
+                "Optional. A free token unlocks license-gated models, including image models."
+            }
             Stage::Checklist => "Only the tools your choices need.",
             Stage::Models => "Downloads run in the background.",
         };
@@ -403,7 +404,10 @@ impl Desktop {
                 );
             }
             Stage::Checklist => {
-                if w.toolchain["can_install_prerequisites"].as_bool().unwrap_or(false) {
+                if w.toolchain["can_install_prerequisites"]
+                    .as_bool()
+                    .unwrap_or(false)
+                {
                     right = right.child(
                         control("welcome-setup-for-me", "Set Up for Me", false, cx)
                             .disabled(w.loading)
@@ -659,7 +663,11 @@ impl Desktop {
             .collect::<Vec<_>>()
             .join(" · ");
             if !summary.is_empty() {
-                col = col.child(section_card(cx).child(caption("Hardware", cx)).child(summary));
+                col = col.child(
+                    section_card(cx)
+                        .child(caption("Hardware", cx))
+                        .child(summary),
+                );
             }
         }
         let mut tools_card = section_card(cx).child(
@@ -707,9 +715,7 @@ impl Desktop {
                                         if ok { "Found" } else { "Missing" }
                                     ))
                                     .when(!reason.is_empty(), |d| d.child(caption(reason, cx)))
-                                    .when(!ok && !hint.is_empty(), |d| {
-                                        d.child(caption(hint, cx))
-                                    }),
+                                    .when(!ok && !hint.is_empty(), |d| d.child(caption(hint, cx))),
                             ),
                     );
                 }
@@ -739,10 +745,9 @@ impl Desktop {
                         cx,
                     ))
                     .when(!w.loading, |d| {
-                        d.child(
-                            control("welcome-retry-recs", "Retry", false, cx)
-                                .on_click(cx.listener(|v, _, _, cx| v.welcome_load_recommendations(cx))),
-                        )
+                        d.child(control("welcome-retry-recs", "Retry", false, cx).on_click(
+                            cx.listener(|v, _, _, cx| v.welcome_load_recommendations(cx)),
+                        ))
                     }),
             );
         }

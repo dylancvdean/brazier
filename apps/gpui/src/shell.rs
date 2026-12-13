@@ -685,11 +685,11 @@ impl Desktop {
                         matches!(
                             self.picker,
                             Some(
-                        Picker::Commands
-                            | Picker::Downloads
-                            | Picker::Connections
-                            | Picker::Welcome,
-                    )
+                                Picker::Commands
+                                    | Picker::Downloads
+                                    | Picker::Connections
+                                    | Picker::Welcome,
+                            )
                         ),
                         |d| d.bg(black().opacity(0.38)),
                     )
@@ -1116,17 +1116,12 @@ impl Desktop {
                 .gap(px(2.))
                 .child(
                     div().flex_1().min_w_0().child(
-                        list_button(
-                            ("chat", i),
-                            title.replace(['\n', '\r'], " "),
-                            active,
-                            cx,
-                        )
-                        .tooltip(title)
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.start(Job::Open(open_id.clone()));
-                            cx.notify()
-                        })),
+                        list_button(("chat", i), title.replace(['\n', '\r'], " "), active, cx)
+                            .tooltip(title)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.start(Job::Open(open_id.clone()));
+                                cx.notify()
+                            })),
                     ),
                 )
                 .when(active && !self.busy, |r| {

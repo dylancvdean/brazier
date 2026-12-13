@@ -36,7 +36,9 @@ pub fn structured_display(path: Vec<Value>) -> Vec<(Value, TurnTrace)> {
         if message["role"] == "tool"
             && let Some((parent, trace)) = rows.last_mut()
             && let Some(calls) = parent["tool_calls"].as_array()
-            && let Some(pos) = calls.iter().position(|c| c["id"] == message["tool_call_id"])
+            && let Some(pos) = calls
+                .iter()
+                .position(|c| c["id"] == message["tool_call_id"])
             && let Some(tool) = trace.tools.get_mut(pos)
         {
             tool.result = text(&message["content"]);
@@ -129,26 +131,21 @@ pub fn render_trace(trace: &TurnTrace, cx: &App) -> Div {
         );
     }
     for tool in &trace.tools {
-        let mut tool_card = card(cx, 9.)
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                row()
-                    .gap_2()
-                    .child(
-                        Icon::new(Glyph::Wrench)
-                            .small()
-                            .text_color(cx.theme().primary),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tool.name.clone()),
-                    ),
-            );
+        let mut tool_card = card(cx, 9.).p_3().flex().flex_col().gap_1().child(
+            row()
+                .gap_2()
+                .child(
+                    Icon::new(Glyph::Wrench)
+                        .small()
+                        .text_color(cx.theme().primary),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(tool.name.clone()),
+                ),
+        );
         if !tool.args.is_empty() && tool.args != "{}" {
             tool_card = tool_card.child(caption("Arguments", cx)).child(
                 div()
@@ -230,8 +227,7 @@ impl Desktop {
             _ => false,
         };
         if matched {
-            self.draft
-                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.draft.update(cx, |s, cx| s.set_value("", window, cx));
             cx.notify();
         }
         matched
@@ -326,17 +322,21 @@ impl Desktop {
         let mime = blob["mime_type"].as_str().unwrap_or("image/png").to_owned();
         self.image_loading.insert(hash_owned.clone());
         let handle = self.runtime.spawn(async move {
-            let bytes = checked(client.request(Method::GET, &format!("/api/v1/blobs/{hash_owned}")))
-                .await?
-                .bytes()
-                .await?;
+            let bytes =
+                checked(client.request(Method::GET, &format!("/api/v1/blobs/{hash_owned}")))
+                    .await?
+                    .bytes()
+                    .await?;
             let format = match mime.as_str() {
                 "image/jpeg" => ImageFormat::Jpeg,
                 "image/webp" => ImageFormat::Webp,
                 "image/gif" => ImageFormat::Gif,
                 _ => ImageFormat::Png,
             };
-            anyhow::Ok((hash_owned, std::sync::Arc::new(Image::from_bytes(format, bytes.to_vec()))))
+            anyhow::Ok((
+                hash_owned,
+                std::sync::Arc::new(Image::from_bytes(format, bytes.to_vec())),
+            ))
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok((hash, image))) = handle.await {
@@ -404,10 +404,7 @@ impl Desktop {
             .map_err(anyhow::Error::from)
         });
         cx.spawn(async move |this, cx| {
-            let result = handle
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r);
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
                 match result {
                     Ok(_) => {
@@ -425,7 +422,7 @@ impl Desktop {
     pub fn dismiss_pending_dream(&mut self, cx: &mut Context<Self>) {
         self.dream_dismissed = true;
         if let Some(client) = self.queue_client.as_ref().map(|q| q.api()) {
-            let _ = self.runtime.spawn(async move {
+            self.runtime.spawn(async move {
                 let _ = client
                     .request(Method::POST, "/api/v1/automations/dream/decline")
                     .json(&json!({}))
@@ -492,18 +489,22 @@ impl Desktop {
         let loaded = !loaded_id.is_empty();
         let gpu = self.residency["gpu"].as_bool().unwrap_or(true)
             && self.residency["cpu_offload"].as_bool() != Some(true);
-        let weights_mb = self.residency["weights_mb"]
-            .as_u64()
-            .or_else(|| self.residency["memory_bytes"].as_u64().map(|b| b / 1_048_576));
+        let weights_mb = self.residency["weights_mb"].as_u64().or_else(|| {
+            self.residency["memory_bytes"]
+                .as_u64()
+                .map(|b| b / 1_048_576)
+        });
         let kv_mb = self.residency["kv_cache_mb"].as_u64();
         let detail = match (weights_mb, kv_mb) {
             (Some(w), Some(k)) => format!("{w} MB weights · {k} MB KV cache"),
             (Some(w), None) => format!("{w} MB resident"),
-            _ => if loaded {
-                "Loaded in memory".into()
-            } else {
-                "No model currently loaded".into()
-            },
+            _ => {
+                if loaded {
+                    "Loaded in memory".into()
+                } else {
+                    "No model currently loaded".into()
+                }
+            }
         };
         card(cx, 9.)
             .p_3()
@@ -519,19 +520,15 @@ impl Desktop {
                             .gap_2()
                             .min_w_0()
                             .flex_1()
-                            .child(
-                                div()
-                                    .size(px(8.))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(if !loaded {
-                                        cx.theme().muted_foreground
-                                    } else if gpu {
-                                        rgb(0x4ade80).into()
-                                    } else {
-                                        rgb(0xf59e0b).into()
-                                    }),
-                            )
+                            .child(div().size(px(8.)).rounded_full().flex_shrink_0().bg(
+                                if !loaded {
+                                    cx.theme().muted_foreground
+                                } else if gpu {
+                                    rgb(0x4ade80).into()
+                                } else {
+                                    rgb(0xf59e0b).into()
+                                },
+                            ))
                             .child(
                                 div()
                                     .truncate()

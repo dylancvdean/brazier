@@ -336,34 +336,6 @@ pub fn branch(items: &[Value], leaf: Option<&str>) -> Vec<Value> {
     path
 }
 
-// Keep tool results with the call that produced them for display only.
-// The saved graph and the model prompt retain every message.
-pub fn display(path: Vec<Value>) -> Vec<(Value, String)> {
-    let mut rows: Vec<(Value, String)> = Vec::new();
-    for message in path {
-        if message["role"] == "tool"
-            && let Some((parent, trace)) = rows.last_mut()
-            && let Some(calls) = parent["tool_calls"].as_array()
-            && calls.iter().any(|c| c["id"] == message["tool_call_id"])
-        {
-            trace.push_str(&format!("\nResult · {}", text(&message["content"])));
-            continue;
-        }
-        let mut trace = text(&message["metadata"]["reasoning_content"]);
-        if let Some(calls) = message["tool_calls"].as_array() {
-            for call in calls {
-                trace.push_str(&format!(
-                    "\n{} · {}",
-                    text(&call["function"]["name"]),
-                    text(&call["function"]["arguments"])
-                ));
-            }
-        }
-        rows.push((message, trace));
-    }
-    rows
-}
-
 fn completion(history: &[Value], private: bool) -> Vec<Value> {
     history
         .iter()
@@ -913,8 +885,7 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             job,
             Job::Connect(_)
                 | Job::Work(
-                    crate::workspace::Action::Claim(..)
-                        | crate::workspace::Action::Reconnect(_)
+                    crate::workspace::Action::Claim(..) | crate::workspace::Action::Reconnect(_)
                 )
         ) && let Some((_, handle)) = active_stream.take()
         {
@@ -1033,9 +1004,9 @@ mod tests {
             json!({"role":"tool","tool_call_id":"x","content":"value"}),
             json!({"role":"assistant","content":"answer"}),
         ];
-        let rows = display(path.clone());
+        let rows = crate::chat_extras::structured_display(path.clone());
         assert_eq!(rows.len(), 2);
-        assert!(rows[0].1.contains("value"));
+        assert_eq!(rows[0].1.tools[0].result, "value");
         assert_eq!(completion(&path, false).len(), 3);
     }
     #[test]
@@ -1358,10 +1329,15 @@ mod tests {
             options: Default::default(),
             branching: false,
         };
-        assert!(execute(&api, stale, &events, &mut jobs).await.is_err());
+        let (_cancel, cancel_rx) = tokio::sync::oneshot::channel();
+        run_stream_job(api.background_client(), stale, events.clone(), cancel_rx).await;
         assert!(matches!(
             responses.try_recv(),
-            Ok(Event::Snapshot(_, _, false))
+            Ok(Event::Snapshot(chat, messages, false)) if chat == id && messages[0]["content"] == "Hello"
+        ));
+        assert!(matches!(
+            responses.try_recv(),
+            Ok(Event::StreamFinished(chat, Err(err))) if chat == id && err.to_string().contains("Conversation updated")
         ));
         assert_eq!(api.list(&path).await?.len(), 1);
         let bundle = checked(api.request(Method::GET, &format!("{CHATS}/{id}/export")))

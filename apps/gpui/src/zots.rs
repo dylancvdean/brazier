@@ -88,8 +88,7 @@ impl Desktop {
         self.zots.error = None;
         self.zots.streaming_reply.clear();
         self.zots.steer_goal = None;
-        if let Some(agent) = self
-            .panel["agents"]
+        if let Some(agent) = self.panel["agents"]
             .as_array()
             .and_then(|list| list.iter().find(|a| a["id"] == id))
             .cloned()
@@ -150,10 +149,7 @@ impl Desktop {
             anyhow::Ok((agent_id, messages, activity))
         });
         cx.spawn(async move |this, cx| {
-            let result = handle
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r);
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
                 v.zots.loading = false;
                 match result {
@@ -230,14 +226,12 @@ impl Desktop {
                             && !data.is_empty()
                             && data != "[DONE]"
                             && let Ok(v) = serde_json::from_str::<Value>(data)
-                        {
-                            if let Some(delta) = v["delta"]
+                            && let Some(delta) = v["delta"]
                                 .as_str()
                                 .or_else(|| v["content"].as_str())
                                 .or_else(|| v["choices"][0]["delta"]["content"].as_str())
-                            {
-                                let _ = tx.unbounded_send(delta.to_owned());
-                            }
+                        {
+                            let _ = tx.unbounded_send(delta.to_owned());
                         }
                         pending.clear();
                     }
@@ -259,10 +253,7 @@ impl Desktop {
                     break;
                 }
             }
-            let result = handle
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r);
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
                 v.zots.streaming = false;
                 v.zots.streaming_reply.clear();
@@ -276,13 +267,7 @@ impl Desktop {
         .detach();
     }
 
-    fn zot_mutate(
-        &mut self,
-        method: Method,
-        path: String,
-        body: Value,
-        cx: &mut Context<Self>,
-    ) {
+    fn zot_mutate(&mut self, method: Method, path: String, body: Value, cx: &mut Context<Self>) {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
@@ -300,10 +285,7 @@ impl Desktop {
             anyhow::Ok(overview)
         });
         cx.spawn(async move |this, cx| {
-            let result = handle
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r);
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
                 v.zots.loading = false;
                 match result {
@@ -322,7 +304,10 @@ impl Desktop {
     }
 
     pub fn zots_sidebar_list(&self, cx: &Context<Self>) -> Div {
-        let agents = self.panel["agents"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let agents = self.panel["agents"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut active_list = column().gap(px(2.));
         let mut retired_list = column().gap(px(2.));
         let mut has_retired = false;
@@ -342,18 +327,16 @@ impl Desktop {
                         .py_1()
                         .justify_between()
                         .child(caption(name, cx))
-                        .child(
-                            control(("restore-zot", i), "Restore", false, cx).on_click(
-                                cx.listener(move |v, _, _, cx| {
-                                    v.zot_mutate(
-                                        Method::POST,
-                                        format!("/api/v1/automations/agents/{restore_id}/restore"),
-                                        json!({}),
-                                        cx,
-                                    );
-                                }),
-                            ),
-                        ),
+                        .child(control(("restore-zot", i), "Restore", false, cx).on_click(
+                            cx.listener(move |v, _, _, cx| {
+                                v.zot_mutate(
+                                    Method::POST,
+                                    format!("/api/v1/automations/agents/{restore_id}/restore"),
+                                    json!({}),
+                                    cx,
+                                );
+                            }),
+                        )),
                 );
                 continue;
             }
@@ -363,25 +346,24 @@ impl Desktop {
             } else {
                 name
             };
-            active_list = active_list.child(
-                list_button(("zot-nav", i), label, selected, cx).on_click(cx.listener(
-                    move |v, _, window, cx| {
+            active_list =
+                active_list.child(list_button(("zot-nav", i), label, selected, cx).on_click(
+                    cx.listener(move |v, _, window, cx| {
                         v.select_zot(click_id.clone(), window, cx);
-                    },
-                )),
-            );
+                    }),
+                ));
         }
-        column()
-            .gap_2()
-            .child(active_list)
-            .when(has_retired, |d| {
-                d.child(caption("Retired", cx).px(px(10.)).pt_2())
-                    .child(retired_list)
-            })
+        column().gap_2().child(active_list).when(has_retired, |d| {
+            d.child(caption("Retired", cx).px(px(10.)).pt_2())
+                .child(retired_list)
+        })
     }
 
     pub fn zots_workspace(&self, cx: &Context<Self>) -> Div {
-        let agents = self.panel["agents"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let agents = self.panel["agents"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let selected_agent = self
             .zots
             .selected_id
@@ -526,13 +508,11 @@ impl Desktop {
             .enumerate()
             {
                 let aid = agent_id.to_owned();
-                chips = chips.child(
-                    control(("zot-starter", i), prompt, false, cx).on_click(cx.listener(
-                        move |v, _, window, cx| {
-                            v.zot_send_prompt(aid.clone(), prompt.to_owned(), window, cx);
-                        },
-                    )),
-                );
+                chips = chips.child(control(("zot-starter", i), prompt, false, cx).on_click(
+                    cx.listener(move |v, _, window, cx| {
+                        v.zot_send_prompt(aid.clone(), prompt.to_owned(), window, cx);
+                    }),
+                ));
             }
             thread = thread.child(
                 column()
@@ -614,8 +594,7 @@ impl Desktop {
             .child(
                 control("zot-send", "Send", true, cx)
                     .disabled(
-                        self.zots.streaming
-                            || self.zots.draft.read(cx).value().trim().is_empty(),
+                        self.zots.streaming || self.zots.draft.read(cx).value().trim().is_empty(),
                     )
                     .on_click(cx.listener(|v, _, window, cx| {
                         v.zot_send_message(window, cx);
@@ -643,11 +622,16 @@ impl Desktop {
             ("Weekly", 10080),
         ] {
             cadence_row = cadence_row.child(
-                control(("cadence", mins as usize), label, self.zots.goal_cadence_mins == mins, cx)
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.zots.goal_cadence_mins = mins;
-                        cx.notify();
-                    })),
+                control(
+                    ("cadence", mins as usize),
+                    label,
+                    self.zots.goal_cadence_mins == mins,
+                    cx,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.zots.goal_cadence_mins = mins;
+                    cx.notify();
+                })),
             );
         }
         body = body.child(
@@ -688,11 +672,7 @@ impl Desktop {
 
         let goals: Vec<&Value> = self.panel["goals"]
             .as_array()
-            .map(|list| {
-                list.iter()
-                    .filter(|g| g["agent_id"] == agent_id)
-                    .collect()
-            })
+            .map(|list| list.iter().filter(|g| g["agent_id"] == agent_id).collect())
             .unwrap_or_default();
 
         let mut goals_card = section_card(cx).child(
@@ -807,7 +787,11 @@ impl Desktop {
         let mut act_card = section_card(cx).child(
             row()
                 .justify_between()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Background Activity"))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Background Activity"),
+                )
                 .child(
                     control("zot-quiet", "Show quiet checks", self.zots.show_quiet, cx).on_click(
                         cx.listener(|v, _, _, cx| {
@@ -849,18 +833,16 @@ impl Desktop {
                             .when(!summary.is_empty(), |d| d.child(caption(summary, cx))),
                     )
                     .when(status == "running", |r| {
-                        r.child(
-                            control(("act-cancel", i), "Cancel", false, cx).on_click(cx.listener(
-                                move |v, _, _, cx| {
-                                    v.zot_mutate(
-                                        Method::POST,
-                                        format!("/api/v1/automations/activity/{act_id}/cancel"),
-                                        json!({}),
-                                        cx,
-                                    );
-                                },
-                            )),
-                        )
+                        r.child(control(("act-cancel", i), "Cancel", false, cx).on_click(
+                            cx.listener(move |v, _, _, cx| {
+                                v.zot_mutate(
+                                    Method::POST,
+                                    format!("/api/v1/automations/activity/{act_id}/cancel"),
+                                    json!({}),
+                                    cx,
+                                );
+                            }),
+                        ))
                     }),
             );
         }
@@ -896,20 +878,10 @@ impl Desktop {
                                 .child(
                                     control("zot-save-settings", "Save Settings", true, cx)
                                         .on_click(cx.listener(move |v, _, _, cx| {
-                                            let name = v
-                                                .zots
-                                                .edit_name
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .to_owned();
-                                            let role = v
-                                                .zots
-                                                .edit_role
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .to_owned();
+                                            let name =
+                                                v.zots.edit_name.read(cx).value().trim().to_owned();
+                                            let role =
+                                                v.zots.edit_role.read(cx).value().trim().to_owned();
                                             let instructions = v
                                                 .zots
                                                 .edit_instructions
@@ -936,44 +908,44 @@ impl Desktop {
                                         false,
                                         cx,
                                     )
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        let op = if paused { "resume" } else { "pause" };
-                                        v.zot_mutate(
-                                            Method::POST,
-                                            format!("/api/v1/automations/agents/{toggle_id}/{op}"),
-                                            json!({}),
-                                            cx,
-                                        );
-                                    })),
-                                )
-                                .child(
-                                    control("zot-clear-chat", "Clear Chat", false, cx).on_click(
-                                        cx.listener(move |v, _, _, cx| {
-                                            v.zot_mutate(
-                                                Method::DELETE,
-                                                format!(
-                                                    "/api/v1/automations/agents/{clear_id}/messages"
-                                                ),
-                                                Value::Null,
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    control("zot-retire", "Retire Zot", false, cx).on_click(
-                                        cx.listener(move |v, _, _, cx| {
+                                    .on_click(cx.listener(
+                                        move |v, _, _, cx| {
+                                            let op = if paused { "resume" } else { "pause" };
                                             v.zot_mutate(
                                                 Method::POST,
                                                 format!(
-                                                    "/api/v1/automations/agents/{retire_id}/retire"
+                                                    "/api/v1/automations/agents/{toggle_id}/{op}"
                                                 ),
                                                 json!({}),
                                                 cx,
                                             );
-                                        }),
-                                    ),
-                                ),
+                                        },
+                                    )),
+                                )
+                                .child(control("zot-clear-chat", "Clear Chat", false, cx).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.zot_mutate(
+                                            Method::DELETE,
+                                            format!(
+                                                "/api/v1/automations/agents/{clear_id}/messages"
+                                            ),
+                                            Value::Null,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .child(control("zot-retire", "Retire Zot", false, cx).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.zot_mutate(
+                                            Method::POST,
+                                            format!(
+                                                "/api/v1/automations/agents/{retire_id}/retire"
+                                            ),
+                                            json!({}),
+                                            cx,
+                                        );
+                                    }),
+                                )),
                         ),
                 )
                 .child(

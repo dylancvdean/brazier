@@ -219,21 +219,19 @@ impl Desktop {
             let field_widget: Div = if matches!(ty, Flag) {
                 let current = input.read(cx).value().trim().to_owned();
                 let mut btns = row().gap_2();
-                for (oi, (opt_label, opt_val)) in [
-                    ("Inherit", ""),
-                    ("On", "true"),
-                    ("Off", "false"),
-                ]
-                .into_iter()
-                .enumerate()
+                for (oi, (opt_label, opt_val)) in
+                    [("Inherit", ""), ("On", "true"), ("Off", "false")]
+                        .into_iter()
+                        .enumerate()
                 {
                     let target = input.clone();
                     btns = btns.child(
-                        control(("flag", fi * 3 + oi), opt_label, current == opt_val, cx)
-                            .on_click(cx.listener(move |_, _, window, cx| {
+                        control(("flag", fi * 3 + oi), opt_label, current == opt_val, cx).on_click(
+                            cx.listener(move |_, _, window, cx| {
                                 target.update(cx, |s, cx| s.set_value(opt_val, window, cx));
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     );
                 }
                 btns

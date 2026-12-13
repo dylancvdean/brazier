@@ -84,7 +84,7 @@ impl Desktop {
             let adapters = checked(client.request(Method::GET, "/api/v1/adapters"))
                 .await
                 .ok();
-            let list = match adapters {
+            match adapters {
                 Some(r) => r
                     .json::<Value>()
                     .await
@@ -92,8 +92,7 @@ impl Desktop {
                     .and_then(|v| v["data"].as_array().cloned())
                     .unwrap_or_default(),
                 None => Vec::new(),
-            };
-            list
+            }
         });
         cx.spawn(async move |this, cx| {
             if let Ok(list) = handle.await {
@@ -371,10 +370,7 @@ impl Desktop {
                 v.manage.loading = false;
                 match res {
                     Ok(data) => {
-                        let count = data["updates"]
-                            .as_array()
-                            .map(|a| a.len())
-                            .unwrap_or(0);
+                        let count = data["updates"].as_array().map(|a| a.len()).unwrap_or(0);
                         v.manage.runtime_updates = Some(if count == 0 {
                             "All managed runtimes are up to date.".into()
                         } else {
@@ -418,12 +414,7 @@ impl Desktop {
         .detach();
     }
 
-    pub fn remove_knowledge_source(
-        &mut self,
-        kind: String,
-        id: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn remove_knowledge_source(&mut self, kind: String, id: String, cx: &mut Context<Self>) {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
@@ -507,19 +498,30 @@ impl Desktop {
     }
 
     pub fn hf_token_card(&self, cx: &Context<Self>) -> Div {
-        let has_input = !self.manage.hf_token_input.read(cx).value().trim().is_empty();
+        let has_input = !self
+            .manage
+            .hf_token_input
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty();
         let src = self.manage.hf_token_source.as_str();
         section_card(cx)
             .child(heading("Hugging Face Token"))
             .child(
                 row()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.manage.hf_token_input).small()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.manage.hf_token_input).small()),
+                    )
                     .child(
                         control("save-hf-token", "Save token", true, cx)
                             .disabled(!has_input || self.manage.loading)
                             .on_click(cx.listener(|v, _, window, cx| {
-                                let token = v.manage.hf_token_input.read(cx).value().trim().to_owned();
+                                let token =
+                                    v.manage.hf_token_input.read(cx).value().trim().to_owned();
                                 if token.is_empty() {
                                     return;
                                 }
@@ -539,7 +541,8 @@ impl Desktop {
                                     anyhow::Ok(())
                                 });
                                 cx.spawn(async move |this, cx| {
-                                    let res = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+                                    let res =
+                                        handle.await.map_err(anyhow::Error::from).and_then(|r| r);
                                     let _ = this.update(cx, |v, cx| {
                                         match res {
                                             Ok(()) => {
@@ -555,33 +558,30 @@ impl Desktop {
                             })),
                     )
                     .when(src == "stored", |r| {
-                        r.child(
-                            control("clear-hf-token", "Clear", false, cx).on_click(cx.listener(
-                                |v, _, _, cx| {
-                                    let Some(client) = v.queue_client.as_ref().map(|q| q.api())
-                                    else {
-                                        return;
-                                    };
-                                    let handle = v.runtime.spawn(async move {
-                                        checked(
-                                            client.request(Method::DELETE, "/api/v1/huggingface/token"),
-                                        )
-                                        .await?;
-                                        anyhow::Ok(())
-                                    });
-                                    cx.spawn(async move |this, cx| {
-                                        if let Ok(Ok(())) = handle.await {
-                                            let _ = this.update(cx, |v, cx| {
-                                                v.manage.hf_token_source = "none".into();
-                                                v.notice = "Hugging Face token cleared.".into();
-                                                cx.notify();
-                                            });
-                                        }
-                                    })
-                                    .detach();
-                                },
-                            )),
-                        )
+                        r.child(control("clear-hf-token", "Clear", false, cx).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                let Some(client) = v.queue_client.as_ref().map(|q| q.api()) else {
+                                    return;
+                                };
+                                let handle = v.runtime.spawn(async move {
+                                    checked(
+                                        client.request(Method::DELETE, "/api/v1/huggingface/token"),
+                                    )
+                                    .await?;
+                                    anyhow::Ok(())
+                                });
+                                cx.spawn(async move |this, cx| {
+                                    if let Ok(Ok(())) = handle.await {
+                                        let _ = this.update(cx, |v, cx| {
+                                            v.manage.hf_token_source = "none".into();
+                                            v.notice = "Hugging Face token cleared.".into();
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
+                            }),
+                        ))
                     }),
             )
             .child(caption(
@@ -598,7 +598,11 @@ impl Desktop {
         let mut card_div = section_card(cx).child(
             row()
                 .justify_between()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Adapters (LoRA / ControlNet)"))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Adapters (LoRA / ControlNet)"),
+                )
                 .child(
                     control("add-adapter", "Register local file…", false, cx)
                         .on_click(cx.listener(|v, _, _, cx| v.register_adapter_file(cx))),
@@ -611,25 +615,24 @@ impl Desktop {
             let id = text(&a["id"]);
             let name = text(&a["name"]);
             let kind = text(&a["kind"]);
-            card_div = card_div.child(
-                row()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .justify_between()
-                    .child(
-                        column()
-                            .child(if name.is_empty() { id.clone() } else { name })
-                            .child(caption(kind, cx)),
-                    )
-                    .child(
-                        control(("del-adapter", i), "Forget", false, cx).on_click(cx.listener(
-                            move |v, _, _, cx| {
+            card_div =
+                card_div.child(
+                    row()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .justify_between()
+                        .child(
+                            column()
+                                .child(if name.is_empty() { id.clone() } else { name })
+                                .child(caption(kind, cx)),
+                        )
+                        .child(control(("del-adapter", i), "Forget", false, cx).on_click(
+                            cx.listener(move |v, _, _, cx| {
                                 v.delete_adapter(id.clone(), cx);
-                            },
+                            }),
                         )),
-                    ),
-            );
+                );
         }
         card_div
     }
@@ -682,39 +685,21 @@ impl Desktop {
                         .child(
                             row()
                                 .gap_1()
-                                .child(
-                                    control(("pf-pause", i), "Pause", false, cx).on_click(
-                                        cx.listener(move |v, _, _, cx| {
-                                            v.pirateface_torrent_action(
-                                                h_pause.clone(),
-                                                "pause",
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    control(("pf-resume", i), "Resume", false, cx).on_click(
-                                        cx.listener(move |v, _, _, cx| {
-                                            v.pirateface_torrent_action(
-                                                h_resume.clone(),
-                                                "resume",
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    control(("pf-rm", i), "Remove", false, cx).on_click(
-                                        cx.listener(move |v, _, _, cx| {
-                                            v.pirateface_torrent_action(
-                                                h_remove.clone(),
-                                                "remove",
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                                ),
+                                .child(control(("pf-pause", i), "Pause", false, cx).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.pirateface_torrent_action(h_pause.clone(), "pause", cx);
+                                    }),
+                                ))
+                                .child(control(("pf-resume", i), "Resume", false, cx).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.pirateface_torrent_action(h_resume.clone(), "resume", cx);
+                                    }),
+                                ))
+                                .child(control(("pf-rm", i), "Remove", false, cx).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.pirateface_torrent_action(h_remove.clone(), "remove", cx);
+                                    }),
+                                )),
                         ),
                 );
             }
@@ -730,10 +715,8 @@ impl Desktop {
             })
             .take(30)
             .collect();
-        let mut cat_card = section_card(cx).child(heading(format!(
-            "Catalogue ({} shown)",
-            filtered.len()
-        )));
+        let mut cat_card =
+            section_card(cx).child(heading(format!("Catalogue ({} shown)", filtered.len())));
         if filtered.is_empty() {
             cat_card = cat_card.child(caption(
                 "No Pirate Face index loaded yet. Click Update Index to fetch the P2P catalogue.",
@@ -793,34 +776,31 @@ impl Desktop {
                             .when(!summary.is_empty(), |d| d.child(caption(summary, cx))),
                     )
                     .when(installed, |row_div| {
-                        row_div.child(
-                            control(("rm-ext", i), "Remove", false, cx).on_click(cx.listener(
-                                move |v, _, _, cx| {
-                                    let Some(client) = v.queue_client.as_ref().map(|q| q.api())
-                                    else {
-                                        return;
-                                    };
-                                    let eid = remove_id.clone();
-                                    let handle = v.runtime.spawn(async move {
-                                        checked(client.request(
-                                            Method::DELETE,
-                                            &format!("/api/v1/engines/{eid}"),
-                                        ))
-                                        .await?;
-                                        anyhow::Ok(())
-                                    });
-                                    cx.spawn(async move |this, cx| {
-                                        if let Ok(Ok(())) = handle.await {
-                                            let _ = this.update(cx, |v, cx| {
-                                                v.load_extension_recipes(cx);
-                                                cx.notify();
-                                            });
-                                        }
-                                    })
-                                    .detach();
-                                },
-                            )),
-                        )
+                        row_div.child(control(("rm-ext", i), "Remove", false, cx).on_click(
+                            cx.listener(move |v, _, _, cx| {
+                                let Some(client) = v.queue_client.as_ref().map(|q| q.api()) else {
+                                    return;
+                                };
+                                let eid = remove_id.clone();
+                                let handle = v.runtime.spawn(async move {
+                                    checked(client.request(
+                                        Method::DELETE,
+                                        &format!("/api/v1/engines/{eid}"),
+                                    ))
+                                    .await?;
+                                    anyhow::Ok(())
+                                });
+                                cx.spawn(async move |this, cx| {
+                                    if let Ok(Ok(())) = handle.await {
+                                        let _ = this.update(cx, |v, cx| {
+                                            v.load_extension_recipes(cx);
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
+                            }),
+                        ))
                     }),
             );
         }

@@ -913,18 +913,19 @@ impl Desktop {
                             ),
                     );
                 } else {
-                    let mut card_div = card(cx, 10.)
-                        .p_3()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(heading_role(if role == "user" {
-                            "You".into()
-                        } else if role == "assistant" {
-                            "Agent".into()
-                        } else {
-                            role
-                        }));
+                    let mut card_div =
+                        card(cx, 10.)
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(heading_role(if role == "user" {
+                                "You".into()
+                            } else if role == "assistant" {
+                                "Agent".into()
+                            } else {
+                                role
+                            }));
                     if let Some(calls) = msg["payload"]["tool_calls"].as_array() {
                         for call in calls {
                             let name = text(&call["function"]["name"]);
@@ -1064,13 +1065,14 @@ impl Desktop {
                             })
                             .unwrap_or_default();
                         let diff_text = text(&tree["diff"]);
-                        let mut tree_card = section_card(cx).child(
-                            div().font_weight(FontWeight::SEMIBOLD).child(if branch_name.is_empty() {
-                                "Worktree status".into()
-                            } else {
-                                format!("Worktree · {branch_name}")
-                            }),
-                        );
+                        let mut tree_card =
+                            section_card(cx).child(div().font_weight(FontWeight::SEMIBOLD).child(
+                                if branch_name.is_empty() {
+                                    "Worktree status".into()
+                                } else {
+                                    format!("Worktree · {branch_name}")
+                                },
+                            ));
                         if changed.is_empty() {
                             tree_card = tree_card.child(caption("No changed files detected.", cx));
                         } else {
@@ -1397,19 +1399,17 @@ impl Desktop {
                 }),
             ));
         }
-        presets = presets.child(
-            control("rand-seed", "Random seed", false, cx).on_click(cx.listener(
-                |v, _, window, cx| {
-                    let seed = (uuid::Uuid::new_v4().as_u128() % 2_147_483_647) as u64;
-                    for (name, input) in &v.fields.media_params {
-                        if *name == "seed" {
-                            input.update(cx, |s, cx| s.set_value(seed.to_string(), window, cx));
-                        }
+        presets = presets.child(control("rand-seed", "Random seed", false, cx).on_click(
+            cx.listener(|v, _, window, cx| {
+                let seed = (uuid::Uuid::new_v4().as_u128() % 2_147_483_647) as u64;
+                for (name, input) in &v.fields.media_params {
+                    if *name == "seed" {
+                        input.update(cx, |s, cx| s.set_value(seed.to_string(), window, cx));
                     }
-                    cx.notify();
-                },
-            )),
-        );
+                }
+                cx.notify();
+            }),
+        ));
         form = form.child(presets);
         let mut line = row().gap_2();
         let mut count = 0;
@@ -2228,8 +2228,13 @@ impl Desktop {
         }
         body = body.child(choices);
         body = body.child(heading("Offline sources")).child(
-            control("import-knowledge-dir", "Import local document folder…", false, cx)
-                .on_click(cx.listener(|v, _, _, cx| v.import_knowledge_folder(cx))),
+            control(
+                "import-knowledge-dir",
+                "Import local document folder…",
+                false,
+                cx,
+            )
+            .on_click(cx.listener(|v, _, _, cx| v.import_knowledge_folder(cx))),
         );
         for (i, s) in entries(&data["sources"]).iter().enumerate() {
             let sid = text(&s["id"]);
@@ -2413,7 +2418,9 @@ impl Desktop {
         body
     }
     pub fn settings_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
-        body = body.child(self.residency_card(cx)).child(heading("Sampling preset"));
+        body = body
+            .child(self.residency_card(cx))
+            .child(heading("Sampling preset"));
         let mut presets = row().gap_2().flex_wrap();
         for (id, label, temp) in [
             ("preset-coding", "Coding · 0.15", Some(0.15f32)),
