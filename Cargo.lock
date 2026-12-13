@@ -1161,6 +1161,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "brazier-protocol",
+ "brazier-runtime",
  "cpal",
  "futures",
  "gpui-kit",

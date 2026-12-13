@@ -150,7 +150,10 @@ async fn play(
     let mut file = tokio::fs::File::from_std(file);
     download(api, hash, &mut file).await?;
     drop(file);
-    let mut player = tokio::process::Command::new("ffplay");
+    let ffplay = std::path::PathBuf::from("ffplay");
+    #[cfg(target_os = "macos")]
+    let ffplay = brazier_runtime::toolchain_hints::resolve_command("ffplay").unwrap_or(ffplay);
+    let mut player = tokio::process::Command::new(ffplay);
     player
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
