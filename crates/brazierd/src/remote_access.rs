@@ -107,12 +107,20 @@ struct Open {
 }
 
 #[derive(Default)]
-pub(crate) struct SharedApi(std::sync::Mutex<Option<tls::Connections>>);
+pub(crate) struct SharedApi(std::sync::Mutex<Option<(Access, tls::Connections)>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Network,
+    Loopback,
+}
 
 impl SharedApi {
-    pub(crate) fn authorize(&self, connection: &tls::Connection) -> bool {
+    pub(crate) fn authorize(&self, connection: &tls::Connection, direct_loopback: bool) -> bool {
         let state = self.0.lock().unwrap();
-        if let Some(connections) = state.as_ref() {
+        if let Some((access, connections)) = state.as_ref()
+            && (*access == Access::Network || direct_loopback)
+        {
             connections.insert(connection);
             true
         } else {
@@ -120,13 +128,15 @@ impl SharedApi {
         }
     }
 
-    fn set_enabled(&self, enabled: bool) {
+    fn set_access(&self, access: Option<Access>) {
         let mut state = self.0.lock().unwrap();
-        if enabled {
-            state.get_or_insert_with(Default::default);
-        } else if let Some(connections) = state.take() {
+        if state.as_ref().map(|(access, _)| *access) == access {
+            return;
+        }
+        if let Some((_, connections)) = state.take() {
             connections.close();
         }
+        *state = access.map(|access| (access, tls::Connections::default()));
     }
 }
 
@@ -356,18 +366,19 @@ impl RemoteAccess {
                 self.disable().await?;
             }
             self.enable(Some(settings.port)).await?;
-            self.shared_api.set_enabled(true);
+            self.shared_api.set_access(Some(Access::Network));
             self.allow_remote_plaintext
                 .set(settings.allow_insecure_remote);
             self.set_loopback(db, None).await?;
         } else {
-            self.shared_api.set_enabled(false);
+            let shared_loopback = settings.enabled && paired && status.port == Some(settings.port);
+            self.shared_api
+                .set_access(shared_loopback.then_some(Access::Loopback));
             self.allow_remote_plaintext.set(false);
             if !paired && status.enabled {
                 self.disable().await?;
             }
-            let port = (settings.enabled && (!paired || status.port != Some(settings.port)))
-                .then_some(settings.port);
+            let port = (settings.enabled && !shared_loopback).then_some(settings.port);
             self.set_loopback_auth(db, port, settings.require_api_key)
                 .await?;
         }
@@ -495,7 +506,7 @@ impl RemoteAccess {
             )?;
         }
         if self.primary.is_none() {
-            self.shared_api.set_enabled(false);
+            self.shared_api.set_access(None);
             let mut active = self.open.lock().await;
             if let Some(open) = active.take() {
                 open.accept_task.abort();

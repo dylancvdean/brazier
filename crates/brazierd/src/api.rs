@@ -1094,7 +1094,10 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
             && let Some(shared) = request
                 .extensions()
                 .get::<Arc<crate::remote_access::SharedApi>>()
-            && !shared.authorize(connection)
+            && !shared.authorize(
+                connection,
+                is_direct_loopback(&ClientAddr(Some(connection.addr)), request.headers()),
+            )
         {
             return StatusCode::NOT_FOUND.into_response();
         }
@@ -15739,6 +15742,32 @@ mod tests {
             connect(&app_key.api_key).await.unwrap().status(),
             StatusCode::NOT_FOUND
         );
+        settings.enabled = true;
+        settings.localhost_only = true;
+        controller
+            .configure_server(&state.db, settings)
+            .await
+            .unwrap();
+        assert_eq!(
+            connect(&app_key.api_key).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth(&app_key.api_key)
+                .header("X-Forwarded-For", "192.0.2.1")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        settings.enabled = false;
+        controller
+            .configure_server(&state.db, settings)
+            .await
+            .unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(30), device_stream.chunk())
                 .await
