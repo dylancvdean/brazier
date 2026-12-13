@@ -234,12 +234,14 @@ impl PlaintextPolicy {
 pub struct DaemonListener {
     local_addr: SocketAddr,
     accepted: mpsc::Receiver<(DaemonStream, SocketAddr)>,
-    accept_task: tokio::task::JoinHandle<()>,
+    accept_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for DaemonListener {
     fn drop(&mut self) {
-        self.accept_task.abort();
+        if let Some(task) = &self.accept_task {
+            task.abort();
+        }
     }
 }
 
@@ -314,8 +316,14 @@ impl DaemonListener {
         Ok(Self {
             local_addr,
             accepted,
-            accept_task,
+            accept_task: Some(accept_task),
         })
+    }
+
+    pub(crate) fn take_accept_task(&mut self) -> tokio::task::JoinHandle<()> {
+        self.accept_task
+            .take()
+            .expect("listener has an accept task")
     }
 }
 

@@ -101,6 +101,7 @@ struct Open {
     port: u16,
     sha256: String,
     task: JoinHandle<()>,
+    accept_task: JoinHandle<()>,
 }
 
 const LOOPBACK_PORT: &str = "desktop_loopback_port";
@@ -403,11 +404,12 @@ impl RemoteAccess {
                 .await
                 .with_context(|| format!("port {port} is unavailable for other devices"))?;
                 let certificate = tls::load_or_create(&self.data_dir)?;
-                let listener = tls::DaemonListener::with_plaintext_policy(
+                let mut listener = tls::DaemonListener::with_plaintext_policy(
                     listener,
                     Some(certificate.acceptor),
                     self.allow_remote_plaintext.clone(),
                 )?;
+                let accept_task = listener.take_accept_task();
                 self.network_listening.store(true, Ordering::SeqCst);
                 let router = self.router.clone();
                 let task = tokio::spawn(async move {
@@ -424,8 +426,10 @@ impl RemoteAccess {
                     port,
                     sha256: certificate.sha256.clone(),
                     task,
+                    accept_task,
                 }) {
                     previous.task.abort();
+                    previous.accept_task.abort();
                 }
                 tracing::info!(port, sha256 = %certificate.sha256, "serving HTTPS to other devices for pairing");
             }
@@ -456,7 +460,9 @@ impl RemoteAccess {
         if self.primary.is_none() {
             let mut active = self.open.lock().await;
             if let Some(open) = active.take() {
+                open.accept_task.abort();
                 open.task.abort();
+                let _ = open.accept_task.await;
                 let _ = open.task.await;
             }
             self.network_listening.store(false, Ordering::SeqCst);
@@ -588,6 +594,10 @@ mod tests {
             "devices keep the port they paired on"
         );
         let closed = controller.disable().await.unwrap();
+        let local = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        assert_eq!(local.local_addr().unwrap().port(), port);
         assert!(!closed.enabled && !closed.listening);
         assert_eq!(closed.tls_certificate_sha256, None);
         assert!(!load(dir.path()).enabled);
