@@ -36,6 +36,12 @@ start and every paired device is revoked and must pair again:
 brazierd --service --host 0.0.0.0
 ```
 
+Changing networks does not replace the pairing certificate, even if its IP
+address no longer matches this LAN. If you have permanently moved the host,
+use **Re-pair** on this computer in **Connections → Invite Devices** or
+**Manage → Pairing** to replace it explicitly. This revokes paired devices and
+cancels pending invitations. Create a fresh invitation for each device.
+
 Desktop opens its own daemon to the network the first time you create an invite:
 it restarts the daemon on `0.0.0.0` at the configured server port with API keys
 required, even if the server settings say localhost only. It stays reachable while

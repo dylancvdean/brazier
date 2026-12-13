@@ -70,6 +70,11 @@ pub(crate) async fn execute(
             api.access(on).await?;
             Page::Devices
         }
+        RepairDevices => {
+            checked(api.local_control_request(Method::POST, "/api/v1/daemon/re-pair")?).await?;
+            *notice = "Pairing certificate replaced. Create a new invitation for each device.".into();
+            Page::Devices
+        }
         Invite(form) => {
             let invite = match crate::pairing::invite(api, form).await {
                 Ok(invite) => invite,

@@ -96,6 +96,7 @@ pub struct Status {
     pub tls_local_addresses: Vec<std::net::IpAddr>,
     /// The launching app opened the network listener itself; change it there.
     pub managed_by_launcher: bool,
+    pub can_repair: bool,
 }
 
 struct Open {
@@ -395,6 +396,7 @@ impl RemoteAccess {
                 tls_certificate_sha256: Some(sha256.clone()),
                 tls_local_addresses: tls::certified_local_addresses(&self.data_dir, sha256),
                 managed_by_launcher: true,
+                can_repair: false,
             };
         }
         let open = self.open.lock().await;
@@ -407,6 +409,7 @@ impl RemoteAccess {
                 tls::certified_local_addresses(&self.data_dir, &open.sha256)
             }),
             managed_by_launcher: false,
+            can_repair: tls::repair_available(&self.data_dir),
         }
     }
 
@@ -523,6 +526,14 @@ impl RemoteAccess {
         Ok(self.status().await)
     }
 
+    pub(crate) async fn enable_from_connections(
+        &self,
+        port: Option<u16>,
+    ) -> anyhow::Result<Status> {
+        let _guard = self.configuring.lock().await;
+        self.enable(port).await
+    }
+
     pub async fn disable_from_connections(&self, db: &Database) -> anyhow::Result<Status> {
         let _guard = self.configuring.lock().await;
         db.cancel_pending_pairings().await?;
@@ -531,6 +542,32 @@ impl RemoteAccess {
             return Ok(self.status().await);
         }
         self.disable().await
+    }
+
+    pub(crate) async fn repair(
+        &self,
+        db: &Database,
+        requests: &crate::active_requests::ClientRequests,
+    ) -> anyhow::Result<()> {
+        let _guard = self.configuring.lock().await;
+        anyhow::ensure!(
+            self.primary.is_none(),
+            "This listener is managed by the app that started the daemon."
+        );
+        anyhow::ensure!(
+            tls::repair_available(&self.data_dir),
+            "There is no existing pairing certificate."
+        );
+        let settings = self.server_settings(db).await?;
+        self.disable().await?;
+        for id in db.reset_pairing().await? {
+            requests.cancel(&id);
+        }
+        tls::rotate(&self.data_dir)?;
+        if settings.enabled {
+            self.apply_server(db, settings).await?;
+        }
+        Ok(())
     }
 
     /// Reopen the saved listener at launch, or forget it once nothing needs it.
@@ -661,5 +698,52 @@ mod tests {
         let status = controller.disable().await.unwrap();
         assert!(status.listening && status.managed_by_launcher);
         assert_eq!(status.port, Some(7614));
+    }
+
+    #[tokio::test]
+    async fn repair_replaces_the_pinned_identity_and_revokes_pairing_but_not_app_keys() {
+        use crate::client_auth::ClientScope;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).await.unwrap();
+        let invite = db
+            .create_pairing_request("Tablet", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let device = db
+            .claim_pairing_request(&invite.request.id, &invite.code)
+            .await
+            .unwrap();
+        let pending = db
+            .create_pairing_request("Phone", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let app = db.create_app_key("App").await.unwrap();
+        let before = tls::load_or_create(dir.path()).unwrap().sha256;
+        let controller = RemoteAccess::new(dir.path().to_owned(), axum::Router::new(), None, None);
+        assert!(controller.status().await.can_repair);
+        let requests = crate::active_requests::ClientRequests::default();
+        let mut permit = requests.register(&device.client.id);
+        controller.repair(&db, &requests).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), permit.cancelled())
+            .await
+            .unwrap();
+        assert_ne!(before, tls::load_or_create(dir.path()).unwrap().sha256);
+        assert!(
+            db.authenticate_api_client(&device.api_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.authenticate_api_client(&app.api_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.claim_pairing_request(&pending.request.id, &pending.code)
+                .await
+                .is_err()
+        );
     }
 }

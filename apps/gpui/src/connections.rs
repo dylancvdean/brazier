@@ -40,6 +40,7 @@ pub struct Connections {
     pub invite: Option<(Value, Arc<Image>)>,
     pub copied: bool,
     pub confirm: Option<String>,
+    confirm_repair: bool,
     pub error: Option<String>,
 }
 
@@ -96,6 +97,7 @@ impl Connections {
             invite: None,
             copied: false,
             confirm: None,
+            confirm_repair: false,
             error: None,
         }
     }
@@ -113,6 +115,7 @@ impl Connections {
     }
 
     pub fn update_devices(&mut self, data: Value) {
+        self.confirm_repair = false;
         if let Some((invite, _)) = &self.invite
             && !items(&data["invites"])
                 .any(|p| p["id"] == invite["pairingId"] && remaining(p).is_some())
@@ -716,6 +719,29 @@ impl Desktop {
             body = body.child(caption("No pending invitations", cx));
         }
         body = body.child(self.device_list(data, Page::Devices, cx));
+        if local && data["access"]["can_repair"] == true {
+            body = if c.confirm_repair {
+                body.child(notice(
+                    "Replace this host’s pairing certificate? Every paired device will be disconnected and must re-pair. Pending invitations will be cancelled.",
+                    cx,
+                ))
+                .child(row().gap_2().child(
+                    control("cancel-repair", "Cancel", false, cx).on_click(cx.listener(|v, _, _, cx| {
+                        v.connections.confirm_repair = false;
+                        cx.notify();
+                    })),
+                ).child(task("confirm-repair", "Re-pair", Command::RepairDevices, cx).disabled(self.busy)))
+            } else {
+                body.child(
+                    control("re-pair", "Re-pair…", false, cx)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.connections.confirm_repair = true;
+                            cx.notify();
+                        })),
+                )
+            };
+        }
         if local && listening {
             body = body.child(
                 row()

@@ -29,12 +29,12 @@ use tokio::{
     sync::{Semaphore, mpsc, watch},
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
-use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 const CERTIFICATE_FILE: &str = "daemon-certificate-v3.der";
 const PREVIOUS_CERTIFICATE_FILE: &str = "daemon-certificate-v2.der";
 const KEY_FILE: &str = "daemon-key-v3.der";
 const PREVIOUS_KEY_FILE: &str = "daemon-key-v2.der";
+const ROTATED_IDENTITY_FILE: &str = "daemon-identity-v4.json";
 /// The certificate served while the key exchange was elliptic-curve only.
 const CLASSICAL_FILES: [&str; 2] = ["daemon-certificate.der", "daemon-key.der"];
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,24 +49,23 @@ pub struct DaemonCertificate {
 /// Load the data directory's certificate, creating it on first use.
 pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
     let directory = data_dir.join("tls");
-    std::fs::create_dir_all(&directory)
-        .with_context(|| format!("create {}", directory.display()))?;
-    let certificate_path = directory.join(CERTIFICATE_FILE);
-    let key_path = directory.join(KEY_FILE);
-    let (certificate, key) = match read_identity(&directory) {
-        Ok(identity) => identity,
-        _ => {
-            let _ = std::fs::remove_file(&certificate_path);
-            let _ = std::fs::remove_file(&key_path);
-            let (certificate, key) = generate(advertised_address(
-                active_interfaces().map(|interface| (interface.ip(), interface.name)),
-            ))?;
-            crate::service::write_new_private(&key_path, &key)?;
-            std::fs::write(&certificate_path, &certificate)
-                .with_context(|| format!("write {}", certificate_path.display()))?;
-            (certificate, key)
-        }
+    let (certificate, key) = if repair_available(data_dir) {
+        read_identity(&directory)
+            .context("read daemon TLS identity; use Re-pair in Connections to replace it")?
+    } else {
+        std::fs::create_dir_all(&directory)?;
+        let (certificate, key) = generate(advertised_address(
+            active_interfaces().map(|interface| (interface.ip(), interface.name)),
+        ))?;
+        crate::service::write_new_private(&directory.join(KEY_FILE), &key)?;
+        std::fs::write(directory.join(CERTIFICATE_FILE), &certificate)?;
+        (certificate, key)
     };
+    build_identity(certificate, key)
+        .context("invalid daemon TLS identity; use Re-pair in Connections to replace it")
+}
+
+fn build_identity(certificate: Vec<u8>, key: Vec<u8>) -> anyhow::Result<DaemonCertificate> {
     let sha256 = hex::encode(Sha256::digest(&certificate));
     let provider = Arc::new(rustls::crypto::CryptoProvider {
         kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
@@ -88,34 +87,48 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
 }
 
 fn read_identity(directory: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    match std::fs::read(directory.join(ROTATED_IDENTITY_FILE)) {
+        Ok(bytes) => return Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     match std::fs::read(directory.join(CERTIFICATE_FILE)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let der = std::fs::read(directory.join(PREVIOUS_CERTIFICATE_FILE))?;
-            if legacy_certificate_has_ip(&der) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "obsolete IP SAN policy",
-                ));
-            }
-            Ok((der, std::fs::read(directory.join(PREVIOUS_KEY_FILE))?))
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound && !directory.join(KEY_FILE).exists() =>
+        {
+            Ok((
+                std::fs::read(directory.join(PREVIOUS_CERTIFICATE_FILE))?,
+                std::fs::read(directory.join(PREVIOUS_KEY_FILE))?,
+            ))
         }
         Ok(der) => Ok((der, std::fs::read(directory.join(KEY_FILE))?)),
         Err(error) => Err(error),
     }
 }
 
-fn legacy_certificate_has_ip(der: &[u8]) -> bool {
-    parse_x509_certificate(der)
-        .ok()
-        .and_then(|(_, cert)| {
-            cert.subject_alternative_name().ok().flatten().map(|san| {
-                san.value
-                    .general_names
-                    .iter()
-                    .any(|name| matches!(name, GeneralName::IPAddress(_)))
-            })
-        })
-        .unwrap_or(true)
+pub(crate) fn repair_available(data_dir: &Path) -> bool {
+    [
+        ROTATED_IDENTITY_FILE,
+        CERTIFICATE_FILE,
+        KEY_FILE,
+        PREVIOUS_CERTIFICATE_FILE,
+        PREVIOUS_KEY_FILE,
+    ]
+    .iter()
+    .any(|name| data_dir.join("tls").join(name).symlink_metadata().is_ok())
+}
+
+pub(crate) fn rotate(data_dir: &Path) -> anyhow::Result<()> {
+    let directory = data_dir.join("tls");
+    std::fs::create_dir_all(&directory)?;
+    let identity = generate(advertised_address(
+        active_interfaces().map(|interface| (interface.ip(), interface.name)),
+    ))?;
+    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    serde_json::to_writer(file.as_file_mut(), &identity)?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join(ROTATED_IDENTITY_FILE))?;
+    Ok(())
 }
 
 /// Whether the certificate from before the hybrid key exchange is still on
@@ -161,10 +174,7 @@ fn advertised_address(mut interfaces: impl Iterator<Item = (IpAddr, String)>) ->
 }
 
 pub(crate) fn certified_local_addresses(data_dir: &Path, fingerprint: &str) -> Vec<IpAddr> {
-    let tls = data_dir.join("tls");
-    let Ok(der) = std::fs::read(tls.join(CERTIFICATE_FILE))
-        .or_else(|_| std::fs::read(tls.join(PREVIOUS_CERTIFICATE_FILE)))
-    else {
+    let Ok((der, _)) = read_identity(&data_dir.join("tls")) else {
         return Vec::new();
     };
     if hex::encode(Sha256::digest(&der)) != fingerprint {
@@ -641,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn only_dns_only_legacy_certificates_keep_their_fingerprint() {
+    fn both_legacy_san_policies_keep_their_fingerprint() {
         for ip in [None, Some(Ipv4Addr::new(192, 168, 1, 5))] {
             let directory = tempfile::tempdir().unwrap();
             let tls = directory.path().join("tls");
@@ -651,7 +661,7 @@ mod tests {
             std::fs::write(tls.join(PREVIOUS_CERTIFICATE_FILE), der).unwrap();
             std::fs::write(tls.join(PREVIOUS_KEY_FILE), key).unwrap();
             let certificate = load_or_create(directory.path()).unwrap();
-            assert_eq!(certificate.sha256 == original, ip.is_none());
+            assert_eq!(certificate.sha256, original);
         }
     }
 
@@ -675,12 +685,18 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_certificate_is_replaced() {
+    fn an_incomplete_identity_is_replaced_only_on_explicit_rotation() {
         let directory = tempfile::tempdir().unwrap();
         let first = load_or_create(directory.path()).unwrap();
         std::fs::remove_file(directory.path().join("tls").join(KEY_FILE)).unwrap();
+        assert!(load_or_create(directory.path()).is_err());
+        rotate(directory.path()).unwrap();
         let second = load_or_create(directory.path()).unwrap();
         assert_ne!(first.sha256, second.sha256);
+        assert_eq!(
+            second.sha256,
+            load_or_create(directory.path()).unwrap().sha256
+        );
     }
 
     #[test]
