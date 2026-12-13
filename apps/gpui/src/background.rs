@@ -47,12 +47,14 @@ pub fn instance(
 }
 
 fn icon() -> anyhow::Result<Vec<u8>> {
-    Ok(
-        image::load_from_memory(include_bytes!("../../desktop/build/icon.png"))?
-            .thumbnail(44, 44)
-            .into_rgba8()
-            .into_raw(),
-    )
+    #[cfg(target_os = "macos")]
+    let artwork = include_bytes!("../assets/menu-bar.png");
+    #[cfg(not(target_os = "macos"))]
+    let artwork = include_bytes!("../../desktop/build/icon.png");
+    Ok(image::load_from_memory(artwork)?
+        .thumbnail(44, 44)
+        .into_rgba8()
+        .into_raw())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -66,8 +68,12 @@ fn tray(tx: Sender) -> anyhow::Result<TrayIcon> {
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&MenuItem::with_id("quit", "Quit Brazier", true, None))?;
     let icon = Icon::from_rgba(icon()?, 44, 44)?;
-    let tray = TrayIconBuilder::new()
-        .with_icon(icon)
+    let builder = TrayIconBuilder::new();
+    #[cfg(target_os = "macos")]
+    let builder = builder.with_icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.with_icon(icon);
+    let tray = builder
         .with_tooltip("Brazier")
         .with_menu(Box::new(menu))
         .build()?;
