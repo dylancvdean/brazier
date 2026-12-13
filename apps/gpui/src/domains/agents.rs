@@ -659,7 +659,10 @@ fn tool_result<'a>(payload: &'a Value, content: &'a str) -> (Option<&'a str>, &'
     let id = payload["toolCallId"].as_str().or_else(|| payload["tool_call_id"].as_str());
     let name = payload["tool"].as_str().or_else(|| payload["tool_name"].as_str())
         .filter(|name| !name.is_empty()).unwrap_or("Tool output");
-    (id, name, payload["output"].as_str().unwrap_or(content))
+    let output = payload["output"].as_str().unwrap_or(content);
+    let denied = payload["isError"] == true
+        && output.lines().next() == Some("The user denied this action.");
+    (id.filter(|_| !denied), name, output)
 }
 
 fn next_tool_execution<'a>(
@@ -713,5 +716,31 @@ mod tests {
             assert!(placed.insert(index));
         }
         assert!(next_tool_execution(&outputs, Some("call_1"), &placed).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn denied_result_does_not_take_a_later_execution_with_the_same_call_id() {
+        let outputs = [
+            json!({"status":"denied"}),
+            json!({"tool_call_id":"call_1","artifact_id":"completed-output"}),
+        ];
+        let mut placed = HashSet::new();
+        let denied = json!({
+            "role":"tool","tool":"shell_run","toolCallId":"call_1","isError":true,
+            "output":"The user denied this action.\n\n[harness notice: repeated error]"
+        });
+        let (id, _, preview) = tool_result(&denied, "");
+        assert!(next_tool_execution(&outputs, id, &placed).is_none());
+        assert!(preview.starts_with("The user denied this action."));
+
+        let completed = json!({
+            "role":"tool","tool":"shell_run","toolCallId":"call_1","isError":false,
+            "output":"The user denied this action."
+        });
+        let (id, _, _) = tool_result(&completed, "");
+        let (index, output) = next_tool_execution(&outputs, id, &placed).unwrap();
+        assert_eq!(output["artifact_id"], "completed-output");
+        assert!(placed.insert(index));
+        assert!(next_tool_execution(&outputs, id, &placed).is_none());
     }
 }
