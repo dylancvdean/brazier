@@ -38,7 +38,7 @@ pub struct Fields {
     desktop: Entity<InputState>,
     browser: Entity<InputState>,
     pub(super) agent: Entity<InputState>,
-    generate: Entity<TextareaState>,
+    pub(super) generate: Entity<TextareaState>,
     media_params: Vec<(&'static str, Entity<InputState>)>,
     reference: Option<std::path::PathBuf>,
     video: bool,
@@ -55,6 +55,7 @@ impl Fields {
         let generate = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(4)
+                .submit_on_enter(true)
                 .placeholder("Describe the scene")
         });
         cx.subscribe(&generate, |_, _, _: &InputEvent, cx| cx.notify())
@@ -140,17 +141,40 @@ pub(crate) fn form(
     cx: &Context<Desktop>,
 ) -> Div {
     let input = field.clone();
+    let submit = move |view: &mut Desktop, cx: &mut Context<Desktop>| {
+        let value = input.read(cx).value().trim().to_owned();
+        if !view.busy && !value.is_empty() {
+            view.start(Job::Work(make(view, value, cx)));
+            cx.notify()
+        }
+    };
+    let keyboard = std::rc::Rc::new(submit);
+    let click = keyboard.clone();
+    let state = field.clone();
     row()
         .gap_2()
-        .child(div().flex_1().min_w_0().child(Input::new(field)))
         .child(
-            control(label, label, true, cx).on_click(cx.listener(move |view, _, _, cx| {
-                let value = input.read(cx).value().trim().to_owned();
-                if !value.is_empty() {
-                    view.start(Job::Work(make(view, value, cx)));
-                    cx.notify()
-                }
-            })),
+            div()
+                .flex_1()
+                .min_w_0()
+                .capture_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
+                    let key = &event.keystroke;
+                    if key.key == "enter"
+                        && !key.modifiers.shift
+                        && !key.modifiers.alt
+                        && !state.read(cx).is_composing()
+                        && v.picker.is_none()
+                        && v.after_discard.is_none()
+                    {
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        keyboard(v, cx);
+                    }
+                }))
+                .child(Input::new(field)),
+        )
+        .child(
+            control(label, label, true, cx).on_click(cx.listener(move |v, _, _, cx| click(v, cx))),
         )
 }
 
@@ -380,11 +404,14 @@ impl Desktop {
         let generate = self.page == Page::Generate;
         let outer = column()
             .w_full()
-            .max_w(px(if generate { 828. } else { 752. }))
+            .max_w(px(if generate { 896. } else { 868. }))
             .p_6()
             .gap_4()
             .flex_shrink_0();
-        let body = if matches!(self.page, Page::Generate | Page::Zots | Page::Voice) {
+        let body = if matches!(
+            self.page,
+            Page::Generate | Page::Computer | Page::Voice | Page::Agent(_)
+        ) {
             column().gap_4().flex_shrink_0()
         } else {
             section_card(cx)
@@ -428,7 +455,7 @@ impl Desktop {
                     d.child(
                         row()
                             .justify_between()
-                            .child(page_title(self.page.label()))
+                            .child(panel_title(self.page.panel_icon(), self.page.label(), cx))
                             .child(
                                 icon_button("refresh", Glyph::RefreshCw, "Refresh")
                                     .disabled(self.busy)
@@ -552,6 +579,7 @@ impl Desktop {
                 }
             }
         }
+        #[cfg(voice_enabled)]
         for (i, entry) in entries(&data["voice"]["models"]).iter().enumerate() {
             if entry["kind"] == "personaplex" || entry["kind"] == "streaming-asr" {
                 body = body
@@ -729,6 +757,27 @@ impl Desktop {
             );
         }
         body
+    }
+    pub(super) fn queue_agent(
+        &mut self,
+        key: String,
+        interrupt: Option<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let p = self.fields.agent.read(cx).value().trim().to_string();
+        if self.busy || p.is_empty() {
+            return;
+        }
+        let q = self.followups.entry(key.clone()).or_default();
+        if let Some(run_id) = interrupt {
+            q.push_front((uuid::Uuid::new_v4(), p));
+            self.start(Job::Work(A::CancelRun(key, run_id)))
+        } else {
+            q.push_back((uuid::Uuid::new_v4(), p))
+        }
+        self.fields.agent.update(cx, |s, cx| s.set_value("", w, cx));
+        cx.notify()
     }
     fn agents_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;
@@ -913,9 +962,11 @@ impl Desktop {
                             ),
                     );
                 } else {
+                    let user = role == "user";
                     let mut card_div =
-                        card(cx, 10.)
-                            .p_3()
+                        div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -959,7 +1010,14 @@ impl Desktop {
                     if !content.is_empty() {
                         card_div = card_div.child(markdown(("agent-msg", mi), &content));
                     }
-                    body = body.child(card_div);
+                    body = body.child(
+                        row()
+                            .items_start()
+                            .gap_3()
+                            .py_2()
+                            .child(avatar(user, cx))
+                            .child(card_div),
+                    );
                 }
             }
             if let Some(q) = self.followups.get(id).filter(|q| !q.is_empty()) {
@@ -994,58 +1052,13 @@ impl Desktop {
                             }),
                         ));
             }
-            body = body.child(task(
-                "dictate-task",
-                "Dictate follow-up",
-                A::Dictate(TranscriptTarget::Agent),
-                cx,
-            ));
-            if let Some(run) = entries(&data["runs"])
-                .iter()
-                .find(|r| session::active_run(r))
-            {
-                body = body.child(Input::new(&self.fields.agent));
-                for interrupt in [false, true] {
-                    let key = id.clone();
-                    let run_id = text(&run["id"]);
-                    let label = if interrupt {
-                        "Interrupt and send"
-                    } else {
-                        "Queue follow-up"
-                    };
-                    body = body.child(control(label, label, false, cx).on_click(cx.listener(
-                        move |v, _, w, cx| {
-                            let p = v.fields.agent.read(cx).value().trim().to_string();
-                            if v.busy || p.is_empty() {
-                                return;
-                            }
-                            let q = v.followups.entry(key.clone()).or_default();
-                            if interrupt {
-                                q.push_front((uuid::Uuid::new_v4(), p));
-                                v.start(Job::Work(A::CancelRun(key.clone(), run_id.clone())))
-                            } else {
-                                q.push_back((uuid::Uuid::new_v4(), p))
-                            }
-                            v.fields.agent.update(cx, |s, cx| s.set_value("", w, cx));
-                            cx.notify()
-                        },
-                    )));
-                }
-            } else {
-                let key = id.clone();
-                body = body
-                    .child(form(
-                        &self.fields.agent,
-                        "Continue",
-                        move |_, p, _| A::Run(key.clone(), p),
-                        cx,
-                    ))
-                    .child(task(
-                        "tree",
-                        "Check worktree",
-                        A::Worktree(id.clone(), false),
-                        cx,
-                    ));
+            if !entries(&data["runs"]).iter().any(session::active_run) {
+                body = body.child(task(
+                    "tree",
+                    "Check worktree",
+                    A::Worktree(id.clone(), false),
+                    cx,
+                ));
                 if let Some(tree) = data.get("tree") {
                     if tree.is_null() {
                         body = body.child(caption("No managed worktree", cx));
@@ -1108,6 +1121,70 @@ impl Desktop {
         body
     }
 
+    pub(super) fn agent_composer(&self, id: &str, cx: &Context<Self>) -> Div {
+        let active = entries(&self.panel["runs"])
+            .iter()
+            .find(|r| session::active_run(r));
+        let key = id.to_owned();
+        let mut actions = row().gap_2().child(
+            icon_button("dictate-task", Glyph::Mic, "Dictate follow-up").on_click(cx.listener(
+                |v, _, _, cx| {
+                    v.start(Job::Work(A::Dictate(TranscriptTarget::Agent)));
+                    cx.notify()
+                },
+            )),
+        );
+        let editor = if let Some(run) = active {
+            for interrupt in [true, false] {
+                let key = key.clone();
+                let run_id = text(&run["id"]);
+                let label = if interrupt {
+                    "Interrupt and send"
+                } else {
+                    "Queue follow-up"
+                };
+                actions = actions.child(control(label, label, !interrupt, cx).on_click(
+                    cx.listener(move |v, _, w, cx| {
+                        v.queue_agent(key.clone(), interrupt.then(|| run_id.clone()), w, cx)
+                    }),
+                ));
+            }
+            div().child(
+                Input::new(&self.fields.agent)
+                    .appearance(false)
+                    .bordered(false),
+            )
+        } else {
+            form(
+                &self.fields.agent,
+                "Continue",
+                move |_, p, _| A::Run(key.clone(), p),
+                cx,
+            )
+        };
+        row().justify_center().px_4().pb_4().flex_shrink_0().child(
+            section_card(cx)
+                .w_full()
+                .max_w(px(820.))
+                .border_color(cx.theme().input)
+                .p_3()
+                .child(editor)
+                .child(actions),
+        )
+    }
+
+    pub(super) fn submit_agent(&mut self, cx: &mut Context<Self>) {
+        let task = self.fields.agent.read(cx).value().trim().to_owned();
+        if !task.is_empty() && !self.model.is_empty() {
+            self.start(Job::Work(A::CreateAgent(
+                self.model.clone(),
+                task,
+                self.fields.folder.read(cx).value().trim().to_owned(),
+                self.fields.agent_settings.clone(),
+            )));
+            cx.notify()
+        }
+    }
     fn new_agent(&self, cx: &Context<Self>) -> Div {
         let settings = &self.fields.agent_settings;
         let mode = control(
@@ -1183,27 +1260,12 @@ impl Desktop {
             },
         ));
         let settings = column()
+            .px_4()
+            .py_3()
             .gap_2()
-            .p(px(14.))
             .border_b_1()
             .border_color(cx.theme().border)
             .flex_shrink_0()
-            .child(
-                row().gap_2().child(Icon::new(Glyph::Cpu).small()).child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("New Agent Session"),
-                ),
-            )
-            .child(
-                row()
-                    .gap_2()
-                    .child("Model")
-                    .child(div().flex_1().min_w_0().child(self.model_button(cx)))
-                    .child("Mode")
-                    .child(mode),
-            )
             .child(
                 row()
                     .gap_2()
@@ -1214,9 +1276,40 @@ impl Desktop {
                             .child(Input::new(&self.fields.folder).small()),
                     )
                     .when(local_host, |r| r.child(browse))
-                    .child(tree),
+                    .child(tree)
+                    .child(mode),
             )
-            .child(row().gap_2().child("Permissions").child(perm_row));
+            .child(perm_row);
+        let mut prompts = row().justify_center().flex_wrap().gap_2().mt_2();
+        for (i, (title, prompt)) in [
+            (
+                "Explore the repository",
+                "Summarize this repository: layout, build commands, and test entry points.",
+            ),
+            ("Run the tests", "Run the test suite and report what fails."),
+            (
+                "Review my changes",
+                "Show me the uncommitted changes and explain them.",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            prompts = prompts.child(control(("agent-suggestion", i), title, false, cx).on_click(
+                cx.listener(move |v, _, w, cx| {
+                    v.fields
+                        .agent
+                        .update(cx, |s, cx| s.set_value(prompt, w, cx));
+                    v.fields.agent.read(cx).focus_handle(cx).focus(w, cx);
+                }),
+            ));
+        }
+        let folder = self.fields.folder.read(cx).value();
+        let location = if folder.trim().is_empty() {
+            "a folder you choose"
+        } else {
+            folder.trim()
+        };
         let disabled = self.busy
             || self.model.is_empty()
             || self.fields.agent.read(cx).value().trim().is_empty();
@@ -1228,16 +1321,7 @@ impl Desktop {
                     .text_color(cx.theme().muted_foreground)
             })
             .on_click(cx.listener(|v, _, _, cx| {
-                let task = v.fields.agent.read(cx).value().trim().to_owned();
-                if !task.is_empty() && !v.model.is_empty() {
-                    v.start(Job::Work(A::CreateAgent(
-                        v.model.clone(),
-                        task,
-                        v.fields.folder.read(cx).value().trim().to_owned(),
-                        v.fields.agent_settings.clone(),
-                    )));
-                    cx.notify()
-                }
+                v.submit_agent(cx);
             }));
         column()
             .w_full()
@@ -1246,53 +1330,121 @@ impl Desktop {
             .child(
                 column()
                     .flex_1()
-                    .min_h(px(128.))
-                    .gap_2()
+                    .min_h(px(210.))
+                    .px_4()
                     .items_center()
                     .justify_center()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(Icon::new(Glyph::Sparkles).with_size(px(36.)))
+                    .gap_2()
+                    .child(
+                        row()
+                            .justify_center()
+                            .size(px(54.))
+                            .rounded(px(14.))
+                            .bg(cx.theme().accent)
+                            .text_color(cx.theme().primary)
+                            .text_size(px(23.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(">_"),
+                    )
+                    .child(page_title("Give the agent a task"))
                     .child(
                         div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("What should the agent work on?"),
+                            .max_w_full()
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "It can read, edit, and run commands in {location}."
+                            )),
                     )
-                    .child(div().text_center().max_w(px(380.)).child(format!(
-                        "Choose a model and enter a task. The agent runs on {}.",
-                        self.host_name()
-                    ))),
+                    .when(self.model.is_empty(), |d| {
+                        d.child(
+                            control("agent-choose-model", "Choose a model", true, cx).on_click(
+                                cx.listener(|v, _, w, cx| v.show_picker(Picker::Models, w, cx)),
+                            ),
+                        )
+                    })
+                    .child(prompts),
             )
             .child(
-                row().justify_center().p_4().child(
+                row().justify_center().px_4().pb_4().child(
                     card(cx, 14.)
                         .border_color(cx.theme().input)
                         .p(px(14.))
                         .flex()
                         .gap_2()
-                        .items_center()
                         .w_full()
                         .max_w(px(820.))
+                        .flex_col()
+                        .items_start()
                         .child(
-                            div().flex_1().min_w_0().child(
+                            div().w_full().child(
                                 Input::new(&self.fields.agent)
                                     .appearance(false)
                                     .bordered(false),
                             ),
                         )
                         .child(
-                            icon_button("dictate-task", Glyph::Mic, "Dictate task").on_click(
-                                cx.listener(|v, _, _, cx| {
-                                    v.start(Job::Work(A::Dictate(TranscriptTarget::Agent)));
-                                    cx.notify()
-                                }),
-                            ),
-                        )
-                        .child(run),
+                            row()
+                                .w_full()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(self.model_button(cx)))
+                                .child(
+                                    icon_button("dictate-task", Glyph::Mic, "Dictate task")
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.start(Job::Work(A::Dictate(TranscriptTarget::Agent)));
+                                            cx.notify()
+                                        })),
+                                )
+                                .child(run),
+                        ),
                 ),
             )
     }
 
+    pub(super) fn submit_generation(&mut self, cx: &mut Context<Self>) {
+        let kind = if self.fields.video { "video" } else { "image" };
+        let prompt = self.fields.generate.read(cx).value().trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        if !self.media_model.is_empty()
+            && !self
+                .models
+                .iter()
+                .any(|m| m["id"] == self.media_model && supports_media(m, kind))
+        {
+            self.status = "Select a compatible model".into();
+            cx.notify();
+            return;
+        }
+        let mut body = serde_json::json!({"prompt":prompt});
+        for (name, input) in &self.fields.media_params {
+            if kind == "image" && matches!(*name, "fps" | "video_frames") {
+                continue;
+            }
+            let value = input.read(cx).value();
+            let raw = value.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            if *name == "negative_prompt" {
+                body[*name] = Value::String(raw.to_owned())
+            } else if let Ok(n) = raw.parse::<serde_json::Number>() {
+                body[*name] = Value::Number(n)
+            } else {
+                self.status = format!("Enter a number for {name}");
+                cx.notify();
+                return;
+            }
+        }
+        self.start(Job::Work(A::Generate(
+            kind.into(),
+            self.media_model.clone(),
+            body,
+            self.fields.reference.clone(),
+        )));
+        cx.notify()
+    }
     fn generate_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let rows = entries(&self.panel["data"]);
         let kind = if self.fields.video { "video" } else { "image" };
@@ -1326,7 +1478,7 @@ impl Desktop {
                 column()
                     .min_w_0()
                     .flex_1()
-                    .child(page_title("Generate"))
+                    .child(panel_title(Glyph::Sparkles, "Generate", cx))
                     .child(
                         div()
                             .text_size(px(12.))
@@ -1513,47 +1665,7 @@ impl Desktop {
                     .text_color(cx.theme().muted_foreground)
             })
             .on_click(cx.listener(move |v, _, _, cx| {
-                let prompt = v.fields.generate.read(cx).value().trim().to_string();
-                if prompt.is_empty() {
-                    return;
-                }
-                if !v.media_model.is_empty()
-                    && !v
-                        .models
-                        .iter()
-                        .any(|m| m["id"] == v.media_model && supports_media(m, kind))
-                {
-                    v.status = "Select a compatible model".into();
-                    cx.notify();
-                    return;
-                }
-                let mut body = serde_json::json!({"prompt":prompt});
-                for (name, input) in &v.fields.media_params {
-                    if kind == "image" && matches!(*name, "fps" | "video_frames") {
-                        continue;
-                    }
-                    let value = input.read(cx).value();
-                    let raw = value.trim();
-                    if raw.is_empty() {
-                        continue;
-                    }
-                    if *name == "negative_prompt" {
-                        body[*name] = Value::String(raw.to_owned())
-                    } else if let Ok(n) = raw.parse::<serde_json::Number>() {
-                        body[*name] = Value::Number(n)
-                    } else {
-                        v.status = format!("Enter a number for {name}");
-                        cx.notify();
-                        return;
-                    }
-                }
-                v.start(Job::Work(A::Generate(
-                    kind.into(),
-                    v.media_model.clone(),
-                    body,
-                    v.fields.reference.clone(),
-                )));
-                cx.notify()
+                v.submit_generation(cx);
             })),
         );
         body = body
@@ -1858,20 +1970,26 @@ impl Desktop {
             cx,
         );
         let help = "Each suggestion sends a screenshot to the selected vision model. Review one step at a time.";
-        body = body
-            .child(heading("Supervised browser"))
-            .child(
-                row()
-                    .gap_2()
-                    .child("Vision model")
-                    .child(div().flex_1().min_w_0().child(self.model_button(cx))),
-            )
-            .child(caption(
-                format!("Execution host · {}", self.host_name()),
-                cx,
-            ))
-            .child(help)
-            .child(start_browser);
+        body = body.child(
+            section_card(cx)
+                .child(heading("Supervised browser").mt_0())
+                .child(
+                    row()
+                        .gap_2()
+                        .child("Vision model")
+                        .child(div().flex_1().min_w_0().child(self.model_button(cx))),
+                )
+                .child(caption(
+                    format!("Execution host · {}", self.host_name()),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_color(cx.theme().secondary_foreground)
+                        .child(help),
+                )
+                .child(start_browser),
+        );
         let permissions = &data["permissions"];
         if permissions.is_object() {
             let start_desktop = form(
@@ -1881,28 +1999,38 @@ impl Desktop {
                 cx,
             );
             let warning = "Your model receives screenshots of the whole desktop. Hide sensitive windows. Review each input. Esc stops the run. Limit of 12 steps or 10 minutes.";
-            body = body
-                .child(heading("Control this desktop"))
-                .child(format!(
-                    "Screen capture · {}    Input · {}",
-                    text(&permissions["screen_capture"]),
-                    text(&permissions["input_injection"])
-                ))
-                .child(text(&permissions["detail"]))
-                .child(task(
-                    "permissions",
-                    "Request OS permissions",
-                    A::Permissions,
-                    cx,
-                ))
-                .child(warning)
-                .child(start_desktop);
+            body = body.child(
+                section_card(cx)
+                    .child(heading("Control this desktop").mt_0())
+                    .child(format!(
+                        "Screen capture · {}    Input · {}",
+                        text(&permissions["screen_capture"]),
+                        text(&permissions["input_injection"])
+                    ))
+                    .child(text(&permissions["detail"]))
+                    .child(task(
+                        "permissions",
+                        "Request OS permissions",
+                        A::Permissions,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .rounded(px(8.))
+                            .p_3()
+                            .bg(cx.theme().accent)
+                            .child(warning),
+                    )
+                    .child(start_desktop),
+            );
         }
-        body = body.child(heading("Computer sessions"));
+        let mut sessions = section_card(cx).child(heading("Computer sessions").mt_0());
         for (i, item) in entries(&data["sessions"]).iter().enumerate() {
             let id = text(&item["id"]);
-            body = body.child(
+            sessions = sessions.child(
                 row()
+                    .gap_2()
+                    .justify_between()
                     .child(task(
                         ("session", i),
                         format!("{} · {}", text(&item["target"]), text(&item["title"])),
@@ -1913,9 +2041,9 @@ impl Desktop {
             );
         }
         if entries(&data["sessions"]).is_empty() {
-            body = body.child("No saved sessions on this host.")
+            sessions = sessions.child("No saved sessions on this host.")
         };
-        body
+        body.child(sessions)
     }
     fn steps_panel(&self, mut body: Stateful<Div>, id: &str, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;

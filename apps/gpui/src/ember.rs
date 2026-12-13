@@ -199,24 +199,42 @@ pub fn control(
         button.primary()
     } else {
         button
-            .ghost()
-            .text_color(cx.theme().primary)
-            .bg(cx.theme().primary.opacity(0.065))
+            .bg(cx.theme().muted)
+            .border_color(cx.theme().input)
+            .text_color(cx.theme().secondary_foreground)
     }
 }
 
 pub fn section_card(cx: &App) -> Div {
-    card(cx, 10.)
+    card(cx, 14.)
         .flex()
         .flex_col()
         .gap_3()
-        .p(px(16.))
+        .p(px(18.))
         .flex_shrink_0()
+}
+
+pub fn panel_title(icon: Glyph, title: &'static str, cx: &App) -> Div {
+    row()
+        .gap_3()
+        .child(
+            row()
+                .justify_center()
+                .size(px(36.))
+                .rounded(px(10.))
+                .bg(cx.theme().accent)
+                .child(
+                    Icon::new(icon)
+                        .with_size(px(19.))
+                        .text_color(cx.theme().primary),
+                ),
+        )
+        .child(page_title(title))
 }
 
 pub fn page_title(title: &'static str) -> Div {
     div()
-        .text_size(px(18.))
+        .text_size(px(21.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(title)
 }

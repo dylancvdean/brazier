@@ -250,7 +250,13 @@ impl Desktop {
                 .iter()
                 .any(|r| r["id"] == value && r["available"] == false);
         let value = value.to_owned();
-        control((key, i), label, selected, cx)
+        control((key, i), label, false, cx)
+            .toggled(selected)
+            .when(selected, |b| {
+                b.bg(cx.theme().accent)
+                    .border_color(cx.theme().primary.opacity(0.45))
+                    .text_color(cx.theme().primary)
+            })
             .disabled(self.busy || unavailable)
             .on_click(cx.listener(move |v, _, w, cx| {
                 v.settings.draft[key] = if value.is_empty() {
@@ -347,8 +353,19 @@ impl Desktop {
                     }
                     content.child(choices)
                 }
-                Field::Heading(label) => content.child(heading(label)),
-                Field::Hint(label) => content.child(caption(label, cx)),
+                Field::Heading(label) => content.child(
+                    heading(label)
+                        .mt_2()
+                        .pt_4()
+                        .border_t_1()
+                        .border_color(cx.theme().border),
+                ),
+                Field::Hint(label) => content.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().secondary_foreground)
+                        .child(label),
+                ),
                 Field::Input(key, label, kind) => {
                     let secret = matches!(kind, Kind::Password);
                     if key == "id" && form.editing.as_ref().is_some_and(Value::is_object) {
@@ -402,7 +419,10 @@ impl Desktop {
                         })),
                 ),
                 Field::Choice(key, label, values) => {
-                    let mut choices = row().gap_2().flex_wrap().child(div().flex_1().child(label));
+                    let mut choices = row()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(div().flex_1().min_w(px(140.)).child(label));
                     for (i, (value, name)) in values.iter().enumerate() {
                         choices =
                             choices.child(self.setting_choice(key, i, value, name.to_string(), cx));

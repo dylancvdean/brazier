@@ -2,11 +2,12 @@ use super::*;
 use gpui_kit::component::TitleBar;
 use settings::Section;
 
-const MODES: [Page; 6] = [
+const MODES: &[Page] = &[
     Page::Chat,
     Page::Zots,
     Page::Agents,
     Page::Generate,
+    #[cfg(voice_enabled)]
     Page::Voice,
     Page::Computer,
 ];
@@ -38,6 +39,7 @@ const MANAGE: &[(&str, Glyph, Page)] = &[
         Glyph::Star,
         Page::Preferences(Section::Generate),
     ),
+    #[cfg(voice_enabled)]
     (
         "Voice",
         Glyph::MessagesSquare,
@@ -85,6 +87,23 @@ const MANAGE: &[(&str, Glyph, Page)] = &[
 ];
 
 impl Page {
+    pub(super) fn available_in_build(&self) -> bool {
+        cfg!(voice_enabled) || (*self != Page::Voice && *self != Page::Preferences(Section::Voice))
+    }
+
+    pub(super) fn panel_icon(&self) -> Glyph {
+        let section = self.section();
+        match section {
+            Page::Agents => Glyph::Cpu,
+            Page::Voice => Glyph::Mic,
+            Page::Computer => Glyph::Monitor,
+            _ => MANAGE
+                .iter()
+                .find(|(_, _, page)| page == &section)
+                .map(|(_, icon, _)| *icon)
+                .unwrap_or(Glyph::SlidersHorizontal),
+        }
+    }
     fn section(&self) -> Self {
         match self {
             Page::Agent(_) => Page::Agents,
@@ -163,9 +182,13 @@ fn mode_key(page: &Page) -> &'static str {
 }
 
 fn enabled_modes(modes: &Value) -> impl Iterator<Item = Page> {
+    let none_visible = MODES.iter().all(|page| modes[mode_key(page)] == false);
     MODES
-        .into_iter()
-        .filter(move |page| modes[mode_key(page)] != false)
+        .iter()
+        .filter(move |page| {
+            modes[mode_key(page)] != false || (none_visible && **page == Page::Chat)
+        })
+        .cloned()
 }
 
 #[cfg(target_os = "macos")]
@@ -344,7 +367,7 @@ impl Desktop {
     }
 
     pub fn navigate(&mut self, page: Page) {
-        if self.busy || self.page == page {
+        if self.busy || self.page == page || !page.available_in_build() {
             return;
         }
         if !MODES.contains(&page.section()) {
@@ -587,6 +610,35 @@ impl Desktop {
         items
     }
 
+    fn submit_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        macro_rules! ready {
+            ($field:expr) => {{
+                let editor = $field.read(cx);
+                editor.focus_handle(cx).is_focused(window) && !editor.is_composing()
+            }};
+        }
+        match &self.page {
+            Page::Chat if ready!(self.draft) => self.send(window, cx),
+            Page::Zots if self.zots.tab == zots::ZotTab::Chat && ready!(self.zots.draft) => {
+                self.zot_send_message(window, cx)
+            }
+            Page::Generate if !self.busy && ready!(self.fields.generate) => {
+                self.submit_generation(cx)
+            }
+            Page::Agents if !self.busy && ready!(self.fields.agent) => self.submit_agent(cx),
+            Page::Agent(id)
+                if ready!(self.fields.agent)
+                    && panels::entries(&self.panel["runs"])
+                        .iter()
+                        .any(session::active_run) =>
+            {
+                self.queue_agent(id.clone(), None, window, cx)
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         if !cfg!(target_os = "macos")
@@ -628,6 +680,13 @@ impl Desktop {
                 }
                 _ => return,
             }
+        } else if key.key == "enter"
+            && !key.modifiers.shift
+            && !key.modifiers.alt
+            && self.after_discard.is_none()
+            && self.submit_focused(window, cx)
+        {
+            // Consume before the editor inserts a newline or emits another submit.
         } else if key.key == "escape" && self.after_discard.is_some() {
             self.after_discard = None;
         } else if !key.modifiers.alt
@@ -942,8 +1001,8 @@ impl Desktop {
             body.child("Choose which workspaces appear in the toolbar. Keep at least one enabled.");
         let count = enabled_modes(&self.modes).count();
         for page in MODES {
-            let key = mode_key(&page);
-            let on = self.modes[key] != false;
+            let key = mode_key(page);
+            let on = enabled_modes(&self.modes).any(|p| &p == page);
             body = body.child(
                 Switch::new(key)
                     .label(page.label())
@@ -1329,6 +1388,27 @@ impl Desktop {
 mod tests {
     use super::{MANAGE, MODES, Page};
 
+    #[test]
+    fn voice_requires_build_opt_in() {
+        let modes = serde_json::json!({"voice":true});
+        assert_eq!(
+            super::enabled_modes(&modes).any(|p| p == Page::Voice),
+            cfg!(voice_enabled)
+        );
+        assert_eq!(
+            MANAGE.iter().any(|(label, _, _)| *label == "Voice"),
+            cfg!(voice_enabled)
+        );
+        let only_voice = serde_json::json!({"voice":true,"chat":false,"agent":false,"zots":false,"computer":false,"generate":false});
+        assert!(
+            super::enabled_modes(&only_voice).next()
+                == Some(if cfg!(voice_enabled) {
+                    Page::Voice
+                } else {
+                    Page::Chat
+                })
+        );
+    }
     #[test]
     fn detail_pages_keep_their_parent_selected() {
         for (page, expected) in [

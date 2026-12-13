@@ -547,3 +547,103 @@ async fn background_keeps_work_and_drafts_but_stops_interactive_capture(cx: &mut
     })
     .await;
 }
+
+#[gpui_kit::test]
+async fn enter_queues_without_interrupting_an_active_agent(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({"runs":[{"id":"run","status":"running"}]});
+            v.fields.agent.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+        w.input("follow up", cx);
+        w.press("enter", cx);
+        assert_eq!(view.read(cx).followups["session"][0].1, "follow up");
+        assert!(view.read(cx).fields.agent.read(cx).value().is_empty());
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn generation_enter_submits_multiline_prompt(cx: &mut TestAppContext) {
+    let mut requests = in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.fields.generate.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+        w.input("forest", cx);
+        w.press("shift-enter", cx);
+        w.input("at dusk", cx);
+        w.press("enter", cx);
+    })
+    .await;
+    assert!(
+        matches!(requests.try_recv(), Ok(Job::Work(Command::Generate(_,_,body,_))) if body["prompt"]=="forest\nat dusk")
+    );
+}
+
+#[gpui_kit::test]
+async fn enter_continues_idle_agent_once(cx: &mut TestAppContext) {
+    let mut requests = in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.fields.agent.read(cx).focus_handle(cx).focus(w, cx);
+            cx.notify();
+        });
+        w.input("continue", cx);
+        w.press("enter", cx);
+    })
+    .await;
+    assert!(
+        matches!(requests.try_recv(), Ok(Job::Work(Command::Run(id,p))) if id=="session" && p=="continue")
+    );
+    assert!(requests.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+async fn agent_starters_fill_the_draft_without_running(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agents;
+            cx.notify()
+        });
+        w.click(("agent-suggestion", 1usize), cx);
+        let draft = view.read(cx).fields.agent.read(cx);
+        assert_eq!(
+            draft.value().as_ref(),
+            "Run the test suite and report what fails."
+        );
+        assert!(draft.focus_handle(cx).is_focused(w));
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn zot_chat_starters_give_way_to_messages(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Zots;
+            v.panel =
+                json!({"agents":[{"id":"a","name":"Ada","status":"active","is_primary":true}]});
+            v.zots.selected_id = Some("a".into());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("zot-starter", 0usize)).is_some());
+        view.update(cx, |v, cx| {
+            v.zots.messages = vec![
+                json!({"role":"user","content":"hello"}),
+                json!({"kind":"task_update","content":"done"}),
+            ];
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("zot-starter", 0usize)).is_none());
+        assert!(w.try_find("zot-send").is_some());
+    })
+    .await;
+}

@@ -173,16 +173,8 @@ impl Desktop {
                 .submit_on_enter(true)
                 .placeholder("Message Brazier…")
         });
-        cx.subscribe_in(&draft, window, |v, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. })
-                && v.picker.is_none()
-                && v.after_discard.is_none()
-            {
-                v.send(window, cx);
-            }
-            cx.notify();
-        })
-        .detach();
+        cx.subscribe(&draft, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         draft.read(cx).focus_handle(cx).focus(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -405,6 +397,11 @@ impl Desktop {
     }
 
     fn start(&mut self, job: Job) {
+        if matches!(&job,Job::Work(Command::Visit(page)) if !page.available_in_build())
+            || (!cfg!(voice_enabled) && matches!(job, Job::Work(Command::Live(..))))
+        {
+            return;
+        }
         if self.busy {
             return;
         }
@@ -1181,14 +1178,14 @@ impl Desktop {
     fn models(&self, cx: &Context<Self>) -> impl IntoElement {
         let downloads = self.page == Page::Downloads;
         let mut panel = column()
-            .max_w(px(740.))
+            .max_w(px(820.))
             .w_full()
             .gap_3()
             .flex_shrink_0()
             .child(
                 row()
                     .justify_between()
-                    .child(page_title(self.page.label()))
+                    .child(panel_title(self.page.panel_icon(), self.page.label(), cx))
                     .child(
                         icon_button("refresh", Glyph::RefreshCw, "Refresh").on_click(cx.listener(
                             |v, _, _, cx| {
@@ -2378,6 +2375,9 @@ impl Render for Desktop {
             match self.page {
                 Page::Models | Page::Downloads => pane.child(self.models(cx)),
                 Page::Chat => pane.child(self.conversation(window, cx)),
+                Page::Agent(ref id) => pane
+                    .child(self.workspace(cx))
+                    .child(self.agent_composer(id, cx)),
                 Page::Preferences(section) => pane
                     .child(self.workspace(cx))
                     .children(self.settings_footer(section, cx)),

@@ -110,6 +110,7 @@ pub enum Action {
     SetModes(Value),
     SupportBundle,
     Recommended(&'static str, Value),
+    #[cfg(voice_enabled)]
     Snapshot(String, String),
     Bundle(String),
     Build(Value),
@@ -478,6 +479,7 @@ pub async fn execute(
             post(api, "/api/v1/models/sdcpp/install/queue", json!({"id":id})).await?;
             Page::Downloads
         }
+        #[cfg(voice_enabled)]
         Snapshot(kind, repo) => {
             ensure!(
                 matches!(kind.as_str(), "mlx" | "streaming-asr" | "personaplex"),

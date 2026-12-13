@@ -23,6 +23,7 @@ pub const DISCOVER_ENGINES: &[(&str, &str)] = &[
     ("whisper.cpp", "Whisper ASR"),
     ("streaming-asr", "Streaming ASR"),
     ("stable-diffusion.cpp", "Image / Video"),
+    #[cfg(voice_enabled)]
     ("personaplex", "Voice"),
 ];
 

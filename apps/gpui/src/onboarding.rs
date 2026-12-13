@@ -36,6 +36,7 @@ const FEATURES: &[(&str, &str, &str)] = &[
     ),
     ("image", "Image", "Make images from a prompt."),
     ("video", "Video", "Make short clips from a prompt."),
+    #[cfg(voice_enabled)]
     ("voice", "Voice (alpha)", "Speak with a model in real time."),
 ];
 
@@ -757,6 +758,7 @@ impl Desktop {
             ("agent", "Agent"),
             ("image", "Image"),
             ("video", "Video"),
+            #[cfg(voice_enabled)]
             ("voice", "Voice"),
         ] {
             if w.wanted.contains(&key) {
