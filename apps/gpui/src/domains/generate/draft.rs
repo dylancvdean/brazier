@@ -148,11 +148,16 @@ impl References {
     }
 
     pub(super) fn allowed(&self, inputs: &[Input]) -> bool {
-        self.0.iter().all(|(slot, _)| {
-            inputs.contains(slot)
-                || matches!(slot, Input::Soundtrack(_) if inputs.contains(&Input::Video))
-        })
+        self.0.iter().all(|(slot, _)| accepts(inputs, *slot))
     }
+
+    pub(super) fn remove_unsupported(&mut self, inputs: &[Input]) {
+        self.0.retain(|(slot, _)| accepts(inputs, *slot));
+    }
+}
+
+fn accepts(inputs: &[Input], slot: Input) -> bool {
+    inputs.contains(&slot) || matches!(slot, Input::Soundtrack(_) if inputs.contains(&Input::Video))
 }
 
 pub(super) fn write_blobs(body: &mut Value, mut blobs: Vec<(Input, String)>) {
@@ -265,6 +270,10 @@ mod tests {
             refs.get(Input::Soundtrack(0)).next().unwrap(),
             Path::new("two.wav")
         );
+        refs.remove_unsupported(&[Input::Image]);
+        assert!(refs.allowed(&[Input::Image]));
+        refs.validate()?;
+        assert_eq!(refs.files().count(), 2);
         Ok(())
     }
 

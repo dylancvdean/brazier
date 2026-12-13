@@ -270,6 +270,31 @@ impl Desktop {
             .when(!slots.is_empty(), |body| {
                 body.child(self.generation_inputs(slots, cx))
             })
+            .when(!state.references.allowed(slots), |body| {
+                body.child(
+                    row()
+                        .gap(px(ember::space::SM))
+                        .child(caption(
+                            "The current model cannot use some attached files.",
+                            cx,
+                        ))
+                        .child(
+                            control(
+                                "remove-unsupported",
+                                "Remove incompatible attachments",
+                                false,
+                                cx,
+                            )
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let slots = v.generation.slots(&v.panel, &v.models);
+                                v.generation.references.remove_unsupported(slots);
+                                v.generation.revision += 1;
+                                cx.notify();
+                            })),
+                        ),
+                )
+            })
             .child(self.generation_parameters(cx))
             .child(
                 row().justify_end().child(
