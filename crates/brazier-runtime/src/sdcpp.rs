@@ -2052,6 +2052,13 @@ async fn finalize_video_output(requested_output: &Path) -> anyhow::Result<PathBu
 /// Generate a single image with sd-cli. Resolves the binary and the model's
 /// manifest, writes output under a fresh temp directory, and serializes GPU
 /// access via a process-global lock.
+fn generation_seed(requested: Option<i64>, profile: Option<&DiffusionProfile>) -> i64 {
+    requested
+        .or_else(|| profile.and_then(|profile| profile.seed))
+        .filter(|seed| *seed >= 0)
+        .unwrap_or_else(|| (uuid::Uuid::new_v4().as_u128() % i32::MAX as u128) as i64)
+}
+
 pub async fn generate_image(
     data_dir: &Path,
     binary_override: Option<&str>,
@@ -2100,7 +2107,7 @@ pub async fn generate_image(
         .steps
         .or(profile.and_then(|profile| profile.steps))
         .unwrap_or(FALLBACK_STEPS);
-    let seed = request.seed.or(profile.and_then(|profile| profile.seed));
+    let seed = generation_seed(request.seed, profile);
     let cfg_scale = request
         .cfg_scale
         .or(profile.and_then(|profile| profile.cfg_scale));
@@ -2123,9 +2130,7 @@ pub async fn generate_image(
         .arg(steps.to_string())
         .arg("-o")
         .arg(&output_path);
-    if let Some(seed) = seed {
-        command.arg("-s").arg(seed.to_string());
-    }
+    command.arg("-s").arg(seed.to_string());
     if let Some(cfg_scale) = cfg_scale {
         command.arg("--cfg-scale").arg(cfg_scale.to_string());
     }
@@ -2177,6 +2182,7 @@ pub async fn generate_image(
             "steps": steps,
             "seed": seed,
             "cfg_scale": cfg_scale,
+            "guidance": guidance,
         }),
     })
 }
@@ -2310,7 +2316,7 @@ pub async fn generate_video(
         .or(profile.and_then(|profile| profile.video_frames))
         .unwrap_or(FALLBACK_VIDEO_FRAMES);
     let fps = request.fps.or(profile.and_then(|profile| profile.fps));
-    let seed = request.seed.or(profile.and_then(|profile| profile.seed));
+    let seed = generation_seed(request.seed, profile);
     let cfg_scale = request
         .cfg_scale
         .or(profile.and_then(|profile| profile.cfg_scale));
@@ -2335,9 +2341,7 @@ pub async fn generate_video(
         .arg(video_frames.to_string())
         .arg("-o")
         .arg(&output_path);
-    if let Some(seed) = seed {
-        command.arg("-s").arg(seed.to_string());
-    }
+    command.arg("-s").arg(seed.to_string());
     if let Some(cfg_scale) = cfg_scale {
         command.arg("--cfg-scale").arg(cfg_scale.to_string());
     }
@@ -2408,6 +2412,8 @@ pub async fn generate_video(
             "steps": steps,
             "seed": seed,
             "cfg_scale": cfg_scale,
+            "guidance": guidance,
+            "fps": fps,
             "video_frames": video_frames,
             "conditioning": match conditioning {
                 VideoConditioning::None => "text",
@@ -2423,6 +2429,21 @@ pub async fn generate_video(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn effective_seed_can_be_replayed_even_without_a_configured_seed() {
+        let profile = DiffusionProfile {
+            seed: Some(42),
+            ..Default::default()
+        };
+        assert_eq!(generation_seed(Some(0), Some(&profile)), 0);
+        assert_eq!(generation_seed(None, Some(&profile)), 42);
+        for requested in [None, Some(-1)] {
+            let seed = generation_seed(requested, None);
+            assert!((0..i64::from(i32::MAX)).contains(&seed));
+            assert_eq!(generation_seed(Some(seed), Some(&profile)), seed);
+        }
+    }
 
     #[test]
     fn video_timeout_grows_with_the_work_requested() {
