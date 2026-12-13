@@ -3,6 +3,19 @@ use crate::settings::Section;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[test]
+fn build_plan_platform_uses_selected_hosts_os_and_architecture() {
+    assert_eq!(
+        build_platform(&json!({"os":"linux","architecture":"x86_64"})).unwrap(),
+        "linux-x64"
+    );
+    assert_eq!(
+        build_platform(&json!({"os":"macos","architecture":"aarch64"})).unwrap(),
+        "macos-arm64"
+    );
+    assert!(build_platform(&json!({"os":"linux","architecture":"riscv64"})).is_err());
+}
+
 #[tokio::test]
 async fn model_settings_and_download_round_trip_with_fake_daemon() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;

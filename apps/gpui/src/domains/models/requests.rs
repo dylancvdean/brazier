@@ -16,6 +16,20 @@ mod tests;
 
 const RUNTIME: &str = "/api/v1/runtime/settings";
 
+fn build_platform(hardware: &Value) -> Result<String> {
+    let os = hardware["os"].as_str().unwrap_or_default();
+    let arch = match hardware["architecture"].as_str() {
+        Some("x86_64") => "x64",
+        Some("aarch64") => "arm64",
+        _ => anyhow::bail!("Unsupported host architecture for source builds."),
+    };
+    ensure!(
+        matches!(os, "linux" | "macos" | "windows"),
+        "Unsupported host OS for source builds."
+    );
+    Ok(format!("{os}-{arch}"))
+}
+
 #[derive(Clone)]
 pub(crate) enum Edit {
     Settings(Page, Change),
@@ -202,9 +216,9 @@ pub(crate) async fn execute(
                 return Ok(None);
             }
             Edit::BuildPlan(plan) => {
-                let os = get(api, "/api/v1/hardware").await?["os"].take();
+                let hardware = get(api, "/api/v1/hardware").await?;
                 let mut request = plan.clone();
-                request["platform"] = os;
+                request["platform"] = json!(build_platform(&hardware)?);
                 let mut data: Value = checked(
                     api.request(Method::POST, "/api/v1/engines/build-plan")
                         .json(&request),
