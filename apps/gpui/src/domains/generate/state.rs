@@ -102,16 +102,20 @@ impl State {
         self.revision += 1;
     }
 
-    pub(super) fn slots(&self, panel: &Value) -> &'static [Input] {
-        let model = self.effective_model(panel);
-        if model.is_empty() {
+    pub(super) fn slots(&self, panel: &Value, models: &[Value]) -> &'static [Input] {
+        let id = self.effective_model(panel);
+        if self.needs_model(panel) {
             return &[];
         }
         let bundle = entries(&panel["bundles"])
             .iter()
-            .find(|bundle| bundle["model_id"] == model)
+            .find(|bundle| bundle["model_id"] == id)
             .unwrap_or(&Value::Null);
-        draft::inputs(self.video, bundle)
+        let model = models
+            .iter()
+            .find(|model| model["id"] == id)
+            .unwrap_or(&Value::Null);
+        draft::inputs(self.video, bundle, model)
     }
 
     pub(super) fn field(&self, name: &str) -> &Entity<InputState> {
@@ -159,7 +163,7 @@ impl State {
             "Select a compatible model"
         );
         ensure!(
-            self.references.allowed(self.slots(panel)),
+            self.references.allowed(self.slots(panel, models)),
             "Remove references not supported by this model"
         );
         let mut body = json!({"prompt": prompt});

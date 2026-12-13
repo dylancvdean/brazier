@@ -250,7 +250,7 @@ impl Desktop {
                 cx,
             ));
 
-        let slots = state.slots(&self.panel);
+        let slots = state.slots(&self.panel, &self.models);
         let rows = entries(&self.panel["data"]);
         let output = state
             .show_output

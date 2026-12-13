@@ -45,10 +45,13 @@ impl Input {
     }
 }
 
-pub(super) fn inputs(video: bool, bundle: &Value) -> &'static [Input] {
+pub(super) fn inputs(video: bool, bundle: &Value, model: &Value) -> &'static [Input] {
     use Input::*;
     if video {
-        match bundle["conditioning"].as_str() {
+        match bundle["conditioning"]
+            .as_str()
+            .or_else(|| model["conditioning"].as_str())
+        {
             Some("init_image") => &[First],
             Some("first_last_frame") => &[First, Last],
             Some("references") => &[Image, Video, Audio],
@@ -203,6 +206,7 @@ mod tests {
 
     #[test]
     fn conditions_are_model_capabilities() {
+        let inputs = |video, bundle: &Value| super::inputs(video, bundle, &Value::Null);
         assert!(inputs(true, &json!({})).is_empty());
         assert!(inputs(true, &json!({"conditioning":"text"})).is_empty());
         assert_eq!(
@@ -219,6 +223,14 @@ mod tests {
         );
         assert!(inputs(false, &json!({"supports_init_image":false})).is_empty());
         assert_eq!(inputs(false, &Value::Null), &[Input::First]);
+        assert_eq!(
+            super::inputs(
+                true,
+                &Value::Null,
+                &json!({"conditioning":"first_last_frame"})
+            ),
+            &[Input::First, Input::Last],
+        );
     }
 
     #[test]
