@@ -126,6 +126,7 @@ impl Desktop {
     }
 
     pub fn select_zot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.zots.creating = false;
         self.zots.selected_id = Some(id.clone());
         self.zots.error = None;
         self.zots.streaming_reply.clear();

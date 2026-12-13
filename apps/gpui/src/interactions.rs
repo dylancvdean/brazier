@@ -64,6 +64,27 @@ async fn disabled_zots_offer_a_path_to_automations_settings(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+async fn selecting_a_zot_closes_the_creation_form(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Zots;
+            v.panel = json!({
+                "settings":{"persistent_agent_enabled":true},
+                "access":{"additional_agents_allowed":true,"available_additional_slots":1},
+                "agents":[{"id":"primary","name":"Zot","status":"active"}]
+            });
+            cx.notify();
+        });
+        w.click("new-zot-workspace", cx);
+        w.click(("zot-nav", 0usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("zot-tab-settings").is_some());
+        assert_eq!(view.read(cx).zots.selected_id.as_deref(), Some("primary"));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn sidebar_toggle_preserves_width_and_workspace(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         assert_eq!(view.read(cx).sidebar_width, crate::shell::SIDEBAR_IDEAL);
