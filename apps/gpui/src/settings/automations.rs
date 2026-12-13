@@ -7,7 +7,8 @@ const DEFAULT_CADENCE_MINUTES: u64 = 720;
 fn schedule_defaults() -> Value {
     json!({
         "schedule_kind":"daily", "daily_hour":9, "daily_minute":0,
-        "interval_minutes":DEFAULT_CADENCE_MINUTES, "missed_policy":"coalesce", "enabled":true
+        "interval_minutes":DEFAULT_CADENCE_MINUTES, "missed_policy":"coalesce", "enabled":true,
+        "allowed_tools":[]
     })
 }
 
@@ -35,6 +36,20 @@ mod tests {
             assert_eq!(body["daily_minute"], minute);
             assert_eq!(body["interval_minutes"], interval);
         }
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn new_schedules_inherit_zot_tools() -> Result<()> {
+        let Some(Change::Automation(Method::POST, _, body)) = Record::Job.command(
+            &schedule_defaults(),
+            json!({"name":"Briefing","prompt":"Summarize.","agent_id":"restricted-zot"}),
+        )?
+        else {
+            panic!("Expected a new job");
+        };
+        assert_eq!(body["agent_id"], "restricted-zot");
+        assert_eq!(body["allowed_tools"], json!([]));
         Ok(())
     }
 
