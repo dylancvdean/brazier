@@ -15,6 +15,7 @@ pub struct Options {
     pub reasoning: Option<bool>,
     pub temperature: Option<f32>,
     pub tokens: Option<u32>,
+    pub context_length: Option<u32>,
     pub files: Vec<std::path::PathBuf>,
     pub restored: Vec<Value>,
     pub private: bool,
@@ -45,6 +46,9 @@ impl Options {
         }
         if let Some(tokens) = self.tokens {
             body["max_tokens"] = json!(tokens)
+        }
+        if let Some(ctx_len) = self.context_length {
+            body["context_length"] = json!(ctx_len)
         }
         body
     }
@@ -135,6 +139,7 @@ pub enum Event {
     Status(String),
     Ready,
     Saved(String),
+    StreamFinished(String, Result<()>),
     Finished(Result<()>),
 }
 
@@ -146,6 +151,12 @@ pub struct QueueClient {
     api: std::sync::Arc<Daemon>,
     runtime: tokio::runtime::Handle,
     events: Events,
+}
+
+impl QueueClient {
+    pub fn api(&self) -> std::sync::Arc<Daemon> {
+        self.api.clone()
+    }
 }
 
 pub fn fast_model(stats: &Value) -> bool {
@@ -497,14 +508,14 @@ fn frame(line: &[u8], events: &Events, answer: &mut String) -> Result<bool> {
     Ok(false)
 }
 
-async fn stream(
+async fn stream_cancelable(
     api: &Daemon,
     events: &Events,
     id: &str,
     model: &str,
     history: &[Value],
     options: &Options,
-    jobs: &mut UnboundedReceiver<Job>,
+    cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     let parent = history.last().context("Empty turn")?["id"]
         .as_str()
@@ -524,10 +535,12 @@ async fn stream(
     let mut pending = Vec::new();
     loop {
         tokio::select! {
-            job=jobs.recv()=>match job{
-                Some(Job::Stop) if options.private=>return Ok(()), Some(Job::Stop)=>cancel(api,id).await?,
-                None=>return Ok(()),
-                _=>{}
+            _ = &mut *cancel_rx => {
+                if options.private {
+                    return Ok(());
+                }
+                cancel(api, id).await?;
+                return Ok(());
             },
             chunk=response.chunk()=>{
                 let Some(bytes)=chunk? else{bail!("Reply stream interrupted.")};
@@ -548,6 +561,121 @@ async fn stream(
             }
         }
     }
+}
+
+async fn run_stream_job(
+    api: Daemon,
+    job: Job,
+    events: Events,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut chat_id = String::new();
+    let result: Result<()> = async {
+        match job {
+            Job::Regenerate {
+                chat,
+                model,
+                history,
+                options,
+            } => {
+                chat_id = chat.clone();
+                anyhow::ensure!(
+                    history.last().is_some_and(|m| m["role"] == "user"),
+                    "Choose a user message"
+                );
+                if !options.private && active_turn(&api, &chat).await? {
+                    sync(&api, &events, &chat).await?;
+                    bail!("Wait for the current response before regenerating")
+                }
+                let result =
+                    stream_cancelable(&api, &events, &chat, &model, &history, &options, &mut cancel_rx)
+                        .await;
+                if options.private {
+                    return result;
+                }
+                events.unbounded_send(Event::Watching(true))?;
+                open(&api, &events, &chat).await?;
+                refresh(&api, &events).await?;
+                result?;
+            }
+            Job::Send {
+                mut chat,
+                model,
+                prompt,
+                mut history,
+                branching,
+                options,
+            } => {
+                chat_id = chat.clone();
+                if !options.private && !chat.is_empty() && active_turn(&api, &chat).await? {
+                    sync(&api, &events, &chat).await?;
+                    bail!("Wait for the current response before sending")
+                }
+                if !options.private && !chat.is_empty() && !branching {
+                    let latest = api.list(&format!("{CHATS}/{chat}/messages")).await?;
+                    if branch(&latest, None) != history {
+                        events.unbounded_send(Event::Snapshot(chat, latest, false))?;
+                        bail!("Conversation updated. Review the new messages before sending.");
+                    }
+                }
+                let content = user_content(&api, &options, &prompt, &model).await?;
+                if options.private {
+                    let saved = json!({"id":uuid::Uuid::new_v4(),"role":"user","content":content,"parent_id":history.last().map(|m|&m["id"])});
+                    history.push(saved);
+                    events.unbounded_send(Event::Saved(prompt))?;
+                    events.unbounded_send(Event::Thread(chat.clone(), history.clone()))?;
+                    return stream_cancelable(
+                        &api,
+                        &events,
+                        &chat,
+                        &model,
+                        &history,
+                        &options,
+                        &mut cancel_rx,
+                    )
+                    .await;
+                }
+                if chat.is_empty() {
+                    let title: String = prompt.chars().take(60).collect();
+                    let created = checked(
+                        api.request(Method::POST, CHATS)
+                            .json(&json!({"title":title})),
+                    )
+                    .await?
+                    .json::<Value>()
+                    .await?;
+                    chat = created["id"]
+                        .as_str()
+                        .context("Missing conversation ID")?
+                        .to_owned();
+                    chat_id = chat.clone();
+                    events.unbounded_send(Event::Created(chat.clone(), title))?;
+                }
+                let body = json!({"role":"user","content":content,"parent_id":history.last().map(|m|&m["id"])});
+                let saved = checked(
+                    api.request(Method::POST, &format!("{CHATS}/{chat}/messages"))
+                        .json(&body),
+                )
+                .await?
+                .json::<Value>()
+                .await?;
+                history.push(saved);
+                events.unbounded_send(Event::Saved(prompt))?;
+                events.unbounded_send(Event::Thread(chat.clone(), history.clone()))?;
+                let result =
+                    stream_cancelable(&api, &events, &chat, &model, &history, &options, &mut cancel_rx)
+                        .await;
+                events.unbounded_send(Event::Watching(true))?;
+                open(&api, &events, &chat).await?;
+                refresh(&api, &events).await?;
+                return result;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    .await;
+    let _ = events.unbounded_send(Event::StreamFinished(chat_id, result));
 }
 
 pub(crate) async fn user_content(
@@ -654,88 +782,12 @@ async fn execute(
         }
         Job::Open(id) => return open(api, events, &id).await,
         Job::Work(action) => return crate::workspace::execute(api, action, events, jobs).await,
-        Job::Regenerate {
-            chat,
-            model,
-            history,
-            options,
-        } => {
-            anyhow::ensure!(
-                history.last().is_some_and(|m| m["role"] == "user"),
-                "Choose a user message"
-            );
-            if !options.private && active_turn(api, &chat).await? {
-                sync(api, events, &chat).await?;
-                bail!("Wait for the current response before regenerating")
-            }
-            let result = stream(api, events, &chat, &model, &history, &options, jobs).await;
-            if options.private {
-                return result;
-            }
-            events.unbounded_send(Event::Watching(true))?;
-            open(api, events, &chat).await?;
-            result?;
-        }
-        Job::Send {
-            mut chat,
-            model,
-            prompt,
-            mut history,
-            branching,
-            options,
-        } => {
-            if !options.private && !chat.is_empty() && active_turn(api, &chat).await? {
-                sync(api, events, &chat).await?;
-                bail!("Wait for the current response before sending")
-            }
-            if !options.private && !chat.is_empty() && !branching {
-                let latest = api.list(&format!("{CHATS}/{chat}/messages")).await?;
-                if branch(&latest, None) != history {
-                    events.unbounded_send(Event::Snapshot(chat, latest, false))?;
-                    bail!("Conversation updated. Review the new messages before sending.");
-                }
-            }
-            let content = user_content(api, &options, &prompt, &model).await?;
-            if options.private {
-                let saved = json!({"id":uuid::Uuid::new_v4(),"role":"user","content":content,"parent_id":history.last().map(|m|&m["id"])});
-                history.push(saved);
-                events.unbounded_send(Event::Saved(prompt))?;
-                events.unbounded_send(Event::Thread(chat.clone(), history.clone()))?;
-                return stream(api, events, &chat, &model, &history, &options, jobs).await;
-            }
-            if chat.is_empty() {
-                let title: String = prompt.chars().take(60).collect();
-                let created = checked(
-                    api.request(Method::POST, CHATS)
-                        .json(&json!({"title":title})),
-                )
-                .await?
-                .json::<Value>()
-                .await?;
-                chat = created["id"]
-                    .as_str()
-                    .context("Missing conversation ID")?
-                    .to_owned();
-                events.unbounded_send(Event::Created(chat.clone(), title))?;
-            }
-            let body = json!({"role":"user","content":content,"parent_id":history.last().map(|m|&m["id"])});
-            let saved = checked(
-                api.request(Method::POST, &format!("{CHATS}/{chat}/messages"))
-                    .json(&body),
-            )
-            .await?
-            .json::<Value>()
-            .await?;
-            history.push(saved);
-            events.unbounded_send(Event::Saved(prompt))?;
-            events.unbounded_send(Event::Thread(chat.clone(), history.clone()))?;
-            let result = stream(api, events, &chat, &model, &history, &options, jobs).await;
-            events.unbounded_send(Event::Watching(true))?;
-            open(api, events, &chat).await?;
-            refresh(api, events).await?;
-            return result;
-        }
-        Job::UseRecording | Job::Mute(_) | Job::Stop | Job::Connect(_) => return Ok(()),
+        Job::Regenerate { .. }
+        | Job::Send { .. }
+        | Job::UseRecording
+        | Job::Mute(_)
+        | Job::Stop
+        | Job::Connect(_) => return Ok(()),
         Job::Refresh => {}
     }
     refresh(api, events).await
@@ -750,6 +802,8 @@ async fn local() -> Result<Daemon> {
 pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
     let mut api: Option<Daemon> = None;
     let mut remote: Option<Daemon> = None;
+    let mut active_stream: Option<(tokio::sync::oneshot::Sender<()>, tokio::task::AbortHandle)> =
+        None;
     let mut next = jobs.recv().await;
     while let Some(job) = next {
         if let Job::Poll(poll) = job {
@@ -813,9 +867,58 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             };
             continue;
         }
-        if matches!(job, Job::UseRecording | Job::Stop | Job::Mute(_)) {
+        if matches!(job, Job::Stop) {
+            if let Some((tx, _)) = active_stream.take() {
+                let _ = tx.send(());
+            }
             next = jobs.recv().await;
             continue;
+        }
+        if matches!(job, Job::Send { .. } | Job::Regenerate { .. }) {
+            let bg = if let Some(host) = remote.as_ref() {
+                host.background_client()
+            } else {
+                if api.is_none() {
+                    match local().await {
+                        Ok(host) => api = Some(host),
+                        Err(err) => {
+                            let chat_id = match &job {
+                                Job::Send { chat, .. } | Job::Regenerate { chat, .. } => {
+                                    chat.clone()
+                                }
+                                _ => String::new(),
+                            };
+                            let _ = events.unbounded_send(Event::StreamFinished(chat_id, Err(err)));
+                            next = jobs.recv().await;
+                            continue;
+                        }
+                    }
+                }
+                api.as_ref().unwrap().background_client()
+            };
+            if let Some((_, handle)) = active_stream.take() {
+                handle.abort();
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(run_stream_job(bg, job, events.clone(), rx));
+            active_stream = Some((tx, handle.abort_handle()));
+            next = jobs.recv().await;
+            continue;
+        }
+        if matches!(job, Job::UseRecording | Job::Mute(_)) {
+            next = jobs.recv().await;
+            continue;
+        }
+        if matches!(
+            job,
+            Job::Connect(_)
+                | Job::Work(
+                    crate::workspace::Action::Claim(..)
+                        | crate::workspace::Action::Reconnect(_)
+                )
+        ) && let Some((_, handle)) = active_stream.take()
+        {
+            handle.abort();
         }
         // A rejected remote connection must not tear down the working local daemon.
         let connecting = matches!(

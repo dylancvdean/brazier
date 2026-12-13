@@ -197,13 +197,13 @@ pub async fn claim(review: Value, save: bool) -> Result<(Daemon, Option<Profile>
     Ok((candidate, None))
 }
 
-// The existing daemon helper owns Keychain access. Never forward the raw
+// The existing daemon helper owns credential storage. Never forward the raw
 // credential list to a UI event, an argument list or a diagnostic.
 async fn shared(request: Value) -> Result<Vec<Value>> {
     use std::process::Stdio;
     use tokio::{io::AsyncWriteExt, process::Command};
-    ensure!(cfg!(target_os = "macos"), "Keychain profiles require macOS");
-    let binary = std::env::current_exe()?.with_file_name("brazierd");
+    let binary = std::env::current_exe()?
+        .with_file_name(format!("brazierd{}", std::env::consts::EXE_SUFFIX));
     let mut child = Command::new(binary)
         .arg("--data-dir")
         .arg(brazier_protocol::desktop::default_data_dir())
@@ -222,7 +222,11 @@ async fn shared(request: Value) -> Result<Vec<Value>> {
     let result = tokio::time::timeout(Duration::from_secs(45), child.wait_with_output()).await??;
     ensure!(
         result.status.success(),
-        "Could not access shared connections. Check Keychain access."
+        if cfg!(target_os = "macos") {
+            "Could not access shared connections. Check Keychain access."
+        } else {
+            "Could not access saved connections."
+        }
     );
     let mut response: Value = serde_json::from_slice(&result.stdout)?;
     Ok(serde_json::from_value(response["profiles"].take())?)

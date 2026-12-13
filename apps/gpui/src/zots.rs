@@ -1,0 +1,997 @@
+use super::*;
+use crate::daemon::checked;
+use crate::panels::form;
+use reqwest::Method;
+use serde_json::json;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ZotTab {
+    Chat,
+    Tasks,
+    Settings,
+}
+
+pub struct ZotsState {
+    pub selected_id: Option<String>,
+    pub tab: ZotTab,
+    pub messages: Vec<Value>,
+    pub activity: Vec<Value>,
+    pub loading: bool,
+    pub streaming: bool,
+    pub streaming_reply: String,
+    pub error: Option<String>,
+    pub show_quiet: bool,
+    pub draft: Entity<TextareaState>,
+    pub goal_title: Entity<InputState>,
+    pub goal_prompt: Entity<InputState>,
+    pub goal_cadence_mins: u64,
+    pub steer_goal: Option<String>,
+    pub steer_input: Entity<InputState>,
+    pub edit_name: Entity<InputState>,
+    pub edit_role: Entity<InputState>,
+    pub edit_instructions: Entity<TextareaState>,
+    pub scroll: ScrollHandle,
+}
+
+impl ZotsState {
+    pub fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
+        let draft = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(2)
+                .submit_on_enter(true)
+                .placeholder("Message this Zot…")
+        });
+        cx.subscribe_in(&draft, window, |v, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. })
+                && v.page == Page::Zots
+                && v.zots.tab == ZotTab::Chat
+            {
+                v.zot_send_message(window, cx);
+            }
+        })
+        .detach();
+        Self {
+            selected_id: None,
+            tab: ZotTab::Chat,
+            messages: Vec::new(),
+            activity: Vec::new(),
+            loading: false,
+            streaming: false,
+            streaming_reply: String::new(),
+            error: None,
+            show_quiet: false,
+            draft,
+            goal_title: cx.new(|cx| InputState::new(window, cx).placeholder("Task title")),
+            goal_prompt: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("What should this Zot monitor or work on?")
+            }),
+            goal_cadence_mins: 1440,
+            steer_goal: None,
+            steer_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Steering note for next review…")
+            }),
+            edit_name: cx.new(|cx| InputState::new(window, cx).placeholder("Zot name")),
+            edit_role: cx.new(|cx| InputState::new(window, cx).placeholder("Role (optional)")),
+            edit_instructions: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(4)
+                    .placeholder("Standing instructions for this Zot…")
+            }),
+            scroll: ScrollHandle::new(),
+        }
+    }
+}
+
+impl Desktop {
+    pub fn select_zot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.zots.selected_id = Some(id.clone());
+        self.zots.error = None;
+        self.zots.streaming_reply.clear();
+        self.zots.steer_goal = None;
+        if let Some(agent) = self
+            .panel["agents"]
+            .as_array()
+            .and_then(|list| list.iter().find(|a| a["id"] == id))
+            .cloned()
+        {
+            self.zots
+                .edit_name
+                .update(cx, |s, cx| s.set_value(text(&agent["name"]), window, cx));
+            self.zots
+                .edit_role
+                .update(cx, |s, cx| s.set_value(text(&agent["role"]), window, cx));
+            self.zots.edit_instructions.update(cx, |s, cx| {
+                s.set_value(text(&agent["instructions"]), window, cx)
+            });
+        }
+        self.zot_load_detail(&id, cx);
+        cx.notify();
+    }
+
+    fn zot_load_detail(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let agent_id = id.to_owned();
+        self.zots.loading = true;
+        let handle = self.runtime.spawn(async move {
+            let msgs_resp = checked(client.request(
+                Method::GET,
+                &format!("/api/v1/automations/agents/{agent_id}/messages"),
+            ))
+            .await?
+            .json::<Value>()
+            .await?;
+            let _ = client
+                .request(
+                    Method::POST,
+                    &format!("/api/v1/automations/agents/{agent_id}/messages/read"),
+                )
+                .json(&json!({}))
+                .send()
+                .await;
+            let act_resp = checked(client.request(Method::GET, "/api/v1/automations/activity"))
+                .await
+                .ok();
+            let activity = match act_resp {
+                Some(r) => r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v["data"].as_array().cloned())
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let messages = msgs_resp["data"]
+                .as_array()
+                .or_else(|| msgs_resp["messages"].as_array())
+                .cloned()
+                .unwrap_or_default();
+            anyhow::Ok((agent_id, messages, activity))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = handle
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                v.zots.loading = false;
+                match result {
+                    Ok((agent_id, messages, activity)) => {
+                        if v.zots.selected_id.as_deref() == Some(agent_id.as_str()) {
+                            v.zots.messages = messages;
+                            v.zots.activity = activity;
+                            v.zots.scroll.scroll_to_bottom();
+                        }
+                    }
+                    Err(e) => v.zots.error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn zot_send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent_id) = self.zots.selected_id.clone() else {
+            return;
+        };
+        if self.zots.streaming {
+            return;
+        }
+        let content = self.zots.draft.read(cx).value().trim().to_owned();
+        if content.is_empty() {
+            return;
+        }
+        self.zot_send_prompt(agent_id, content, window, cx);
+    }
+
+    fn zot_send_prompt(
+        &mut self,
+        agent_id: String,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        self.zots
+            .draft
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.zots.streaming = true;
+        self.zots.streaming_reply.clear();
+        self.zots.error = None;
+        self.zots
+            .messages
+            .push(json!({"role": "user", "content": content}));
+        self.zots.scroll.scroll_to_bottom();
+
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
+        let aid = agent_id.clone();
+        let handle = self.runtime.spawn(async move {
+            let mut resp = checked(
+                client
+                    .request(
+                        Method::POST,
+                        &format!("/api/v1/automations/agents/{aid}/messages/stream"),
+                    )
+                    .header("accept", "text/event-stream")
+                    .json(&json!({"content": content})),
+            )
+            .await?;
+            let mut pending = Vec::new();
+            while let Some(bytes) = resp.chunk().await? {
+                for part in bytes.split_inclusive(|b| *b == b'\n') {
+                    pending.extend_from_slice(part);
+                    if part.ends_with(b"\n") {
+                        if let Ok(line) = std::str::from_utf8(&pending)
+                            && let Some(data) = line.strip_prefix("data:").map(str::trim)
+                            && !data.is_empty()
+                            && data != "[DONE]"
+                            && let Ok(v) = serde_json::from_str::<Value>(data)
+                        {
+                            if let Some(delta) = v["delta"]
+                                .as_str()
+                                .or_else(|| v["content"].as_str())
+                                .or_else(|| v["choices"][0]["delta"]["content"].as_str())
+                            {
+                                let _ = tx.unbounded_send(delta.to_owned());
+                            }
+                        }
+                        pending.clear();
+                    }
+                }
+            }
+            anyhow::Ok(())
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some(delta) = rx.next().await {
+                if this
+                    .update(cx, |v, cx| {
+                        v.zots.streaming_reply.push_str(&delta);
+                        v.zots.scroll.scroll_to_bottom();
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let result = handle
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                v.zots.streaming = false;
+                v.zots.streaming_reply.clear();
+                if let Err(e) = result {
+                    v.zots.error = Some(format!("{e:#}"));
+                }
+                v.zot_load_detail(&agent_id, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn zot_mutate(
+        &mut self,
+        method: Method,
+        path: String,
+        body: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let selected = self.zots.selected_id.clone();
+        self.zots.loading = true;
+        self.zots.error = None;
+        let handle = self.runtime.spawn(async move {
+            let req = client.request(method, &path);
+            let req = if body.is_null() { req } else { req.json(&body) };
+            checked(req).await?;
+            let overview = checked(client.request(Method::GET, "/api/v1/automations/overview"))
+                .await?
+                .json::<Value>()
+                .await?;
+            anyhow::Ok(overview)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = handle
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                v.zots.loading = false;
+                match result {
+                    Ok(overview) => {
+                        v.panel = overview;
+                        if let Some(id) = selected {
+                            v.zot_load_detail(&id, cx);
+                        }
+                    }
+                    Err(e) => v.zots.error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn zots_sidebar_list(&self, cx: &Context<Self>) -> Div {
+        let agents = self.panel["agents"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let mut active_list = column().gap(px(2.));
+        let mut retired_list = column().gap(px(2.));
+        let mut has_retired = false;
+        for (i, agent) in agents.iter().enumerate() {
+            let id = text(&agent["id"]);
+            let name = text(&agent["name"]);
+            let status = text(&agent["status"]);
+            let unread = agent["unread_count"].as_u64().unwrap_or(0);
+            let selected = self.zots.selected_id.as_deref() == Some(id.as_str());
+            if status == "retired" {
+                has_retired = true;
+                let restore_id = id.clone();
+                retired_list = retired_list.child(
+                    row()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .justify_between()
+                        .child(caption(name, cx))
+                        .child(
+                            control(("restore-zot", i), "Restore", false, cx).on_click(
+                                cx.listener(move |v, _, _, cx| {
+                                    v.zot_mutate(
+                                        Method::POST,
+                                        format!("/api/v1/automations/agents/{restore_id}/restore"),
+                                        json!({}),
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        ),
+                );
+                continue;
+            }
+            let click_id = id.clone();
+            let label = if unread > 0 {
+                format!("{name} ({unread})")
+            } else {
+                name
+            };
+            active_list = active_list.child(
+                list_button(("zot-nav", i), label, selected, cx).on_click(cx.listener(
+                    move |v, _, window, cx| {
+                        v.select_zot(click_id.clone(), window, cx);
+                    },
+                )),
+            );
+        }
+        column()
+            .gap_2()
+            .child(active_list)
+            .when(has_retired, |d| {
+                d.child(caption("Retired", cx).px(px(10.)).pt_2())
+                    .child(retired_list)
+            })
+    }
+
+    pub fn zots_workspace(&self, cx: &Context<Self>) -> Div {
+        let agents = self.panel["agents"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let selected_agent = self
+            .zots
+            .selected_id
+            .as_ref()
+            .and_then(|id| agents.iter().find(|a| a["id"] == *id))
+            .or_else(|| agents.iter().find(|a| a["status"] != "retired"));
+
+        let Some(agent) = selected_agent else {
+            return column()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .gap_3()
+                .child(tile(false, cx))
+                .child(page_title("Meet Zot"))
+                .child(caption(
+                    "Create a persistent agent that monitors goals, runs scheduled checks, and messages you proactively.",
+                    cx,
+                ))
+                .child(
+                    section_card(cx)
+                        .w(px(420.))
+                        .child(
+                            row()
+                                .gap_2()
+                                .child("Model")
+                                .child(div().flex_1().min_w_0().child(self.model_button(cx))),
+                        )
+                        .child(form(
+                            &self.fields.zot,
+                            "Create Zot",
+                            |v, name, _| Command::NewZot(name, v.model.clone()),
+                            cx,
+                        )),
+                );
+        };
+
+        let agent_id = text(&agent["id"]);
+        let name = text(&agent["name"]);
+        let status = text(&agent["status"]);
+        let paused_global = self.panel["settings"]["paused"] == true;
+
+        let tab_bar = group(cx)
+            .child(
+                segment("zot-tab-chat", "Chat", self.zots.tab == ZotTab::Chat, cx).on_click(
+                    cx.listener(|v, _, _, cx| {
+                        v.zots.tab = ZotTab::Chat;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                segment("zot-tab-tasks", "Tasks", self.zots.tab == ZotTab::Tasks, cx).on_click(
+                    cx.listener(|v, _, _, cx| {
+                        v.zots.tab = ZotTab::Tasks;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                segment(
+                    "zot-tab-settings",
+                    "Settings",
+                    self.zots.tab == ZotTab::Settings,
+                    cx,
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.zots.tab = ZotTab::Settings;
+                    cx.notify();
+                })),
+            );
+
+        let header = row()
+            .px_5()
+            .py_3()
+            .justify_between()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                row()
+                    .gap_2()
+                    .child(page_title("Zot"))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(name),
+                    )
+                    .when(!status.is_empty(), |r| {
+                        r.child(
+                            caption(status.clone(), cx)
+                                .rounded(px(4.))
+                                .bg(cx.theme().accent)
+                                .text_color(cx.theme().primary)
+                                .px_2()
+                                .py(px(2.)),
+                        )
+                    }),
+            )
+            .child(tab_bar);
+
+        let content = match self.zots.tab {
+            ZotTab::Chat => self.zot_chat_pane(&agent_id, cx),
+            ZotTab::Tasks => self.zot_tasks_pane(&agent_id, cx),
+            ZotTab::Settings => self.zot_settings_pane(agent, cx),
+        };
+
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(header)
+            .when(paused_global, |d| {
+                d.child(notice(
+                    "Host automations are currently paused. Resume them in Manage → Automations.",
+                    cx,
+                ))
+            })
+            .when_some(self.zots.error.as_ref(), |d, err| d.child(notice(err, cx)))
+            .child(content)
+    }
+
+    fn zot_chat_pane(&self, agent_id: &str, cx: &Context<Self>) -> Div {
+        let mut thread = column()
+            .id("zot-chat-scroll")
+            .track_scroll(&self.zots.scroll)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_5()
+            .gap_3();
+
+        if self.zots.messages.is_empty() && !self.zots.streaming {
+            let mut chips = row().gap_2().flex_wrap();
+            for (i, prompt) in [
+                "What are you tracking right now?",
+                "Check for updates on my active goals",
+                "Summarize recent background activity",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let aid = agent_id.to_owned();
+                chips = chips.child(
+                    control(("zot-starter", i), prompt, false, cx).on_click(cx.listener(
+                        move |v, _, window, cx| {
+                            v.zot_send_prompt(aid.clone(), prompt.to_owned(), window, cx);
+                        },
+                    )),
+                );
+            }
+            thread = thread.child(
+                column()
+                    .gap_2()
+                    .py_6()
+                    .child(caption("Start a conversation with this Zot", cx))
+                    .child(chips),
+            );
+        }
+
+        for (i, msg) in self.zots.messages.iter().enumerate() {
+            let user = msg["role"] == "user";
+            let kind = text(&msg["kind"]);
+            let needs_input = kind == "needs_input" || msg["needs_input"] == true;
+            let body = text(&msg["content"]);
+            let aid = agent_id.to_owned();
+            thread = thread.child(
+                card(cx, 10.)
+                    .p_3()
+                    .when(needs_input, |c| {
+                        c.border_color(cx.theme().primary.opacity(0.6))
+                            .bg(cx.theme().primary.opacity(0.06))
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(12.5))
+                                    .child(if user { "You" } else { "Zot" }),
+                            )
+                            .when(!kind.is_empty() && kind != "chat", |r| {
+                                r.child(caption(kind, cx))
+                            }),
+                    )
+                    .child(markdown(("zot-msg", i), &body))
+                    .when(needs_input, |d| {
+                        d.child(
+                            control(("zot-resume", i), "Resume & Run Now", true, cx).on_click(
+                                cx.listener(move |v, _, window, cx| {
+                                    v.zot_send_prompt(
+                                        aid.clone(),
+                                        "Please proceed and run the check now.".into(),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        )
+                    }),
+            );
+        }
+
+        if self.zots.streaming {
+            thread = thread.child(
+                card(cx, 10.)
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(caption("Zot is replying…", cx))
+                    .when(!self.zots.streaming_reply.is_empty(), |d| {
+                        d.child(markdown("zot-stream", &self.zots.streaming_reply))
+                    }),
+            );
+        }
+
+        let composer = row()
+            .px_5()
+            .pb_4()
+            .pt_2()
+            .gap_2()
+            .items_end()
+            .child(div().flex_1().child(Textarea::new(&self.zots.draft)))
+            .child(
+                control("zot-send", "Send", true, cx)
+                    .disabled(
+                        self.zots.streaming
+                            || self.zots.draft.read(cx).value().trim().is_empty(),
+                    )
+                    .on_click(cx.listener(|v, _, window, cx| {
+                        v.zot_send_message(window, cx);
+                    })),
+            );
+
+        column().flex_1().min_h_0().child(thread).child(composer)
+    }
+
+    fn zot_tasks_pane(&self, agent_id: &str, cx: &Context<Self>) -> Div {
+        let mut body = column()
+            .id("zot-tasks-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_5()
+            .gap_3();
+
+        let aid_create = agent_id.to_owned();
+        let mut cadence_row = row().gap_2();
+        for (label, mins) in [
+            ("4h", 240u64),
+            ("12h", 720),
+            ("Daily", 1440),
+            ("Weekly", 10080),
+        ] {
+            cadence_row = cadence_row.child(
+                control(("cadence", mins as usize), label, self.zots.goal_cadence_mins == mins, cx)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.zots.goal_cadence_mins = mins;
+                        cx.notify();
+                    })),
+            );
+        }
+        body = body.child(
+            section_card(cx)
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("New Task / Goal"))
+                .child(Input::new(&self.zots.goal_title))
+                .child(Input::new(&self.zots.goal_prompt))
+                .child(cadence_row)
+                .child(
+                    control("zot-add-goal", "Create Task", true, cx)
+                        .disabled(
+                            self.zots.loading
+                                || self.zots.goal_title.read(cx).value().trim().is_empty(),
+                        )
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            let title = v.zots.goal_title.read(cx).value().trim().to_owned();
+                            let prompt = v.zots.goal_prompt.read(cx).value().trim().to_owned();
+                            let mins = v.zots.goal_cadence_mins;
+                            v.zots
+                                .goal_title
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            v.zots
+                                .goal_prompt
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            v.zot_mutate(
+                                Method::POST,
+                                format!("/api/v1/automations/agents/{aid_create}/goals"),
+                                json!({
+                                    "title": title,
+                                    "instructions": if prompt.is_empty() { title.clone() } else { prompt },
+                                    "interval_minutes": mins,
+                                }),
+                                cx,
+                            );
+                        })),
+                ),
+        );
+
+        let goals: Vec<&Value> = self.panel["goals"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter(|g| g["agent_id"] == agent_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut goals_card = section_card(cx).child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("Goals ({})", goals.len())),
+        );
+        if goals.is_empty() {
+            goals_card = goals_card.child(caption("No goals assigned to this Zot yet.", cx));
+        }
+        for (i, goal) in goals.iter().enumerate() {
+            let gid = text(&goal["id"]);
+            let title = text(&goal["title"]);
+            let status = text(&goal["status"]);
+            let summary = text(&goal["progress_summary"]);
+            let steering = self.zots.steer_goal.as_deref() == Some(gid.as_str());
+            let run_id = gid.clone();
+            let steer_open_id = gid.clone();
+            let steer_save_id = gid.clone();
+            let del_id = gid.clone();
+            goals_card = goals_card.child(
+                column()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                            .child(caption(status, cx)),
+                    )
+                    .when(!summary.is_empty(), |d| d.child(caption(summary, cx)))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                control(("goal-run", i), "Run Now", false, cx).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.zot_mutate(
+                                            Method::POST,
+                                            format!("/api/v1/automations/goals/{run_id}/run"),
+                                            json!({}),
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            )
+                            .child(
+                                control(("goal-steer", i), "Steer", steering, cx).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.zots.steer_goal = if steering {
+                                            None
+                                        } else {
+                                            Some(steer_open_id.clone())
+                                        };
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                control(("goal-del", i), "Delete", false, cx).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.zot_mutate(
+                                            Method::DELETE,
+                                            format!("/api/v1/automations/goals/{del_id}"),
+                                            Value::Null,
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            ),
+                    )
+                    .when(steering, |d| {
+                        d.child(
+                            row()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&self.zots.steer_input)))
+                                .child(
+                                    control(("goal-steer-send", i), "Apply", true, cx).on_click(
+                                        cx.listener(move |v, _, window, cx| {
+                                            let note = v
+                                                .zots
+                                                .steer_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_owned();
+                                            v.zots
+                                                .steer_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            v.zots.steer_goal = None;
+                                            if !note.is_empty() {
+                                                v.zot_mutate(
+                                                    Method::POST,
+                                                    format!(
+                                                        "/api/v1/automations/goals/{steer_save_id}/steer"
+                                                    ),
+                                                    json!({"note": note}),
+                                                    cx,
+                                                );
+                                            }
+                                        }),
+                                    ),
+                                ),
+                        )
+                    }),
+            );
+        }
+        body = body.child(goals_card);
+
+        let mut act_card = section_card(cx).child(
+            row()
+                .justify_between()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Background Activity"))
+                .child(
+                    control("zot-quiet", "Show quiet checks", self.zots.show_quiet, cx).on_click(
+                        cx.listener(|v, _, _, cx| {
+                            v.zots.show_quiet = !v.zots.show_quiet;
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        );
+        let filtered: Vec<&Value> = self
+            .zots
+            .activity
+            .iter()
+            .filter(|a| {
+                (a["agent_id"].is_null() || a["agent_id"] == agent_id)
+                    && (self.zots.show_quiet || a["status"] != "quiet")
+            })
+            .take(20)
+            .collect();
+        if filtered.is_empty() {
+            act_card = act_card.child(caption("No recent background activity.", cx));
+        }
+        for (i, item) in filtered.iter().enumerate() {
+            let status = text(&item["status"]);
+            let summary = text(&item["summary"]);
+            let act_id = text(&item["id"]);
+            act_card = act_card.child(
+                row()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .child(format!("{} · {}", text(&item["title"]), status))
+                            .when(!summary.is_empty(), |d| d.child(caption(summary, cx))),
+                    )
+                    .when(status == "running", |r| {
+                        r.child(
+                            control(("act-cancel", i), "Cancel", false, cx).on_click(cx.listener(
+                                move |v, _, _, cx| {
+                                    v.zot_mutate(
+                                        Method::POST,
+                                        format!("/api/v1/automations/activity/{act_id}/cancel"),
+                                        json!({}),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                    }),
+            );
+        }
+        column().flex_1().min_h_0().child(body.child(act_card))
+    }
+
+    fn zot_settings_pane(&self, agent: &Value, cx: &Context<Self>) -> Div {
+        let aid = text(&agent["id"]);
+        let paused = agent["status"] == "paused";
+        let save_id = aid.clone();
+        let toggle_id = aid.clone();
+        let retire_id = aid.clone();
+        let clear_id = aid.clone();
+        column().flex_1().min_h_0().child(
+            column()
+                .id("zot-settings-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_5()
+                .gap_3()
+                .child(
+                    section_card(cx)
+                        .child(caption("Name", cx))
+                        .child(Input::new(&self.zots.edit_name))
+                        .child(caption("Role", cx))
+                        .child(Input::new(&self.zots.edit_role))
+                        .child(caption("Standing Instructions", cx))
+                        .child(Textarea::new(&self.zots.edit_instructions))
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(
+                                    control("zot-save-settings", "Save Settings", true, cx)
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            let name = v
+                                                .zots
+                                                .edit_name
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_owned();
+                                            let role = v
+                                                .zots
+                                                .edit_role
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_owned();
+                                            let instructions = v
+                                                .zots
+                                                .edit_instructions
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_owned();
+                                            v.zot_mutate(
+                                                Method::PATCH,
+                                                format!("/api/v1/automations/agents/{save_id}"),
+                                                json!({
+                                                    "name": name,
+                                                    "role": role,
+                                                    "instructions": instructions,
+                                                }),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    control(
+                                        "zot-pause-toggle",
+                                        if paused { "Resume Zot" } else { "Pause Zot" },
+                                        false,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        let op = if paused { "resume" } else { "pause" };
+                                        v.zot_mutate(
+                                            Method::POST,
+                                            format!("/api/v1/automations/agents/{toggle_id}/{op}"),
+                                            json!({}),
+                                            cx,
+                                        );
+                                    })),
+                                )
+                                .child(
+                                    control("zot-clear-chat", "Clear Chat", false, cx).on_click(
+                                        cx.listener(move |v, _, _, cx| {
+                                            v.zot_mutate(
+                                                Method::DELETE,
+                                                format!(
+                                                    "/api/v1/automations/agents/{clear_id}/messages"
+                                                ),
+                                                Value::Null,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    control("zot-retire", "Retire Zot", false, cx).on_click(
+                                        cx.listener(move |v, _, _, cx| {
+                                            v.zot_mutate(
+                                                Method::POST,
+                                                format!(
+                                                    "/api/v1/automations/agents/{retire_id}/retire"
+                                                ),
+                                                json!({}),
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                                ),
+                        ),
+                )
+                .child(
+                    section_card(cx)
+                        .child(caption("Create another Zot or configure global limits", cx))
+                        .child(form(
+                            &self.fields.zot,
+                            "Create Zot",
+                            |v, name, _| Command::NewZot(name, v.model.clone()),
+                            cx,
+                        ))
+                        .child(task(
+                            "zot-open-automations",
+                            "Manage Automations…",
+                            Command::Visit(Page::Preferences(settings::Section::Automations)),
+                            cx,
+                        )),
+                ),
+        )
+    }
+}

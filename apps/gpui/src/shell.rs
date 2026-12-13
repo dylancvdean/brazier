@@ -118,6 +118,7 @@ pub(super) enum Entry {
     Visit(Page),
     Mode(usize),
     Connections,
+    Welcome,
     Model(String),
     Chat(String),
 }
@@ -252,6 +253,7 @@ pub enum Picker {
     Models,
     Settings,
     Tools,
+    Welcome,
 }
 
 fn model_detail(model: &Value) -> String {
@@ -330,7 +332,7 @@ impl Desktop {
         }
     }
 
-    fn open_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker_return = window.focused(cx);
         self.picker = Some(Picker::Downloads);
         self.download_error = None;
@@ -449,7 +451,19 @@ impl Desktop {
             Entry::Background => self.background(window, cx),
             Entry::Quit => cx.quit(),
             Entry::Stop => self.stop_response(),
-            Entry::Sidebar => self.sidebar_visible = !self.sidebar_visible,
+            Entry::Sidebar => {
+                self.sidebar_visible = !self.sidebar_visible;
+                if !cfg!(test) {
+                    let mut prefs = self.appearance.clone();
+                    if !prefs.is_object() {
+                        prefs = serde_json::json!({});
+                    }
+                    prefs["sidebar_visible"] = serde_json::json!(self.sidebar_visible);
+                    if settings::appearance::save(&prefs).is_ok() {
+                        self.appearance = prefs;
+                    }
+                }
+            }
             Entry::Downloads => self.open_downloads(window, cx),
             Entry::CheckUpdates if cfg!(sparkle) => self.updater.check(),
             _ if self.busy => return,
@@ -467,6 +481,7 @@ impl Desktop {
                 self.refresh_hosts(cx);
                 self.open_connections(window, cx);
             }
+            Entry::Welcome => self.open_welcome(window, cx),
             Entry::Mode(i) => {
                 let page = enabled_modes(&self.modes).nth(*i);
                 if let Some(page) = page {
@@ -524,6 +539,7 @@ impl Desktop {
         if commands {
             add("New Chat", "Chat", Entry::New);
             add("Manage Connections…", "Switch host", Entry::Connections);
+            add("Welcome to Brazier…", "Setup", Entry::Welcome);
             add("New Incognito Chat", "Chat", Entry::Incognito);
             add("Choose Model…", "Chat", Entry::ChooseModel);
             add("Check for Updates…", "Brazier", Entry::CheckUpdates);
@@ -668,7 +684,12 @@ impl Desktop {
                     .when(
                         matches!(
                             self.picker,
-                            Some(Picker::Commands | Picker::Downloads | Picker::Connections)
+                            Some(
+                        Picker::Commands
+                            | Picker::Downloads
+                            | Picker::Connections
+                            | Picker::Welcome,
+                    )
                         ),
                         |d| d.bg(black().opacity(0.38)),
                     )
@@ -676,6 +697,9 @@ impl Desktop {
             );
         if self.picker == Some(Picker::Hosts) {
             return backdrop.child(self.host_popover(cx));
+        }
+        if self.picker == Some(Picker::Welcome) {
+            return backdrop.child(self.welcome_overlay(cx));
         }
         let popup = card(cx, 12.)
             .occlude()
@@ -1082,19 +1106,50 @@ impl Desktop {
             }
             empty = false;
             let id = text(&c["id"]);
-            list = list.child(
-                list_button(
-                    ("chat", i),
-                    title.replace(['\n', '\r'], " "),
-                    self.page == Page::Chat && self.chat == id,
-                    cx,
+            let active = self.page == Page::Chat && self.chat == id;
+            let open_id = id.clone();
+            let export_id = id.clone();
+            let del_id = id.clone();
+            let row_item = row()
+                .w_full()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        list_button(
+                            ("chat", i),
+                            title.replace(['\n', '\r'], " "),
+                            active,
+                            cx,
+                        )
+                        .tooltip(title)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.start(Job::Open(open_id.clone()));
+                            cx.notify()
+                        })),
+                    ),
                 )
-                .tooltip(title)
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.start(Job::Open(id.clone()));
-                    cx.notify()
-                })),
-            );
+                .when(active && !self.busy, |r| {
+                    r.child(
+                        icon_button(("chat-export", i), Glyph::Download, "Export chat JSON")
+                            .ghost()
+                            .size(px(22.))
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(cx.listener(move |v, _, _, _| {
+                                v.start(Job::Work(Command::Export(export_id.clone())));
+                            })),
+                    )
+                    .child(
+                        icon_button(("chat-del", i), Glyph::Trash, "Delete chat")
+                            .ghost()
+                            .size(px(22.))
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(cx.listener(move |v, _, _, _| {
+                                v.start(Job::Work(Command::Remove(del_id.clone())));
+                            })),
+                    )
+                });
+            list = list.child(row_item);
         }
         if empty {
             list = list.child(

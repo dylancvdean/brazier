@@ -1,0 +1,601 @@
+use super::*;
+use crate::daemon::checked;
+use reqwest::Method;
+use serde_json::json;
+
+pub struct ToolTrace {
+    pub name: String,
+    pub args: String,
+    pub result: String,
+}
+
+pub struct TurnTrace {
+    pub reasoning: String,
+    pub tools: Vec<ToolTrace>,
+}
+
+impl TurnTrace {
+    pub fn is_empty(&self) -> bool {
+        self.reasoning.is_empty() && self.tools.is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        match (self.reasoning.is_empty(), self.tools.len()) {
+            (false, 0) => "Reasoning".into(),
+            (true, 1) => "1 tool call".into(),
+            (true, n) => format!("{n} tool calls"),
+            (false, 1) => "Reasoning · 1 tool".into(),
+            (false, n) => format!("Reasoning · {n} tools"),
+        }
+    }
+}
+
+pub fn structured_display(path: Vec<Value>) -> Vec<(Value, TurnTrace)> {
+    let mut rows: Vec<(Value, TurnTrace)> = Vec::new();
+    for message in path {
+        if message["role"] == "tool"
+            && let Some((parent, trace)) = rows.last_mut()
+            && let Some(calls) = parent["tool_calls"].as_array()
+            && let Some(pos) = calls.iter().position(|c| c["id"] == message["tool_call_id"])
+            && let Some(tool) = trace.tools.get_mut(pos)
+        {
+            tool.result = text(&message["content"]);
+            continue;
+        }
+        let reasoning = text(&message["metadata"]["reasoning_content"]);
+        let mut tools = Vec::new();
+        if let Some(calls) = message["tool_calls"].as_array() {
+            for call in calls {
+                tools.push(ToolTrace {
+                    name: text(&call["function"]["name"]),
+                    args: text(&call["function"]["arguments"]),
+                    result: String::new(),
+                });
+            }
+        }
+        rows.push((message, TurnTrace { reasoning, tools }));
+    }
+    rows
+}
+
+pub struct SlashCommand {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+pub const SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand {
+        name: "/new",
+        description: "Start a new conversation",
+    },
+    SlashCommand {
+        name: "/incognito",
+        description: "Start a new incognito chat",
+    },
+    SlashCommand {
+        name: "/model",
+        description: "Choose a chat model",
+    },
+    SlashCommand {
+        name: "/settings",
+        description: "Open chat inference settings",
+    },
+    SlashCommand {
+        name: "/unload",
+        description: "Unload the currently resident model",
+    },
+    SlashCommand {
+        name: "/export",
+        description: "Export current conversation to Downloads",
+    },
+    SlashCommand {
+        name: "/dream",
+        description: "Run memory dreaming now",
+    },
+    SlashCommand {
+        name: "/welcome",
+        description: "Open setup walkthrough",
+    },
+];
+
+pub fn matching_slash_commands(draft: &str) -> Vec<&'static SlashCommand> {
+    let trimmed = draft.trim_start();
+    if !trimmed.starts_with('/') || trimmed.contains('\n') || trimmed.contains(' ') {
+        return Vec::new();
+    }
+    let q = trimmed.to_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .filter(|cmd| cmd.name.starts_with(&q))
+        .collect()
+}
+
+pub fn render_trace(trace: &TurnTrace, cx: &App) -> Div {
+    let mut box_div = column().gap_2();
+    if !trace.reasoning.is_empty() {
+        box_div = box_div.child(
+            card(cx, 9.)
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(caption("Reasoning", cx))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(cx.theme().secondary_foreground)
+                        .child(trace.reasoning.clone()),
+                ),
+        );
+    }
+    for tool in &trace.tools {
+        let mut tool_card = card(cx, 9.)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        Icon::new(Glyph::Wrench)
+                            .small()
+                            .text_color(cx.theme().primary),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tool.name.clone()),
+                    ),
+            );
+        if !tool.args.is_empty() && tool.args != "{}" {
+            tool_card = tool_card.child(caption("Arguments", cx)).child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tool.args.clone()),
+            );
+        }
+        if !tool.result.is_empty() {
+            let preview: String = tool.result.chars().take(1200).collect();
+            tool_card = tool_card.child(caption("Result", cx)).child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().secondary_foreground)
+                    .child(preview),
+            );
+        }
+        box_div = box_div.child(tool_card);
+    }
+    box_div
+}
+
+impl Desktop {
+    pub fn is_near_bottom(&self) -> bool {
+        let max = self.scroll.max_offset().y;
+        if max <= px(0.) {
+            return true;
+        }
+        let offset = self.scroll.offset().y;
+        (max + offset) <= px(72.)
+    }
+
+    pub fn try_run_slash_command(
+        &mut self,
+        prompt: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let cmd = prompt.trim().to_lowercase();
+        if !cmd.starts_with('/') {
+            return false;
+        }
+        let matched = match cmd.as_str() {
+            "/new" => {
+                self.new_chat(false, window, cx);
+                true
+            }
+            "/incognito" => {
+                self.new_chat(true, window, cx);
+                true
+            }
+            "/model" => {
+                self.show_picker(Picker::Models, window, cx);
+                true
+            }
+            "/settings" => {
+                self.picker = Some(Picker::Settings);
+                self.overlay_focus.focus(window, cx);
+                true
+            }
+            "/unload" => {
+                self.start(Job::Work(Command::Unload));
+                true
+            }
+            "/export" => {
+                if !self.chat.is_empty() {
+                    self.start(Job::Work(Command::Export(self.chat.clone())));
+                }
+                true
+            }
+            "/dream" => {
+                self.trigger_dream_now(cx);
+                true
+            }
+            "/welcome" => {
+                self.open_welcome(window, cx);
+                true
+            }
+            _ => false,
+        };
+        if matched {
+            self.draft
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+        }
+        matched
+    }
+
+    pub fn slash_popup(&self, cx: &Context<Self>) -> Option<Div> {
+        let draft = self.draft.read(cx).value().to_string();
+        let matches = matching_slash_commands(&draft);
+        if matches.is_empty() {
+            return None;
+        }
+        let mut list = card(cx, 10.)
+            .mx_5()
+            .mb_2()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_w(px(780.))
+            .w_full()
+            .self_center();
+        for (i, cmd) in matches.into_iter().enumerate() {
+            let name = cmd.name;
+            list = list.child(
+                Button::new(("slash", i))
+                    .ghost()
+                    .w_full()
+                    .h(px(28.))
+                    .px_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        v.try_run_slash_command(name, window, cx);
+                    }))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(12.5))
+                                    .text_color(cx.theme().primary)
+                                    .child(cmd.name),
+                            )
+                            .child(caption(cmd.description, cx)),
+                    ),
+            );
+        }
+        Some(list)
+    }
+
+    pub fn paste_clipboard_image(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            self.status = "Clipboard is empty.".into();
+            cx.notify();
+            return;
+        };
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(img_data) = entry {
+                let ext = match img_data.format() {
+                    ImageFormat::Png => "png",
+                    ImageFormat::Jpeg => "jpg",
+                    ImageFormat::Webp => "webp",
+                    ImageFormat::Gif => "gif",
+                    _ => "png",
+                };
+                let path = std::env::temp_dir()
+                    .join(format!("brazier-paste-{}.{ext}", uuid::Uuid::new_v4()));
+                if std::fs::write(&path, img_data.bytes()).is_ok() {
+                    self.options.files.push(path);
+                    self.status.clear();
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.status = "No image found in clipboard.".into();
+        cx.notify();
+    }
+
+    pub fn ensure_inline_image(&mut self, blob: &Value, cx: &mut Context<Self>) {
+        let Some(hash) = blob["sha256"].as_str() else {
+            return;
+        };
+        if self.image_cache.contains_key(hash) || self.image_loading.contains(hash) {
+            return;
+        }
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let hash_owned = hash.to_owned();
+        let mime = blob["mime_type"].as_str().unwrap_or("image/png").to_owned();
+        self.image_loading.insert(hash_owned.clone());
+        let handle = self.runtime.spawn(async move {
+            let bytes = checked(client.request(Method::GET, &format!("/api/v1/blobs/{hash_owned}")))
+                .await?
+                .bytes()
+                .await?;
+            let format = match mime.as_str() {
+                "image/jpeg" => ImageFormat::Jpeg,
+                "image/webp" => ImageFormat::Webp,
+                "image/gif" => ImageFormat::Gif,
+                _ => ImageFormat::Png,
+            };
+            anyhow::Ok((hash_owned, std::sync::Arc::new(Image::from_bytes(format, bytes.to_vec()))))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok((hash, image))) = handle.await {
+                let _ = this.update(cx, |v, cx| {
+                    v.image_loading.remove(&hash);
+                    v.image_cache.insert(hash, image);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn refresh_residency(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let handle = self.runtime.spawn(async move {
+            let loaded = checked(client.request(Method::GET, "/api/v1/models/loaded"))
+                .await
+                .ok();
+            let loaded_json = match loaded {
+                Some(r) => r.json::<Value>().await.unwrap_or_default(),
+                None => Value::Null,
+            };
+            let overview = checked(client.request(Method::GET, "/api/v1/automations/overview"))
+                .await
+                .ok();
+            let dream_json = match overview {
+                Some(r) => r.json::<Value>().await.unwrap_or_default(),
+                None => Value::Null,
+            };
+            (loaded_json, dream_json)
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((loaded, dream)) = handle.await {
+                let _ = this.update(cx, |v, cx| {
+                    if !loaded.is_null() {
+                        v.residency = loaded;
+                    }
+                    if dream.is_object() {
+                        v.dream_status = dream;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_dream_now(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        self.notice = "Starting memory dreaming…".into();
+        let handle = self.runtime.spawn(async move {
+            checked(
+                client
+                    .request(Method::POST, "/api/v1/automations/dream/run")
+                    .json(&json!({})),
+            )
+            .await?
+            .json::<Value>()
+            .await
+            .map_err(anyhow::Error::from)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = handle
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok(_) => {
+                        v.notice = "Dreaming started in the background.".into();
+                        v.refresh_residency(cx);
+                    }
+                    Err(e) => v.status = format!("{e:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn dismiss_pending_dream(&mut self, cx: &mut Context<Self>) {
+        self.dream_dismissed = true;
+        if let Some(client) = self.queue_client.as_ref().map(|q| q.api()) {
+            let _ = self.runtime.spawn(async move {
+                let _ = client
+                    .request(Method::POST, "/api/v1/automations/dream/decline")
+                    .json(&json!({}))
+                    .send()
+                    .await;
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn dreaming_banner(&self, cx: &Context<Self>) -> Option<Div> {
+        if self.dream_dismissed {
+            return None;
+        }
+        let dream = &self.dream_status["dreaming"];
+        let pending = dream["pending_approval"].as_bool().unwrap_or(false)
+            || dream["pending_run"].is_object();
+        let running = dream["running"].as_bool().unwrap_or(false);
+        if !pending && !running {
+            return None;
+        }
+        Some(
+            row()
+                .mx_5()
+                .my_1()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(px(9.))
+                .bg(cx.theme().primary.opacity(0.08))
+                .border_1()
+                .border_color(cx.theme().primary.opacity(0.25))
+                .child(
+                    Icon::new(Glyph::Brain)
+                        .small()
+                        .text_color(cx.theme().primary),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .child(if running {
+                            "Dreaming is consolidating memories in the background…"
+                        } else {
+                            "Memory dreaming is ready to review recent conversations."
+                        }),
+                )
+                .when(pending, |r| {
+                    r.child(
+                        control("dream-approve-banner", "Dream Now", true, cx)
+                            .on_click(cx.listener(|v, _, _, cx| v.trigger_dream_now(cx))),
+                    )
+                    .child(
+                        control("dream-decline-banner", "Not Now", false, cx)
+                            .on_click(cx.listener(|v, _, _, cx| v.dismiss_pending_dream(cx))),
+                    )
+                }),
+        )
+    }
+
+    pub fn residency_card(&self, cx: &Context<Self>) -> Div {
+        let loaded_id = text(&self.residency["model_id"]);
+        let loaded = !loaded_id.is_empty();
+        let gpu = self.residency["gpu"].as_bool().unwrap_or(true)
+            && self.residency["cpu_offload"].as_bool() != Some(true);
+        let weights_mb = self.residency["weights_mb"]
+            .as_u64()
+            .or_else(|| self.residency["memory_bytes"].as_u64().map(|b| b / 1_048_576));
+        let kv_mb = self.residency["kv_cache_mb"].as_u64();
+        let detail = match (weights_mb, kv_mb) {
+            (Some(w), Some(k)) => format!("{w} MB weights · {k} MB KV cache"),
+            (Some(w), None) => format!("{w} MB resident"),
+            _ => if loaded {
+                "Loaded in memory".into()
+            } else {
+                "No model currently loaded".into()
+            },
+        };
+        card(cx, 9.)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                row()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(if !loaded {
+                                        cx.theme().muted_foreground
+                                    } else if gpu {
+                                        rgb(0x4ade80).into()
+                                    } else {
+                                        rgb(0xf59e0b).into()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if loaded {
+                                        model_name(&loaded_id)
+                                    } else {
+                                        "Not loaded".into()
+                                    }),
+                            ),
+                    )
+                    .when(loaded, |r| {
+                        r.child(
+                            control("unload-resident", "Unload", false, cx)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|v, _, _, _| {
+                                    v.start(Job::Work(Command::Unload));
+                                })),
+                        )
+                    }),
+            )
+            .child(caption(detail, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SLASH_COMMANDS, matching_slash_commands, structured_display};
+    use serde_json::json;
+
+    #[::core::prelude::v1::test]
+    fn slash_commands_match_prefix_only() {
+        assert_eq!(matching_slash_commands("/mo").len(), 1);
+        assert_eq!(matching_slash_commands("/mo")[0].name, "/model");
+        assert!(matching_slash_commands("hello /model").is_empty());
+        assert!(matching_slash_commands("/model extra").is_empty());
+        assert_eq!(matching_slash_commands("/").len(), SLASH_COMMANDS.len());
+    }
+
+    #[::core::prelude::v1::test]
+    fn structured_display_pairs_tool_calls_and_reasoning() {
+        let path = vec![
+            json!({
+                "role": "assistant",
+                "metadata": {"reasoning_content": "thinking..."},
+                "tool_calls": [{"id": "t1", "function": {"name": "search", "arguments": "{\"q\":\"rust\"}"}}]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "t1",
+                "content": "found 3 hits"
+            }),
+            json!({
+                "role": "assistant",
+                "content": "Done"
+            }),
+        ];
+        let rows = structured_display(path);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1.reasoning, "thinking...");
+        assert_eq!(rows[0].1.tools.len(), 1);
+        assert_eq!(rows[0].1.tools[0].name, "search");
+        assert_eq!(rows[0].1.tools[0].result, "found 3 hits");
+        assert_eq!(rows[0].1.summary(), "Reasoning · 1 tool");
+    }
+}

@@ -33,7 +33,7 @@ pub struct Fields {
     speaker: Entity<InputState>,
     knowledge: Entity<InputState>,
     folder: Entity<InputState>,
-    zot: Entity<InputState>,
+    pub(crate) zot: Entity<InputState>,
     schedule: Entity<InputState>,
     desktop: Entity<InputState>,
     browser: Entity<InputState>,
@@ -133,7 +133,7 @@ pub fn entries(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-fn form(
+pub(crate) fn form(
     field: &Entity<InputState>,
     label: &'static str,
     make: impl Fn(&Desktop, String, &App) -> A + 'static,
@@ -186,6 +186,9 @@ impl Desktop {
                         )
                     }),
             );
+        if self.page == Page::Zots {
+            return list.child(self.zots_sidebar_list(cx));
+        }
         for (i, item) in items.iter().enumerate() {
             let id = text(&item["id"]);
             let label = match self.page {
@@ -370,6 +373,9 @@ impl Desktop {
             .items_center();
         if self.page == Page::Agents {
             return scroll.child(self.new_agent(cx));
+        }
+        if self.page == Page::Zots {
+            return scroll.child(self.zots_workspace(cx));
         }
         let generate = self.page == Page::Generate;
         let outer = column()
@@ -728,7 +734,28 @@ impl Desktop {
         let data = &self.panel;
         let rows = entries(&self.panel["data"]);
         if let Page::Agent(id) = &self.page {
-            body = body.child(task("back", "All sessions", A::Visit(Page::Agents), cx));
+            body = body.child(
+                row()
+                    .justify_between()
+                    .gap_2()
+                    .child(task("back", "All sessions", A::Visit(Page::Agents), cx))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(task(
+                                "compact-agent",
+                                "Compact context",
+                                A::CompactAgent(id.clone()),
+                                cx,
+                            ))
+                            .child(task(
+                                "delete-agent",
+                                "Delete session",
+                                A::DeleteAgent(id.clone()),
+                                cx,
+                            )),
+                    ),
+            );
             for (i, run) in entries(&data["runs"]).iter().enumerate() {
                 let status = text(&run["status"]);
                 if run["canResume"] == true {
@@ -742,46 +769,197 @@ impl Desktop {
                 if let Some(approval_id) = run["approvalId"].as_str()
                     && let Some(approval) = data["approvals"].get(approval_id)
                 {
-                    body = body
-                        .child(heading("Approval required"))
-                        .child(text(&approval["summary"]))
-                        .child(format!(
-                            "Host · {}\nRisk · {}\n{}",
-                            approval["execution_location"],
-                            text(&approval["risk"]),
-                            approval["arguments"]
-                        ));
-                    let mut buttons = row().gap_2();
-                    for allow in [false, true] {
-                        buttons = buttons.child(task(
-                            ("decision", i * 2 + usize::from(allow)),
-                            if allow { "Allow once" } else { "Deny" },
-                            A::Decide(id.clone(), text(&run["id"]), approval.clone(), allow),
-                            cx,
-                        ))
-                    }
-                    body = body.child(buttons)
+                    let cmd_preview = approval["arguments"]["command"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            serde_json::to_string_pretty(&approval["arguments"])
+                                .unwrap_or_else(|_| approval["arguments"].to_string())
+                        });
+                    body = body.child(
+                        card(cx, 10.)
+                            .p_3()
+                            .border_color(cx.theme().primary.opacity(0.5))
+                            .bg(cx.theme().primary.opacity(0.06))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(heading("Approval required"))
+                            .child(text(&approval["summary"]))
+                            .child(caption(
+                                format!(
+                                    "Host: {} · Risk: {}",
+                                    approval["execution_location"],
+                                    text(&approval["risk"])
+                                ),
+                                cx,
+                            ))
+                            .child(
+                                card(cx, 6.)
+                                    .p_2()
+                                    .text_size(px(12.))
+                                    .text_color(cx.theme().secondary_foreground)
+                                    .child(cmd_preview),
+                            )
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(task(
+                                        ("decision-deny", i),
+                                        "Deny",
+                                        A::Decide(
+                                            id.clone(),
+                                            text(&run["id"]),
+                                            approval.clone(),
+                                            false,
+                                            "once",
+                                        ),
+                                        cx,
+                                    ))
+                                    .child(task(
+                                        ("decision-session", i),
+                                        "Allow for session",
+                                        A::Decide(
+                                            id.clone(),
+                                            text(&run["id"]),
+                                            approval.clone(),
+                                            true,
+                                            "session",
+                                        ),
+                                        cx,
+                                    ))
+                                    .child(
+                                        task(
+                                            ("decision-once", i),
+                                            "Allow once",
+                                            A::Decide(
+                                                id.clone(),
+                                                text(&run["id"]),
+                                                approval.clone(),
+                                                true,
+                                                "once",
+                                            ),
+                                            cx,
+                                        )
+                                        .primary(),
+                                    ),
+                            ),
+                    );
                 }
                 if matches!(status.as_str(), "running" | "awaiting-approval") {
-                    body = body.child(row().child(status).child(task(
-                        ("cancel", i),
-                        "Cancel run",
-                        A::CancelRun(id.clone(), text(&run["id"])),
-                        cx,
-                    )));
+                    body = body.child(
+                        row()
+                            .gap_2()
+                            .child(
+                                caption(status, cx)
+                                    .rounded(px(4.))
+                                    .bg(cx.theme().accent)
+                                    .text_color(cx.theme().primary)
+                                    .px_2()
+                                    .py(px(2.)),
+                            )
+                            .child(task(
+                                ("cancel", i),
+                                "Cancel run",
+                                A::CancelRun(id.clone(), text(&run["id"])),
+                                cx,
+                            )),
+                    );
                 } else if let Some(error) = run["error"].as_str() {
-                    body = body.child(error.to_owned())
+                    body = body.child(notice(error, cx))
                 }
             }
-            for msg in rows {
-                let content = text(&msg["payload"]["content"]);
-                body = body
-                    .child(heading_role(text(&msg["role"])))
-                    .child(if content.is_empty() {
+            for (mi, msg) in rows.iter().enumerate() {
+                let role = text(&msg["role"]);
+                let content = {
+                    let c = text(&msg["payload"]["content"]);
+                    if c.is_empty() {
                         text(&msg["payload"]["text"])
                     } else {
-                        content
-                    });
+                        c
+                    }
+                };
+                if role == "tool" {
+                    let tool_name = text(&msg["payload"]["tool_name"]);
+                    let preview: String = content.chars().take(900).collect();
+                    body = body.child(
+                        card(cx, 8.)
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(Glyph::Wrench)
+                                            .small()
+                                            .text_color(cx.theme().primary),
+                                    )
+                                    .child(caption(
+                                        if tool_name.is_empty() {
+                                            "Tool output".into()
+                                        } else {
+                                            tool_name
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(cx.theme().secondary_foreground)
+                                    .child(preview),
+                            ),
+                    );
+                } else {
+                    let mut card_div = card(cx, 10.)
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(heading_role(if role == "user" {
+                            "You".into()
+                        } else if role == "assistant" {
+                            "Agent".into()
+                        } else {
+                            role
+                        }));
+                    if let Some(calls) = msg["payload"]["tool_calls"].as_array() {
+                        for call in calls {
+                            let name = text(&call["function"]["name"]);
+                            let is_sub = name.contains("subagent");
+                            card_div = card_div.child(
+                                row()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(if is_sub {
+                                            Glyph::GitBranch
+                                        } else {
+                                            Glyph::Wrench
+                                        })
+                                        .small()
+                                        .text_color(cx.theme().primary),
+                                    )
+                                    .child(caption(
+                                        format!(
+                                            "{} {}",
+                                            name,
+                                            text(&call["function"]["arguments"])
+                                                .chars()
+                                                .take(120)
+                                                .collect::<String>()
+                                        ),
+                                        cx,
+                                    )),
+                            );
+                        }
+                    }
+                    if !content.is_empty() {
+                        card_div = card_div.child(markdown(("agent-msg", mi), &content));
+                    }
+                    body = body.child(card_div);
+                }
             }
             if let Some(q) = self.followups.get(id).filter(|q| !q.is_empty()) {
                 if self.paused_queues.contains(id) {
@@ -869,9 +1047,53 @@ impl Desktop {
                     ));
                 if let Some(tree) = data.get("tree") {
                     if tree.is_null() {
-                        body = body.child("No managed worktree");
+                        body = body.child(caption("No managed worktree", cx));
                     } else {
-                        body = body.child(tree.to_string()).child(task(
+                        let branch_name = text(&tree["branch"]);
+                        let changed = tree["changed_files"]
+                            .as_array()
+                            .or_else(|| tree["files"].as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| {
+                                        v.as_str()
+                                            .map(str::to_owned)
+                                            .or_else(|| v["path"].as_str().map(str::to_owned))
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        let diff_text = text(&tree["diff"]);
+                        let mut tree_card = section_card(cx).child(
+                            div().font_weight(FontWeight::SEMIBOLD).child(if branch_name.is_empty() {
+                                "Worktree status".into()
+                            } else {
+                                format!("Worktree · {branch_name}")
+                            }),
+                        );
+                        if changed.is_empty() {
+                            tree_card = tree_card.child(caption("No changed files detected.", cx));
+                        } else {
+                            tree_card = tree_card
+                                .child(caption(format!("{} changed files", changed.len()), cx))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(cx.theme().secondary_foreground)
+                                        .child(changed.join("\n")),
+                                );
+                        }
+                        if !diff_text.is_empty() {
+                            let preview: String = diff_text.chars().take(1500).collect();
+                            tree_card = tree_card.child(
+                                card(cx, 6.)
+                                    .p_2()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(preview),
+                            );
+                        }
+                        body = body.child(tree_card).child(task(
                             "apply",
                             "Apply worktree changes to workspace",
                             A::Worktree(id.clone(), true),
@@ -903,23 +1125,29 @@ impl Desktop {
             s.powerful = !s.powerful;
             cx.notify()
         }));
-        let permissions = control(
-            "permissions",
-            if settings.ask {
-                "Ask before actions"
-            } else {
-                "Sandbox only"
-            },
-            false,
-            cx,
-        )
-        .tooltip("Toggle permission mode")
-        .toggled(settings.ask)
-        .on_click(cx.listener(|v, _, _, cx| {
-            let s = &mut v.fields.agent_settings;
-            s.ask = !s.ask;
-            cx.notify()
-        }));
+        let mut perm_row = row().gap_2().flex_wrap();
+        for (idx, (mode_id, label)) in [
+            ("ask", "Ask first"),
+            ("approve-for-me", "Approve for me"),
+            ("sandbox-only", "Sandbox only"),
+            ("skip-permissions", "Skip permissions"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            perm_row = perm_row.child(
+                control(
+                    ("perm-mode", idx),
+                    label,
+                    settings.permission_mode == mode_id,
+                    cx,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.fields.agent_settings.permission_mode = mode_id;
+                    cx.notify();
+                })),
+            );
+        }
         let tree = control("worktree", "Git worktree", settings.worktree, cx)
             .toggled(settings.worktree)
             .tooltip("Use a separate Git worktree")
@@ -928,6 +1156,30 @@ impl Desktop {
                 s.worktree = !s.worktree;
                 cx.notify()
             }));
+        let local_host = self.hosts.current.is_none();
+        let browse = control("browse-folder", "Browse…", false, cx).on_click(cx.listener(
+            |_v, _, window, cx| {
+                let picker = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: None,
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = picker.await
+                        && let Some(dir) = paths.into_iter().next()
+                    {
+                        let _ = this.update_in(cx, |v, window, cx| {
+                            v.fields.folder.update(cx, |s, cx| {
+                                s.set_value(dir.display().to_string(), window, cx)
+                            });
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            },
+        ));
         let settings = column()
             .gap_2()
             .p(px(14.))
@@ -959,9 +1211,10 @@ impl Desktop {
                             .min_w_0()
                             .child(Input::new(&self.fields.folder).small()),
                     )
+                    .when(local_host, |r| r.child(browse))
                     .child(tree),
             )
-            .child(row().gap_2().child("Permissions").child(permissions));
+            .child(row().gap_2().child("Permissions").child(perm_row));
         let disabled = self.busy
             || self.model.is_empty()
             || self.fields.agent.read(cx).value().trim().is_empty();
@@ -1120,6 +1373,44 @@ impl Desktop {
                     .h(px(92.))
                     .bg(cx.theme().background),
             );
+        let mut presets = row().gap_2().flex_wrap().child(caption("Size", cx));
+        for (idx, (label, w_str, h_str)) in [
+            ("512²", "512", "512"),
+            ("768²", "768", "768"),
+            ("1024²", "1024", "1024"),
+            ("16:9", "1280", "720"),
+            ("9:16", "720", "1280"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            presets = presets.child(control(("res-preset", idx), label, false, cx).on_click(
+                cx.listener(move |v, _, window, cx| {
+                    for (name, input) in &v.fields.media_params {
+                        if *name == "width" {
+                            input.update(cx, |s, cx| s.set_value(w_str, window, cx));
+                        } else if *name == "height" {
+                            input.update(cx, |s, cx| s.set_value(h_str, window, cx));
+                        }
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
+        presets = presets.child(
+            control("rand-seed", "Random seed", false, cx).on_click(cx.listener(
+                |v, _, window, cx| {
+                    let seed = (uuid::Uuid::new_v4().as_u128() % 2_147_483_647) as u64;
+                    for (name, input) in &v.fields.media_params {
+                        if *name == "seed" {
+                            input.update(cx, |s, cx| s.set_value(seed.to_string(), window, cx));
+                        }
+                    }
+                    cx.notify();
+                },
+            )),
+        );
+        form = form.child(presets);
         let mut line = row().gap_2();
         let mut count = 0;
         for (name, input) in &self.fields.media_params {
@@ -1270,53 +1561,114 @@ impl Desktop {
             .child(form.child(actions))
             .when(!rows.is_empty(), |d| d.child(heading("History")));
         for (i, item) in rows.iter().enumerate() {
-            body = body.child(
+            let prompt_str = text(&item["metadata"]["prompt"]);
+            let seed_val = item["metadata"]["seed"]
+                .as_i64()
+                .or_else(|| item["metadata"]["seed"].as_u64().map(|n| n as i64));
+            let meta_line = [
+                item["metadata"]["width"]
+                    .as_u64()
+                    .zip(item["metadata"]["height"].as_u64())
+                    .map(|(w, h)| format!("{w}×{h}")),
+                item["metadata"]["steps"]
+                    .as_u64()
+                    .map(|s| format!("{s} steps")),
+                seed_val.map(|s| format!("seed {s}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+            let hash = text(&item["blob"]["sha256"]);
+            let thumb = self.image_cache.get(&hash).cloned();
+            let reuse_prompt = prompt_str.clone();
+            let mut item_card = section_card(cx).child(
                 row()
-                    .gap_2()
+                    .gap_3()
+                    .items_start()
+                    .when_some(thumb, |r, image| {
+                        r.child(
+                            img(image)
+                                .id(("gen-thumb", i))
+                                .size(px(84.))
+                                .rounded(px(8.))
+                                .flex_shrink_0()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    })
                     .child(
-                        div()
+                        column()
                             .flex_1()
                             .min_w_0()
-                            .child(text(&item["metadata"]["prompt"])),
-                    )
-                    .when(
-                        matches!(
-                            item["blob"]["mime_type"].as_str(),
-                            Some(
-                                "image/png"
-                                    | "image/jpeg"
-                                    | "image/webp"
-                                    | "video/mp4"
-                                    | "video/webm"
-                            )
-                        ),
-                        |d| {
-                            d.child(task(
-                                ("preview", i),
-                                if item["blob"]["mime_type"]
-                                    .as_str()
-                                    .is_some_and(|m| m.starts_with("video/"))
-                                {
-                                    "Preview 6 s"
-                                } else {
-                                    "Preview"
-                                },
-                                A::Preview(item["blob"].clone()),
-                                cx,
-                            ))
-                        },
-                    )
-                    .child(task(
-                        ("save", i),
-                        "Save to Downloads",
-                        A::Save(item["blob"].clone()),
-                        cx,
-                    )),
+                            .gap_1()
+                            .child(div().text_size(px(13.)).child(prompt_str))
+                            .when(!meta_line.is_empty(), |d| d.child(caption(meta_line, cx)))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        control(("reuse-gen", i), "Reuse prompt", false, cx)
+                                            .on_click(cx.listener(move |v, _, window, cx| {
+                                                v.fields.generate.update(cx, |s, cx| {
+                                                    s.set_value(reuse_prompt.clone(), window, cx)
+                                                });
+                                                if let Some(seed) = seed_val {
+                                                    for (name, input) in &v.fields.media_params {
+                                                        if *name == "seed" {
+                                                            input.update(cx, |s, cx| {
+                                                                s.set_value(
+                                                                    seed.to_string(),
+                                                                    window,
+                                                                    cx,
+                                                                )
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(
+                                        matches!(
+                                            item["blob"]["mime_type"].as_str(),
+                                            Some(
+                                                "image/png"
+                                                    | "image/jpeg"
+                                                    | "image/webp"
+                                                    | "video/mp4"
+                                                    | "video/webm"
+                                            )
+                                        ),
+                                        |d| {
+                                            d.child(task(
+                                                ("preview", i),
+                                                if item["blob"]["mime_type"]
+                                                    .as_str()
+                                                    .is_some_and(|m| m.starts_with("video/"))
+                                                {
+                                                    "Preview 6 s"
+                                                } else {
+                                                    "Preview"
+                                                },
+                                                A::Preview(item["blob"].clone()),
+                                                cx,
+                                            ))
+                                        },
+                                    )
+                                    .child(task(
+                                        ("save", i),
+                                        "Save to Downloads",
+                                        A::Save(item["blob"].clone()),
+                                        cx,
+                                    )),
+                            ),
+                    ),
             );
-            if let Some((hash, image)) = &self.preview
-                && item["blob"]["sha256"] == *hash
+            if let Some((phash, image)) = &self.preview
+                && item["blob"]["sha256"] == *phash
             {
-                body = body.child(
+                item_card = item_card.child(
                     img(image.clone())
                         .id(("media-preview", i))
                         .w_full()
@@ -1325,6 +1677,7 @@ impl Desktop {
                         .object_fit(ObjectFit::Contain),
                 );
             }
+            body = body.child(item_card);
         }
         body
     }
@@ -1465,8 +1818,11 @@ impl Desktop {
         if self.decision.is_some() {
             body = body
                 .child(text(&self.panel["goal"]))
-                .child(format!("Execution host · {}", self.panel["location"]))
-                .child(self.panel["action"].to_string());
+                .child(caption(
+                    format!("Execution host · {}", self.panel["location"]),
+                    cx,
+                ))
+                .child(format_computer_action(&self.panel["action"], cx));
             if let Some((_, image)) = &self.preview {
                 body = body.child(
                     img(image.clone())
@@ -1601,8 +1957,20 @@ impl Desktop {
             if !data["proposal"].is_null() {
                 body = body
                     .child(heading("Proposed step"))
-                    .child(data["proposal"].to_string());
+                    .child(format_computer_action(&data["proposal"], cx));
             }
+            let nav_id = id.to_owned();
+            body = body.child(form(
+                &self.fields.browser,
+                "Navigate URL",
+                move |_, url, _| {
+                    A::Submit(
+                        nav_id.clone(),
+                        serde_json::json!({"action": "navigate", "url": url}),
+                    )
+                },
+                cx,
+            ));
             let pending = &data["pending"];
             if !pending.is_null() {
                 body = body
@@ -1859,9 +2227,26 @@ impl Desktop {
             choices = choices.child(task(source, source, A::Visit(Page::Archives(source)), cx))
         }
         body = body.child(choices);
-        body = body.child(heading("Offline sources"));
-        for s in entries(&data["sources"]) {
-            body = body.child(format!("{}   {}", text(&s["id"]), text(&s["title"])))
+        body = body.child(heading("Offline sources")).child(
+            control("import-knowledge-dir", "Import local document folder…", false, cx)
+                .on_click(cx.listener(|v, _, _, cx| v.import_knowledge_folder(cx))),
+        );
+        for (i, s) in entries(&data["sources"]).iter().enumerate() {
+            let sid = text(&s["id"]);
+            let skind = text(&s["kind"]);
+            body = body.child(
+                row()
+                    .justify_between()
+                    .gap_2()
+                    .child(format!("{}   {}", sid, text(&s["title"])))
+                    .child(
+                        control(("rm-know", i), "Remove", false, cx).on_click(cx.listener(
+                            move |v, _, _, cx| {
+                                v.remove_knowledge_source(skind.clone(), sid.clone(), cx);
+                            },
+                        )),
+                    ),
+            );
         }
         body = body.child(task(
             "knowledge-tools",
@@ -1882,12 +2267,24 @@ impl Desktop {
                 text(&hw["architecture"]),
                 text(&hw["gpu"])
             ))
-            .child(task(
-                "build",
-                "Build from source",
-                A::Visit(Page::Build),
-                cx,
-            ))
+            .child(
+                row()
+                    .gap_2()
+                    .child(task(
+                        "build",
+                        "Build from source",
+                        A::Visit(Page::Build),
+                        cx,
+                    ))
+                    .child(
+                        control("check-rt-updates", "Check for updates", false, cx)
+                            .disabled(self.manage.loading)
+                            .on_click(cx.listener(|v, _, _, cx| v.check_runtime_updates(cx))),
+                    ),
+            )
+            .when_some(self.manage.runtime_updates.as_ref(), |d, msg| {
+                d.child(caption(msg.clone(), cx))
+            })
             .child(heading("Managed installs"));
         for engine in ["llama.cpp", "whisper.cpp", "stable-diffusion.cpp"] {
             body = body.child(task(
@@ -1900,8 +2297,11 @@ impl Desktop {
         body = body.child(heading("Detected runtimes"));
         for (i, r) in rows.iter().enumerate() {
             let active = r["active"] == true;
+            let rid = text(&r["id"]);
+            let del_rid = rid.clone();
             body = body.child(
                 row()
+                    .gap_2()
                     .child(div().flex_1().child(format!(
                         "{} · {}",
                         text(&r["label"]),
@@ -1910,21 +2310,84 @@ impl Desktop {
                     .child(task(
                         ("runtime", i),
                         if active { "Deactivate" } else { "Activate" },
-                        A::Runtime(text(&r["id"]), active),
+                        A::Runtime(rid, active),
                         cx,
-                    )),
+                    ))
+                    .when(!active, |row_div| {
+                        row_div.child(
+                            icon_button(("del-rt", i), Glyph::Trash, "Delete runtime")
+                                .ghost()
+                                .size(px(26.))
+                                .text_color(cx.theme().muted_foreground)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.delete_runtime_id(del_rid.clone(), cx);
+                                })),
+                        )
+                    }),
             )
         }
-        body
+        body.child(self.extension_engines_card(cx))
     }
     fn discover_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        let source = self.manage.discover_source;
+        body = body.child(
+            group(cx)
+                .child(
+                    segment(
+                        "src-hf",
+                        "Hugging Face",
+                        source == manage_extras::DiscoverSource::HuggingFace,
+                        cx,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.manage.discover_source = manage_extras::DiscoverSource::HuggingFace;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    segment(
+                        "src-pf",
+                        "Pirate Face (P2P)",
+                        source == manage_extras::DiscoverSource::PirateFace,
+                        cx,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.manage.discover_source = manage_extras::DiscoverSource::PirateFace;
+                        if v.manage.pirate_catalogue.is_empty() {
+                            v.load_pirateface(false, cx);
+                        }
+                        cx.notify();
+                    })),
+                ),
+        );
+        if source == manage_extras::DiscoverSource::PirateFace {
+            return body.child(self.pirateface_panel(cx));
+        }
+        let mut eng_row = row().gap_1().flex_wrap();
+        for (ei, &(eng_id, eng_label)) in manage_extras::DISCOVER_ENGINES.iter().enumerate() {
+            eng_row = eng_row.child(
+                control(
+                    ("disc-eng", ei),
+                    eng_label,
+                    self.manage.discover_engine == eng_id,
+                    cx,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.manage.discover_engine = eng_id;
+                    cx.notify();
+                })),
+            );
+        }
         let rows = entries(&self.panel["data"]);
-        body = body.child(form(
-            &self.fields.search,
-            "Search",
-            |_, q, _| A::Search(q),
-            cx,
-        ));
+        body = body
+            .child(eng_row)
+            .child(form(
+                &self.fields.search,
+                "Search",
+                |v, q, _| A::Search(q, v.manage.discover_engine),
+                cx,
+            ))
+            .child(self.hf_token_card(cx));
         for (i, m) in rows.iter().enumerate() {
             if let Page::Files(repo) = &self.page {
                 let file = text(&m["path"]);
@@ -1950,7 +2413,47 @@ impl Desktop {
         body
     }
     pub fn settings_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
-        body = body.child(heading("Reasoning"));
+        body = body.child(self.residency_card(cx)).child(heading("Sampling preset"));
+        let mut presets = row().gap_2().flex_wrap();
+        for (id, label, temp) in [
+            ("preset-coding", "Coding · 0.15", Some(0.15f32)),
+            ("preset-balanced", "Balanced · 0.7", Some(0.7f32)),
+            ("preset-creative", "Creative · 1.0", Some(1.0f32)),
+            ("preset-greedy", "Greedy · 0.0", Some(0.0f32)),
+        ] {
+            let active = self.options.temperature == temp;
+            presets = presets.child(control(id, label, active, cx).on_click(cx.listener(
+                move |v, _, _, cx| {
+                    v.options.temperature = temp;
+                    cx.notify()
+                },
+            )));
+        }
+        body = body.child(presets).child(heading("Context length"));
+        let mut ctx_row = row().gap_2().flex_wrap();
+        for (label, len) in [
+            ("Default", None),
+            ("4K", Some(4096u32)),
+            ("8K", Some(8192)),
+            ("16K", Some(16384)),
+            ("32K", Some(32768)),
+            ("64K", Some(65536)),
+            ("128K", Some(131072)),
+        ] {
+            ctx_row = ctx_row.child(
+                control(
+                    ("ctx-len", len.unwrap_or_default() as usize),
+                    label,
+                    self.options.context_length == len,
+                    cx,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.options.context_length = len;
+                    cx.notify()
+                })),
+            );
+        }
+        body = body.child(ctx_row).child(heading("Reasoning"));
         let mut line = row().gap_2();
         for (label, value) in [
             ("Model default", None),
@@ -2048,6 +2551,58 @@ impl Desktop {
 }
 fn heading_role(role: String) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).child(role)
+}
+
+fn format_computer_action(action: &Value, cx: &App) -> Div {
+    let kind = action["action"]
+        .as_str()
+        .or_else(|| action["type"].as_str())
+        .unwrap_or("action");
+    let mut details = Vec::new();
+    if let Some(url) = action["url"].as_str() {
+        details.push(format!("URL: {url}"));
+    }
+    if let (Some(x), Some(y)) = (action["x"].as_f64(), action["y"].as_f64()) {
+        details.push(format!("Position: ({x:.0}, {y:.0})"));
+    }
+    if let Some(t) = action["text"].as_str() {
+        details.push(format!("Text: \"{t}\""));
+    }
+    if let Some(key) = action["key"].as_str() {
+        details.push(format!("Key: {key}"));
+    }
+    if let Some(reason) = action["reason"]
+        .as_str()
+        .or_else(|| action["thought"].as_str())
+    {
+        details.push(reason.to_owned());
+    }
+    let summary = if details.is_empty() {
+        serde_json::to_string_pretty(action).unwrap_or_else(|_| action.to_string())
+    } else {
+        details.join("\n")
+    };
+    card(cx, 9.)
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            row().gap_2().child(
+                caption(kind.to_uppercase(), cx)
+                    .rounded(px(4.))
+                    .bg(cx.theme().accent)
+                    .text_color(cx.theme().primary)
+                    .px_2()
+                    .py(px(2.)),
+            ),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(cx.theme().secondary_foreground)
+                .child(summary),
+        )
 }
 
 #[cfg(test)]

@@ -86,11 +86,21 @@ impl Page {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct AgentSettings {
     pub powerful: bool,
-    pub ask: bool,
+    pub permission_mode: &'static str,
     pub worktree: bool,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self {
+            powerful: false,
+            permission_mode: "ask",
+            worktree: false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -117,7 +127,7 @@ pub enum Action {
     IssueKey(String),
     EditUser(String, Value),
     RenameHost(String),
-    Search(String),
+    Search(String, &'static str),
     FindKnowledge(String),
     InstallArchive(&'static str, String),
     Dictate(TranscriptTarget),
@@ -128,7 +138,9 @@ pub enum Action {
     DeleteMemory(String),
     FindMemory(String),
     MemoryPreference(Value),
-    Decide(String, String, Value, bool),
+    Decide(String, String, Value, bool, &'static str),
+    CompactAgent(String),
+    DeleteAgent(String),
     Resume(String, String),
     NewZot(String, String),
     NewTask(String, String),
@@ -533,11 +545,11 @@ pub async fn execute(
             .await?;
             Page::Archives(source)
         }
-        Search(q) => {
+        Search(q, engine) => {
             ensure!(!q.trim().is_empty(), "Enter a model name");
             let hits = checked(
                 api.request(Method::GET, "/api/v1/huggingface/models")
-                    .query(&[("q", q.as_str()), ("engine", "llama.cpp"), ("limit", "40")]),
+                    .query(&[("q", q.as_str()), ("engine", engine), ("limit", "40")]),
             )
             .await?
             .json()
@@ -545,15 +557,37 @@ pub async fn execute(
             events.unbounded_send(Event::Panel(Page::Discover, hits, String::new()))?;
             return Ok(());
         }
-        Decide(id, run, approval, allow) => {
+        Decide(id, run, approval, allow, scope) => {
             let approval_id = segment(approval["id"].as_str().context("Missing approval")?)?;
             let path = format!(
                 "{AGENTS}/{}/runs/{}/approvals/{approval_id}",
                 segment(&id)?,
                 segment(&run)?
             );
-            post(api,&path,json!({"decision":if allow{"approve"}else{"deny"},"scope":"once","expected_execution_location":approval["execution_location"]})).await?;
+            post(
+                api,
+                &path,
+                json!({
+                    "decision": if allow { "approve" } else { "deny" },
+                    "scope": scope,
+                    "expected_execution_location": approval["execution_location"]
+                }),
+            )
+            .await?;
             Page::Agent(id)
+        }
+        CompactAgent(id) => {
+            post(
+                api,
+                &format!("{AGENTS}/{}/compact", segment(&id)?),
+                json!({}),
+            )
+            .await?;
+            Page::Agent(id)
+        }
+        DeleteAgent(id) => {
+            checked(api.request(Method::DELETE, &format!("{AGENTS}/{}", segment(&id)?))).await?;
+            Page::Agents
         }
         Resume(id, run) => {
             post(
@@ -601,7 +635,7 @@ pub async fn execute(
         }
         CreateAgent(model, prompt, folder, settings) => {
             ensure!(!model.is_empty(), "Select a chat model first");
-            let body = json!({"title":prompt.chars().take(64).collect::<String>(),"workspace_path":(!folder.is_empty()).then_some(folder),"model":model,"runtime_id":if settings.powerful{"powerful"}else{"simple"},"permission_mode":if settings.ask{"ask"}else{"sandbox-only"},"confine_to_worktree":settings.worktree});
+            let body = json!({"title":prompt.chars().take(64).collect::<String>(),"workspace_path":(!folder.is_empty()).then_some(folder),"model":model,"runtime_id":if settings.powerful{"powerful"}else{"simple"},"permission_mode":settings.permission_mode,"confine_to_worktree":settings.worktree});
             let created = checked(api.request(Method::POST, AGENTS).json(&body))
                 .await?
                 .json::<Value>()

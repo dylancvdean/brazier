@@ -292,11 +292,11 @@ impl Desktop {
                 true,
             ),
         ] {
-            if (save && !cfg!(target_os = "macos")) || (!save && editing) {
+            if !save && editing {
                 continue;
             }
             actions = actions.child(
-                control(id, label, save || !cfg!(target_os = "macos"), cx)
+                control(id, label, save, cx)
                     .disabled(
                         self.busy
                             || value(&c.origin, cx).is_empty()
@@ -320,9 +320,7 @@ impl Desktop {
         }
         column()
             .gap_3()
-            .when(cfg!(target_os = "macos"), |d| {
-                d.child(input("Name", &c.name, cx))
-            })
+            .child(input("Name", &c.name, cx))
             .child(input("HTTPS origin", &c.origin, cx))
             .child(input("API key", &c.key, cx))
             .child(input("Certificate SHA-256", &c.pin, cx))
@@ -408,17 +406,20 @@ impl Desktop {
                     )
                     .disabled(self.busy),
                 );
-            if cfg!(target_os = "macos") {
-                actions = actions.child(
-                    task(
-                        "save-invite",
-                        "Pair and Save in Keychain",
-                        Command::Claim(c.review.clone(), true),
-                        cx,
-                    )
-                    .disabled(self.busy),
-                );
-            }
+            let save_label = if cfg!(target_os = "macos") {
+                "Pair and Save in Keychain"
+            } else {
+                "Pair and Save"
+            };
+            actions = actions.child(
+                task(
+                    "save-invite",
+                    save_label,
+                    Command::Claim(c.review.clone(), true),
+                    cx,
+                )
+                .disabled(self.busy),
+            );
             let mut body = column()
                 .gap_2()
                 .child(heading(format!(

@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod background;
+mod chat_extras;
 mod configure;
 mod connections;
 mod daemon;
@@ -7,6 +8,8 @@ mod ember;
 mod hosts;
 #[cfg(all(test, not(sparkle)))]
 mod interactions;
+mod manage_extras;
+mod onboarding;
 mod pairing;
 mod panels;
 #[cfg(mac_bundle)]
@@ -19,6 +22,7 @@ mod smoke;
 mod updates;
 mod voice;
 mod workspace;
+mod zots;
 
 use ember::*;
 use futures::{FutureExt, StreamExt};
@@ -50,6 +54,9 @@ struct Desktop {
     runtime: tokio::runtime::Handle,
     hosts: hosts::Hosts,
     connections: connections::Connections,
+    welcome: onboarding::Welcome,
+    zots: zots::ZotsState,
+    manage: manage_extras::ManageState,
     manage_page: Page,
     modes: Value,
     tools_request: bool,
@@ -110,11 +117,18 @@ struct Desktop {
     media_cancel: Option<&'static str>,
     media_model: String,
     preview: Option<(String, std::sync::Arc<Image>)>,
+    image_cache: std::collections::HashMap<String, std::sync::Arc<Image>>,
+    image_loading: std::collections::HashSet<String>,
+    residency: Value,
+    dream_status: Value,
+    dream_dismissed: bool,
+    copied_id: Option<(String, std::time::Instant)>,
     chat_revision: u64,
     queued_in_flight: std::collections::HashMap<String, (uuid::Uuid, tokio::task::AbortHandle)>,
     polling: bool,
     busy: bool,
     streaming: bool,
+    streaming_chat: String,
     status: String,
     reply: String,
     search: Entity<InputState>,
@@ -241,12 +255,17 @@ impl Desktop {
             }
         })
         .detach();
+        let appearance = settings::appearance::load();
+        let sidebar_visible = appearance["sidebar_visible"].as_bool().unwrap_or(true);
         let mut view = Self {
             tray: None,
             updater: updates::Updater::new(runtime.clone(), cx),
             runtime,
             hosts: hosts::Hosts::default(),
             connections: connections::Connections::new(window, cx),
+            welcome: onboarding::Welcome::new(window, cx),
+            zots: zots::ZotsState::new(window, cx),
+            manage: manage_extras::ManageState::new(window, cx),
             manage_page: Page::Models,
             modes: Value::Null,
             tools_request: false,
@@ -288,7 +307,13 @@ impl Desktop {
             media_cancel: None,
             media_model: String::new(),
             preview: None,
-            appearance: settings::appearance::load(),
+            image_cache: Default::default(),
+            image_loading: Default::default(),
+            residency: Value::Null,
+            dream_status: Value::Null,
+            dream_dismissed: false,
+            copied_id: None,
+            appearance,
             new_title: None,
             fast_model: false,
             naming: Default::default(),
@@ -302,12 +327,13 @@ impl Desktop {
             polling: false,
             busy: false,
             streaming: false,
+            streaming_chat: String::new(),
             status: String::new(),
             reply: String::new(),
             search,
             repo: cx.new(|cx| InputState::new(window, cx).placeholder("Hugging Face owner/repo")),
             file: cx.new(|cx| InputState::new(window, cx).placeholder("Filename.gguf")),
-            sidebar_visible: true,
+            sidebar_visible,
             picker: None,
             picker_return: None,
             composer_bounds: Default::default(),
@@ -374,8 +400,36 @@ impl Desktop {
         self.fields.clear_title(window, cx);
         self.page = Page::Chat;
     }
+    fn streaming_here(&self) -> bool {
+        self.streaming && self.page == Page::Chat && self.chat == self.streaming_chat
+    }
+
     fn start(&mut self, job: Job) {
         if self.busy {
+            return;
+        }
+        if matches!(job, Job::Send { .. } | Job::Regenerate { .. }) {
+            if self.streaming {
+                return;
+            }
+            let chat_id = match &job {
+                Job::Send { chat, .. } | Job::Regenerate { chat, .. } => chat.clone(),
+                _ => String::new(),
+            };
+            self.picker = None;
+            self.confirm_delete = false;
+            self.sync_error = None;
+            self.notice.clear();
+            self.stats.clear();
+            self.reasoning.clear();
+            self.reply.clear();
+            self.status = "Sending…".into();
+            self.streaming = self.jobs.send(job).is_ok();
+            if self.streaming {
+                self.streaming_chat = chat_id;
+            } else {
+                self.status = "Session ended. Restart Brazier.".into();
+            }
             return;
         }
         if self.picker == Some(Picker::Downloads)
@@ -563,7 +617,12 @@ impl Desktop {
             Event::Created(id, title) => {
                 self.new_title = Some(title);
                 self.fast_model = false;
-                self.chat = id;
+                if self.streaming && self.streaming_chat.is_empty() {
+                    self.streaming_chat = id.clone();
+                }
+                if self.page == Page::Chat && self.chat.is_empty() {
+                    self.chat = id;
+                }
             }
             Event::Title(scope, id, expected, suggestion) => {
                 if scope == self.preference_scope {
@@ -673,6 +732,8 @@ impl Desktop {
                 self.followups.clear();
                 self.paused_queues.clear();
                 self.matches = None;
+                self.streaming = false;
+                self.streaming_chat.clear();
                 self.reset_chat(false, window, cx);
                 self.host = host;
                 self.hosts.current = profile;
@@ -793,9 +854,44 @@ impl Desktop {
                         .unwrap_or_default();
                 }
                 self.loading_page = None;
+                let auto_select_zot = if page == Page::Zots {
+                    let existing = self.zots.selected_id.as_deref();
+                    let still_valid = existing.is_some_and(|id| {
+                        data["agents"]
+                            .as_array()
+                            .is_some_and(|list| list.iter().any(|a| a["id"] == id))
+                    });
+                    if still_valid {
+                        None
+                    } else {
+                        data["agents"]
+                            .as_array()
+                            .and_then(|list| list.iter().find(|a| a["status"] != "retired"))
+                            .and_then(|a| a["id"].as_str())
+                            .map(str::to_owned)
+                    }
+                } else {
+                    None
+                };
                 self.page = page;
+                if self.page == Page::Generate
+                    && let Some(items) = data["data"].as_array()
+                {
+                    for item in items.iter().take(12) {
+                        let blob = &item["blob"];
+                        if matches!(
+                            blob["mime_type"].as_str(),
+                            Some("image/png" | "image/jpeg" | "image/webp" | "image/gif")
+                        ) {
+                            self.ensure_inline_image(blob, cx);
+                        }
+                    }
+                }
                 self.panel = data;
                 self.notice = notice;
+                if let Some(id) = auto_select_zot {
+                    self.select_zot(id, window, cx);
+                }
             }
             Event::Library(chats, models, downloads, modes, scope, client) => {
                 if modes.is_object() || scope != self.preference_scope {
@@ -826,6 +922,14 @@ impl Desktop {
                 }
                 self.models = models;
                 self.downloads = downloads;
+                if !self.welcome.initialized {
+                    self.welcome.initialized = true;
+                    if onboarding::Welcome::should_auto_open(&self.appearance, &self.models) {
+                        self.open_welcome(window, cx);
+                    }
+                }
+                self.refresh_residency(cx);
+                self.load_library_extras(cx);
                 if !self
                     .models
                     .iter()
@@ -841,6 +945,12 @@ impl Desktop {
                 }
             }
             Event::Thread(id, messages) => {
+                if self.streaming
+                    && id == self.streaming_chat
+                    && (self.page != Page::Chat || (!self.chat.is_empty() && self.chat != id))
+                {
+                    return;
+                }
                 if self.chat != id {
                     self.search.update(cx, |s, cx| s.set_value("", window, cx));
                     self.matches = None;
@@ -854,6 +964,23 @@ impl Desktop {
                     }
                 } else {
                     self.messages = messages;
+                }
+                let blobs: Vec<Value> = self
+                    .messages
+                    .iter()
+                    .filter_map(|m| m["content"].as_array())
+                    .flatten()
+                    .filter_map(|p| {
+                        let b = &p["brazier_blob"];
+                        matches!(
+                            b["mime_type"].as_str(),
+                            Some("image/png" | "image/jpeg" | "image/webp" | "image/gif")
+                        )
+                        .then(|| b.clone())
+                    })
+                    .collect();
+                for blob in blobs {
+                    self.ensure_inline_image(&blob, cx);
                 }
                 self.reasoning.clear();
                 self.chat = id;
@@ -883,15 +1010,18 @@ impl Desktop {
             }
             Event::Status(msg) => self.status = msg,
             Event::Delta(delta) => {
+                let stick = self.is_near_bottom();
                 self.reply.push_str(&delta);
                 self.status.clear();
-                self.scroll.scroll_to_bottom();
+                if stick {
+                    self.scroll.scroll_to_bottom();
+                }
             }
             Event::Ready => {
                 self.streaming = true;
                 self.status = "Generating…".into()
             }
-            Event::Finished(result) => {
+            Event::StreamFinished(chat_id, result) => {
                 if let Some(expected) = self.new_title.take()
                     && result.is_ok()
                     && self.streaming
@@ -899,6 +1029,7 @@ impl Desktop {
                     && self.appearance["titles"] != "never"
                     && (self.appearance["titles"] != "fast" || self.fast_model)
                     && let Some(client) = &self.queue_client
+                    && self.chat == chat_id
                     && let [user, answer] = self.messages.as_slice()
                     && user["role"] == "user"
                     && answer["role"] == "assistant"
@@ -917,6 +1048,13 @@ impl Desktop {
                     );
                     self.naming.insert(self.chat.clone(), task);
                 }
+                self.streaming = false;
+                self.streaming_chat.clear();
+                self.reply.clear();
+                self.reasoning.clear();
+                self.status = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+            }
+            Event::Finished(result) => {
                 self.loading_page = None;
                 self.busy = false;
                 if std::mem::take(&mut self.tools_request)
@@ -949,7 +1087,6 @@ impl Desktop {
                 self.voice_live = false;
                 self.dictating = false;
                 self.media_cancel = None;
-                self.streaming = false;
                 self.status = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
                 let switching = std::mem::take(&mut self.hosts.switching);
                 if self.picker == Some(Picker::Connections) && !self.status.is_empty() {
@@ -1024,6 +1161,9 @@ impl Desktop {
             return;
         }
         let prompt = self.draft.read(cx).value().trim().to_owned();
+        if self.try_run_slash_command(&prompt, window, cx) {
+            return;
+        }
         if prompt.is_empty() && self.options.files.is_empty() && self.options.restored.is_empty() {
             return;
         }
@@ -1059,25 +1199,111 @@ impl Desktop {
                     ),
             );
         if !downloads {
-            let mut library = section_card(cx).child(
-                row()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Installed models"),
-                    )
-                    .when(!self.model.is_empty(), |d| {
-                        d.child(task(
-                            "load",
-                            "Load selected",
-                            Command::Load(self.model.clone()),
-                            cx,
-                        ))
-                    })
-                    .child(task("unload", "Unload", Command::Unload, cx)),
-            );
+            let filter_q = self.manage.model_filter.read(cx).value().to_lowercase();
+            let loaded_id = text(&self.residency["model_id"]);
+            let total_bytes: u64 = self
+                .models
+                .iter()
+                .filter_map(|m| m["size_bytes"].as_u64().or_else(|| m["bytes"].as_u64()))
+                .sum();
+            let total_gb = total_bytes as f64 / 1e9;
+            let mut filtered: Vec<(usize, &Value)> = self
+                .models
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    filter_q.is_empty()
+                        || text(&m["id"]).to_lowercase().contains(&filter_q)
+                        || model_name(&text(&m["id"])).to_lowercase().contains(&filter_q)
+                })
+                .collect();
+            match self.manage.model_sort {
+                manage_extras::ModelSort::Name => filtered.sort_by(|(_, a), (_, b)| {
+                    model_name(&text(&a["id"]))
+                        .to_lowercase()
+                        .cmp(&model_name(&text(&b["id"])).to_lowercase())
+                }),
+                manage_extras::ModelSort::Largest => filtered.sort_by(|(_, a), (_, b)| {
+                    let sa = a["size_bytes"].as_u64().or_else(|| a["bytes"].as_u64()).unwrap_or(0);
+                    let sb = b["size_bytes"].as_u64().or_else(|| b["bytes"].as_u64()).unwrap_or(0);
+                    sb.cmp(&sa)
+                }),
+                manage_extras::ModelSort::Smallest => filtered.sort_by(|(_, a), (_, b)| {
+                    let sa = a["size_bytes"].as_u64().or_else(|| a["bytes"].as_u64()).unwrap_or(0);
+                    let sb = b["size_bytes"].as_u64().or_else(|| b["bytes"].as_u64()).unwrap_or(0);
+                    sa.cmp(&sb)
+                }),
+            }
+            let mut library = section_card(cx)
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            column()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("Installed models ({})", self.models.len())),
+                                )
+                                .when(total_bytes > 0, |d| {
+                                    d.child(caption(format!("{total_gb:.1} GB on disk"), cx))
+                                }),
+                        )
+                        .when(!self.model.is_empty(), |d| {
+                            d.child(task(
+                                "load",
+                                "Load selected",
+                                Command::Load(self.model.clone()),
+                                cx,
+                            ))
+                        })
+                        .child(task("unload", "Unload", Command::Unload, cx)),
+                )
+                .child(
+                    row()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&self.manage.model_filter).small()))
+                        .child(
+                            control(
+                                "sort-name",
+                                "Name",
+                                self.manage.model_sort == manage_extras::ModelSort::Name,
+                                cx,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.manage.model_sort = manage_extras::ModelSort::Name;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            control(
+                                "sort-largest",
+                                "Largest",
+                                self.manage.model_sort == manage_extras::ModelSort::Largest,
+                                cx,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.manage.model_sort = manage_extras::ModelSort::Largest;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            control(
+                                "sort-smallest",
+                                "Smallest",
+                                self.manage.model_sort == manage_extras::ModelSort::Smallest,
+                                cx,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.manage.model_sort = manage_extras::ModelSort::Smallest;
+                                cx.notify();
+                            })),
+                        ),
+                );
+            if let Some(err) = &self.manage.error {
+                library = library.child(notice(err, cx));
+            }
             if self.models.is_empty() {
                 library = library
                     .child("No installed models. Discover a model or connect to a host.")
@@ -1088,32 +1314,52 @@ impl Desktop {
                         cx,
                     ));
             }
-            for (i, m) in self.models.iter().enumerate() {
+            for (i, m) in filtered {
                 let id = text(&m["id"]);
                 let active = id == self.model;
+                let is_loaded = !loaded_id.is_empty() && loaded_id == id;
                 let name = model_name(&id);
+                let size_bytes = m["size_bytes"].as_u64().or_else(|| m["bytes"].as_u64());
+                let sub = match size_bytes {
+                    Some(b) if b > 0 => format!("{} · {:.1} GB", id, b as f64 / 1e9),
+                    _ => id.clone(),
+                };
                 let label = column()
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
                     .child(
-                        div()
-                            .truncate()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if active {
-                                cx.theme().primary
-                            } else {
-                                cx.theme().foreground
-                            })
-                            .child(name),
+                        row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if active {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().foreground
+                                    })
+                                    .child(name),
+                            )
+                            .when(is_loaded, |r| {
+                                r.child(
+                                    caption("Loaded", cx)
+                                        .rounded(px(4.))
+                                        .bg(rgb(0x4ade80).opacity(0.18))
+                                        .text_color(rgb(0x4ade80))
+                                        .px_2()
+                                        .py(px(1.)),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .truncate()
                             .text_color(cx.theme().muted_foreground)
                             .text_size(px(11.))
-                            .child(id.clone()),
+                            .child(sub),
                     );
                 let mut line = row()
                     .gap_2()
@@ -1133,6 +1379,7 @@ impl Desktop {
                             cx.theme().muted_foreground
                         }),
                     );
+                let click_id = id.clone();
                 line = if chat_model(m) {
                     line.child(
                         Button::new(("model", i))
@@ -1147,7 +1394,7 @@ impl Desktop {
                             .child(label)
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 if !v.busy {
-                                    v.model = id.clone();
+                                    v.model = click_id.clone();
                                     v.remember();
                                     v.page = Page::Chat;
                                     cx.notify()
@@ -1157,14 +1404,35 @@ impl Desktop {
                 } else {
                     line.child(label)
                 };
-                library = library.child(line.child(task(
-                    ("configure", i),
-                    "Configure",
-                    Command::Visit(Page::Profile(text(&m["id"]))),
-                    cx,
-                )));
+                let deleting = self.manage.deleting_model.as_deref() == Some(id.as_str());
+                let del_id = id.clone();
+                let del_btn = if deleting {
+                    control(("confirm-del-model", i), "Confirm delete", true, cx).on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            v.delete_model_from_disk(del_id.clone(), cx);
+                        }),
+                    )
+                } else {
+                    icon_button(("del-model", i), Glyph::Trash, "Delete model from disk")
+                        .ghost()
+                        .size(px(26.))
+                        .text_color(cx.theme().muted_foreground)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.manage.deleting_model = Some(del_id.clone());
+                            cx.notify();
+                        }))
+                };
+                library = library.child(
+                    line.child(task(
+                        ("configure", i),
+                        "Configure",
+                        Command::Visit(Page::Profile(id)),
+                        cx,
+                    ))
+                    .child(del_btn),
+                );
             }
-            panel = panel.child(library);
+            panel = panel.child(library).child(self.adapters_card(cx));
         } else {
             panel = panel.child(self.download_content(cx));
         }
@@ -1192,34 +1460,87 @@ impl Desktop {
             );
         }
         for (i, job) in self.downloads.iter().enumerate() {
-            let mb = job["bytes_downloaded"].as_u64().unwrap_or_default() / 1_000_000;
+            let dl_bytes = job["bytes_downloaded"].as_u64().unwrap_or_default();
+            let total_bytes = job["total_bytes"]
+                .as_u64()
+                .or_else(|| job["bytes_total"].as_u64())
+                .unwrap_or_default();
+            let mb = dl_bytes / 1_000_000;
+            let total_mb = total_bytes / 1_000_000;
+            let frac = if total_bytes > 0 {
+                (dl_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let status_str = text(&job["status"]);
+            let completed = status_str == "completed";
+            let model_id = text(&job["model_id"]);
             let detail = job["error"]
                 .as_str()
                 .or(job["message"].as_str())
                 .unwrap_or_default();
+            let progress_text = if total_bytes > 0 {
+                format!(
+                    "{status_str} · {mb} / {total_mb} MB ({:.0}%)  {detail}",
+                    frac * 100.0
+                )
+            } else {
+                format!("{status_str} · {mb} MB  {detail}")
+            };
             queue = queue.child(
-                row()
-                    .gap_2()
+                column()
+                    .gap_1()
                     .pt_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child(
-                        column()
-                            .min_w_0()
-                            .flex_1()
+                        row()
+                            .gap_2()
                             .child(
-                                div().truncate().child(text(
-                                    job.get("label")
-                                        .filter(|v| v.is_string())
-                                        .unwrap_or(&job["filename"]),
-                                )),
+                                column()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div().truncate().child(text(
+                                            job.get("label")
+                                                .filter(|v| v.is_string())
+                                                .unwrap_or(&job["filename"]),
+                                        )),
+                                    )
+                                    .child(caption(progress_text, cx)),
                             )
-                            .child(caption(
-                                format!("{} · {mb} MB  {detail}", text(&job["status"])),
-                                cx,
-                            )),
+                            .when(completed && !model_id.is_empty(), |r| {
+                                let use_id = model_id.clone();
+                                r.child(
+                                    control(("use-dl", i), "Use model", true, cx).on_click(
+                                        cx.listener(move |v, _, _, cx| {
+                                            v.model = use_id.clone();
+                                            v.remember();
+                                            v.picker = None;
+                                            v.page = Page::Chat;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            })
+                            .child(self.transfer(i, job, cx)),
                     )
-                    .child(self.transfer(i, job, cx)),
+                    .when(total_bytes > 0 && !completed, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(cx.theme().secondary)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(frac))
+                                        .rounded_full()
+                                        .bg(cx.theme().primary),
+                                ),
+                        )
+                    }),
             );
         }
         column()
@@ -1317,38 +1638,56 @@ impl Desktop {
                     }),
             );
         }
-        let rows = session::display(branch(&self.messages, self.leaf.as_deref()));
-        for (i, (m, extra)) in rows.into_iter().enumerate() {
+        let rows = chat_extras::structured_display(branch(&self.messages, self.leaf.as_deref()));
+        for (i, (m, trace)) in rows.into_iter().enumerate() {
             let body = text(&m["content"]);
             let mut media = column().gap_1();
             if let Some(parts) = m["content"].as_array() {
                 for (j, part) in parts.iter().enumerate() {
                     let blob = &part["brazier_blob"];
+                    let mime = blob["mime_type"].as_str();
                     if !matches!(
-                        blob["mime_type"].as_str(),
+                        mime,
                         Some(
-                            "image/png" | "image/jpeg" | "image/webp" | "video/mp4" | "video/webm"
+                            "image/png"
+                                | "image/jpeg"
+                                | "image/webp"
+                                | "image/gif"
+                                | "video/mp4"
+                                | "video/webm"
                         )
                     ) {
                         continue;
                     }
                     let index = (i as u64) << 32 | j as u64;
-                    media = media.child(task(
-                        ("show-media", index),
-                        format!("Preview {}", blob["name"].as_str().unwrap_or("media")),
-                        Command::Preview(blob.clone()),
-                        cx,
-                    ));
-                    if let Some((hash, image)) = &self.preview
-                        && blob["sha256"] == *hash
-                    {
+                    let hash = text(&blob["sha256"]);
+                    if let Some(image) = self.image_cache.get(&hash) {
                         media = media.child(
                             img(image.clone())
-                                .id(("media", index))
-                                .w_full()
-                                .h(px(320.))
+                                .id(("inline-media", index))
+                                .max_w(px(440.))
+                                .max_h(px(320.))
+                                .rounded(px(8.))
                                 .object_fit(ObjectFit::Contain),
                         );
+                    } else {
+                        media = media.child(task(
+                            ("show-media", index),
+                            format!("Preview {}", blob["name"].as_str().unwrap_or("media")),
+                            Command::Preview(blob.clone()),
+                            cx,
+                        ));
+                        if let Some((phash, image)) = &self.preview
+                            && blob["sha256"] == *phash
+                        {
+                            media = media.child(
+                                img(image.clone())
+                                    .id(("media", index))
+                                    .w_full()
+                                    .h(px(320.))
+                                    .object_fit(ObjectFit::Contain),
+                            );
+                        }
                     }
                 }
             }
@@ -1356,6 +1695,11 @@ impl Desktop {
             let id = text(&m["id"]);
             let label = if user { "You" } else { "Brazier" };
             let copy = body.clone();
+            let copy_id = id.clone();
+            let copied = self
+                .copied_id
+                .as_ref()
+                .is_some_and(|(cid, at)| cid == &id && at.elapsed() < std::time::Duration::from_millis(1500));
             let show = self.details.contains(&id);
             let details_id = id.clone();
             let mut header = row()
@@ -1377,9 +1721,9 @@ impl Desktop {
                         .text_color(cx.theme().muted_foreground)
                         .when(!user, |d| d.child(text(&m["model"]))),
                 )
-                .when(!extra.is_empty(), |d| {
+                .when(!trace.is_empty(), |d| {
                     d.child(
-                        control(("details", i), "Details", show, cx).on_click(cx.listener(
+                        control(("details", i), trace.summary(), show, cx).on_click(cx.listener(
                             move |view, _, _, cx| {
                                 if !view.details.remove(&details_id) {
                                     view.details.insert(details_id.clone());
@@ -1402,14 +1746,45 @@ impl Desktop {
                         })),
                 )
                 .child(
-                    icon_button(("copy", i), Glyph::Copy, "Copy")
-                        .ghost()
-                        .size(px(22.))
-                        .text_color(cx.theme().muted_foreground)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                        }),
+                    icon_button(
+                        ("copy", i),
+                        if copied { Glyph::Check } else { Glyph::Copy },
+                        if copied { "Copied" } else { "Copy" },
+                    )
+                    .ghost()
+                    .size(px(22.))
+                    .text_color(if copied {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                        v.copied_id = Some((copy_id.clone(), std::time::Instant::now()));
+                        cx.notify();
+                    })),
                 );
+            if !user && !self.busy && !self.watching && !self.streaming && !self.model.is_empty() {
+                let parent_turn = text(&m["parent_id"]);
+                if !parent_turn.is_empty() {
+                    header = header.child(
+                        icon_button(("retry-asst", i), Glyph::RotateCw, "Regenerate")
+                            .ghost()
+                            .size(px(22.))
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.leaf = Some(parent_turn.clone());
+                                v.start(Job::Regenerate {
+                                    chat: v.chat.clone(),
+                                    model: v.model.clone(),
+                                    history: branch(&v.messages, Some(&parent_turn)),
+                                    options: v.options.clone(),
+                                });
+                                cx.notify()
+                            })),
+                    );
+                }
+            }
             if user && !self.busy && !self.watching {
                 let turn = text(&m["id"]);
                 {
@@ -1515,23 +1890,16 @@ impl Desktop {
                             .gap_1()
                             .child(header)
                             .child(media)
-                            .when(show, |d| {
-                                d.child(
-                                    card(cx, 9.)
-                                        .p_3()
-                                        .text_color(cx.theme().secondary_foreground)
-                                        .child(extra),
-                                )
-                            })
+                            .when(show, |d| d.child(chat_extras::render_trace(&trace, cx)))
                             .when_else(
                                 user,
-                                |d| d.child(div().text_sm().child(body.clone())),
+                                |d| d.child(markdown(("user-msg", i), &body)),
                                 |d| d.child(markdown(("message", i), &body)),
                             ),
                     ),
             );
         }
-        if !self.reasoning.is_empty() || !self.reply.is_empty() {
+        if self.streaming_here() && (!self.reasoning.is_empty() || !self.reply.is_empty()) {
             thread = thread.child(
                 row()
                     .items_start()
@@ -1584,6 +1952,22 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .child(thread)
+            .when(!self.is_near_bottom() && !self.messages.is_empty(), |d| {
+                d.child(
+                    row()
+                        .justify_center()
+                        .pb_1()
+                        .child(
+                            control("jump-bottom", "Jump to latest", false, cx)
+                                .icon(Glyph::ArrowDown)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.scroll.scroll_to_bottom();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when_some(self.slash_popup(cx), |d, popup| d.child(popup))
             .child(self.composer(window, cx))
     }
 
@@ -1604,9 +1988,10 @@ impl Desktop {
         let private = self.options.private;
         let attached = !self.options.files.is_empty() || !self.options.restored.is_empty();
         let focused = self.draft.read(cx).focus_handle(cx).is_focused(window);
-        let stopping = self.streaming || self.watching;
+        let stopping = self.streaming_here() || self.watching;
         let disabled = !stopping
             && (self.busy
+                || self.streaming
                 || self.model.is_empty()
                 || (!attached && self.draft.read(cx).value().trim().is_empty()));
         let tools = self.options.tools.len();
@@ -1617,6 +2002,11 @@ impl Desktop {
                 icon_button("file", Glyph::Paperclip, "Attach files")
                     .disabled(self.busy)
                     .on_click(cx.listener(|v, _, _, cx| v.pick_file(false, cx))),
+            )
+            .child(
+                icon_button("paste-img", Glyph::Image, "Paste image from clipboard")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|v, _, _, cx| v.paste_clipboard_image(cx))),
             )
             .when(!private, |d| {
                 d.child(
@@ -1662,6 +2052,7 @@ impl Desktop {
                         icon_button("settings", Glyph::SlidersHorizontal, "Chat settings")
                             .disabled(self.busy)
                             .on_click(cx.listener(|v, _, w, cx| {
+                                v.refresh_residency(cx);
                                 v.picker = Some(Picker::Settings);
                                 v.overlay_focus.focus(w, cx);
                                 cx.notify()
@@ -1885,14 +2276,47 @@ impl Render for Desktop {
                     ))),
             );
         }
+        if let Some(banner) = self.dreaming_banner(cx) {
+            pane = pane.child(banner);
+        }
         if let Some(error) = &self.sync_error {
-            pane = pane.child(notice(error, cx));
+            pane = pane.child(
+                notice(error, cx).child(
+                    icon_button("dismiss-sync", Glyph::X, "Dismiss")
+                        .ghost()
+                        .size(px(20.))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.sync_error = None;
+                            cx.notify();
+                        })),
+                ),
+            );
         }
         if self.loading_page.is_none() && !self.status.is_empty() {
-            pane = pane.child(notice(&self.status, cx))
+            pane = pane.child(
+                notice(&self.status, cx).child(
+                    icon_button("dismiss-status", Glyph::X, "Dismiss")
+                        .ghost()
+                        .size(px(20.))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.status.clear();
+                            cx.notify();
+                        })),
+                ),
+            )
         }
         if !self.notice.is_empty() {
-            pane = pane.child(notice(&self.notice, cx))
+            pane = pane.child(
+                notice(&self.notice, cx).child(
+                    icon_button("dismiss-notice", Glyph::X, "Dismiss")
+                        .ghost()
+                        .size(px(20.))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.notice.clear();
+                            cx.notify();
+                        })),
+                ),
+            )
         }
         if self.dictating {
             pane =

@@ -256,6 +256,17 @@ fn digits(s: &str) -> bool {
 }
 
 pub fn notice(text: &str, cx: &App) -> Div {
+    let is_error = text.contains("error")
+        || text.contains("Error")
+        || text.contains("failed")
+        || text.contains("Failed")
+        || text.contains("interrupted")
+        || text.contains("Could not");
+    let tint: Hsla = if is_error {
+        rgb(0xef4444).into()
+    } else {
+        cx.theme().primary
+    };
     row()
         .mx_5()
         .my_1()
@@ -263,13 +274,17 @@ pub fn notice(text: &str, cx: &App) -> Div {
         .px_3()
         .py_2()
         .rounded(px(9.))
-        .bg(cx.theme().primary.opacity(0.08))
+        .bg(tint.opacity(0.10))
         .border_1()
-        .border_color(cx.theme().primary.opacity(0.25))
+        .border_color(tint.opacity(0.32))
         .child(
-            Icon::new(Glyph::Info)
-                .small()
-                .text_color(cx.theme().primary),
+            Icon::new(if is_error {
+                Glyph::CircleAlert
+            } else {
+                Glyph::Info
+            })
+            .small()
+            .text_color(tint),
         )
         .child(
             div()

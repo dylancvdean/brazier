@@ -41,11 +41,7 @@ impl Desktop {
             &mut self.connections,
             connections::Connections::new(w, cx),
         ));
-        if cfg!(target_os = "macos") {
-            self.connections.name.read(cx).focus_handle(cx).focus(w, cx);
-        } else {
-            self.overlay_focus.focus(w, cx);
-        }
+        self.connections.name.read(cx).focus_handle(cx).focus(w, cx);
         cx.notify();
     }
 
@@ -67,7 +63,7 @@ impl Desktop {
     // Reading the Keychain must not take over the current page, clear a draft
     // or compete with a streaming request on the session worker.
     pub fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
-        if !cfg!(target_os = "macos") || self.hosts.loading {
+        if self.hosts.loading {
             return;
         }
         self.hosts.loading = true;
@@ -235,15 +231,13 @@ impl Desktop {
                     .px_1()
                     .justify_between()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Hosts"))
-                    .when(cfg!(target_os = "macos"), |r| {
-                        r.child(
-                            icon_button("refresh-hosts", Glyph::RefreshCw, "Refresh saved hosts")
-                                .ghost()
-                                .size(px(22.))
-                                .disabled(self.hosts.loading || self.busy)
-                                .on_click(cx.listener(|v, _, _, cx| v.refresh_hosts(cx))),
-                        )
-                    }),
+                    .child(
+                        icon_button("refresh-hosts", Glyph::RefreshCw, "Refresh saved hosts")
+                            .ghost()
+                            .size(px(22.))
+                            .disabled(self.hosts.loading || self.busy)
+                            .on_click(cx.listener(|v, _, _, cx| v.refresh_hosts(cx))),
+                    ),
             )
             .child(self.host_list(cx))
             .when(self.busy && self.hosts.switching, |d| {

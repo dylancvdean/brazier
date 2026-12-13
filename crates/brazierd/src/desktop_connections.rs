@@ -94,27 +94,67 @@ impl Credentials for Keychain {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+struct PrivateFileCredentials {
+    path: std::path::PathBuf,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl PrivateFileCredentials {
+    fn new(directory: &Path) -> Self {
+        Self {
+            path: directory.join("desktop-credentials.json"),
+        }
+    }
+
+    fn load(&self) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .context("read saved desktop credentials; original file preserved"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(error) => Err(error).context("read saved desktop credentials"),
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Credentials for PrivateFileCredentials {
+    fn read(&self, id: &str) -> anyhow::Result<String> {
+        self.load()?
+            .remove(id)
+            .context("saved remote credential not found")
+    }
+
+    fn write(&self, id: &str, key: &str) -> anyhow::Result<()> {
+        let mut map = self.load()?;
+        map.insert(id.to_owned(), key.to_owned());
+        crate::service::publish_private_json(&self.path, &map)
+    }
+
+    fn remove(&self, id: &str) {
+        if let Ok(mut map) = self.load()
+            && map.remove(id).is_some()
+        {
+            let _ = crate::service::publish_private_json(&self.path, &map);
+        }
+    }
+}
+
 pub fn command(directory: &Path) -> anyhow::Result<()> {
+    use std::io::Read;
+    let mut input = Vec::new();
+    io::stdin().take(1_048_577).read_to_end(&mut input)?;
+    ensure!(
+        input.len() <= 1_048_576,
+        "desktop connection request is too large"
+    );
+    let request = serde_json::from_slice(&input).context("decode desktop connection request")?;
     #[cfg(target_os = "macos")]
-    {
-        use std::io::Read;
-        let mut input = Vec::new();
-        io::stdin().take(1_048_577).read_to_end(&mut input)?;
-        ensure!(
-            input.len() <= 1_048_576,
-            "desktop connection request is too large"
-        );
-        let request =
-            serde_json::from_slice(&input).context("decode desktop connection request")?;
-        let profiles = execute(directory, request, &Keychain)?;
-        serde_json::to_writer(io::stdout(), &profiles)?;
-        Ok(())
-    }
+    let profiles = execute(directory, request, &Keychain)?;
     #[cfg(not(target_os = "macos"))]
-    {
-        let _ = directory;
-        bail!("shared desktop connections are available on macOS")
-    }
+    let profiles = execute(directory, request, &PrivateFileCredentials::new(directory))?;
+    serde_json::to_writer(io::stdout(), &profiles)?;
+    Ok(())
 }
 
 fn validate(profile: &Profile) -> anyhow::Result<()> {

@@ -83,7 +83,7 @@ pub fn load() -> Value {
         .unwrap_or_default()
 }
 
-fn save(value: &Value) -> Result<()> {
+pub fn save(value: &Value) -> Result<()> {
     let path = path();
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir)?;
