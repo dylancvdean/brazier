@@ -160,7 +160,7 @@ pub enum Action {
     Pin(String, bool),
     StartBrowser(String, String, ComputerPermissionMode),
     Desktop(String, String, browser::Adapter, ComputerPermissionMode),
-    SetComputerPermission(String, ComputerPermissionMode),
+    SetComputerPermission(String, ComputerPermissionMode, Option<Value>),
     SetupInputGuard,
     Permissions,
     RevokeDesktop,

@@ -63,14 +63,17 @@ pub(crate) async fn execute(
         StartBrowser(goal, model, mode) => {
             Page::Steps(browser::create(api, goal, model, "browser", mode).await?)
         }
-        SetComputerPermission(id, mode) => {
+        SetComputerPermission(id, mode, proposal) => {
             let data = browser::history(api, &id).await?;
             anyhow::ensure!(data["pending"].is_null(), "Review the pending step before changing permissions");
             if data["session"]["target"] == "desktop" {
                 control::require_desktop_mode(mode)?;
             }
             browser::set_permission_mode(api, &id, mode).await?;
-            Page::Steps(id)
+            let mut data = browser::history(api, &id).await?;
+            browser::retain_proposal(&mut data, proposal);
+            events.unbounded_send(Event::Panel(Page::Steps(id), data, String::new()))?;
+            return Ok(None);
         }
         BrowserTask(id, goal) => {
             post(

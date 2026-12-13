@@ -127,13 +127,19 @@ impl Desktop {
     fn apply_permission(&mut self, mode: Mode) {
         self.computer.confirmation = None;
         if let Page::Steps(id) = &self.page {
-            self.start(Job::Work(A::SetComputerPermission(id.clone(), mode)));
+            self.start(Job::Work(A::SetComputerPermission(id.clone(), mode, self.browser_proposal())));
         } else {
             self.computer.mode = mode;
             if mode == Mode::BrowserOnly {
                 self.computer.desktop = false;
             }
         }
+    }
+
+    fn browser_proposal(&self) -> Option<Value> {
+        self.panel["proposal"]
+            .is_object()
+            .then(|| self.panel["proposal"].clone())
     }
 
     fn permission_picker(&self, mode: Mode, desktop_session: bool, cx: &Context<Self>) -> Div {
@@ -555,12 +561,7 @@ impl Desktop {
 
     fn browser_viewport(&self, id: &str, cx: &Context<Self>) -> Div {
         let pending = !self.panel["pending"].is_null();
-        let refresh = A::RefreshPreview(
-            id.to_owned(),
-            self.panel["proposal"]
-                .is_object()
-                .then(|| self.panel["proposal"].clone()),
-        );
+        let refresh = A::RefreshPreview(id.to_owned(), self.browser_proposal());
         let current = self.panel["url"]
             .as_str()
             .or_else(|| self.panel["session"]["url"].as_str())

@@ -266,7 +266,7 @@ pub(crate) async fn refresh_preview(
     publish_preview(id, data, frame, events)
 }
 
-fn retain_proposal(data: &mut Value, proposal: Option<Value>) {
+pub(crate) fn retain_proposal(data: &mut Value, proposal: Option<Value>) {
     if data["proposal"].is_null()
         && let Some(proposal) = proposal
     {
