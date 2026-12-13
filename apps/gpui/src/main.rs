@@ -1004,10 +1004,7 @@ impl Desktop {
             Event::StreamThread(id, _)
                 if self.page != Page::Chat
                     || self.chat != id
-                    || (id.is_empty() && self.streaming_revision != self.chat_revision) =>
-            {
-                return;
-            }
+                    || (id.is_empty() && self.streaming_revision != self.chat_revision) => {}
             Event::Thread(id, messages) | Event::StreamThread(id, messages) => {
                 if self.options.private && !id.is_empty() {
                     return;
