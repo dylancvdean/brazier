@@ -1085,6 +1085,24 @@ mod tests {
             .find(|path| path.is_file())
             .context("Build brazierd first")?;
         let api = Daemon::connect(dir.path(), &bin).await?;
+        let form = crate::pairing::Invitation {
+            address: String::new(),
+            pin: String::new(),
+            route: crate::pairing::Route::Tailscale,
+            name: "Unavailable route".into(),
+            scopes: vec!["inference"],
+            user: None,
+        };
+        let error = crate::pairing::invite_with_address(&api, form, |_| {
+            anyhow::bail!("Tailscale route is unavailable")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Tailscale route is unavailable");
+        assert_eq!(
+            crate::pairing::access_status(&api).await?["listening"],
+            false
+        );
         let second = Daemon::connect(dir.path(), &bin).await?;
         let (tx, _rx) = futures::channel::mpsc::unbounded();
         refresh(&second, &tx).await?;

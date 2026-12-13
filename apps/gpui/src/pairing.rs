@@ -525,7 +525,7 @@ pub struct Invitation {
 fn invitation_address(
     access: &Value,
     route: Route,
-    local_address: impl FnOnce(Route) -> Result<std::net::Ipv4Addr>,
+    local_address: impl FnOnce(Route) -> Result<std::net::IpAddr>,
 ) -> Result<std::net::IpAddr> {
     if (access["bound_to_single_address"] == true || route == Route::Automatic)
         && let Some(ip) = access["tls_advertised_address"]
@@ -534,7 +534,7 @@ fn invitation_address(
     {
         return Ok(ip);
     }
-    local_address(route).map(Into::into)
+    local_address(route)
 }
 
 fn shareable(address: &str) -> Result<String> {
@@ -558,6 +558,14 @@ fn shareable(address: &str) -> Result<String> {
 }
 
 pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
+    invite_with_address(api, form, |route| route.local_address().map(Into::into)).await
+}
+
+pub(crate) async fn invite_with_address(
+    api: &Daemon,
+    form: Invitation,
+    local_address: impl FnOnce(Route) -> Result<std::net::IpAddr>,
+) -> Result<Value> {
     ensure!(!form.scopes.is_empty(), "Select at least one permission");
     let mut pin = certificate_pin(&form.pin)?;
     let info = checked(api.request(Method::GET, "/api/v1/daemon/info"))
@@ -571,9 +579,11 @@ pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
         shareable(api.origin())?
     } else {
         let mut access = access_status(api).await?;
+        let mut ip = invitation_address(&access, form.route, local_address)?;
         if access["listening"] != true {
             api.access(true).await?;
             access = access_status(api).await?;
+            ip = invitation_address(&access, form.route, |_| Ok(ip))?;
         }
         ensure!(
             access["listening"] == true,
@@ -584,7 +594,6 @@ pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
             pin = access["tls_certificate_sha256"].clone();
             ensure!(pin.is_string(), "Missing host certificate fingerprint");
         }
-        let ip = invitation_address(&access, form.route, Route::local_address)?;
         let port = u16::try_from(port)?;
         format!("https://{}", std::net::SocketAddr::new(ip, port))
     };
@@ -792,7 +801,9 @@ mod tests {
             "tls_advertised_address":"192.168.0.2"
         });
         let resolve = |route: Route| {
-            route.address([("tailscale0".into(), "100.64.0.2".parse().unwrap())].into_iter())
+            route
+                .address([("tailscale0".into(), "100.64.0.2".parse().unwrap())].into_iter())
+                .map(Into::into)
         };
         assert_eq!(
             invitation_address(&access, Route::Tailscale, resolve)
