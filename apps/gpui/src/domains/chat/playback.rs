@@ -170,12 +170,12 @@ impl Source {
         while pipe.read_buf(&mut bytes).await? != 0 {
             let aligned = bytes.len() - bytes.len() % 8;
             if aligned != 0 {
-                let block: Vec<f32> = bytes[..aligned]
-                    .as_chunks::<4>().0
-                    .iter().copied()
-                    .map(f32::from_le_bytes)
+                let block: Vec<f32> = bytes
+                    .drain(..aligned)
+                    .collect::<Vec<_>>()
+                    .chunks_exact(4)
+                    .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
                     .collect();
-                bytes.drain(..aligned);
                 samples
                     .send(block)
                     .await
