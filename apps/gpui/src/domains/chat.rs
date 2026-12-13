@@ -698,21 +698,20 @@ impl Desktop {
 
     fn attach_clipboard(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
         let mut handled = false;
-        let mut skipped = false;
+        let mut skipped = None;
         let mut paths = Vec::new();
         for entry in item.entries() {
             match entry {
                 ClipboardEntry::Image(image) => {
                     handled = true;
-                    if self.can_attach()
-                        && clipboard_image_type(image.format()).is_some()
-                        && image.bytes().len() <= 32 * 1024 * 1024
-                    {
-                        self.options
-                            .clipboard_images
-                            .push(std::sync::Arc::new(image.clone()));
-                    } else {
-                        skipped = true;
+                    if self.can_attach() {
+                        match session::validate_clipboard_image(image) {
+                            Ok(()) => self
+                                .options
+                                .clipboard_images
+                                .push(std::sync::Arc::new(image.clone())),
+                            Err(error) => skipped = Some(error.to_string()),
+                        }
                     }
                 }
                 ClipboardEntry::ExternalPaths(files) => {
@@ -724,8 +723,8 @@ impl Desktop {
         }
         if handled && self.can_attach() {
             self.attach_paths(paths, cx);
-            if skipped {
-                self.status = "Choose a PNG, JPEG, WebP, GIF or BMP image up to 32 MB.".into();
+            if let Some(error) = skipped {
+                self.status = error;
             }
             cx.notify();
         }

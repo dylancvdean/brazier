@@ -818,28 +818,53 @@ pub(crate) async fn user_content(
     Ok(json!(parts))
 }
 
+const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
+
+pub(crate) fn validate_clipboard_image(image: &gpui_kit::Image) -> Result<()> {
+    anyhow::ensure!(
+        crate::domains::chat::clipboard_image_type(image.format()).is_some(),
+        "Choose a PNG, JPEG, WebP, GIF or BMP image"
+    );
+    anyhow::ensure!(
+        image.bytes().len() <= MAX_ATTACHMENT_BYTES,
+        "Select files up to 32 MB"
+    );
+    if image.format() == gpui_kit::ImageFormat::Bmp {
+        clipboard_bitmap_decoder(image.bytes())?;
+    }
+    Ok(())
+}
+
+fn clipboard_bitmap_decoder(
+    bytes: &[u8],
+) -> Result<image::codecs::bmp::BmpDecoder<std::io::Cursor<&[u8]>>> {
+    use image::ImageDecoder as _;
+    let decoder = image::codecs::bmp::BmpDecoder::new(std::io::Cursor::new(bytes))
+        .context("Invalid clipboard bitmap")?;
+    anyhow::ensure!(
+        decoder.total_bytes() <= 64 * 1024 * 1024,
+        "Clipboard bitmap is too large to decode"
+    );
+    Ok(decoder)
+}
+
 fn clipboard_image_bytes(image: &gpui_kit::Image) -> Result<std::borrow::Cow<'_, [u8]>> {
     if image.format() != gpui_kit::ImageFormat::Bmp {
         return Ok(std::borrow::Cow::Borrowed(image.bytes()));
     }
-    anyhow::ensure!(
-        image.bytes().len() <= 32 * 1024 * 1024,
-        "Select files up to 32 MB"
-    );
-    let mut reader = image::ImageReader::with_format(
-        std::io::Cursor::new(image.bytes()),
-        image::ImageFormat::Bmp,
-    );
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    reader.limits(limits);
+    let bitmap = image::DynamicImage::from_decoder(clipboard_bitmap_decoder(image.bytes())?)
+        .context("Decode clipboard bitmap")?;
     let mut png = std::io::Cursor::new(Vec::new());
-    reader
-        .decode()
-        .context("Decode clipboard bitmap")?
+    bitmap
         .write_to(&mut png, image::ImageFormat::Png)
         .context("Encode clipboard bitmap as PNG")?;
+    if png.get_ref().len() > MAX_ATTACHMENT_BYTES {
+        png = std::io::Cursor::new(Vec::new());
+        bitmap
+            .thumbnail(2048, 2048)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .context("Encode resized clipboard bitmap as PNG")?;
+    }
     Ok(std::borrow::Cow::Owned(png.into_inner()))
 }
 
@@ -852,7 +877,10 @@ async fn attachment_part(
     bytes: &[u8],
 ) -> Result<Value> {
     use base64::Engine;
-    anyhow::ensure!(bytes.len() <= 32 * 1024 * 1024, "Select files up to 32 MB");
+    anyhow::ensure!(
+        bytes.len() <= MAX_ATTACHMENT_BYTES,
+        "Select files up to 32 MB"
+    );
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     let part = if private && !mime.starts_with("image/") {
         let inline = checked(
@@ -1235,6 +1263,20 @@ mod tests {
             crate::domains::chat::clipboard_image_type(clipboard.format()).unwrap();
         assert_eq!((mime, extension), ("image/png", "png"));
         let bytes = clipboard_image_bytes(&clipboard)?;
+        let png = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?;
+        assert_eq!(png.to_rgb8(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn wide_clipboard_screenshot_survives_paste_validation_and_png_conversion() -> Result<()> {
+        let expected = image::RgbImage::from_pixel(5120, 1440, image::Rgb([0, 128, 255]));
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        expected.write_to(&mut bmp, image::ImageFormat::Bmp)?;
+        let clipboard = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp.into_inner());
+        validate_clipboard_image(&clipboard)?;
+        let bytes = clipboard_image_bytes(&clipboard)?;
+        assert!(bytes.len() <= MAX_ATTACHMENT_BYTES);
         let png = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?;
         assert_eq!(png.to_rgb8(), expected);
         Ok(())
