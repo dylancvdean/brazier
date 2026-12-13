@@ -35,6 +35,9 @@ struct Args {
     /// Publish owner-only readiness for local desktop launchers.
     #[arg(long, conflicts_with = "service")]
     desktop: bool,
+    /// Shut down when the launching desktop closes its private stdin pipe.
+    #[arg(long, requires = "desktop", conflicts_with = "api_keys_stdin")]
+    shutdown_on_stdin_close: bool,
     /// Override where service readiness metadata is written. It contains no
     /// credential and is owner-only on Unix.
     #[arg(long, requires = "service")]
@@ -144,6 +147,7 @@ fn engine_command(action: EngineCommand) -> anyhow::Result<()> {
         }],
     };
     let plan = extensions::plan(data.path(), request.clone())?;
+    brazier_runtime::runtime_process::contain_children()?;
     tokio::runtime::Runtime::new()?.block_on(async {
         let package = extensions::confirm(data.path().into(), request, plan.plan_hash).await?;
         let id = package.descriptor(&package.request.models[0]).id;
@@ -164,13 +168,6 @@ fn validate_remote_transport(args: &Args) -> anyhow::Result<()> {
     anyhow::ensure!(
         !args.no_auth || args.host.is_loopback(),
         "--no-auth is only permitted on a loopback listener"
-    );
-    anyhow::ensure!(
-        !args.desktop
-            || args.host.is_unspecified()
-            || matches!(args.host, IpAddr::V4(ip) if ip == Ipv4Addr::LOCALHOST)
-            || args.host == IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        "--desktop needs a listener reachable at 127.0.0.1 or ::1"
     );
     Ok(())
 }
@@ -209,6 +206,14 @@ fn parse_stdin_api_keys(contents: &str) -> anyhow::Result<Vec<String>> {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if let Some(result) = brazier_runtime::runtime_process::run_helper() {
+        if let Err(error) = result {
+            eprintln!("runtime launch failed: {error:#}");
+            std::process::exit(brazier_runtime::runtime_process::LAUNCH_FAILED);
+        }
+        return Ok(());
+    }
     #[cfg(windows)]
     if let Some(code) = brazier_agent::agent_sandbox::maybe_run_windows_helper() {
         std::process::exit(code);
@@ -224,15 +229,15 @@ fn main() -> anyhow::Result<()> {
         return match command {
             Command::Engine { action } => engine_command(action),
             Command::DesktopConnections => {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
                 {
                     brazierd::desktop_connections::command(
                         &args.data_dir.unwrap_or_else(default_data_dir),
                     )
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                 {
-                    anyhow::bail!("shared desktop connections are available on macOS")
+                    anyhow::bail!("no OS credential store is supported on this platform")
                 }
             }
         };
@@ -258,6 +263,7 @@ fn main() -> anyhow::Result<()> {
         );
         std::process::exit(brazierd::local_daemon::DATA_DIR_BUSY_EXIT_CODE);
     };
+    brazier_runtime::runtime_process::contain_children()?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -375,7 +381,22 @@ async fn serve(
         .context("bind daemon listener")?;
     let address = listener.local_addr()?;
     let address_url = format!("http://{address}");
-    let desktop_address = if address.ip().is_unspecified() {
+    let desktop_listener = if args.desktop
+        && !args.no_auth
+        && !address.ip().is_unspecified()
+        && !address.ip().is_loopback()
+    {
+        Some(
+            tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .context("bind desktop control on loopback")?,
+        )
+    } else {
+        None
+    };
+    let desktop_address = if let Some(listener) = &desktop_listener {
+        format!("http://{}", listener.local_addr()?)
+    } else if address.ip().is_unspecified() {
         let loopback = if address.is_ipv4() {
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         } else {
@@ -390,7 +411,9 @@ async fn serve(
     let certificate = if args.host.is_loopback() {
         None
     } else {
-        Some(brazierd::tls::load_or_create(&data_dir)?)
+        Some(brazierd::tls::LiveCertificate::new(
+            brazierd::tls::load_or_create(&data_dir, address.ip())?,
+        ))
     };
     // Checked on every start, not only when serving HTTPS: the daemon may now
     // sit on loopback behind a proxy that still forwards the old credentials.
@@ -402,13 +425,13 @@ async fn serve(
             "the host certificate was replaced for post-quantum key exchange; paired devices must pair again"
         );
     }
-    let tls_certificate_sha256 = certificate.as_ref().map(|value| value.sha256.clone());
+    let tls_certificate_sha256 = certificate.as_ref().map(|value| value.fingerprint());
     if let Some(sha256) = &tls_certificate_sha256 {
         tracing::info!(%sha256, "serving HTTPS to other devices");
     }
     let listener = brazierd::tls::DaemonListener::new(
         listener,
-        certificate.map(|value| value.acceptor),
+        certificate.clone(),
         args.allow_insecure_remote,
     )?;
     if args.service {
@@ -423,9 +446,7 @@ async fn serve(
     if args.desktop && !args.no_auth {
         // Pairing opens HTTPS for other devices on demand, whichever app
         // launched this daemon, so neither app has to restart it.
-        let primary = tls_certificate_sha256
-            .clone()
-            .map(|sha256| (address.port(), sha256));
+        let primary = certificate.map(|certificate| (address, certificate));
         let controller =
             brazierd::remote_access::install(brazierd::remote_access::RemoteAccess::new(
                 data_dir.clone(),
@@ -473,6 +494,19 @@ async fn serve(
         );
     }
     tracing::info!(%address, data_dir = %data_dir.display(), "brazier daemon ready");
+    let desktop_task = desktop_listener.map(|listener| {
+        let app = app.clone();
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            {
+                tracing::warn!(%error, "desktop control listener stopped");
+            }
+        })
+    });
     let agent_runs = state.agent_runs.clone();
     let automations = state.automations.clone();
     let result = axum::serve(
@@ -486,8 +520,12 @@ async fn serve(
         automations_scheduler,
         hf_access_shutdown,
         hf_access_checker,
+        args.shutdown_on_stdin_close,
     ))
     .await;
+    if let Some(task) = desktop_task {
+        task.abort();
+    }
     state.computer_broker.close_browsers().await;
     result.context("serve daemon")
 }
@@ -499,6 +537,7 @@ async fn shutdown_signal(
     automations_scheduler: tokio::task::JoinHandle<()>,
     hf_access_shutdown: Arc<tokio::sync::Notify>,
     hf_access_checker: tokio::task::JoinHandle<()>,
+    shutdown_on_stdin_close: bool,
 ) {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
@@ -514,10 +553,28 @@ async fn shutdown_signal(
     };
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
+    let stdin_closed = async {
+        if !shutdown_on_stdin_close {
+            return std::future::pending::<()>().await;
+        }
+        let (closed, receiver) = tokio::sync::oneshot::channel();
+        // A blocking stdin read must not keep the Tokio runtime alive if another signal wins.
+        std::thread::spawn(move || {
+            if std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).is_ok() {
+                let _ = closed.send(());
+            }
+        });
+        if receiver.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::select! {
         () = ctrl_c => {},
         () = terminate => {},
+        () = stdin_closed => {},
     }
+    #[cfg(unix)]
+    brazier_runtime::runtime_process::stop_children();
     hf_access_shutdown.notify_one();
     hf_access_checker.abort();
     if let Err(error) = hf_access_checker.await

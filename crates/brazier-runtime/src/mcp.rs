@@ -13,10 +13,7 @@ use std::{
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::Command,
-};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::{toolchain_hints::resolve_command, tools::ToolInvocation};
 
@@ -270,7 +267,7 @@ impl JsonRpcClient {
         } else {
             resolve_command(&config.command).unwrap_or_else(|| PathBuf::from(&config.command))
         };
-        let mut command = Command::new(executable);
+        let mut command = crate::runtime_process::command(executable);
         command
             .args(&config.args)
             .env_clear()

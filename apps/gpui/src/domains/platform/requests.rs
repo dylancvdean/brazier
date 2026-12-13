@@ -48,21 +48,36 @@ pub(crate) async fn execute(
             .await?;
             Page::Modes
         }
-        SupportBundle => {
+        SupportBundle(path) => {
             let response = checked(
                 api.request(Method::GET, "/api/v1/support/bundle")
                     .timeout(Duration::from_secs(60)),
             )
             .await?;
-            *notice = save("support.zip", &response.bytes().await?)?;
+            let bytes = response.bytes().await?;
+            *notice = if let Some(path) = path {
+                let directory = path.parent().ok_or_else(|| anyhow::anyhow!("Choose a folder for the support bundle"))?;
+                let mut file = tempfile::NamedTempFile::new_in(directory)?;
+                std::io::Write::write_all(file.as_file_mut(), &bytes)?;
+                file.persist(&path)?;
+                format!("Saved {}", path.display())
+            } else {
+                save("support.zip", &bytes)?
+            };
             Page::Support
         }
         Access(on) => {
             api.access(on).await?;
             Page::Devices
         }
+        ReissueCertificate => {
+            let access = checked(api.local_request("/api/v1/daemon/reissue-certificate")?
+                .json(&json!({"confirm_repair": true}))).await?.json().await?;
+            events.unbounded_send(Event::CertificateReissued(access))?;
+            return Ok(None);
+        }
         Invite(form) => {
-            let invite = match crate::pairing::invite(api, form).await {
+            let (invite, endpoint) = match crate::pairing::invite(api, form).await {
                 Ok(invite) => invite,
                 Err(error) => {
                     // The listener may already be open even if endpoint verification failed.
@@ -75,7 +90,7 @@ pub(crate) async fn execute(
             };
             let encoded = format!("brazier-pairing:{invite}");
             let qr = crate::pairing::qr(&encoded)?;
-            events.unbounded_send(Event::Invitation(invite, qr))?;
+            events.unbounded_send(Event::Invitation(invite, qr, endpoint))?;
             Page::Devices
         }
         Revoke(kind, id, page) => {

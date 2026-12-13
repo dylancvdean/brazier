@@ -55,8 +55,8 @@ saved profiles. **Manage Connections…** opens a sheet over the workspace.
 Escape or Done returns to your draft. Switching hosts clears the current draft
 and attachments. An incognito chat requires confirmation before switching.
 
-- **Add Host** accepts an HTTPS origin, API key and optional certificate fingerprint. Connect once or verify and save. Saved credentials use the shared Keychain on macOS and a private local credentials file on other platforms. Edit and forget saved hosts here.
-- **Pair** lets you paste a one-time invitation. Bundled Mac builds also support **Scan QR Code**. Review the address, account and permissions before connecting.
+- **Add Host** accepts an HTTPS origin, API key and optional certificate fingerprint. Connect once or verify and save. Only enable private-network HTTP for a trusted private IP address: HTTP sends credentials unencrypted. Saved credentials use macOS Keychain, Windows Credential Manager, or the Linux desktop keyring (Secret Service). Brazier removes the old private-file store after migrating its credentials; if the OS store is unavailable, unlock or start it, or connect once without saving.
+- **Pair** lets you paste a one-time invitation or open a PNG of its QR code. Bundled Mac builds also support **Scan QR Code** with a camera. Review the address, account and permissions before connecting.
 - **Invite Devices** is also available under **Manage → Pairing**. Chat and generation are selected by default. Choose additional permissions only for trusted devices. Automatic prefers a local network address, then Tailscale. Use Advanced for a custom HTTPS endpoint.
 - Creating a local invitation with automatic addressing opens the HTTPS listener on all interfaces. Invitations expire after five minutes or a single use. The listener stays open until you disable network access. Cancel a pending invite or revoke a paired device separately.
 - **Users & Devices** lets administrators rename the host, add or remove members, control Agent and remote computer access, and revoke individual devices. Removing a member deletes their data on that host.
@@ -69,7 +69,7 @@ Choose a host before opening **Manage**. Use **Save Changes** to apply edits and
 - **Chat**, **Agent**, **Computer Use**, **Generate** and **Voice** set workspace defaults. **Conversation Options** applies to the current chat.
 - **Automations** controls background execution, quotas, member access and notification delivery. Edit Zots and their goals, steer an upcoming review, create schedules, review dreaming changes, and cancel active runs. New schedules start disabled.
 - **Web Search**, **MCP Servers** and **Remote Models** configure host integrations. Leave masked key fields blank to keep the current key. Enabling an MCP server runs the configured command on the selected host.
-- **OpenAI Server** manages this computer. Start a fixed loopback endpoint for local apps, copy its URL and create a separate inference key for each app. Copy the key immediately. To replace a lost key, revoke it and create another. The local port defaults to 7615 and serves only `/v1/` routes. HTTPS access for other devices is separate and shared with pairing.
+- **OpenAI Server** manages this computer. The server is off by default and uses port 7614 unless changed. Listen on localhost or enable authenticated HTTPS on all interfaces. On localhost only, you can turn off API keys; this also opens agent and management APIs to local callers. Paired devices keep network access authenticated.
 - **Customization** keeps accent and automatic title preferences on this computer. Automatic titles use the current chat model after the first reply. Fast mode requires at least 20 generated tokens per second. Incognito chats skip this request.
 
 ## Workspaces
@@ -88,7 +88,7 @@ Choose a host before opening **Manage**. Use **Save Changes** to apply edits and
 ## Remaining differences
 
 The GPUI client processes one interactive request at a time. It uses prompted
-JSON for computer actions and requires manual approval for input. OpenAI Server always requires authentication and issues individually revocable inference keys. A key also grants access to that user's chat history and memories through the host's regular API. GPUI keeps a separate Desktop Updates page.
+JSON for computer actions and requires manual approval for input. OpenAI Server requires authentication by default and issues individually revocable inference keys. Network access still requires a key even if plaintext HTTP is explicitly enabled. A key also grants access to that user's chat history and memories through the host's regular API. Desktop Updates offers automatic checks and downloads in supported release packages; installation still requires confirmation. System packages use their package manager. **Support** can export a redacted bundle to a location you choose or recover the local daemon.
 
 ## Contributing to GPUI
 

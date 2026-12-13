@@ -60,7 +60,7 @@ impl Desktop {
         cx.notify();
     }
 
-    // Reading the Keychain must not take over the current page, clear a draft
+    // Reading the OS credential store must not take over the current page, clear a draft
     // or compete with a streaming request on the session worker.
     pub fn refresh_hosts(&mut self, cx: &mut Context<Self>) {
         if self.hosts.loading {
@@ -203,18 +203,11 @@ impl Desktop {
             .when(self.hosts.loading, |d| {
                 d.child(caption("Loading saved hosts…", cx))
             })
-            .when_some(self.hosts.error.as_ref(), |d, err| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().primary)
-                        .child(err.clone()),
-                )
-            })
+            .when_some(self.hosts.error.as_ref(), |d, err| d.child(notice(err, cx)))
     }
 
     pub fn host_popover(&self, cx: &Context<Self>) -> Div {
-        card(cx, 12.)
+        card(cx, radius::CARD)
             .absolute()
             .left(px(238.))
             .bottom(px(10.))
@@ -222,10 +215,10 @@ impl Desktop {
             .track_focus(&self.overlay_focus)
             .occlude()
             .shadow_xl()
-            .p(px(10.))
+            .p(px(space::MD))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(space::SM))
             .child(
                 row()
                     .px_1()

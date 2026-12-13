@@ -32,6 +32,7 @@ pub mod pirateface;
 pub mod recommendations;
 pub mod remote;
 pub mod rocm;
+pub mod runtime_process;
 pub mod runtime_settings;
 pub mod runtimes;
 pub mod sdcpp;

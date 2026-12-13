@@ -544,17 +544,16 @@ pub fn resolve_binary(data_dir: &Path, override_path: Option<&str>) -> Option<Pa
 fn prepend_library_path(command: &mut std::process::Command, dir: &Path) {
     #[cfg(unix)]
     {
-        let key = if cfg!(target_os = "macos") {
-            "DYLD_LIBRARY_PATH"
-        } else {
-            "LD_LIBRARY_PATH"
-        };
+        let key = crate::runtime_process::library_path_key();
         let mut paths = vec![dir.to_path_buf()];
         if let Some(existing) = std::env::var_os(key) {
             paths.extend(std::env::split_paths(&existing));
         }
         if let Ok(joined) = std::env::join_paths(paths) {
-            command.env(key, joined);
+            command.env(
+                crate::runtime_process::library_path_key_for(command),
+                joined,
+            );
         }
     }
     #[cfg(windows)]
@@ -571,7 +570,7 @@ fn prepend_library_path(command: &mut std::process::Command, dir: &Path) {
 
 /// Best-effort check that a binary can start (shared libraries resolve).
 pub fn binary_appears_runnable(binary: &Path) -> bool {
-    let mut command = std::process::Command::new(binary);
+    let mut command = crate::runtime_process::std_command(binary);
     command
         .arg("-h")
         .stdin(Stdio::null())
@@ -580,7 +579,9 @@ pub fn binary_appears_runnable(binary: &Path) -> bool {
     if let Some(dir) = binary.parent() {
         prepend_library_path(&mut command, dir);
     }
-    matches!(command.status(), Ok(status) if status.success() || status.code().is_some())
+    command
+        .status()
+        .is_ok_and(crate::runtime_process::probe_launched)
 }
 
 // ---------------------------------------------------------------------------
@@ -1592,7 +1593,7 @@ fn lora_tags(loras: &[crate::model_settings::ResolvedLora]) -> String {
 
 /// The binary's own option list; empty when it cannot be run.
 async fn help_text(binary: &Path) -> String {
-    let mut command = Command::new(binary);
+    let mut command = crate::runtime_process::command(binary);
     command.arg("-h").stdin(Stdio::null());
     if let Some(dir) = binary.parent() {
         prepend_library_path(command.as_std_mut(), dir);
@@ -2018,7 +2019,7 @@ async fn finalize_video_output(requested_output: &Path) -> anyhow::Result<PathBu
             crate::media::ffmpeg_missing_message(),
         )
     })?;
-    let output = Command::new(ffmpeg)
+    let output = crate::runtime_process::command(ffmpeg)
         .kill_on_drop(true)
         .arg("-y")
         .arg("-i")
@@ -2109,7 +2110,7 @@ pub async fn generate_image(
         .or(profile.and_then(|profile| profile.guidance));
     let negative = merge_negative_prompt(request.negative_prompt.as_deref(), profile);
 
-    let mut command = Command::new(&binary);
+    let mut command = crate::runtime_process::command(&binary);
     command.arg("-M").arg("img_gen");
     if let Some(negative) = &negative {
         command.arg("-n").arg(negative);
@@ -2319,7 +2320,7 @@ pub async fn generate_video(
         .or(profile.and_then(|profile| profile.guidance));
     let negative = merge_negative_prompt(request.negative_prompt.as_deref(), profile);
 
-    let mut command = Command::new(&binary);
+    let mut command = crate::runtime_process::command(&binary);
     command.arg("-M").arg("vid_gen");
     if let Some(negative) = &negative {
         command.arg("-n").arg(negative);

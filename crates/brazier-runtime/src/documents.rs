@@ -248,7 +248,7 @@ pub async fn page_count(path: &Path) -> anyhow::Result<Option<u32>> {
     let Some(pdfinfo) = resolve_command("pdfinfo") else {
         return Ok(None);
     };
-    let mut command = Command::new(pdfinfo);
+    let mut command = crate::runtime_process::command(pdfinfo);
     command.arg(path.display().to_string()).stdin(Stdio::null());
     let output = run_with_timeout(&mut command, PROBE_TIMEOUT, "pdfinfo").await?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -299,7 +299,7 @@ async fn extract_pdf_text(
 ) -> anyhow::Result<Extraction> {
     let pdftotext = poppler_tool("pdftotext")?;
     let path_string = path.display().to_string();
-    let mut command = Command::new(pdftotext);
+    let mut command = crate::runtime_process::command(pdftotext);
     command.arg("-layout").stdin(Stdio::null());
     let window = pages.map(|(start, end)| (start.max(1), end.max(start.max(1))));
     if let Some((start, end)) = window {
@@ -414,7 +414,7 @@ pub async fn render_pages(
         .await
         .context("create document render directory")?;
     let prefix = out_dir.join(format!("render-{}", uuid::Uuid::new_v4()));
-    let mut command = Command::new(pdftoppm);
+    let mut command = crate::runtime_process::command(pdftoppm);
     command
         .arg("-png")
         .arg("-r")

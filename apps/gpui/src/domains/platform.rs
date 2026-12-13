@@ -7,8 +7,9 @@ use crate::workspace::Action as A;
 pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<Desktop>) -> Div {
     let pane = pane.child(view.workspace_panel(cx, |body| match view.page {
         Page::Updates => view.updater.panel(
-            body.child(heading("Brazier desktop"))
-                .child(format!("Installed · {}", env!("CARGO_PKG_VERSION"))),
+            body.child(section_card(cx)
+                .child(heading("Brazier Desktop"))
+                .child(caption(format!("Installed · {}", env!("CARGO_PKG_VERSION")), cx))),
             cx,
         ),
         Page::Customization => view.customization_panel(body, cx),
@@ -34,13 +35,39 @@ impl Desktop {
             std::env::consts::ARCH,
             if local { "local" } else { "remote" }
         );
-        body.child(heading("Redacted Support Bundle"))
-            .child("Save a diagnostic ZIP to Downloads. Inspect the archive before sharing it.")
+        body.child(section_card(cx).child(heading("Redacted Support Bundle"))
+            .child(caption("Export engine, runtime and hardware details. Conversations, credentials and logs are excluded. Inspect the ZIP before sharing it.", cx))
             .child(
-                task("bundle", "Download Support Bundle…", A::SupportBundle, cx)
-                    .disabled(self.busy),
-            )
-            .child(heading("Report a Problem"))
+                row().gap(px(space::SM)).flex_wrap().child(control("bundle", "Save Support Bundle…", true, cx)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        let directory = std::env::home_dir().unwrap_or_else(brazier_protocol::desktop::default_data_dir);
+                        let downloads = directory.join("Downloads");
+                        let picker = cx.prompt_for_new_path(
+                            if downloads.is_dir() { &downloads } else { &directory },
+                            Some("brazier-support.zip"),
+                        );
+                        let host = v.host.clone();
+                        cx.spawn(async move |view, cx| {
+                            let selected = picker.await;
+                            let _ = view.update(cx, |v, cx| {
+                                if v.host != host || v.page != Page::Support || v.busy {
+                                    return;
+                                }
+                                match selected {
+                                    Ok(Ok(Some(path))) => v.start(Job::Work(A::SupportBundle(Some(path)))),
+                                    Ok(Ok(None)) => {}
+                                    _ => v.status = "Could not open the save dialog. Use Save to Downloads instead.".into(),
+                                }
+                                cx.notify();
+                            });
+                        }).detach();
+                    }))).child(
+                        task("bundle-downloads", "Save to Downloads", A::SupportBundle(None), cx)
+                            .disabled(self.busy),
+                    ),
+            ))
+            .child(section_card(cx).child(heading("Report a Problem"))
             .child(
                 row()
                     .gap_2()
@@ -58,18 +85,28 @@ impl Desktop {
                             |_, _, cx| cx.open_url("https://github.com/dylancvdean/brazier/issues"),
                         ),
                     ),
-            )
-            .child(heading("About"))
-            .child(format!(
+            ))
+            .child(section_card(cx).child(heading("About"))
+            .child(caption(format!(
                 "Brazier {version} · {} · Host {host_version}",
                 self.host_name()
-            ))
+            ), cx)))
             .when(local, |d| {
-                d.child(
+                d.child(section_card(cx)
+                    .child(heading("Local Daemon"))
+                    .child(caption("Reconnect to the daemon on this computer. If Brazier started it, this restarts it and interrupts any active local work.", cx))
+                    .child(row().gap(px(space::SM)).flex_wrap().child(
+                        control("recover-daemon", "Recover Local Daemon", true, cx)
+                            .disabled(self.busy || self.streaming)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.start(Job::RecoverLocal);
+                                cx.notify();
+                            })),
+                    ).child(
                     control("reveal-data", "Show Data Folder", false, cx).on_click(|_, _, cx| {
                         cx.reveal_path(&brazier_protocol::desktop::default_data_dir())
                     }),
-                )
+                )))
             })
     }
 }

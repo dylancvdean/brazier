@@ -316,8 +316,15 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             get(list_pairing_requests).post(create_pairing_request),
         )
         .route("/api/v1/daemon/local-api", post(set_local_api))
+        .route(
+            "/api/v1/daemon/reissue-certificate",
+            post(reissue_certificate),
+        )
         .route("/api/v1/auth/pairings/{id}", delete(cancel_pairing_request))
-        .route("/api/v1/auth/clients", get(list_api_clients))
+        .route(
+            "/api/v1/auth/clients",
+            get(list_api_clients).post(create_app_key),
+        )
         .route("/api/v1/auth/clients/{id}", delete(revoke_api_client))
         .route("/api/v1/auth/users", get(list_users).post(create_user))
         .route(
@@ -943,7 +950,10 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
     }
     if matches!(
         path,
-        "/api/v1/daemon/name" | "/api/v1/daemon/remote-access" | "/api/v1/daemon/local-api"
+        "/api/v1/daemon/name"
+            | "/api/v1/daemon/remote-access"
+            | "/api/v1/daemon/local-api"
+            | "/api/v1/daemon/reissue-certificate"
     ) {
         return Some(AuthRequirement::Scoped(Management));
     }
@@ -996,7 +1006,20 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         }
     };
 
-    if state.api_keys.is_empty() {
+    let direct_no_key = request
+        .extensions()
+        .get::<crate::remote_access::NoKeyLoopback>()
+        .is_some()
+        && is_direct_loopback(
+            &ClientAddr(
+                request
+                    .extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|ConnectInfo(addr)| *addr),
+            ),
+            request.headers(),
+        );
+    if state.api_keys.is_empty() || direct_no_key {
         request
             .extensions_mut()
             .insert(AuthContext::owner("authentication disabled"));
@@ -1424,6 +1447,34 @@ async fn list_api_clients(
     Ok(Json(json!({ "data": clients })))
 }
 
+#[derive(Deserialize)]
+struct CreateAppKey {
+    name: String,
+}
+
+async fn create_app_key(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    client: ClientAddr,
+    headers: HeaderMap,
+    Json(body): Json<CreateAppKey>,
+) -> ApiResult<impl IntoResponse> {
+    require_local_control(
+        &state,
+        &auth,
+        &headers,
+        is_direct_loopback(&client, &headers),
+    )?;
+    let issued = state
+        .db
+        .create_app_key(&body.name)
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(pairing_response(
+        json!({"client": issued.client, "api_key": issued.api_key}),
+    ))
+}
+
 async fn revoke_api_client(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -1675,7 +1726,10 @@ struct SetRemoteAccess {
 }
 
 /// Whether other devices can reach this daemon for pairing.
-async fn remote_access_status(Extension(auth): Extension<AuthContext>) -> ApiResult<Json<Value>> {
+async fn remote_access_status(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
     if !auth.owner {
         return Err(ApiError::forbidden(
             "only the host can change remote access",
@@ -1685,6 +1739,18 @@ async fn remote_access_status(Extension(auth): Extension<AuthContext>) -> ApiRes
         Some(controller) => {
             let mut status = json!(controller.status().await);
             status["local_api_port"] = json!(controller.loopback_port().await);
+            status["openai_server"] = json!(
+                controller
+                    .server_settings(&state.db)
+                    .await
+                    .map_err(ApiError::from_anyhow)?
+            );
+            status["paired_remote_access"] = json!(
+                status["listening"] == true
+                    && crate::remote_access::still_needed(&state.db)
+                        .await
+                        .map_err(ApiError::from_anyhow)?
+            );
             status
         }
         None => json!({ "enabled": false, "listening": false, "port": null,
@@ -1694,7 +1760,15 @@ async fn remote_access_status(Extension(auth): Extension<AuthContext>) -> ApiRes
 }
 
 #[derive(Deserialize)]
-struct LocalApi {
+#[serde(untagged)]
+enum LocalApi {
+    Server(crate::remote_access::OpenAiServer),
+    Legacy(LegacyLocalApi),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyLocalApi {
     port: Option<u16>,
 }
 
@@ -1708,11 +1782,45 @@ async fn set_local_api(
     require_local_control(&state, &auth, &headers, client_is_loopback(&client))?;
     let controller = crate::remote_access::controller()
         .ok_or_else(|| ApiError::conflict("local API requires the desktop daemon"))?;
-    controller
-        .set_loopback(&state.db, body.port)
-        .await
-        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
+    match body {
+        LocalApi::Server(settings) => controller.configure_server(&state.db, settings).await,
+        LocalApi::Legacy(body) => controller.set_loopback(&state.db, body.port).await,
+    }
+    .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ReissueCertificate {
+    confirm_repair: bool,
+}
+
+async fn reissue_certificate(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    client: ClientAddr,
+    headers: HeaderMap,
+    Json(body): Json<ReissueCertificate>,
+) -> ApiResult<Json<crate::remote_access::Status>> {
+    require_local_control(
+        &state,
+        &auth,
+        &headers,
+        is_direct_loopback(&client, &headers),
+    )?;
+    if !body.confirm_repair {
+        return Err(ApiError::bad_request(
+            "Confirm that every paired device must re-pair",
+        ));
+    }
+    let controller = crate::remote_access::controller()
+        .ok_or_else(|| ApiError::conflict("Certificate re-issue requires the desktop daemon"))?;
+    Ok(Json(
+        controller
+            .reissue_certificate()
+            .await
+            .map_err(ApiError::from_anyhow)?,
+    ))
 }
 
 /// Opens or closes the HTTPS listener for other devices without a restart.
@@ -1730,7 +1838,7 @@ async fn set_remote_access(
     let status = if body.enabled {
         controller.enable(body.port).await
     } else {
-        controller.disable().await
+        controller.disable_from_connections(&state.db).await
     }
     .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
     Ok(Json(json!(status)))
@@ -12865,6 +12973,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reissuing_certificate_requires_local_owner_proof_and_confirmation() {
+        let dir = tempdir().unwrap();
+        let app = router(test_state(dir.path()).await);
+        let endpoint = "/api/v1/daemon/reissue-certificate";
+        for peer in [[127, 0, 0, 1], [192, 168, 1, 20]] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(endpoint)
+                        .header("content-type", "application/json")
+                        .extension(ConnectInfo(SocketAddr::from((peer, 42000))))
+                        .body(Body::from(r#"{"confirm_repair":true}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let (status, _) =
+            json_request(&app, "POST", endpoint, json!({"confirm_repair": false})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn only_the_local_desktop_can_open_remote_access() {
         let dir = tempdir().unwrap();
         let app = router(test_state(dir.path()).await);
@@ -12904,11 +13038,17 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let state = test_state(dir.path()).await;
-        let cert = crate::tls::load_or_create(dir.path()).unwrap();
+        let cert =
+            crate::tls::load_or_create(dir.path(), std::net::Ipv4Addr::LOCALHOST.into()).unwrap();
+        let fingerprint = cert.sha256.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let listener =
-            crate::tls::DaemonListener::new(listener, Some(cert.acceptor), false).unwrap();
+        let listener = crate::tls::DaemonListener::new(
+            listener,
+            Some(crate::tls::LiveCertificate::new(cert)),
+            false,
+        )
+        .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let recorded = calls.clone();
         let inference = Router::new().route("/v1/models", get(|| async {
@@ -12924,7 +13064,7 @@ mod tests {
             }
         }));
         let mock = tokio::spawn(async move { axum::serve(listener, inference).await.unwrap() });
-        for (pin, success) in [(cert.sha256, true), ("00".repeat(32), false)] {
+        for (pin, success) in [(fingerprint, true), ("00".repeat(32), false)] {
             let connection = remote::StoredConnection {
                 id: "pinned".into(),
                 label: "Pinned".into(),

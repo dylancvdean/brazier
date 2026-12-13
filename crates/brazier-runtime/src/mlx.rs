@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::Context;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
 use crate::{llama, runtime_settings::RuntimeSettings};
 
@@ -74,7 +74,7 @@ pub fn python_appears_runnable(python: &Path, kind: MlxKind) -> bool {
     if !python.is_file() {
         return false;
     }
-    std::process::Command::new(python)
+    crate::runtime_process::std_command(python)
         .args(["-c", kind.import_check()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -207,7 +207,7 @@ impl MlxServer {
         let port = listener.local_addr()?.port();
         drop(listener);
 
-        let mut command = Command::new(python);
+        let mut command = crate::runtime_process::command(python);
         command
             .arg("-m")
             .arg(kind.module())

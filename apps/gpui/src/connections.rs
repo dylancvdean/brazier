@@ -1,7 +1,7 @@
 //! The sidebar sheet and Manage pages use the same connection forms. Keep their
 //! server responses separate from the chat, model or agent panel under the sheet.
 use super::*;
-use pairing::{Connection, Invitation, Profile, Route, remaining};
+use pairing::{Connection, Invitation, InvitationEndpoint, Profile, Route, remaining};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -24,6 +24,7 @@ pub struct Connections {
     pin: Entity<InputState>,
     key: Entity<InputState>,
     editing: Option<String>,
+    allow_private_http: bool,
     code: Entity<InputState>,
     pub review: Value,
     device: Entity<InputState>,
@@ -36,7 +37,7 @@ pub struct Connections {
     host_name: Entity<InputState>,
     new_user: Entity<InputState>,
     devices: Value,
-    pub invite: Option<(Value, Arc<Image>)>,
+    pub invite: Option<(Value, Arc<Image>, InvitationEndpoint)>,
     pub copied: bool,
     pub confirm: Option<String>,
     pub error: Option<String>,
@@ -79,6 +80,7 @@ impl Connections {
             key: field("API key", true),
             pin: field("Optional for a self-signed certificate", false),
             editing: None,
+            allow_private_http: false,
             code: field("Paste a one-time pairing invitation", true),
             review: Value::Null,
             device: field("Device name (optional)", false),
@@ -103,7 +105,7 @@ impl Connections {
     }
 
     pub fn expire(&mut self) {
-        if let Some((invite, _)) = &self.invite
+        if let Some((invite, _, _)) = &self.invite
             && seconds_left(&invite["expiresAt"]) == 0
         {
             self.invite = None;
@@ -111,13 +113,30 @@ impl Connections {
     }
 
     pub fn update_devices(&mut self, data: Value) {
-        if let Some((invite, _)) = &self.invite
-            && !items(&data["invites"])
-                .any(|p| p["id"] == invite["pairingId"] && remaining(p).is_some())
+        let access = &data["access"];
+        if let Some((invite, _, endpoint)) = &self.invite
+            && ((*endpoint == InvitationEndpoint::LocalListener
+                && (access["listening"] == false
+                    || access["tls_certificate_sha256"]
+                        .as_str()
+                        .is_some_and(|fingerprint| {
+                            invite["certificateSha256"].as_str() != Some(fingerprint)
+                        })))
+                || !items(&data["invites"])
+                    .any(|p| p["id"] == invite["pairingId"] && remaining(p).is_some()))
         {
             self.invite = None;
         }
         self.devices = data;
+    }
+
+    pub fn certificate_reissued(&mut self, status: &serde_json::Map<String, Value>) {
+        self.invite = None;
+        let mut devices = self.devices.clone();
+        if let Some(access) = devices["access"].as_object_mut() {
+            access.extend(status.clone());
+            self.update_devices(devices);
+        }
     }
 
     pub fn update_users(&mut self, data: &Value, w: &mut Window, cx: &mut Context<Desktop>) {
@@ -137,6 +156,7 @@ impl Connections {
     fn edit(&mut self, profile: Option<&Profile>, w: &mut Window, cx: &mut Context<Desktop>) {
         self.tab = Tab::Add;
         self.editing = profile.map(|p| p.id.clone());
+        self.allow_private_http = profile.is_some_and(|p| p.origin.starts_with("http://"));
         for (field, content) in [
             (&self.name, profile.map(|p| &p.name)),
             (&self.origin, profile.map(|p| &p.origin)),
@@ -257,7 +277,11 @@ impl Desktop {
         column()
             .gap_3()
             .flex_shrink_0()
-            .child(self.host_list(cx))
+            .child(
+                section_card(cx)
+                    .child(heading("Available Hosts"))
+                    .child(self.host_list(cx)),
+            )
             .child(tabs)
             .child(match c.tab {
                 Tab::Add => self.add_host(cx),
@@ -311,6 +335,7 @@ impl Desktop {
                             pin: value(&c.pin, cx),
                             key: value(&c.key, cx),
                             save,
+                            allow_private_http: c.allow_private_http,
                         };
                         c.key.update(cx, |s, cx| s.set_value("", w, cx));
                         v.start(Job::Connect(Some(form)));
@@ -318,12 +343,27 @@ impl Desktop {
                     })),
             );
         }
-        column()
+        section_card(cx)
             .gap_3()
+            .child(panel_title(Glyph::Cloud, "Connect to a Host", cx))
             .child(input("Name", &c.name, cx))
-            .child(input("HTTPS origin", &c.origin, cx))
+            .child(input("Host origin", &c.origin, cx))
             .child(input("API key", &c.key, cx))
             .child(input("Certificate SHA-256", &c.pin, cx))
+            .child(
+                choice_button("private-http", "Allow private-network HTTP", c.allow_private_http, cx)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.connections.allow_private_http = !v.connections.allow_private_http;
+                        cx.notify();
+                    })),
+            )
+            .when(c.allow_private_http, |d| {
+                d.child(notice(
+                    "HTTP exposes your key and requests to the network. Use HTTPS unless you trust this private network. HTTP requires a private IP address.",
+                    cx,
+                ))
+            })
             .when(editing, |d| {
                 d.child(caption(
                     "Leave the key blank to keep it for this address and certificate.",
@@ -341,7 +381,45 @@ impl Desktop {
         let c = &self.connections;
         let review = &c.review["preview"];
         if !review.is_object() {
-            let actions = row().gap_2().justify_end();
+            let actions = row().gap(px(space::SM)).flex_wrap().justify_end();
+            let actions = actions.child(
+                control("import-qr", "Open QR Image…", false, cx)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        let picker = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("Open an invitation PNG".into()),
+                        });
+                        let runtime = v.runtime.clone();
+                        let field = v.connections.code.clone();
+                        cx.spawn_in(w, async move |view, cx| {
+                            let result = async {
+                                let Some(path) = picker.await??.and_then(|paths| paths.into_iter().next()) else {
+                                    return Ok::<_, anyhow::Error>(None);
+                                };
+                                Ok(Some(runtime.spawn_blocking(move || crate::scanner::import(&path)).await??))
+                            }.await;
+                            let _ = view.update_in(cx, |v, w, cx| {
+                                if v.connections.code != field || v.connections.tab != Tab::Pair || v.busy {
+                                    return;
+                                }
+                                match result {
+                                    Ok(Some(code)) => {
+                                        v.connections.error = None;
+                                        field.update(cx, |s, cx| s.set_value(code, w, cx));
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => {
+                                        v.connections.error = Some("Could not read a Brazier invitation. Choose a PNG with one invitation QR code.".into());
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        }).detach();
+                    })),
+            );
             #[cfg(mac_bundle)]
             let actions = actions.child(
                 control("scan-invite", "Scan QR Code", false, cx)
@@ -380,7 +458,8 @@ impl Desktop {
                     ))));
                     cx.notify();
                 }));
-            column().gap_3()
+            section_card(cx)
+                .child(heading("Pair with a Host"))
                 .child("Use an invitation from a trusted host. Review sends the one-time code to that host to check its identity and permissions.")
                 .child(Input::new(&c.code))
                 .child(actions.child(paste).child(review))
@@ -406,21 +485,16 @@ impl Desktop {
                     )
                     .disabled(self.busy),
                 );
-            let save_label = if cfg!(target_os = "macos") {
-                "Pair and Save in Keychain"
-            } else {
-                "Pair and Save"
-            };
             actions = actions.child(
                 task(
                     "save-invite",
-                    save_label,
+                    "Pair and Save",
                     Command::Claim(c.review.clone(), true),
                     cx,
                 )
                 .disabled(self.busy),
             );
-            let mut body = column()
+            let mut body = section_card(cx)
                 .gap_2()
                 .child(heading(format!(
                     "Join {} as {}",
@@ -458,8 +532,10 @@ impl Desktop {
         let data = &c.devices;
         let local = self.host == "This computer";
         let listening = data["access"]["listening"] == true;
-        let mut body = column().gap_3().flex_shrink_0();
-        if let Some((invite, image)) = &c.invite {
+        let mut body = section_card(cx).when(local, |body| {
+            body.children(self.certificate_notice(&data["access"], cx))
+        });
+        if let Some((invite, image, _)) = &c.invite {
             let encoded = format!("brazier-pairing:{invite}");
             let seconds = seconds_left(&invite["expiresAt"]);
             if seconds > 0 {
@@ -478,7 +554,11 @@ impl Desktop {
             }
         }
         body = body
-            .child(heading("Create a One-Time Invitation"))
+            .child(panel_title(
+                Glyph::Users,
+                "Create a One-Time Invitation",
+                cx,
+            ))
             .child(Input::new(&c.device));
         for (i, (key, label)) in SCOPES.into_iter().enumerate() {
             body = body.child(
@@ -685,10 +765,60 @@ impl Desktop {
         )
     }
 
+    pub(crate) fn certificate_notice(&self, access: &Value, cx: &Context<Self>) -> Option<Div> {
+        let address = access["tls_advertised_address"].as_str()?;
+        if access["tls_address_mismatch"] != true {
+            return None;
+        }
+        let confirming = self.connections.confirm.as_deref() == Some("reissue-certificate");
+        let mut body = column().gap_2().child(notice(
+            &format!("The HTTPS certificate does not cover {address}. Clients that verify the host name or IP address will fail to connect."),
+            cx,
+        ));
+        if confirming {
+            body = body
+                .child("Every paired device must re-pair with a new invitation. Continue?")
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            control("cancel-reissue-certificate", "Cancel", false, cx).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.connections.confirm = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            control(
+                                "confirm-reissue-certificate",
+                                "Re-issue and require re-pairing",
+                                true,
+                                cx,
+                            )
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.connections.confirm = None;
+                                v.start(Job::Work(Command::ReissueCertificate));
+                                cx.notify();
+                            })),
+                        ),
+                );
+        } else {
+            body = body.child(
+                control("reissue-certificate", "Re-issue certificate…", false, cx)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.connections.confirm = Some("reissue-certificate".into());
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(body)
+    }
+
     pub fn device_list(&self, data: &Value, page: Page, cx: &Context<Self>) -> Div {
-        let mut body = column()
-            .gap_2()
-            .child(heading("Paired Devices and API Keys"));
+        let mut body = section_card(cx).child(heading("Paired Devices and API Keys"));
         if items(&data["clients"]).next().is_none() {
             body = body.child(caption("No paired devices", cx));
         }
@@ -750,8 +880,8 @@ impl Desktop {
         let c = &self.connections;
         let host = value(&c.host_name, cx);
         let user = value(&c.new_user, cx);
-        let mut body = column()
-            .gap_3()
+        let mut body = section_card(cx)
+            .child(heading("Host Identity"))
             .child(
                 row()
                     .gap_2()

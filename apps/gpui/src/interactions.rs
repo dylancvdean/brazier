@@ -167,6 +167,8 @@ async fn composer_popovers_and_return(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn invite_sheet_limits_access_and_retires_claimed_codes(cx: &mut TestAppContext) {
+    use crate::pairing::InvitationEndpoint::{External, LocalListener};
+
     in_workspace(cx, |view, requests, w, cx| {
         w.input("unsent", cx);
         w.click("host", cx);
@@ -215,9 +217,10 @@ async fn invite_sheet_limits_access_and_retires_claimed_codes(cx: &mut TestAppCo
         data["invites"] =
             json!([{"id":"pending","expires_at":4102444800u64,"scopes":["inference"]}]);
         view.update(cx, |v, cx| {
-            let invite = json!({"pairingId":"pending","expiresAt":4102444800u64});
+            let invite = json!({"pairingId":"pending","expiresAt":4102444800u64,
+                "certificateSha256":"ab".repeat(32)});
             let qr = super::pairing::qr("test").unwrap();
-            v.receive(Event::Invitation(invite, qr), w, cx);
+            v.receive(Event::Invitation(invite, qr, External), w, cx);
             v.receive(
                 Event::Panel(Page::Devices, data.clone(), String::new()),
                 w,
@@ -229,6 +232,40 @@ async fn invite_sheet_limits_access_and_retires_claimed_codes(cx: &mut TestAppCo
         assert!(view.read(cx).connections.pending());
         w.render_frame(cx);
         assert!(w.try_find("copy-invite").is_some());
+        for fingerprint in ["cd".repeat(32), "ef".repeat(32)] {
+            data["access"]["tls_certificate_sha256"] = json!(fingerprint);
+            view.update(cx, |v, cx| {
+                v.receive(Event::Devices(data.clone()), w, cx);
+                cx.notify();
+            });
+            assert!(view.read(cx).connections.invite.is_some());
+        }
+        for access in [
+            json!({"listening":false}),
+            json!({"listening":true,"tls_certificate_sha256":"cd".repeat(32)}),
+        ] {
+            let mut status = data.clone();
+            status["access"] = json!({"listening":true,"tls_certificate_sha256":"ab".repeat(32)});
+            view.update(cx, |v, cx| {
+                let invite = json!({"pairingId":"pending","expiresAt":4102444800u64,
+                    "certificateSha256":"ab".repeat(32)});
+                let qr = super::pairing::qr("test").unwrap();
+                v.receive(Event::Invitation(invite, qr, LocalListener), w, cx);
+                v.receive(Event::Devices(status.clone()), w, cx);
+                assert!(v.connections.invite.is_some());
+                status["access"] = access;
+                v.receive(Event::Devices(status), w, cx);
+                assert!(v.connections.invite.is_none());
+                cx.notify();
+            });
+        }
+        view.update(cx, |v, cx| {
+            let invite = json!({"pairingId":"pending","expiresAt":4102444800u64,
+                "certificateSha256":"ab".repeat(32)});
+            let qr = super::pairing::qr("test").unwrap();
+            v.receive(Event::Invitation(invite, qr, External), w, cx);
+            assert!(v.connections.invite.is_some());
+        });
         data["invites"][0]["consumed_at"] = json!("today");
         view.update(cx, |v, cx| {
             v.receive(Event::Devices(data), w, cx);
@@ -474,20 +511,104 @@ async fn automations_keep_the_active_tab_after_refresh(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
-async fn fixed_port_control_is_independent_of_network_access(cx: &mut TestAppContext) {
+async fn openai_server_requires_keys_when_listening_on_the_network(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         open_settings(
             view,
             Section::Server,
-            json!({"local_port":7615,"network_port":7614,"access":{"local_api_port":null}}),
+            json!({"server_port":7614,"enabled":false,"localhost_only":true,"require_api_key":true,
+                "access":{"openai_server":{}}}),
             w,
             cx,
         );
-        w.click("open-local", cx);
+        w.click("enabled", cx);
+        w.click("require_api_key", cx);
+        w.click("save-server", cx);
         assert!(matches!(
             requests.try_recv(),
-            Ok(Job::Work(Command::Configure(Change::LocalPort(Some(7615)))))
+            Ok(Job::Work(Command::Configure(Change::OpenAiServer(settings))))
+                if settings == json!({"enabled":true,"localhost_only":true,"require_api_key":false,"port":7614,"allow_insecure_remote":false})
         ));
+        w.click("localhost_only", cx);
+        w.click("require_api_key", cx);
+        w.click("save-server", cx);
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn certificate_mismatch_requires_explicit_confirmation(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let data = json!({"server_port":7614,"enabled":true,"localhost_only":false,
+            "access":{"openai_server":{},"listening":true,"tls_advertised_address":"192.168.1.7",
+            "tls_address_mismatch":true,"tls_certificate_sha256":"ab".repeat(32)}});
+        open_settings(view, Section::Server, data, w, cx);
+        w.click("enabled", cx);
+        view.update(cx, |v, cx| {
+            v.receive(Event::ApiKey(json!({}), "test uncopied key".into()), w, cx);
+            let invite = json!({"pairingId":"pending","expiresAt":4102444800u64,
+                "origin":"https://custom.example:7614","certificateSha256":"ab".repeat(32)});
+            let qr = super::pairing::qr("test").unwrap();
+            v.receive(
+                Event::Invitation(invite, qr, crate::pairing::InvitationEndpoint::External),
+                w,
+                cx,
+            );
+        });
+        w.click("reissue-certificate", cx);
+        assert!(requests.try_recv().is_err());
+        w.click("cancel-reissue-certificate", cx);
+        w.click("reissue-certificate", cx);
+        w.click("confirm-reissue-certificate", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::ReissueCertificate))
+        ));
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::CertificateReissued(json!({"tls_address_mismatch":false,
+                    "tls_certificate_sha256":"cd".repeat(32)})),
+                w,
+                cx,
+            );
+            v.receive(Event::Finished(Ok(())), w, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("reissue-certificate").is_none());
+        assert!(view.read(cx).connections.invite.is_none());
+        assert_eq!(
+            view.read(cx).settings.issued_key.as_deref(),
+            Some("test uncopied key")
+        );
+        w.click("save-server", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Configure(Change::OpenAiServer(settings))))
+                if settings["enabled"] == false
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn openai_server_navigation_protects_unsaved_switches(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        open_settings(
+            view,
+            Section::Server,
+            json!({"server_port":7614,"enabled":false,"localhost_only":true,"require_api_key":true,
+                "access":{"openai_server":{}}}),
+            w,
+            cx,
+        );
+        w.click("enabled", cx);
+        view.update(cx, |view, cx| {
+            view.execute(&Entry::Visit(Page::Preferences(Section::Engine)), w, cx)
+        });
+        w.render_frame(cx);
+        w.click("keep-settings", cx);
         assert!(requests.try_recv().is_err());
     })
     .await;
