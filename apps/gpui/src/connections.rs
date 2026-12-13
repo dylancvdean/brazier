@@ -117,7 +117,6 @@ impl Connections {
     }
 
     pub fn update_devices(&mut self, data: Value) {
-        self.confirm_repair = false;
         if let Some((invite, _)) = &self.invite
             && !items(&data["invites"])
                 .any(|p| p["id"] == invite["pairingId"] && remaining(p).is_some())
@@ -737,7 +736,12 @@ impl Desktop {
                         v.connections.confirm_repair = false;
                         cx.notify();
                     })),
-                ).child(task("confirm-repair", "Re-pair", Command::RepairDevices, cx).disabled(self.busy)))
+                ).child(control("confirm-repair", "Re-pair", false, cx).danger().disabled(self.busy)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.connections.confirm_repair = false;
+                        v.start(Job::Work(Command::RepairDevices));
+                        cx.notify();
+                    }))))
             } else {
                 body.child(
                     control("re-pair", "Re-pair…", false, cx)
