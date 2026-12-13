@@ -421,7 +421,38 @@ fn completion(history: &[Value], private: bool) -> Vec<Value> {
         })
         .collect();
     messages.reverse();
-    messages
+    complete_interrupted_tool_calls(messages)
+}
+
+fn complete_interrupted_tool_calls(messages: Vec<Value>) -> Vec<Value> {
+    let mut result = Vec::with_capacity(messages.len());
+    let mut pending = Vec::new();
+    for message in messages {
+        if message["role"] == "tool" {
+            pending.retain(|id| id != &message["tool_call_id"]);
+        } else {
+            result.extend(pending.drain(..).map(cancelled_computer_result));
+        }
+        if let Some(calls) = message["tool_calls"].as_array()
+            && message["role"] == "assistant"
+            && calls
+                .iter()
+                .any(|call| call["function"]["name"] == "computer_use")
+        {
+            pending.extend(
+                calls
+                    .iter()
+                    .filter_map(|call| call["id"].as_str().map(|id| json!(id))),
+            );
+        }
+        result.push(message);
+    }
+    result.extend(pending.into_iter().map(cancelled_computer_result));
+    result
+}
+
+fn cancelled_computer_result(id: Value) -> Value {
+    json!({"role":"tool","content":"Error: Computer Use was stopped.","tool_call_id":id})
 }
 
 pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
@@ -1740,6 +1771,23 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].1.tools[0].result, "value");
         assert_eq!(completion(&path, false).len(), 3);
+    }
+    #[test]
+    fn model_history_has_results_for_every_interrupted_computer_call() {
+        let history = vec![
+            json!({"role":"assistant","tool_calls":[
+                {"id":"done","function":{"name":"computer_use"}},
+                {"id":"stopped","function":{"name":"computer_use"}}
+            ]}),
+            json!({"role":"tool","tool_call_id":"done","content":"Done."}),
+            json!({"role":"user","content":"Try something else."}),
+        ];
+        let request = completion(&history, false);
+        assert_eq!(request.len(), 4);
+        assert_eq!(request[1]["content"], "Done.");
+        assert_eq!(request[2], cancelled_computer_result(json!("stopped")));
+        assert_eq!(request[3], history[2]);
+        assert_eq!(completion(&history[..2], false).last(), request.get(2));
     }
     #[test]
     fn separate_branches() {
