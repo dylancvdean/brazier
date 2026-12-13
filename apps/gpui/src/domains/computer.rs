@@ -619,12 +619,27 @@ fn is_https(url: &str) -> bool {
 }
 
 fn previous_url<'a>(steps: &'a Value, current: &str) -> Option<&'a str> {
-    entries(steps)
+    let mut stack = Vec::new();
+    for url in entries(steps)
         .iter()
-        .rev()
         .filter(|step| step["result"]["status"] == "ok")
         .filter_map(|step| step["result"]["url"].as_str())
-        .find(|url| *url != current && is_https(url))
+        .filter(|url| is_https(url))
+    {
+        match stack.as_slice() {
+            [.., last] if *last == url => {}
+            [.., previous, _] if *previous == url => {
+                stack.pop();
+            }
+            _ => stack.push(url),
+        }
+    }
+    let (last, earlier) = stack.split_last()?;
+    if *last == current {
+        earlier.last().copied()
+    } else {
+        Some(*last)
+    }
 }
 
 fn format_computer_action(action: &Value, cx: &App) -> Div {
@@ -682,4 +697,35 @@ fn format_computer_action(action: &Value, cx: &App) -> Div {
                     .child(summary),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::previous_url;
+    use serde_json::json;
+
+    #[test]
+    fn back_moves_through_recorded_pages_without_alternating() {
+        let [a, b, c] = [
+            "https://a.example",
+            "https://b.example",
+            "https://c.example",
+        ];
+        let mut steps = json!([]);
+        assert_eq!(previous_url(&steps, a), None);
+        for (url, expected) in [
+            (a, None),
+            (b, Some(a)),
+            (c, Some(b)),
+            (b, Some(a)),
+            (a, None),
+        ] {
+            let entries = steps.as_array_mut().unwrap();
+            entries.push(json!({"result":{"status":"ok","url":url}}));
+            entries.push(json!({"result":{"status":"ok","url":url}}));
+            entries.push(json!({"result":{"status":"refused","url":"https://denied.example"}}));
+            entries.push(json!({"result":{"status":"ok","url":"http://insecure.example"}}));
+            assert_eq!(previous_url(&steps, url), expected);
+        }
+    }
 }
