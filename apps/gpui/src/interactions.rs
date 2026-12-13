@@ -1039,6 +1039,23 @@ async fn chat_slash_command_does_not_interrupt_a_stream(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+async fn leaving_the_computer_split_does_not_reenter_native_fullscreen(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, _| {
+            w.toggle_fullscreen();
+            assert!(w.is_fullscreen());
+            v.computer.fullscreen = Some(("browser".into(), true));
+            w.toggle_fullscreen();
+            assert!(!w.is_fullscreen());
+            v.exit_computer_fullscreen(w);
+            assert!(!w.is_fullscreen());
+            assert!(v.computer.fullscreen.is_none());
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn agent_model_settings_open_the_session_model_profile(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {

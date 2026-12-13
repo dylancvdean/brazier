@@ -152,7 +152,9 @@ fn permission_labels(mode: Mode) -> (&'static str, &'static str) {
 
 impl Desktop {
     pub(crate) fn exit_computer_fullscreen(&mut self, window: &mut Window) {
-        if let Some((_, true)) = self.computer.fullscreen.take() {
+        if let Some((_, true)) = self.computer.fullscreen.take()
+            && window.is_fullscreen()
+        {
             window.toggle_fullscreen();
         }
     }
