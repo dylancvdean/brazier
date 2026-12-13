@@ -10,6 +10,15 @@ use crate::*;
 use routing::{AsrAvailability, AsrPreference, VoiceRouting, VoiceTarget};
 use types::{HearingState, LiveSessionConfig, VoiceAction, VoiceEvent, VoiceJob, VoicePhase};
 
+fn voice_catalog<'a>(payload: &'a Value, legacy_key: &str) -> &'a [Value] {
+    payload["data"]
+        .as_array()
+        .or_else(|| payload[legacy_key].as_array())
+        .or_else(|| payload.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct VoiceState {
     pub phase: VoicePhase,
@@ -790,10 +799,8 @@ impl Desktop {
                 "Voice runtime is not active yet. Activate an installed PersonaPlex runtime or install one in Runtimes.",
                 cx,
             ));
-            if let Some(runtimes) = self.panel["_voice_runtimes"]["runtimes"]
-                .as_array()
-                .or_else(|| self.panel["_voice_runtimes"].as_array())
-            {
+            let runtimes = voice_catalog(&self.panel["_voice_runtimes"], "runtimes");
+            if !runtimes.is_empty() {
                 let mut rt_row = row().gap(px(space::SM)).flex_wrap();
                 let mut found = false;
                 for (i, rt) in runtimes.iter().enumerate() {
@@ -1064,11 +1071,8 @@ impl Desktop {
             }
 
             // Tool selection from host `/api/v1/tools`
-            if let Some(tools) = self.panel["_voice_tools"]["tools"]
-                .as_array()
-                .or_else(|| self.panel["_voice_tools"].as_array())
-                && !tools.is_empty()
-            {
+            let tools = voice_catalog(&self.panel["_voice_tools"], "tools");
+            if !tools.is_empty() {
                 let mut tools_row = row().gap(px(space::SM)).flex_wrap();
                 for (i, t) in tools.iter().take(10).enumerate() {
                     let name = t["name"]
@@ -1088,11 +1092,8 @@ impl Desktop {
                             move |v, _, _, cx| {
                                 if !v.voice.custom_tools_configured {
                                     v.voice.custom_tools_configured = true;
-                                    v.voice.enabled_tools = v.panel["_voice_tools"]["tools"]
-                                        .as_array()
-                                        .or_else(|| v.panel["_voice_tools"].as_array())
-                                        .into_iter()
-                                        .flatten()
+                                    v.voice.enabled_tools = voice_catalog(&v.panel["_voice_tools"], "tools")
+                                        .iter()
                                         .filter_map(|x| {
                                             x["name"]
                                                 .as_str()
@@ -1374,7 +1375,15 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{VoicePhase, VoiceState, meter_percent};
+    use super::{VoicePhase, VoiceState, meter_percent, voice_catalog};
+
+    #[core::prelude::v1::test]
+    fn voice_catalog_reads_daemon_runtime_and_tool_payloads() {
+        let runtimes = serde_json::json!({"data":[{"id":"personaplex-source-1"}]});
+        let tools = serde_json::json!({"data":[{"name":"web_search"}]});
+        assert_eq!(voice_catalog(&runtimes, "runtimes")[0]["id"], "personaplex-source-1");
+        assert_eq!(voice_catalog(&tools, "tools")[0]["name"], "web_search");
+    }
 
     #[core::prelude::v1::test]
     fn voice_state_lifecycle_resets_cleanly() {

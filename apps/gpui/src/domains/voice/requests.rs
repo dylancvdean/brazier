@@ -68,10 +68,8 @@ pub(crate) async fn execute(
                 .await
                 .map(|()| None),
             VoiceAction::ActivateRuntime(runtime_id) => {
-                checked(api.request(
-                    Method::POST,
-                    &format!("/api/v1/runtimes/{runtime_id}/activate"),
-                ))
+                checked(api.request(Method::POST, "/api/v1/runtimes/activate")
+                    .json(&json!({"id": runtime_id})))
                 .await?;
                 *notice = format!("Activated runtime {runtime_id}");
                 Ok(Some(Page::Voice))
