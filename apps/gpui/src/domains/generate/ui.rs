@@ -17,9 +17,10 @@ impl Desktop {
             return;
         }
         let model = self.generation.effective_model(&self.panel).to_owned();
+        let models = generation_models(&self.panel, &self.models);
         let result = self
             .generation
-            .payload(&self.panel, &self.models, &model, prompt, cx);
+            .payload(&self.panel, models, &model, prompt, cx);
         match result {
             Ok(body) => {
                 self.generation.history_id = None;
@@ -192,7 +193,9 @@ impl Desktop {
                     )),
             )
             .child(modes);
-        let available = self.models.iter().filter(|m| supports_media(m, kind));
+        let available = generation_models(&self.panel, &self.models)
+            .iter()
+            .filter(|m| supports_media(m, kind));
         let mut models = row().flex_wrap().gap(px(ember::space::SM)).child(
             ember::choice_button("default-media", "Host default", state.model.is_empty(), cx)
                 .disabled(self.busy)
@@ -250,7 +253,7 @@ impl Desktop {
                 cx,
             ));
 
-        let slots = state.slots(&self.panel, &self.models);
+        let slots = state.slots(&self.panel);
         let rows = entries(&self.panel["data"]);
         let output = state
             .show_output
@@ -287,7 +290,7 @@ impl Desktop {
                             )
                             .disabled(self.busy)
                             .on_click(cx.listener(|v, _, _, cx| {
-                                let slots = v.generation.slots(&v.panel, &v.models);
+                                let slots = v.generation.slots(&v.panel);
                                 v.generation.references.remove_unsupported(slots);
                                 v.generation.revision += 1;
                                 cx.notify();
@@ -718,6 +721,14 @@ fn generation_field(label: &str, input: &Entity<InputState>, cx: &App) -> Div {
         .gap(px(ember::space::XS))
         .child(caption(label.to_owned(), cx))
         .child(Input::new(input).small().aria_label(label.to_owned()))
+}
+
+fn generation_models<'a>(panel: &'a Value, library: &'a [Value]) -> &'a [Value] {
+    if panel["models"].is_array() {
+        entries(&panel["models"])
+    } else {
+        library
+    }
 }
 
 fn is_video(item: &Value) -> bool {

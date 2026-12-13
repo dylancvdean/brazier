@@ -107,20 +107,8 @@ impl State {
         self.revision += 1;
     }
 
-    pub(super) fn slots(&self, panel: &Value, models: &[Value]) -> &'static [Input] {
-        let id = self.effective_model(panel);
-        if id.is_empty() {
-            return &[];
-        }
-        let bundle = entries(&panel["bundles"])
-            .iter()
-            .find(|bundle| bundle["model_id"] == id)
-            .unwrap_or(&Value::Null);
-        let model = models
-            .iter()
-            .find(|model| model["id"] == id)
-            .unwrap_or(&Value::Null);
-        draft::inputs(self.video, bundle, model)
+    pub(super) fn slots(&self, panel: &Value) -> &'static [Input] {
+        model_slots(self.video, self.effective_model(panel), panel)
     }
 
     pub(super) fn field(&self, name: &str) -> &Entity<InputState> {
@@ -168,7 +156,7 @@ impl State {
             "Select a compatible model"
         );
         ensure!(
-            self.references.allowed(self.slots(panel, models)),
+            self.references.allowed(self.slots(panel)),
             "Remove references not supported by this model"
         );
         let mut body = json!({"prompt": prompt});
@@ -212,5 +200,37 @@ impl State {
             }
         }
         Ok(body)
+    }
+}
+
+fn model_slots(video: bool, id: &str, panel: &Value) -> &'static [Input] {
+    if id.is_empty() {
+        return &[];
+    }
+    let bundle = entries(&panel["bundles"])
+        .iter()
+        .find(|bundle| bundle["model_id"] == id)
+        .unwrap_or(&Value::Null);
+    let model = entries(&panel["models"])
+        .iter()
+        .find(|model| model["id"] == id)
+        .unwrap_or(&Value::Null);
+    draft::inputs(video, bundle, model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_switch_changes_slots_for_the_same_model_id() {
+        let id = "sdcpp-video:test/model";
+        let mut panel = json!({"models": [{"id": id, "conditioning": "first_last_frame"}]});
+        assert_eq!(model_slots(true, id, &panel), &[Input::First, Input::Last]);
+        panel["models"][0]["conditioning"] = json!("references");
+        assert_eq!(
+            model_slots(true, id, &panel),
+            &[Input::Image, Input::Video, Input::Audio],
+        );
     }
 }

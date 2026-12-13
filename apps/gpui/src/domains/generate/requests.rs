@@ -15,17 +15,21 @@ use tokio::sync::mpsc::UnboundedReceiver;
 pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
         Page::Generate => {
-            let (history, bundles, runtime, capabilities) = tokio::join!(
+            let (history, bundles, runtime, capabilities, models) = tokio::join!(
                 get(api, "/api/v1/generate/history"),
                 get(api, "/api/v1/models/sdcpp/catalog"),
                 get(api, "/api/v1/runtime/settings"),
                 get(api, "/api/v1/capabilities"),
+                api.list("/v1/models"),
             );
             let mut history = history?;
             history["bundles"] = bundles.unwrap_or_default()["data"].clone();
             history["runtime"] = runtime.unwrap_or_default();
             history["generation_interfaces"] =
                 capabilities.unwrap_or_default()["features"]["generation_interfaces"].clone();
+            if let Ok(models) = models {
+                history["models"] = json!(models);
+            }
             history
         }
         _ => Value::Null,
