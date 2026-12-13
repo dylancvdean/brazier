@@ -6,20 +6,23 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command};
 
-pub(crate) fn executable(name: &str) -> PathBuf {
+fn executable() -> PathBuf {
     #[cfg(target_os = "macos")]
-    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        let path = Path::new(dir).join(name);
-        if path.is_file() {
-            return path;
+    for path in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+        if Path::new(path).is_file() {
+            return path.into();
         }
     }
-    name.into()
+    "ffmpeg".into()
 }
 
-pub(crate) fn decoder(path: &Path, demuxer: &str, start: f32) -> Command {
-    let mut command = Command::new(executable("ffmpeg"));
-    command
+async fn decode(path: &Path, ext: &str) -> Result<Vec<u8>> {
+    let demuxer = match ext {
+        "mp4" => "mov",
+        "webm" => "matroska",
+        _ => anyhow::bail!("Unsupported video format"),
+    };
+    let output = Command::new(executable())
         .kill_on_drop(true)
         .args([
             "-nostdin",
@@ -33,21 +36,9 @@ pub(crate) fn decoder(path: &Path, demuxer: &str, start: f32) -> Command {
             "2",
             "-max_pixels",
             "16777216",
-            "-ss",
-            &start.to_string(),
             "-i",
         ])
-        .arg(path);
-    command
-}
-
-async fn decode(path: &Path, ext: &str) -> Result<Vec<u8>> {
-    let demuxer = match ext {
-        "mp4" => "mov",
-        "webm" => "matroska",
-        _ => anyhow::bail!("Unsupported video format"),
-    };
-    let output = decoder(path, demuxer, 0.)
+        .arg(path)
         .args([
             "-map",
             "0:v:0",
@@ -101,7 +92,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         for ext in ["mp4", "webm"] {
             let path = dir.path().join(format!("sample.{ext}"));
-            let status = Command::new(executable("ffmpeg"))
+            let status = Command::new(executable())
                 .args([
                     "-v",
                     "error",
