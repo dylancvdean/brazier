@@ -300,6 +300,12 @@ impl Desktop {
                 | Page::Computer
                 | Page::Voice
                 | Page::Agent(_)
+                | Page::Runtimes
+                | Page::Knowledge
+                | Page::Archives(_)
+                | Page::Discover
+                | Page::Files(_)
+                | Page::Profile(_)
                 | Page::Customization
                 | Page::Preferences(
                     settings::Section::Engine
@@ -309,6 +315,8 @@ impl Desktop {
                         | settings::Section::Generate
                         | settings::Section::Voice
                         | settings::Section::Web
+                        | settings::Section::Mcp
+                        | settings::Section::Remote
                 )
         ) {
             column().gap_4().flex_shrink_0()
@@ -341,7 +349,9 @@ impl Desktop {
                                     icon_button("refresh", Glyph::RefreshCw, "Refresh")
                                         .disabled(self.busy)
                                         .on_click(cx.listener(|v, _, w, cx| {
-                                            v.execute(&shell::Entry::Refresh, w, cx)
+                                            if !v.refresh_model_files(cx) {
+                                                v.execute(&shell::Entry::Refresh, w, cx)
+                                            }
                                         })),
                                 ),
                         )

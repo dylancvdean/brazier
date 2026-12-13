@@ -1,8 +1,14 @@
+mod knowledge;
+pub(crate) mod library;
+pub(crate) mod pirate;
 pub(crate) mod requests;
+pub(crate) mod vllm;
 
-use crate::*;
-use crate::workspace::Action as A;
+use crate::ember::space;
 use crate::panels::{entries, form, transfer_ops};
+use crate::workspace::Action as A;
+use crate::*;
+use gpui_kit::component::switch::Switch;
 
 pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<Desktop>) -> Div {
     match &view.page {
@@ -10,7 +16,11 @@ pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<D
         _ => pane.child(view.workspace_panel(cx, |body| match &view.page {
             Page::Recommendations => view.recommendations_panel(body, cx),
             Page::Build => view.build_panel(body, cx),
-            Page::Profile(id) => view.profile_panel(body, id, cx),
+            Page::Profile(id) => view.profile_panel(
+                body.when_some(view.projectors_card(id, cx), |body, card| body.child(card)),
+                id,
+                cx,
+            ),
             Page::Archives(source) => view.archives_panel(body, source, cx),
             Page::Knowledge => view.knowledge_panel(body, cx),
             Page::Runtimes => view.runtimes_panel(body, cx),
@@ -21,6 +31,23 @@ pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<D
 }
 
 impl Desktop {
+    pub(crate) fn refresh_model_files(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Page::Files(repo) = &self.page {
+            let engine = if self.panel["engine"] == "whisper.cpp" {
+                "whisper.cpp"
+            } else {
+                "llama.cpp"
+            };
+            self.start(Job::Work(A::ModelManage(requests::Edit::HubFiles(
+                repo.clone(),
+                engine,
+            ))));
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn models(&self, cx: &Context<Self>) -> impl IntoElement {
         let downloads = self.page == Page::Downloads;
         let mut panel = column()
@@ -267,6 +294,7 @@ impl Desktop {
                 };
                 let deleting = self.manage.deleting_model.as_deref() == Some(id.as_str());
                 let del_id = id.clone();
+                let reveal = self.reveal_model_button(&id, i, cx);
                 let del_btn = if deleting {
                     control(("confirm-del-model", i), "Confirm delete", true, cx).on_click(
                         cx.listener(move |v, _, _, cx| {
@@ -290,10 +318,14 @@ impl Desktop {
                         Command::Visit(Page::Profile(id)),
                         cx,
                     ))
-                    .child(del_btn),
+                    .when_some(reveal, |line, button| line.child(button))
+                    .when(m["read_only"] != true, |line| line.child(del_btn)),
                 );
             }
-            panel = panel.child(library).child(self.adapters_card(cx));
+            panel = panel
+                .child(library)
+                .child(self.library_paths_card(cx))
+                .child(self.adapters_card(cx));
         } else {
             panel = panel.child(self.download_content(cx));
         }
@@ -318,6 +350,24 @@ impl Desktop {
                 div()
                     .text_color(cx.theme().muted_foreground)
                     .child("No downloads"),
+            );
+        }
+        if self.page == Page::Downloads
+            && self.downloads.iter().any(|job| {
+                matches!(
+                    job["status"].as_str(),
+                    Some("completed" | "cancelled" | "failed")
+                )
+            })
+        {
+            queue = queue.child(
+                task(
+                    "clear-finished-downloads",
+                    "Clear Finished",
+                    A::ModelManage(requests::Edit::ClearFinished),
+                    cx,
+                )
+                .disabled(self.busy),
             );
         }
         for (i, job) in self.downloads.iter().enumerate() {
@@ -544,64 +594,36 @@ impl Desktop {
         body
     }
 
-    fn archives_panel(
-        &self,
-        mut body: Stateful<Div>,
-        source: &'static str,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let data = &self.panel;
-        body = body.child(task(
-            "back",
-            "Back to knowledge",
-            A::Visit(Page::Knowledge),
-            cx,
-        ));
-        let key = match source {
-            "wikipedia" => "archives",
-            "kiwix" => "sources",
-            _ => "packs",
-        };
-        for (i, archive) in entries(&data[key]).iter().enumerate() {
-            let mb = archive["size_bytes"]
-                .as_u64()
-                .or(archive["download_bytes"].as_u64())
-                .unwrap_or_default()
-                / 1_000_000;
-            body = body.child(
-                row()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(text(&archive["title"])))
-                    .when(archive["installed"].is_null(), |d| {
-                        d.child(task(
-                            ("install", i),
-                            format!("Install · {mb} MB"),
-                            A::InstallArchive(source, text(&archive["id"])),
-                            cx,
-                        ))
-                    })
-                    .when(!archive["installed"].is_null(), |d| d.child("Installed")),
-            );
-        }
-        body
-    }
-
     fn knowledge_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;
-        body = body
+        body = body.child(section_card(cx)
+            .child(heading("Search installed knowledge"))
+            .child(caption("Search indexed documents on this host without sending queries to a web provider.", cx))
             .child(form(
                 &self.fields.knowledge,
                 "Search offline",
                 |_, q, _| A::FindKnowledge(q),
                 cx,
             ))
-            .child(text(&data["text"]));
-        let mut choices = row();
-        for source in ["wikipedia", "kiwix", "packs"] {
-            choices = choices.child(task(source, source, A::Visit(Page::Archives(source)), cx))
+            .when_some(data["text"].as_str().filter(|s| !s.is_empty()), |card, result| card.child(result.to_owned())));
+        let mut choices = row().gap(px(ember::space::SM)).flex_wrap();
+        for (source, title) in [
+            ("wikipedia", "Wikipedia"),
+            ("kiwix", "Kiwix Catalogue"),
+            ("packs", "Knowledge Packs"),
+        ] {
+            choices = choices.child(task(source, title, A::Visit(Page::Archives(source)), cx))
         }
-        body = body.child(choices);
-        body = body.child(heading("Offline sources")).child(
+        body = body.child(
+            section_card(cx)
+                .child(heading("Browse archives"))
+                .child(caption(
+                    "Install an archive to make it available to search and chat tools.",
+                    cx,
+                ))
+                .child(choices),
+        );
+        let mut installed = section_card(cx).child(heading("Offline sources")).child(
             control(
                 "import-knowledge-dir",
                 "Import local document folder…",
@@ -610,10 +632,13 @@ impl Desktop {
             )
             .on_click(cx.listener(|v, _, _, cx| v.import_knowledge_folder(cx))),
         );
+        if entries(&data["sources"]).is_empty() {
+            installed = installed.child(caption("No sources installed.", cx));
+        }
         for (i, s) in entries(&data["sources"]).iter().enumerate() {
             let sid = text(&s["id"]);
             let skind = text(&s["kind"]);
-            body = body.child(
+            installed = installed.child(
                 row()
                     .justify_between()
                     .gap_2()
@@ -627,7 +652,7 @@ impl Desktop {
                     ),
             );
         }
-        body = body.child(task(
+        body = body.child(installed).child(task(
             "knowledge-tools",
             "Choose knowledge tools for chat",
             A::Visit(Page::Tools),
@@ -649,7 +674,8 @@ impl Desktop {
             ))
             .child(
                 row()
-                    .gap_2()
+                    .gap(px(space::SM))
+                    .flex_wrap()
                     .child(task(
                         "build",
                         "Build from source",
@@ -662,51 +688,152 @@ impl Desktop {
                             .on_click(cx.listener(|v, _, _, cx| v.check_runtime_updates(cx))),
                     ),
             )
+            .child(
+                section_card(cx)
+                    .child(heading("Runtime diagnostics"))
+                    .child(self.runtime_diagnostics(cx))
+                    .child(
+                        task(
+                            "probe-engines",
+                            "Run Diagnostics",
+                            A::ModelManage(requests::Edit::ProbeRuntimes),
+                            cx,
+                        )
+                        .disabled(self.busy),
+                    ),
+            )
             .when_some(self.manage.runtime_updates.as_ref(), |d, msg| {
                 d.child(caption(msg.clone(), cx))
             })
             .child(heading("Managed installs"));
         for engine in ["llama.cpp", "whisper.cpp", "stable-diffusion.cpp"] {
-            body = body.child(task(
-                engine,
-                format!("Install {engine}"),
-                A::Install(engine.into()),
-                cx,
-            ))
+            let detected = rows.iter().any(|r| r["engine"] == engine);
+            body = body.child(
+                row()
+                    .gap(px(space::SM))
+                    .flex_wrap()
+                    .child(div().flex_1().child(engine))
+                    .child(caption(
+                        if detected { "Detected" } else { "Not detected" },
+                        cx,
+                    ))
+                    .child(
+                        task(
+                            engine,
+                            format!("Install {engine}"),
+                            A::Install(engine.into()),
+                            cx,
+                        )
+                        .disabled(self.busy),
+                    ),
+            );
         }
         body = body.child(heading("Detected runtimes"));
+        if rows.is_empty() {
+            body = body.child(caption("No runtimes detected on this host.", cx));
+        }
         for (i, r) in rows.iter().enumerate() {
             let active = r["active"] == true;
             let rid = text(&r["id"]);
             let del_rid = rid.clone();
             body = body.child(
-                row()
-                    .gap_2()
-                    .child(div().flex_1().child(format!(
-                        "{} · {}",
-                        text(&r["label"]),
-                        text(&r["version"])
-                    )))
-                    .child(task(
-                        ("runtime", i),
-                        if active { "Deactivate" } else { "Activate" },
-                        A::Runtime(rid, active),
-                        cx,
-                    ))
-                    .when(!active, |row_div| {
-                        row_div.child(
-                            icon_button(("del-rt", i), Glyph::Trash, "Delete runtime")
-                                .ghost()
-                                .size(px(26.))
-                                .text_color(cx.theme().muted_foreground)
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.delete_runtime_id(del_rid.clone(), cx);
-                                })),
-                        )
-                    }),
+                section_card(cx)
+                    .child(
+                        row()
+                            .gap(px(space::SM))
+                            .flex_wrap()
+                            .child(
+                                column().flex_1().min_w_0().child(text(&r["label"])).child(
+                                    caption(
+                                        [
+                                            r["engine"].as_str(),
+                                            r["kind"].as_str(),
+                                            r["target"].as_str(),
+                                            r["version"].as_str(),
+                                        ]
+                                        .into_iter()
+                                        .flatten()
+                                        .collect::<Vec<_>>()
+                                        .join(" · "),
+                                        cx,
+                                    ),
+                                ),
+                            )
+                            .child(task(
+                                ("runtime", i),
+                                if active { "Deactivate" } else { "Activate" },
+                                A::Runtime(rid, active),
+                                cx,
+                            ))
+                            .when(!active && r["deletable"] == true, |row_div| {
+                                row_div.child(
+                                    icon_button(("del-rt", i), Glyph::Trash, "Delete runtime")
+                                        .ghost()
+                                        .size(px(26.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.delete_runtime_id(del_rid.clone(), cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(caption(text(&r["path"]), cx)),
             )
         }
-        body.child(self.extension_engines_card(cx))
+        body.child(self.vllm_card(cx))
+            .child(self.extension_engines_card(cx))
+    }
+
+    fn runtime_diagnostics(&self, cx: &Context<Self>) -> Div {
+        let mut details = column().gap(px(space::XS));
+        let diagnostics = &self.panel["diagnostics"];
+        for (key, label) in [
+            ("llama_binary", "llama.cpp binary"),
+            ("mlx_lm_python", "MLX text Python"),
+            ("mlx_vlm_python", "MLX vision Python"),
+            ("vllm_python", "vLLM Python"),
+            ("platform_asset_tag", "Platform release asset"),
+        ] {
+            if let Some(value) = diagnostics.get(key) {
+                details = details.child(caption(
+                    format!("{label} · {}", value.as_str().unwrap_or("Not detected")),
+                    cx,
+                ));
+            }
+        }
+        if self.panel["probed"] == true {
+            for (key, label) in [("llama_probe", "llama.cpp"), ("mlx_probe", "MLX")] {
+                if let Some(result) = diagnostics.get(key) {
+                    details = details.child(caption(
+                        format!(
+                            "{label} · {}",
+                            if result.is_null() {
+                                "No running server to probe".to_owned()
+                            } else {
+                                result.to_string()
+                            }
+                        ),
+                        cx,
+                    ));
+                }
+            }
+        }
+        let settings = &self.panel["runtime_settings"];
+        details
+            .child(caption(
+                format!(
+                    "Release channels · llama.cpp: {} · stable-diffusion.cpp: {}",
+                    text(&settings["llama_release_channel"]),
+                    text(&settings["sdcpp_release_channel"])
+                ),
+                cx,
+            ))
+            .child(task(
+                "runtime-engine-preferences",
+                "Engine Settings",
+                A::Visit(Page::Preferences(settings::Section::Engine)),
+                cx,
+            ))
     }
 
     fn discover_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
@@ -734,8 +861,8 @@ impl Desktop {
                     )
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.manage.discover_source = manage_extras::DiscoverSource::PirateFace;
-                        if v.manage.pirate_catalogue.is_empty() {
-                            v.load_pirateface(false, cx);
+                        if v.panel["pirate"].is_null() {
+                            v.pirate(pirate::Operation::Refresh, cx);
                         }
                         cx.notify();
                     })),
@@ -744,10 +871,13 @@ impl Desktop {
         if source == manage_extras::DiscoverSource::PirateFace {
             return body.child(self.pirateface_panel(cx));
         }
+        if let Page::Files(repo) = &self.page {
+            return self.hub_files_panel(body, repo, cx);
+        }
         let mut eng_row = row().gap_1().flex_wrap();
         for (ei, &(eng_id, eng_label)) in manage_extras::DISCOVER_ENGINES.iter().enumerate() {
             eng_row = eng_row.child(
-                control(
+                ember::choice_button(
                     ("disc-eng", ei),
                     eng_label,
                     self.manage.discover_engine == eng_id,
@@ -759,38 +889,212 @@ impl Desktop {
                 })),
             );
         }
-        let rows = entries(&self.panel["data"]);
+        let engine = self.manage.discover_engine;
+        let mut rows = if self.panel["engine"] == engine {
+            entries(&self.panel["data"]).iter().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        rows.retain(|item| !self.manage.hub_public || item["gated"] != true);
+        if self.manage.hub_popular {
+            rows.sort_by_key(|item| {
+                std::cmp::Reverse(item["downloads"].as_u64().unwrap_or_default())
+            });
+        }
         body = body
-            .child(eng_row)
-            .child(form(
-                &self.fields.search,
-                "Search",
-                |v, q, _| A::Search(q, v.manage.discover_engine),
-                cx,
-            ))
-            .child(self.hf_token_card(cx));
-        for (i, m) in rows.iter().enumerate() {
-            if let Page::Files(repo) = &self.page {
-                let file = text(&m["path"]);
-                if file.to_lowercase().ends_with(".gguf") {
-                    let mb = m["size"].as_u64().unwrap_or_default() / 1_000_000;
-                    body = body.child(task(
-                        ("file", i),
-                        format!("Download {file} · {mb} MB"),
-                        A::Download(repo.clone(), file),
+            .child(
+                section_card(cx)
+                    .child(heading("Search Hugging Face"))
+                    .child(eng_row)
+                    .child(form(
+                        &self.fields.search,
+                        "Search",
+                        |v, q, _| A::Search(q, v.manage.discover_engine),
                         cx,
                     ))
-                }
-            } else {
-                let repo = text(&m["id"]);
-                body = body.child(task(
-                    ("repo", i),
-                    repo.clone(),
-                    A::Visit(Page::Files(repo)),
+                    .child(
+                        row()
+                            .gap(px(space::SM))
+                            .flex_wrap()
+                            .child(task(
+                                "trending-hub",
+                                "Browse Trending",
+                                A::Search(String::new(), engine),
+                                cx,
+                            ))
+                            .child(
+                                ember::choice_button(
+                                    "hf-public",
+                                    "Public only",
+                                    self.manage.hub_public,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.manage.hub_public = !v.manage.hub_public;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ember::choice_button(
+                                    "hf-popular",
+                                    "Most downloaded",
+                                    self.manage.hub_popular,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.manage.hub_popular = !v.manage.hub_popular;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(self.hf_token_card(cx));
+        if self.panel["engine"] == engine && rows.is_empty() {
+            body = body.child(caption("No models match these filters.", cx));
+        }
+        for (i, model) in rows.into_iter().enumerate() {
+            let repo = text(&model["id"]);
+            let action = match engine {
+                "llama.cpp" | "whisper.cpp" => Some(task(
+                    ("hub-open", i),
+                    "Choose Files",
+                    A::ModelManage(requests::Edit::HubFiles(repo.clone(), engine)),
                     cx,
-                ))
-            }
+                )),
+                "stable-diffusion.cpp" => None,
+                _ => Some(task(
+                    ("hub-snapshot", i),
+                    "Queue Snapshot",
+                    A::ModelManage(requests::Edit::HubDownload(
+                        repo.clone(),
+                        engine,
+                        Vec::new(),
+                    )),
+                    cx,
+                )),
+            };
+            body = body.child(
+                section_card(cx).child(
+                    row()
+                        .gap(px(space::SM))
+                        .flex_wrap()
+                        .child(column().flex_1().min_w_0().child(repo).child(caption(
+                            format!(
+                                "{} downloads · {} likes{}",
+                                model["downloads"].as_u64().unwrap_or_default(),
+                                model["likes"].as_u64().unwrap_or_default(),
+                                if model["gated"] == true {
+                                    " · Gated"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            cx,
+                        )))
+                        .when_some(action, |r, button| r.child(button.disabled(self.busy)))
+                        .when(engine == "stable-diffusion.cpp", |r| {
+                            r.child(task(
+                                ("hub-bundles", i),
+                                "Browse Recommended Bundles",
+                                A::Visit(Page::Recommendations),
+                                cx,
+                            ))
+                        }),
+                ),
+            );
         }
         body
+    }
+
+    fn hub_files_panel(
+        &self,
+        body: Stateful<Div>,
+        repo: &str,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let engine = if self.panel["engine"] == "whisper.cpp" {
+            "whisper.cpp"
+        } else {
+            "llama.cpp"
+        };
+        let selected = &self.manage.hub_selected;
+        let files = entries(&self.panel["data"]);
+        let supported = |path: &str| {
+            if engine == "whisper.cpp" {
+                true
+            } else {
+                path.to_ascii_lowercase().ends_with(".gguf")
+            }
+        };
+        let mut card = section_card(cx)
+            .child(heading(repo.to_owned()))
+            .child(caption(
+                "Select every shard of a split GGUF and any projector needed for image input.",
+                cx,
+            ));
+        if files.is_empty() {
+            card = card.child(caption("No compatible model files found.", cx));
+        }
+        let mut filenames = Vec::new();
+        for (i, file) in files.iter().enumerate() {
+            let path = text(&file["path"]);
+            if !supported(&path) {
+                continue;
+            }
+            let size = file["size"].as_u64().unwrap_or_default();
+            let label = format!(
+                "{path} · {:.1} MB{}",
+                size as f64 / 1e6,
+                if self.panel["preferred_filename"] == path {
+                    " · Suggested"
+                } else {
+                    ""
+                }
+            );
+            let chosen = selected.contains(&path);
+            if chosen {
+                filenames.push(path.clone());
+            }
+            card = card.child(
+                Switch::new(("hub-file", i))
+                    .label(label)
+                    .checked(chosen)
+                    .disabled(self.busy)
+                    .on_change(cx.listener(move |v, on, _, cx| {
+                        if *on {
+                            v.manage.hub_selected.insert(path.clone());
+                        } else {
+                            v.manage.hub_selected.remove(&path);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let empty = filenames.is_empty();
+        body.child(task(
+            "back-hub",
+            "Back to Discovery",
+            A::Visit(Page::Discover),
+            cx,
+        ))
+        .child(
+            card.child(
+                task(
+                    "queue-hub-files",
+                    format!("Queue {} selected", filenames.len()),
+                    A::ModelManage(requests::Edit::HubDownload(
+                        repo.to_owned(),
+                        engine,
+                        filenames,
+                    )),
+                    cx,
+                )
+                .disabled(self.busy || empty),
+            ),
+        )
     }
 }

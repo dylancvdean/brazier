@@ -400,6 +400,12 @@ impl Desktop {
     }
 
     fn start(&mut self, job: Job) {
+        let job =
+            if matches!(job, Job::Refresh) && self.page == Page::Models && !self.options.private {
+                Job::Work(Command::Visit(Page::Models))
+            } else {
+                job
+            };
         if matches!(&job,Job::Work(Command::Visit(page)) if !page.available_in_build())
             || (!cfg!(voice_enabled) && matches!(job, Job::Work(Command::Live(..))))
         {
@@ -813,6 +819,23 @@ impl Desktop {
                 }
                 if let Page::Profile(id) = &page {
                     self.editor = configure::Editor::open(id, &data, window, cx);
+                }
+                if self.page != page {
+                    self.manage.projector_search = None;
+                    self.manage.remove_projector = None;
+                }
+                if matches!(page, Page::Runtimes) || self.page != page {
+                    self.manage.vllm_editor = None;
+                }
+                if matches!(page, Page::Archives(_)) {
+                    self.manage
+                        .open_archive(self.page != page, &data, window, cx);
+                }
+                if matches!(page, Page::Files(_)) {
+                    self.manage.hub_selected.clear();
+                }
+                if let Some(pirate) = data.get("pirate") {
+                    self.manage.pirate.open(pirate, window, cx);
                 }
                 if matches!(page, Page::Agents | Page::Agent(_)) && self.page != page {
                     self.fields

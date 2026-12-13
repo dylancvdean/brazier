@@ -278,10 +278,52 @@ impl Desktop {
                 )),
             );
         }
+        let mut plan_card = section_card(cx)
+            .child(heading("Build plan"))
+            .child(caption(
+                "Review the checkout and build steps before running source on this host.",
+                cx,
+            ))
+            .child(
+                control("preview-build", "Preview Plan", false, cx)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        match v.build.plan(cx) {
+                            Ok(plan) => v.start(Job::Work(Command::ModelManage(
+                                crate::domains::models::requests::Edit::BuildPlan(plan),
+                            ))),
+                            Err(error) => v.status = error.to_string(),
+                        }
+                        cx.notify();
+                    })),
+            );
+        if self.panel["request"].is_object() {
+            let plan = &self.panel;
+            if let Some(warning) = plan["warning"].as_str() {
+                plan_card = plan_card.child(notice(warning, cx));
+            }
+            for command in panels::entries(&plan["checkout"])
+                .iter()
+                .chain(panels::entries(&plan["build"]))
+            {
+                let args = shlex::try_join(
+                    panels::entries(&command["args"])
+                        .iter()
+                        .filter_map(Value::as_str),
+                )
+                .unwrap_or_default();
+                plan_card = plan_card.child(caption(text(&command["label"]), cx)).child(
+                    div()
+                        .font_family("monospace")
+                        .child(format!("{} {args}", text(&command["program"]))),
+                );
+            }
+        }
         body.child(heading("Acceleration")).child(targets)
  .child(Input::new(&self.build.repo)).child(Input::new(&self.build.revision))
  .child(Input::new(&self.build.jobs)).child(Input::new(&self.build.name))
- .child(format!("Build and activate on {}. Only build trusted source code. Progress appears in Models & downloads.",self.host))
+ .child(plan_card)
+ .child(caption(format!("Build and activate on {}. Only build trusted source code. Track progress in Downloads.",self.host), cx))
  .child(control("compile","Build and activate",true,cx).on_click(cx.listener(|v,_,_,cx|{
  match v.build.plan(cx){Ok(plan)=>v.start(Job::Work(Command::Build(plan))),Err(e)=>v.status=format!("{e:#}")}
  cx.notify()
