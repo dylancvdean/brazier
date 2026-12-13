@@ -168,6 +168,24 @@ impl Desktop {
                                 "Chat with your models on this computer or a connected host."
                             }),
                     )
+                    .when(!private && !self.model.is_empty() && self.draft.read(cx).value().is_empty(), |d| {
+                        d.child(row().gap_2().flex_wrap().justify_center().children(
+                            [
+                                "Explain a concept",
+                                "Brainstorm ideas",
+                                "Help me write",
+                            ].into_iter().enumerate().map(|(index, prompt)| {
+                                control(("chat-starter", index), prompt, false, cx)
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.draft.update(cx, |draft, cx| {
+                                            draft.set_value(prompt, w, cx);
+                                        });
+                                        v.draft.read(cx).focus_handle(cx).focus(w, cx);
+                                        cx.notify();
+                                    }))
+                            }),
+                        ))
+                    })
                     .when(self.model.is_empty(), |d| {
                         d.child(
                             task(
@@ -517,7 +535,7 @@ impl Desktop {
             .child(self.composer(window, cx))
     }
 
-    fn composer_trigger(&self, picker: Picker, button: Button) -> Div {
+    pub(crate) fn composer_trigger(&self, picker: Picker, button: Button) -> Div {
         let bounds = self.composer_bounds.clone();
         div()
             .max_w_full()
@@ -633,6 +651,12 @@ impl Desktop {
                 .disabled(self.busy)
                 .on_click(cx.listener(|v, _, w, cx| v.new_chat(!v.options.private, w, cx))),
             )
+            .when(self.can_interrupt_chat(cx), |bar| bar.child(
+                icon_button("interrupt-chat", Glyph::Zap, "Interrupt")
+                    .tooltip("Stop the current reply and send this now (Ctrl/⌘+Enter)")
+                    .primary()
+                    .on_click(cx.listener(|v, _, _, cx| v.interrupt_and_send(cx))),
+            ))
             .child(
                 icon_button(
                     "send",
@@ -723,7 +747,8 @@ impl Desktop {
     }
 
     pub(crate) fn model_button(&self, cx: &Context<Self>) -> Button {
-        let name = model_name(&self.model);
+        let model = self.picker_model();
+        let name = model_name(model);
         crate::ember::select(
             "picker",
             if name.is_empty() {
@@ -734,13 +759,13 @@ impl Desktop {
             Some(Glyph::Box),
             cx,
         )
-            .disabled(self.busy)
+            .disabled(self.busy || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model())
             .max_w_full()
             .accessibility_label("Choose Model")
-            .tooltip(if self.model.is_empty() {
+            .tooltip(if model.is_empty() {
                 "Choose Model".to_owned()
             } else {
-                self.model.clone()
+                model.to_owned()
             })
             .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Models, w, cx)))
     }
@@ -1221,18 +1246,22 @@ impl Desktop {
         };
         body = body
             .child(self.residency_card(cx))
+            .child(control("chat-inference-settings", "Host and model inference settings…", false, cx)
+                .on_click(cx.listener(|v, _, w, cx| v.open_inference(w, cx))))
             .child(label_for("Sampling preset"));
         let mut presets = row().gap_1().flex_wrap();
-        for (id, label, temp) in [
-            ("preset-coding", "Coding · 0.15", Some(0.15f32)),
-            ("preset-balanced", "Balanced · 0.7", Some(0.7f32)),
-            ("preset-creative", "Creative · 1.0", Some(1.0f32)),
-            ("preset-greedy", "Greedy · 0.0", Some(0.0f32)),
+        for (id, label, temperature, top_p) in [
+            ("preset-default", "Default", None, None),
+            ("preset-coding", "Coding · 0.15", Some(0.15), Some(0.9)),
+            ("preset-balanced", "Balanced · 0.7", Some(0.7), Some(0.95)),
+            ("preset-creative", "Creative · 1.0", Some(1.0), Some(0.98)),
+            ("preset-greedy", "Greedy · 0.0", Some(0.0), Some(1.0)),
         ] {
-            let active = self.options.temperature == temp;
+            let active = self.options.temperature == temperature && self.options.top_p == top_p;
             presets = presets.child(choice_button(id, label, active, cx).on_click(cx.listener(
                 move |v, _, _, cx| {
-                    v.options.temperature = temp;
+                    v.options.temperature = temperature;
+                    v.options.top_p = top_p;
                     cx.notify()
                 },
             )));
@@ -1311,6 +1340,9 @@ impl Desktop {
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.options.temperature = value;
+                    if value.is_none() {
+                        view.options.top_p = None;
+                    }
                     cx.notify()
                 })),
             );

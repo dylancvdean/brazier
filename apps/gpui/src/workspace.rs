@@ -139,6 +139,7 @@ pub enum Action {
     Dictate(TranscriptTarget),
     Transcribe(std::path::PathBuf),
     CreateAgent(String, String, String, AgentSettings),
+    SetAgentModel(String, String),
     ApplyAgentWorktree(String),
     AgentPermission(String, &'static str),
     EditMemory(String, String),

@@ -194,6 +194,7 @@ pub(crate) fn parse(reply: &str) -> Result<ComputerAction> {
         }
         WebSearch { .. }
         | LeftClick { .. }
+        | RightClick { .. }
         | Type { .. }
         | Keypress { .. }
         | Scroll { .. }
@@ -423,6 +424,16 @@ fn publish_pending_approval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_pointer_actions_round_trip_through_browser_validation() {
+        for action in [
+            json!({"type":"right_click","x":250.0,"y":500.0}),
+            json!({"type":"scroll","x":250.0,"y":500.0,"delta_x":-40.0,"delta_y":80.0}),
+        ] {
+            assert_eq!(json!(parse(&action.to_string()).unwrap()), action);
+        }
+    }
 
     #[test]
     fn preview_refresh_preserves_drafts_but_prefers_daemon_approvals() {

@@ -22,6 +22,7 @@ pub struct Options {
     pub memory: bool,
     pub reasoning: Option<bool>,
     pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
     pub tokens: Option<u32>,
     pub context_length: Option<u32>,
     pub files: Vec<std::path::PathBuf>,
@@ -65,6 +66,9 @@ impl Options {
         }
         if let Some(temp) = self.temperature {
             body["temperature"] = json!(temp)
+        }
+        if let Some(top_p) = self.top_p {
+            body["top_p"] = json!(top_p)
         }
         if let Some(tokens) = self.tokens {
             body["max_tokens"] = json!(tokens)

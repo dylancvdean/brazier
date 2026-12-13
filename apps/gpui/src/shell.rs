@@ -281,6 +281,7 @@ pub enum Picker {
     Commands,
     Models,
     Settings,
+    Inference,
     Tools,
     Welcome,
 }
@@ -344,13 +345,31 @@ fn move_highlight(index: usize, count: usize, up: bool, wrap: bool) -> usize {
 }
 
 impl Desktop {
+    pub(crate) fn picker_model(&self) -> &str {
+        match self.page {
+            Page::Agent(_) => self.panel["session"]["model"].as_str().unwrap_or_default(),
+            Page::Computer => self.computer_model(),
+            _ => &self.model,
+        }
+    }
+
+    fn picker_models(&self) -> Vec<&Value> {
+        if self.picker == Some(Picker::Models) && self.page == Page::Computer {
+            self.computer_models()
+        } else {
+            self.models
+                .iter()
+                .filter(|model| chat_model(model))
+                .collect()
+        }
+    }
+
     pub fn reset_highlight(&mut self, cx: &App) {
         self.selected_index =
             if self.picker == Some(Picker::Models) && self.filter.read(cx).value().is_empty() {
-                self.models
-                    .iter()
-                    .filter(|m| chat_model(m))
-                    .position(|m| m["id"] == self.model)
+                self.picker_models()
+                    .into_iter()
+                    .position(|m| m["id"] == self.picker_model())
                     .unwrap_or_default()
             } else {
                 0
@@ -428,6 +447,12 @@ impl Desktop {
     }
 
     pub fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker == Some(Picker::Inference) {
+            if self.inference.as_ref().is_some_and(|state| state.saving) {
+                return;
+            }
+            self.inference = None;
+        }
         if self.picker == Some(Picker::Connections) {
             if self.busy {
                 return;
@@ -545,6 +570,21 @@ impl Desktop {
             }
             Entry::Chat(id) => self.start(Job::Open(id.clone())),
             Entry::Model(id) => {
+                if picking_model && self.page == Page::Computer {
+                    self.computer.model = id.clone();
+                    self.remember();
+                    cx.notify();
+                    return;
+                }
+                if picking_model && let Page::Agent(session) = &self.page {
+                    if id != self.picker_model() && self.can_change_agent_model() {
+                        self.start(Job::Work(Command::SetAgentModel(
+                            session.clone(),
+                            id.clone(),
+                        )));
+                    }
+                    return;
+                }
                 self.model = id.clone();
                 self.remember();
                 if !picking_model {
@@ -600,7 +640,7 @@ impl Desktop {
                 );
             }
         }
-        for model in self.models.iter().filter(|m| chat_model(m)) {
+        for model in self.picker_models() {
             let id = text(&model["id"]);
             add(&id, &model_detail(model), Entry::Model(id.clone()));
         }
@@ -624,7 +664,13 @@ impl Desktop {
             }};
         }
         match &self.page {
-            Page::Chat if ready!(self.draft) => self.send(window, cx),
+            Page::Chat if ready!(self.draft) => {
+                if self.can_interrupt_chat(cx) {
+                    self.interrupt_and_send(cx);
+                } else {
+                    self.send(window, cx);
+                }
+            }
             Page::Zots if self.zots.tab == zots::ZotTab::Chat && ready!(self.zots.draft) => {
                 self.zot_send_message(window, cx)
             }
@@ -689,12 +735,21 @@ impl Desktop {
         } else if key.key == "enter"
             && !key.modifiers.shift
             && !key.modifiers.alt
+            && (key.modifiers.control || key.modifiers.platform)
+            && self.can_interrupt_chat(cx)
+        {
+            self.interrupt_and_send(cx);
+        } else if key.key == "enter"
+            && !key.modifiers.shift
+            && !key.modifiers.alt
             && self.after_discard.is_none()
             && self.submit_focused(window, cx)
         {
             // Consume before the editor inserts a newline or emits another submit.
         } else if key.key == "escape" && self.after_discard.is_some() {
             self.after_discard = None;
+        } else if key.key == "escape" && self.computer.fullscreen.is_some() {
+            self.exit_computer_fullscreen(window);
         } else if !key.modifiers.alt
             && (if cfg!(target_os = "macos") {
                 key.modifiers.platform
@@ -830,10 +885,12 @@ impl Desktop {
                     }),
             );
         }
-        if let Some(picker @ (Picker::Settings | Picker::Tools)) = self.picker {
+        if let Some(picker @ (Picker::Settings | Picker::Tools | Picker::Inference)) = self.picker {
             let tools = picker == Picker::Tools;
             let title = if tools {
                 "Tools and memory"
+            } else if picker == Picker::Inference {
+                "Inference settings"
             } else {
                 "Chat settings"
             };
@@ -842,12 +899,18 @@ impl Desktop {
                 body.child(caption("Loading tools…", cx))
             } else if tools {
                 self.tools_panel(body, cx)
+            } else if picker == Picker::Inference {
+                self.inference_panel(body, cx)
             } else {
                 self.settings_panel(body, cx)
             };
             return backdrop.child(place(
                 popup
-                    .w(px(392.))
+                    .w(px(if picker == Picker::Inference {
+                        520.
+                    } else {
+                        392.
+                    }))
                     .p_3()
                     .track_focus(&self.overlay_focus)
                     .max_h(px(410.))
@@ -884,7 +947,15 @@ impl Desktop {
                             .min_h_0()
                             .overflow_y_scroll()
                             .child(contents),
-                    ),
+                    )
+                    .when(picker == Picker::Inference, |popup| {
+                        popup.child(
+                            row()
+                                .pt_2()
+                                .justify_end()
+                                .child(self.inference_save_button(cx)),
+                        )
+                    }),
             ));
         }
         let entries = self.entries(cx);
@@ -914,7 +985,12 @@ impl Desktop {
                     0
                 };
             let button = if let Entry::Model(id) = &entry {
-                let selected = id == &self.model;
+                let selected = id
+                    == if models {
+                        self.picker_model()
+                    } else {
+                        &self.model
+                    };
                 crate::ember::button(("entry", i))
                     .ghost()
                     .h(px(52.))
@@ -1002,10 +1078,7 @@ impl Desktop {
                                 ),
                             )
                             .child(caption(
-                                format!(
-                                    "{count} of {} models",
-                                    self.models.iter().filter(|m| chat_model(m)).count()
-                                ),
+                                format!("{count} of {} models", self.picker_models().len()),
                                 cx,
                             )),
                     )

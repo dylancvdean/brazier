@@ -1162,6 +1162,7 @@ dependencies = [
  "base64 0.22.1",
  "brazier-protocol",
  "brazier-runtime",
+ "chrono",
  "cpal",
  "futures",
  "gpui-kit",

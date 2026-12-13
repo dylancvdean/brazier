@@ -368,6 +368,22 @@ impl Desktop {
             ))
     }
 
+    pub(crate) fn can_change_agent_model(&self) -> bool {
+        !self.busy && !self.agent_options_pending()
+            && !entries(&self.panel["runs"]).iter().any(session::active_run)
+    }
+
+    fn agent_model_settings(&self, cx: &Context<Self>) -> Div {
+        self.composer_trigger(Picker::Inference,
+            icon_button("agent-model-settings", Glyph::SlidersHorizontal, "Inference settings")
+                .disabled(!self.can_change_agent_model())
+                .on_click(cx.listener(|v, _, w, cx| {
+                    if v.can_change_agent_model() {
+                        v.open_inference(w, cx);
+                    }
+                })))
+    }
+
     fn agent_composer(&self, cx: &Context<Self>) -> Div {
         let active = entries(&self.panel["runs"])
             .iter()
@@ -375,7 +391,10 @@ impl Desktop {
         let ready = !self.busy
             && !self.agent_options_pending()
             && !self.fields.agent.read(cx).value().trim().is_empty();
-        let mut actions = row().w_full().gap(px(space::SM)).flex_wrap().child(
+        let mut actions = row().w_full().gap(px(space::SM)).flex_wrap()
+            .child(self.composer_trigger(Picker::Models, self.model_button(cx)))
+            .child(self.agent_model_settings(cx))
+            .child(
             icon_button("dictate-task", Glyph::Mic, "Dictate follow-up").on_click(cx.listener(
                 |v, _, _, cx| {
                     v.start(Job::Work(A::Dictate(TranscriptTarget::Agent)));
@@ -640,7 +659,8 @@ impl Desktop {
                             row()
                                 .w_full()
                                 .gap_2()
-                                .child(div().flex_1().min_w_0().child(self.model_button(cx)))
+                                .child(div().flex_1().min_w_0().child(self.composer_trigger(Picker::Models, self.model_button(cx))))
+                                .child(self.agent_model_settings(cx))
                                 .child(
                                     icon_button("dictate-task", Glyph::Mic, "Dictate task")
                                         .on_click(cx.listener(|v, _, _, cx| {

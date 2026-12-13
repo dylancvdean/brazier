@@ -10,23 +10,29 @@ use crate::workspace::{
 use crate::*;
 use brazier_protocol::computer_types::ComputerPermissionMode as Mode;
 use serde_json::json;
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
 
 pub(crate) struct Controls {
+    pub(crate) model: String,
     desktop: bool,
     mode: Mode,
     confirmation: Option<(String, Page, Mode)>,
     adapter: Adapter,
     address: Entity<InputState>,
+    pub(crate) fullscreen: Option<(String, bool)>,
+    last_scroll: Option<(String, Instant)>,
 }
 
 impl Controls {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         Self {
+            model: String::new(),
             desktop: false,
             mode: Mode::Ask,
             confirmation: None,
             adapter: Adapter::Auto,
+            fullscreen: None,
+            last_scroll: None,
             address: cx.new(|cx| InputState::new(window, cx).placeholder("https://")),
         }
     }
@@ -38,11 +44,38 @@ impl Controls {
 }
 
 pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<Desktop>) -> Div {
+    if let Page::Steps(id) = &view.page
+        && view.computer.fullscreen.as_ref().is_some_and(|(session, _)| session == id)
+    {
+        return pane.child(
+            row()
+                .flex_1()
+                .min_h_0()
+                .items_stretch()
+                .gap_3()
+                .p_3()
+                .child(view.browser_viewport(id, true, cx).flex_1().min_w_0())
+                .child(
+                    card(cx, radius::CARD)
+                        .id("computer-fullscreen-steps")
+                        .w(relative(0.36))
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(space::MD))
+                        .child(view.steps_panel(
+                            column().gap_3().id("computer-workspace"),
+                            id,
+                            true,
+                            cx,
+                        )),
+                ),
+        );
+    }
     let body = column().gap(px(space::LG)).id("computer-workspace");
     let body = match &view.page {
         Page::Control => view.control_panel(body, cx),
         Page::Computer => view.computer_panel(body, cx),
-        Page::Steps(id) => view.steps_panel(body, id, cx),
+        Page::Steps(id) => view.steps_panel(body, id, false, cx),
         _ => unreachable!(),
     };
     pane.child(
@@ -118,6 +151,36 @@ fn permission_labels(mode: Mode) -> (&'static str, &'static str) {
 }
 
 impl Desktop {
+    pub(crate) fn exit_computer_fullscreen(&mut self, window: &mut Window) {
+        if let Some((_, true)) = self.computer.fullscreen.take()
+            && window.is_fullscreen()
+        {
+            window.toggle_fullscreen();
+        }
+    }
+
+    pub(crate) fn computer_models(&self) -> Vec<&Value> {
+        let mut models: Vec<_> = self.models.iter().filter(|model| {
+            crate::panels::chat_model(model) && (
+                model["capabilities"]["computer_use"] == true
+                    || entries(&model["capabilities"]["input_modalities"]).iter().any(|m| m == "image")
+            )
+        }).collect();
+        models.sort_by_cached_key(|model| (
+            model["capabilities"]["computer_use"] != true,
+            model_name(model["id"].as_str().unwrap_or_default()).to_lowercase(),
+        ));
+        models
+    }
+
+    pub(crate) fn computer_model(&self) -> &str {
+        let models = self.computer_models();
+        models.iter().find(|model| model["id"] == self.computer.model)
+            .or_else(|| models.first())
+            .and_then(|model| model["id"].as_str())
+            .unwrap_or_default()
+    }
+
     fn staged_permission(&self) -> Option<Mode> {
         self.computer.confirmation.as_ref()
             .filter(|(host, page, _)| *host == self.host && *page == self.page)
@@ -299,14 +362,14 @@ impl Desktop {
             form(
                 &self.fields.desktop,
                 "Start desktop task",
-                move |v, goal, _| A::Desktop(goal, v.model.clone(), v.computer.adapter, mode),
+                move |v, goal, _| A::Desktop(goal, v.computer_model().to_owned(), v.computer.adapter, mode),
                 cx,
             )
         } else {
             form(
                 &self.fields.browser,
                 "Start session",
-                move |v, goal, _| A::StartBrowser(goal, v.model.clone(), mode),
+                move |v, goal, _| A::StartBrowser(goal, v.computer_model().to_owned(), mode),
                 cx,
             )
         };
@@ -329,7 +392,8 @@ impl Desktop {
                 .when(!local, |d| d.child(caption("Desktop control requires a local macOS or Linux host.", cx)))
                 .child(toolbar().child(caption("Vision model", cx)).child(div().flex_1().min_w_0().child(self.model_button(cx))))
                 .child(self.permission_picker(mode, false, cx))
-                .when(self.staged_permission().is_none(), |d| d.child(start)));
+                .when(self.computer_model().is_empty(), |d| d.child(caption("Install a vision model to start a session.", cx)))
+                .when(self.staged_permission().is_none() && !self.computer_model().is_empty(), |d| d.child(start)));
         if local {
             body = body.child(section_card(cx)
                 .child(section_title("OS Permissions & Desktop Safety"))
@@ -396,7 +460,7 @@ impl Desktop {
         }))
     }
 
-    fn steps_panel(&self, mut body: Stateful<Div>, id: &str, cx: &Context<Self>) -> Stateful<Div> {
+    fn steps_panel(&self, mut body: Stateful<Div>, id: &str, split: bool, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;
         let session = &data["session"];
         let (target, _) = target_label(&session["target"]);
@@ -452,7 +516,9 @@ impl Desktop {
                 .child(self.permission_picker(mode, session["target"] == "desktop", cx)));
         }
         if session["target"] == "browser" && mode.is_some() {
-            body = body.child(self.browser_viewport(id, cx));
+            if !split {
+                body = body.child(self.browser_viewport(id, false, cx));
+            }
             let pending = &data["pending"];
             let proposal = &data["proposal"];
             if !pending.is_null() {
@@ -559,7 +625,7 @@ impl Desktop {
         }))
     }
 
-    fn browser_viewport(&self, id: &str, cx: &Context<Self>) -> Div {
+    fn browser_viewport(&self, id: &str, split: bool, cx: &Context<Self>) -> Div {
         let pending = !self.panel["pending"].is_null();
         let refresh = A::RefreshPreview(id.to_owned(), self.browser_proposal());
         let current = self.panel["url"]
@@ -567,6 +633,7 @@ impl Desktop {
             .or_else(|| self.panel["session"]["url"].as_str())
             .unwrap_or("");
         let nav_id = id.to_owned();
+        let fullscreen_id = id.to_owned();
         let mut viewport = card(cx, radius::CARD)
             .flex()
             .flex_col()
@@ -576,6 +643,19 @@ impl Desktop {
                 toolbar()
                     .justify_between()
                     .child(section_title("Viewport"))
+                    .child(control("computer-fullscreen", if split { "Exit fullscreen" } else { "Fullscreen" }, split, cx)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            if v.computer.fullscreen.is_some() {
+                                v.exit_computer_fullscreen(w);
+                            } else {
+                                let owned = !w.is_fullscreen();
+                                if owned {
+                                    w.toggle_fullscreen();
+                                }
+                                v.computer.fullscreen = Some((fullscreen_id.clone(), owned));
+                            }
+                            cx.notify();
+                        })))
                     .child(
                         icon_button("refresh-preview", Glyph::RefreshCw, "Refresh preview")
                             .disabled(pending)
@@ -605,41 +685,66 @@ impl Desktop {
             let image_height = viewport_size["height"].as_f64().unwrap_or(0.) as f32;
             let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
             let prepaint_bounds = bounds.clone();
-            let id = id.to_owned();
+            let left_id = id.to_owned();
+            let right_id = id.to_owned();
+            let scroll_id = id.to_owned();
+            let coords = move |position: Point<Pixels>| {
+                let bounds = bounds.get()?;
+                let point = position - bounds.origin;
+                browser::map_viewport_click(point.x.as_f32(), point.y.as_f32(),
+                    bounds.size.width.as_f32(), bounds.size.height.as_f32(), image_width, image_height)
+            };
+            let right_coords = coords.clone();
+            let scroll_coords = coords.clone();
             viewport = viewport.child(
                 div()
+                    .when(split, |d| d.relative().flex_1().min_h_0())
                     .overflow_hidden()
                     .rounded(px(radius::GROUP))
                     .on_children_prepainted(move |children, _, _| {
                         prepaint_bounds.set(children.first().copied())
                     })
-                    .child(image_preview(image.clone()))
+                    .child(image_preview(image.clone()).when(split, |img| {
+                        img.absolute().inset_0().h_full()
+                    }))
                     .id("browser-preview")
-                    .when(!pending && image_width > 0. && image_height > 0., |d| {
+                    .when(!pending && !self.busy && image_width > 0. && image_height > 0., |d| {
                         d.cursor_pointer().on_click(cx.listener(
                             move |v, event: &ClickEvent, _, cx| {
                                 if matches!(event, ClickEvent::Keyboard(_)) {
                                     return;
                                 }
-                                if let Some(bounds) = bounds.get() {
-                                    let point = event.position() - bounds.origin;
-                                    if let Some((x, y)) = browser::map_viewport_click(
-                                        point.x.as_f32(),
-                                        point.y.as_f32(),
-                                        bounds.size.width.as_f32(),
-                                        bounds.size.height.as_f32(),
-                                        image_width,
-                                        image_height,
-                                    ) {
+                                if let Some((x, y)) = coords(event.position()) {
                                         v.start(Job::Work(A::Submit(
-                                            id.clone(),
+                                            left_id.clone(),
                                             json!({"type":"left_click","x":x,"y":y}),
                                         )));
                                         cx.notify();
-                                    }
                                 }
                             },
                         ))
+                        .on_mouse_up(MouseButton::Right, cx.listener(move |v, event: &MouseUpEvent, w, cx| {
+                            if let Some((x, y)) = right_coords(event.position) {
+                                w.prevent_default();
+                                cx.stop_propagation();
+                                v.start(Job::Work(A::Submit(right_id.clone(), json!({"type":"right_click","x":x,"y":y}))));
+                                cx.notify();
+                            }
+                        }))
+                        .on_scroll(cx.listener(move |v, event: &ScrollEvent, _, cx| {
+                            if let Some((x, y)) = scroll_coords(event.position) {
+                                cx.stop_propagation();
+                                let now = Instant::now();
+                                if v.computer.last_scroll.as_ref().is_some_and(|(id, last)| id == &scroll_id && now.duration_since(*last) < Duration::from_millis(150)) {
+                                    return;
+                                }
+                                v.computer.last_scroll = Some((scroll_id.clone(), now));
+                                let delta = event.delta.pixel_delta(px(40.));
+                                v.start(Job::Work(A::Submit(scroll_id.clone(), json!({"type":"scroll","x":x,"y":y,
+                                    "delta_x":-delta.x.as_f32(),"delta_y":-delta.y.as_f32()}))));
+                                cx.notify();
+                            }
+                        }))
                     }),
             );
         } else {
@@ -647,7 +752,8 @@ impl Desktop {
                 column()
                     .items_center()
                     .justify_center()
-                    .h(px(155.))
+                    .when(!split, |d| d.h(px(155.)))
+                    .when(split, |d| d.flex_1().min_h_0().overflow_hidden())
                     .gap(px(space::SM))
                     .rounded(px(radius::GROUP))
                     .bg(cx.theme().muted)

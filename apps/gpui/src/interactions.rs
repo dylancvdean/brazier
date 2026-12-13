@@ -6,7 +6,7 @@ use gpui_kit::{
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-async fn in_workspace(
+pub(crate) async fn in_workspace(
     cx: &mut TestAppContext,
     test: impl FnOnce(&Entity<Desktop>, &mut UnboundedReceiver<Job>, &mut Window, &mut App),
 ) -> UnboundedReceiver<Job> {
@@ -331,6 +331,59 @@ async fn downloads_stay_over_the_workspace(cx: &mut TestAppContext) {
         w.press("escape", cx);
         assert_eq!(view.read(cx).draft.read(cx).value().as_ref(), "keep");
         assert!(w.is_action_available(&Entry::CheckUpdates, cx));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn computer_picker_uses_only_vision_models_without_changing_chat(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        if cfg!(windows) {
+            return;
+        }
+        view.update(cx, |v, cx| {
+            v.page = Page::Computer;
+            v.model = "chat-model".into();
+            v.models = vec![
+                json!({"id":"chat-model"}),
+                json!({"id":"vision","capabilities":{"input_modalities":["image"]}}),
+                json!({"id":"specialist","capabilities":{"computer_use":true}}),
+                json!({"id":"generator","operations":["image"],"capabilities":{"input_modalities":["image"]}})
+            ];
+            cx.notify();
+        });
+        assert_eq!(view.read(cx).computer_model(), "specialist");
+        w.click("picker", cx);
+        assert!(w.try_find(("entry", 2usize)).is_none());
+        w.click(("entry", 1usize), cx);
+        assert_eq!(view.read(cx).computer_model(), "vision");
+        assert_eq!(view.read(cx).model, "chat-model");
+        view.update(cx, |v, cx| {
+            v.fields.browser.update(cx, |s, cx| s.set_value("Look at the page", w, cx));
+            cx.notify();
+        });
+        w.click("Start session", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::StartBrowser(goal, model, _)))
+                if goal == "Look at the page" && model == "vision"
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_sampling_presets_set_and_clear_both_overrides(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        w.click("settings", cx);
+        w.click("preset-coding", cx);
+        let body = view.read(cx).chat_turn_options().body("model", &[], "", "");
+        assert_eq!(body["temperature"], json!(0.15f32));
+        assert_eq!(body["top_p"], json!(0.9f32));
+        w.click("preset-default", cx);
+        let body = view.read(cx).chat_turn_options().body("model", &[], "", "");
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("top_p").is_none());
     })
     .await;
 }
@@ -877,6 +930,153 @@ async fn generation_history_only_replaces_the_draft_on_reuse(cx: &mut TestAppCon
             Ok(Job::Work(Command::Generate(kind, _, body, _)))
                 if kind == "video" && body["fps"] == 24 && body["guidance"] == 2.5 && body["seed"] == 42
         ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_model_picker_targets_the_idle_session_without_changing_chat(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({"session":{"model":"agent-old"},"runs":[{"status":"running"}]});
+            v.model = "chat-model".into();
+            v.models = vec![json!({"id":"agent-new"}), json!({"id":"agent-old"})];
+            cx.notify();
+        });
+        w.click("picker", cx);
+        assert!(view.read(cx).picker.is_none());
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.panel["runs"] = json!([]);
+            cx.notify();
+        });
+        w.click("picker", cx);
+        assert_eq!(view.read(cx).selected_index, 1);
+        w.click(("entry", 0usize), cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::SetAgentModel(session, model)))
+                if session == "session" && model == "agent-new"
+        ));
+        assert_eq!(view.read(cx).model, "chat-model");
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_starter_fills_the_draft_and_interrupt_waits_for_the_saved_thread(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.model = "model".into();
+            cx.notify();
+        });
+        w.click(("chat-starter", 0usize), cx);
+        assert_eq!(
+            view.read(cx).draft.read(cx).value().as_ref(),
+            "Explain a concept"
+        );
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.chat = "chat".into();
+            v.streaming = true;
+            v.streaming_chat = v.chat.clone();
+            v.streaming_revision = v.chat_revision;
+            v.receive(Event::Ready, w, cx);
+        });
+        w.click("interrupt-chat", cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Stop)));
+        view.update(cx, |v, cx| {
+            v.receive(Event::Watching("chat".into(), true), w, cx);
+            v.receive(Event::StreamFinished("chat".into(), Ok(())), w, cx);
+        });
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Snapshot(
+                    "chat".into(),
+                    vec![json!({"id":"user","role":"user","content":"initial"})],
+                    false,
+                ),
+                w,
+                cx,
+            );
+        });
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Send { prompt, history, .. })
+            if prompt == "Explain a concept" && history[0]["id"] == "user")
+        );
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_slash_command_does_not_interrupt_a_stream(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.model = "model".into();
+            v.chat = "chat".into();
+            v.streaming_chat = v.chat.clone();
+            v.streaming_revision = v.chat_revision;
+            v.receive(Event::Ready, w, cx);
+            v.draft.read(cx).focus_handle(cx).focus(w, cx);
+        });
+        w.input("/model", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("interrupt-chat").is_none());
+        w.press("enter", cx);
+        assert!(view.read(cx).picker == Some(Picker::Models));
+        assert!(view.read(cx).streaming);
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn leaving_the_computer_split_does_not_reenter_native_fullscreen(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, _| {
+            w.toggle_fullscreen();
+            assert!(w.is_fullscreen());
+            v.computer.fullscreen = Some(("browser".into(), true));
+            w.toggle_fullscreen();
+            assert!(!w.is_fullscreen());
+            v.exit_computer_fullscreen(w);
+            assert!(!w.is_fullscreen());
+            assert!(v.computer.fullscreen.is_none());
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_model_settings_open_the_session_model_profile(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({"session":{"model":"agent-model"},"runs":[{"status":"running"}]});
+            v.model = "chat-model".into();
+            cx.notify();
+        });
+        w.click("agent-model-settings", cx);
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.panel["runs"] = json!([]);
+            cx.notify();
+        });
+        w.click("agent-model-settings", cx);
+        assert!(requests.try_recv().is_err());
+        assert!(view.read(cx).picker == Some(Picker::Inference));
+        assert_eq!(
+            view.read(cx).inference.as_ref().unwrap().model,
+            "agent-model"
+        );
     })
     .await;
 }

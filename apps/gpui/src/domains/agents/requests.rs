@@ -142,6 +142,10 @@ pub(crate) async fn execute(
             run_agent(api, &id, prompt, events).await?;
             Page::Agent(id)
         }
+        SetAgentModel(id, model) => {
+            checked(super::editor::session_patch(&id, json!({"model":model}), api)?).await?;
+            Page::Agent(id)
+        }
         Run(id, prompt) => {
             run_agent(api, &id, prompt, events).await?;
             Page::Agent(id)

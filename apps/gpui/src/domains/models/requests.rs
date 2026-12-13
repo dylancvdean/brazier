@@ -209,6 +209,33 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     })
 }
 
+pub(crate) async fn save_profile(
+    api: &Daemon,
+    id: &str,
+    profile: &Value,
+    original: &Value,
+) -> Result<()> {
+    let current = get(api, PROFILES).await?["models"][id].take();
+    ensure!(
+        current == *original
+            || (current.is_null()
+                && original
+                    .as_object()
+                    .is_some_and(|p| p.len() == 1 && p.contains_key("kind"))),
+        "Settings changed on the host. Refresh before saving."
+    );
+    if profile.is_null() {
+        post(api, &format!("{PROFILES}/reset"), json!({"model_id":id})).await?;
+    } else {
+        checked(
+            api.request(Method::PUT, PROFILES)
+                .json(&json!({"model_id":id,"profile":profile})),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn execute(
     api: &Daemon,
     action: Action,
@@ -325,26 +352,8 @@ pub(crate) async fn execute(
             }
         },
         Profile(id, profile, original) => {
-            let current = get(api, PROFILES).await?["models"][&id].take();
-            ensure!(
-                current == original
-                    || (current.is_null()
-                        && original
-                            .as_object()
-                            .is_some_and(|p| p.len() == 1 && p.contains_key("kind"))),
-                "Settings changed on the host. Refresh before saving."
-            );
-            if profile.is_null() {
-                post(api, &format!("{PROFILES}/reset"), json!({"model_id":id})).await?;
-                *notice = "Profile reset".into();
-            } else {
-                checked(
-                    api.request(Method::PUT, PROFILES)
-                        .json(&json!({"model_id":id,"profile":profile})),
-                )
-                .await?;
-                *notice = "Model settings saved".into();
-            }
+            save_profile(api, &id, &profile, &original).await?;
+            *notice = if profile.is_null() { "Profile reset" } else { "Model settings saved" }.into();
             Page::Profile(id)
         }
         Build(plan) => {

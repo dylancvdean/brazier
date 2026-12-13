@@ -7,6 +7,7 @@ mod daemon;
 mod domains;
 mod ember;
 mod hosts;
+mod inference;
 #[cfg(all(test, not(sparkle)))]
 mod interactions;
 mod manage_extras;
@@ -108,6 +109,7 @@ struct Desktop {
     naming: std::collections::HashMap<String, tokio::task::AbortHandle>,
     settings: settings::Form,
     editor: configure::Editor,
+    inference: Option<inference::State>,
     build: configure::Build,
     fields: Fields,
     computer: domains::computer::Controls,
@@ -144,6 +146,8 @@ struct Desktop {
     polling: bool,
     busy: bool,
     streaming: bool,
+    interrupt_draft: Option<String>,
+    stream_ready: bool,
     streaming_chat: String,
     streaming_revision: u64,
     status: String,
@@ -351,6 +355,7 @@ impl Desktop {
             naming: Default::default(),
             settings: Default::default(),
             editor: Default::default(),
+            inference: None,
             build: configure::Build::new(window, cx),
             fields: Fields::new(window, cx),
             computer: domains::computer::Controls::new(window, cx),
@@ -360,6 +365,8 @@ impl Desktop {
             polling: false,
             busy: false,
             streaming: false,
+            interrupt_draft: None,
+            stream_ready: false,
             streaming_chat: String::new(),
             streaming_revision: 0,
             status: String::new(),
@@ -400,7 +407,7 @@ impl Desktop {
             let mut file = tempfile::NamedTempFile::new_in(dir)?;
             serde_json::to_writer(
                 &mut file,
-                &serde_json::json!({"model":self.model,"tools":self.options.tools}),
+                &serde_json::json!({"model":self.model,"tools":self.options.tools,"computer_model":self.computer.model}),
             )?;
             file.persist(&path)?;
             Ok(())
@@ -410,6 +417,7 @@ impl Desktop {
         }
     }
     fn reset_chat(&mut self, private: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.interrupt_draft = None;
         self.voice.clear_agent_tool_draft();
         if self.chat_computer_active || self.interrupted_chat_computer(&self.chat) {
             self.close_chat_computer();
@@ -493,6 +501,7 @@ impl Desktop {
             self.reply.clear();
             self.status = "Sending…".into();
             self.streaming = self.jobs.send(job).is_ok();
+            self.stream_ready = false;
             if self.streaming {
                 self.streaming_chat = chat_id;
                 self.streaming_revision = self.chat_revision;
@@ -722,6 +731,7 @@ impl Desktop {
             Event::Watching(id, active) => {
                 if id == self.chat && !self.options.private {
                     self.watching = active;
+                    self.send_interrupted_draft(window, cx);
                 }
             }
             Event::BrowserResolved(id) => {
@@ -753,6 +763,7 @@ impl Desktop {
                         self.status.clear();
                     }
                     self.watching = active;
+                    self.send_interrupted_draft(window, cx);
                 }
             }
             Event::Matches(q, items) => self.matches = Some((q, items)),
@@ -885,6 +896,7 @@ impl Desktop {
                 };
                 self.settings = Default::default();
                 self.editor = Default::default();
+                self.inference = None;
                 self.build = configure::Build::new(window, cx);
                 self.fields = Fields::new(window, cx);
                 self.generation = domains::generate::State::new(window, cx);
@@ -1085,6 +1097,7 @@ impl Desktop {
                         .and_then(|f| serde_json::from_reader(f).ok())
                         .unwrap_or_default();
                     self.model = text(&prefs["model"]);
+                    self.computer.model = text(&prefs["computer_model"]);
                     self.options.tools =
                         serde_json::from_value(prefs["tools"].clone()).unwrap_or_default();
                 }
@@ -1206,6 +1219,7 @@ impl Desktop {
             }
             Event::Ready => {
                 self.streaming = true;
+                self.stream_ready = true;
                 if self.streaming_revision == self.chat_revision {
                     self.status = "Generating…".into();
                 }
@@ -1213,6 +1227,7 @@ impl Desktop {
             Event::StreamFinished(chat_id, result) => {
                 if result.is_err() {
                     self.chat_computer_proposal = None;
+                    self.interrupt_draft = None;
                 }
                 if let Some(expected) = self.new_title.take()
                     && result.is_ok()
@@ -1241,6 +1256,7 @@ impl Desktop {
                     self.naming.insert(self.chat.clone(), task);
                 }
                 self.streaming = false;
+                self.stream_ready = false;
                 self.streaming_chat.clear();
                 self.reply.clear();
                 self.reasoning.clear();
@@ -1251,6 +1267,7 @@ impl Desktop {
                 if chat_id != self.chat {
                     self.resume_chat_computer();
                 }
+                self.send_interrupted_draft(window, cx);
             }
             Event::Finished(result) => {
                 self.loading_page = None;
@@ -1342,6 +1359,7 @@ impl Desktop {
     }
 
     fn stop_response(&mut self) {
+        self.interrupt_draft = None;
         if self.streaming {
             let _ = self.jobs.send(Job::Stop);
             if self.chat_computer_active {
@@ -1353,6 +1371,42 @@ impl Desktop {
             self.status = "Stopping…".into();
         } else if self.watching && self.page == Page::Chat {
             self.start(Job::Cancel(self.chat.clone()));
+        }
+    }
+
+    fn can_interrupt_chat(&self, cx: &App) -> bool {
+        if !self.streaming_here()
+            || self.busy
+            || self.interrupt_draft.is_some()
+            || self.after_discard.is_some()
+            || self.model.is_empty()
+            || !self.stream_ready
+        {
+            return false;
+        }
+        let value = self.draft.read(cx).value();
+        let prompt = value.trim();
+        (!prompt.is_empty() || self.options.has_attachments())
+            && !chat_extras::SLASH_COMMANDS
+                .iter()
+                .any(|command| prompt.eq_ignore_ascii_case(command.name))
+    }
+
+    fn interrupt_and_send(&mut self, cx: &mut Context<Self>) {
+        if self.can_interrupt_chat(cx) && self.jobs.send(Job::Stop).is_ok() {
+            self.interrupt_draft = Some(self.draft.read(cx).value().trim().to_owned());
+            self.status = "Interrupting…".into();
+            cx.notify();
+        }
+    }
+
+    fn send_interrupted_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.streaming
+            && !self.watching
+            && let Some(draft) = self.interrupt_draft.take()
+            && self.draft.read(cx).value().trim() == draft
+        {
+            self.send(window, cx);
         }
     }
 
@@ -1398,6 +1452,11 @@ fn heading(label: impl Into<SharedString>) -> Div {
 }
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((id, _)) = &self.computer.fullscreen
+            && self.page != Page::Steps(id.clone())
+        {
+            self.exit_computer_fullscreen(window);
+        }
         if self.page != Page::Generate
             || self
                 .loading_page

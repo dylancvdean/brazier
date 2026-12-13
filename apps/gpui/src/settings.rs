@@ -3,7 +3,7 @@
 pub mod appearance;
 mod automations;
 mod integrations;
-mod schema;
+pub(crate) mod schema;
 mod server;
 use super::*;
 use anyhow::{Result, ensure};
@@ -49,8 +49,8 @@ impl Section {
 #[derive(Default)]
 pub struct Form {
     original: Value,
-    draft: Value,
-    inputs: HashMap<&'static str, Entity<InputState>>,
+    pub(crate) draft: Value,
+    pub(crate) inputs: HashMap<&'static str, Entity<InputState>>,
     areas: HashMap<&'static str, Entity<TextareaState>>,
     editing: Option<Value>,
     expanded: Option<&'static str>,
@@ -86,7 +86,12 @@ impl Form {
         Self::new(schema::fields(section), source, w, cx)
     }
 
-    fn new(fields: &[Field], source: &Value, w: &mut Window, cx: &mut Context<Desktop>) -> Self {
+    pub(crate) fn new(
+        fields: &[Field],
+        source: &Value,
+        w: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> Self {
         let mut form = Self {
             original: source.clone(),
             draft: source.clone(),
@@ -163,7 +168,7 @@ impl Form {
             || (self.has_editor(section) && !matches!(self.command(section, cx), Ok(None)))
     }
 
-    fn patch(&self, fields: &[Field], cx: &App) -> Result<Value> {
+    pub(crate) fn patch(&self, fields: &[Field], cx: &App) -> Result<Value> {
         let mut changes = json!({});
         for &field in fields {
             let key = match field {
