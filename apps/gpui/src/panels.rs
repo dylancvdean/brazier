@@ -289,6 +289,12 @@ impl Desktop {
                 | Page::Computer
                 | Page::Voice
                 | Page::Agent(_)
+                | Page::Runtimes
+                | Page::Knowledge
+                | Page::Archives(_)
+                | Page::Discover
+                | Page::Files(_)
+                | Page::Profile(_)
                 | Page::Customization
                 | Page::Host
                 | Page::Devices
@@ -304,6 +310,8 @@ impl Desktop {
                         | settings::Section::Voice
                         | settings::Section::Web
                         | settings::Section::Server
+                        | settings::Section::Mcp
+                        | settings::Section::Remote
                 )
         ) {
             column().gap_4().flex_shrink_0()

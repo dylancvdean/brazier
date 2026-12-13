@@ -109,6 +109,7 @@ impl Default for AgentSettings {
 pub enum Action {
     Visit(Page),
     Configure(preferences::Change),
+    ModelManage(crate::domains::models::requests::Edit),
     SetModes(Value),
     SupportBundle(Option<std::path::PathBuf>),
     Recommended(&'static str, Value),

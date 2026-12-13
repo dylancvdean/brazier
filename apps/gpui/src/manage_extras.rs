@@ -28,6 +28,18 @@ pub const DISCOVER_ENGINES: &[(&str, &str)] = &[
 ];
 
 pub struct ManageState {
+    pub library_path: Entity<InputState>,
+    pub remove_projector: Option<(String, String)>,
+    pub projector_search: Option<crate::domains::models::library::ProjectorSearch>,
+    pub vllm_editor: Option<crate::domains::models::vllm::Editor>,
+    pub archive_filter: Entity<InputState>,
+    pub archive_languages: bool,
+    pub archive_remove: Option<(&'static str, String)>,
+    pub registry_url: Entity<InputState>,
+    pub registry_hosts: Entity<InputState>,
+    pub hub_public: bool,
+    pub hub_popular: bool,
+    pub hub_selected: std::collections::BTreeSet<String>,
     pub model_filter: Entity<InputState>,
     pub model_sort: ModelSort,
     pub deleting_model: Option<String>,
@@ -36,9 +48,8 @@ pub struct ManageState {
     pub discover_engine: &'static str,
     pub hf_token_input: Entity<InputState>,
     pub hf_token_source: String,
-    pub pirate_query: Entity<InputState>,
-    pub pirate_catalogue: Vec<Value>,
-    pub pirate_torrents: Vec<Value>,
+    pub pirate: crate::domains::models::pirate::Form,
+    pub integration_status: std::collections::HashMap<(String, bool, String), (Value, Value)>,
     pub extension_recipes: Vec<Value>,
     pub runtime_updates: Option<String>,
     pub loading: bool,
@@ -47,16 +58,38 @@ pub struct ManageState {
 
 impl ManageState {
     pub fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
+        let library_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Folder path on this host"));
+        cx.subscribe(&library_path, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
+        let archive_filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter by title, category or language…")
+        });
+        cx.subscribe(&archive_filter, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
+        let registry_url =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://example.org/index.json"));
+        let registry_hosts =
+            cx.new(|cx| InputState::new(window, cx).placeholder("downloads.example.org"));
         let model_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter models…"));
         cx.subscribe(&model_filter, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
         let hf_token_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("hf_…").masked(true));
-        let pirate_query =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search Pirate Face P2P index…"));
-        cx.subscribe(&pirate_query, |_, _, _: &InputEvent, cx| cx.notify())
-            .detach();
+        let pirate = crate::domains::models::pirate::Form::new(window, cx);
         Self {
+            library_path,
+            remove_projector: None,
+            projector_search: None,
+            vllm_editor: None,
+            archive_filter,
+            archive_languages: false,
+            archive_remove: None,
+            registry_url,
+            registry_hosts,
+            hub_public: false,
+            hub_popular: false,
+            hub_selected: Default::default(),
             model_filter,
             model_sort: ModelSort::Name,
             deleting_model: None,
@@ -65,13 +98,39 @@ impl ManageState {
             discover_engine: "llama.cpp",
             hf_token_input,
             hf_token_source: "none".into(),
-            pirate_query,
-            pirate_catalogue: Vec::new(),
-            pirate_torrents: Vec::new(),
+            pirate,
+            integration_status: Default::default(),
             extension_recipes: Vec::new(),
             runtime_updates: None,
             loading: false,
             error: None,
+        }
+    }
+
+    pub fn open_archive(
+        &mut self,
+        changed_page: bool,
+        data: &Value,
+        w: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        self.archive_remove = None;
+        if changed_page {
+            self.archive_filter
+                .update(cx, |input, cx| input.set_value("", w, cx));
+            self.archive_languages = false;
+        }
+        if let Some(registry) = data.get("registry_settings") {
+            self.registry_url.update(cx, |input, cx| {
+                input.set_value(text(&registry["url"]), w, cx)
+            });
+            let hosts = panels::entries(&registry["download_hosts"])
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.registry_hosts
+                .update(cx, |input, cx| input.set_value(hosts, w, cx));
         }
     }
 }
@@ -209,108 +268,6 @@ impl Desktop {
                     cx.notify();
                 });
             }
-        })
-        .detach();
-    }
-
-    pub fn load_pirateface(&mut self, update_index: bool, cx: &mut Context<Self>) {
-        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
-            return;
-        };
-        self.manage.loading = true;
-        self.manage.error = None;
-        let handle = self.runtime.spawn(async move {
-            if update_index {
-                let _ = checked(
-                    client
-                        .request(Method::POST, "/api/v1/models/pirateface/catalogue")
-                        .json(&json!({})),
-                )
-                .await?;
-            }
-            let cat = checked(client.request(Method::GET, "/api/v1/models/pirateface/catalogue"))
-                .await
-                .ok();
-            let catalogue = match cat {
-                Some(r) => r
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| {
-                        v["models"]
-                            .as_array()
-                            .or_else(|| v["data"].as_array())
-                            .cloned()
-                    })
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            };
-            let tor = checked(client.request(Method::GET, "/api/v1/models/pirateface/torrents"))
-                .await
-                .ok();
-            let torrents = match tor {
-                Some(r) => r
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| {
-                        v["torrents"]
-                            .as_array()
-                            .or_else(|| v["data"].as_array())
-                            .cloned()
-                    })
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            };
-            anyhow::Ok((catalogue, torrents))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update(cx, |v, cx| {
-                v.manage.loading = false;
-                match result {
-                    Ok((cat, tor)) => {
-                        v.manage.pirate_catalogue = cat;
-                        v.manage.pirate_torrents = tor;
-                    }
-                    Err(e) => v.manage.error = Some(format!("{e:#}")),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn pirateface_torrent_action(
-        &mut self,
-        hash: String,
-        action: &'static str,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
-            return;
-        };
-        let handle = self.runtime.spawn(async move {
-            checked(
-                client
-                    .request(
-                        Method::POST,
-                        &format!("/api/v1/models/pirateface/torrents/{hash}"),
-                    )
-                    .json(&json!({ "action": action })),
-            )
-            .await?;
-            anyhow::Ok(())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update(cx, |v, cx| {
-                match result {
-                    Ok(()) => v.load_pirateface(false, cx),
-                    Err(e) => v.manage.error = Some(format!("{e:#}")),
-                }
-                cx.notify();
-            });
         })
         .detach();
     }
@@ -636,108 +593,6 @@ impl Desktop {
                 );
         }
         card_div
-    }
-
-    pub fn pirateface_panel(&self, cx: &Context<Self>) -> Div {
-        let m = &self.manage;
-        let query = m.pirate_query.read(cx).value().to_lowercase();
-        let mut col = column().gap_3().child(
-            row()
-                .gap_2()
-                .child(div().flex_1().child(Input::new(&m.pirate_query)))
-                .child(
-                    control("pf-refresh", "Refresh", false, cx)
-                        .disabled(m.loading)
-                        .on_click(cx.listener(|v, _, _, cx| v.load_pirateface(false, cx))),
-                )
-                .child(
-                    control("pf-update", "Update Index", true, cx)
-                        .disabled(m.loading)
-                        .on_click(cx.listener(|v, _, _, cx| v.load_pirateface(true, cx))),
-                ),
-        );
-        if let Some(err) = &m.error {
-            col = col.child(notice(err, cx));
-        }
-        if !m.pirate_torrents.is_empty() {
-            let mut tor_card = section_card(cx).child(heading("Active Torrents"));
-            for (i, t) in m.pirate_torrents.iter().enumerate() {
-                let hash = text(&t["info_hash"]);
-                let name = text(&t["name"]);
-                let status = text(&t["status"]);
-                let pct = t["progress"].as_f64().unwrap_or(0.0) * 100.0;
-                let h_pause = hash.clone();
-                let h_resume = hash.clone();
-                let h_remove = hash.clone();
-                tor_card = tor_card.child(
-                    row()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            column()
-                                .flex_1()
-                                .min_w_0()
-                                .child(name)
-                                .child(caption(format!("{status} · {pct:.1}%"), cx)),
-                        )
-                        .child(
-                            row()
-                                .gap_1()
-                                .child(control(("pf-pause", i), "Pause", false, cx).on_click(
-                                    cx.listener(move |v, _, _, cx| {
-                                        v.pirateface_torrent_action(h_pause.clone(), "pause", cx);
-                                    }),
-                                ))
-                                .child(control(("pf-resume", i), "Resume", false, cx).on_click(
-                                    cx.listener(move |v, _, _, cx| {
-                                        v.pirateface_torrent_action(h_resume.clone(), "resume", cx);
-                                    }),
-                                ))
-                                .child(control(("pf-rm", i), "Remove", false, cx).on_click(
-                                    cx.listener(move |v, _, _, cx| {
-                                        v.pirateface_torrent_action(h_remove.clone(), "remove", cx);
-                                    }),
-                                )),
-                        ),
-                );
-            }
-            col = col.child(tor_card);
-        }
-        let filtered: Vec<&Value> = m
-            .pirate_catalogue
-            .iter()
-            .filter(|item| {
-                query.is_empty()
-                    || text(&item["name"]).to_lowercase().contains(&query)
-                    || text(&item["repo_id"]).to_lowercase().contains(&query)
-            })
-            .take(30)
-            .collect();
-        let mut cat_card =
-            section_card(cx).child(heading(format!("Catalogue ({} shown)", filtered.len())));
-        if filtered.is_empty() {
-            cat_card = cat_card.child(caption(
-                "No Pirate Face index loaded yet. Click Update Index to fetch the P2P catalogue.",
-                cx,
-            ));
-        }
-        for item in filtered {
-            let name = text(&item["name"]);
-            let repo = text(&item["repo_id"]);
-            let size_gb = item["size_bytes"].as_u64().unwrap_or(0) as f64 / 1e9;
-            cat_card = cat_card.child(
-                column()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(if name.is_empty() { repo } else { name })
-                    .child(caption(format!("{size_gb:.1} GB"), cx)),
-            );
-        }
-        col.child(cat_card)
     }
 
     pub fn extension_engines_card(&self, cx: &Context<Self>) -> Div {
