@@ -21,6 +21,7 @@ qrcode = { version = "0.14", default-features = false }
 rqrr = { version = "0.10.1", default-features = false }
 png.workspace = true
 base64 = "0.22"
+chrono = "0.4"
 mime_guess = "2"
 ratex-layout = "0.1.16"
 ratex-parser = "0.1.16"

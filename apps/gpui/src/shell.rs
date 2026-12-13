@@ -664,7 +664,13 @@ impl Desktop {
             }};
         }
         match &self.page {
-            Page::Chat if ready!(self.draft) => self.send(window, cx),
+            Page::Chat if ready!(self.draft) => {
+                if self.can_interrupt_chat(cx) {
+                    self.interrupt_and_send(cx);
+                } else {
+                    self.send(window, cx);
+                }
+            }
             Page::Zots if self.zots.tab == zots::ZotTab::Chat && ready!(self.zots.draft) => {
                 self.zot_send_message(window, cx)
             }
@@ -729,12 +735,21 @@ impl Desktop {
         } else if key.key == "enter"
             && !key.modifiers.shift
             && !key.modifiers.alt
+            && (key.modifiers.control || key.modifiers.platform)
+            && self.can_interrupt_chat(cx)
+        {
+            self.interrupt_and_send(cx);
+        } else if key.key == "enter"
+            && !key.modifiers.shift
+            && !key.modifiers.alt
             && self.after_discard.is_none()
             && self.submit_focused(window, cx)
         {
             // Consume before the editor inserts a newline or emits another submit.
         } else if key.key == "escape" && self.after_discard.is_some() {
             self.after_discard = None;
+        } else if key.key == "escape" && self.computer.fullscreen.is_some() {
+            self.exit_computer_fullscreen(window);
         } else if !key.modifiers.alt
             && (if cfg!(target_os = "macos") {
                 key.modifiers.platform

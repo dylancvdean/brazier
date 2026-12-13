@@ -967,6 +967,55 @@ async fn agent_model_picker_targets_the_idle_session_without_changing_chat(
 }
 
 #[gpui_kit::test]
+async fn chat_starter_fills_the_draft_and_interrupt_waits_for_the_saved_thread(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.model = "model".into();
+            cx.notify();
+        });
+        w.click(("chat-starter", 0usize), cx);
+        assert_eq!(
+            view.read(cx).draft.read(cx).value().as_ref(),
+            "Explain a concept"
+        );
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.chat = "chat".into();
+            v.streaming = true;
+            v.streaming_chat = v.chat.clone();
+            v.streaming_revision = v.chat_revision;
+            v.receive(Event::Ready, w, cx);
+        });
+        w.click("interrupt-chat", cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Stop)));
+        view.update(cx, |v, cx| {
+            v.receive(Event::Watching("chat".into(), true), w, cx);
+            v.receive(Event::StreamFinished("chat".into(), Ok(())), w, cx);
+        });
+        assert!(requests.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Snapshot(
+                    "chat".into(),
+                    vec![json!({"id":"user","role":"user","content":"initial"})],
+                    false,
+                ),
+                w,
+                cx,
+            );
+        });
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Send { prompt, history, .. })
+            if prompt == "Explain a concept" && history[0]["id"] == "user")
+        );
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn agent_model_settings_open_the_session_model_profile(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
