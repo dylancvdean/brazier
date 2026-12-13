@@ -1341,6 +1341,9 @@ impl Render for Desktop {
         {
             self.video_player = None;
         }
+        if let Some(player) = self.chat_fullscreen_video(cx) {
+            return div().size_full().bg(cx.theme().background).child(player);
+        }
         if let Some((_, player)) = &self.video_player
             && player.read(cx).is_fullscreen()
         {

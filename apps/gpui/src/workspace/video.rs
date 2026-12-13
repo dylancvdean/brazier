@@ -38,12 +38,14 @@ const WIDTH: u32 = 960;
 const HEIGHT: u32 = 540;
 const FPS: f64 = 24.;
 
-/// A local MP4 or WebM. A downloaded source retains its temporary file for playback.
+/// A local video or downloaded media. Downloaded sources retain their temporary file.
 #[derive(Clone)]
 pub(crate) struct VideoSource {
     path: Arc<Path>,
     temporary: Option<Arc<tempfile::TempPath>>,
     demuxer: &'static str,
+    audio_only: bool,
+    allow_external: bool,
 }
 
 impl VideoSource {
@@ -57,13 +59,31 @@ impl VideoSource {
             path: path.into(),
             temporary: None,
             demuxer,
+            audio_only: false,
+            allow_external: true,
         })
     }
 
     pub(crate) fn downloaded(file: tempfile::TempPath) -> Result<Self> {
-        let mut source = Self::local(file.to_path_buf())?;
-        source.temporary = Some(Arc::new(file));
-        Ok(source)
+        let source = Self::local(file.to_path_buf())?;
+        Ok(Self {
+            temporary: Some(Arc::new(file)),
+            ..source
+        })
+    }
+
+    pub(crate) fn attachment(
+        file: tempfile::TempPath,
+        demuxer: &'static str,
+        audio_only: bool,
+    ) -> Self {
+        Self {
+            path: file.to_path_buf().into(),
+            temporary: Some(Arc::new(file)),
+            demuxer,
+            audio_only,
+            allow_external: false,
+        }
     }
 
     fn path(&self) -> &Path {
@@ -130,11 +150,16 @@ async fn probe(source: &VideoSource) -> Result<(f64, bool)> {
         .filter(|n| n.is_finite() && *n > 0.)
         .context("Video duration is unavailable")?;
     let streams = info["streams"].as_array().context("Video has no streams")?;
-    ensure!(
-        streams.iter().any(|s| s["codec_type"] == "video"),
-        "No video track"
-    );
-    Ok((duration, streams.iter().any(|s| s["codec_type"] == "audio")))
+    let has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
+    if source.audio_only {
+        ensure!(has_audio, "No audio track");
+    } else {
+        ensure!(
+            streams.iter().any(|s| s["codec_type"] == "video"),
+            "No video track"
+        );
+    }
+    Ok((duration, has_audio))
 }
 
 fn decoder(source: &VideoSource, at: f64) -> Command {
@@ -253,6 +278,7 @@ impl Volume {
 enum Update {
     Ready(f64, bool),
     Frame(u64, f64, Vec<u8>),
+    Position(u64, f64),
     End(u64),
     Error(String),
 }
@@ -260,6 +286,7 @@ enum Update {
 struct AudioClock {
     frames: AtomicU64,
     failed: AtomicBool,
+    drained: AtomicBool,
     video_ready: AtomicBool,
     rate: u32,
 }
@@ -286,9 +313,16 @@ fn stream<T: SizedSample + FromSample<f32>>(
             let gain = f32::from_bits(gain.load(Relaxed));
             for frame in out.chunks_exact_mut(output_channels) {
                 let mut next = || {
-                    samples.next().or_else(|| {
-                        samples = pcm.try_recv().ok()?.into_iter();
-                        samples.next()
+                    samples.next().or_else(|| match pcm.try_recv() {
+                        Ok(chunk) => {
+                            samples = chunk.into_iter();
+                            samples.next()
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            clock.drained.store(true, Relaxed);
+                            None
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => None,
                     })
                 };
                 let left = next();
@@ -499,6 +533,12 @@ async fn segment(
     gain: Arc<AtomicU32>,
 ) -> Result<()> {
     if !has_audio || !request.playing || request.at >= duration {
+        if source.audio_only {
+            if request.at >= duration {
+                let _ = updates.send(Update::End(request.revision)).await;
+            }
+            return Ok(());
+        }
         return video(source, request, duration, updates, None).await;
     }
     let device = cpal::default_host()
@@ -510,7 +550,8 @@ async fn segment(
     let clock = Arc::new(AudioClock {
         frames: AtomicU64::new(0),
         failed: AtomicBool::new(false),
-        video_ready: AtomicBool::new(false),
+        drained: AtomicBool::new(false),
+        video_ready: AtomicBool::new(source.audio_only),
         rate,
     });
     let (tx, rx) = mpsc::channel(12);
@@ -522,11 +563,35 @@ async fn segment(
         _ => anyhow::bail!("Unsupported audio output format"),
     }?;
     speaker.play()?;
+    let playback = audio(source, request.at, rate, channels, tx);
+    if source.audio_only {
+        tokio::pin!(playback);
+        let mut decoded = false;
+        loop {
+            ensure!(!clock.failed.load(Relaxed), "Audio output stopped");
+            let position = request.at + clock.frames.load(Relaxed) as f64 / f64::from(rate);
+            if decoded && clock.drained.load(Relaxed) {
+                let _ = updates.send(Update::End(request.revision)).await;
+                return Ok(());
+            }
+            tokio::select! {
+                result = &mut playback, if !decoded => {
+                    result?;
+                    decoded = true;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    if updates.send(Update::Position(request.revision, position.min(duration))).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
     let video = video(source, request, duration, updates, Some(clock));
     tokio::pin!(video);
     tokio::select! {
         result = &mut video => result,
-        result = audio(source, request.at, rate, channels, tx) => {
+        result = playback => {
             result?;
             video.await
         }
@@ -740,11 +805,10 @@ impl VideoPlayer {
                 if let Some(old) = self.frame.replace(frame) {
                     let _ = window.drop_image(old);
                 }
-                self.position = at;
-                if !self.scrubbing {
-                    self.seek
-                        .update(cx, |slider, cx| slider.set_value(at as f32, window, cx));
-                }
+                self.update_position(at, window, cx);
+            }
+            Update::Position(revision, at) if revision == self.request.borrow().revision => {
+                self.update_position(at, window, cx);
             }
             Update::End(revision) if revision == self.request.borrow().revision => {
                 self.playing = false;
@@ -760,6 +824,14 @@ impl VideoPlayer {
             _ => return,
         }
         cx.notify();
+    }
+
+    fn update_position(&mut self, at: f64, window: &mut Window, cx: &mut Context<Self>) {
+        self.position = at;
+        if !self.scrubbing {
+            self.seek
+                .update(cx, |slider, cx| slider.set_value(at as f32, window, cx));
+        }
     }
 }
 
@@ -777,18 +849,20 @@ impl Render for VideoPlayer {
                 layout.size_full().min_h_0().p(px(space::MD))
             })
             .gap(px(space::SM))
-            .child(
-                div()
-                    .w_full()
-                    .rounded(px(radius::GROUP))
-                    .overflow_hidden()
-                    .bg(gpui_kit::black())
-                    .when(self.fullscreen, |surface| surface.flex_1().min_h_0())
-                    .when(!self.fullscreen, |surface| surface.h(px(300.)))
-                    .when_some(self.frame.clone(), |surface, frame| {
-                        surface.child(img(frame).size_full().object_fit(ObjectFit::Contain))
-                    }),
-            )
+            .when(!self.source.audio_only, |layout| {
+                layout.child(
+                    div()
+                        .w_full()
+                        .rounded(px(radius::GROUP))
+                        .overflow_hidden()
+                        .bg(gpui_kit::black())
+                        .when(self.fullscreen, |surface| surface.flex_1().min_h_0())
+                        .when(!self.fullscreen, |surface| surface.h(px(300.)))
+                        .when_some(self.frame.clone(), |surface, frame| {
+                            surface.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                        }),
+                )
+            })
             .when_some(self.error.as_ref(), |layout, error| {
                 layout.child(caption(error.clone(), cx))
             })
@@ -796,7 +870,7 @@ impl Render for VideoPlayer {
                 layout.child(caption(error.clone(), cx))
             })
             .when(self.duration == 0. && self.error.is_none(), |layout| {
-                layout.child(caption("Preparing embedded video…", cx))
+                layout.child(caption("Preparing media…", cx))
             })
             .child(
                 div()
@@ -852,45 +926,51 @@ impl Render for VideoPlayer {
                     .child(div().flex_none().w(px(90.)).child(
                         Slider::new(&self.volume_slider).disabled(!self.has_audio || !ready),
                     ))
-                    .child(
-                        control(
-                            "video-fullscreen",
-                            if self.fullscreen {
-                                "Exit fullscreen"
-                            } else {
-                                "Fullscreen"
-                            },
-                            false,
-                            cx,
-                        )
-                        .on_click(cx.listener(|player, _, window, cx| {
-                            player.fullscreen = !player.fullscreen;
-                            if player.fullscreen && !window.is_fullscreen() {
-                                player.owns_native_fullscreen = true;
-                                window.toggle_fullscreen();
-                            } else if !player.fullscreen && player.owns_native_fullscreen {
-                                player.owns_native_fullscreen = false;
-                                if window.is_fullscreen() {
-                                    window.toggle_fullscreen();
-                                }
-                            }
-                            cx.emit(FullscreenChanged);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        control("video-external", "Open externally", false, cx).on_click(
-                            cx.listener(|player, _, _, cx| {
-                                let at = if player.position >= player.duration {
-                                    0.
+                    .when(!self.source.audio_only, |controls| {
+                        controls.child(
+                            control(
+                                "video-fullscreen",
+                                if self.fullscreen {
+                                    "Exit fullscreen"
                                 } else {
-                                    player.position
-                                };
-                                player.external_result(at, external(player.source.clone(), at));
-                                cx.notify();
-                            }),
-                        ),
-                    ),
+                                    "Fullscreen"
+                                },
+                                false,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                |player, _, window, cx| {
+                                    player.fullscreen = !player.fullscreen;
+                                    if player.fullscreen && !window.is_fullscreen() {
+                                        player.owns_native_fullscreen = true;
+                                        window.toggle_fullscreen();
+                                    } else if !player.fullscreen && player.owns_native_fullscreen {
+                                        player.owns_native_fullscreen = false;
+                                        if window.is_fullscreen() {
+                                            window.toggle_fullscreen();
+                                        }
+                                    }
+                                    cx.emit(FullscreenChanged);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
+                    .when(self.source.allow_external, |controls| {
+                        controls.child(
+                            control("video-external", "Open externally", false, cx).on_click(
+                                cx.listener(|player, _, _, cx| {
+                                    let at = if player.position >= player.duration {
+                                        0.
+                                    } else {
+                                        player.position
+                                    };
+                                    player.external_result(at, external(player.source.clone(), at));
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    }),
             )
     }
 }
@@ -940,6 +1020,36 @@ mod tests {
         assert_eq!(volume.gain(), 0.);
         volume.muted = false;
         assert_eq!(volume.gain(), 0.4);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg and FFprobe"]
+    async fn chat_audio_does_not_require_a_video_track() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?.into_temp_path();
+        let source = VideoSource::attachment(file, "wav", true);
+        let status = command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=1",
+                "-f",
+                "wav",
+            ])
+            .arg(source.path())
+            .status()
+            .await?;
+        ensure!(status.success(), "Creating WAV sample");
+        let (duration, has_audio) = probe(&source).await?;
+        assert!((0.95..1.05).contains(&duration) && has_audio);
+        assert!(!source.allow_external);
+        let path = source.path().to_owned();
+        drop(source);
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[tokio::test]

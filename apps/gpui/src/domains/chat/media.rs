@@ -1,4 +1,5 @@
 use crate::*;
+use crate::workspace::video::{FullscreenChanged, VideoPlayer, VideoSource};
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{
@@ -6,7 +7,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncWriteExt as _;
 
 #[derive(Default)]
 pub(crate) struct ChatMedia {
@@ -16,12 +17,17 @@ pub(crate) struct ChatMedia {
     saves: HashMap<String, Result<(), String>>,
     saving: HashSet<String>,
     fullscreen: Option<(String, Arc<Image>, FocusHandle)>,
-    player: Option<(String, tokio::task::AbortHandle)>,
+    player: Option<(String, ChatPlayback)>,
 }
 
-impl Drop for ChatMedia {
+enum ChatPlayback {
+    Loading(tokio::task::AbortHandle),
+    Ready(Entity<VideoPlayer>),
+}
+
+impl Drop for ChatPlayback {
     fn drop(&mut self) {
-        if let Some((_, player)) = self.player.take() {
+        if let Self::Loading(player) = self {
             player.abort();
         }
     }
@@ -139,62 +145,16 @@ async fn save(api: &daemon::Daemon, hash: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-async fn play(
+async fn playback_source(
     api: &daemon::Daemon,
     hash: &str,
-    name: &str,
-    format: &str,
+    format: &'static str,
     audio: bool,
-) -> Result<()> {
+) -> Result<VideoSource> {
     let (file, path) = tempfile::NamedTempFile::new()?.into_parts();
     let mut file = tokio::fs::File::from_std(file);
     download(api, hash, &mut file).await?;
-    drop(file);
-    let ffplay = std::path::PathBuf::from("ffplay");
-    #[cfg(target_os = "macos")]
-    let ffplay = brazier_runtime::toolchain_hints::resolve_command("ffplay").unwrap_or(ffplay);
-    let mut player = tokio::process::Command::new(ffplay);
-    player
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .args([
-            "-autoexit",
-            "-loglevel",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-f",
-            format,
-        ]);
-    if audio {
-        player.arg("-nodisp");
-    } else {
-        player.args(["-window_title", name]);
-    }
-    let mut player = player
-        .arg("-i")
-        .arg(&path)
-        .spawn()
-        .context("Playback requires FFplay. You can still save the attachment.")?;
-    let mut stderr = player.stderr.take().context("Missing FFplay error output")?;
-    let read_errors = async {
-        let mut diagnostics = Vec::new();
-        (&mut stderr).take(4096).read_to_end(&mut diagnostics).await?;
-        tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
-        Ok(diagnostics)
-    };
-    let (status, diagnostics) = tokio::try_join!(player.wait(), read_errors)?;
-    playback_result(status.success(), &diagnostics)
-}
-
-fn playback_result(success: bool, diagnostics: &[u8]) -> Result<()> {
-    let details = String::from_utf8_lossy(diagnostics);
-    let details = details.trim();
-    ensure!(details.is_empty(), "FFplay reported an error: {details}");
-    ensure!(success, "Could not play this attachment.");
-    Ok(())
+    Ok(VideoSource::attachment(path, format, audio))
 }
 
 impl Desktop {
@@ -307,9 +267,9 @@ impl Desktop {
     fn toggle_chat_playback(
         &mut self,
         hash: String,
-        name: String,
         format: &'static str,
         audio: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.options.private {
@@ -318,44 +278,70 @@ impl Desktop {
         let Some(api) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
-        if let Some((playing, task)) = self.chat_media.player.take() {
-            task.abort();
-            if playing == hash {
-                cx.notify();
-                return;
-            }
+        if let Some((playing, _)) = self.chat_media.player.take()
+            && playing == hash
+        {
+            cx.notify();
+            return;
         }
         let revision = self.chat_revision;
         let request_hash = hash.clone();
         let task = self
             .runtime
-            .spawn(async move { play(&api, &request_hash, &name, format, audio).await });
-        self.chat_media.player = Some((hash.clone(), task.abort_handle()));
+            .spawn(async move { playback_source(&api, &request_hash, format, audio).await });
+        let request_id = task.id();
+        self.chat_media.player = Some((hash.clone(), ChatPlayback::Loading(task.abort_handle())));
         self.status.clear();
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let Ok(result) = task.await else {
                 return;
             };
-            let _ = view.update(cx, |view, cx| {
+            let _ = cx.update(|window, cx| view.update(cx, |view, cx| {
                 if revision != view.chat_revision
                     || view.options.private
                     || !view
                         .chat_media
                         .player
                         .as_ref()
-                        .is_some_and(|(playing, _)| *playing == hash)
+                        .is_some_and(|(_, playback)| matches!(
+                            playback,
+                            ChatPlayback::Loading(handle) if handle.id() == request_id
+                        ))
                 {
                     return;
                 }
-                view.chat_media.player = None;
-                if let Err(error) = result {
-                    view.status = format!("{error:#}");
-                }
+                view.chat_media.player = match result {
+                    Ok(source) => {
+                        let player = cx.new(|cx| VideoPlayer::new(source, window, cx));
+                        cx.subscribe(&player, |_, _, _: &FullscreenChanged, cx| cx.notify())
+                            .detach();
+                        Some((hash, ChatPlayback::Ready(player)))
+                    }
+                    Err(error) => {
+                        view.status = format!("{error:#}");
+                        None
+                    }
+                };
                 cx.notify();
-            });
+            }));
         })
         .detach();
         cx.notify();
+    }
+
+    pub(crate) fn chat_fullscreen_video(&mut self, cx: &App) -> Option<Entity<VideoPlayer>> {
+        if self.options.private
+            || self.page != Page::Chat
+            || self.loading_page.as_ref().is_some_and(|page| *page != Page::Chat)
+        {
+            self.chat_media.player = None;
+        }
+        match self.chat_media.player.as_ref() {
+            Some((_, ChatPlayback::Ready(player))) if player.read(cx).is_fullscreen() => {
+                Some(player.clone())
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn chat_attachments(&self, message: &Value, cx: &Context<Self>) -> impl IntoElement {
@@ -412,15 +398,15 @@ impl Desktop {
                                 .player
                                 .as_ref()
                                 .is_some_and(|(current, _)| current == hash);
-                            let (hash, name) = (hash.to_owned(), name.clone());
+                            let hash = hash.to_owned();
                             header.child(
                                 control("play", if playing { "Stop" } else { "Play" }, false, cx)
-                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                    .on_click(cx.listener(move |view, _, window, cx| {
                                         view.toggle_chat_playback(
                                             hash.clone(),
-                                            name.clone(),
                                             format,
                                             audio,
+                                            window,
                                             cx,
                                         );
                                     })),
@@ -445,7 +431,16 @@ impl Desktop {
                                 },
                             )),
                         ),
-                );
+                )
+                .when_some(self.chat_media.player.as_ref(), |card, (current, playback)| {
+                    if current != hash {
+                        return card;
+                    }
+                    match playback {
+                        ChatPlayback::Loading(_) => card.child(caption("Downloading media…", cx)),
+                        ChatPlayback::Ready(player) => card.child(player.clone()),
+                    }
+                });
             if let Some(Err(error)) = saved {
                 attachment = attachment.child(caption(error.clone(), cx));
             }
@@ -559,11 +554,10 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn ffplay_errors_are_visible_even_with_a_zero_exit_status() {
-        let err = playback_result(true, b"Invalid data found when processing input\n").unwrap_err();
-        assert!(err.to_string().contains("Invalid data found"));
-        assert!(playback_result(true, b"").is_ok());
-        assert!(playback_result(false, b"").is_err());
+    fn attachment_playback_uses_explicit_safe_demuxers() {
+        assert_eq!(playback_format("video/webm"), Some(("matroska", false)));
+        assert_eq!(playback_format("audio/wav"), Some(("wav", true)));
+        assert!(playback_format("application/vnd.apple.mpegurl").is_none());
     }
 
     #[::core::prelude::v1::test]
