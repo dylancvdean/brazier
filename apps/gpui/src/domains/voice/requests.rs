@@ -77,17 +77,19 @@ pub(crate) async fn execute(
                 Ok(Some(Page::Voice))
             }
             VoiceAction::SaveAsrModel { key, model } => {
-                let mut patch = serde_json::Map::new();
-                patch.insert(
-                    key.into(),
-                    match model {
-                        Some(m) if !m.trim().is_empty() => json!(m.trim()),
-                        _ => Value::Null,
-                    },
-                );
+                let mut current = get(api, "/api/v1/runtime/settings").await?;
+                if let Value::Object(map) = &mut current {
+                    map.insert(
+                        key.into(),
+                        match model {
+                            Some(m) if !m.trim().is_empty() => json!(m.trim()),
+                            _ => Value::Null,
+                        },
+                    );
+                }
                 let updated = checked(
                     api.request(Method::PUT, "/api/v1/runtime/settings")
-                        .json(&Value::Object(patch)),
+                        .json(&current),
                 )
                 .await?
                 .json::<Value>()
