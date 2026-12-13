@@ -513,7 +513,7 @@ async fn certificate_mismatch_requires_explicit_confirmation(cx: &mut TestAppCon
         let data = json!({"server_port":7614,"enabled":true,"localhost_only":false,
             "access":{"openai_server":{},"listening":true,"tls_advertised_address":"192.168.1.7",
             "tls_address_mismatch":true}});
-        open_settings(view, Section::Server, data.clone(), w, cx);
+        open_settings(view, Section::Server, data, w, cx);
         w.click("enabled", cx);
         view.update(cx, |v, cx| {
             v.receive(Event::ApiKey(json!({}), "test uncopied key".into()), w, cx);
@@ -538,11 +538,16 @@ async fn certificate_mismatch_requires_explicit_confirmation(cx: &mut TestAppCon
         });
         w.render_frame(cx);
         assert!(w.try_find("reissue-certificate").is_none());
-        assert_eq!(view.read(cx).settings.draft["enabled"], false);
         assert_eq!(
             view.read(cx).settings.issued_key.as_deref(),
             Some("test uncopied key")
         );
+        w.click("save-server", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Configure(Change::OpenAiServer(settings))))
+                if settings["enabled"] == false
+        ));
     })
     .await;
 }
