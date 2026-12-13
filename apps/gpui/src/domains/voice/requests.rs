@@ -405,7 +405,7 @@ pub(crate) async fn run_spoken_chat_turn(
             _ = &mut cancel_rx => {
                 let _ = checked(api.request(
                     Method::POST,
-                    &format!("{CHATS}/{conversation_id}/cancel"),
+                    &format!("{CHATS}/{conversation_id}/turn/cancel"),
                 ))
                 .await;
                 break;

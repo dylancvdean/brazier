@@ -361,6 +361,7 @@ enum InternalEvent {
 struct ActiveTask {
     cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
     abort: tokio::task::AbortHandle,
+    chat_conversation: Option<String>,
     agent_run: Option<(String, String)>,
 }
 
@@ -368,6 +369,16 @@ impl ActiveTask {
     fn cancel(mut self, api: &Daemon) {
         if let Some(tx) = self.cancel_tx.take() {
             let _ = tx.send(());
+        }
+        if let Some(chat_id) = self.chat_conversation.take() {
+            let bg = api.background_client();
+            tokio::spawn(async move {
+                let _ = checked(bg.request(
+                    Method::POST,
+                    &format!("/api/v1/conversations/{chat_id}/turn/cancel"),
+                ))
+                .await;
+            });
         }
         if let Some((session, run)) = self.agent_run.take() {
             let bg = api.background_client();
@@ -658,9 +669,13 @@ async fn talk(
                                                 result: outcome,
                                             });
                                         });
+                                        let cancel_chat = (!config.conversation_id.is_empty()
+                                            && !config.chat_options.private)
+                                            .then(|| config.conversation_id.clone());
                                         active_task = Some(ActiveTask {
                                             cancel_tx: Some(cancel_tx),
                                             abort: handle.abort_handle(),
+                                            chat_conversation: cancel_chat,
                                             agent_run: None,
                                         });
                                     }
@@ -697,6 +712,7 @@ async fn talk(
                                         active_task = Some(ActiveTask {
                                             cancel_tx: Some(cancel_tx),
                                             abort: handle.abort_handle(),
+                                            chat_conversation: None,
                                             agent_run: Some((session_id, run_id)),
                                         });
                                     } else {
