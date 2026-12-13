@@ -168,6 +168,7 @@ impl Form {
 
     pub fn dirty(&self, section: Section, cx: &App) -> bool {
         self.issued_key.is_some()
+            || (section == Server && self.server_dirty(cx))
             || (self.has_editor(section) && !matches!(self.command(section, cx), Ok(None)))
     }
 

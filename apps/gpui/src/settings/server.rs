@@ -21,6 +21,22 @@ fn copy(id: &'static str, label: &'static str, value: String, cx: &Context<Deskt
     }))
 }
 
+impl Form {
+    pub(super) fn server_dirty(&self, cx: &App) -> bool {
+        [
+            "enabled",
+            "localhost_only",
+            "require_api_key",
+            "allow_insecure_remote",
+        ]
+        .into_iter()
+        .any(|key| self.draft[key] != self.original[key])
+            || self.inputs.get("server_port").is_some_and(|input| {
+                input.read(cx).value().trim() != display(&self.original["server_port"])
+            })
+    }
+}
+
 impl Desktop {
     pub(super) fn server_panel(&self, body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         if self.panel["remote"] == true {

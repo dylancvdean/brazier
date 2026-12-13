@@ -494,6 +494,9 @@ async fn openai_server_requires_keys_when_listening_on_the_network(cx: &mut Test
         w.click("require_api_key", cx);
         w.click("save-server", cx);
         assert!(requests.try_recv().is_err());
+        view.update(cx, |view, cx| view.execute(&Entry::Visit(Page::Preferences(Section::Engine)), w, cx));
+        assert!(w.try_find("keep-settings").is_some());
+        assert!(requests.try_recv().is_err());
     })
     .await;
 }
