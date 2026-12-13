@@ -431,6 +431,11 @@ async fn invite_sheet_limits_access_and_retires_claimed_codes(cx: &mut TestAppCo
         assert!(view.read(cx).connections.pending());
         w.render_frame(cx);
         assert!(w.try_find("copy-invite").is_some());
+        w.scroll(
+            "copy-invite",
+            gpui::ScrollDelta::Lines(gpui::point(0., -100.)),
+            cx,
+        );
         w.click("re-pair", cx);
         view.update(cx, |v, cx| {
             v.receive(Event::Devices(data.clone()), w, cx);
@@ -438,7 +443,6 @@ async fn invite_sheet_limits_access_and_retires_claimed_codes(cx: &mut TestAppCo
         });
         w.render_frame(cx);
         assert!(w.try_find("confirm-repair").is_some());
-        w.click("cancel-repair", cx);
         data["invites"][0]["consumed_at"] = json!("today");
         view.update(cx, |v, cx| {
             v.receive(Event::Devices(data), w, cx);
