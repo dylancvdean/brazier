@@ -421,20 +421,21 @@ async fn serve(
         certificate.map(|value| value.acceptor),
         args.allow_insecure_remote,
     )?;
-    if args.service {
-        let ready_path = args
-            .ready_file
-            .unwrap_or_else(|| brazierd::service::ready_path(&data_dir));
+    let service_ready = args.service.then(|| {
+        args.ready_file
+            .unwrap_or_else(|| brazierd::service::ready_path(&data_dir))
+    });
+    if let Some(ready_path) = service_ready.as_deref() {
         if identity_damaged {
             brazierd::service::publish_repair_endpoint(
-                &ready_path,
+                ready_path,
                 &address_url,
                 local_control_key
                     .as_deref()
                     .expect("proof for local repair"),
             )?;
         } else {
-            brazierd::service::write_ready_descriptor(&ready_path, &address_url)?;
+            brazierd::service::write_ready_descriptor(ready_path, &address_url)?;
         }
         tracing::info!(ready_file = %ready_path.display(), "wrote service readiness descriptor");
     }
@@ -446,19 +447,26 @@ async fn serve(
         let primary = tls_certificate_sha256
             .clone()
             .map(|sha256| (address.port(), sha256));
-        let controller =
-            brazierd::remote_access::install(brazierd::remote_access::RemoteAccess::new(
-                data_dir.clone(),
-                app.clone(),
-                primary,
-                args.desktop.then(|| {
-                    data_lock.publisher(
-                        &desktop_address,
-                        desktop_api_key.as_deref(),
-                        local_control_key.as_deref(),
-                    )
-                }),
-            ));
+        let mut controller = brazierd::remote_access::RemoteAccess::new(
+            data_dir.clone(),
+            app.clone(),
+            primary,
+            args.desktop.then(|| {
+                data_lock.publisher(
+                    &desktop_address,
+                    desktop_api_key.as_deref(),
+                    local_control_key.as_deref(),
+                )
+            }),
+        );
+        if identity_damaged {
+            controller = controller.with_recovery_listener(
+                SocketAddr::new(args.host, port),
+                args.allow_insecure_remote,
+                service_ready,
+            );
+        }
+        let controller = brazierd::remote_access::install(controller);
         controller.restore(&state.db).await;
         tls_certificate_sha256 = controller.certificate().await;
     }

@@ -171,12 +171,19 @@ pub struct RemoteAccess {
     router: axum::Router,
     /// The main listener's port and certificate when it already serves other devices.
     primary: Option<(u16, String)>,
+    recovery_listener: Option<RecoveryListener>,
     discovery: Option<DiscoveryPublisher>,
     open: Mutex<Option<Open>>,
     configuring: Mutex<()>,
     network_listening: Arc<AtomicBool>,
     allow_remote_plaintext: tls::PlaintextPolicy,
     shared_api: Arc<SharedApi>,
+}
+
+struct RecoveryListener {
+    address: SocketAddr,
+    allow_remote_plaintext: bool,
+    service_ready: Option<PathBuf>,
 }
 
 static CONTROLLER: OnceLock<RemoteAccess> = OnceLock::new();
@@ -201,6 +208,7 @@ impl RemoteAccess {
             data_dir,
             router,
             primary,
+            recovery_listener: None,
             discovery,
             open: Mutex::new(None),
             loopback: Mutex::new(None),
@@ -209,6 +217,20 @@ impl RemoteAccess {
             allow_remote_plaintext: tls::PlaintextPolicy::new(false),
             shared_api: Arc::default(),
         }
+    }
+
+    pub fn with_recovery_listener(
+        mut self,
+        address: SocketAddr,
+        allow_remote_plaintext: bool,
+        service_ready: Option<PathBuf>,
+    ) -> Self {
+        self.recovery_listener = Some(RecoveryListener {
+            address,
+            allow_remote_plaintext,
+            service_ready,
+        });
+        self
     }
 
     pub async fn loopback_port(&self) -> Option<u16> {
@@ -336,6 +358,10 @@ impl RemoteAccess {
                 "This listener is managed by the app that started the daemon on port {port}."
             );
         }
+        anyhow::ensure!(
+            self.recovery_listener.is_none(),
+            "This listener is managed by the app that started the daemon."
+        );
         let previous = self.server_settings(db).await?;
         let result = async {
             self.apply_server(db, settings).await?;
@@ -402,16 +428,24 @@ impl RemoteAccess {
             };
         }
         let open = self.open.lock().await;
+        let recovery_port = self
+            .recovery_listener
+            .as_ref()
+            .map(|recovery| recovery.address.port());
         Status {
-            enabled: saved.enabled,
+            enabled: saved.enabled || recovery_port.is_some(),
             listening: open.is_some(),
-            port: Some(open.as_ref().map_or(saved.port, |open| open.port)),
+            port: Some(
+                open.as_ref()
+                    .map_or(recovery_port.unwrap_or(saved.port), |open| open.port),
+            ),
             tls_certificate_sha256: open.as_ref().map(|open| open.sha256.clone()),
             tls_local_addresses: open.as_ref().map_or_else(Vec::new, |open| {
                 tls::certified_local_addresses(&self.data_dir, &open.sha256)
             }),
-            managed_by_launcher: false,
-            can_repair: tls::repair_available(&self.data_dir),
+            managed_by_launcher: recovery_port.is_some(),
+            can_repair: (recovery_port.is_none() || open.is_none())
+                && tls::repair_available(&self.data_dir),
             identity_damaged: open.is_none() && tls::identity_damaged(&self.data_dir),
         }
     }
@@ -422,7 +456,7 @@ impl RemoteAccess {
     }
 
     pub async fn enable(&self, port: Option<u16>) -> anyhow::Result<Status> {
-        if self.primary.is_some() {
+        if self.primary.is_some() || self.recovery_listener.is_some() {
             return Ok(self.status().await);
         }
         let saved = load(&self.data_dir);
@@ -450,42 +484,15 @@ impl RemoteAccess {
                 ))
                 .await
                 .with_context(|| format!("port {port} is unavailable for other devices"))?;
-                let certificate = tls::load_or_create(&self.data_dir)?;
-                let mut listener = tls::DaemonListener::with_plaintext_policy(
-                    listener,
-                    Some(certificate.acceptor),
-                    self.allow_remote_plaintext.clone(),
-                )?;
-                let accept_task = listener.take_accept_task();
-                let listener = tls::TrackedListener::new(listener);
-                let connections = listener.connections();
-                self.network_listening.store(true, Ordering::SeqCst);
                 let router = self
                     .router
                     .clone()
                     .layer(axum::Extension(self.shared_api.clone()));
-                let task = tokio::spawn(async move {
-                    if let Err(error) = axum::serve(
-                        listener,
-                        router.into_make_service_with_connect_info::<tls::Connection>(),
-                    )
-                    .await
-                    {
-                        tracing::warn!(%error, "pairing listener stopped");
-                    }
-                });
-                if let Some(previous) = open.replace(Open {
-                    port,
-                    sha256: certificate.sha256.clone(),
-                    task,
-                    accept_task,
-                    connections,
-                }) {
-                    previous.task.abort();
-                    previous.accept_task.abort();
-                    previous.connections.close();
-                }
-                tracing::info!(port, sha256 = %certificate.sha256, "serving HTTPS to other devices for pairing");
+                *open = Some(self.serve_network(
+                    listener,
+                    router,
+                    self.allow_remote_plaintext.clone(),
+                )?);
             }
             save(
                 &self.data_dir,
@@ -511,7 +518,7 @@ impl RemoteAccess {
                 },
             )?;
         }
-        if self.primary.is_none() {
+        if self.primary.is_none() && self.recovery_listener.is_none() {
             self.shared_api.set_access(None);
             let mut active = self.open.lock().await;
             if let Some(open) = active.take() {
@@ -555,28 +562,43 @@ impl RemoteAccess {
     ) -> anyhow::Result<()> {
         let _guard = self.configuring.lock().await;
         anyhow::ensure!(
-            self.primary.is_none(),
+            self.primary.is_none()
+                && (self.recovery_listener.is_none() || self.open.lock().await.is_none()),
             "This listener is managed by the app that started the daemon."
         );
         anyhow::ensure!(
             tls::repair_available(&self.data_dir),
             "There is no existing pairing certificate."
         );
-        let settings = self.server_settings(db).await?;
+        let settings = if self.recovery_listener.is_none() {
+            Some(self.server_settings(db).await?)
+        } else {
+            None
+        };
         tls::rotate(&self.data_dir)?;
-        self.disable().await?;
+        if settings.is_some() {
+            self.disable().await?;
+        }
         let reset = db.reset_pairing().await;
         if let Ok(ids) = &reset {
             crate::disconnect_revoked_clients(requests, runtime, ids).await;
         }
-        let restored = self.apply_server(db, settings).await;
-        reset?;
-        restored?;
+        if let Some(settings) = settings {
+            let restored = self.apply_server(db, settings).await;
+            reset?;
+            restored?;
+        } else {
+            reset?;
+            self.restore_launch_listener().await?;
+        }
         Ok(())
     }
 
     /// Reopen the saved listener at launch, or forget it once nothing needs it.
     pub async fn restore(&self, db: &Database) {
+        if self.recovery_listener.is_some() {
+            return;
+        }
         if self.primary.is_none()
             && let Ok(Some(value)) = db.application_preference(OPENAI_SERVER).await
             && let Ok(mut settings) = serde_json::from_value::<OpenAiServer>(value)
@@ -614,6 +636,76 @@ impl RemoteAccess {
             }
             Err(error) => tracing::warn!(%error, "could not check paired devices"),
         }
+    }
+
+    async fn restore_launch_listener(&self) -> anyhow::Result<()> {
+        let recovery = self
+            .recovery_listener
+            .as_ref()
+            .expect("configured recovery listener");
+        let listener = tokio::net::TcpListener::bind(recovery.address)
+            .await
+            .with_context(|| {
+                format!(
+                    "restore the configured network listener on {}",
+                    recovery.address
+                )
+            })?;
+        let address = listener.local_addr()?;
+        *self.open.lock().await = Some(self.serve_network(
+            listener,
+            self.router.clone(),
+            tls::PlaintextPolicy::new(recovery.allow_remote_plaintext),
+        )?);
+        if let Some(path) = &recovery.service_ready {
+            if let Err(error) =
+                crate::service::write_ready_descriptor(path, &format!("http://{address}"))
+            {
+                tracing::warn!(%error, "could not publish recovered service readiness");
+            } else if let Err(error) = std::fs::remove_file(crate::service::repair_proof_path(path))
+            {
+                tracing::warn!(%error, "could not remove service repair proof");
+            }
+        }
+        self.republish().await;
+        Ok(())
+    }
+
+    fn serve_network(
+        &self,
+        listener: tokio::net::TcpListener,
+        router: axum::Router,
+        plaintext: tls::PlaintextPolicy,
+    ) -> anyhow::Result<Open> {
+        let port = listener.local_addr()?.port();
+        let certificate = tls::load_or_create(&self.data_dir)?;
+        let mut listener = tls::DaemonListener::with_plaintext_policy(
+            listener,
+            Some(certificate.acceptor),
+            plaintext,
+        )?;
+        let accept_task = listener.take_accept_task();
+        let listener = tls::TrackedListener::new(listener);
+        let connections = listener.connections();
+        self.network_listening.store(true, Ordering::SeqCst);
+        tracing::info!(port, sha256 = %certificate.sha256, "serving HTTPS to other devices");
+        let task = tokio::spawn(async move {
+            if let Err(error) = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<tls::Connection>(),
+            )
+            .await
+            {
+                tracing::warn!(%error, "network listener stopped");
+            }
+        });
+        Ok(Open {
+            port,
+            sha256: certificate.sha256,
+            task,
+            accept_task,
+            connections,
+        })
     }
 
     async fn republish(&self) {

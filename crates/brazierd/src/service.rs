@@ -411,10 +411,16 @@ pub fn write_ready_descriptor(path: &Path, address: &str) -> anyhow::Result<()> 
 }
 
 pub fn publish_repair_endpoint(path: &Path, address: &str, proof: &str) -> anyhow::Result<()> {
-    publish_private_json(&path.with_extension("repair"), &proof)?;
+    publish_private_json(&repair_proof_path(path), &proof)?;
     let mut descriptor = ReadyDescriptor::new(address);
     descriptor.identity_damaged = true;
     publish_private_json(path, &descriptor)
+}
+
+pub fn repair_proof_path(ready_path: &Path) -> PathBuf {
+    let mut path = ready_path.as_os_str().to_owned();
+    path.push(".repair");
+    PathBuf::from(path)
 }
 
 pub(crate) fn publish_private_json(path: &Path, descriptor: &impl Serialize) -> anyhow::Result<()> {
