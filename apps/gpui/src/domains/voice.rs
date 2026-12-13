@@ -528,7 +528,7 @@ impl Desktop {
                         interrupt_cancels_agent: v.voice.interrupt_cancels_agent,
                         conversation_id: v.chat.clone(),
                         conversation_summary: None,
-                        recent_messages: v.messages.clone(),
+                        recent_messages: session::branch(&v.messages, v.leaf.as_deref()),
                         chat_model: v.model.clone(),
                         chat_options,
                         agent_session_id: v.voice.agent_session_id.clone(),
