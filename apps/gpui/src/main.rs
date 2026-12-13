@@ -559,6 +559,12 @@ impl Desktop {
                 self.media_cancel = Some("Cancel download");
                 "Preparing video playback…"
             }
+            Job::Work(Command::Preview(ref blob))
+                if matches!(blob["mime_type"].as_str(), Some("video/mp4" | "video/webm")) =>
+            {
+                self.media_cancel = Some("Cancel preview");
+                "Preparing video preview…"
+            }
             Job::Work(Command::Generate(..)) => {
                 self.media_cancel = Some("Cancel generation");
                 "Generating media…"

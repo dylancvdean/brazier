@@ -139,6 +139,17 @@ pub(crate) async fn execute(
             }
             if matches!(action, Preview(_)) {
                 use gpui_kit::{Image, ImageFormat};
+                if matches!(ext, "mp4" | "webm") {
+                    let bytes = tokio::select! {
+                        result = video::preview(response, ext) => result?,
+                        _ = jobs.recv() => return Ok(None),
+                    };
+                    events.unbounded_send(Event::Preview(
+                        hash,
+                        std::sync::Arc::new(Image::from_bytes(ImageFormat::Gif, bytes)),
+                    ))?;
+                    return Ok(None);
+                }
                 let format = match ext {
                     "png" => ImageFormat::Png,
                     "jpg" => ImageFormat::Jpeg,
