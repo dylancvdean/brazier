@@ -215,10 +215,15 @@ pub(crate) async fn refresh_preview(
 
 pub(crate) fn publish_preview(
     id: String,
-    mut data: Value,
+    data: Value,
     frame: Value,
     events: &UnboundedSender<Event>,
 ) -> Result<()> {
+    let image = decode_preview(&frame)?;
+    publish_decoded_preview(id, data, frame, image, events)
+}
+
+fn decode_preview(frame: &Value) -> Result<gpui_kit::Image> {
     let encoded = frame["screenshot_base64"]
         .as_str()
         .with_context(|| format!("No browser preview available · {}", text(&frame["message"])))?;
@@ -227,12 +232,21 @@ pub(crate) fn publish_preview(
         Some("image/jpeg") => gpui_kit::ImageFormat::Jpeg,
         _ => anyhow::bail!("Unsupported browser preview"),
     };
-    data["url"] = frame["url"].clone();
-    data["viewport"] = frame["viewport"].clone();
-    let image = gpui_kit::Image::from_bytes(
+    Ok(gpui_kit::Image::from_bytes(
         format,
         base64::engine::general_purpose::STANDARD.decode(encoded)?,
-    );
+    ))
+}
+
+fn publish_decoded_preview(
+    id: String,
+    mut data: Value,
+    mut frame: Value,
+    image: gpui_kit::Image,
+    events: &UnboundedSender<Event>,
+) -> Result<()> {
+    data["url"] = frame["url"].take();
+    data["viewport"] = frame["viewport"].take();
     events.unbounded_send(Event::Panel(Page::Steps(id.clone()), data, String::new()))?;
     events.unbounded_send(Event::Preview(id, std::sync::Arc::new(image)))?;
     Ok(())
@@ -318,8 +332,25 @@ pub(crate) async fn submit(
         );
         data["proposal"] = proposal;
         data["pending"] = result;
+        let frame = preview_frame(api, &id).await.ok();
+        return publish_pending_approval(id, data, frame, events);
     } else {
         data = history(api, &id).await?;
+    }
+    events.unbounded_send(Event::Panel(Page::Steps(id), data, String::new()))?;
+    Ok(())
+}
+
+fn publish_pending_approval(
+    id: String,
+    data: Value,
+    frame: Option<Value>,
+    events: &UnboundedSender<Event>,
+) -> Result<()> {
+    if let Some(frame) = frame
+        && let Ok(image) = decode_preview(&frame)
+    {
+        return publish_decoded_preview(id, data, frame, image, events);
     }
     events.unbounded_send(Event::Panel(Page::Steps(id), data, String::new()))?;
     Ok(())
@@ -328,6 +359,34 @@ pub(crate) async fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_approval_publishes_with_or_without_a_preview() -> Result<()> {
+        let data =
+            json!({"proposal":{"type":"left_click","x":250,"y":500},"pending":{"approval_id":"a"}});
+        let good = json!({"url":"https://example.com","viewport":{"width":100,"height":50},
+            "mime_type":"image/png","screenshot_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg=="});
+        let bad = json!({"mime_type":"image/png","screenshot_base64":"not base64!"});
+        for (frame, has_preview) in [(Some(good), true), (None, false), (Some(bad), false)] {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded();
+            publish_pending_approval("session".into(), data.clone(), frame, &tx)?;
+            let Event::Panel(Page::Steps(id), panel, _) = rx.try_recv()? else {
+                panic!("Expected pending browser panel");
+            };
+            assert_eq!(id, "session");
+            assert_eq!(panel["pending"], data["pending"]);
+            assert_eq!(panel["proposal"], data["proposal"]);
+            if has_preview {
+                assert_eq!(panel["url"], "https://example.com");
+                assert_eq!(panel["viewport"]["width"], 100);
+                assert!(matches!(rx.try_recv()?, Event::Preview(id, _) if id == "session"));
+            } else {
+                assert!(panel["url"].is_null());
+                assert!(rx.try_recv().is_err());
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn restore_only_live_matching_approvals() {
         let session = json!({"target":"browser","permission_mode":"ask"});
