@@ -41,10 +41,17 @@ impl MarkdownPlugin for Formula {
         self.0
     }
 
-    fn parse(&self, node: &Node, _: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+    fn parse(&self, node: &Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
         let (source, markdown) = match (self.0, node) {
             (true, Node::Math(math)) => (&math.value, format!("$$\n{}\n$$", math.value)),
-            (false, Node::InlineMath(math)) => (&math.value, format!("${}$", math.value)),
+            (false, Node::InlineMath(math)) => {
+                let original = cx.node_source(node)?;
+                let after = cx.source().get(node.position()?.end.offset..)?;
+                if !valid_inline_delimiters(original, after) {
+                    return None;
+                }
+                (&math.value, original.to_owned())
+            }
             _ => return None,
         };
         let rendered = format_formula(source)?;
@@ -68,6 +75,13 @@ impl MarkdownPlugin for Formula {
             formula
         }
     }
+}
+
+fn valid_inline_delimiters(original: &str, after: &str) -> bool {
+    let inner = original.trim_matches('$');
+    !inner.starts_with(char::is_whitespace)
+        && !inner.ends_with(char::is_whitespace)
+        && !after.starts_with(|ch: char| ch.is_ascii_digit())
 }
 
 fn format_formula(source: &str) -> Option<String> {
@@ -160,6 +174,14 @@ fn format_formula(source: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn inline_math_delimiters_leave_currency_and_padded_prose_literal() {
+        assert!(!valid_inline_delimiters("$10–$", "20"));
+        assert!(!valid_inline_delimiters("$ x$", ""));
+        assert!(!valid_inline_delimiters("$x $", ""));
+        assert!(valid_inline_delimiters("$x^2$", "."));
+    }
 
     #[::core::prelude::v1::test]
     fn formulas_render_commands_and_scripts_and_preserve_unsupported_input() {
