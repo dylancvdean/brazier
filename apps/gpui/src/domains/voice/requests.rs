@@ -447,13 +447,19 @@ pub(crate) async fn run_spoken_chat_turn(
         && let Ok(updated) = serde_json::from_value::<Vec<Value>>(resp["data"].take())
         && !updated.is_empty()
     {
-        let reply_leaf = updated
-            .iter()
-            .rev()
-            .find(|m| m["parent_id"].as_str() == Some(user_msg_id.as_str()))
-            .and_then(|m| m["id"].as_str())
-            .or(Some(user_msg_id.as_str()));
-        let active_branch = crate::session::branch(&updated, reply_leaf);
+        let mut reply_leaf = user_msg_id.as_str();
+        for _ in 0..updated.len() {
+            let Some(next_id) = updated
+                .iter()
+                .rev()
+                .find(|m| m["parent_id"].as_str() == Some(reply_leaf))
+                .and_then(|m| m["id"].as_str())
+            else {
+                break;
+            };
+            reply_leaf = next_id;
+        }
+        let active_branch = crate::session::branch(&updated, Some(reply_leaf));
         let _ = events.unbounded_send(Event::Voice(VoiceEvent::ConversationSynced {
             id: conversation_id.clone(),
             messages: updated,
