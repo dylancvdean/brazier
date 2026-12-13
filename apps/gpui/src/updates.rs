@@ -6,6 +6,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{StreamExt, channel::mpsc};
 use gpui_kit::{Context as ViewContext, Div, Stateful, prelude::*};
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha512};
 use std::{path::PathBuf, time::Duration};
@@ -21,6 +22,41 @@ enum State {
     Failed(String),
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct UpdatePreferences {
+    check_on_startup: bool,
+    auto_download: bool,
+}
+
+impl Default for UpdatePreferences {
+    fn default() -> Self {
+        Self {
+            check_on_startup: true,
+            auto_download: false,
+        }
+    }
+}
+
+impl UpdatePreferences {
+    fn load(path: &std::path::Path) -> Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn save(&self, path: &std::path::Path) -> Result<()> {
+        let directory = path.parent().context("Missing update settings folder")?;
+        std::fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(file.as_file_mut(), self)?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+
 /// Installer requests have their own lifetime. Changing host or starting a chat
 /// must neither cancel a download nor route its result to the active workspace.
 pub struct Updater {
@@ -28,6 +64,9 @@ pub struct Updater {
     sender: mpsc::UnboundedSender<State>,
     state: State,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    preferences: UpdatePreferences,
+    path: PathBuf,
+    preference_error: Option<String>,
 }
 
 impl Updater {
@@ -37,10 +76,16 @@ impl Updater {
             while let Some(state) = events.next().await {
                 if this
                     .update(cx, |v, cx| {
+                        let auto_download = matches!(v.updater.state, State::Checking)
+                            && matches!(state, State::Available(_))
+                            && v.updater.preferences.auto_download;
                         if !matches!(state, State::Downloading(..)) {
                             v.updater.cancel = None;
                         }
                         v.updater.state = state;
+                        if auto_download {
+                            v.updater.download();
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -50,22 +95,53 @@ impl Updater {
             }
         })
         .detach();
-        Self {
+        let path = brazier_protocol::desktop::default_data_dir().join("gpui-update-settings.json");
+        let (preferences, preference_error) = match UpdatePreferences::load(&path) {
+            Ok(value) => (value, None),
+            Err(_) => (
+                UpdatePreferences {
+                    check_on_startup: false,
+                    auto_download: false,
+                },
+                Some("Could not read desktop update preferences.".into()),
+            ),
+        };
+        let mut updater = Self {
             runtime,
             sender,
             state: State::Idle,
             cancel: None,
+            preferences,
+            path,
+            preference_error,
+        };
+        if updater.preferences.check_on_startup && asset().is_ok() {
+            updater.check();
         }
+        updater
     }
 
-    pub fn check_if_idle(&mut self) {
-        if matches!(self.state, State::Idle) {
-            self.check();
+    fn toggle_preference(&mut self, startup: bool) {
+        let next = UpdatePreferences {
+            check_on_startup: self.preferences.check_on_startup ^ startup,
+            auto_download: self.preferences.auto_download ^ !startup,
+        };
+        match next.save(&self.path) {
+            Ok(()) => {
+                self.preferences = next;
+                self.preference_error = None;
+            }
+            Err(_) => {
+                self.preference_error = Some("Could not save desktop update preferences.".into())
+            }
         }
     }
 
     pub fn check(&mut self) {
-        if matches!(self.state, State::Checking | State::Downloading(..)) {
+        if matches!(
+            self.state,
+            State::Checking | State::Downloading(..) | State::Verified(_)
+        ) {
             return;
         }
         self.state = State::Checking;
@@ -102,6 +178,39 @@ impl Updater {
     }
 
     pub fn panel(&self, mut body: Stateful<Div>, cx: &ViewContext<Desktop>) -> Stateful<Div> {
+        if let Err(error) = asset() {
+            return body.child(crate::ember::caption(error.to_string(), cx));
+        }
+        let mut prefs = crate::ember::section_card(cx)
+            .child(crate::heading("Update Preferences"))
+            .child(crate::ember::caption(
+                "Downloads are signature-checked. You choose when to install and restart.",
+                cx,
+            ));
+        for (startup, label, enabled) in [
+            (
+                true,
+                "Check for updates on startup",
+                self.preferences.check_on_startup,
+            ),
+            (
+                false,
+                "Download available updates automatically",
+                self.preferences.auto_download,
+            ),
+        ] {
+            prefs = prefs.child(
+                crate::ember::choice_button(label, label, enabled, cx).on_click(cx.listener(
+                    move |v, _, _, cx| {
+                        v.updater.toggle_preference(startup);
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        body = body.child(prefs.when_some(self.preference_error.as_ref(), |d, error| {
+            d.child(crate::ember::notice(error, cx))
+        }));
         match &self.state {
             State::Idle => {}
             State::Checking => return body.child("Checking for updates…"),
@@ -435,6 +544,24 @@ pub fn restart_after_shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_preferences_round_trip_with_secure_defaults() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("updates.json");
+        let defaults = UpdatePreferences::load(&path)?;
+        assert!(defaults.check_on_startup);
+        assert!(!defaults.auto_download);
+        UpdatePreferences {
+            check_on_startup: false,
+            auto_download: true,
+        }
+        .save(&path)?;
+        let saved = UpdatePreferences::load(&path)?;
+        assert!(!saved.check_on_startup);
+        assert!(saved.auto_download);
+        Ok(())
+    }
     use serde_json::json;
     #[test]
     fn choose_native_only() {

@@ -24,10 +24,7 @@ use std::{
 };
 
 use anyhow::Context;
-use tokio::{
-    process::{Child, Command},
-    sync::Mutex,
-};
+use tokio::{process::Child, sync::Mutex};
 use uuid::Uuid;
 
 use crate::{
@@ -310,7 +307,7 @@ fn python_has_module(python: &Path, module: &str) -> bool {
     if !python.is_file() {
         return false;
     }
-    std::process::Command::new(python)
+    crate::runtime_process::std_command(python)
         .args(["-c", &format!("import {module}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -464,7 +461,7 @@ impl VoiceServer {
         let port = listener.local_addr()?.port();
         drop(listener);
 
-        let mut command = Command::new(python);
+        let mut command = crate::runtime_process::command(python);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())

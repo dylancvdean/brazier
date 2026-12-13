@@ -48,7 +48,7 @@ fn validate_model_ref(value: &str) -> anyhow::Result<()> {
 
 pub fn python_appears_runnable(python: &Path) -> bool {
     python.is_file()
-        && std::process::Command::new(python)
+        && crate::runtime_process::std_command(python)
             .args(["-c", "import vllm"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -152,7 +152,7 @@ impl Server {
         let context = profile
             .and_then(|p| p.context_size)
             .unwrap_or(settings.context_size);
-        let mut command = Command::new(python);
+        let mut command = crate::runtime_process::command(python);
         command
             .args([
                 "-m",

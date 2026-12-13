@@ -42,7 +42,7 @@ pub(crate) async fn run(
 ) -> Result<String> {
     ensure!(!model.is_empty(), "Select a vision model");
     ensure!(
-        api.origin().starts_with("http://") && !cfg!(windows),
+        api.is_local() && !cfg!(windows),
         "Requires the local macOS or Linux daemon"
     );
     let permissions = get(api, "/api/v1/computer/permissions").await?;

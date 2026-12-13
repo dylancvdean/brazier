@@ -1,7 +1,7 @@
 mod agent_harness;
 pub mod api;
 pub mod automations;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod desktop_connections;
 pub mod fair_queue;
 pub mod local_daemon;

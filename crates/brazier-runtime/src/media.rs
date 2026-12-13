@@ -67,11 +67,11 @@ fn ffprobe_binary() -> Option<PathBuf> {
 }
 
 fn ffmpeg_command() -> Command {
-    Command::new(ffmpeg_binary().unwrap_or_else(|| PathBuf::from("ffmpeg")))
+    crate::runtime_process::command(ffmpeg_binary().unwrap_or_else(|| PathBuf::from("ffmpeg")))
 }
 
 fn ffprobe_command() -> Command {
-    Command::new(ffprobe_binary().unwrap_or_else(|| PathBuf::from("ffprobe")))
+    crate::runtime_process::command(ffprobe_binary().unwrap_or_else(|| PathBuf::from("ffprobe")))
 }
 
 pub fn ffmpeg_missing_message() -> &'static str {

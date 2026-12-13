@@ -311,7 +311,7 @@ async fn run_step(
     log.push_str(&format!("$ {program} {}\n", args.join(" ")));
     let executable = command_path(program).unwrap_or_else(|| PathBuf::from(program));
     let step_environment = build_step_environment(environment);
-    let mut child = tokio::process::Command::new(&executable)
+    let mut child = crate::runtime_process::command(&executable)
         .args(args)
         .envs(step_environment.iter().map(|(key, value)| (key, value)))
         .current_dir(workdir)

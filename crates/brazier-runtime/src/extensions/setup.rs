@@ -340,7 +340,7 @@ pub(super) async fn stage(
         tracing::info!(engine = %package.request.manifest.id, step = %step.label, "setting up engine");
         let program = crate::builds::command_path(&step.program)
             .with_context(|| format!("setup program unavailable: {}", step.program))?;
-        let mut command = tokio::process::Command::new(program);
+        let mut command = crate::runtime_process::command(program);
         command
             .args(&step.args)
             .current_dir(&step.directory)

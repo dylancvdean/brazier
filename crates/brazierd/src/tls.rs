@@ -10,8 +10,9 @@
 //! other devices.
 
 use std::{
+    future::Future,
     io,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -25,12 +26,15 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, watch},
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
-const CERTIFICATE_FILE: &str = "daemon-certificate-v2.der";
-const KEY_FILE: &str = "daemon-key-v2.der";
+const CERTIFICATE_FILE: &str = "daemon-certificate-v3.der";
+const PREVIOUS_CERTIFICATE_FILE: &str = "daemon-certificate-v2.der";
+const KEY_FILE: &str = "daemon-key-v3.der";
+const PREVIOUS_KEY_FILE: &str = "daemon-key-v2.der";
 /// The certificate served while the key exchange was elliptic-curve only.
 const CLASSICAL_FILES: [&str; 2] = ["daemon-certificate.der", "daemon-key.der"];
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,12 +53,14 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
         .with_context(|| format!("create {}", directory.display()))?;
     let certificate_path = directory.join(CERTIFICATE_FILE);
     let key_path = directory.join(KEY_FILE);
-    let (certificate, key) = match (std::fs::read(&certificate_path), std::fs::read(&key_path)) {
-        (Ok(certificate), Ok(key)) => (certificate, key),
+    let (certificate, key) = match read_identity(&directory) {
+        Ok(identity) => identity,
         _ => {
             let _ = std::fs::remove_file(&certificate_path);
             let _ = std::fs::remove_file(&key_path);
-            let (certificate, key) = generate()?;
+            let (certificate, key) = generate(advertised_address(
+                active_interfaces().map(|interface| (interface.ip(), interface.name)),
+            ))?;
             crate::service::write_new_private(&key_path, &key)?;
             std::fs::write(&certificate_path, &certificate)
                 .with_context(|| format!("write {}", certificate_path.display()))?;
@@ -81,6 +87,37 @@ pub fn load_or_create(data_dir: &Path) -> anyhow::Result<DaemonCertificate> {
     })
 }
 
+fn read_identity(directory: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    match std::fs::read(directory.join(CERTIFICATE_FILE)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let der = std::fs::read(directory.join(PREVIOUS_CERTIFICATE_FILE))?;
+            if legacy_certificate_has_ip(&der) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "obsolete IP SAN policy",
+                ));
+            }
+            Ok((der, std::fs::read(directory.join(PREVIOUS_KEY_FILE))?))
+        }
+        Ok(der) => Ok((der, std::fs::read(directory.join(KEY_FILE))?)),
+        Err(error) => Err(error),
+    }
+}
+
+fn legacy_certificate_has_ip(der: &[u8]) -> bool {
+    parse_x509_certificate(der)
+        .ok()
+        .and_then(|(_, cert)| {
+            cert.subject_alternative_name().ok().flatten().map(|san| {
+                san.value
+                    .general_names
+                    .iter()
+                    .any(|name| matches!(name, GeneralName::IPAddress(_)))
+            })
+        })
+        .unwrap_or(true)
+}
+
 /// Whether the certificate from before the hybrid key exchange is still on
 /// disk. Credentials sent under it may have been recorded: revoke them, then
 /// call `forget_classical`.
@@ -104,10 +141,54 @@ pub fn forget_classical(data_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn generate() -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+fn active_interfaces() -> impl Iterator<Item = if_addrs::Interface> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|interface| interface.is_oper_up() && !interface.is_loopback())
+}
+
+fn advertised_address(mut interfaces: impl Iterator<Item = (IpAddr, String)>) -> Option<Ipv4Addr> {
+    interfaces.find_map(|(ip, name)| {
+        let prefixes: &[_] = if cfg!(windows) {
+            &["Ethernet", "Wi-Fi"]
+        } else {
+            &["en", "eth", "wl"]
+        };
+        let IpAddr::V4(ip) = ip else { return None };
+        (ip.is_private() && prefixes.iter().any(|prefix| name.starts_with(prefix))).then_some(ip)
+    })
+}
+
+pub(crate) fn certified_local_addresses(data_dir: &Path, fingerprint: &str) -> Vec<IpAddr> {
+    let tls = data_dir.join("tls");
+    let Ok(der) = std::fs::read(tls.join(CERTIFICATE_FILE))
+        .or_else(|_| std::fs::read(tls.join(PREVIOUS_CERTIFICATE_FILE)))
+    else {
+        return Vec::new();
+    };
+    if hex::encode(Sha256::digest(&der)) != fingerprint {
+        return Vec::new();
+    }
+    let der = CertificateDer::from(der);
+    let Ok(cert) = rustls::server::ParsedCertificate::try_from(&der) else {
+        return Vec::new();
+    };
+    active_interfaces()
+        .map(|interface| interface.ip())
+        .filter(|ip| rustls::client::verify_server_name(&cert, &(*ip).into()).is_ok())
+        .collect()
+}
+
+fn generate(address: Option<Ipv4Addr>) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     let key = rcgen::KeyPair::generate().context("generate daemon TLS key")?;
     let mut params = rcgen::CertificateParams::new(vec!["brazier.local".to_owned()])
         .context("build daemon TLS certificate")?;
+    if let Some(ip) = address {
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(ip.into()));
+    }
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "Brazier daemon");
@@ -121,7 +202,24 @@ fn generate() -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
 
 pub enum DaemonStream {
     Plain(TcpStream),
+    RemotePlain(TcpStream, Pin<Box<dyn Future<Output = ()> + Send>>, bool),
     Tls(Box<TlsStream<TcpStream>>),
+}
+
+fn check_plaintext_policy(
+    revoked: &mut Pin<Box<dyn Future<Output = ()> + Send>>,
+    closed: &mut bool,
+    cx: &mut Context<'_>,
+) -> io::Result<()> {
+    *closed = *closed || revoked.as_mut().poll(cx).is_ready();
+    if *closed {
+        Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "Remote HTTP was disabled",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 impl AsyncRead for DaemonStream {
@@ -132,6 +230,10 @@ impl AsyncRead for DaemonStream {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::RemotePlain(stream, revoked, closed) => {
+                check_plaintext_policy(revoked, closed, cx)?;
+                Pin::new(stream).poll_read(cx, buf)
+            }
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
         }
     }
@@ -145,6 +247,10 @@ impl AsyncWrite for DaemonStream {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::RemotePlain(stream, revoked, closed) => {
+                check_plaintext_policy(revoked, closed, cx)?;
+                Pin::new(stream).poll_write(cx, buf)
+            }
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
         }
     }
@@ -152,6 +258,10 @@ impl AsyncWrite for DaemonStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::RemotePlain(stream, revoked, closed) => {
+                check_plaintext_policy(revoked, closed, cx)?;
+                Pin::new(stream).poll_flush(cx)
+            }
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
         }
     }
@@ -159,8 +269,43 @@ impl AsyncWrite for DaemonStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::RemotePlain(stream, ..) => Pin::new(stream).poll_shutdown(cx),
             Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PlaintextPolicy(watch::Sender<(bool, u64)>);
+
+impl PlaintextPolicy {
+    pub(crate) fn new(allowed: bool) -> Self {
+        Self(watch::channel((allowed, 0)).0)
+    }
+
+    pub(crate) fn set(&self, allowed: bool) {
+        self.0.send_if_modified(|state| {
+            if state.0 == allowed {
+                return false;
+            }
+            *state = (allowed, state.1.wrapping_add(1));
+            true
+        });
+    }
+
+    fn remote_stream(&self, stream: TcpStream) -> Result<DaemonStream, TcpStream> {
+        let mut policy = self.0.subscribe();
+        let (allowed, version) = *policy.borrow_and_update();
+        if !allowed {
+            return Err(stream);
+        }
+        Ok(DaemonStream::RemotePlain(
+            stream,
+            Box::pin(async move {
+                let _ = policy.wait_for(|state| state.1 != version).await;
+            }),
+            false,
+        ))
     }
 }
 
@@ -169,6 +314,15 @@ impl AsyncWrite for DaemonStream {
 pub struct DaemonListener {
     local_addr: SocketAddr,
     accepted: mpsc::Receiver<(DaemonStream, SocketAddr)>,
+    accept_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for DaemonListener {
+    fn drop(&mut self) {
+        if let Some(task) = &self.accept_task {
+            task.abort();
+        }
+    }
 }
 
 impl DaemonListener {
@@ -180,10 +334,22 @@ impl DaemonListener {
         acceptor: Option<TlsAcceptor>,
         allow_remote_plaintext: bool,
     ) -> io::Result<Self> {
+        Self::with_plaintext_policy(
+            listener,
+            acceptor,
+            PlaintextPolicy::new(allow_remote_plaintext),
+        )
+    }
+
+    pub(crate) fn with_plaintext_policy(
+        listener: TcpListener,
+        acceptor: Option<TlsAcceptor>,
+        allow_remote_plaintext: PlaintextPolicy,
+    ) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let (sender, accepted) = mpsc::channel(64);
         let pending = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
-        tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
             loop {
                 let (stream, peer) = match listener.accept().await {
                     Ok(connection) => connection,
@@ -216,9 +382,10 @@ impl DaemonListener {
                     }
                 };
                 let sender = sender.clone();
+                let allow_remote_plaintext = allow_remote_plaintext.clone();
                 tokio::spawn(async move {
-                    let plaintext_allowed = allow_remote_plaintext || loopback;
-                    let classified = classify(stream, acceptor, plaintext_allowed).await;
+                    let classified =
+                        classify(stream, acceptor, &allow_remote_plaintext, loopback).await;
                     drop(permit);
                     if let Some(stream) = classified {
                         let _ = sender.send((stream, peer)).await;
@@ -229,14 +396,22 @@ impl DaemonListener {
         Ok(Self {
             local_addr,
             accepted,
+            accept_task: Some(accept_task),
         })
+    }
+
+    pub(crate) fn take_accept_task(&mut self) -> tokio::task::JoinHandle<()> {
+        self.accept_task
+            .take()
+            .expect("listener has an accept task")
     }
 }
 
 async fn classify(
     stream: TcpStream,
     acceptor: TlsAcceptor,
-    plaintext_allowed: bool,
+    allow_remote_plaintext: &PlaintextPolicy,
+    loopback: bool,
 ) -> Option<DaemonStream> {
     let mut first = [0_u8; 1];
     let peeked = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await;
@@ -253,10 +428,13 @@ async fn classify(
             Err(_) => None,
         };
     }
-    if plaintext_allowed {
+    if loopback {
         return Some(DaemonStream::Plain(stream));
     }
-    let mut stream = stream;
+    let mut stream = match allow_remote_plaintext.remote_stream(stream) {
+        Ok(stream) => return Some(stream),
+        Err(stream) => stream,
+    };
     let body = "This Brazier daemon requires HTTPS from other devices.\n";
     let response = format!(
         "HTTP/1.1 426 Upgrade Required\r\nUpgrade: TLS/1.2, HTTP/1.1\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
@@ -299,6 +477,54 @@ mod tests {
                 .sha256
                 .chars()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn certificate_covers_only_the_configured_ip_addresses_and_brazier_hostname() {
+        let ip: Ipv4Addr = "192.168.1.5".parse().unwrap();
+        let other: IpAddr = "192.168.1.7".parse().unwrap();
+        let (der, _) = generate(Some(ip)).unwrap();
+        let der = CertificateDer::from(der);
+        let cert = rustls::server::ParsedCertificate::try_from(&der).unwrap();
+        assert!(rustls::client::verify_server_name(&cert, &ip.into()).is_ok());
+        assert!(rustls::client::verify_server_name(&cert, &other.into()).is_err());
+        assert!(
+            rustls::client::verify_server_name(&cert, &"brazier.local".try_into().unwrap()).is_ok()
+        );
+    }
+
+    #[test]
+    fn only_dns_only_legacy_certificates_keep_their_fingerprint() {
+        for ip in [None, Some(Ipv4Addr::new(192, 168, 1, 5))] {
+            let directory = tempfile::tempdir().unwrap();
+            let tls = directory.path().join("tls");
+            std::fs::create_dir(&tls).unwrap();
+            let (der, key) = generate(ip).unwrap();
+            let original = hex::encode(Sha256::digest(&der));
+            std::fs::write(tls.join(PREVIOUS_CERTIFICATE_FILE), der).unwrap();
+            std::fs::write(tls.join(PREVIOUS_KEY_FILE), key).unwrap();
+            let certificate = load_or_create(directory.path()).unwrap();
+            assert_eq!(certificate.sha256 == original, ip.is_none());
+        }
+    }
+
+    #[test]
+    fn advertised_address_skips_vpn_and_selects_one_lan_address() {
+        let physical = if cfg!(windows) { "Wi-Fi" } else { "eth0" };
+        let ip = Ipv4Addr::new(192, 168, 1, 5);
+        let vpn = ("10.21.0.5".parse().unwrap(), "utun0".into());
+        assert_eq!(advertised_address([vpn.clone()].into_iter()), None);
+        assert_eq!(
+            advertised_address(
+                [
+                    vpn,
+                    (ip.into(), physical.into()),
+                    ("192.168.2.6".parse().unwrap(), physical.into())
+                ]
+                .into_iter()
+            ),
+            Some(ip)
         );
     }
 
@@ -349,6 +575,31 @@ mod tests {
         // The client stays open while the server finishes its side.
         let accepted = server.await.unwrap();
         connected.is_ok() && accepted
+    }
+
+    #[tokio::test]
+    async fn disabling_http_revokes_an_existing_remote_stream() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let policy = PlaintextPolicy::new(true);
+        let mut stream = policy.remote_stream(socket).unwrap();
+        peer.write_all(b"a").await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'a');
+        policy.set(false);
+        policy.set(true);
+        assert_eq!(
+            stream.read_u8().await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(
+            stream.write_all(b"b").await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
     }
 
     #[tokio::test]

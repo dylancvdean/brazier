@@ -599,20 +599,49 @@ async fn automations_keep_the_active_tab_after_refresh(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
-async fn fixed_port_control_is_independent_of_network_access(cx: &mut TestAppContext) {
+async fn openai_server_requires_keys_when_listening_on_the_network(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         open_settings(
             view,
             Section::Server,
-            json!({"local_port":7615,"network_port":7614,"access":{"local_api_port":null}}),
+            json!({"server_port":7614,"enabled":false,"localhost_only":true,"require_api_key":true,
+                "access":{"openai_server":{}}}),
             w,
             cx,
         );
-        w.click("open-local", cx);
+        w.click("enabled", cx);
+        w.click("require_api_key", cx);
+        w.click("save-server", cx);
         assert!(matches!(
             requests.try_recv(),
-            Ok(Job::Work(Command::Configure(Change::LocalPort(Some(7615)))))
+            Ok(Job::Work(Command::Configure(Change::OpenAiServer(settings))))
+                if settings == json!({"enabled":true,"localhost_only":true,"require_api_key":false,"port":7614,"allow_insecure_remote":false})
         ));
+        w.click("localhost_only", cx);
+        w.click("require_api_key", cx);
+        w.click("save-server", cx);
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn openai_server_navigation_protects_unsaved_switches(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        open_settings(
+            view,
+            Section::Server,
+            json!({"server_port":7614,"enabled":false,"localhost_only":true,"require_api_key":true,
+                "access":{"openai_server":{}}}),
+            w,
+            cx,
+        );
+        w.click("enabled", cx);
+        view.update(cx, |view, cx| {
+            view.execute(&Entry::Visit(Page::Preferences(Section::Engine)), w, cx)
+        });
+        w.render_frame(cx);
+        w.click("keep-settings", cx);
         assert!(requests.try_recv().is_err());
     })
     .await;

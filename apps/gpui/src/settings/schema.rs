@@ -74,8 +74,7 @@ pub fn fields(section: Section) -> &'static [Field] {
     use Section::*;
     match section {
         Server => &[
-            Input("local_port", "Local port", Integer(1, 65535)),
-            Input("network_port", "Network port", Integer(1, 65535)),
+            Input("server_port", "Port", Integer(1, 65535)),
             Input("client_name", "App name", Required("Name for this API key")),
         ],
         Engine => &[

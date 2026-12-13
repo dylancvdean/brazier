@@ -22,14 +22,18 @@ impl Section {
 
 pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
     if section == Server {
-        if !api.origin().starts_with("http://") {
+        if !api.is_local() {
             return Ok(json!({"remote":true}));
         }
         let access = crate::pairing::access_status(api).await?;
         let clients = api.list("/api/v1/auth/clients").await?;
+        let lan_address = crate::pairing::Route::Automatic.local_address().ok();
         return Ok(
-            json!({"local_port":access["local_api_port"].as_u64().unwrap_or(7615),
-            "network_port":access["port"].as_u64().unwrap_or(7614),"access":access,"clients":clients}),
+            json!({"server_port":access["openai_server"]["port"].as_u64().unwrap_or(7614),
+            "enabled":access["openai_server"]["enabled"],"localhost_only":access["openai_server"]["localhost_only"],
+            "require_api_key":access["openai_server"]["require_api_key"],
+            "allow_insecure_remote":access["openai_server"]["allow_insecure_remote"],"access":access,
+            "lan_address":lan_address,"clients":clients}),
         );
     }
     let mut data = get(api, section.path()).await?;
@@ -68,8 +72,7 @@ pub enum Change {
     Probe(Section, String),
     Automation(Method, String, Value),
     DreamSettings(Value),
-    LocalPort(Option<u16>),
-    NetworkPort(bool, u16),
+    OpenAiServer(Value),
 }
 
 fn merge(mut current: Value, original: &Value, patch: &Value) -> Result<Value> {
@@ -152,10 +155,6 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
             };
             return Ok((section, result));
         }
-        NetworkPort(enabled, port) => {
-            api.set_network_port(enabled, port).await?;
-            Server
-        }
         DreamSettings(patch) => {
             checked(
                 api.request(Method::PUT, "/api/v1/memories/settings")
@@ -164,10 +163,10 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
             .await?;
             Automations
         }
-        LocalPort(port) => {
+        OpenAiServer(settings) => {
             checked(
                 api.local_request("/api/v1/daemon/local-api")?
-                    .json(&json!({"port":port})),
+                    .json(&settings),
             )
             .await?;
             Server
@@ -190,33 +189,16 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
 // Issue a normal revocable inference client. The host keeps the hash and
 // returns the secret once. No additional listener is needed for issuance.
 pub(crate) async fn issue_key(api: &Daemon, name: &str) -> Result<(Value, String)> {
-    ensure!(
-        api.origin().starts_with("http://"),
-        "Switch to this computer to create a key"
-    );
+    ensure!(api.is_local(), "Switch to this computer to create a key");
     let name = name.trim();
     ensure!(!name.is_empty(), "Enter an app name");
-    let info = get(api, "/api/v1/daemon/info").await?;
-    let pairs = "/api/v1/auth/pairings";
-    let pair = checked(api.request(Method::POST, pairs).json(&json!({
-        "client_name":name,"scopes":["inference"],"ttl_seconds":60
-    })))
+    let mut issued = checked(
+        api.local_request("/api/v1/auth/clients")?
+            .json(&json!({"name":name})),
+    )
     .await?
     .json::<Value>()
     .await?;
-    let id = segment(pair["pairing"]["id"].as_str().context("Invalid pairing")?)?;
-    let url = format!("{pairs}/{id}");
-    let claim = checked(
-        api.request(Method::POST, &format!("{url}/claim"))
-            .json(&json!({
-                "code":pair["code"],"expected_daemon_instance_id":info["daemon"]["instance_id"]
-            })),
-    )
-    .await;
-    if claim.is_err() {
-        let _ = api.request(Method::DELETE, &url).send().await;
-    }
-    let mut issued = claim?.json::<Value>().await?;
     let key = issued["api_key"]
         .as_str()
         .context("Missing API key")?
@@ -352,7 +334,12 @@ mod daemon_tests {
             .port();
         let client = reqwest::Client::builder().no_proxy().build()?;
         let url = format!("http://127.0.0.1:{port}/v1/models");
-        save(&api, Change::LocalPort(Some(port))).await?;
+        let configure = |enabled, localhost_only, require_api_key, port| {
+            Change::OpenAiServer(json!({"enabled":enabled,"localhost_only":localhost_only,
+                "require_api_key":require_api_key,"port":port}))
+        };
+        assert_eq!(load(&api, Server).await?["enabled"], false);
+        save(&api, configure(true, true, true, port)).await?;
         assert!(!client.get(&url).send().await?.status().is_success());
         let (device, key) = issue_key(&api, "Test client").await?;
         let management = client
@@ -369,22 +356,75 @@ mod daemon_tests {
         assert_eq!(access["local_api_port"], port);
         let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
         assert!(
-            save(&api, Change::LocalPort(Some(occupied.local_addr()?.port())))
+            save(
+                &api,
+                configure(true, true, true, occupied.local_addr()?.port())
+            )
+            .await
+            .is_err()
+        );
+        assert!(request().send().await?.status().is_success());
+        assert!(
+            save(&api, configure(true, false, false, port))
                 .await
                 .is_err()
         );
-        assert!(request().send().await?.status().is_success());
+        assert!(!client.get(&url).send().await?.status().is_success());
+        save(&api, configure(true, true, false, port)).await?;
+        let settings = load(&api, Server).await?;
+        assert_eq!(settings["require_api_key"], false);
+        assert_eq!(settings["localhost_only"], true);
+        assert!(client.get(&url).send().await?.status().is_success());
+        assert_eq!(
+            client
+                .get(&url)
+                .header("X-Forwarded-For", "192.0.2.1")
+                .send()
+                .await?
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert!(
+            client
+                .get(format!("http://127.0.0.1:{port}/api/v1/daemon/info"))
+                .send()
+                .await?
+                .status()
+                .is_success()
+        );
         drop(api);
         let api = Daemon::connect(dir.path(), &bin).await?;
+        assert_eq!(load(&api, Server).await?["require_api_key"], false);
+        assert!(client.get(&url).send().await?.status().is_success());
+        save(&api, configure(true, true, true, port)).await?;
+        assert!(!client.get(&url).send().await?.status().is_success());
         assert!(request().send().await?.status().is_success());
+        let network_port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        save(&api, configure(true, false, true, network_port)).await?;
+        let other_port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        save(&api, configure(true, false, true, other_port)).await?;
+        assert_eq!(load(&api, Server).await?["access"]["port"], other_port);
+        save(&api, configure(true, true, true, port)).await?;
         checked(api.request(
             Method::DELETE,
             &format!("/api/v1/auth/clients/{}", text(&device["id"])),
         ))
         .await?;
         assert!(!request().send().await?.status().is_success());
-        save(&api, Change::LocalPort(None)).await?;
+        save(&api, configure(false, true, true, port)).await?;
         assert!(request().send().await.is_err());
+        save(&api, configure(true, false, true, port)).await?;
+        assert_eq!(load(&api, Server).await?["access"]["listening"], true);
+        api.access(false).await?;
+        drop(api);
+        let api = Daemon::connect(dir.path(), &bin).await?;
+        let settings = load(&api, Server).await?;
+        assert_eq!(settings["enabled"], false);
+        assert_eq!(settings["access"]["listening"], false);
         Ok(())
     }
 }

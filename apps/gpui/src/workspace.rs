@@ -108,7 +108,7 @@ pub enum Action {
     Visit(Page),
     Configure(preferences::Change),
     SetModes(Value),
-    SupportBundle,
+    SupportBundle(Option<std::path::PathBuf>),
     Recommended(&'static str, Value),
     #[cfg(voice_enabled)]
     Snapshot(String, String),

@@ -25,6 +25,7 @@ use crate::db::Database;
 pub const DEFAULT_PAIRING_TTL_SECONDS: u64 = 5 * 60;
 pub const MAX_PAIRING_TTL_SECONDS: u64 = 15 * 60;
 pub const MAX_PAIRING_ATTEMPTS: u32 = 8;
+const APP_CLIENT_PREFIX: &str = "app-";
 
 #[derive(Debug)]
 pub struct PairingUnavailable;
@@ -71,6 +72,10 @@ pub struct ApiClient {
 }
 
 impl ApiClient {
+    pub fn is_app_key(&self) -> bool {
+        self.id.starts_with(APP_CLIENT_PREFIX)
+    }
+
     pub fn has_scope(&self, scope: ClientScope) -> bool {
         self.scopes.contains(&scope)
     }
@@ -230,6 +235,28 @@ fn client_token(client_id: &str) -> String {
 }
 
 impl Database {
+    pub async fn create_app_key(&self, name: &str) -> anyhow::Result<IssuedClientCredential> {
+        let name = valid_client_name(name)?;
+        let client_id = format!("{APP_CLIENT_PREFIX}{}", Uuid::new_v4());
+        let api_key = client_token(&client_id);
+        let client = sqlx::query_as::<_, ApiClientRow>(
+            r#"INSERT INTO api_clients(id, user_id, name, token_hash, scopes_json)
+               VALUES(?, ?, ?, ?, ?)
+               RETURNING id, user_id, name, scopes_json, created_at, last_used_at, revoked_at"#,
+        )
+        .bind(&client_id)
+        .bind(crate::users::ADMIN_USER_ID)
+        .bind(name)
+        .bind(digest(&api_key))
+        .bind(serde_json::to_string(&[ClientScope::Inference])?)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(IssuedClientCredential {
+            client: client_from_row(client)?,
+            api_key,
+        })
+    }
+
     /// Current daemon identity rendered as a durable execution snapshot.
     pub async fn execution_location(&self) -> anyhow::Result<ExecutionLocation> {
         Ok(self.daemon_identity(None).await?.execution_location())

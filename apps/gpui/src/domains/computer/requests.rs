@@ -13,7 +13,7 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
         Page::Computer => {
             let mut data = get(api, COMPUTER).await?;
-            if !cfg!(windows) && api.origin().starts_with("http://") {
+            if !cfg!(windows) && api.is_local() {
                 data["permissions"] = get(api, "/api/v1/computer/permissions").await?;
             }
             data

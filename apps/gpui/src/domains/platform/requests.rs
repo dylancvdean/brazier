@@ -48,13 +48,22 @@ pub(crate) async fn execute(
             .await?;
             Page::Modes
         }
-        SupportBundle => {
+        SupportBundle(path) => {
             let response = checked(
                 api.request(Method::GET, "/api/v1/support/bundle")
                     .timeout(Duration::from_secs(60)),
             )
             .await?;
-            *notice = save("support.zip", &response.bytes().await?)?;
+            let bytes = response.bytes().await?;
+            *notice = if let Some(path) = path {
+                let directory = path.parent().ok_or_else(|| anyhow::anyhow!("Choose a folder for the support bundle"))?;
+                let mut file = tempfile::NamedTempFile::new_in(directory)?;
+                std::io::Write::write_all(file.as_file_mut(), &bytes)?;
+                file.persist(&path)?;
+                format!("Saved {}", path.display())
+            } else {
+                save("support.zip", &bytes)?
+            };
             Page::Support
         }
         Access(on) => {

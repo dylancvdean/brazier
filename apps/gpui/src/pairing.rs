@@ -88,6 +88,61 @@ fn client(pin: &Value) -> Result<Client> {
     }
     Ok(builder.build()?)
 }
+
+fn manual_origin(input: &str, allow_http: bool) -> Result<String> {
+    use reqwest::Url;
+    use std::net::IpAddr;
+    let url = Url::parse(input.trim()).map_err(|_| anyhow::anyhow!("Enter a valid host origin"))?;
+    if url.scheme() != "http" {
+        return remote_origin(input.trim());
+    }
+    ensure!(
+        allow_http,
+        "Enable unencrypted HTTP for this trusted private network"
+    );
+    let private = match url
+        .host_str()
+        .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+    {
+        Some(IpAddr::V4(ip)) => {
+            let [a, b, ..] = ip.octets();
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || a == 100 && (64..=127).contains(&b)
+        }
+        Some(IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+        None => false,
+    };
+    ensure!(
+        private,
+        "HTTP requires a private IP address, not a DNS name or public address"
+    );
+    ensure!(
+        url.port() != Some(0)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Enter an HTTP origin without a path or credentials"
+    );
+    Ok(url.origin().ascii_serialization())
+}
+
+fn manual_client(origin: &str, pin: &Value) -> Result<Client> {
+    if origin.starts_with("http://") {
+        ensure!(pin.is_null(), "A certificate fingerprint requires HTTPS");
+        return Ok(Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .build()?);
+    }
+    client(pin)
+}
 const PAIRS: &str = "/api/v1/auth/pairings";
 fn validate(invite: &Value) -> Result<String> {
     let id_ok = |v: &Value| {
@@ -146,7 +201,7 @@ pub struct Profile {
 
 impl Profile {
     fn from_shared(p: &Value) -> Option<Self> {
-        let origin = remote_origin(p["baseUrl"].as_str()?).ok()?;
+        let origin = manual_origin(p["baseUrl"].as_str()?, p["allowPrivateHttp"] == true).ok()?;
         let id = p["id"].as_str()?.trim();
         let name = p["name"].as_str().unwrap_or_default().trim();
         (!id.is_empty()).then(|| Self {
@@ -162,7 +217,13 @@ impl Profile {
     }
 }
 
-pub async fn claim(review: Value, save: bool) -> Result<(Daemon, Option<Profile>)> {
+pub struct Connected {
+    pub daemon: Daemon,
+    pub profile: Option<Profile>,
+    pub warning: Option<String>,
+}
+
+pub async fn claim(review: Value, save: bool) -> Result<Connected> {
     let invite = &review["invite"];
     let origin = validate(invite)?;
     let id = text(&invite["pairingId"]);
@@ -183,18 +244,25 @@ pub async fn claim(review: Value, save: bool) -> Result<(Daemon, Option<Profile>
     let key = text(&data["api_key"]);
     let (candidate, _) =
         Daemon::verified(client, origin.clone(), key.clone(), Some(instance)).await?;
+    let mut connected = Connected {
+        daemon: candidate,
+        profile: None,
+        warning: None,
+    };
     if save {
         let name = text(&review["preview"]["daemon"]["display_name"]);
         let profile = json!({"id":uuid::Uuid::new_v4(),"name":name,"baseUrl":origin,
             "apiKey":key,"daemonInstanceId":instance,"certificateSha256":invite["certificateSha256"],"followsHostName":true});
-        shared(json!({"operation":"upsert","profile":profile}))
+        if shared(json!({"operation":"save","profile":profile}))
             .await
-            .context(
-                "Paired but could not save. Revoke this device on the host before pairing again",
-            )?;
-        return Ok((candidate, Profile::from_shared(&profile)));
+            .is_ok()
+        {
+            connected.profile = Profile::from_shared(&profile);
+        } else {
+            connected.warning = Some("Paired for this session only. Check your OS credential store; revoke this device on the host before pairing again.".into());
+        }
     }
-    Ok((candidate, None))
+    Ok(connected)
 }
 
 // The existing daemon helper owns credential storage. Never forward the raw
@@ -223,23 +291,25 @@ async fn shared(request: Value) -> Result<Vec<Value>> {
     ensure!(
         result.status.success(),
         if cfg!(target_os = "macos") {
-            "Could not access shared connections. Check Keychain access."
+            "Could not access Keychain. Unlock it or connect once without saving."
+        } else if cfg!(windows) {
+            "Could not access Windows Credential Manager. Check access or connect once without saving."
         } else {
-            "Could not access saved connections."
+            "Could not access saved connections. Unlock or start your desktop keyring (Secret Service), or connect once without saving."
         }
     );
     let mut response: Value = serde_json::from_slice(&result.stdout)?;
     Ok(serde_json::from_value(response["profiles"].take())?)
 }
 pub async fn saved() -> Result<Vec<Profile>> {
-    Ok(shared(json!({"operation":"list"}))
+    Ok(shared(json!({"operation":"metadata"}))
         .await?
         .iter()
         .filter_map(Profile::from_shared)
         .collect())
 }
 async fn lookup(id: &str) -> Result<Value> {
-    shared(json!({"operation":"list"}))
+    shared(json!({"operation":"get","id":id}))
         .await?
         .into_iter()
         .find(|p| p["id"] == id)
@@ -247,7 +317,7 @@ async fn lookup(id: &str) -> Result<Value> {
 }
 
 pub async fn forget(id: &str) -> Result<()> {
-    shared(json!({"operation":"delete","id":id})).await?;
+    shared(json!({"operation":"forget","id":id})).await?;
     Ok(())
 }
 
@@ -258,6 +328,7 @@ pub struct Connection {
     pub pin: String,
     pub key: String,
     pub save: bool,
+    pub allow_private_http: bool,
 }
 
 fn certificate_pin(input: &str) -> Result<Value> {
@@ -272,16 +343,18 @@ fn certificate_pin(input: &str) -> Result<Value> {
     Ok(json!(input.to_ascii_lowercase()))
 }
 
-pub async fn connect(form: &Connection) -> Result<(Daemon, Option<Profile>)> {
-    let origin = remote_origin(&form.address)?;
+pub async fn connect(form: &Connection) -> Result<Connected> {
+    let origin = manual_origin(&form.address, form.allow_private_http)?;
     let pin = certificate_pin(&form.pin)?;
+    let client = manual_client(&origin, &pin)?;
     let old = match &form.id {
         Some(id) => lookup(id).await?,
         None => Value::Null,
     };
     let key = if form.key.is_empty() {
         ensure!(
-            remote_origin(&text(&old["baseUrl"]))? == origin && old["certificateSha256"] == pin,
+            manual_origin(&text(&old["baseUrl"]), old["allowPrivateHttp"] == true)? == origin
+                && old["certificateSha256"] == pin,
             "Enter the API key again when changing the address or certificate"
         );
         text(&old["apiKey"])
@@ -289,14 +362,18 @@ pub async fn connect(form: &Connection) -> Result<(Daemon, Option<Profile>)> {
         form.key.clone()
     };
     let (candidate, identity) = Daemon::verified(
-        client(&pin)?,
+        client,
         origin.clone(),
         key.clone(),
         old["daemonInstanceId"].as_str(),
     )
     .await?;
     if !form.save {
-        return Ok((candidate, None));
+        return Ok(Connected {
+            daemon: candidate,
+            profile: None,
+            warning: None,
+        });
     }
     ensure!(
         identity["instance_id"].is_string(),
@@ -311,23 +388,32 @@ pub async fn connect(form: &Connection) -> Result<(Daemon, Option<Profile>)> {
         "id": form.id.clone().unwrap_or_else(||uuid::Uuid::new_v4().to_string()),
         "name": name, "baseUrl": origin, "apiKey": key, "certificateSha256": pin,
         "daemonInstanceId": identity["instance_id"], "followsHostName":form.name.is_empty(),
-        "agentOnThisComputer": old["agentOnThisComputer"] == true
+        "agentOnThisComputer": old["agentOnThisComputer"] == true,
+        "allowPrivateHttp": origin.starts_with("http://")
     });
-    shared(json!({"operation":"upsert", "profile":profile})).await?;
-    Ok((candidate, Profile::from_shared(&profile)))
+    shared(json!({"operation":"save", "profile":profile})).await?;
+    Ok(Connected {
+        daemon: candidate,
+        profile: Profile::from_shared(&profile),
+        warning: None,
+    })
 }
 
-pub async fn reconnect(id: &str) -> Result<(Daemon, Option<Profile>)> {
+pub async fn reconnect(id: &str) -> Result<Connected> {
     let p = lookup(id).await?;
     let profile = Profile::from_shared(&p).context("Invalid host profile")?;
     let (candidate, _) = Daemon::verified(
-        client(&p["certificateSha256"])?,
+        manual_client(&profile.origin, &p["certificateSha256"])?,
         profile.origin.clone(),
         text(&p["apiKey"]),
         p["daemonInstanceId"].as_str(),
     )
     .await?;
-    Ok((candidate, Some(profile)))
+    Ok(Connected {
+        daemon: candidate,
+        profile: Some(profile),
+        warning: None,
+    })
 }
 
 pub const USERS: &str = "/api/v1/auth/users";
@@ -343,7 +429,7 @@ pub async fn access_status(api: &Daemon) -> Result<Value> {
 }
 
 pub async fn devices(api: &Daemon) -> Result<Value> {
-    let status = if api.origin().starts_with("http://") {
+    let status = if api.is_local() {
         access_status(api).await?
     } else {
         Value::Null
@@ -377,6 +463,15 @@ pub enum Route {
 }
 
 impl Route {
+    pub(crate) fn local_address(self) -> Result<std::net::Ipv4Addr> {
+        self.address(
+            if_addrs::get_if_addrs()?
+                .into_iter()
+                .filter(|i| i.is_oper_up())
+                .map(|i| (i.name.clone(), i.ip())),
+        )
+    }
+
     fn address(
         self,
         interfaces: impl Iterator<Item = (String, std::net::IpAddr)>,
@@ -455,15 +550,10 @@ pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
     let daemon = &info["daemon"];
     let origin = if !form.address.is_empty() {
         shareable(&form.address)?
-    } else if api.origin().starts_with("https://") {
+    } else if !api.is_local() {
         shareable(api.origin())?
     } else {
-        let ip = form.route.address(
-            if_addrs::get_if_addrs()?
-                .into_iter()
-                .filter(|i| i.is_oper_up())
-                .map(|i| (i.name.clone(), i.ip())),
-        )?;
+        let ip = form.route.local_address()?;
         let mut access = access_status(api).await?;
         if access["listening"] != true {
             api.access(true).await?;
@@ -547,6 +637,49 @@ fn qr_png(input: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_pairing_qr_can_be_imported() -> Result<()> {
+        let invite = "brazier-pairing:test-invitation";
+        let bytes = qr_png(invite)?;
+        let image =
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.into_luma8();
+        assert_eq!(crate::scanner::decode(image)?, invite);
+        assert!(crate::scanner::decode(image::GrayImage::new(32, 32)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn manual_http_requires_opt_in_and_a_private_literal() {
+        for origin in [
+            "http://127.0.0.1:7615",
+            "http://10.0.0.1",
+            "http://100.64.0.1",
+            "http://169.254.1.1",
+            "http://172.31.0.1",
+            "http://192.168.1.1",
+            "http://[::1]",
+            "http://[fd00::1]",
+        ] {
+            assert!(manual_origin(origin, false).is_err(), "{origin}");
+            assert_eq!(manual_origin(origin, true).unwrap(), origin);
+        }
+        for origin in [
+            "http://8.8.8.8",
+            "http://100.128.0.1",
+            "http://host.local",
+            "http://192.168.1.1:0",
+            "http://[2001:db8::1]",
+            "http://[::ffff:8.8.8.8]",
+            "http://secret@192.168.1.1",
+            "http://192.168.1.1/path",
+            "http://192.168.1.1?#",
+        ] {
+            assert!(manual_origin(origin, true).is_err(), "{origin}");
+        }
+        assert!(manual_client("http://127.0.0.1", &json!("f".repeat(64))).is_err());
+        assert!(manual_origin("https://example.com", false).is_ok());
+    }
     #[test]
     #[cfg(target_os = "macos")]
     #[ignore = "requires macOS Vision and the Swift compiler"]

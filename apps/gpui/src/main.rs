@@ -13,7 +13,6 @@ mod manage_extras;
 mod onboarding;
 mod pairing;
 mod panels;
-#[cfg(mac_bundle)]
 mod scanner;
 mod session;
 mod settings;
@@ -546,8 +545,6 @@ impl Desktop {
             if self.page == Page::Updates {
                 self.updater.check();
             }
-            #[cfg(not(sparkle))]
-            self.updater.check_if_idle();
             self.page = Page::Updates;
             self.sidebar_visible = true;
             self.status.clear();
@@ -560,6 +557,10 @@ impl Desktop {
             self.panel = Value::Null;
             return;
         }
+        if matches!(job, Job::Work(Command::Visit(Page::Support))) {
+            self.page = Page::Support;
+            self.panel = Value::Null;
+        }
         // Keep the loaded page and its form together until the new panel arrives.
         if let Job::Work(Command::Visit(page)) = &job
             && *page != self.page
@@ -570,6 +571,7 @@ impl Desktop {
             Job::Connect(_) | Job::Work(Command::Reconnect(_) | Command::Claim(..)) => {
                 "Connecting…"
             }
+            Job::RecoverLocal => "Reconnecting to the local daemon…",
             Job::Send { .. } | Job::Regenerate { .. } => "Sending…",
             Job::Work(Command::Desktop(..)) => {
                 self.page = Page::Control;
@@ -788,7 +790,7 @@ impl Desktop {
                     self.options.files.retain(|p| p != &file);
                 }
             }
-            Event::Host(host, profile) => {
+            Event::Host(host, profile, warning) => {
                 for (_, (_, task)) in self.queued_in_flight.drain() {
                     task.abort();
                 }
@@ -828,6 +830,9 @@ impl Desktop {
                 self.file.update(cx, |s, cx| s.set_value("", window, cx));
                 self.panel = Value::Null;
                 self.receive(Event::Thread(String::new(), vec![]), window, cx);
+                if let Some(warning) = warning {
+                    self.notice = warning;
+                }
             }
             Event::Panel(page, mut data, notice) => {
                 if page == Page::Host {

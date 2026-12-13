@@ -544,14 +544,13 @@ pub fn discovery_candidates(data_dir: &Path, path_env: Option<&str>) -> Vec<Path
 }
 
 pub fn binary_appears_runnable(path: &Path) -> bool {
-    std::process::Command::new(path)
+    crate::runtime_process::std_command(path)
         .arg("-h")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|status| status.success() || status.code().is_some())
-        .unwrap_or(false)
+        .is_ok_and(crate::runtime_process::probe_launched)
 }
 
 /// Stable model id for a whisper weight file under `models/whisper`.
@@ -819,7 +818,7 @@ pub async fn transcribe_with_context(
     let output_txt = PathBuf::from(format!("{}.txt", output_base.display()));
     let _ = tokio::fs::remove_file(&output_txt).await;
 
-    let mut command = Command::new(request.binary);
+    let mut command = crate::runtime_process::command(request.binary);
     command
         .arg("-m")
         .arg(request.model)
@@ -853,7 +852,7 @@ pub async fn transcribe_with_context(
     }
 
     // Fallback: some builds print the transcript to stdout.
-    let mut command = Command::new(request.binary);
+    let mut command = crate::runtime_process::command(request.binary);
     command
         .kill_on_drop(true)
         .arg("-m")

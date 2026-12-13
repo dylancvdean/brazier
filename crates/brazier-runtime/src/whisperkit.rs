@@ -11,7 +11,6 @@ use std::{
 };
 
 use anyhow::Context;
-use tokio::process::Command;
 
 use crate::builds;
 
@@ -47,14 +46,13 @@ pub fn binary_appears_runnable(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
-    std::process::Command::new(path)
+    crate::runtime_process::std_command(path)
         .arg("--help")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|status| status.success() || status.code().is_some())
-        .unwrap_or(false)
+        .is_ok_and(crate::runtime_process::probe_launched)
 }
 
 /// Resolve a WhisperKit CLI: settings override, then source builds, then PATH.
@@ -164,7 +162,7 @@ pub async fn transcribe(request: TranscribeRequest<'_>) -> anyhow::Result<String
         .await
         .context("create whisperkit tokenizer cache")?;
 
-    let mut command = Command::new(request.binary);
+    let mut command = crate::runtime_process::command(request.binary);
     command
         .arg("transcribe")
         .arg("--audio-path")
