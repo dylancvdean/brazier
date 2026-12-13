@@ -199,6 +199,12 @@ impl Desktop {
                 self.voice.chat_stream.push_str(&delta);
             }
             VoiceEvent::ConversationSynced { id, messages } => {
+                if self.chat.is_empty()
+                    && !id.is_empty()
+                    && let Some(bound) = self.voice.agent_sessions.remove("")
+                {
+                    self.voice.agent_sessions.entry(id.clone()).or_insert(bound);
+                }
                 self.chat = id;
                 self.messages = messages;
                 self.leaf = None;
