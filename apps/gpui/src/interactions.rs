@@ -97,6 +97,31 @@ async fn selecting_a_zot_closes_the_creation_form(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn a_zot_reply_is_cached_in_chat_mode_without_marking_it_read(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        let overview = json!({
+            "settings":{"persistent_agent_enabled":true},
+            "agents":[{"id":"primary","name":"Zot","status":"active"}]
+        });
+        let messages = vec![json!({"content":"Saved reply"})];
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(Page::Zots, overview.clone(), String::new()),
+                w,
+                cx,
+            );
+            v.page = Page::Chat;
+            assert!(!v.zot_detail_loaded("primary", messages.clone(), vec![]));
+            assert_eq!(v.zots.messages, messages);
+            v.receive(Event::Panel(Page::Zots, overview, String::new()), w, cx);
+            assert_eq!(v.zots.messages, messages);
+            assert!(v.zot_detail_loaded("primary", messages, vec![]));
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn sidebar_toggle_preserves_width_and_workspace(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         assert_eq!(view.read(cx).sidebar_width, crate::shell::SIDEBAR_IDEAL);

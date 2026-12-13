@@ -152,16 +152,11 @@ impl Desktop {
         cx.notify();
     }
 
-    fn zot_load_detail(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.page != Page::Zots
-            || self.panel["settings"]["persistent_agent_enabled"] != true
-            || self.zots.creating
-        {
-            return;
-        }
+    pub(crate) fn zot_load_detail(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
+        let current = client.clone();
         let agent_id = id.to_owned();
         self.zots.loading = true;
         let handle = self.runtime.spawn(async move {
@@ -172,14 +167,6 @@ impl Desktop {
             .await?
             .json::<Value>()
             .await?;
-            let _ = client
-                .request(
-                    Method::POST,
-                    &format!("/api/v1/automations/agents/{agent_id}/messages/read"),
-                )
-                .json(&json!({}))
-                .send()
-                .await;
             let act_resp = checked(client.request(Method::GET, "/api/v1/automations/activity"))
                 .await
                 .ok();
@@ -202,13 +189,29 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
+                if !v
+                    .queue_client
+                    .as_ref()
+                    .is_some_and(|q| Arc::ptr_eq(&current, &q.api()))
+                {
+                    return;
+                }
                 v.zots.loading = false;
                 match result {
                     Ok((agent_id, messages, activity)) => {
-                        if v.zots.selected_id.as_deref() == Some(agent_id.as_str()) {
-                            v.zots.messages = messages;
-                            v.zots.activity = activity;
-                            v.zots.scroll.scroll_to_bottom();
+                        if v.zot_detail_loaded(&agent_id, messages, activity) {
+                            v.runtime.spawn(async move {
+                                let _ = current
+                                    .request(
+                                        Method::POST,
+                                        &format!(
+                                            "/api/v1/automations/agents/{agent_id}/messages/read"
+                                        ),
+                                    )
+                                    .json(&json!({}))
+                                    .send()
+                                    .await;
+                            });
                         }
                     }
                     Err(e) => v.zots.error = Some(format!("{e:#}")),
@@ -217,6 +220,30 @@ impl Desktop {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn zot_detail_loaded(
+        &mut self,
+        id: &str,
+        messages: Vec<Value>,
+        activity: Vec<Value>,
+    ) -> bool {
+        if self.zots.selected_id.as_deref() != Some(id) {
+            return false;
+        }
+        self.zots.messages = messages;
+        self.zots.activity = activity;
+        self.zots.scroll.scroll_to_bottom();
+        self.page == Page::Zots
+            && self.zots.tab == ZotTab::Chat
+            && self.panel["settings"]["persistent_agent_enabled"] == true
+            && !self.zots.creating
+    }
+
+    fn reload_selected_zot(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.zots.selected_id.clone() {
+            self.zot_load_detail(&id, cx);
+        }
     }
 
     pub fn zot_send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -484,6 +511,7 @@ impl Desktop {
                 segment("zot-tab-chat", "Chat", self.zots.tab == ZotTab::Chat, cx).on_click(
                     cx.listener(|v, _, _, cx| {
                         v.zots.tab = ZotTab::Chat;
+                        v.reload_selected_zot(cx);
                         cx.notify();
                     }),
                 ),
@@ -1502,6 +1530,7 @@ impl Desktop {
                             body.child(control("create-zot-cancel", "Cancel", false, cx).on_click(
                                 cx.listener(|view, _, _, cx| {
                                     view.zots.creating = false;
+                                    view.reload_selected_zot(cx);
                                     cx.notify();
                                 }),
                             ))

@@ -907,6 +907,11 @@ impl Desktop {
                 self.notice = notice;
                 if let Some(id) = auto_select_zot {
                     self.select_zot(id, window, cx);
+                } else if self.page == Page::Zots
+                    && self.panel["settings"]["persistent_agent_enabled"] == true
+                    && let Some(id) = self.zots.selected_id.clone()
+                {
+                    self.zot_load_detail(&id, cx);
                 }
             }
             Event::Library(chats, models, downloads, modes, scope, client) => {
