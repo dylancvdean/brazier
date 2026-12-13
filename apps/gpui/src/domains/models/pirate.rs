@@ -42,7 +42,12 @@ pub(super) async fn run(api: &Daemon, op: Operation, query: &str) -> Result<Valu
             )
             .await?;
         }
-        Operation::Settings(settings) => {
+        Operation::Settings(patch) => {
+            let mut current = get(api, &format!("{ROOT}/torrents")).await?;
+            let settings = current["settings"]
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("Torrent settings missing from host response"))?;
+            settings.extend(patch.as_object().expect("settings patch").clone());
             checked(
                 api.request(Method::PUT, &format!("{ROOT}/settings"))
                     .json(&settings),
@@ -88,10 +93,10 @@ const LIMITS: [(&str, &str); 3] = [
 ];
 
 fn limit_settings(original: &Value, limits: [&str; 3]) -> Result<Value> {
-    let mut settings = original.clone();
+    let mut patch = json!({});
     for (i, raw) in limits.into_iter().enumerate() {
         let (key, label) = LIMITS[i];
-        settings[key] = if i == 2 {
+        let value = if i == 2 {
             let ratio: f64 = raw.trim().parse()?;
             ensure!((0.0..=1000.0).contains(&ratio), "{label} must be 0–1000.");
             json!(ratio)
@@ -100,8 +105,11 @@ fn limit_settings(original: &Value, limits: [&str; 3]) -> Result<Value> {
             ensure!(rate <= 4_000_000, "{label} must be 0–4000000.");
             json!(rate)
         };
+        if value != original[key] {
+            patch[key] = value;
+        }
     }
-    Ok(settings)
+    Ok(patch)
 }
 
 impl Form {
@@ -312,12 +320,10 @@ impl Desktop {
         .into_iter()
         .enumerate()
         {
-            let mut patch = settings.clone();
-            patch["seeding_enabled"] = json!(enabled);
             choices = choices.child(self.pirate_button(
                 ("seed-choice", i),
                 label,
-                Operation::Settings(patch),
+                Operation::Settings(json!({"seeding_enabled":enabled})),
                 settings["seeding_enabled"] == enabled,
                 cx,
             ));
@@ -342,7 +348,10 @@ impl Desktop {
                         .each_ref()
                         .map(|input| input.read(cx).value().to_string());
                     match limit_settings(&original, raw.each_ref().map(String::as_str)) {
-                        Ok(settings) => v.pirate(Operation::Settings(settings), cx),
+                        Ok(settings) if settings != json!({}) => {
+                            v.pirate(Operation::Settings(settings), cx)
+                        }
+                        Ok(_) => {}
                         Err(error) => v.notice = format!("Invalid torrent limits: {error}"),
                     }
                     cx.notify();
@@ -495,13 +504,11 @@ mod tests {
     use super::{json, limit_settings};
 
     #[test]
-    fn pirate_limits_keep_the_explicit_seeding_choice() {
-        let original = json!({"seeding_enabled":false});
+    fn pirate_limits_patch_only_changed_fields() {
+        let original =
+            json!({"seeding_enabled":false,"download_kib":0,"upload_kib":1024,"seed_ratio":1.0});
         let patch = limit_settings(&original, ["0", "2048", "1.5"]).unwrap();
-        assert_eq!(
-            patch,
-            json!({"seeding_enabled":false,"download_kib":0,"upload_kib":2048,"seed_ratio":1.5})
-        );
+        assert_eq!(patch, json!({"upload_kib":2048,"seed_ratio":1.5}));
         assert!(limit_settings(&original, ["0", "2048", "NaN"]).is_err());
     }
 }
