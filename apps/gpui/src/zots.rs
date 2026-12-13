@@ -153,6 +153,12 @@ impl Desktop {
     }
 
     fn zot_load_detail(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.page != Page::Zots
+            || self.panel["settings"]["persistent_agent_enabled"] != true
+            || self.zots.creating
+        {
+            return;
+        }
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
@@ -360,6 +366,9 @@ impl Desktop {
     }
 
     pub fn zots_sidebar_list(&self, cx: &Context<Self>) -> Div {
+        if self.panel["settings"]["persistent_agent_enabled"] != true {
+            return column();
+        }
         let agents = self.panel["agents"]
             .as_array()
             .map(Vec::as_slice)

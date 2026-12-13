@@ -862,31 +862,33 @@ impl Desktop {
                         .unwrap_or_default();
                 }
                 self.loading_page = None;
-                let auto_select_zot = if page == Page::Zots {
-                    let existing = self.zots.selected_id.as_deref();
-                    let still_valid = existing.is_some_and(|id| {
-                        data["agents"]
-                            .as_array()
-                            .is_some_and(|list| list.iter().any(|a| a["id"] == id))
-                    });
-                    if still_valid {
-                        existing
-                            .filter(|id| {
-                                !panels::entries(&self.panel["agents"])
-                                    .iter()
-                                    .any(|a| a["id"] == *id)
-                            })
-                            .map(str::to_owned)
+                let auto_select_zot =
+                    if page == Page::Zots && data["settings"]["persistent_agent_enabled"] == true {
+                        let existing = self.zots.selected_id.as_deref();
+                        let still_valid = existing.is_some_and(|id| {
+                            data["agents"]
+                                .as_array()
+                                .is_some_and(|list| list.iter().any(|a| a["id"] == id))
+                        });
+                        if still_valid {
+                            existing
+                                .filter(|id| {
+                                    self.panel["settings"]["persistent_agent_enabled"] != true
+                                        || !panels::entries(&self.panel["agents"])
+                                            .iter()
+                                            .any(|a| a["id"] == *id)
+                                })
+                                .map(str::to_owned)
+                        } else {
+                            data["agents"]
+                                .as_array()
+                                .and_then(|list| list.iter().find(|a| a["status"] != "retired"))
+                                .and_then(|a| a["id"].as_str())
+                                .map(str::to_owned)
+                        }
                     } else {
-                        data["agents"]
-                            .as_array()
-                            .and_then(|list| list.iter().find(|a| a["status"] != "retired"))
-                            .and_then(|a| a["id"].as_str())
-                            .map(str::to_owned)
-                    }
-                } else {
-                    None
-                };
+                        None
+                    };
                 self.page = page;
                 if self.page == Page::Generate
                     && let Some(items) = data["data"].as_array()

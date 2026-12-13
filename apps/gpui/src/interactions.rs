@@ -48,10 +48,22 @@ async fn in_workspace(
 async fn disabled_zots_offer_a_path_to_automations_settings(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
-            v.page = Page::Zots;
-            v.panel = json!({"settings":{"persistent_agent_enabled":false}});
-            cx.notify();
+            v.receive(
+                Event::Panel(
+                    Page::Zots,
+                    json!({
+                        "settings":{"persistent_agent_enabled":false},
+                        "agents":[{"id":"primary","name":"Zot","status":"active","unread_count":2}]
+                    }),
+                    String::new(),
+                ),
+                w,
+                cx,
+            );
         });
+        assert!(view.read(cx).zots.selected_id.is_none());
+        w.render_frame(cx);
+        assert!(w.try_find(("zot-nav", 0usize)).is_none());
         w.click("zot-setup-automations", cx);
         assert!(matches!(
             requests.try_recv(),
