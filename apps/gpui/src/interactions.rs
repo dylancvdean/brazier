@@ -115,6 +115,20 @@ async fn reopening_a_streaming_conversation_selects_it_again(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+async fn attachment_picker_does_not_open_while_streaming(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.streaming = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("file", cx);
+    })
+    .await;
+    assert!(!cx.did_prompt_for_paths());
+}
+
+#[gpui_kit::test]
 async fn trailing_chat_completion_preserves_the_rest_of_the_draft(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         w.input("Explain /mo", cx);

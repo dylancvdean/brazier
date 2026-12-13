@@ -417,12 +417,12 @@ impl Desktop {
             .w_full()
             .child(
                 icon_button("file", Glyph::Paperclip, "Attach files")
-                    .disabled(self.busy)
+                    .disabled(!self.can_attach())
                     .on_click(cx.listener(|v, _, _, cx| v.pick_file(false, cx))),
             )
             .child(
                 icon_button("paste-img", Glyph::Image, "Paste image from clipboard")
-                    .disabled(self.busy)
+                    .disabled(!self.can_attach())
                     .on_click(cx.listener(|v, _, _, cx| v.paste_clipboard_image(cx))),
             )
             .when(!private, |d| {
@@ -633,6 +633,9 @@ impl Desktop {
     }
 
     pub(crate) fn pick_file(&mut self, import: bool, cx: &mut Context<Self>) {
+        if !import && !self.can_attach() {
+            return;
+        }
         let context = self.chat_revision;
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
