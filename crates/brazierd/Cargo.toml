@@ -22,6 +22,7 @@ brazier-storage = { path = "../brazier-storage" }
 clap.workspace = true
 futures.workspace = true
 hex.workspace = true
+http-body = "1"
 if-addrs = "0.14"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
 reqwest.workspace = true

@@ -1353,6 +1353,7 @@ dependencies = [
  "clap",
  "futures",
  "hex",
+ "http-body",
  "http-body-util",
  "if-addrs",
  "keyring",

@@ -1,3 +1,4 @@
+mod active_requests;
 mod agent_harness;
 pub mod api;
 pub mod automations;
@@ -71,27 +72,7 @@ pub struct AppState {
     pub video_requests: Arc<api::VideoRequests>,
     /// Background scheduler and cancellation registry for Zot, scheduled tasks, and dreaming.
     pub automations: Arc<automations::AutomationsRuntime>,
-    pub client_connections: Arc<ClientConnections>,
-}
-
-#[derive(Default)]
-pub struct ClientConnections(std::sync::Mutex<std::collections::HashMap<String, tls::Connections>>);
-
-impl ClientConnections {
-    fn register(&self, id: &str, connection: &tls::Connection) {
-        self.0
-            .lock()
-            .unwrap()
-            .entry(id.to_owned())
-            .or_default()
-            .insert(connection);
-    }
-
-    fn close(&self, id: &str) {
-        if let Some(connections) = self.0.lock().unwrap().remove(id) {
-            connections.close();
-        }
-    }
+    pub client_requests: Arc<active_requests::ClientRequests>,
 }
 
 impl AppState {

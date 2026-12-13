@@ -1101,16 +1101,26 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         {
             return StatusCode::NOT_FOUND.into_response();
         }
-        if let Some(id) = context.client_id.as_deref() {
-            state.client_connections.register(id, connection);
-            if !state.db.api_client_is_active(id).await.unwrap_or(false) {
-                connection.close.send_replace(true);
-                return StatusCode::UNAUTHORIZED.into_response();
-            }
-        }
+    }
+    let permit = context
+        .client_id
+        .as_deref()
+        .map(|id| state.client_requests.register(id));
+    if let Some(id) = context.client_id.as_deref()
+        && !state.db.api_client_is_active(id).await.unwrap_or(false)
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     request.extensions_mut().insert(context);
-    next.run(request).await
+    if let Some(mut permit) = permit {
+        tokio::select! {
+            biased;
+            _ = permit.cancelled() => StatusCode::UNAUTHORIZED.into_response(),
+            response = next.run(request) => permit.protect(response),
+        }
+    } else {
+        next.run(request).await
+    }
 }
 
 /// The device a paired credential belongs to, as its user. A device whose
@@ -1507,7 +1517,7 @@ async fn revoke_api_client(
             "client does not exist or is already revoked",
         ));
     }
-    state.client_connections.close(&id);
+    state.client_requests.cancel(&id);
     let voice = state.runtime.voice_state().await;
     if let Some(session) = voice.sessions.active_session().await
         && session.owner_client_id() == id
@@ -1686,7 +1696,7 @@ async fn delete_user(
     let deleting_blobs = BLOB_REFERENCES.write().await;
     let removed = state.db.delete_user(&id).await.map_err(user_change_error)?;
     for client in &clients {
-        state.client_connections.close(client);
+        state.client_requests.cancel(client);
     }
     // Their queued generations never start; one that is running stops, and
     // what it would have saved is dropped when it ends.
@@ -12672,7 +12682,7 @@ mod tests {
             gpu_queue: Arc::default(),
             video_requests: Arc::default(),
             automations: Arc::default(),
-            client_connections: Arc::default(),
+            client_requests: Arc::default(),
         }
     }
 
@@ -15632,6 +15642,73 @@ mod tests {
                 if response.status() == StatusCode::UNAUTHORIZED
         ));
         assert!(voice_owner_is_active(&state.db, "owner").await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn revoking_an_earlier_client_does_not_cut_off_a_reused_connection() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+        let first = state.db.create_app_key("First client").await.unwrap();
+        let second = state.db.create_app_key("Second client").await.unwrap();
+        let app = Router::new()
+            .route("/v1/peer", get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }))
+            .route("/v1/stream", get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
+                Sse::new(stream! {
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data(peer.to_string()));
+                    std::future::pending::<()>().await;
+                })
+            }))
+            .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let peer = client
+            .get(format!("{origin}/v1/peer"))
+            .bearer_auth(first.api_key)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let mut response = client
+            .get(format!("{origin}/v1/stream"))
+            .bearer_auth(second.api_key)
+            .send()
+            .await
+            .unwrap();
+        let chunk = response.chunk().await.unwrap().unwrap();
+        assert_eq!(chunk, format!("data: {peer}\n\n"));
+        let revoke = |id| {
+            revoke_api_client(
+                State(state.clone()),
+                Extension(AuthContext::owner("owner")),
+                Path(id),
+            )
+        };
+        revoke(first.client.id).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), response.chunk())
+                .await
+                .is_err()
+        );
+        revoke(second.client.id).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), response.chunk())
+                .await
+                .unwrap()
+                .is_err()
+        );
         server.abort();
     }
 
