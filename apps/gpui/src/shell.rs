@@ -281,6 +281,7 @@ pub enum Picker {
     Commands,
     Models,
     Settings,
+    Inference,
     Tools,
     Welcome,
 }
@@ -446,6 +447,12 @@ impl Desktop {
     }
 
     pub fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker == Some(Picker::Inference) {
+            if self.inference.as_ref().is_some_and(|state| state.saving) {
+                return;
+            }
+            self.inference = None;
+        }
         if self.picker == Some(Picker::Connections) {
             if self.busy {
                 return;
@@ -863,10 +870,12 @@ impl Desktop {
                     }),
             );
         }
-        if let Some(picker @ (Picker::Settings | Picker::Tools)) = self.picker {
+        if let Some(picker @ (Picker::Settings | Picker::Tools | Picker::Inference)) = self.picker {
             let tools = picker == Picker::Tools;
             let title = if tools {
                 "Tools and memory"
+            } else if picker == Picker::Inference {
+                "Inference settings"
             } else {
                 "Chat settings"
             };
@@ -875,12 +884,18 @@ impl Desktop {
                 body.child(caption("Loading tools…", cx))
             } else if tools {
                 self.tools_panel(body, cx)
+            } else if picker == Picker::Inference {
+                self.inference_panel(body, cx)
             } else {
                 self.settings_panel(body, cx)
             };
             return backdrop.child(place(
                 popup
-                    .w(px(392.))
+                    .w(px(if picker == Picker::Inference {
+                        520.
+                    } else {
+                        392.
+                    }))
                     .p_3()
                     .track_focus(&self.overlay_focus)
                     .max_h(px(410.))
@@ -917,7 +932,15 @@ impl Desktop {
                             .min_h_0()
                             .overflow_y_scroll()
                             .child(contents),
-                    ),
+                    )
+                    .when(picker == Picker::Inference, |popup| {
+                        popup.child(
+                            row()
+                                .pt_2()
+                                .justify_end()
+                                .child(self.inference_save_button(cx)),
+                        )
+                    }),
             ));
         }
         let entries = self.entries(cx);

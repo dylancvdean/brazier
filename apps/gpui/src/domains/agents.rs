@@ -373,16 +373,15 @@ impl Desktop {
             && !entries(&self.panel["runs"]).iter().any(session::active_run)
     }
 
-    fn agent_model_settings(&self, cx: &Context<Self>) -> Button {
-        let model = self.picker_model().to_owned();
-        icon_button("agent-model-settings", Glyph::SlidersHorizontal, "Model settings")
-            .disabled(model.is_empty() || !self.can_change_agent_model())
-            .on_click(cx.listener(move |v, _, _, cx| {
-                if v.can_change_agent_model() && v.picker_model() == model && !model.is_empty() {
-                    v.start(Job::Work(A::Visit(Page::Profile(model.clone()))));
-                    cx.notify();
-                }
-            }))
+    fn agent_model_settings(&self, cx: &Context<Self>) -> Div {
+        self.composer_trigger(Picker::Inference,
+            icon_button("agent-model-settings", Glyph::SlidersHorizontal, "Inference settings")
+                .disabled(!self.can_change_agent_model())
+                .on_click(cx.listener(|v, _, w, cx| {
+                    if v.can_change_agent_model() {
+                        v.open_inference(w, cx);
+                    }
+                })))
     }
 
     fn agent_composer(&self, cx: &Context<Self>) -> Div {

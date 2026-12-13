@@ -982,10 +982,12 @@ async fn agent_model_settings_open_the_session_model_profile(cx: &mut TestAppCon
             cx.notify();
         });
         w.click("agent-model-settings", cx);
-        assert!(matches!(
-            requests.try_recv(),
-            Ok(Job::Work(Command::Visit(Page::Profile(model)))) if model == "agent-model"
-        ));
+        assert!(requests.try_recv().is_err());
+        assert!(view.read(cx).picker == Some(Picker::Inference));
+        assert_eq!(
+            view.read(cx).inference.as_ref().unwrap().model,
+            "agent-model"
+        );
     })
     .await;
 }

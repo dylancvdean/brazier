@@ -1222,6 +1222,8 @@ impl Desktop {
         };
         body = body
             .child(self.residency_card(cx))
+            .child(control("chat-inference-settings", "Host and model inference settings…", false, cx)
+                .on_click(cx.listener(|v, _, w, cx| v.open_inference(w, cx))))
             .child(label_for("Sampling preset"));
         let mut presets = row().gap_1().flex_wrap();
         for (id, label, temperature, top_p) in [

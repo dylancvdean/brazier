@@ -7,6 +7,7 @@ mod daemon;
 mod domains;
 mod ember;
 mod hosts;
+mod inference;
 #[cfg(all(test, not(sparkle)))]
 mod interactions;
 mod manage_extras;
@@ -108,6 +109,7 @@ struct Desktop {
     naming: std::collections::HashMap<String, tokio::task::AbortHandle>,
     settings: settings::Form,
     editor: configure::Editor,
+    inference: Option<inference::State>,
     build: configure::Build,
     fields: Fields,
     computer: domains::computer::Controls,
@@ -351,6 +353,7 @@ impl Desktop {
             naming: Default::default(),
             settings: Default::default(),
             editor: Default::default(),
+            inference: None,
             build: configure::Build::new(window, cx),
             fields: Fields::new(window, cx),
             computer: domains::computer::Controls::new(window, cx),
@@ -885,6 +888,7 @@ impl Desktop {
                 };
                 self.settings = Default::default();
                 self.editor = Default::default();
+                self.inference = None;
                 self.build = configure::Build::new(window, cx);
                 self.fields = Fields::new(window, cx);
                 self.generation = domains::generate::State::new(window, cx);

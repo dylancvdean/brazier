@@ -2,7 +2,7 @@ use super::*;
 use crate::settings::Section;
 use Section::*;
 
-const RUNTIME: &str = "/api/v1/runtime/settings";
+pub(crate) const RUNTIME: &str = "/api/v1/runtime/settings";
 const AUTOMATIONS: &str = "/api/v1/automations";
 pub(crate) const AGENT: &str = "/api/v1/preferences/agent";
 
