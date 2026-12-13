@@ -29,7 +29,7 @@ const AUDIO_RATE: u32 = 48_000;
 pub(super) struct Source {
     path: tempfile::TempPath,
     format: &'static str,
-    duration: f32,
+    duration: Option<f32>,
     video: Option<u32>,
     audio: bool,
 }
@@ -71,8 +71,7 @@ impl Source {
         let duration = data["format"]["duration"]
             .as_str()
             .and_then(|value| value.parse::<f32>().ok())
-            .filter(|value| value.is_finite() && *value > 0. && *value <= 86400.)
-            .context("Could not determine media duration.")?;
+            .filter(|value| value.is_finite() && *value > 0. && *value <= 86400.);
         let streams = data["streams"]
             .as_array()
             .context("Missing media streams")?;
@@ -184,9 +183,11 @@ impl Source {
             })?;
         opened.await.context("Open speaker")??;
         let mut bytes = Vec::with_capacity(4096);
+        let mut frames = 0;
         while pipe.read_buf(&mut bytes).await? != 0 {
             let aligned = bytes.len() - bytes.len() % 8;
             if aligned != 0 {
+                frames += aligned / 8;
                 let block: Vec<f32> = bytes[..aligned]
                     .as_chunks::<4>()
                     .0
@@ -203,7 +204,7 @@ impl Source {
         }
         ensure!(child.wait().await?.success(), "Could not decode audio.");
         tokio::time::sleep_until(
-            (start + Duration::from_secs_f32(self.duration - position)).into(),
+            (start + Duration::from_secs_f64(frames as f64 / f64::from(AUDIO_RATE))).into(),
         )
         .await;
         drop(done);
@@ -295,6 +296,7 @@ pub(super) struct Player {
     transport: Option<Task<()>>,
     seek: Entity<SliderState>,
     dragging: bool,
+    finished: bool,
     volume: Entity<SliderState>,
     gain: Arc<AtomicU32>,
     error: Option<String>,
@@ -307,13 +309,20 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let seek = cx.new(|_| SliderState::new().max(source.duration).step(0.1));
+        let seek = cx.new(|_| {
+            SliderState::new()
+                .max(source.duration.unwrap_or(1.))
+                .step(0.1)
+        });
         let volume = cx.new(|_| SliderState::new().max(1.).step(0.05).default_value(1.));
         cx.subscribe_in(&seek, window, |player, _, event, window, cx| match event {
             SliderEvent::Change(_) => player.dragging = true,
             SliderEvent::Release(SliderValue::Single(position)) => {
                 player.dragging = false;
-                player.position = position.min(player.source.duration);
+                let Some(duration) = player.source.duration else {
+                    return;
+                };
+                player.position = position.min(duration);
                 player.run(player.playing_since.is_some(), window, cx);
             }
             _ => {}
@@ -334,6 +343,7 @@ impl Player {
             transport: None,
             seek,
             dragging: false,
+            finished: false,
             volume,
             gain: Arc::new(AtomicU32::new(1f32.to_bits())),
             error: None,
@@ -349,7 +359,7 @@ impl Player {
                     .saturating_duration_since(start)
                     .as_secs_f32()
             }))
-        .min(self.source.duration)
+        .min(self.source.duration.unwrap_or(f32::INFINITY))
     }
 
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -359,7 +369,12 @@ impl Player {
             self.transport = None;
             self.update_seek(window, cx);
         } else {
-            if self.position >= self.source.duration {
+            if self.finished
+                || self
+                    .source
+                    .duration
+                    .is_some_and(|duration| self.position >= duration)
+            {
                 self.position = 0.;
             }
             self.run(true, window, cx);
@@ -367,7 +382,7 @@ impl Player {
     }
 
     fn update_seek(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.dragging {
+        if !self.dragging && self.source.duration.is_some() {
             self.seek
                 .update(cx, |seek, cx| seek.set_value(self.elapsed(), window, cx));
         }
@@ -377,9 +392,15 @@ impl Player {
     fn run(&mut self, play: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.transport = None;
         self.playing_since = None;
+        self.finished = false;
         self.error = None;
         self.update_seek(window, cx);
-        if (!play && self.source.video.is_none()) || self.position >= self.source.duration {
+        if (!play && self.source.video.is_none())
+            || self
+                .source
+                .duration
+                .is_some_and(|duration| self.position >= duration)
+        {
             return;
         }
         let (frames, mut incoming) = mpsc::channel(1);
@@ -453,7 +474,10 @@ fn finish(
 ) {
     let _ = player.update_in(cx, |player, window, cx| {
         match outcome {
-            Ok(Ok(())) if play => player.position = player.source.duration,
+            Ok(Ok(())) if play => {
+                player.finished = true;
+                player.position = player.source.duration.unwrap_or_else(|| player.elapsed());
+            }
             Ok(Ok(())) => {}
             error => {
                 player.position = player.elapsed();
@@ -494,16 +518,19 @@ impl Render for Player {
                         )
                         .on_click(cx.listener(|player, _, window, cx| player.toggle(window, cx))),
                     )
-                    .child(
-                        Slider::new(&self.seek)
-                            .accessibility_label("Playback position")
-                            .flex_1(),
-                    )
+                    .when(self.source.duration.is_some(), |controls| {
+                        controls.child(
+                            Slider::new(&self.seek)
+                                .accessibility_label("Playback position")
+                                .flex_1(),
+                        )
+                    })
                     .child(caption(
-                        format!(
-                            "{} / {}",
-                            time_label(self.elapsed()),
-                            time_label(self.source.duration)
+                        self.source.duration.map_or_else(
+                            || time_label(self.elapsed()),
+                            |duration| {
+                                format!("{} / {}", time_label(self.elapsed()), time_label(duration))
+                            },
                         ),
                         cx,
                     )),
@@ -531,6 +558,36 @@ fn time_label(seconds: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg and FFprobe"]
+    async fn webm_without_container_duration_can_be_decoded() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        let output = tokio::process::Command::new(video::executable("ffmpeg"))
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:duration=1",
+                "-c:v",
+                "libvpx",
+                "-f",
+                "webm",
+                "pipe:1",
+            ])
+            .output()
+            .await?;
+        ensure!(output.status.success(), "Creating WebM fixture");
+        std::io::Write::write_all(&mut file, &output.stdout)?;
+        let source = Source::probe(file.into_temp_path(), "matroska").await?;
+        assert!(source.duration.is_none());
+        let (sender, mut receiver) = mpsc::channel(1);
+        source.video(0., Instant::now(), true, sender).await?;
+        assert!(receiver.recv().await.is_some());
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires FFmpeg and FFprobe"]
@@ -602,7 +659,11 @@ mod tests {
             .await?;
         ensure!(status.success(), "Creating playback fixture");
         let source = Source::probe(file, "mov").await?;
-        assert!(source.video.is_some() && source.audio && source.duration >= 2.);
+        assert!(
+            source.video.is_some()
+                && source.audio
+                && source.duration.is_some_and(|duration| duration >= 2.)
+        );
         let frame_at = async |position| {
             let (sender, mut receiver) = mpsc::channel(1);
             source.video(position, Instant::now(), true, sender).await?;
