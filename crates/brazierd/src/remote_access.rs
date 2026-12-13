@@ -559,14 +559,17 @@ impl RemoteAccess {
             "There is no existing pairing certificate."
         );
         let settings = self.server_settings(db).await?;
-        self.disable().await?;
-        for id in db.reset_pairing().await? {
-            requests.cancel(&id);
-        }
         tls::rotate(&self.data_dir)?;
-        if settings.enabled {
-            self.apply_server(db, settings).await?;
+        self.disable().await?;
+        let reset = db.reset_pairing().await;
+        if let Ok(ids) = &reset {
+            for id in ids {
+                requests.cancel(id);
+            }
         }
+        let restored = self.apply_server(db, settings).await;
+        reset?;
+        restored?;
         Ok(())
     }
 
@@ -744,6 +747,51 @@ mod tests {
             db.claim_pairing_request(&pending.request.id, &pending.code)
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_rotation_leaves_pairing_and_the_listener_intact() {
+        use crate::client_auth::ClientScope;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).await.unwrap();
+        let invite = db
+            .create_pairing_request("Tablet", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let device = db
+            .claim_pairing_request(&invite.request.id, &invite.code)
+            .await
+            .unwrap();
+        let pending = db
+            .create_pairing_request("Phone", &[ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let port = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let controller = RemoteAccess::new(dir.path().to_owned(), axum::Router::new(), None, None);
+        let before = controller.enable(Some(port)).await.unwrap();
+        std::fs::create_dir(dir.path().join("tls/daemon-identity-v4.json")).unwrap();
+        let requests = crate::active_requests::ClientRequests::default();
+
+        assert!(controller.repair(&db, &requests).await.is_err());
+        let after = controller.status().await;
+        assert!(after.enabled && after.listening);
+        assert_eq!(before.tls_certificate_sha256, after.tls_certificate_sha256);
+        assert!(
+            db.authenticate_api_client(&device.api_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.claim_pairing_request(&pending.request.id, &pending.code)
+                .await
+                .is_ok()
         );
     }
 }
