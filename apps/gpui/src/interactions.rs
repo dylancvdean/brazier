@@ -55,6 +55,8 @@ async fn sidebar_toggle_preserves_width_and_workspace(cx: &mut TestAppContext) {
         });
         w.click("sidebar", cx);
         assert!(!view.read(cx).sidebar_visible);
+        #[cfg(target_os = "macos")]
+        assert!(w.find("sidebar").bounds().left() >= gpui_kit::px(90.));
         w.click("sidebar", cx);
         assert!(view.read(cx).sidebar_visible);
         assert_eq!(view.read(cx).sidebar_width, gpui_kit::px(300.));

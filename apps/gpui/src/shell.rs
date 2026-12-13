@@ -1066,7 +1066,8 @@ impl Desktop {
         let width = if self.sidebar_visible {
             self.sidebar_width
         } else if cfg!(target_os = "macos") {
-            px(96.)
+            // This slot also replaces the native traffic-light inset removed below.
+            px(132.)
         } else {
             px(44.)
         };
