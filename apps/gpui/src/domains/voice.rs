@@ -133,15 +133,9 @@ impl VoiceState {
         self.agent_tool_overrides.remove("");
     }
 
-    fn sync_bound_agent_tools(&mut self, chat_id: &str, session: &Value) {
-        if let Some(tools) = session["enabled_tools"].as_array() {
-            self.agent_tool_overrides.insert(
-                chat_id.to_owned(),
-                tools.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
-            );
-        } else {
-            self.agent_tool_overrides.remove(chat_id);
-        }
+    fn bind_agent_session(&mut self, chat_id: String, id: String) {
+        self.agent_tool_overrides.remove(&chat_id);
+        self.agent_sessions.insert(chat_id, id);
     }
 
     fn tool_enabled(&self, chat: &session::Options, name: &str) -> bool {
@@ -311,8 +305,7 @@ impl Desktop {
             VoiceEvent::AgentSessionBound(chat_id, session) => {
                 let id = text(&session["id"]);
                 if !id.is_empty() {
-                    self.voice.sync_bound_agent_tools(&chat_id, &session);
-                    self.voice.agent_sessions.insert(chat_id, id);
+                    self.voice.bind_agent_session(chat_id, id);
                 }
                 if let Some(mode) = session["permission_mode"].as_str() {
                     self.voice.agent_permission_mode = mode.to_owned();
@@ -1455,15 +1448,26 @@ mod tests {
     use super::{VoicePhase, VoiceState, meter_percent, voice_agent_tool_options, voice_catalog};
 
     #[core::prelude::v1::test]
-    fn successful_bind_replaces_stale_tool_selection_with_saved_tools() {
+    fn successful_bind_clears_pending_edits_and_uses_current_session_tools() {
         let mut voice = VoiceState::default();
         voice.agent_tool_overrides.insert("chat".into(), vec!["mcp/disabled/search".into()]);
-        voice.sync_bound_agent_tools("chat", &serde_json::json!({"enabled_tools":["read"]}));
-        assert_eq!(voice.agent_tool_overrides["chat"], ["read"]);
-        voice.sync_bound_agent_tools("chat", &serde_json::json!({"enabled_tools":[]}));
-        assert!(voice.agent_tool_overrides["chat"].is_empty());
-        voice.sync_bound_agent_tools("chat", &serde_json::json!({"enabled_tools":null}));
+        voice.agent_tool_overrides.insert("other".into(), vec!["read".into()]);
+        voice.bind_agent_session("chat".into(), "bound".into());
         assert!(!voice.agent_tool_overrides.contains_key("chat"));
+        assert_eq!(voice.agent_tool_overrides["other"], ["read"]);
+
+        let panel = serde_json::json!({
+            "_voice_agent_sessions": {"data":[
+                {"id":"bound", "runtime_id":"simple", "enabled_tools":["write"]}
+            ]},
+            "_voice_agent_tools": {"data":[
+                {"name":"read", "simple_tool":true},
+                {"name":"write", "simple_tool":true},
+                {"name":"mcp/disabled/search", "source":"mcp"}
+            ]}
+        });
+        let (_, saved) = voice_agent_tool_options(&panel, Some(&voice.agent_sessions["chat"]));
+        assert_eq!(voice.agent_tool_overrides.get("chat").unwrap_or(&saved), &["write"]);
     }
 
     #[core::prelude::v1::test]
