@@ -411,6 +411,13 @@ impl Database {
         )
     }
 
+    pub async fn cancel_pending_pairings(&self) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM api_pairing_requests WHERE consumed_at IS NULL")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn claim_pairing_request(
         &self,
         id: &str,

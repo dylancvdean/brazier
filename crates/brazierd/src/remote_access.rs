@@ -103,6 +103,31 @@ struct Open {
     sha256: String,
     task: JoinHandle<()>,
     accept_task: JoinHandle<()>,
+    connections: Arc<tls::Connections>,
+}
+
+#[derive(Default)]
+pub(crate) struct SharedApi(std::sync::Mutex<Option<tls::Connections>>);
+
+impl SharedApi {
+    pub(crate) fn authorize(&self, connection: &tls::Connection) -> bool {
+        let state = self.0.lock().unwrap();
+        if let Some(connections) = state.as_ref() {
+            connections.insert(connection);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        let mut state = self.0.lock().unwrap();
+        if enabled {
+            state.get_or_insert_with(Default::default);
+        } else if let Some(connections) = state.take() {
+            connections.close();
+        }
+    }
 }
 
 const LOOPBACK_PORT: &str = "desktop_loopback_port";
@@ -124,7 +149,7 @@ pub(crate) struct NoKeyLoopback;
 struct Loopback {
     port: u16,
     require_key: Arc<AtomicBool>,
-    shutdown: tokio::sync::oneshot::Sender<()>,
+    connections: Arc<tls::Connections>,
     task: JoinHandle<()>,
 }
 
@@ -139,6 +164,7 @@ pub struct RemoteAccess {
     configuring: Mutex<()>,
     network_listening: Arc<AtomicBool>,
     allow_remote_plaintext: tls::PlaintextPolicy,
+    shared_api: Arc<SharedApi>,
 }
 
 static CONTROLLER: OnceLock<RemoteAccess> = OnceLock::new();
@@ -169,6 +195,7 @@ impl RemoteAccess {
             configuring: Mutex::new(()),
             network_listening,
             allow_remote_plaintext: tls::PlaintextPolicy::new(false),
+            shared_api: Arc::default(),
         }
     }
 
@@ -215,13 +242,10 @@ impl RemoteAccess {
         // Bind before persisting. A port collision leaves the previous API usable.
         db.set_application_preference(LOOPBACK_PORT, &serde_json::json!({"port":port}))
             .await?;
-        if let Some(mut previous) = active.take() {
-            previous.require_key.store(true, Ordering::SeqCst);
-            // Stop accepting connections and drain keep-alive clients. A long
-            // in-flight generation may still finish after the port is closed.
-            let _ = previous.shutdown.send(());
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), &mut previous.task)
-                .await;
+        if let Some(previous) = active.take() {
+            previous.task.abort();
+            let _ = previous.task.await;
+            previous.connections.close();
         }
         if let Some((port, listener)) = listener {
             let require_key = Arc::new(AtomicBool::new(require_key));
@@ -243,15 +267,14 @@ impl RemoteAccess {
                     }
                 },
             ));
-            let (shutdown, stop) = tokio::sync::oneshot::channel();
+            let listener =
+                tls::TrackedListener::new(tls::DaemonListener::new(listener, None, false)?);
+            let connections = listener.connections();
             let task = tokio::spawn(async move {
                 if let Err(error) = axum::serve(
                     listener,
-                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                    app.into_make_service_with_connect_info::<tls::Connection>(),
                 )
-                .with_graceful_shutdown(async {
-                    let _ = stop.await;
-                })
                 .await
                 {
                     tracing::warn!(%error, "local API stopped");
@@ -260,7 +283,7 @@ impl RemoteAccess {
             *active = Some(Loopback {
                 port,
                 require_key,
-                shutdown,
+                connections,
                 task,
             });
         }
@@ -333,10 +356,12 @@ impl RemoteAccess {
                 self.disable().await?;
             }
             self.enable(Some(settings.port)).await?;
+            self.shared_api.set_enabled(true);
             self.allow_remote_plaintext
                 .set(settings.allow_insecure_remote);
             self.set_loopback(db, None).await?;
         } else {
+            self.shared_api.set_enabled(false);
             self.allow_remote_plaintext.set(false);
             if !paired && status.enabled {
                 self.disable().await?;
@@ -415,12 +440,17 @@ impl RemoteAccess {
                     self.allow_remote_plaintext.clone(),
                 )?;
                 let accept_task = listener.take_accept_task();
+                let listener = tls::TrackedListener::new(listener);
+                let connections = listener.connections();
                 self.network_listening.store(true, Ordering::SeqCst);
-                let router = self.router.clone();
+                let router = self
+                    .router
+                    .clone()
+                    .layer(axum::Extension(self.shared_api.clone()));
                 let task = tokio::spawn(async move {
                     if let Err(error) = axum::serve(
-                        axum::serve::ListenerExt::tap_io(listener, |_| {}),
-                        router.into_make_service_with_connect_info::<SocketAddr>(),
+                        listener,
+                        router.into_make_service_with_connect_info::<tls::Connection>(),
                     )
                     .await
                     {
@@ -432,9 +462,11 @@ impl RemoteAccess {
                     sha256: certificate.sha256.clone(),
                     task,
                     accept_task,
+                    connections,
                 }) {
                     previous.task.abort();
                     previous.accept_task.abort();
+                    previous.connections.close();
                 }
                 tracing::info!(port, sha256 = %certificate.sha256, "serving HTTPS to other devices for pairing");
             }
@@ -463,12 +495,14 @@ impl RemoteAccess {
             )?;
         }
         if self.primary.is_none() {
+            self.shared_api.set_enabled(false);
             let mut active = self.open.lock().await;
             if let Some(open) = active.take() {
                 open.accept_task.abort();
                 open.task.abort();
                 let _ = open.accept_task.await;
                 let _ = open.task.await;
+                open.connections.close();
             }
             self.network_listening.store(false, Ordering::SeqCst);
             self.allow_remote_plaintext.set(false);
@@ -480,14 +514,10 @@ impl RemoteAccess {
 
     pub async fn disable_from_connections(&self, db: &Database) -> anyhow::Result<Status> {
         let _guard = self.configuring.lock().await;
-        if self.primary.is_none() {
-            let mut settings = self.server_settings(db).await?;
-            if settings.enabled && !settings.localhost_only {
-                settings.enabled = false;
-                settings.allow_insecure_remote = false;
-                db.set_application_preference(OPENAI_SERVER, &serde_json::to_value(settings)?)
-                    .await?;
-            }
+        db.cancel_pending_pairings().await?;
+        let settings = self.server_settings(db).await?;
+        if still_needed(db).await? || (settings.enabled && !settings.localhost_only) {
+            return Ok(self.status().await);
         }
         self.disable().await
     }

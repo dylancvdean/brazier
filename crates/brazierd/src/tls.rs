@@ -15,7 +15,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Weak},
     task::{Context, Poll},
     time::Duration,
 };
@@ -204,6 +204,152 @@ pub enum DaemonStream {
     Plain(TcpStream),
     RemotePlain(TcpStream, Pin<Box<dyn Future<Output = ()> + Send>>, bool),
     Tls(Box<TlsStream<TcpStream>>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Connection {
+    pub addr: SocketAddr,
+    pub(crate) close: Arc<watch::Sender<bool>>,
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TrackedListener>>
+    for Connection
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TrackedListener>) -> Self {
+        stream.remote_addr().clone()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Connections(std::sync::Mutex<Vec<Weak<watch::Sender<bool>>>>);
+
+impl Connections {
+    pub(crate) fn insert(&self, connection: &Connection) {
+        let mut connections = self.0.lock().unwrap();
+        connections.retain(|close| close.strong_count() != 0);
+        let close = Arc::downgrade(&connection.close);
+        if !connections.iter().any(|entry| entry.ptr_eq(&close)) {
+            connections.push(close);
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        for connection in self
+            .0
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter_map(|weak| weak.upgrade())
+        {
+            connection.send_replace(true);
+        }
+    }
+}
+
+pub struct TrackedListener {
+    listener: DaemonListener,
+    connections: Arc<Connections>,
+}
+
+impl TrackedListener {
+    pub fn new(listener: DaemonListener) -> Self {
+        Self {
+            listener,
+            connections: Arc::default(),
+        }
+    }
+
+    pub(crate) fn connections(&self) -> Arc<Connections> {
+        self.connections.clone()
+    }
+}
+
+pub struct TrackedStream {
+    stream: DaemonStream,
+    _close: Arc<watch::Sender<bool>>,
+    revoked: Pin<Box<dyn Future<Output = ()> + Send>>,
+    closed: bool,
+}
+
+impl axum::serve::Listener for TrackedListener {
+    type Io = TrackedStream;
+    type Addr = Connection;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) = self.listener.accept().await;
+        let (close, mut revoked) = watch::channel(false);
+        let connection = Connection {
+            addr,
+            close: Arc::new(close),
+        };
+        self.connections.insert(&connection);
+        (
+            TrackedStream {
+                stream,
+                _close: connection.close.clone(),
+                revoked: Box::pin(async move {
+                    let _ = revoked.wait_for(|closed| *closed).await;
+                }),
+                closed: false,
+            },
+            connection,
+        )
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Ok(Connection {
+            addr: self.listener.local_addr()?,
+            close: Arc::new(watch::channel(false).0),
+        })
+    }
+}
+
+impl AsyncRead for TrackedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        check_connection(&mut this.revoked, &mut this.closed, cx)?;
+        Pin::new(&mut this.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TrackedStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        check_connection(&mut this.revoked, &mut this.closed, cx)?;
+        Pin::new(&mut this.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        check_connection(&mut this.revoked, &mut this.closed, cx)?;
+        Pin::new(&mut this.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.stream).poll_shutdown(cx)
+    }
+}
+
+fn check_connection(
+    revoked: &mut Pin<Box<dyn Future<Output = ()> + Send>>,
+    closed: &mut bool,
+    cx: &mut Context<'_>,
+) -> io::Result<()> {
+    *closed = *closed || revoked.as_mut().poll(cx).is_ready();
+    if *closed {
+        Err(io::Error::from(io::ErrorKind::ConnectionAborted))
+    } else {
+        Ok(())
+    }
 }
 
 fn check_plaintext_policy(

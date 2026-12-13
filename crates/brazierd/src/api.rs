@@ -1005,12 +1005,7 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         .get::<crate::remote_access::NoKeyLoopback>()
         .is_some()
         && is_direct_loopback(
-            &ClientAddr(
-                request
-                    .extensions()
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .map(|ConnectInfo(addr)| *addr),
-            ),
+            &ClientAddr(peer_addr(request.extensions())),
             request.headers(),
         );
     if state.api_keys.is_empty() || direct_no_key {
@@ -1027,12 +1022,7 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
     use subtle::{Choice, ConstantTimeEq};
     let owner_matched = match supplied {
         Some(key_bytes) => {
-            let peer = ClientAddr(
-                request
-                    .extensions()
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .map(|ConnectInfo(addr)| *addr),
-            );
+            let peer = ClientAddr(peer_addr(request.extensions()));
             state
                 .api_keys
                 .iter()
@@ -1048,7 +1038,7 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         None => Choice::from(0),
     };
     let context = if bool::from(owner_matched) {
-        Some(AuthContext::owner("owner"))
+        Some((AuthContext::owner("owner"), false))
     } else if let Some(api_key) = supplied {
         match paired_auth_context(&state.db, api_key).await {
             Ok(context) => context,
@@ -1064,7 +1054,7 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
     } else {
         None
     };
-    let Some(context) = context else {
+    let Some((context, paired_device)) = context else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": { "message": "A valid API key is required." } })),
@@ -1096,6 +1086,26 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         )
             .into_response();
     }
+    if let Some(ConnectInfo(connection)) = request
+        .extensions()
+        .get::<ConnectInfo<crate::tls::Connection>>()
+    {
+        if !paired_device
+            && let Some(shared) = request
+                .extensions()
+                .get::<Arc<crate::remote_access::SharedApi>>()
+            && !shared.authorize(connection)
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        if let Some(id) = context.client_id.as_deref() {
+            state.client_connections.register(id, connection);
+            if !state.db.api_client_is_active(id).await.unwrap_or(false) {
+                connection.close.send_replace(true);
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+        }
+    }
     request.extensions_mut().insert(context);
     next.run(request).await
 }
@@ -1105,14 +1115,15 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
 async fn paired_auth_context(
     db: &crate::db::Database,
     api_key: &str,
-) -> anyhow::Result<Option<AuthContext>> {
+) -> anyhow::Result<Option<(AuthContext, bool)>> {
     let Some(client) = db.authenticate_api_client(api_key).await? else {
         return Ok(None);
     };
     let Some(user) = db.get_user(&client.user_id).await? else {
         return Ok(None);
     };
-    Ok(Some(AuthContext::paired(client, &user)))
+    let is_device = !client.is_app_key();
+    Ok(Some((AuthContext::paired(client, &user), is_device)))
 }
 
 /// The user a session's stored owner stands for. Sessions record the device
@@ -1493,6 +1504,7 @@ async fn revoke_api_client(
             "client does not exist or is already revoked",
         ));
     }
+    state.client_connections.close(&id);
     let voice = state.runtime.voice_state().await;
     if let Some(session) = voice.sessions.active_session().await
         && session.owner_client_id() == id
@@ -1670,6 +1682,9 @@ async fn delete_user(
     }
     let deleting_blobs = BLOB_REFERENCES.write().await;
     let removed = state.db.delete_user(&id).await.map_err(user_change_error)?;
+    for client in &clients {
+        state.client_connections.close(client);
+    }
     // Their queued generations never start; one that is running stops, and
     // what it would have saved is dropped when it ends.
     state.gpu_queue.stop_waiting(&id);
@@ -3972,13 +3987,19 @@ where
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|ConnectInfo(addr)| *addr),
-        ))
+        Ok(Self(peer_addr(&parts.extensions)))
     }
+}
+
+fn peer_addr(extensions: &axum::http::Extensions) -> Option<SocketAddr> {
+    extensions
+        .get::<ConnectInfo<crate::tls::Connection>>()
+        .map(|ConnectInfo(connection)| connection.addr)
+        .or_else(|| {
+            extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| *addr)
+        })
 }
 
 fn client_is_loopback(client: &ClientAddr) -> bool {
@@ -12648,6 +12669,7 @@ mod tests {
             gpu_queue: Arc::default(),
             video_requests: Arc::default(),
             automations: Arc::default(),
+            client_connections: Arc::default(),
         }
     }
 
@@ -15608,6 +15630,147 @@ mod tests {
         ));
         assert!(voice_owner_is_active(&state.db, "owner").await);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_server_shutdown_and_device_revocation_interrupt_only_their_streams() {
+        let dir = tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        state.api_keys = vec!["owner-key".into()];
+        let pair = state
+            .db
+            .create_pairing_request("Tablet", &[crate::client_auth::ClientScope::Inference], 60)
+            .await
+            .unwrap();
+        let paired = state
+            .db
+            .claim_pairing_request(&pair.request.id, &pair.code)
+            .await
+            .unwrap();
+        let pending = state
+            .db
+            .create_pairing_request(
+                "Pending tablet",
+                &[crate::client_auth::ClientScope::Inference],
+                60,
+            )
+            .await
+            .unwrap();
+        let app_key = state.db.create_app_key("OpenAI app").await.unwrap();
+        let app = Router::new()
+            .route(
+                "/v1/test",
+                get(|| async {
+                    Sse::new(stream! {
+                        yield Ok::<_, std::convert::Infallible>(Event::default().data("started"));
+                        std::future::pending::<()>().await;
+                    })
+                }),
+            )
+            .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+        let controller =
+            crate::remote_access::RemoteAccess::new(dir.path().into(), app, None, None);
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut settings = crate::remote_access::OpenAiServer {
+            enabled: true,
+            localhost_only: false,
+            require_api_key: true,
+            port,
+            allow_insecure_remote: false,
+        };
+        controller
+            .configure_server(&state.db, settings)
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{port}/v1/test");
+        let timeout = std::time::Duration::from_secs(3);
+        let connect = |key: &str| client.get(&url).bearer_auth(key).send();
+        let mut app_stream = tokio::time::timeout(timeout, connect(&app_key.api_key))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut device_stream = tokio::time::timeout(timeout, connect(&paired.api_key))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            app_stream.chunk().await.unwrap().unwrap(),
+            "data: started\n\n"
+        );
+        assert_eq!(
+            device_stream.chunk().await.unwrap().unwrap(),
+            "data: started\n\n"
+        );
+        assert!(
+            controller
+                .disable_from_connections(&state.db)
+                .await
+                .unwrap()
+                .listening
+        );
+        assert!(
+            state
+                .db
+                .claim_pairing_request(&pending.request.id, &pending.code)
+                .await
+                .is_err()
+        );
+        assert!(controller.server_settings(&state.db).await.unwrap().enabled);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), app_stream.chunk())
+                .await
+                .is_err()
+        );
+        settings.enabled = false;
+        controller
+            .configure_server(&state.db, settings)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(timeout, app_stream.chunk())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            connect(&app_key.api_key).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), device_stream.chunk())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            revoke_api_client(
+                State(state.clone()),
+                Extension(AuthContext::owner("owner")),
+                Path(paired.client.id)
+            )
+            .await
+            .unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            tokio::time::timeout(timeout, device_stream.chunk())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            connect(&paired.api_key).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(
+            !controller
+                .disable_from_connections(&state.db)
+                .await
+                .unwrap()
+                .listening
+        );
     }
 
     #[tokio::test]

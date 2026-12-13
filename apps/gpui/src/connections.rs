@@ -654,7 +654,7 @@ impl Desktop {
             body = body.child(caption(
                 concat!(
                     "Creating an invitation opens HTTPS on all interfaces on port 7614. ",
-                    "Use a trusted network. Access stays on until you disable it."
+                    "Use a trusted network. Paired devices keep access until you remove them."
                 ),
                 cx,
             ));
@@ -724,15 +724,12 @@ impl Desktop {
                         format!("HTTPS open on port {}", data["access"]["port"]),
                         cx,
                     ))
-                    .child(
-                        task(
-                            "access",
-                            "Disable network access",
-                            Command::Access(false),
-                            cx,
+                    .when(pending > 0, |row| {
+                        row.child(
+                            task("access", "Turn off pairing", Command::Access(false), cx)
+                                .disabled(self.busy),
                         )
-                        .disabled(self.busy),
-                    ),
+                    }),
             );
         }
         body.child(

@@ -368,6 +368,7 @@ async fn serve(
         gpu_queue: Arc::default(),
         video_requests: Arc::default(),
         automations: Arc::default(),
+        client_connections: Arc::default(),
     };
     // Gated-model access is watched on a daemon timer (every five minutes, up
     // to twenty-four checks) rather than on the settings page poll, so a grant
@@ -490,8 +491,8 @@ async fn serve(
     let agent_runs = state.agent_runs.clone();
     let automations = state.automations.clone();
     let result = axum::serve(
-        axum::serve::ListenerExt::tap_io(listener, |_| {}),
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        brazierd::tls::TrackedListener::new(listener),
+        app.into_make_service_with_connect_info::<brazierd::tls::Connection>(),
     )
     .with_graceful_shutdown(shutdown_signal(
         runtime,
