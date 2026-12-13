@@ -2,6 +2,14 @@ use super::*;
 
 const NO_KEY_WARNING: &str = "Anyone who can reach this server can call Brazier, including agent and management APIs. Keep this off only on an isolated, trusted network.";
 
+fn server_url(localhost: bool, port: u16, lan: Option<&str>) -> Option<String> {
+    if localhost {
+        Some(format!("http://127.0.0.1:{port}/v1"))
+    } else {
+        lan.map(|ip| format!("https://{ip}:{port}/v1"))
+    }
+}
+
 fn copy(id: &'static str, label: &'static str, value: String, cx: &Context<Desktop>) -> Button {
     control(id, label, false, cx).on_click(cx.listener(move |v, _, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
@@ -53,13 +61,7 @@ impl Desktop {
         let base = if !enabled {
             Some("Private to Brazier desktop".into())
         } else {
-            port.map(|port| {
-                if localhost {
-                    format!("http://127.0.0.1:{port}/v1")
-                } else {
-                    format!("https://<this-machine>:{port}/v1")
-                }
-            })
+            port.and_then(|port| server_url(localhost, port, self.panel["lan_address"].as_str()))
         };
         let switch = |key, label, checked, disabled| {
             Switch::new(key)
@@ -102,6 +104,9 @@ impl Desktop {
                 cx,
             )))
             .when(enabled && editable, |card| card.child(self.settings_fields(&fields[..1], cx)))
+            .when(enabled && !localhost && port.is_some() && base.is_none(), |card| {
+                card.child(caption("Connect to a local network or Tailscale to copy the server URL.", cx))
+            })
             .when_some(base, |card, url| card.child(row().gap_2().flex_wrap().child(url.clone())
                 .when(enabled, |bar| bar.child(copy("copy-url", "Copy URL", url, cx)))))
             .when(access["listening"] == true, |card| card.child(copy(
@@ -174,5 +179,23 @@ impl Desktop {
                 Command::Visit(Page::Preferences(Engine)),
                 cx,
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::server_url;
+
+    #[test]
+    fn network_url_uses_the_detected_address_or_is_unavailable() {
+        assert_eq!(
+            server_url(false, 7614, Some("192.168.1.5")).as_deref(),
+            Some("https://192.168.1.5:7614/v1")
+        );
+        assert_eq!(server_url(false, 7614, None), None);
+        assert_eq!(
+            server_url(true, 7614, None).as_deref(),
+            Some("http://127.0.0.1:7614/v1")
+        );
     }
 }

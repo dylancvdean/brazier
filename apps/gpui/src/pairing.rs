@@ -463,6 +463,15 @@ pub enum Route {
 }
 
 impl Route {
+    pub(crate) fn local_address(self) -> Result<std::net::Ipv4Addr> {
+        self.address(
+            if_addrs::get_if_addrs()?
+                .into_iter()
+                .filter(|i| i.is_oper_up())
+                .map(|i| (i.name.clone(), i.ip())),
+        )
+    }
+
     fn address(
         self,
         interfaces: impl Iterator<Item = (String, std::net::IpAddr)>,
@@ -544,12 +553,7 @@ pub async fn invite(api: &Daemon, form: Invitation) -> Result<Value> {
     } else if !api.is_local() {
         shareable(api.origin())?
     } else {
-        let ip = form.route.address(
-            if_addrs::get_if_addrs()?
-                .into_iter()
-                .filter(|i| i.is_oper_up())
-                .map(|i| (i.name.clone(), i.ip())),
-        )?;
+        let ip = form.route.local_address()?;
         let mut access = access_status(api).await?;
         if access["listening"] != true {
             api.access(true).await?;
