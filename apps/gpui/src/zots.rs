@@ -1000,7 +1000,7 @@ impl Desktop {
                                 ),
                             )
                             .child(
-                                control(("goal-del", i), "Delete", false, cx).on_click(
+                                control(("goal-del", i), "Delete", false, cx).danger().on_click(
                                     cx.listener(move |v, _, _, cx| {
                                         v.zot_mutate(
                                             Method::DELETE,

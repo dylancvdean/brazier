@@ -104,16 +104,30 @@ pub fn task(
     action: A,
     cx: &Context<Desktop>,
 ) -> Button {
-    control(id, label, false, cx).on_click(cx.listener(move |view, _, w, cx| {
-        if matches!(view.page, Page::Preferences(_))
-            && let A::Visit(page) = &action
-        {
-            view.execute(&shell::Entry::Visit(page.clone()), w, cx);
-            return;
-        }
-        view.start(Job::Work(action.clone()));
-        cx.notify()
-    }))
+    let destructive = matches!(
+        action,
+        A::Forget(_)
+            | A::Revoke(..)
+            | A::RepairDevices
+            | A::DeleteAgent(_)
+            | A::DeleteComputer(_)
+            | A::DeleteMemory(_)
+            | A::RevokeDesktop
+            | A::Remove(_)
+            | A::Configure(workspace::preferences::Change::Remove(..))
+    );
+    control(id, label, false, cx)
+        .when(destructive, |button| button.danger())
+        .on_click(cx.listener(move |view, _, w, cx| {
+            if matches!(view.page, Page::Preferences(_))
+                && let A::Visit(page) = &action
+            {
+                view.execute(&shell::Entry::Visit(page.clone()), w, cx);
+                return;
+            }
+            view.start(Job::Work(action.clone()));
+            cx.notify()
+        }))
 }
 
 pub fn entries(v: &Value) -> &[Value] {

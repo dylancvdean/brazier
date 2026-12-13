@@ -41,10 +41,12 @@ impl State {
         ]
         .into_iter()
         .map(|(name, label)| {
-            (
-                name,
-                cx.new(|cx| InputState::new(window, cx).placeholder(label)),
-            )
+            let field = cx.new(|cx| InputState::new(window, cx).placeholder(label));
+            if matches!(name, "width" | "height") {
+                cx.subscribe(&field, |_, _, _: &InputEvent, cx| cx.notify())
+                    .detach();
+            }
+            (name, field)
         })
         .collect();
         let history_search =

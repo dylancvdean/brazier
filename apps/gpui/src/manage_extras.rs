@@ -573,24 +573,25 @@ impl Desktop {
             let id = text(&a["id"]);
             let name = text(&a["name"]);
             let kind = text(&a["kind"]);
-            card_div =
-                card_div.child(
-                    row()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .justify_between()
-                        .child(
-                            column()
-                                .child(if name.is_empty() { id.clone() } else { name })
-                                .child(caption(kind, cx)),
-                        )
-                        .child(control(("del-adapter", i), "Forget", false, cx).on_click(
-                            cx.listener(move |v, _, _, cx| {
+            card_div = card_div.child(
+                row()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .justify_between()
+                    .child(
+                        column()
+                            .child(if name.is_empty() { id.clone() } else { name })
+                            .child(caption(kind, cx)),
+                    )
+                    .child(
+                        control(("del-adapter", i), "Forget", false, cx)
+                            .danger()
+                            .on_click(cx.listener(move |v, _, _, cx| {
                                 v.delete_adapter(id.clone(), cx);
-                            }),
-                        )),
-                );
+                            })),
+                    ),
+            );
         }
         card_div
     }
@@ -632,31 +633,34 @@ impl Desktop {
                             .when(!summary.is_empty(), |d| d.child(caption(summary, cx))),
                     )
                     .when(installed, |row_div| {
-                        row_div.child(control(("rm-ext", i), "Remove", false, cx).on_click(
-                            cx.listener(move |v, _, _, cx| {
-                                let Some(client) = v.queue_client.as_ref().map(|q| q.api()) else {
-                                    return;
-                                };
-                                let eid = remove_id.clone();
-                                let handle = v.runtime.spawn(async move {
-                                    checked(client.request(
-                                        Method::DELETE,
-                                        &format!("/api/v1/engines/{eid}"),
-                                    ))
-                                    .await?;
-                                    anyhow::Ok(())
-                                });
-                                cx.spawn(async move |this, cx| {
-                                    if let Ok(Ok(())) = handle.await {
-                                        let _ = this.update(cx, |v, cx| {
-                                            v.load_extension_recipes(cx);
-                                            cx.notify();
-                                        });
-                                    }
-                                })
-                                .detach();
-                            }),
-                        ))
+                        row_div.child(
+                            control(("rm-ext", i), "Remove", false, cx)
+                                .danger()
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    let Some(client) = v.queue_client.as_ref().map(|q| q.api())
+                                    else {
+                                        return;
+                                    };
+                                    let eid = remove_id.clone();
+                                    let handle = v.runtime.spawn(async move {
+                                        checked(client.request(
+                                            Method::DELETE,
+                                            &format!("/api/v1/engines/{eid}"),
+                                        ))
+                                        .await?;
+                                        anyhow::Ok(())
+                                    });
+                                    cx.spawn(async move |this, cx| {
+                                        if let Ok(Ok(())) = handle.await {
+                                            let _ = this.update(cx, |v, cx| {
+                                                v.load_extension_recipes(cx);
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                })),
+                        )
                     }),
             );
         }

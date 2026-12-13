@@ -273,14 +273,14 @@ impl Desktop {
                 .justify_between()
                 .child(label)
                 .child(
-                    choice_button(
+                    crate::ember::select(
                         key,
                         if id.is_empty() {
-                            "Automatic ▾".into()
+                            "Automatic".to_owned()
                         } else {
-                            format!("{} ▾", model_name(&id))
+                            model_name(&id)
                         },
-                        active,
+                        Some(Glyph::Box),
                         cx,
                     )
                     .disabled(self.busy)
@@ -367,7 +367,6 @@ impl Desktop {
                         continue;
                     }
                     let input = crate::ember::field(&form.inputs[key], cx)
-                        .bg(cx.theme().background)
                         .aria_label(label)
                         .disabled(self.busy || (secret && form.clear_key));
                     content = content.child(
@@ -417,21 +416,24 @@ impl Desktop {
                         })),
                 ),
                 Field::Choice(key, label, values) => {
-                    let mut choices = row()
-                        .gap_1()
-                        .flex_wrap()
-                        .child(div().flex_1().min_w(px(140.)).child(label));
+                    let mut choices = crate::ember::group(cx).flex_wrap();
                     for (i, (value, name)) in values.iter().enumerate() {
                         choices =
                             choices.child(self.setting_choice(key, i, value, name.to_string(), cx));
                     }
-                    content.child(choices)
+                    content.child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(div().flex_1().min_w(px(140.)).child(label))
+                            .child(choices),
+                    )
                 }
                 Field::Model(key, label) => content.child(self.model_setting(key, label, cx)),
                 Field::Targets => {
                     let hw = &self.panel["hardware"];
                     let recommended = text(&hw["recommended_target"]);
-                    let mut choices = row().gap_2().flex_wrap();
+                    let mut choices = crate::ember::group(cx).flex_wrap().self_start();
                     let targets = entries(&hw["targets"])
                         .iter()
                         .enumerate()
@@ -446,10 +448,7 @@ impl Desktop {
                     {
                         choices = choices.child(
                             self.setting_choice("target", i, &id, label, cx)
-                                .icon(Glyph::Cpu)
-                                .h(px(40.))
-                                .min_w(relative(0.47))
-                                .flex_1(),
+                                .icon(Glyph::Cpu),
                         );
                     }
                     content.child(choices)
@@ -518,12 +517,12 @@ impl Desktop {
                     )),
                 )
                 .child(
-                    control("discard-settings", "Discard", false, cx).on_click(cx.listener(
-                        move |v, _, w, cx| {
+                    control("discard-settings", "Discard", false, cx)
+                        .danger()
+                        .on_click(cx.listener(move |v, _, w, cx| {
                             v.settings = Form::open(section, &v.panel, w, cx);
                             v.execute(&entry, w, cx)
-                        },
-                    )),
+                        })),
                 ),
             );
         }

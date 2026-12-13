@@ -630,7 +630,7 @@ impl Desktop {
                     .gap_2()
                     .child(format!("{}   {}", sid, text(&s["title"])))
                     .child(
-                        control(("rm-know", i), "Remove", false, cx).on_click(cx.listener(
+                        control(("rm-know", i), "Remove", false, cx).danger().on_click(cx.listener(
                             move |v, _, _, cx| {
                                 v.remove_knowledge_source(skind.clone(), sid.clone(), cx);
                             },

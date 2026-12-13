@@ -325,7 +325,7 @@ impl Desktop {
                         )
                     })
                     .child(
-                        control(("remove-library", i), "Remove", false, cx)
+                        control(("remove-library", i), "Remove", false, cx).danger()
                             .disabled(self.busy)
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 v.update_library_path(&original, &remove, false, cx);

@@ -1288,8 +1288,6 @@ impl Desktop {
                             .small()
                             .text_size(px(12.))
                             .min_h(px(27.))
-                            .bg(cx.theme().background)
-                            .border_color(cx.theme().border)
                             .prefix(
                                 Icon::new(Glyph::Search)
                                     .with_size(px(13.))
