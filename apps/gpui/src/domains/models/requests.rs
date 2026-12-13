@@ -44,6 +44,25 @@ fn build_platform(hardware: &Value) -> Result<String> {
     Ok(format!("{os}-{arch}"))
 }
 
+fn validate_build_preview_target(plan: &Value, platform: &str) -> Result<()> {
+    if plan["engine"] != "vllm" {
+        return Ok(());
+    }
+    let target = plan["target"].as_str().unwrap_or_default();
+    if platform == "macos-arm64" {
+        ensure!(
+            target == "metal",
+            "vLLM on Apple Silicon uses the vLLM-Metal plugin; select the Metal target."
+        );
+    } else {
+        ensure!(
+            matches!(target, "cpu" | "cuda" | "rocm"),
+            "vLLM source builds on this host require an explicit CPU, CUDA, or ROCm target."
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) enum Edit {
     Settings(Page, Change),
@@ -231,8 +250,10 @@ pub(crate) async fn execute(
             }
             Edit::BuildPlan(plan) => {
                 let hardware = get(api, "/api/v1/hardware").await?;
+                let platform = build_platform(&hardware)?;
+                validate_build_preview_target(&plan, &platform)?;
                 let mut request = plan.clone();
-                request["platform"] = json!(build_platform(&hardware)?);
+                request["platform"] = json!(platform);
                 let mut data: Value = checked(
                     api.request(Method::POST, "/api/v1/engines/build-plan")
                         .json(&request),

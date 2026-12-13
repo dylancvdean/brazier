@@ -4,6 +4,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[test]
+fn vllm_build_preview_requires_a_worker_supported_target() {
+    let mut plan = json!({"engine":"vllm","target":"cpu"});
+    assert!(validate_build_preview_target(&plan, "macos-arm64").is_err());
+    assert!(validate_build_preview_target(&plan, "linux-x64").is_ok());
+    plan["target"] = json!("metal");
+    assert!(validate_build_preview_target(&plan, "macos-arm64").is_ok());
+    assert!(validate_build_preview_target(&plan, "linux-x64").is_err());
+    plan["target"] = json!("auto");
+    assert!(validate_build_preview_target(&plan, "linux-x64").is_err());
+    plan["engine"] = json!("llama.cpp");
+    assert!(validate_build_preview_target(&plan, "macos-arm64").is_ok());
+}
+
+#[test]
 fn refreshing_model_files_preserves_whisper_engine() {
     let page = Page::Files("org/asr".into());
     let panel = json!({"engine":"whisper.cpp"});
