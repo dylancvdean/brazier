@@ -106,6 +106,7 @@ pub(crate) struct ChatComputerProposal {
     pub action: Value,
     pub target: &'static str,
     pub location: Value,
+    pub restore_browser: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

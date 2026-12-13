@@ -5,7 +5,7 @@ use crate::domains::computer::chat_hook::{
 };
 use crate::workspace::{COMPUTER, control::SafetyOverlay};
 use anyhow::{Context, Result, bail};
-use brazier_protocol::computer_types::ComputerPermissionMode;
+use brazier_protocol::computer_types::{ComputerAction, ComputerPermissionMode};
 use futures::channel::mpsc::UnboundedSender;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -951,7 +951,7 @@ impl ComputerTurn {
                     .to_owned()
             };
             let mut screenshots = Vec::new();
-            for call in round.calls {
+            for (index, call) in round.calls.into_iter().enumerate() {
                 let call_id = call["id"].as_str().context("Missing tool call ID")?;
                 let local_config = computer::ChatComputerConfig::load(
                     &brazier_protocol::desktop::default_data_dir(),
@@ -964,27 +964,33 @@ impl ComputerTurn {
                             && (config.without_asking
                                 || options.chat_computer_grants.allows(target, chat))
                     });
-                let outcome =
-                    if local_config.is_ok_and(|config| config.enabled && config.target == target) {
-                        self.action(
-                            computer_api,
-                            api,
-                            events,
-                            chat,
-                            model,
-                            target,
-                            &call,
-                            trusted,
-                            &options.chat_computer_grants,
-                            journal,
-                            &assistant,
-                        )
-                        .await
-                    } else {
-                        Err(anyhow::anyhow!(
-                            "Computer Use is no longer enabled for this target"
-                        ))
-                    };
+                let restore_browser = restoring && target == "browser";
+                let outcome = if restore_browser && index != 0 {
+                    Err(anyhow::anyhow!(
+                        "The browser restarted. This queued action was not run."
+                    ))
+                } else if local_config.is_ok_and(|config| config.enabled && config.target == target)
+                {
+                    self.action(
+                        computer_api,
+                        api,
+                        events,
+                        chat,
+                        model,
+                        target,
+                        &call,
+                        trusted,
+                        &options.chat_computer_grants,
+                        journal,
+                        &assistant,
+                        restore_browser,
+                    )
+                    .await
+                } else {
+                    Err(anyhow::anyhow!(
+                        "Computer Use is no longer enabled for this target"
+                    ))
+                };
                 let (output, screenshot) = match outcome {
                     Ok(outcome) => outcome,
                     Err(error) if error.is::<DesktopSafetyStopped>() => return Err(error),
@@ -1042,8 +1048,9 @@ impl ComputerTurn {
         grants: &ChatComputerGrants,
         journal: &ApprovalJournal,
         assistant: &str,
+        restore_browser: bool,
     ) -> Result<(String, Option<Value>)> {
-        let action = computer::parse_action(call, target)?;
+        let action = chat_computer_action(call, target, restore_browser)?;
         let action_json = serde_json::to_value(&action)?;
         if self.session.is_none() {
             let session = computer::create_session(api, model, target).await?;
@@ -1071,6 +1078,7 @@ impl ComputerTurn {
                 &mut self.overlay,
                 journal,
                 &pending,
+                restore_browser,
             )
             .await?;
             if decision == ChatComputerDecision::Deny {
@@ -1115,6 +1123,7 @@ impl ComputerTurn {
                     &mut self.overlay,
                     journal,
                     &pending,
+                    false,
                 )
                 .await?
             };
@@ -1175,7 +1184,9 @@ impl ComputerTurn {
         } else {
             None
         };
-        let mut output = if action_json["type"] == "screenshot" {
+        let mut output = if restore_browser {
+            "The browser restarted. The original action was not run. Re-plan from the new browser state, not from earlier screenshots or coordinates.".to_owned()
+        } else if action_json["type"] == "screenshot" {
             "Screenshot taken.".to_owned()
         } else {
             "Done.".to_owned()
@@ -1197,6 +1208,18 @@ impl ComputerTurn {
     }
 }
 
+fn chat_computer_action(
+    call: &Value,
+    target: &str,
+    restore_browser: bool,
+) -> Result<ComputerAction> {
+    if restore_browser {
+        Ok(ComputerAction::Screenshot)
+    } else {
+        computer::parse_action(call, target)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ask_computer(
     events: &Events,
@@ -1207,6 +1230,7 @@ async fn ask_computer(
     overlay: &mut Option<SafetyOverlay>,
     journal: &ApprovalJournal,
     pending: &InterruptedApproval,
+    restore_browser: bool,
 ) -> Result<ChatComputerDecision> {
     journal.save(pending)?;
     let (send, receive) = tokio::sync::oneshot::channel();
@@ -1216,6 +1240,7 @@ async fn ask_computer(
             action: action.clone(),
             target,
             location: location.clone(),
+            restore_browser,
         },
         send,
     ))?;
@@ -2039,6 +2064,7 @@ mod tests {
                 &mut overlay,
                 &journal,
                 &pending,
+                true,
             );
             let handler = async {
                 let Some(Event::ChatComputer(chat, proposal, answer)) = responses.next().await
@@ -2047,6 +2073,7 @@ mod tests {
                 };
                 assert_eq!(chat, "chat");
                 assert_eq!(proposal.action, action);
+                assert!(proposal.restore_browser);
                 assert_eq!(journal.load().unwrap().unwrap().call, "pending");
                 if let Some(decision) = decision {
                     answer.send(decision).unwrap();
@@ -2063,6 +2090,28 @@ mod tests {
         }
         assert!(journal.load()?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn restored_browser_actions_use_a_fresh_screenshot_not_the_old_input() {
+        for (arguments, original_type) in [
+            (
+                r#"{"action":"left_click","coordinate":[120,240]}"#,
+                "left_click",
+            ),
+            (r#"{"action":"key","keys":["Enter"]}"#, "keypress"),
+        ] {
+            let call = json!({"function":{"name":"computer_use","arguments":arguments}});
+            assert_eq!(
+                serde_json::to_value(chat_computer_action(&call, "browser", false).unwrap())
+                    .unwrap()["type"],
+                original_type
+            );
+            assert!(matches!(
+                chat_computer_action(&call, "browser", true).unwrap(),
+                ComputerAction::Screenshot
+            ));
+        }
     }
 
     #[test]

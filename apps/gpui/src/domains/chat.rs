@@ -467,6 +467,9 @@ impl Desktop {
                             .child(format!("Computer Use · {}", proposal.target))
                             .child(super::computer::execution_location(&proposal.location, "This computer", cx))
                             .child(super::computer::format_computer_action(&proposal.action, cx))
+                            .when(proposal.restore_browser, |card| {
+                                card.child(caption("The browser restarted. Allow a new screenshot so Brazier can re-plan without replaying the old action.", cx))
+                            })
                             .child(
                                 row().gap(px(space::SM)).flex_wrap().children([
                                     (ChatComputerDecision::Deny, "Deny"),
