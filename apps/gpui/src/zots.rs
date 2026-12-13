@@ -1,6 +1,5 @@
 use super::*;
 use crate::daemon::checked;
-use crate::panels::form;
 use brazier_protocol::automations::DEFAULT_ZOT_TOOLS;
 use reqwest::Method;
 use serde_json::json;
@@ -25,6 +24,11 @@ pub struct ZotsState {
     pub show_quiet: bool,
     expanded_report: Option<String>,
     show_models: bool,
+    creating: bool,
+    create_role: Entity<InputState>,
+    create_instructions: Entity<TextareaState>,
+    create_model: Option<String>,
+    create_shared_memory: bool,
     pub draft: Entity<TextareaState>,
     pub goal_title: Entity<InputState>,
     pub goal_prompt: Entity<InputState>,
@@ -59,6 +63,17 @@ impl ZotsState {
             show_quiet: false,
             expanded_report: None,
             show_models: false,
+            creating: false,
+            create_role: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Follows local AI papers and release notes")
+            }),
+            create_instructions: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(3)
+                    .placeholder("Optional standing instructions")
+            }),
+            create_model: None,
+            create_shared_memory: true,
             draft,
             goal_title: cx.new(|cx| InputState::new(window, cx).placeholder("Task title")),
             goal_prompt: cx.new(|cx| {
@@ -82,6 +97,34 @@ impl ZotsState {
 }
 
 impl Desktop {
+    fn can_create_zot(&self) -> bool {
+        let access = &self.panel["access"];
+        self.panel["settings"]["persistent_agent_enabled"] == true
+            && access["additional_agents_allowed"] == true
+            && access["available_additional_slots"]
+                .as_u64()
+                .unwrap_or_default()
+                > 0
+            && access["over_quota"] != true
+    }
+
+    pub(crate) fn zot_created(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.zots.creating = false;
+        self.zots.tab = ZotTab::Chat;
+        self.zots.selected_id = Some(id);
+        self.zots.create_model = None;
+        self.zots.create_shared_memory = true;
+        self.fields
+            .zot
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        self.zots
+            .create_role
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        self.zots
+            .create_instructions
+            .update(cx, |field, cx| field.set_value("", window, cx));
+    }
+
     pub fn select_zot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.zots.selected_id = Some(id.clone());
         self.zots.error = None;
@@ -365,10 +408,23 @@ impl Desktop {
                     }),
                 ));
         }
-        column().gap_2().child(active_list).when(has_retired, |d| {
-            d.child(caption("Retired", cx).px(px(10.)).pt_2())
-                .child(retired_list)
-        })
+        column()
+            .gap_2()
+            .when(self.can_create_zot(), |body| {
+                body.child(
+                    control("new-zot-workspace", "New Zot…", false, cx).on_click(cx.listener(
+                        |view, _, _, cx| {
+                            view.zots.creating = true;
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .child(active_list)
+            .when(has_retired, |d| {
+                d.child(caption("Retired", cx).px(px(10.)).pt_2())
+                    .child(retired_list)
+            })
     }
 
     pub fn zots_workspace(&self, cx: &Context<Self>) -> Div {
@@ -383,35 +439,8 @@ impl Desktop {
             .and_then(|id| agents.iter().find(|a| a["id"] == *id))
             .or_else(|| agents.iter().find(|a| a["status"] != "retired"));
 
-        let Some(agent) = selected_agent else {
-            let description = format!(
-                "Chat directly with your personal agent on {}. Ask Zot to track ongoing tasks and it will post updates here when something changes.",
-                self.host_name()
-            );
-            return column().w_full().items_center().p_6().child(
-                section_card(cx)
-                    .w_full()
-                    .max_w(px(592.))
-                    .p_6()
-                    .child(panel_title(Glyph::Sparkles, "Meet Zot", cx))
-                    .child(
-                        div()
-                            .text_color(cx.theme().secondary_foreground)
-                            .child(description),
-                    )
-                    .child(
-                        row()
-                            .gap_2()
-                            .child("Model")
-                            .child(div().flex_1().min_w_0().child(self.model_button(cx))),
-                    )
-                    .child(form(
-                        &self.fields.zot,
-                        "Create Zot",
-                        |v, name, _| Command::NewZot(name, v.model.clone()),
-                        cx,
-                    )),
-            );
+        let Some(agent) = selected_agent.filter(|_| !self.zots.creating) else {
+            return self.zot_creation_form(selected_agent.is_some(), cx);
         };
 
         let agent_id = text(&agent["id"]);
@@ -1165,12 +1194,14 @@ impl Desktop {
                 .child(
                     section_card(cx)
                         .child(caption("Create another Zot or configure global limits", cx))
-                        .child(form(
-                            &self.fields.zot,
-                            "Create Zot",
-                            |v, name, _| Command::NewZot(name, v.model.clone()),
-                            cx,
-                        ))
+                        .child(
+                            control("new-zot-settings", "New Zot…", false, cx)
+                                .disabled(!self.can_create_zot())
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.zots.creating = true;
+                                    cx.notify();
+                                })),
+                        )
                         .child(task(
                             "zot-open-automations",
                             "Manage Automations…",
@@ -1343,5 +1374,138 @@ impl Desktop {
                     }))
                 }))
             })
+    }
+
+    fn zot_creation_form(&self, can_cancel: bool, cx: &Context<Self>) -> Div {
+        let models = std::iter::once((None, "Host default chat model".into())).chain(
+            self.models
+                .iter()
+                .filter(|model| chat_model(model))
+                .filter_map(|model| {
+                    let id = model["id"].as_str()?;
+                    Some((Some(id.to_owned()), model_name(id)))
+                }),
+        );
+        let slots = self.panel["access"]["available_additional_slots"]
+            .as_i64()
+            .unwrap_or(0);
+        column().items_center().p(px(space::LG)).child(
+            section_card(cx)
+                .w_full()
+                .max_w(px(680.))
+                .child(panel_title(Glyph::Sparkles, "Create named Zot", cx))
+                .child(caption(
+                    format!(
+                        "{slots} of {} additional slots available on {}.",
+                        self.panel["access"]["max_additional_agents"]
+                            .as_i64()
+                            .unwrap_or(0),
+                        self.host_name()
+                    ),
+                    cx,
+                ))
+                .child(caption("Name", cx))
+                .child(Input::new(&self.fields.zot))
+                .child(caption("Model", cx))
+                .child(
+                    row()
+                        .gap(px(space::SM))
+                        .flex_wrap()
+                        .children(models.enumerate().map(|(i, (id, label))| {
+                            control(
+                                ("create-zot-model", i),
+                                label,
+                                self.zots.create_model == id,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.zots.create_model = id.clone();
+                                    cx.notify();
+                                },
+                            ))
+                        })),
+                )
+                .child(caption("Role", cx))
+                .child(Input::new(&self.zots.create_role))
+                .child(caption("Standing instructions", cx))
+                .child(Textarea::new(&self.zots.create_instructions))
+                .child(
+                    gpui_kit::component::switch::Switch::new("create-zot-memory")
+                        .label("Allow access to shared chat memory")
+                        .checked(self.zots.create_shared_memory)
+                        .on_change(cx.listener(|view, checked, _, cx| {
+                            view.zots.create_shared_memory = *checked;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    row()
+                        .gap(px(space::SM))
+                        .child(
+                            control("create-zot-submit", "Create Zot", true, cx)
+                                .disabled(
+                                    self.busy
+                                        || !self.can_create_zot()
+                                        || self.fields.zot.read(cx).value().trim().is_empty(),
+                                )
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    let name = view.fields.zot.read(cx).value();
+                                    if name.trim().is_empty() {
+                                        view.notice = "Enter a Zot name.".into();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    let body = zot_creation_body(
+                                        name.as_ref(),
+                                        view.zots.create_model.as_deref(),
+                                        view.zots.create_role.read(cx).value().as_ref(),
+                                        view.zots.create_instructions.read(cx).value().as_ref(),
+                                        view.zots.create_shared_memory,
+                                    );
+                                    view.start(Job::Work(Command::NewZot(body)));
+                                    cx.notify();
+                                })),
+                        )
+                        .when(can_cancel, |body| {
+                            body.child(control("create-zot-cancel", "Cancel", false, cx).on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    view.zots.creating = false;
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
+                ),
+        )
+    }
+}
+
+fn zot_creation_body(
+    name: &str,
+    model: Option<&str>,
+    role: &str,
+    instructions: &str,
+    use_shared_memory: bool,
+) -> Value {
+    json!({"name":name.trim(),"model":model,"is_primary":false,"role_description":role.trim(),
+        "instructions":instructions.trim(),"use_shared_memory":use_shared_memory,"allowed_tools":DEFAULT_ZOT_TOOLS})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn named_zot_uses_the_host_model_and_preserves_creation_policy() -> anyhow::Result<()> {
+        let request: brazier_protocol::automations::CreatePersistentAgent = serde_json::from_value(
+            zot_creation_body(" Scout ", None, " Research ", " Check releases. ", false),
+        )?;
+        assert_eq!(request.name, "Scout");
+        assert_eq!(request.model, None);
+        assert!(!request.is_primary && !request.use_shared_memory);
+        assert_eq!(request.role_description, "Research");
+        assert_eq!(request.instructions, "Check releases.");
+        assert_eq!(request.allowed_tools, DEFAULT_ZOT_TOOLS);
+        Ok(())
     }
 }

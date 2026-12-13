@@ -421,13 +421,12 @@ impl Desktop {
                     settings.permission_mode == mode_id,
                     cx,
                 )
-                .disabled(self.busy || mode_id == "skip-permissions")
+                .disabled(self.busy || (mode_id == "skip-permissions" && !self.can_skip_agent_permissions()))
                 .when(mode_id == "skip-permissions", |button| button.tooltip(
-                    "This mode needs an elevated-permission confirmation that this client does not support."
+                    editor::SKIP_PERMISSIONS_WARNING
                 ))
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.fields.agent_settings.permission_mode = mode_id;
-                    cx.notify();
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    v.change_agent_permission(mode_id, window, cx);
                 })),
             );
         }
@@ -436,7 +435,7 @@ impl Desktop {
             Some(true) => "Worktree · Isolated",
             Some(false) => "Worktree · Source",
         }, settings.worktree == Some(true), cx)
-            .tooltip("Auto isolates Git folders. Click to cycle automatic, isolated, and source checkout.")
+            .tooltip("Auto uses the folder’s last choice or isolates Git folders by default. Click to cycle automatic, isolated, and source checkout.")
             .on_click(cx.listener(|v, _, _, cx| {
                 let s = &mut v.fields.agent_settings;
                 s.worktree = match s.worktree {

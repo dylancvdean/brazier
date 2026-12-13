@@ -67,12 +67,10 @@ impl Desktop {
                 "/ask" => Some("ask"),
                 "/approve" => Some("approve-for-me"),
                 "/sandbox" => Some("sandbox-only"),
+                "/skip" => Some("skip-permissions"),
                 _ => None,
             };
             match (command, self.page.clone()) {
-                ("/skip", _) => {
-                    self.notice = "Skip permissions requires an elevated-permission confirmation that this client does not support.".into();
-                }
                 ("/prompt", _) => self.open_agent_prompt(window, cx),
                 ("/new", Page::Agent(_)) => self.start(Job::Work(A::Visit(Page::Agents))),
                 ("/compact", Page::Agent(id)) => self.start(Job::Work(A::CompactAgent(id))),
@@ -87,11 +85,8 @@ impl Desktop {
                     let settings = &mut self.fields.agent_settings;
                     settings.worktree = Some(!settings.worktree.unwrap_or(true));
                 }
-                (_, Page::Agent(id)) if permission.is_some() => {
-                    self.patch_agent_session(id, json!({"permission_mode":permission}), window, cx);
-                }
-                (_, Page::Agents) if let Some(permission) = permission => {
-                    self.fields.agent_settings.permission_mode = permission;
+                (_, Page::Agent(_) | Page::Agents) if let Some(permission) = permission => {
+                    self.change_agent_permission(permission, window, cx);
                 }
                 _ => self.notice = "This command requires an existing agent session.".into(),
             }

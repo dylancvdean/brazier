@@ -683,9 +683,11 @@ impl Desktop {
             }
             Event::AgentCreated(id) => {
                 self.fields.agent_settings.enabled_tools = None;
+                self.fields.agent_settings.worktree = None;
                 self.page = Page::Agent(id);
                 self.panel = serde_json::json!({"data":[],"runs":[]});
             }
+            Event::ZotCreated(id) => self.zot_created(id, window, cx),
             Event::AgentSent(prompt, run) => {
                 if let Some(runs) = self.panel["runs"].as_array_mut() {
                     runs.push(run);
@@ -868,7 +870,13 @@ impl Desktop {
                             .is_some_and(|list| list.iter().any(|a| a["id"] == id))
                     });
                     if still_valid {
-                        None
+                        existing
+                            .filter(|id| {
+                                !panels::entries(&self.panel["agents"])
+                                    .iter()
+                                    .any(|a| a["id"] == *id)
+                            })
+                            .map(str::to_owned)
                     } else {
                         data["agents"]
                             .as_array()

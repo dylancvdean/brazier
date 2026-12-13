@@ -62,6 +62,20 @@ impl Fields {
         let agent = cx.new(|cx| InputState::new(window, cx).placeholder("Describe a task…"));
         cx.subscribe(&agent, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
+        let folder = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional workspace folder on the selected host")
+        });
+        cx.subscribe(&folder, |view, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.fields.agent_settings.worktree = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        let zot = cx.new(|cx| InputState::new(window, cx).placeholder("New Zot name"));
+        cx.subscribe(&zot, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         let mut field =
             |label: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(label));
         Self {
@@ -70,8 +84,8 @@ impl Fields {
             deleting_memory: None,
             persona: field("Optional persona or instructions"),
             speaker: field("Optional voice prompt path on host"),
-            folder: field("Optional workspace folder on the selected host"),
-            zot: field("New Zot name"),
+            folder,
+            zot,
             desktop: field("Task for this computer"),
             browser: field("What should the browser do?"),
             agent,

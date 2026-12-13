@@ -7,6 +7,10 @@ use serde_json::json;
 use std::{future::Future, sync::Arc};
 
 const WORKSPACE_PROMPT: &str = "/api/v1/agent/workspaces/prompt";
+pub(super) const SKIP_PERMISSIONS_WARNING: &str =
+    "No prompts for sandboxed work. Host actions still need the separate opt-in.";
+const SKIP_PERMISSIONS_PROMPT: &str =
+    "No prompts for sandboxed work.\nHost actions still need the separate opt-in.";
 
 pub(super) const PERMISSIONS: [(&str, &str); 4] = [
     ("ask", "Ask first"),
@@ -38,9 +42,15 @@ enum Content {
 }
 
 pub(super) fn session_patch(id: &str, patch: Value, api: &Daemon) -> Result<reqwest::RequestBuilder> {
-    Ok(api
-        .request(Method::PATCH, &format!("{AGENTS}/{}", path_segment(id)?))
-        .json(&patch))
+    permission_request(api, Method::PATCH, &format!("{AGENTS}/{}", path_segment(id)?), patch)
+}
+
+pub(super) fn permission_request(api: &Daemon, method: Method, path: &str, mut body: Value) -> Result<reqwest::RequestBuilder> {
+    if body["permission_mode"] == "skip-permissions" {
+        body["confirm_elevated_permissions"] = json!(true);
+        return Ok(api.local_control_request(method, path)?.json(&body));
+    }
+    Ok(api.request(method, path).json(&body))
 }
 
 fn workspace(view: &Desktop, cx: &App) -> String {
@@ -70,6 +80,52 @@ impl Scope {
 }
 
 impl Desktop {
+    pub(super) fn can_skip_agent_permissions(&self) -> bool {
+        self.queue_client.as_ref().is_some_and(|client| client.local_control)
+    }
+
+    pub(super) fn change_agent_permission(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.agent_options_pending()
+            || entries(&self.panel["runs"]).iter().any(session::active_run)
+        {
+            return;
+        }
+        if mode != "skip-permissions" {
+            self.set_agent_permission(mode, window, cx);
+            return;
+        }
+        let Some(api) = self.queue_client.as_ref().filter(|client| client.local_control).map(|client| client.api()) else {
+            self.notice = "Skip permissions requires the local desktop.".into();
+            cx.notify();
+            return;
+        };
+        let scope = Scope { api, page: self.page.clone(), workspace: workspace(self, cx) };
+        let answer = window.prompt(PromptLevel::Warning, "Skip permissions?", Some(SKIP_PERMISSIONS_PROMPT),
+            &[PromptButton::Cancel("Cancel".into()), PromptButton::Other("Skip permissions".into())], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(1) {
+                let _ = this.update_in(cx, |view, window, cx| {
+                    if scope.current(view, cx) && !view.busy && !view.agent_options_pending()
+                        && !entries(&view.panel["runs"]).iter().any(session::active_run) {
+                        view.set_agent_permission(mode, window, cx);
+                    }
+                });
+            }
+        }).detach();
+    }
+
+    fn set_agent_permission(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.page {
+            Page::Agents => {
+                self.fields.agent_settings.permission_mode = mode;
+                cx.notify();
+            }
+            Page::Agent(id) if mode == "skip-permissions" => self.start(Job::Work(A::AgentPermission(id.clone(), mode))),
+            Page::Agent(id) => self.patch_agent_session(id.clone(), json!({"permission_mode":mode}), window, cx),
+            _ => {}
+        }
+    }
+
     fn agent_request<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static>(
         &mut self,
         window: &mut Window,
@@ -261,16 +317,15 @@ impl Desktop {
         if let Some(mode) = session["permission_mode"].as_str() {
             permissions = permissions.child(caption("Session permissions", cx));
             for (i, (value, label)) in PERMISSIONS.into_iter().enumerate() {
-                let key = id.to_owned();
                 permissions = permissions.child(
                     segment(("agent-session-permission", i), label, mode == value, cx)
-                        .disabled(busy || value == "skip-permissions"
+                        .disabled(busy || (value == "skip-permissions" && !self.can_skip_agent_permissions())
                             || (value == "sandbox-only" && self.panel["sandbox"]["sandboxed_execution"] != true))
                         .when(value == "skip-permissions", |button| button.tooltip(
-                            "This mode needs an elevated-permission confirmation that this client does not support."
+                            SKIP_PERMISSIONS_WARNING
                         ))
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            view.patch_agent_session(key.clone(), json!({"permission_mode":value}), window, cx)
+                            view.change_agent_permission(value, window, cx)
                         })),
                 );
             }
@@ -447,4 +502,23 @@ fn tool_selection(catalog: Vec<Value>, selection: Option<Vec<String>>, powerful:
         .filter(|tool| tool["opt_in"] != true)
         .map(|tool| text(&tool["name"])).collect());
     (tools, selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn skip_permissions_requires_local_desktop_authority() -> Result<()> {
+        let api = Daemon::test_daemon(None);
+        assert!(session_patch("task", json!({"permission_mode":"skip-permissions"}), &api).is_err());
+        let normal = session_patch("task", json!({"permission_mode":"ask"}), &api)?.build()?;
+        assert!(!normal.headers().contains_key("x-brazier-local-control"));
+        let local = Daemon::test_daemon(Some("fixture-proof"));
+        let elevated = session_patch("task", json!({"permission_mode":"skip-permissions"}), &local)?.build()?;
+        assert_eq!(elevated.headers()["x-brazier-local-control"], "fixture-proof");
+        let body: Value = serde_json::from_slice(elevated.body().and_then(reqwest::Body::as_bytes).unwrap())?;
+        assert_eq!(body["confirm_elevated_permissions"], true);
+        Ok(())
+    }
 }
