@@ -409,7 +409,7 @@ async fn video(
         frame += 1;
     }
     ensure!(
-        child.wait().await?.success() && frame > 0,
+        child.wait().await?.success() && (frame > 0 || request.at > 0.),
         "Could not decode video frames"
     );
     let _ = updates.send(Update::End(request.revision)).await;
@@ -618,7 +618,7 @@ impl VideoPlayer {
     }
 
     fn restart(&mut self, at: f64, playing: bool) {
-        self.position = at.clamp(0., (self.duration - 1. / FPS).max(0.));
+        self.position = at.clamp(0., self.duration);
         self.playing = playing;
         self.request.send_modify(|request| {
             *request = Playback {
@@ -874,6 +874,44 @@ mod tests {
                 result = &mut decode => panic!("No PCM samples: {result:?}"),
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg"]
+    async fn seek_past_last_frame_ends_without_a_playback_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("slow.mp4");
+        ensure!(
+            command("ffmpeg")
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=64x64:rate=16:duration=2"
+                ])
+                .arg(&path)
+                .status()
+                .await?
+                .success(),
+            "Creating 16 fps sample"
+        );
+        let source = VideoSource::local(path)?;
+        let (tx, mut rx) = mpsc::channel(1);
+        let request = Playback {
+            at: 2. - 1. / FPS,
+            playing: false,
+            revision: 1,
+        };
+        video(&source, request, 2., &tx, None).await?;
+        assert!(matches!(rx.recv().await, Some(Update::End(1))));
+        let request = Playback {
+            at: 0.,
+            revision: 2,
+            ..request
+        };
+        video(&source, request, 2., &tx, None).await?;
+        assert!(matches!(rx.recv().await, Some(Update::Frame(2, 0., _))));
         Ok(())
     }
 }
