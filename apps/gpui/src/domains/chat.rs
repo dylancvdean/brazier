@@ -58,7 +58,14 @@ impl Desktop {
     }
 
     fn chat_computer_target(&self) -> Option<&'static str> {
-        if !self.chat_computer.enabled || !self.chat_computer_available() {
+        if !self.chat_computer_available() {
+            return None;
+        }
+        self.configured_chat_computer_target()
+    }
+
+    pub(crate) fn configured_chat_computer_target(&self) -> Option<&'static str> {
+        if !self.chat_computer.enabled || cfg!(windows) {
             return None;
         }
         match self.chat_computer.target.as_str() {
@@ -77,10 +84,44 @@ impl Desktop {
     fn update_chat_computer(&mut self, config: ChatComputerConfig) {
         match config.save(&brazier_protocol::desktop::default_data_dir()) {
             Ok(()) => {
+                if !config.enabled || config.target != self.chat_computer.target
+                    || self.chat_computer.without_asking && !config.without_asking
+                {
+                    self.close_chat_computer();
+                }
                 self.chat_computer = config;
-                self.chat_computer_proposal = None;
             }
             Err(error) => self.status = format!("{error:#}"),
+        }
+    }
+
+    pub(crate) fn close_chat_computer(&mut self) {
+        self.chat_computer_grants.forget(&self.chat);
+        let _ = self.jobs.send(Job::CloseComputer(self.chat.clone()));
+        self.chat_computer_active = false;
+        self.chat_computer_proposal = None;
+    }
+
+    pub(crate) fn interrupted_chat_computer(&self, chat: &str) -> bool {
+        let Some(target) = self.configured_chat_computer_target() else { return false; };
+        session::approval_journal(&self.preference_scope, chat)
+            .and_then(|journal| journal.load())
+            .is_ok_and(|approval| approval.is_some_and(|approval| approval.target == target))
+    }
+
+    pub(crate) fn resume_chat_computer(&mut self) {
+        if self.streaming || self.options.private || self.page != Page::Chat
+            || !self.interrupted_chat_computer(&self.chat)
+        {
+            return;
+        }
+        let mut options = self.chat_turn_options();
+        options.chat_computer = self.configured_chat_computer_target();
+        if self.jobs.send(Job::ResumeComputer(self.chat.clone(), options)).is_ok() {
+            self.streaming = true;
+            self.streaming_chat = self.chat.clone();
+            self.streaming_revision = self.chat_revision;
+            self.chat_computer_active = true;
         }
     }
 
@@ -930,6 +971,13 @@ impl Desktop {
             .when(self.picker.is_none(), |d| {
                 d.child(task("done", "Back to chat", A::Visit(Page::Chat), cx))
             });
+        if self.chat_computer_active {
+            body = body.child(control("stop-chat-computer", "Stop Computer Use", false, cx)
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.close_chat_computer();
+                    cx.notify();
+                })));
+        }
         if self.chat_computer_available() {
             let enabled = self.chat_computer.enabled;
             let desktop_available = self.chat_desktop_available();

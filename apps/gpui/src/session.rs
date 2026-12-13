@@ -1,7 +1,7 @@
 use crate::daemon::{Daemon, checked};
 use crate::domains::computer::chat_hook::{
-    self as computer, ChatComputerDecision, ChatComputerGrants, ChatComputerProposal,
-    tool_for_target,
+    self as computer, ApprovalJournal, ChatComputerDecision, ChatComputerGrants,
+    ChatComputerProposal, InterruptedApproval, tool_for_target,
 };
 use crate::workspace::{COMPUTER, control::SafetyOverlay};
 use anyhow::{Context, Result, bail};
@@ -88,6 +88,8 @@ pub enum Job {
     Connect(Option<crate::pairing::Connection>),
     RecoverLocal,
     Open(String),
+    CloseComputer(String),
+    ResumeComputer(String, Options),
     Sync(String),
     Poll(Poll),
     Cancel(String),
@@ -163,6 +165,7 @@ pub enum Event {
         tokio::sync::oneshot::Sender<ChatComputerDecision>,
     ),
     ChatComputerResolved(String),
+    ChatComputerActive(String, bool),
     Stats(Value),
     AgentCreated(String),
     ZotCreated(String),
@@ -676,30 +679,65 @@ async fn recall(api: &Daemon, options: &Options, prompt: &str) -> Result<Option<
 async fn stream_cancelable(
     api: &Daemon,
     computer_api: Option<&Daemon>,
+    sessions: &ChatComputerSession,
     events: &Events,
     id: &str,
     model: &str,
     history: &[Value],
     options: &Options,
+    resume: Option<InterruptedApproval>,
     cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     if let (Some(target), Some(computer_api)) = (
         options.chat_computer.filter(|_| !options.private),
         computer_api,
     ) {
-        let mut computer = ComputerTurn::default();
-        let (result, cancelled) = tokio::select! {
-            biased;
-            _ = &mut *cancel_rx => {
-                (Ok(()), true)
-            }
-            result = computer.run(api, computer_api, events, id, model, history, options, target) => (result, false),
+        let mut slot = sessions.lock().await;
+        let key = (api.preference_scope(), id.to_owned(), target);
+        let journal = approval_journal(&key.0, id)?;
+        let mut computer = if resume.is_none() {
+            slot.take_matching(&key).unwrap_or_default()
+        } else {
+            ComputerTurn::default()
         };
-        computer.close(computer_api).await;
+        if let Some((old_key, mut old)) = slot.0.take() {
+            old.close(computer_api).await;
+            let _ = events.unbounded_send(Event::ChatComputerActive(old_key.1, false));
+        }
+        if let Some(approval) = &resume {
+            computer.session = Some(crate::workspace::segment(&approval.session)?.into());
+            computer.close(computer_api).await;
+        }
+        let (result, interrupted) = tokio::select! {
+            biased;
+            outcome = &mut *cancel_rx => {
+                (Ok(()), Some(outcome.is_ok()))
+            }
+            result = computer.run(api, computer_api, events, id, model, history, options, target, &journal, resume.as_ref()) => (result, None),
+        };
+        computer.release_desktop(computer_api).await;
+        let safety_stopped = result
+            .as_ref()
+            .is_err_and(|error| error.is::<DesktopSafetyStopped>());
+        let cancelled = interrupted == Some(true);
+        if interrupted.is_some() || safety_stopped {
+            computer.close(computer_api).await;
+        }
+        let live = computer.session.is_some();
+        if live {
+            slot.0 = Some((key, computer));
+        }
+        let _ = events.unbounded_send(Event::ChatComputerActive(id.into(), live));
+        if cancelled || safety_stopped {
+            options.chat_computer_grants.forget(id);
+        }
         if cancelled {
             let _ = cancel(api, id).await;
         }
         let _ = events.unbounded_send(Event::ChatComputerResolved(id.into()));
+        if cancelled || safety_stopped {
+            discard_interrupted(api, id, &journal).await?;
+        }
         return result;
     }
     tokio::select! {
@@ -781,7 +819,54 @@ struct ComputerTurn {
     overlay: Option<SafetyOverlay>,
 }
 
+type ChatComputerKey = (String, String, &'static str);
+type ChatComputerSession = std::sync::Arc<tokio::sync::Mutex<ChatComputerSlot>>;
+
+#[derive(Default)]
+struct ChatComputerSlot(Option<(ChatComputerKey, ComputerTurn)>);
+
+impl ChatComputerSlot {
+    fn take_matching(&mut self, key: &ChatComputerKey) -> Option<ComputerTurn> {
+        if self.0.as_ref().is_some_and(|(existing, _)| existing == key) {
+            self.0.take().map(|(_, computer)| computer)
+        } else {
+            None
+        }
+    }
+
+    fn take_chat(&mut self, scope: &str, chat: &str) -> Option<ComputerTurn> {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|(key, _)| key.0 == scope && key.1 == chat)
+        {
+            self.0.take().map(|(_, computer)| computer)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn approval_journal(scope: &str, chat: &str) -> Result<ApprovalJournal> {
+    ApprovalJournal::new(&brazier_protocol::desktop::default_data_dir(), scope, chat)
+}
+
 impl ComputerTurn {
+    async fn release_desktop(&mut self, api: &Daemon) {
+        if self.overlay.take().is_some()
+            && let Some(id) = &self.session
+            && checked(
+                api.request(Method::POST, &format!("{COMPUTER}/{id}/safety-authority"))
+                    .timeout(std::time::Duration::from_secs(3))
+                    .json(&json!({"active":false})),
+            )
+            .await
+            .is_err()
+        {
+            self.close(api).await;
+        }
+    }
+
     async fn close(&mut self, api: &Daemon) {
         self.overlay = None;
         if let Some(id) = self.session.take() {
@@ -809,6 +894,8 @@ impl ComputerTurn {
         history: &[Value],
         options: &Options,
         target: &'static str,
+        journal: &ApprovalJournal,
+        resume: Option<&InterruptedApproval>,
     ) -> Result<()> {
         let settings = if api.is_local() {
             crate::workspace::get(api, "/api/v1/runtime/settings").await?
@@ -820,31 +907,57 @@ impl ComputerTurn {
         let limit = settings["max_tool_rounds"].as_u64().unwrap_or(u64::MAX);
         let mut options = options.clone();
         let mut history = history.to_vec();
+        let mut interrupted = resume
+            .map(|approval| pending_calls(&history, approval))
+            .transpose()?;
         for index in 0..=limit {
-            if index == limit {
+            if index == limit && interrupted.is_none() {
                 options.chat_computer = None;
             }
-            let round = until_overlay_stops(
-                &mut self.overlay,
-                stream_round(api, events, chat, model, &history, &options),
-            )
-            .await??;
-            if round.calls.is_empty() || index == limit {
+            let restoring = interrupted.is_some();
+            let round = if let Some(calls) = interrupted.take() {
+                Round {
+                    calls,
+                    saved: vec![],
+                }
+            } else {
+                until_overlay_stops(
+                    &mut self.overlay,
+                    stream_round(api, events, chat, model, &history, &options),
+                )
+                .await??
+            };
+            if round.calls.is_empty() || index == limit && !restoring {
                 return Ok(());
             }
             anyhow::ensure!(
-                !round.saved.is_empty(),
+                restoring || !round.saved.is_empty(),
                 "The host did not save the Computer Use proposal"
             );
             history.extend(round.saved);
             events.unbounded_send(Event::StreamThread(chat.into(), history.clone()))?;
+            let assistant = if let Some(approval) = resume.filter(|_| restoring) {
+                approval.assistant.clone()
+            } else {
+                history
+                    .iter()
+                    .rev()
+                    .find(|message| {
+                        message["role"] == "assistant" && message["tool_calls"].is_array()
+                    })
+                    .context("Missing saved assistant proposal")?["id"]
+                    .as_str()
+                    .context("Missing assistant message ID")?
+                    .to_owned()
+            };
             let mut screenshots = Vec::new();
             for call in round.calls {
                 let call_id = call["id"].as_str().context("Missing tool call ID")?;
                 let local_config = computer::ChatComputerConfig::load(
                     &brazier_protocol::desktop::default_data_dir(),
                 );
-                let trusted = computer_api.has_local_control()
+                let trusted = !restoring
+                    && computer_api.has_local_control()
                     && local_config.as_ref().is_ok_and(|config| {
                         config.enabled
                             && config.target == target
@@ -863,6 +976,8 @@ impl ComputerTurn {
                             &call,
                             trusted,
                             &options.chat_computer_grants,
+                            journal,
+                            &assistant,
                         )
                         .await
                     } else {
@@ -873,6 +988,7 @@ impl ComputerTurn {
                 let (output, screenshot) = match outcome {
                     Ok(outcome) => outcome,
                     Err(error) if error.is::<DesktopSafetyStopped>() => return Err(error),
+                    Err(error) if error.is::<ApprovalInterrupted>() => return Err(error),
                     Err(error) => (format!("Error: {error}"), None),
                 };
                 append_tool_context(
@@ -899,6 +1015,15 @@ impl ComputerTurn {
                 .await?;
             }
             events.unbounded_send(Event::StreamThread(chat.into(), history.clone()))?;
+            if index == limit {
+                options.chat_computer = None;
+                return until_overlay_stops(
+                    &mut self.overlay,
+                    stream_round(api, events, chat, model, &history, &options),
+                )
+                .await?
+                .map(|_| ());
+            }
         }
         Ok(())
     }
@@ -915,6 +1040,8 @@ impl ComputerTurn {
         call: &Value,
         trusted: bool,
         grants: &ChatComputerGrants,
+        journal: &ApprovalJournal,
+        assistant: &str,
     ) -> Result<(String, Option<Value>)> {
         let action = computer::parse_action(call, target)?;
         let action_json = serde_json::to_value(&action)?;
@@ -924,6 +1051,15 @@ impl ComputerTurn {
         }
         let id = self.session.as_deref().unwrap();
         let base = format!("{COMPUTER}/{id}");
+        let pending = InterruptedApproval {
+            target: target.into(),
+            session: id.into(),
+            assistant: assistant.into(),
+            call: call["id"]
+                .as_str()
+                .context("Missing client action ID")?
+                .into(),
+        };
         let requires_approval = action.requires_approval(ComputerPermissionMode::Ask);
         if !requires_approval && !trusted {
             let decision = ask_computer(
@@ -933,6 +1069,8 @@ impl ComputerTurn {
                 &action_json,
                 &Value::Null,
                 &mut self.overlay,
+                journal,
+                &pending,
             )
             .await?;
             if decision == ChatComputerDecision::Deny {
@@ -975,6 +1113,8 @@ impl ComputerTurn {
                     &action_json,
                     &result["execution_location"],
                     &mut self.overlay,
+                    journal,
+                    &pending,
                 )
                 .await?
             };
@@ -1057,6 +1197,7 @@ impl ComputerTurn {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ask_computer(
     events: &Events,
     chat: &str,
@@ -1064,7 +1205,10 @@ async fn ask_computer(
     action: &Value,
     location: &Value,
     overlay: &mut Option<SafetyOverlay>,
+    journal: &ApprovalJournal,
+    pending: &InterruptedApproval,
 ) -> Result<ChatComputerDecision> {
+    journal.save(pending)?;
     let (send, receive) = tokio::sync::oneshot::channel();
     events.unbounded_send(Event::ChatComputer(
         chat.into(),
@@ -1077,7 +1221,72 @@ async fn ask_computer(
     ))?;
     let response = until_overlay_stops(overlay, receive).await;
     events.unbounded_send(Event::ChatComputerResolved(chat.into()))?;
-    Ok(response?.unwrap_or(ChatComputerDecision::Deny))
+    let response = response?.map_err(|_| ApprovalInterrupted)?;
+    journal.clear()?;
+    Ok(response)
+}
+
+#[derive(Debug)]
+struct ApprovalInterrupted;
+
+impl std::fmt::Display for ApprovalInterrupted {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("Computer Use approval was interrupted")
+    }
+}
+
+impl std::error::Error for ApprovalInterrupted {}
+
+fn pending_calls(history: &[Value], approval: &InterruptedApproval) -> Result<Vec<Value>> {
+    let index = history
+        .iter()
+        .position(|message| message["id"] == approval.assistant && message["role"] == "assistant")
+        .context("The interrupted proposal is no longer on the active branch")?;
+    let tail = &history[index + 1..];
+    anyhow::ensure!(
+        tail.iter().all(|message| message["source"] == "tool"
+            && (message["role"] == "tool" || is_computer_screenshot(message))),
+        "The conversation has already continued past the interrupted proposal"
+    );
+    let calls = history[index]["tool_calls"]
+        .as_array()
+        .context("Missing saved client tool calls")?;
+    let unanswered: Vec<_> = calls
+        .iter()
+        .filter(|call| {
+            !tail
+                .iter()
+                .any(|message| message["role"] == "tool" && message["tool_call_id"] == call["id"])
+        })
+        .cloned()
+        .collect();
+    anyhow::ensure!(
+        unanswered
+            .first()
+            .is_some_and(|call| call["id"] == approval.call),
+        "The interrupted action is no longer pending"
+    );
+    Ok(unanswered)
+}
+
+async fn discard_interrupted(api: &Daemon, chat: &str, journal: &ApprovalJournal) -> Result<()> {
+    let Some(approval) = journal.load()? else {
+        return Ok(());
+    };
+    let mut history = branch(&api.list(&format!("{CHATS}/{chat}/messages")).await?, None);
+    if let Ok(calls) = pending_calls(&history, &approval) {
+        for call in calls {
+            append_tool_context(
+                api,
+                chat,
+                &mut history,
+                cancelled_computer_result(call["id"].clone()),
+            )
+            .await?;
+        }
+    }
+    journal.clear()?;
+    Ok(())
 }
 
 async fn until_overlay_stops<T>(
@@ -1131,6 +1340,7 @@ async fn append_tool_context(
 async fn run_stream_job(
     api: Daemon,
     computer_api: Option<Daemon>,
+    sessions: ChatComputerSession,
     job: Job,
     events: Events,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
@@ -1138,6 +1348,27 @@ async fn run_stream_job(
     let mut chat_id = String::new();
     let result: Result<()> = async {
         match job {
+            Job::ResumeComputer(chat, options) => {
+                chat_id = chat.clone();
+                let journal = approval_journal(&api.preference_scope(), &chat)?;
+                let Some(approval) = journal.load()? else { return Ok(()); };
+                let history = branch(&api.list(&format!("{CHATS}/{chat}/messages")).await?, None);
+                if pending_calls(&history, &approval).is_err() {
+                    journal.clear()?;
+                    return Ok(());
+                }
+                anyhow::ensure!(options.chat_computer == Some(approval.target.as_str()),
+                    "Enable Computer Use for the original target to resume the interrupted approval");
+                let model = history.iter().find(|message| message["id"] == approval.assistant)
+                    .and_then(|message| message["model"].as_str())
+                    .context("Missing model for interrupted Computer Use approval")?.to_owned();
+                anyhow::ensure!(!active_turn(&api, &chat).await?, "Wait for the active host reply");
+                let result = stream_cancelable(&api, computer_api.as_ref(), &sessions, &events,
+                    &chat, &model, &history, &options, Some(approval), &mut cancel_rx).await;
+                load_thread(&api, &events, &chat, Event::StreamThread).await?;
+                refresh(&api, &events).await?;
+                return result;
+            }
             Job::Regenerate {
                 chat,
                 model,
@@ -1154,7 +1385,7 @@ async fn run_stream_job(
                     bail!("Wait for the current response before regenerating")
                 }
                 let result =
-                    stream_cancelable(&api, computer_api.as_ref(), &events, &chat, &model, &history, &options, &mut cancel_rx)
+                    stream_cancelable(&api, computer_api.as_ref(), &sessions, &events, &chat, &model, &history, &options, None, &mut cancel_rx)
                         .await;
                 if options.private {
                     return result;
@@ -1193,11 +1424,13 @@ async fn run_stream_job(
                     return stream_cancelable(
                         &api,
                         None,
+                        &sessions,
                         &events,
                         &chat,
                         &model,
                         &history,
                         &options,
+                        None,
                         &mut cancel_rx,
                     )
                     .await;
@@ -1230,7 +1463,7 @@ async fn run_stream_job(
                 events.unbounded_send(Event::Saved(prompt))?;
                 events.unbounded_send(Event::StreamThread(chat.clone(), history.clone()))?;
                 let result =
-                    stream_cancelable(&api, computer_api.as_ref(), &events, &chat, &model, &history, &options, &mut cancel_rx)
+                    stream_cancelable(&api, computer_api.as_ref(), &sessions, &events, &chat, &model, &history, &options, None, &mut cancel_rx)
                         .await;
                 events.unbounded_send(Event::Watching(chat.clone(), true))?;
                 load_thread(&api, &events, &chat, Event::StreamThread).await?;
@@ -1441,6 +1674,8 @@ async fn execute(
         Job::Work(action) => return crate::workspace::execute(api, action, events, jobs).await,
         Job::Regenerate { .. }
         | Job::Send { .. }
+        | Job::ResumeComputer(..)
+        | Job::CloseComputer(_)
         | Job::UseRecording
         | Job::Mute(_)
         | Job::Voice(_)
@@ -1461,7 +1696,8 @@ async fn local() -> Result<Daemon> {
 pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
     let mut api: Option<Daemon> = None;
     let mut remote: Option<Daemon> = None;
-    let mut active_stream: Option<tokio::sync::oneshot::Sender<()>> = None;
+    let sessions = ChatComputerSession::default();
+    let mut active_stream: Option<(bool, tokio::sync::oneshot::Sender<()>)> = None;
     let mut next = jobs.recv().await;
     while let Some(job) = next {
         if let Job::Poll(poll) = job {
@@ -1525,18 +1761,63 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             };
             continue;
         }
+        if let Job::CloseComputer(chat) = &job {
+            if active_stream
+                .as_ref()
+                .is_some_and(|(computer, _)| *computer)
+                && let Some((_, tx)) = active_stream.take()
+            {
+                let _ = tx.send(());
+            }
+            if let Some(host) = remote.as_ref().or(api.as_ref()) {
+                let scope = host.preference_scope();
+                let mut slot = sessions.lock().await;
+                if let Some(local) = &api
+                    && let Some(mut computer) = slot.take_chat(&scope, chat)
+                {
+                    computer.close(local).await;
+                }
+                if !chat.is_empty()
+                    && let Ok(journal) = approval_journal(&scope, chat)
+                {
+                    if let Ok(Some(approval)) = journal.load()
+                        && let Some(local) = &api
+                        && let Ok(id) = crate::workspace::segment(&approval.session)
+                    {
+                        ComputerTurn {
+                            session: Some(id.into()),
+                            overlay: None,
+                        }
+                        .close(local)
+                        .await;
+                    }
+                    if let Err(error) = discard_interrupted(host, chat, &journal).await {
+                        let _ = events.unbounded_send(Event::Status(format!(
+                            "Could not clear Computer Use approval: {error:#}"
+                        )));
+                    }
+                }
+            }
+            let _ = events.unbounded_send(Event::ChatComputerActive(chat.clone(), false));
+            next = jobs.recv().await;
+            continue;
+        }
         if matches!(job, Job::Stop) {
-            if let Some(tx) = active_stream.take() {
+            if let Some((_, tx)) = active_stream.take() {
                 let _ = tx.send(());
             }
             next = jobs.recv().await;
             continue;
         }
-        if matches!(job, Job::Send { .. } | Job::Regenerate { .. }) {
+        if matches!(
+            job,
+            Job::Send { .. } | Job::Regenerate { .. } | Job::ResumeComputer(..)
+        ) {
             let computer = match &job {
                 Job::Send { options, .. } | Job::Regenerate { options, .. } => {
                     options.chat_computer.is_some()
                 }
+                Job::ResumeComputer(..) => true,
                 _ => false,
             };
             if (remote.is_none() || computer) && api.is_none() {
@@ -1545,6 +1826,7 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                     Err(err) => {
                         let chat_id = match &job {
                             Job::Send { chat, .. } | Job::Regenerate { chat, .. } => chat.clone(),
+                            Job::ResumeComputer(chat, _) => chat.clone(),
                             _ => String::new(),
                         };
                         let _ = events.unbounded_send(Event::StreamFinished(chat_id, Err(err)));
@@ -1563,12 +1845,19 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             } else {
                 None
             };
-            if let Some(tx) = active_stream.take() {
+            if let Some((_, tx)) = active_stream.take() {
                 let _ = tx.send(());
             }
             let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(run_stream_job(bg, computer_api, job, events.clone(), rx));
-            active_stream = Some(tx);
+            tokio::spawn(run_stream_job(
+                bg,
+                computer_api,
+                sessions.clone(),
+                job,
+                events.clone(),
+                rx,
+            ));
+            active_stream = Some((computer, tx));
             next = jobs.recv().await;
             continue;
         }
@@ -1583,9 +1872,16 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                 | Job::Work(
                     crate::workspace::Action::Claim(..) | crate::workspace::Action::Reconnect(_)
                 )
-        ) && let Some(tx) = active_stream.take()
-        {
-            let _ = tx.send(());
+        ) {
+            if let Some((_, tx)) = active_stream.take() {
+                let _ = tx.send(());
+            }
+            if let Some((key, mut computer)) = sessions.lock().await.0.take()
+                && let Some(local) = &api
+            {
+                computer.close(local).await;
+                let _ = events.unbounded_send(Event::ChatComputerActive(key.1, false));
+            }
         }
         // A rejected remote connection must not tear down the working local daemon.
         let connecting = matches!(
@@ -1678,11 +1974,119 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
         }
         next = jobs.recv().await;
     }
+    drop(active_stream);
+    if let Some((_, mut computer)) = sessions.lock().await.0.take()
+        && let Some(local) = &api
+    {
+        computer.close(local).await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chat_computer_reuses_the_same_session_only_for_the_same_chat_host_and_target() {
+        let key = ("host".into(), "chat".into(), "browser");
+        let mut slot = ChatComputerSlot(Some((
+            key.clone(),
+            ComputerTurn {
+                session: Some("browser-session-id".into()),
+                overlay: None,
+            },
+        )));
+        assert!(
+            slot.take_matching(&("other".into(), "chat".into(), "browser"))
+                .is_none()
+        );
+        assert!(
+            slot.take_matching(&("host".into(), "new-chat".into(), "browser"))
+                .is_none()
+        );
+        assert!(
+            slot.take_matching(&("host".into(), "chat".into(), "desktop"))
+                .is_none()
+        );
+        let computer = slot.take_matching(&key).unwrap();
+        assert_eq!(computer.session.as_deref(), Some("browser-session-id"));
+        assert!(slot.0.is_none());
+    }
+
+    #[tokio::test]
+    async fn interrupted_approval_is_reopened_and_fresh_decision_consumes_the_journal() -> Result<()>
+    {
+        use futures::StreamExt;
+        let directory = tempfile::tempdir()?;
+        let journal = ApprovalJournal::new(directory.path(), "local", "chat")?;
+        let pending = InterruptedApproval {
+            target: "browser".into(),
+            session: "session".into(),
+            assistant: "assistant".into(),
+            call: "pending".into(),
+        };
+        for decision in [None, Some(ChatComputerDecision::Once)] {
+            let journal = ApprovalJournal::new(directory.path(), "local", "chat")?;
+            let (events, mut responses) = futures::channel::mpsc::unbounded();
+            let mut overlay = None;
+            let action = json!({"type":"screenshot"});
+            let location = Value::Null;
+            let request = ask_computer(
+                &events,
+                "chat",
+                "browser",
+                &action,
+                &location,
+                &mut overlay,
+                &journal,
+                &pending,
+            );
+            let handler = async {
+                let Some(Event::ChatComputer(chat, proposal, answer)) = responses.next().await
+                else {
+                    panic!("missing restored proposal")
+                };
+                assert_eq!(chat, "chat");
+                assert_eq!(proposal.action, action);
+                assert_eq!(journal.load().unwrap().unwrap().call, "pending");
+                if let Some(decision) = decision {
+                    answer.send(decision).unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(request, handler);
+            if let Some(decision) = decision {
+                assert_eq!(result?, decision);
+                assert!(journal.load()?.is_none());
+            } else {
+                assert!(result.unwrap_err().is::<ApprovalInterrupted>());
+                assert_eq!(journal.load()?.unwrap().assistant, "assistant");
+            }
+        }
+        assert!(journal.load()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_only_unanswered_calls_on_the_active_branch() {
+        let pending = InterruptedApproval {
+            target: "browser".into(),
+            session: "session".into(),
+            assistant: "assistant".into(),
+            call: "pending".into(),
+        };
+        let mut history = vec![
+            json!({"id":"assistant","role":"assistant","tool_calls":[{"id":"done"},{"id":"pending"},{"id":"next"}]}),
+            json!({"role":"tool","source":"tool","tool_call_id":"done"}),
+        ];
+        assert_eq!(
+            pending_calls(&history, &pending).unwrap(),
+            vec![json!({"id":"pending"}), json!({"id":"next"})]
+        );
+        history.push(json!({"role":"tool","source":"tool","tool_call_id":"pending"}));
+        assert!(pending_calls(&history, &pending).is_err());
+        history.pop();
+        history.push(json!({"role":"user","content":"Another turn"}));
+        assert!(pending_calls(&history, &pending).is_err());
+    }
     #[test]
     fn continuation_retains_three_screenshots_without_mutating_history() {
         let history = (0..5)
@@ -1902,6 +2306,72 @@ mod tests {
         assert_eq!(body["brazier_memory"]["source_message_id"], "p");
         assert_eq!(body["max_tokens"], 512);
     }
+    #[tokio::test]
+    #[ignore = "requires adjacent built brazierd"]
+    #[cfg(not(windows))]
+    async fn chat_computer_close_deletes_the_broker_session_and_stop_saves_results() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bin = std::env::current_exe()?
+            .ancestors()
+            .map(|dir| dir.join("brazierd"))
+            .find(|path| path.is_file())
+            .context("Build brazierd first")?;
+        let api = Daemon::connect(dir.path(), &bin).await?;
+        let session = computer::create_session(&api, "test", "browser").await?;
+        let chat = checked(
+            api.request(Method::POST, CHATS)
+                .json(&json!({"title":"Stop test"})),
+        )
+        .await?
+        .json::<Value>()
+        .await?;
+        let chat = chat["id"].as_str().unwrap();
+        let path = format!("{CHATS}/{chat}/messages");
+        let assistant = checked(api.request(Method::POST, &path).json(&json!({
+            "role":"assistant",
+            "content":"",
+            "tool_calls":[
+                {"id":"one","function":{"name":"computer_use","arguments":"{}"}},
+                {"id":"two","function":{"name":"computer_use","arguments":"{}"}}
+            ]
+        })))
+        .await?
+        .json::<Value>()
+        .await?;
+        let journal = ApprovalJournal::new(dir.path(), "local", chat)?;
+        journal.save(&InterruptedApproval {
+            target: "browser".into(),
+            session: session.clone(),
+            assistant: text(&assistant["id"]),
+            call: "one".into(),
+        })?;
+        let mut slot = ChatComputerSlot(Some((
+            ("local".into(), chat.into(), "browser"),
+            ComputerTurn {
+                session: Some(session.clone()),
+                overlay: None,
+            },
+        )));
+        assert!(slot.take_chat("other", chat).is_none());
+        assert!(slot.take_chat("local", "other").is_none());
+        slot.take_chat("local", chat).unwrap().close(&api).await;
+        assert_eq!(
+            api.request(Method::GET, &format!("{COMPUTER}/{session}"))
+                .send()
+                .await?
+                .status(),
+            reqwest::StatusCode::NOT_FOUND,
+        );
+        discard_interrupted(&api, chat, &journal).await?;
+        assert!(journal.load()?.is_none());
+        let history = branch(&api.list(&path).await?, None);
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1]["tool_call_id"], "one");
+        assert_eq!(history[2]["tool_call_id"], "two");
+        assert_eq!(history[2]["content"], "Error: Computer Use was stopped.");
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires adjacent built brazierd"]
     async fn desktop_round_trip() -> Result<()> {
@@ -2252,6 +2722,7 @@ mod tests {
         run_stream_job(
             api.background_client(),
             None,
+            ChatComputerSession::default(),
             stale,
             events.clone(),
             cancel_rx,

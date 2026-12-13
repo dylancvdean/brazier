@@ -117,6 +117,7 @@ struct Desktop {
         tokio::sync::oneshot::Sender<domains::computer::chat_hook::ChatComputerDecision>,
     )>,
     chat_computer_grants: domains::computer::chat_hook::ChatComputerGrants,
+    chat_computer_active: bool,
     confirm_delete: bool,
     options: session::Options,
     decision: Option<tokio::sync::oneshot::Sender<bool>>,
@@ -293,6 +294,7 @@ impl Desktop {
             chat_computer: Default::default(),
             chat_computer_proposal: None,
             chat_computer_grants: Default::default(),
+            chat_computer_active: false,
             underlying_connections: None,
             jobs,
             chats: vec![],
@@ -408,6 +410,9 @@ impl Desktop {
         }
     }
     fn reset_chat(&mut self, private: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_computer_active || self.interrupted_chat_computer(&self.chat) {
+            self.close_chat_computer();
+        }
         self.picker = None;
         self.picker_return = None;
         self.chat_revision = self.chat_revision.wrapping_add(1);
@@ -473,6 +478,9 @@ impl Desktop {
                 Job::Send { chat, .. } | Job::Regenerate { chat, .. } => chat.clone(),
                 _ => String::new(),
             };
+            if let Job::Send { options, .. } | Job::Regenerate { options, .. } = &job {
+                self.chat_computer_active |= options.chat_computer.is_some();
+            }
             self.picker = None;
             self.confirm_delete = false;
             self.sync_error = None;
@@ -644,6 +652,7 @@ impl Desktop {
     }
 
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let opened_thread = matches!(&event, Event::Thread(..));
         match event {
             Event::Downloads(downloads) => self.downloads = downloads,
             Event::Devices(data) => {
@@ -775,6 +784,11 @@ impl Desktop {
                     self.chat_computer_proposal = None;
                 }
             }
+            Event::ChatComputerActive(chat, active) => {
+                if chat == self.chat {
+                    self.chat_computer_active = active;
+                }
+            }
             Event::Stats(v) => {
                 self.fast_model = session::fast_model(&v);
                 self.stats = format!(
@@ -841,6 +855,7 @@ impl Desktop {
                 self.computer.reset_permissions();
                 self.chat_computer_proposal = None;
                 self.chat_computer_grants = Default::default();
+                self.chat_computer_active = false;
                 for (_, (_, task)) in self.queued_in_flight.drain() {
                     task.abort();
                 }
@@ -1090,6 +1105,16 @@ impl Desktop {
                     if onboarding::Welcome::should_auto_open(&self.appearance, &self.models) {
                         self.open_welcome(window, cx);
                     }
+                    if self.chat.is_empty()
+                        && let Some(id) = self
+                            .chats
+                            .iter()
+                            .filter_map(|chat| chat["id"].as_str())
+                            .find(|id| self.interrupted_chat_computer(id))
+                            .map(str::to_owned)
+                    {
+                        let _ = self.jobs.send(Job::Open(id));
+                    }
                 }
                 self.refresh_residency(cx);
                 self.load_library_extras(cx);
@@ -1151,6 +1176,9 @@ impl Desktop {
                 self.page = Page::Chat;
                 if follow {
                     self.scroll.scroll_to_bottom();
+                }
+                if opened_thread {
+                    self.resume_chat_computer();
                 }
             }
             Event::Saved(prompt) => {
@@ -1218,6 +1246,9 @@ impl Desktop {
                 self.chat_tools.clear();
                 if self.streaming_revision == self.chat_revision {
                     self.status = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                }
+                if chat_id != self.chat {
+                    self.resume_chat_computer();
                 }
             }
             Event::Finished(result) => {
@@ -1312,8 +1343,12 @@ impl Desktop {
     fn stop_response(&mut self) {
         if self.streaming {
             let _ = self.jobs.send(Job::Stop);
+            if self.chat_computer_active {
+                self.close_chat_computer();
+            } else {
+                self.streaming = false;
+            }
             self.chat_computer_proposal = None;
-            self.streaming = false;
             self.status = "Stopping…".into();
         } else if self.watching && self.page == Page::Chat {
             self.start(Job::Cancel(self.chat.clone()));

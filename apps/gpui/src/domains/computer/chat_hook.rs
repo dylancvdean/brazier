@@ -3,10 +3,11 @@ use crate::workspace::{COMPUTER, segment};
 use anyhow::{Context, Result, ensure};
 use brazier_protocol::computer_types::{ComputerAction, ComputerTarget};
 use reqwest::Method;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::{fs, io::ErrorKind, path::Path};
+use std::{fs, io::ErrorKind, path::{Path, PathBuf}};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChatComputerConfig {
@@ -131,6 +132,49 @@ impl ChatComputerGrants {
     pub fn forget(&self, chat: &str) {
         if let Ok(mut grants) = self.0.lock() {
             grants.retain(|(_, id)| id != chat);
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct InterruptedApproval {
+    pub target: String,
+    pub session: String,
+    pub assistant: String,
+    pub call: String,
+}
+
+pub(crate) struct ApprovalJournal(PathBuf);
+
+impl ApprovalJournal {
+    pub fn new(dir: &Path, scope: &str, chat: &str) -> Result<Self> {
+        Ok(Self(dir.join("chat-computer-approvals").join(segment(scope)?)
+            .join(format!("{}.json", segment(chat)?))))
+    }
+
+    pub fn load(&self) -> Result<Option<InterruptedApproval>> {
+        match fs::read(&self.0) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn save(&self, approval: &InterruptedApproval) -> Result<()> {
+        let dir = self.0.parent().context("Missing approval journal directory")?;
+        fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(file.as_file_mut(), approval)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.0)?;
+        Ok(())
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        match fs::remove_file(&self.0) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
         }
     }
 }
