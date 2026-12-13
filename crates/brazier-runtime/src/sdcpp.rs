@@ -1653,6 +1653,7 @@ fn auto_fit_args(enabled: Option<bool>, takes_value: bool) -> Vec<&'static str> 
 /// it did before this existed.
 async fn apply_diffusion_profile(
     command: &mut Command,
+    binary: &Path,
     data_dir: &Path,
     profile: Option<&DiffusionProfile>,
     prompt: &str,
@@ -1718,10 +1719,9 @@ async fn apply_diffusion_profile(
     if profile.diffusion_fa.unwrap_or(false) {
         command.arg("--diffusion-fa");
     }
-    let program = PathBuf::from(command.as_std().get_program());
     command.args(auto_fit_args(
         profile.auto_fit,
-        auto_fit_takes_value(&help_text(&program).await),
+        auto_fit_takes_value(&help_text(binary).await),
     ));
     if let Some(value) = profile.max_vram {
         command.arg("--max-vram").arg(value.to_string());
@@ -2177,7 +2177,8 @@ pub async fn generate_image(
         command.arg("-i").arg(init_image);
     }
     // Last, because the prompt it returns carries the LoRA tags sd-cli reads.
-    let prompt = apply_diffusion_profile(&mut command, data_dir, profile, &request.prompt).await?;
+    let prompt =
+        apply_diffusion_profile(&mut command, &binary, data_dir, profile, &request.prompt).await?;
     command.arg("-p").arg(&prompt);
     apply_manifest_args(&mut command, &model_dir, &manifest)?;
     if let Some(dir) = binary.parent() {
@@ -2431,7 +2432,7 @@ pub async fn generate_video_cancellable(
     let prompt = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(CancelledError.into()),
-        prompt = apply_diffusion_profile(&mut command, data_dir, profile, &request.prompt) => prompt?,
+        prompt = apply_diffusion_profile(&mut command, &binary, data_dir, profile, &request.prompt) => prompt?,
     };
     command.arg("-p").arg(&prompt);
     apply_manifest_args(&mut command, &model_dir, &manifest)?;
@@ -2596,6 +2597,27 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn auto_fit_probes_sd_cli_instead_of_the_runtime_launcher() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let binary = dir.path().join("sd-cli");
+        std::fs::write(&binary, "#!/bin/sh\nprintf '%s\\n' '  --auto-fit on|off'\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(dir.path().join("runtime-launcher"));
+        let profile = DiffusionProfile {
+            auto_fit: Some(false),
+            ..DiffusionProfile::default()
+        };
+        apply_diffusion_profile(&mut command, &binary, dir.path(), Some(&profile), "test")
+            .await
+            .unwrap();
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert!(args.windows(2).any(|args| args == ["--auto-fit", "off"]));
+    }
+
+    #[tokio::test]
     async fn qwen_image_bundle_supplies_flow_shift_and_allows_an_override() {
         let dir = tempdir().unwrap();
         let model_id = "sdcpp-image:qwen/qwen-image";
@@ -2607,9 +2629,15 @@ mod tests {
         assert_eq!(defaults.cfg_scale, Some(2.5));
         assert_eq!(defaults.flow_shift, Some(3.0));
         let mut command = Command::new("sd-cli");
-        apply_diffusion_profile(&mut command, dir.path(), Some(&defaults), "test")
-            .await
-            .unwrap();
+        apply_diffusion_profile(
+            &mut command,
+            Path::new("sd-cli"),
+            dir.path(),
+            Some(&defaults),
+            "test",
+        )
+        .await
+        .unwrap();
         let args = command
             .as_std()
             .get_args()
@@ -2772,9 +2800,15 @@ mod tests {
             ..DiffusionProfile::default()
         };
         let mut command = Command::new("sd-cli");
-        apply_diffusion_profile(&mut command, dir.path(), Some(&profile), "test")
-            .await
-            .unwrap();
+        apply_diffusion_profile(
+            &mut command,
+            Path::new("sd-cli"),
+            dir.path(),
+            Some(&profile),
+            "test",
+        )
+        .await
+        .unwrap();
         let args = command
             .as_std()
             .get_args()
