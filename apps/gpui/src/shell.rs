@@ -345,19 +345,29 @@ fn move_highlight(index: usize, count: usize, up: bool, wrap: bool) -> usize {
 
 impl Desktop {
     pub(crate) fn picker_model(&self) -> &str {
-        if matches!(self.page, Page::Agent(_)) {
-            self.panel["session"]["model"].as_str().unwrap_or_default()
+        match self.page {
+            Page::Agent(_) => self.panel["session"]["model"].as_str().unwrap_or_default(),
+            Page::Computer => self.computer_model(),
+            _ => &self.model,
+        }
+    }
+
+    fn picker_models(&self) -> Vec<&Value> {
+        if self.picker == Some(Picker::Models) && self.page == Page::Computer {
+            self.computer_models()
         } else {
-            &self.model
+            self.models
+                .iter()
+                .filter(|model| chat_model(model))
+                .collect()
         }
     }
 
     pub fn reset_highlight(&mut self, cx: &App) {
         self.selected_index =
             if self.picker == Some(Picker::Models) && self.filter.read(cx).value().is_empty() {
-                self.models
-                    .iter()
-                    .filter(|m| chat_model(m))
+                self.picker_models()
+                    .into_iter()
                     .position(|m| m["id"] == self.picker_model())
                     .unwrap_or_default()
             } else {
@@ -553,6 +563,12 @@ impl Desktop {
             }
             Entry::Chat(id) => self.start(Job::Open(id.clone())),
             Entry::Model(id) => {
+                if picking_model && self.page == Page::Computer {
+                    self.computer.model = id.clone();
+                    self.remember();
+                    cx.notify();
+                    return;
+                }
                 if picking_model && let Page::Agent(session) = &self.page {
                     if id != self.picker_model() && self.can_change_agent_model() {
                         self.start(Job::Work(Command::SetAgentModel(
@@ -617,7 +633,7 @@ impl Desktop {
                 );
             }
         }
-        for model in self.models.iter().filter(|m| chat_model(m)) {
+        for model in self.picker_models() {
             let id = text(&model["id"]);
             add(&id, &model_detail(model), Entry::Model(id.clone()));
         }
@@ -1024,10 +1040,7 @@ impl Desktop {
                                 ),
                             )
                             .child(caption(
-                                format!(
-                                    "{count} of {} models",
-                                    self.models.iter().filter(|m| chat_model(m)).count()
-                                ),
+                                format!("{count} of {} models", self.picker_models().len()),
                                 cx,
                             )),
                     )

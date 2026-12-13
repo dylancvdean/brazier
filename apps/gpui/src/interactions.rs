@@ -336,6 +336,43 @@ async fn downloads_stay_over_the_workspace(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn computer_picker_uses_only_vision_models_without_changing_chat(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        if cfg!(windows) {
+            return;
+        }
+        view.update(cx, |v, cx| {
+            v.page = Page::Computer;
+            v.model = "chat-model".into();
+            v.models = vec![
+                json!({"id":"chat-model"}),
+                json!({"id":"vision","capabilities":{"input_modalities":["image"]}}),
+                json!({"id":"specialist","capabilities":{"computer_use":true}}),
+                json!({"id":"generator","operations":["image"],"capabilities":{"input_modalities":["image"]}})
+            ];
+            cx.notify();
+        });
+        assert_eq!(view.read(cx).computer_model(), "specialist");
+        w.click("picker", cx);
+        assert!(w.try_find(("entry", 2usize)).is_none());
+        w.click(("entry", 1usize), cx);
+        assert_eq!(view.read(cx).computer_model(), "vision");
+        assert_eq!(view.read(cx).model, "chat-model");
+        view.update(cx, |v, cx| {
+            v.fields.browser.update(cx, |s, cx| s.set_value("Look at the page", w, cx));
+            cx.notify();
+        });
+        w.click("Start session", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::StartBrowser(goal, model, _)))
+                if goal == "Look at the page" && model == "vision"
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn chat_sampling_presets_set_and_clear_both_overrides(cx: &mut TestAppContext) {
     in_workspace(cx, |view, _, w, cx| {
         w.click("settings", cx);

@@ -13,6 +13,7 @@ use serde_json::json;
 use std::{cell::Cell, rc::Rc};
 
 pub(crate) struct Controls {
+    pub(crate) model: String,
     desktop: bool,
     mode: Mode,
     confirmation: Option<(String, Page, Mode)>,
@@ -23,6 +24,7 @@ pub(crate) struct Controls {
 impl Controls {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         Self {
+            model: String::new(),
             desktop: false,
             mode: Mode::Ask,
             confirmation: None,
@@ -118,6 +120,28 @@ fn permission_labels(mode: Mode) -> (&'static str, &'static str) {
 }
 
 impl Desktop {
+    pub(crate) fn computer_models(&self) -> Vec<&Value> {
+        let mut models: Vec<_> = self.models.iter().filter(|model| {
+            crate::panels::chat_model(model) && (
+                model["capabilities"]["computer_use"] == true
+                    || entries(&model["capabilities"]["input_modalities"]).iter().any(|m| m == "image")
+            )
+        }).collect();
+        models.sort_by_cached_key(|model| (
+            model["capabilities"]["computer_use"] != true,
+            model_name(model["id"].as_str().unwrap_or_default()).to_lowercase(),
+        ));
+        models
+    }
+
+    pub(crate) fn computer_model(&self) -> &str {
+        let models = self.computer_models();
+        models.iter().find(|model| model["id"] == self.computer.model)
+            .or_else(|| models.first())
+            .and_then(|model| model["id"].as_str())
+            .unwrap_or_default()
+    }
+
     fn staged_permission(&self) -> Option<Mode> {
         self.computer.confirmation.as_ref()
             .filter(|(host, page, _)| *host == self.host && *page == self.page)
@@ -299,14 +323,14 @@ impl Desktop {
             form(
                 &self.fields.desktop,
                 "Start desktop task",
-                move |v, goal, _| A::Desktop(goal, v.model.clone(), v.computer.adapter, mode),
+                move |v, goal, _| A::Desktop(goal, v.computer_model().to_owned(), v.computer.adapter, mode),
                 cx,
             )
         } else {
             form(
                 &self.fields.browser,
                 "Start session",
-                move |v, goal, _| A::StartBrowser(goal, v.model.clone(), mode),
+                move |v, goal, _| A::StartBrowser(goal, v.computer_model().to_owned(), mode),
                 cx,
             )
         };
@@ -329,7 +353,8 @@ impl Desktop {
                 .when(!local, |d| d.child(caption("Desktop control requires a local macOS or Linux host.", cx)))
                 .child(toolbar().child(caption("Vision model", cx)).child(div().flex_1().min_w_0().child(self.model_button(cx))))
                 .child(self.permission_picker(mode, false, cx))
-                .when(self.staged_permission().is_none(), |d| d.child(start)));
+                .when(self.computer_model().is_empty(), |d| d.child(caption("Install a vision model to start a session.", cx)))
+                .when(self.staged_permission().is_none() && !self.computer_model().is_empty(), |d| d.child(start)));
         if local {
             body = body.child(section_card(cx)
                 .child(section_title("OS Permissions & Desktop Safety"))
