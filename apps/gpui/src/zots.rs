@@ -269,17 +269,6 @@ impl Desktop {
     }
 
     fn zot_mutate(&mut self, method: Method, path: String, body: Value, cx: &mut Context<Self>) {
-        self.zot_mutate_then(method, path, body, None, cx);
-    }
-
-    fn zot_mutate_then(
-        &mut self,
-        method: Method,
-        path: String,
-        body: Value,
-        run_goal: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
         if self.zots.loading {
             return;
         }
@@ -294,17 +283,6 @@ impl Desktop {
             let req = client.request(method, &path);
             let req = if body.is_null() { req } else { req.json(&body) };
             checked(req).await?;
-            if let Some(goal) = run_goal {
-                checked(
-                    client
-                        .request(
-                            Method::POST,
-                            &format!("/api/v1/automations/goals/{goal}/run"),
-                        )
-                        .json(&json!({})),
-                )
-                .await?;
-            }
             let overview = crate::domains::agents::requests::zot_overview(&client).await?;
             anyhow::Ok(overview)
         });
@@ -762,14 +740,13 @@ impl Desktop {
                         )),
                     )
                     .child(
-                        control(("zot-resume", index), "Resume & run now", false, cx)
+                        control(("zot-resume", index), "Run review now", false, cx)
                             .disabled(self.zots.loading)
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.zot_mutate_then(
-                                    Method::PATCH,
-                                    format!("/api/v1/automations/goals/{resume_id}"),
-                                    json!({"status":"active"}),
-                                    Some(resume_id.clone()),
+                                view.zot_mutate(
+                                    Method::POST,
+                                    format!("/api/v1/automations/goals/{resume_id}/run"),
+                                    json!({}),
                                     cx,
                                 );
                             })),
