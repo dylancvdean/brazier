@@ -638,6 +638,9 @@ async fn agent_starters_fill_the_draft_without_running(cx: &mut TestAppContext) 
         );
         assert!(draft.focus_handle(cx).is_focused(w));
         assert!(requests.try_recv().is_err());
+        w.click(("agent-suggestion", 2usize), cx);
+        assert_eq!(view.read(cx).fields.agent_settings.worktree, Some(false));
+        assert!(requests.try_recv().is_err());
     })
     .await;
 }

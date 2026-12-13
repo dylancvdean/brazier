@@ -501,15 +501,17 @@ impl Desktop {
             )
             .child(perm_row);
         let mut prompts = row().justify_center().flex_wrap().gap_2().mt_2();
-        for (i, (title, prompt)) in [
+        for (i, (title, prompt, needs_source)) in [
             (
                 "Explore the repository",
                 "Summarize this repository: layout, build commands, and test entry points.",
+                false,
             ),
-            ("Run the tests", "Run the test suite and report what fails."),
+            ("Run the tests", "Run the test suite and report what fails.", false),
             (
                 "Review my changes",
                 "Show me the uncommitted changes and explain them.",
+                true,
             ),
         ]
         .into_iter()
@@ -517,6 +519,9 @@ impl Desktop {
         {
             prompts = prompts.child(control(("agent-suggestion", i), title, false, cx).on_click(
                 cx.listener(move |v, _, w, cx| {
+                    if needs_source && v.fields.agent_settings.worktree.is_none() {
+                        v.fields.agent_settings.worktree = Some(false);
+                    }
                     v.fields
                         .agent
                         .update(cx, |s, cx| s.set_value(prompt, w, cx));
