@@ -17,6 +17,7 @@
 //! See [`protocol`] for the tag constants.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -676,11 +677,8 @@ pub struct VoiceSession {
     /// uses this binding to keep another inference client from acquiring the
     /// stream capability or terminating the session.
     owner_client_id: String,
-    /// Per-session capability used only for the daemon's browser WebSocket
-    /// proxy. Browser WebSocket clients cannot attach the daemon Authorization
-    /// header, so this high-entropy ticket grants access to this one live voice
-    /// stream and disappears with the in-memory session.
-    ws_ticket: String,
+    /// Browser WebSocket clients cannot attach an Authorization header.
+    stream_tickets: Arc<VoiceStreamTickets>,
     /// System-prompt-like description of the persona/character to speak as.
     pub persona_text: String,
     /// Optional reference audio clip used to condition the voice.
@@ -705,15 +703,30 @@ impl VoiceSession {
         self.server.lock().await.proxy_url()
     }
 
-    /// Validate the browser proxy ticket without an early-exit comparison.
-    pub fn accepts_ws_ticket(&self, supplied: &str) -> bool {
-        valid_voice_ws_ticket(&self.ws_ticket, supplied)
+    pub fn stream_tickets(&self) -> &VoiceStreamTickets {
+        &self.stream_tickets
+    }
+}
+
+/// In-memory browser WebSocket capabilities scoped to a session and to the
+/// authenticated client that received them.
+#[derive(Default)]
+pub struct VoiceStreamTickets(std::sync::Mutex<HashMap<String, String>>);
+
+impl VoiceStreamTickets {
+    pub fn issue(&self, holder: &str) -> String {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(holder.to_owned())
+            .or_insert_with(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()))
+            .clone()
     }
 
-    /// Ticket included in the authenticated create/list response. It is never
-    /// persisted and cannot authorize any HTTP or non-voice operation.
-    pub fn ws_ticket(&self) -> &str {
-        &self.ws_ticket
+    pub fn holder(&self, supplied: &str) -> Option<String> {
+        self.0.lock().unwrap().iter().find_map(|(holder, ticket)| {
+            valid_voice_ws_ticket(ticket, supplied).then(|| holder.clone())
+        })
     }
 }
 
@@ -781,7 +794,7 @@ impl SessionManager {
         let session = VoiceSession {
             id: Uuid::new_v4().to_string(),
             owner_client_id: request.owner_client_id,
-            ws_ticket: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+            stream_tickets: Arc::default(),
             persona_text: request.persona_text,
             voice_prompt: request.voice_prompt,
             server: Arc::new(Mutex::new(server)),

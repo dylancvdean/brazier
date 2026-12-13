@@ -7464,7 +7464,8 @@ async fn create_voice_session(
         return Err(voice_owner_revoked());
     }
     let ws_url = voice_stream_path(&session.id);
-    let ws_protocol = voice_stream_protocol(session.ws_ticket());
+    let ws_protocol =
+        voice_stream_protocol(&session.stream_tickets().issue(auth.decision_actor_id()));
     Ok(Json(json!({
         "id": session.id,
         "ws_url": ws_url,
@@ -7488,7 +7489,8 @@ async fn list_voice_session(
     if let Some(session) = voice_state.sessions.active_session().await {
         require_voice_session_owner(&state, &auth, session.owner_client_id()).await?;
         let ws_url = voice_stream_path(&session.id);
-        let ws_protocol = voice_stream_protocol(session.ws_ticket());
+        let ws_protocol =
+            voice_stream_protocol(&session.stream_tickets().issue(auth.decision_actor_id()));
         Ok(Json(json!({
             "session": {
                 "id": session.id,
@@ -7516,21 +7518,8 @@ async fn stream_voice_session(
         .get_session(&id)
         .await
         .ok_or_else(|| ApiError::not_found("voice session not found"))?;
-    let offered_ticket = headers
-        .get(header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|value| value.to_str().ok())
-        .into_iter()
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .find_map(|protocol| protocol.strip_prefix("brazier.voice."));
-    if !offered_ticket.is_some_and(|ticket| session.accepts_ws_ticket(ticket)) {
-        return Err(ApiError {
-            status: StatusCode::UNAUTHORIZED,
-            message: "The voice stream ticket is invalid.".to_owned(),
-            fork_hints: None,
-        });
-    }
-    authorize_voice_listener(&state.db, session.owner_client_id(), &headers, &extensions).await?;
+    let (protocol, permit) =
+        authorize_voice_ticket(&state, session.stream_tickets(), &headers, &extensions).await?;
     let mut upstream_url =
         reqwest::Url::parse(&session.proxy_url().await).map_err(ApiError::internal)?;
     {
@@ -7545,42 +7534,63 @@ async fn stream_voice_session(
     upgrade_voice_stream(
         upgrade,
         upstream_url.as_str(),
-        voice_stream_protocol(session.ws_ticket()),
+        protocol,
         state.db,
         session.owner_client_id().to_owned(),
+        permit,
     )
     .await
 }
 
-async fn authorize_voice_listener(
-    db: &crate::db::Database,
-    owner: &str,
+async fn authorize_voice_ticket(
+    state: &AppState,
+    tickets: &voice::VoiceStreamTickets,
     headers: &HeaderMap,
     extensions: &axum::http::Extensions,
-) -> ApiResult<()> {
-    if let Some(shared) = extensions.get::<Arc<crate::remote_access::SharedApi>>() {
-        let paired_device = owner != "owner"
-            && db
-                .api_client(owner)
-                .await
-                .map_err(ApiError::internal)?
-                .is_some_and(|client| !client.is_app_key());
-        if !paired_device
-            && !extensions
-                .get::<ConnectInfo<crate::tls::Connection>>()
-                .is_some_and(|ConnectInfo(connection)| {
-                    shared.authorize(
-                        connection,
-                        is_direct_loopback(&ClientAddr(Some(connection.addr)), headers),
-                    )
-                })
-        {
-            return Err(ApiError::not_found(
-                "The OpenAI server is disabled on this listener.",
-            ));
-        }
+) -> ApiResult<(String, Option<crate::active_requests::Permit>)> {
+    let ticket = headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .find_map(|protocol| protocol.strip_prefix("brazier.voice."));
+    let (ticket, holder) = ticket
+        .and_then(|ticket| tickets.holder(ticket).map(|holder| (ticket, holder)))
+        .ok_or_else(|| ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "The voice stream ticket is invalid.".to_owned(),
+            fork_hints: None,
+        })?;
+    let permit = (holder != "owner").then(|| state.client_requests.register(&holder));
+    let paired_device = if holder == "owner" {
+        false
+    } else {
+        let client = state
+            .db
+            .api_client(&holder)
+            .await
+            .map_err(ApiError::internal)?
+            .filter(|client| client.revoked_at.is_none())
+            .ok_or_else(voice_owner_revoked)?;
+        !client.is_app_key()
+    };
+    if !paired_device
+        && let Some(shared) = extensions.get::<Arc<crate::remote_access::SharedApi>>()
+        && !extensions
+            .get::<ConnectInfo<crate::tls::Connection>>()
+            .is_some_and(|ConnectInfo(connection)| {
+                shared.authorize(
+                    connection,
+                    is_direct_loopback(&ClientAddr(Some(connection.addr)), headers),
+                )
+            })
+    {
+        return Err(ApiError::not_found(
+            "The OpenAI server is disabled on this listener.",
+        ));
     }
-    Ok(())
+    Ok((voice_stream_protocol(ticket), permit))
 }
 
 async fn voice_owner_is_active(db: &crate::db::Database, owner: &str) -> bool {
@@ -7601,6 +7611,7 @@ async fn upgrade_voice_stream(
     protocol: String,
     db: crate::db::Database,
     owner: String,
+    permit: Option<crate::active_requests::Permit>,
 ) -> ApiResult<Response> {
     if !voice_owner_is_active(&db, &owner).await {
         return Err(voice_owner_revoked());
@@ -7610,7 +7621,7 @@ async fn upgrade_voice_stream(
         .map_err(ApiError::internal)?;
     Ok(upgrade
         .protocols([protocol])
-        .on_upgrade(move |downstream| proxy_voice_stream(downstream, upstream, db, owner))
+        .on_upgrade(move |downstream| proxy_voice_stream(downstream, upstream, db, owner, permit))
         .into_response())
 }
 
@@ -7631,8 +7642,17 @@ async fn proxy_voice_stream(
     >,
     db: crate::db::Database,
     owner: String,
+    permit: Option<crate::active_requests::Permit>,
 ) {
     tokio::select! {
+        biased;
+        _ = async {
+            if let Some(mut permit) = permit {
+                permit.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
         _ = wait_for_voice_revocation(&db, &owner), if owner != "owner" => {}
         _ = relay_voice_messages(&mut downstream, &mut upstream) => {}
     }
@@ -15637,6 +15657,7 @@ mod tests {
                         voice_stream_protocol("test-ticket"),
                         db,
                         owner,
+                        None,
                     )
                     .await
                 }),
@@ -15680,7 +15701,8 @@ mod tests {
     #[tokio::test]
     async fn ticketed_voice_streams_follow_the_shared_listener_policy() {
         let dir = tempdir().unwrap();
-        let db = Database::open(&dir.path().join("test.db")).await.unwrap();
+        let state = test_state(dir.path()).await;
+        let db = &state.db;
         let app_key = db.create_app_key("Voice app").await.unwrap();
         let invite = db
             .create_pairing_request("Tablet", &[crate::client_auth::ClientScope::Inference], 60)
@@ -15690,25 +15712,56 @@ mod tests {
             .claim_pairing_request(&invite.request.id, &invite.code)
             .await
             .unwrap();
-        const STREAM_PATH: &str = "/api/v1/voice/sessions/{owner}/stream";
+        let tickets = Arc::new(voice::VoiceStreamTickets::default());
+        let app_protocol = voice_stream_protocol(&tickets.issue(&app_key.client.id));
+        let owner_protocol = voice_stream_protocol(&tickets.issue("owner"));
+        let device_auth =
+            AuthContext::paired(device.client.clone(), &db.admin_user().await.unwrap());
+        require_voice_session_owner(&state, &device_auth, "owner")
+            .await
+            .unwrap();
+        let device_protocol =
+            voice_stream_protocol(&tickets.issue(device_auth.decision_actor_id()));
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        const UPSTREAM_PATH: &str = "/api/chat";
+        let upstream = tokio::spawn(async move {
+            let upstream_app = Router::new().route(
+                UPSTREAM_PATH,
+                get(|upgrade: axum::extract::WebSocketUpgrade| async move {
+                    upgrade.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(message)) = socket.next().await {
+                            if socket.send(message).await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                }),
+            );
+            axum::serve(upstream_listener, upstream_app).await.unwrap();
+        });
+        const STREAM_PATH: &str = "/api/v1/voice/sessions/local/stream";
         let app = Router::new().route(
             STREAM_PATH,
             get({
-                let db = db.clone();
-                move |Path(owner): Path<String>,
-                      headers: HeaderMap,
+                let state = state.clone();
+                move |headers: HeaderMap,
                       extensions: axum::http::Extensions,
                       upgrade: axum::extract::WebSocketUpgrade| {
-                    let db = db.clone();
+                    let state = state.clone();
+                    let tickets = tickets.clone();
                     async move {
-                        authorize_voice_listener(&db, &owner, &headers, &extensions).await?;
-                        Ok::<_, ApiError>(upgrade.on_upgrade(|mut socket| async move {
-                            while let Some(Ok(message)) = socket.next().await {
-                                if socket.send(message).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }))
+                        let (protocol, permit) =
+                            authorize_voice_ticket(&state, &tickets, &headers, &extensions).await?;
+                        upgrade_voice_stream(
+                            upgrade,
+                            &format!("ws://{upstream_addr}{UPSTREAM_PATH}"),
+                            protocol,
+                            state.db,
+                            "owner".into(),
+                            permit,
+                        )
+                        .await
                     }
                 }
             }),
@@ -15725,28 +15778,33 @@ mod tests {
             port,
             allow_insecure_remote: false,
         };
-        controller.configure_server(&db, settings).await.unwrap();
-        let url =
-            |owner: &str| format!("ws://127.0.0.1:{port}/api/v1/voice/sessions/{owner}/stream");
-        let (mut app, _) = tokio_tungstenite::connect_async(url(&app_key.client.id))
-            .await
-            .unwrap();
-        let (mut paired, _) = tokio_tungstenite::connect_async(url(&device.client.id))
-            .await
-            .unwrap();
+        controller.configure_server(db, settings).await.unwrap();
+        let connect = |protocol: &str| {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+            let mut request = format!("ws://127.0.0.1:{port}{STREAM_PATH}")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert(header::SEC_WEBSOCKET_PROTOCOL, protocol.parse().unwrap());
+            tokio_tungstenite::connect_async(request)
+        };
+        let (mut app, _) = connect(&app_protocol).await.unwrap();
+        let (mut paired, _) = connect(&device_protocol).await.unwrap();
         settings.enabled = false;
-        controller.configure_server(&db, settings).await.unwrap();
+        controller.configure_server(db, settings).await.unwrap();
         let timeout = std::time::Duration::from_secs(3);
         assert!(matches!(
             tokio::time::timeout(timeout, app.next()).await.unwrap(),
             None | Some(Err(_))
         ));
-        let reconnect = tokio_tungstenite::connect_async(url(&app_key.client.id))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(reconnect, tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == StatusCode::NOT_FOUND)
-        );
+        for protocol in [&app_protocol, &owner_protocol] {
+            assert!(
+                matches!(connect(protocol).await.unwrap_err(), tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == StatusCode::NOT_FOUND)
+            );
+        }
+        let (new_paired, _) = connect(&device_protocol).await.unwrap();
+        drop(new_paired);
         let message = tokio_tungstenite::tungstenite::Message::Binary(vec![1].into());
         paired.send(message.clone()).await.unwrap();
         assert_eq!(
@@ -15757,6 +15815,21 @@ mod tests {
                 .unwrap(),
             message
         );
+        revoke_api_client(
+            State(state.clone()),
+            Extension(AuthContext::owner("owner")),
+            Path(device.client.id),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(timeout, paired.next()).await.unwrap(),
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+        ));
+        assert!(
+            matches!(connect(&device_protocol).await.unwrap_err(), tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == StatusCode::UNAUTHORIZED)
+        );
+        upstream.abort();
     }
 
     #[tokio::test]
