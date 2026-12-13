@@ -723,6 +723,7 @@ impl Desktop {
                 }
             }
             Event::Host(host, profile) => {
+                self.computer.reset_permissions();
                 for (_, (_, task)) in self.queued_in_flight.drain() {
                     task.abort();
                 }

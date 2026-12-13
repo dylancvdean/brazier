@@ -949,10 +949,7 @@ impl ComputerBroker {
     pub async fn pending_browser_approval(&self, id: &str) -> Option<PendingComputerApproval> {
         let sessions = self.sessions.lock().await;
         let session = sessions.get(id)?;
-        if session.record.target != ComputerTarget::Browser
-            || session.record.permission_mode != ComputerPermissionMode::Ask
-            || session.cancel.is_cancelled()
-        {
+        if session.record.target != ComputerTarget::Browser || session.cancel.is_cancelled() {
             return None;
         }
         session
@@ -963,6 +960,7 @@ impl ComputerBroker {
                     && p.approved.is_none()
                     && p.consumed_at.is_none()
                     && p.execution_location.is_some()
+                    && p.action.requires_approval(session.record.permission_mode)
                     && !approval_is_expired(p)
             })
             .min_by_key(|p| (&p.created_at, &p.id))
@@ -1388,6 +1386,59 @@ mod tests {
             .unwrap();
         assert_eq!(result.status, ComputerActionStatus::Refused);
         assert_eq!(broker.list_steps(&session.id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pending_browser_approval_survives_modes_that_still_require_it() {
+        let broker = ComputerBroker::new();
+        let session = broker
+            .create_session(
+                None,
+                ComputerTarget::Desktop,
+                None,
+                ComputerPermissionMode::Ask,
+                None,
+            )
+            .await
+            .unwrap();
+        broker
+            .sessions
+            .lock()
+            .await
+            .get_mut(&session.id)
+            .unwrap()
+            .record
+            .target = ComputerTarget::Browser;
+        let result = broker
+            .execute(ComputerExecRequest {
+                session_id: session.id.clone(),
+                action: ComputerAction::LeftClick { x: 1., y: 1. },
+                approval_id: None,
+                settle_delay_ms: None,
+            })
+            .await
+            .unwrap();
+        assert!(result.needs_approval);
+        for mode in [
+            ComputerPermissionMode::Ask,
+            ComputerPermissionMode::BrowserOnly,
+            ComputerPermissionMode::SkipPermissions,
+        ] {
+            broker.update_session(&session.id, mode).await.unwrap();
+            assert_eq!(
+                broker
+                    .pending_browser_approval(&session.id)
+                    .await
+                    .unwrap()
+                    .id,
+                result.approval_id.as_deref().unwrap()
+            );
+        }
+        broker
+            .update_session(&session.id, ComputerPermissionMode::AllowAll)
+            .await
+            .unwrap();
+        assert!(broker.pending_browser_approval(&session.id).await.is_none());
     }
 
     #[tokio::test]

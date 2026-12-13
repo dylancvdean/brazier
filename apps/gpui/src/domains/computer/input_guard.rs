@@ -1,0 +1,175 @@
+use anyhow::Result;
+use serde::Serialize;
+
+#[derive(Default, Serialize)]
+pub(super) struct InputGuardStatus {
+    supported: bool,
+    installed: bool,
+    secure: bool,
+    ready: bool,
+    current: bool,
+    version: Option<String>,
+    detail: String,
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) async fn status() -> InputGuardStatus {
+    InputGuardStatus {
+        detail: "The privileged keyboard safety fallback is only used on Linux.".into(),
+        ..Default::default()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) async fn setup() -> Result<InputGuardStatus> {
+    anyhow::bail!("The input guard is only available on Linux.")
+}
+
+#[cfg(target_os = "linux")]
+pub(super) use linux::{setup, status};
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use anyhow::{Context as _, ensure};
+    use std::{os::unix::fs::MetadataExt as _, path::Path, process::Stdio, time::Duration};
+    use tokio::{process::Command, time::timeout};
+
+    const INSTALLED_PATH: &str = "/usr/lib/brazier-input-guard";
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    fn secure_metadata(file: bool, uid: u32, mode: u32) -> bool {
+        file && uid == 0 && mode & 0o2000 != 0 && mode & 0o022 == 0
+    }
+
+    fn classify_probe(success: bool, stdout: &str, stderr: &str) -> InputGuardStatus {
+        let version = stdout.lines()
+            .filter_map(|line| line.strip_prefix("READY "))
+            .map(str::trim)
+            .find(|version| !version.is_empty());
+        let ready = success && version.is_some();
+        let current = version == Some(VERSION);
+        let detail = match (ready, current, version) {
+            (true, true, _) => "Ready. It runs only while Computer Use is active and reports only Ctrl+Shift+Esc.".into(),
+            (true, false, Some(version)) => format!("Version {version} is installed; update it to match Brazier {VERSION}."),
+            _ if !stderr.trim().is_empty() => stderr.trim().into(),
+            _ => "The installed fallback could not open a keyboard input device.".into(),
+        };
+        InputGuardStatus {
+            supported: true, installed: true, secure: true, ready, current,
+            version: version.map(str::to_owned), detail,
+        }
+    }
+
+    pub(in crate::domains::computer) async fn status() -> InputGuardStatus {
+        let mut status = InputGuardStatus { supported: true, ..Default::default() };
+        let metadata = match std::fs::symlink_metadata(INSTALLED_PATH) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                status.detail = if error.kind() == std::io::ErrorKind::NotFound {
+                    "Not installed. The Wayland portal remains the preferred emergency shortcut.".into()
+                } else {
+                    format!("Could not inspect {INSTALLED_PATH}: {error}")
+                };
+                return status;
+            }
+        };
+        status.installed = true;
+        status.secure = secure_metadata(metadata.file_type().is_file(), metadata.uid(), metadata.mode());
+        if !status.secure {
+            status.detail = format!("{INSTALLED_PATH} has unsafe ownership or permissions. Repair the installation before using it.");
+            return status;
+        }
+        let output = timeout(
+            Duration::from_secs(5),
+            Command::new(INSTALLED_PATH).arg("--probe").stdin(Stdio::null()).kill_on_drop(true).output(),
+        ).await;
+        match output {
+            Ok(Ok(output)) => classify_probe(
+                output.status.success(),
+                &String::from_utf8_lossy(&output.stdout),
+                &String::from_utf8_lossy(&output.stderr),
+            ),
+            Ok(Err(error)) => {
+                status.detail = format!("Could not probe the Input Guard: {error}");
+                status
+            }
+            Err(_) => {
+                status.detail = "The Input Guard probe timed out.".into();
+                status
+            }
+        }
+    }
+
+    pub(in crate::domains::computer) async fn setup() -> Result<InputGuardStatus> {
+        let beside_app = std::env::current_exe()?.with_file_name("brazier-input-guard");
+        let source = if beside_app.is_file() {
+            beside_app
+        } else {
+            std::env::current_dir()?.join("target/debug/brazier-input-guard")
+        };
+        ensure!(source.is_file(), "This Brazier installation does not contain brazier-input-guard. For a development build, run cargo build -p brazier-input-guard.");
+        let pkexec = if Path::new("/usr/bin/pkexec").is_file() { "/usr/bin/pkexec" } else { "pkexec" };
+        let output = timeout(
+            Duration::from_secs(120),
+            Command::new(pkexec)
+                .args(["/usr/bin/install", "-o", "root", "-g", "input", "-m", "2755"])
+                .arg(source)
+                .arg(INSTALLED_PATH)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        ).await.context("Input Guard installation timed out")?
+            .context("Launch pkexec to install the Input Guard")?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "{}", if stderr.trim().is_empty() {
+            "Administrator authorization was cancelled or the Input Guard could not be installed."
+        } else {
+            stderr.trim()
+        });
+        let status = status().await;
+        ensure!(status.ready, "{}", status.detail);
+        Ok(status)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_secure_regular_root_owned_setgid_files_pass() {
+            assert!(secure_metadata(true, 0, 0o2755));
+            assert!(!secure_metadata(false, 0, 0o2755));
+            assert!(!secure_metadata(true, 1000, 0o2755));
+            for mode in [0o755, 0o2775, 0o2757] {
+                assert!(!secure_metadata(true, 0, mode));
+            }
+        }
+
+        #[test]
+        fn probe_requires_success_and_a_version() {
+            let ready = classify_probe(true, &format!("READY {VERSION}\n"), "");
+            assert!(ready.ready && ready.current);
+            let outdated = classify_probe(true, "READY 0.0.1\n", "");
+            assert!(outdated.ready && !outdated.current);
+            assert_eq!(outdated.version.as_deref(), Some("0.0.1"));
+            assert!(!classify_probe(true, "READY \n", "").ready);
+            let failed = classify_probe(false, &format!("READY {VERSION}\n"), "device unavailable\n");
+            assert!(!failed.ready);
+            assert_eq!(failed.detail, "device unavailable");
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fallback_is_unavailable_outside_linux() {
+        let status = status().await;
+        assert!(!status.supported && !status.installed && !status.ready);
+        assert_eq!(status.detail, "The privileged keyboard safety fallback is only used on Linux.");
+        assert!(setup().await.is_err());
+    }
+}

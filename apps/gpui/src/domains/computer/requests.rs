@@ -3,6 +3,7 @@ use crate::daemon::checked;
 use crate::session::{Event, Job};
 use crate::workspace::{Action, Page};
 use crate::workspace::{COMPUTER, browser, control, get, post, segment};
+use super::input_guard;
 use anyhow::{Context, Result};
 use futures::channel::mpsc::UnboundedSender;
 use reqwest::Method;
@@ -14,6 +15,10 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
         Page::Computer => {
             let mut data = get(api, COMPUTER).await?;
+            data["local_control"] = json!(api.local_request(COMPUTER).is_ok());
+            if data["local_control"] == true && cfg!(target_os = "linux") {
+                data["input_guard"] = serde_json::to_value(input_guard::status().await)?;
+            }
             if super::chat_hook::can_use_desktop_target(
                 api.origin().starts_with("http://"),
                 cfg!(windows),
@@ -36,6 +41,12 @@ pub(crate) async fn execute(
 ) -> Result<Option<Page>> {
     use Action::*;
     let page = match action {
+        SetupInputGuard => {
+            let _ = api.local_request(COMPUTER)?;
+            input_guard::setup().await?;
+            *notice = "Keyboard safety fallback installed and ready".into();
+            Page::Computer
+        }
         Permissions => {
             checked(api.local_request("/api/v1/computer/permissions")?).await?;
             Page::Computer
@@ -45,12 +56,21 @@ pub(crate) async fn execute(
             *notice = "Revoked desktop control authority".into();
             Page::Computer
         }
-        Desktop(goal, model, adapter) => {
-            *notice = control::run(api, goal, model, adapter, events, jobs).await?;
+        Desktop(goal, model, adapter, mode) => {
+            *notice = control::run(api, goal, model, adapter, mode, events, jobs).await?;
             Page::Computer
         }
-        StartBrowser(goal, model) => {
-            Page::Steps(browser::create(api, goal, model, "browser").await?)
+        StartBrowser(goal, model, mode) => {
+            Page::Steps(browser::create(api, goal, model, "browser", mode).await?)
+        }
+        SetComputerPermission(id, mode) => {
+            let data = browser::history(api, &id).await?;
+            anyhow::ensure!(data["pending"].is_null(), "Review the pending step before changing permissions");
+            if data["session"]["target"] == "desktop" {
+                control::require_desktop_mode(mode)?;
+            }
+            browser::set_permission_mode(api, &id, mode).await?;
+            Page::Steps(id)
         }
         BrowserTask(id, goal) => {
             post(

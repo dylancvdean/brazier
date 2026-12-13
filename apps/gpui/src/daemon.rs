@@ -215,12 +215,16 @@ impl Daemon {
     }
 
     pub fn local_request(&self, path: &str) -> Result<RequestBuilder> {
+        self.local_request_with_method(Method::POST, path)
+    }
+
+    pub fn local_request_with_method(&self, method: Method, path: &str) -> Result<RequestBuilder> {
         let proof = self
             .local_control
             .as_ref()
             .context("Desktop control requires a local daemon")?;
         Ok(self
-            .request(Method::POST, path)
+            .request(method, path)
             .header("x-brazier-local-control", proof))
     }
     pub async fn access(&self, enabled: bool) -> Result<()> {

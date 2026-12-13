@@ -1117,7 +1117,11 @@ mod tests {
         if !cfg!(windows) && std::env::var_os("BRAZIER_CHROMIUM_PATH").is_some() {
             crate::workspace::execute(
                 &api,
-                Action::StartBrowser("Read a page".into(), "test-vision".into()),
+                Action::StartBrowser(
+                    "Read a page".into(),
+                    "test-vision".into(),
+                    Default::default(),
+                ),
                 &tx,
                 &mut jobs,
             )
@@ -1130,6 +1134,24 @@ mod tests {
             assert_eq!(session["permission_mode"], "ask");
             assert_eq!(session["target"], "browser");
             let id = text(&session["id"]);
+            for mode in [
+                brazier_protocol::computer_types::ComputerPermissionMode::SkipPermissions,
+                brazier_protocol::computer_types::ComputerPermissionMode::Ask,
+            ] {
+                crate::workspace::execute(
+                    &api,
+                    Action::SetComputerPermission(id.clone(), mode),
+                    &tx,
+                    &mut jobs,
+                )
+                .await?;
+                let session =
+                    checked(api.request(Method::GET, &format!("/api/v1/computer/sessions/{id}")))
+                        .await?
+                        .json::<Value>()
+                        .await?;
+                assert_eq!(session["permission_mode"], mode.as_str());
+            }
             let preview = checked(api.request(
                 Method::POST,
                 &format!("/api/v1/computer/sessions/{id}/preview"),

@@ -1,4 +1,5 @@
 pub(crate) mod chat_hook;
+mod input_guard;
 pub(super) mod requests;
 
 use crate::panels::{entries, form};
@@ -7,12 +8,14 @@ use crate::workspace::{
     browser::{self, Adapter},
 };
 use crate::*;
+use brazier_protocol::computer_types::ComputerPermissionMode as Mode;
 use serde_json::json;
 use std::{cell::Cell, rc::Rc};
 
 pub(crate) struct Controls {
     desktop: bool,
-    browser_only: bool,
+    mode: Mode,
+    confirmation: Option<(String, Page, Mode)>,
     adapter: Adapter,
     address: Entity<InputState>,
 }
@@ -21,10 +24,16 @@ impl Controls {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         Self {
             desktop: false,
-            browser_only: false,
+            mode: Mode::Ask,
+            confirmation: None,
             adapter: Adapter::Auto,
             address: cx.new(|cx| InputState::new(window, cx).placeholder("https://")),
         }
+    }
+
+    pub(crate) fn reset_permissions(&mut self) {
+        self.mode = Mode::Ask;
+        self.confirmation = None;
     }
 }
 
@@ -99,7 +108,82 @@ fn image_preview(image: std::sync::Arc<Image>) -> Img {
         .object_fit(ObjectFit::Contain)
 }
 
+fn permission_labels(mode: Mode) -> (&'static str, &'static str) {
+    match mode {
+        Mode::Ask => ("Ask first", "Approve each click, keystroke, and page load."),
+        Mode::BrowserOnly => ("Browser only", "No desktop control. Browser actions still ask."),
+        Mode::SkipPermissions => ("Skip low-risk", "Routine browser actions run freely. Sensitive ones ask."),
+        Mode::AllowAll => ("Allow all", "Nothing asks first. The emergency stop shortcut still works."),
+    }
+}
+
 impl Desktop {
+    fn staged_permission(&self) -> Option<Mode> {
+        self.computer.confirmation.as_ref()
+            .filter(|(host, page, _)| *host == self.host && *page == self.page)
+            .map(|(_, _, mode)| *mode)
+    }
+
+    fn apply_permission(&mut self, mode: Mode) {
+        self.computer.confirmation = None;
+        if let Page::Steps(id) = &self.page {
+            self.start(Job::Work(A::SetComputerPermission(id.clone(), mode)));
+        } else {
+            self.computer.mode = mode;
+            if mode == Mode::BrowserOnly {
+                self.computer.desktop = false;
+            }
+        }
+    }
+
+    fn permission_picker(&self, mode: Mode, desktop_session: bool, cx: &Context<Self>) -> Div {
+        let local = self.panel["local_control"] == true;
+        let locked = self.busy || !self.panel["pending"].is_null();
+        let mut options = toolbar();
+        for option in [Mode::Ask, Mode::BrowserOnly, Mode::SkipPermissions, Mode::AllowAll] {
+            let (label, _) = permission_labels(option);
+            let elevated = browser::mode_is_elevated(option);
+            options = options.child(choice_button(option.as_str(), label, option == mode, cx)
+                .disabled(locked || (desktop_session && option == Mode::BrowserOnly) || (elevated && !local))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    if option == mode {
+                        v.computer.confirmation = None;
+                    } else if elevated {
+                        v.computer.confirmation = Some((v.host.clone(), v.page.clone(), option));
+                    } else {
+                        v.apply_permission(option);
+                    }
+                    cx.notify();
+                })));
+        }
+        let mut picker = column().gap(px(space::XS))
+            .child(caption("Permission mode", cx))
+            .child(options)
+            .child(caption(permission_labels(mode).1, cx))
+            .when(!local, |d| d.child(caption("Unattended modes require the local desktop owner.", cx)));
+        if let Some(option) = self.staged_permission().filter(|_| local) {
+            let (label, detail) = permission_labels(option);
+            let warning = format!("{detail} Only use this mode with a trusted task. Esc still stops desktop control.");
+            picker = picker
+                .child(notice(&warning, cx).mx_0())
+                .child(toolbar()
+                    .child(control("confirm-permission", format!("Confirm {label}"), true, cx)
+                        .disabled(locked)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if v.staged_permission() == Some(option) && v.panel["local_control"] == true {
+                                v.apply_permission(option);
+                                cx.notify();
+                            }
+                        })))
+                    .child(control("cancel-permission", "Cancel", false, cx)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.computer.confirmation = None;
+                            cx.notify();
+                        }))));
+        }
+        picker
+    }
+
     fn adapter_selector(&self, cx: &Context<Self>) -> Div {
         let mut choices = toolbar();
         for (adapter, label) in [
@@ -188,57 +272,35 @@ impl Desktop {
         let data = &self.panel;
         let permissions = &data["permissions"];
         let local = permissions.is_object();
-        let desktop = local && self.computer.desktop && !self.computer.browser_only;
+        let mode = if data["local_control"] != true && browser::mode_is_elevated(self.computer.mode) {
+            Mode::Ask
+        } else {
+            self.computer.mode
+        };
+        let desktop = local && self.computer.desktop && mode != Mode::BrowserOnly;
         let mut target = toolbar();
         for (is_desktop, label) in [(false, "Browser"), (true, "This Computer")] {
             target = target.child(
                 choice_button(label, label, desktop == is_desktop, cx)
-                    .disabled(is_desktop && (!local || self.computer.browser_only))
+                    .disabled(is_desktop && (!local || mode == Mode::BrowserOnly))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.computer.desktop = is_desktop;
                         cx.notify();
                     })),
             );
         }
-        let mut modes = toolbar();
-        for (index, label) in ["Ask first", "Browser only", "Skip low-risk", "Allow all"]
-            .into_iter()
-            .enumerate()
-        {
-            modes = modes.child(
-                choice_button(
-                    label,
-                    label,
-                    index == usize::from(self.computer.browser_only),
-                    cx,
-                )
-                .disabled(index >= 2)
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.computer.browser_only = index == 1;
-                    if v.computer.browser_only {
-                        v.computer.desktop = false;
-                    }
-                    cx.notify();
-                })),
-            );
-        }
-        let permission_detail = if self.computer.browser_only {
-            "No desktop control. Browser actions still ask."
-        } else {
-            "Approve each click, keystroke, and page load."
-        };
         let start = if desktop {
             form(
                 &self.fields.desktop,
                 "Start desktop task",
-                |v, goal, _| A::Desktop(goal, v.model.clone(), v.computer.adapter),
+                move |v, goal, _| A::Desktop(goal, v.model.clone(), v.computer.adapter, mode),
                 cx,
             )
         } else {
             form(
                 &self.fields.browser,
                 "Start session",
-                |v, goal, _| A::StartBrowser(goal, v.model.clone()),
+                move |v, goal, _| A::StartBrowser(goal, v.model.clone(), mode),
                 cx,
             )
         };
@@ -260,10 +322,8 @@ impl Desktop {
                     .child(self.adapter_selector(cx)))
                 .when(!local, |d| d.child(caption("Desktop control requires a local macOS or Linux host.", cx)))
                 .child(toolbar().child(caption("Vision model", cx)).child(div().flex_1().min_w_0().child(self.model_button(cx))))
-                .child(column().gap(px(space::XS)).child(caption("Permission mode", cx)).child(modes)
-                    .child(caption(permission_detail, cx))
-                    .child(caption("Skip low-risk runs routine browser actions without asking. Allow all runs every action without asking. Both are unavailable in GPUI.", cx)))
-                .child(start));
+                .child(self.permission_picker(mode, false, cx))
+                .when(self.staged_permission().is_none(), |d| d.child(start)));
         if local {
             body = body.child(section_card(cx)
                 .child(section_title("OS Permissions & Desktop Safety"))
@@ -276,6 +336,24 @@ impl Desktop {
                     .child(task("check-permissions", "Check again", A::Visit(Page::Computer), cx))
                     .child(task("revoke-desktop", "Revoke desktop access", A::RevokeDesktop, cx)))
                 .child(notice("Desktop screenshots show your whole screen. Hide sensitive windows. Esc stops control independently of the app. Each run is limited to 12 steps or 10 minutes.", cx).mx_0()));
+        }
+        let guard = &data["input_guard"];
+        if guard["supported"] == true {
+            let (status, setup) = match (guard["installed"] == true, guard["ready"] == true, guard["current"] == true) {
+                (false, _, _) => ("Not installed", Some("Install")),
+                (true, false, _) => ("Needs repair", Some("Repair")),
+                (true, true, false) => ("Update available", Some("Update")),
+                (true, true, true) => ("Ready", None),
+            };
+            body = body.child(section_card(cx)
+                .child(section_title("Keyboard safety fallback (Input Guard)"))
+                .child(caption("Used when the Wayland portal cannot register the emergency shortcut. It recognizes only Ctrl+Shift+Esc while Computer Use is active.", cx))
+                .child(toolbar().child(pill(status, setup.is_none(), cx))
+                    .when_some(guard["version"].as_str(), |d, version| d.child(caption(format!("Version {version}"), cx))))
+                .child(caption(text(&guard["detail"]), cx))
+                .child(toolbar()
+                    .when_some(setup, |d, label| d.child(task("setup-input-guard", label, A::SetupInputGuard, cx)))
+                    .child(task("check-input-guard", "Check status", A::Visit(Page::Computer), cx))));
         }
         let mut sessions = section_card(cx).child(section_title("Saved Sessions"));
         for (i, item) in entries(&data["sessions"]).iter().enumerate() {
@@ -362,7 +440,12 @@ impl Desktop {
                             )),
                     ),
             );
-        if session["target"] == "browser" && session["permission_mode"] == "ask" {
+        let mode = browser::permission_mode(&session["permission_mode"]).ok();
+        if let Some(mode) = mode {
+            body = body.child(section_card(cx)
+                .child(self.permission_picker(mode, session["target"] == "desktop", cx)));
+        }
+        if session["target"] == "browser" && mode.is_some() {
             body = body.child(self.browser_viewport(id, cx));
             let pending = &data["pending"];
             let proposal = &data["proposal"];

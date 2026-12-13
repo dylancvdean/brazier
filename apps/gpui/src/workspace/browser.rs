@@ -4,6 +4,34 @@ use super::*;
 use base64::Engine;
 use brazier_protocol::computer_types::ComputerAction;
 
+pub(crate) fn mode_is_elevated(mode: ComputerPermissionMode) -> bool {
+    matches!(
+        mode,
+        ComputerPermissionMode::SkipPermissions | ComputerPermissionMode::AllowAll
+    )
+}
+
+pub(crate) fn permission_mode(mode: &Value) -> Result<ComputerPermissionMode> {
+    serde_json::from_value(mode.clone()).context("Unrecognized Computer Use permission mode")
+}
+
+fn permission_request(
+    api: &Daemon,
+    method: Method,
+    path: &str,
+    mode: ComputerPermissionMode,
+    mut body: Value,
+) -> Result<reqwest::RequestBuilder> {
+    body["permission_mode"] = json!(mode);
+    let request = if mode_is_elevated(mode) {
+        body["confirm_elevated_permissions"] = json!(true);
+        api.local_request_with_method(method, path)?
+    } else {
+        api.request(method, path)
+    };
+    Ok(request.json(&body))
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Adapter {
     #[default]
@@ -63,16 +91,23 @@ pub(crate) async fn create(
     goal: String,
     model: String,
     target: &str,
+    mode: ComputerPermissionMode,
 ) -> Result<String> {
     ensure!(!model.is_empty(), "Choose a vision model first");
     let request = json!({
         "title":goal.chars().take(64).collect::<String>(),
-        "model_id":model,"target":target,"permission_mode":"ask"
+        "model_id":model,"target":target
     });
-    let session = checked(api.request(Method::POST, COMPUTER).json(&request))
-        .await?
-        .json::<Value>()
-        .await?;
+    let session = checked(permission_request(
+        api,
+        Method::POST,
+        COMPUTER,
+        mode,
+        request,
+    )?)
+    .await?
+    .json::<Value>()
+    .await?;
     let id = text(&session["id"]);
     post(
         api,
@@ -83,12 +118,30 @@ pub(crate) async fn create(
     Ok(id)
 }
 
+pub(crate) async fn set_permission_mode(
+    api: &Daemon,
+    id: &str,
+    mode: ComputerPermissionMode,
+) -> Result<()> {
+    let path = format!("{COMPUTER}/{}", segment(id)?);
+    checked(permission_request(
+        api,
+        Method::PUT,
+        &path,
+        mode,
+        json!({}),
+    )?)
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn history(api: &Daemon, id: &str) -> Result<Value> {
     let path = format!("{COMPUTER}/{}", segment(id)?);
     let session = get(api, &path).await?;
     let mut data = get(api, &format!("{path}/steps")).await?;
     restore_approval(&mut data, &session, id)?;
     data["session"] = session;
+    data["local_control"] = json!(api.local_request(COMPUTER).is_ok());
     Ok(data)
 }
 
@@ -117,10 +170,8 @@ fn restore_approval(data: &mut Value, session: &Value, id: &str) -> Result<()> {
 }
 
 fn require_browser(session: &Value) -> Result<()> {
-    ensure!(
-        session["target"] == "browser" && session["permission_mode"] == "ask",
-        "Requires a browser session with approvals"
-    );
+    ensure!(session["target"] == "browser", "Requires a browser session");
+    permission_mode(&session["permission_mode"])?;
     Ok(())
 }
 
@@ -346,6 +397,9 @@ pub(crate) async fn submit(
         return publish_pending_approval(id, data, frame, events);
     } else {
         data = history(api, &id).await?;
+        if let Ok(image) = decode_preview(&result) {
+            return publish_decoded_preview(id, data, result, image, events);
+        }
     }
     events.unbounded_send(Event::Panel(Page::Steps(id), data, String::new()))?;
     Ok(())
@@ -440,10 +494,18 @@ mod tests {
         assert_eq!(data["proposal"]["type"], "left_click");
     }
     #[test]
+    fn browser_accepts_known_permission_modes_only() {
+        for mode in ["ask", "browser-only", "skip-permissions", "allow-all"] {
+            assert!(require_browser(&json!({"target":"browser","permission_mode":mode})).is_ok());
+        }
+        assert!(require_browser(&json!({"target":"browser","permission_mode":"other"})).is_err());
+        assert!(require_browser(&json!({"target":"browser"})).is_err());
+    }
+    #[test]
     fn restrict_browser_proposals() {
         assert!(require_browser(&json!({"target":"desktop","permission_mode":"ask"})).is_err());
         assert!(
-            require_browser(&json!({"target":"browser","permission_mode":"allow-all"})).is_err()
+            require_browser(&json!({"target":"browser","permission_mode":"allow-all"})).is_ok()
         );
         assert!(parse(r#"{"type":"visit_url","url":"file:///etc/hosts"}"#).is_err());
         assert!(parse(r#"{"type":"visit_url","url":"http://example.com"}"#).is_err());
