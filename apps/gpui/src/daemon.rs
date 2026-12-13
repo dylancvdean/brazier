@@ -228,6 +228,7 @@ impl Daemon {
             client: Client::new(),
             origin: "http://127.0.0.1:1234".into(),
             key: "fixture".into(),
+            is_local: true,
             local_control: proof.map(str::to_owned),
             _owner: None,
         }
