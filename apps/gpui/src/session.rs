@@ -1081,9 +1081,7 @@ impl ComputerTurn {
                 restore_browser,
             )
             .await?;
-            if decision == ChatComputerDecision::Deny {
-                bail!("The user declined this action. Do not retry it.");
-            }
+            check_computer_decision(decision, restore_browser)?;
             if decision == ChatComputerDecision::Session {
                 grants.allow(target, chat);
             }
@@ -1218,6 +1216,18 @@ fn chat_computer_action(
     } else {
         computer::parse_action(call, target)
     }
+}
+
+fn check_computer_decision(decision: ChatComputerDecision, restore_browser: bool) -> Result<()> {
+    if decision == ChatComputerDecision::Deny {
+        if restore_browser {
+            bail!(
+                "The user declined a fresh screenshot after the browser restarted. The original action was not run or reviewed. Do not retry the screenshot or replay the old action."
+            );
+        }
+        bail!("The user declined this action. Do not retry it.");
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2049,7 +2059,11 @@ mod tests {
             assistant: "assistant".into(),
             call: "pending".into(),
         };
-        for decision in [None, Some(ChatComputerDecision::Once)] {
+        for decision in [
+            None,
+            Some(ChatComputerDecision::Once),
+            Some(ChatComputerDecision::Deny),
+        ] {
             let journal = ApprovalJournal::new(directory.path(), "local", "chat")?;
             let (events, mut responses) = futures::channel::mpsc::unbounded();
             let mut overlay = None;
@@ -2083,6 +2097,14 @@ mod tests {
             if let Some(decision) = decision {
                 assert_eq!(result?, decision);
                 assert!(journal.load()?.is_none());
+                if decision == ChatComputerDecision::Deny {
+                    assert_eq!(
+                        check_computer_decision(decision, true)
+                            .unwrap_err()
+                            .to_string(),
+                        "The user declined a fresh screenshot after the browser restarted. The original action was not run or reviewed. Do not retry the screenshot or replay the old action."
+                    );
+                }
             } else {
                 assert!(result.unwrap_err().is::<ApprovalInterrupted>());
                 assert_eq!(journal.load()?.unwrap().assistant, "assistant");
