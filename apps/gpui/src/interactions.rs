@@ -1244,6 +1244,49 @@ async fn stale_model_reads_cannot_replace_current_residency_or_adapters(cx: &mut
 }
 
 #[gpui_kit::test]
+async fn voice_approval_waits_for_ack_and_allows_retry_after_failure(cx: &mut TestAppContext) {
+    use crate::domains::voice::types::VoiceEvent;
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            let mut emit = |v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>, event| {
+                v.receive(Event::Voice(event), w, cx);
+            };
+            emit(v, cx, VoiceEvent::ApprovalRequired(json!({"id":"first"})));
+            emit(v, cx, VoiceEvent::ApprovalSubmitting("first".into()));
+            assert!(v.voice.pending_approval.is_some());
+            assert_ne!(v.voice.route_status, "Approved once by voice");
+            emit(
+                v,
+                cx,
+                VoiceEvent::ApprovalSubmitted {
+                    id: "first".into(),
+                    approve: true,
+                    spoken: true,
+                    error: Some("Not accepted".into()),
+                },
+            );
+            assert!(v.voice.pending_approval.is_some());
+            assert_eq!(v.voice.notice, "Not accepted");
+            emit(v, cx, VoiceEvent::ApprovalSubmitting("first".into()));
+            emit(v, cx, VoiceEvent::ApprovalRequired(json!({"id":"second"})));
+            emit(
+                v,
+                cx,
+                VoiceEvent::ApprovalSubmitted {
+                    id: "first".into(),
+                    approve: true,
+                    spoken: true,
+                    error: None,
+                },
+            );
+            assert_eq!(v.voice.pending_approval.as_ref().unwrap()["id"], "second");
+            assert_eq!(v.voice.route_status, "Approved once by voice");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn chat_slash_command_does_not_interrupt_a_stream(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {

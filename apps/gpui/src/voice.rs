@@ -355,6 +355,12 @@ enum InternalEvent {
         result: Result<()>,
     },
     AgentApproval(Option<Value>),
+    ApprovalSubmitted {
+        id: String,
+        approve: bool,
+        spoken: bool,
+        result: Result<()>,
+    },
     AgentFinished(Result<()>),
 }
 
@@ -363,6 +369,40 @@ struct ActiveTask {
     abort: tokio::task::AbortHandle,
     chat_conversation: Option<String>,
     agent_run: Option<(String, String)>,
+}
+
+#[derive(Default)]
+struct ApprovalSubmission(Option<String>);
+
+impl ApprovalSubmission {
+    fn begin(&mut self, id: &str) -> bool {
+        if self.0.is_some() {
+            return false;
+        }
+        self.0 = Some(id.to_owned());
+        true
+    }
+
+    fn finish(&mut self, id: &str) -> bool {
+        if self.0.as_deref() != Some(id) {
+            return false;
+        }
+        self.0 = None;
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn decision_submission_waits_for_its_matching_acknowledgement() {
+    let mut submission = ApprovalSubmission::default();
+    assert!(submission.begin("first"));
+    assert!(!submission.begin("first"));
+    assert!(!submission.begin("second"));
+    assert!(!submission.finish("second"));
+    assert!(!submission.begin("first"));
+    assert!(submission.finish("first"));
+    assert!(submission.begin("first"));
 }
 
 impl ActiveTask {
@@ -446,6 +486,32 @@ async fn talk(
     let mut utterance_pcm: Option<Vec<u8>> = None;
     let mut utterance_approval_id: Option<String> = None;
     let mut pending_approval: Option<Value> = None;
+    let mut submission = ApprovalSubmission::default();
+    let submit_approval = |submission: &mut ApprovalSubmission,
+                           approval: &Value,
+                           (session_id, run_id): (String, String),
+                           id: String,
+                           approve: bool,
+                           spoken: bool| {
+        if !submission.begin(&id) {
+            return false;
+        }
+        let bg = api.background_client();
+        let location = approval["execution_location"].clone();
+        let tx = internal_tx.clone();
+        let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalSubmitting(id.clone())));
+        tokio::spawn(async move {
+            let result =
+                decide_agent_approval(&bg, &session_id, &run_id, &id, location, approve).await;
+            let _ = tx.send(InternalEvent::ApprovalSubmitted {
+                id,
+                approve,
+                spoken,
+                result,
+            });
+        });
+        true
+    };
     let mut model_text = String::new();
     let mut asr_in_flight: Option<tokio::task::AbortHandle> = None;
     let mut active_task: Option<ActiveTask> = None;
@@ -540,25 +606,19 @@ async fn talk(
                         task.cancel(api);
                         let _ = events.unbounded_send(Event::Voice(VoiceEvent::ChatWorking(false)));
                         let _ = events.unbounded_send(Event::Voice(VoiceEvent::AgentWorking(false)));
-                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalResolved));
+                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalCancelled));
                         pending_approval = None;
+                        submission = ApprovalSubmission::default();
                     }
                 }
                 Some(Job::Voice(VoiceJob::DecideApproval { id, approve })) => {
                     if let Some(approval) = pending_approval.as_ref()
                         && approval["id"].as_str() == Some(id.as_str())
-                        && let Some((session_id, run_id)) = active_task
+                        && let Some(run) = active_task
                             .as_ref()
                             .and_then(|t| t.agent_run.clone())
                     {
-                        let bg = api.background_client();
-                        let location = approval["execution_location"].clone();
-                        let ev = events.clone();
-                        tokio::spawn(async move {
-                            if let Err(err) = decide_agent_approval(&bg, &session_id, &run_id, &id, location, approve).await {
-                                let _ = ev.unbounded_send(Event::Voice(VoiceEvent::Notice(format!("{err:#}"))));
-                            }
-                        });
+                        submit_approval(&mut submission, approval, run, id, approve, false);
                     }
                 }
                 _ => break Ok(()),
@@ -597,20 +657,12 @@ async fn talk(
                                     && let Some(approval) = pending_approval.as_ref()
                                     && approval["id"].as_str() == Some(expected)
                                     && let Some(decision) = routing::approval_decision(&transcript)
-                                    && let Some((session_id, run_id)) = active_task.as_ref().and_then(|t| t.agent_run.clone())
+                                    && let Some(run) = active_task.as_ref().and_then(|t| t.agent_run.clone())
                                 {
-                                    let bg = api.background_client();
-                                    let id = expected.to_owned();
-                                    let location = approval["execution_location"].clone();
-                                    let ev = events.clone();
-                                    tokio::spawn(async move {
-                                        if let Err(err) = decide_agent_approval(&bg, &session_id, &run_id, &id, location, decision).await {
-                                            let _ = ev.unbounded_send(Event::Voice(VoiceEvent::Notice(format!("{err:#}"))));
-                                        }
-                                    });
+                                    let submitted = submit_approval(&mut submission, approval, run, expected.to_owned(), decision, true);
                                     let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptFinal {
                                         text: transcript,
-                                        route_status: if decision { "Approved once by voice" } else { "Refused by voice" }.into(),
+                                        route_status: if submitted { "Submitting approval decision…" } else { "A decision is already being submitted" }.into(),
                                     }));
                                 } else {
                                     let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptFinal {
@@ -745,7 +797,25 @@ async fn talk(
                     }
                 }
                 Some(InternalEvent::AgentApproval(approval)) => {
+                    match &approval {
+                        Some(approval) => {
+                            let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalRequired(approval.clone())));
+                        }
+                        None => {
+                            let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalResolved));
+                        }
+                    }
                     pending_approval = approval;
+                }
+                Some(InternalEvent::ApprovalSubmitted { id, approve, spoken, result }) => {
+                    if submission.finish(&id) {
+                        if result.is_ok() && pending_approval.as_ref().is_some_and(|a| a["id"] == id) {
+                            pending_approval = None;
+                        }
+                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalSubmitted {
+                            id, approve, spoken, error: result.err().map(|error| format!("{error:#}")),
+                        }));
+                    }
                 }
                 Some(InternalEvent::AgentFinished(result)) => {
                     active_task = None;
@@ -783,8 +853,9 @@ async fn talk(
                                     task.cancel(api);
                                     let _ = events.unbounded_send(Event::Voice(VoiceEvent::ChatWorking(false)));
                                     let _ = events.unbounded_send(Event::Voice(VoiceEvent::AgentWorking(false)));
-                                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalResolved));
+                                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalCancelled));
                                     pending_approval = None;
+                                    submission = ApprovalSubmission::default();
                                 }
                                 if asr_in_flight.is_none() {
                                     let mut buf = vec![0u8; LEADING_SILENCE_BYTES];

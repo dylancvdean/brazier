@@ -541,8 +541,8 @@ impl Desktop {
                                     "Deny",
                                     A::Review(id.to_owned(), pending.clone(), false),
                                     cx,
-                                ))
-                                .child(control("approve", "Approve once", true, cx).on_click(
+                                ).disabled(self.busy))
+                                .child(control("approve", "Approve once", true, cx).disabled(self.busy).on_click(
                                     cx.listener({
                                         let review =
                                             A::Review(id.to_owned(), pending.clone(), true);

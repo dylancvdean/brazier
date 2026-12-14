@@ -637,11 +637,11 @@ impl Desktop {
                 self.panel = Value::Null;
                 "Starting safety indicator and Escape shortcut…"
             }
-            Job::Work(Command::Voice(domains::voice::types::VoiceAction::Start(_))) => {
+            Job::Work(Command::Voice(domains::voice::types::VoiceAction::Start(ref config))) => {
                 self.voice_live = true;
                 self.muted = false;
                 self.voice_text.clear();
-                self.voice.on_start();
+                self.voice.on_start(config);
                 "Starting voice…"
             }
             Job::Work(Command::Dictate(_)) => {
@@ -684,6 +684,7 @@ impl Desktop {
         if !self.busy {
             self.foreground_controls = None;
             self.voice_live = false;
+            self.voice.on_done();
             self.dictating = false;
             self.media_cancel = None;
             self.loading_page = None;
