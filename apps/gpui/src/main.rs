@@ -1438,6 +1438,13 @@ impl Desktop {
             if self.queued_in_flight.contains_key(session) || self.paused_queues.contains(session) {
                 continue;
             }
+            if matches!(&self.page, Page::Agent(id) if id == session)
+                && panels::entries(&self.panel["runs"])
+                    .iter()
+                    .any(session::occupied_run)
+            {
+                continue;
+            }
             if let Some((id, prompt)) = queue.front() {
                 let task = client.advance(session.clone(), *id, prompt.clone());
                 self.queued_in_flight.insert(session.clone(), (*id, task));

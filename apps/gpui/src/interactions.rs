@@ -1133,6 +1133,66 @@ async fn late_library_results_cannot_restore_the_previous_host(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+async fn agent_run_recovery_buttons_follow_the_run_state(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let set_runs = |status, resumable, w: &mut Window, cx: &mut App| {
+            view.update(cx, |v, cx| {
+                v.page = Page::Agent("session".into());
+                v.panel = json!({"runs":[{"id":"run","status":status,"canResume":resumable}]});
+                v.fields.agent.read(cx).focus_handle(cx).focus(w, cx);
+                cx.notify();
+            });
+        };
+        set_runs("running", true, w, cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("resume", 0usize)).is_none());
+        set_runs("interrupted", false, w, cx);
+        w.input("preserve this draft", cx);
+        w.press("enter", cx);
+        assert!(requests.try_recv().is_err());
+        w.render_frame(cx);
+        assert!(w.try_find("continue-agent").is_none());
+        assert!(w.try_find(("resume", 0usize)).is_none());
+        set_runs("interrupted", true, w, cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("resume", 0usize)).is_some());
+        w.click(("cancel", 0usize), cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::CancelRun(id, run))) if id == "session" && run == "run"));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_settings_and_followups_do_not_dispatch_over_each_other(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({"session":{"id":"session","permission_mode":"ask"},"runs":[]});
+            v.queue_client = Some(crate::session::QueueClient::fixture(0, v.runtime.clone()));
+            v.followups
+                .entry("session".into())
+                .or_default()
+                .push_back((uuid::Uuid::new_v4(), "next".into()));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(("agent-session-permission", 1usize), cx);
+        view.update(cx, |v, cx| {
+            assert!(v.agent_options_pending());
+            v.advance_queues();
+            assert!(v.queued_in_flight.is_empty());
+            // Simulate the permission response arriving before the next dispatch.
+            v.agent_editor = Default::default();
+            v.advance_queues();
+            assert!(v.queued_in_flight.contains_key("session"));
+            assert!(!v.can_change_agent_model());
+            cx.notify();
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn chat_slash_command_does_not_interrupt_a_stream(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {

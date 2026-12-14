@@ -47,7 +47,7 @@ impl Desktop {
     }
 
     fn agent_header(&self, id: &str, cx: &Context<Self>) -> Div {
-        let active = entries(&self.panel["runs"]).iter().any(session::active_run);
+        let active = entries(&self.panel["runs"]).iter().any(session::occupied_run);
         row().justify_center().px(px(space::LG)).pt(px(space::LG)).flex_shrink_0().child(
             section_card(cx).w_full().max_w(px(WORKSPACE_WIDTH)).gap(px(space::SM))
                 .child(row().flex_wrap().gap(px(space::SM))
@@ -70,7 +70,8 @@ impl Desktop {
             let mut live = column().gap(px(space::SM));
             for (i, run) in entries(&data["runs"]).iter().enumerate() {
                 let status = text(&run["status"]);
-                if run["canResume"] == true {
+                let interrupted = session::interrupted_run(run);
+                if interrupted && run["canResume"] == true {
                     live = live.child(task(
                         ("resume", i),
                         "Resume run",
@@ -163,12 +164,12 @@ impl Desktop {
                             ),
                     );
                 }
-                if matches!(status.as_str(), "running" | "awaiting-approval") {
+                if session::occupied_run(run) {
                     live = live.child(
                         row()
                             .gap_2()
                             .child(
-                                        caption(if status == "running" { "Running" } else { "Waiting for approval" }, cx)
+                                        caption(if interrupted { "Interrupted" } else if status == "running" { "Running" } else { "Waiting for approval" }, cx)
                                     .rounded(px(4.))
                                     .bg(cx.theme().accent)
                                     .text_color(cx.theme().primary)
@@ -177,12 +178,13 @@ impl Desktop {
                             )
                             .child(task(
                                 ("cancel", i),
-                                "Stop run",
+                                if interrupted { "Discard run" } else { "Stop run" },
                                 A::CancelRun(id.clone(), text(&run["id"])),
                                 cx,
                             )),
                     );
-                } else if let Some(error) = run["error"].as_str() {
+                }
+                if !session::active_run(run) && let Some(error) = run["error"].as_str() {
                     live = live.child(notice(error, cx))
                 }
             }
@@ -316,17 +318,20 @@ impl Desktop {
                 }
                 let k = id.clone();
                 body = body.child(section_card(cx).gap(px(space::SM))
-                        .child(caption(format!("{} queued · Sends after this run", q.len()), cx))
+                        .child(caption(format!("{} queued · {}", q.len(), if self.agent_options_pending() {
+                            "Waiting for session settings"
+                        } else if entries(&self.panel["runs"]).iter().any(session::interrupted_run) {
+                            "Resume or discard the interrupted run first"
+                        } else {
+                            "Sends when the session is available"
+                        }), cx))
                         .children(q.iter().map(|(_, text)| div().text_size(px(type_scale::BODY)).child(text.clone())))
                         .child(control("clear-queue", "Clear queue", false, cx).on_click(
                             cx.listener(move |v, _, _, cx| {
-                                if v.busy {
+                                if v.busy || v.queued_in_flight.contains_key(&k) {
                                     return;
                                 }
                                 v.paused_queues.remove(&k);
-                                if let Some((_, task)) = v.queued_in_flight.remove(&k) {
-                                    task.abort();
-                                }
                                 v.followups.remove(&k);
                                 cx.notify()
                             }),
@@ -370,7 +375,12 @@ impl Desktop {
 
     pub(crate) fn can_change_agent_model(&self) -> bool {
         !self.busy && !self.agent_options_pending()
-            && !entries(&self.panel["runs"]).iter().any(session::active_run)
+            && !self.agent_dispatching()
+            && !entries(&self.panel["runs"]).iter().any(session::occupied_run)
+    }
+
+    fn agent_dispatching(&self) -> bool {
+        matches!(&self.page, Page::Agent(id) if self.queued_in_flight.contains_key(id))
     }
 
     fn agent_model_settings(&self, cx: &Context<Self>) -> Div {
@@ -387,9 +397,10 @@ impl Desktop {
     fn agent_composer(&self, cx: &Context<Self>) -> Div {
         let active = entries(&self.panel["runs"])
             .iter()
-            .find(|r| session::active_run(r));
+            .find(|r| session::occupied_run(r));
         let ready = !self.busy
             && !self.agent_options_pending()
+            && !self.agent_dispatching()
             && !self.fields.agent.read(cx).value().trim().is_empty();
         let mut actions = row().w_full().gap(px(space::SM)).flex_wrap()
             .child(self.composer_trigger(Picker::Models, self.model_button(cx)))
@@ -402,7 +413,9 @@ impl Desktop {
                 },
             )),
         ).child(div().flex_1());
-        if active.is_some() {
+        if active.is_some_and(session::interrupted_run) {
+            actions = actions.child(caption("Resume or discard the interrupted run first.", cx));
+        } else if active.is_some() {
             for interrupt in [true, false] {
                 let label = if interrupt {
                     "Interrupt and send"

@@ -322,6 +322,14 @@ pub fn active_run(run: &Value) -> bool {
         Some("running" | "awaiting-approval")
     )
 }
+
+pub fn interrupted_run(run: &Value) -> bool {
+    run["status"] == "interrupted"
+}
+
+pub fn occupied_run(run: &Value) -> bool {
+    active_run(run) || interrupted_run(run)
+}
 pub fn downloading(job: &Value) -> bool {
     matches!(
         job["status"].as_str(),

@@ -86,9 +86,7 @@ impl Desktop {
     }
 
     pub(super) fn change_agent_permission(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.agent_options_pending()
-            || entries(&self.panel["runs"]).iter().any(session::active_run)
-        {
+        if !self.can_change_agent_model() {
             return;
         }
         if mode != "skip-permissions" {
@@ -106,8 +104,7 @@ impl Desktop {
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(1) {
                 let _ = this.update_in(cx, |view, window, cx| {
-                    if scope.current(view, cx) && !view.busy && !view.agent_options_pending()
-                        && !entries(&view.panel["runs"]).iter().any(session::active_run) {
+                    if scope.current(view, cx) && view.can_change_agent_model() {
                         view.set_agent_permission(mode, window, cx);
                     }
                 });
@@ -244,6 +241,9 @@ impl Desktop {
     }
 
     pub(super) fn patch_agent_session(&mut self, id: String, patch: Value, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_agent_model() {
+            return;
+        }
         self.agent_request(
             window,
             cx,
@@ -312,9 +312,7 @@ impl Desktop {
         if session.is_null() {
             return div();
         }
-        let busy = self.busy
-            || self.agent_editor.pending
-            || entries(&self.panel["runs"]).iter().any(session::active_run);
+        let busy = !self.can_change_agent_model();
         let worktree = &session["runtime_metadata"]["worktree"];
         let source = worktree["source_path"].as_str().or_else(|| session["workspace_path"].as_str());
         let mut permissions = row().gap(px(space::XS)).flex_wrap();
