@@ -106,6 +106,9 @@ mod stream_tests {
                 v.queue_client = Some(crate::session::QueueClient::fixture(0, v.runtime.clone()));
                 v.select_zot("a".into(), w, cx);
                 let a_request = v.zots.detail_request;
+                v.zots
+                    .draft
+                    .update(cx, |draft, cx| draft.set_value("Unsent draft", w, cx));
                 v.zots.messages = vec![json!({"content":"A only"})];
                 v.zots.turns.insert(
                     "a".into(),
@@ -115,6 +118,7 @@ mod stream_tests {
                     },
                 );
                 v.select_zot("b".into(), w, cx);
+                assert_eq!(v.zots.draft.read(cx).value(), "Unsent draft");
                 assert!(v.zots.messages.is_empty());
                 assert!(!v.zots.turns.contains_key("b"));
                 assert!(v.zots.loading);
@@ -122,6 +126,7 @@ mod stream_tests {
                 let b_request = v.zots.detail_request;
                 v.zots.turns.remove("a");
                 v.select_zot("a".into(), w, cx);
+                assert_eq!(v.zots.draft.read(cx).value(), "Unsent draft");
                 assert!(!v.zot_detail_current(0, a_request, Some("a")));
                 assert!(!v.zot_detail_current(0, b_request, Some("b")));
                 assert!(v.zot_detail_current(0, v.zots.detail_request, Some("a")));
@@ -263,9 +268,6 @@ impl Desktop {
             self.zots.loading = false;
             self.zots.error = None;
             self.zots.detail_request = self.zots.detail_request.wrapping_add(1);
-            self.zots
-                .draft
-                .update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.zots.selected_id = Some(id.clone());
         self.zots.steer_goal = None;
