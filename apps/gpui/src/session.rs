@@ -165,6 +165,7 @@ pub enum Event {
     BrowserResolved(String, Option<String>),
     Snapshot(String, Vec<Value>, bool),
     Matches(String, Vec<Value>),
+    MemoryMatches(Value),
     Reasoning(String),
     ChatTool(crate::chat_extras::ToolTrace),
     ChatComputer(

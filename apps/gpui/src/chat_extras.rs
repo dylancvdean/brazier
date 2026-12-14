@@ -386,6 +386,9 @@ impl Desktop {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
+        let host = client.generation;
+        self.residency_request = self.residency_request.wrapping_add(1);
+        let request = self.residency_request;
         let handle = self.runtime.spawn(async move {
             let loaded = checked(client.request(Method::GET, "/api/v1/models/loaded"))
                 .await
@@ -406,17 +409,32 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             if let Ok((loaded, dream)) = handle.await {
                 let _ = this.update(cx, |v, cx| {
-                    if !loaded.is_null() {
-                        v.residency = loaded;
+                    if v.apply_residency(host, request, loaded, dream) {
+                        cx.notify();
                     }
-                    if dream.is_object() {
-                        v.dream_status = dream;
-                    }
-                    cx.notify();
                 });
             }
         })
         .detach();
+    }
+
+    pub(crate) fn apply_residency(
+        &mut self,
+        host: u64,
+        request: u64,
+        loaded: Value,
+        dream: Value,
+    ) -> bool {
+        if host != self.connection_generation || request != self.residency_request {
+            return false;
+        }
+        if !loaded.is_null() {
+            self.residency = loaded;
+        }
+        if dream.is_object() {
+            self.dream_status = dream;
+        }
+        true
     }
 
     pub fn trigger_dream_now(&mut self, cx: &mut Context<Self>) {

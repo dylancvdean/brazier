@@ -1193,6 +1193,57 @@ async fn agent_settings_and_followups_do_not_dispatch_over_each_other(cx: &mut T
 }
 
 #[gpui_kit::test]
+async fn memory_search_replaces_results_without_replacing_settings(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            let preferences =
+                json!({"enabled":true,"recall_chars":2000,"recall_count":3,"dreaming":"ask"});
+            v.receive(
+                Event::Panel(
+                    Page::Memories,
+                    json!({"preferences":preferences,"data":[{"id":"old"}]}),
+                    String::new(),
+                ),
+                w,
+                cx,
+            );
+            v.recall_chars
+                .update(cx, |input, cx| input.set_value("2048", w, cx));
+            v.receive(
+                Event::MemoryMatches(json!({"data":[{"id":"match"}]})),
+                w,
+                cx,
+            );
+            assert_eq!(v.panel["data"][0]["id"], "match");
+            assert_eq!(v.panel["preferences"], preferences);
+            assert_eq!(v.recall_chars.read(cx).value().as_ref(), "2048");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn stale_model_reads_cannot_replace_current_residency_or_adapters(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, _, cx| {
+        view.update(cx, |v, _| {
+            v.connection_generation = 2;
+            v.residency_request = 3;
+            v.adapters_request = 4;
+            assert!(v.apply_adapters(2, 4, vec![json!("current")]));
+            assert!(v.apply_residency(2, 3, json!("loaded"), json!({"dreaming":true})));
+            assert!(!v.apply_adapters(2, 3, vec![]));
+            assert!(!v.apply_adapters(1, 4, vec![]));
+            assert!(!v.apply_residency(2, 2, json!("stale"), json!({"dreaming":false})));
+            assert!(!v.apply_residency(1, 3, json!("stale"), json!({"dreaming":false})));
+            assert_eq!(v.manage.adapters, [json!("current")]);
+            assert_eq!(v.residency, "loaded");
+            assert_eq!(v.dream_status["dreaming"], true);
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn chat_slash_command_does_not_interrupt_a_stream(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {

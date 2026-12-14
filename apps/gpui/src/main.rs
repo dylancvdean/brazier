@@ -141,6 +141,8 @@ struct Desktop {
     recall_chars: Entity<InputState>,
     residency: Value,
     dream_status: Value,
+    residency_request: u64,
+    adapters_request: u64,
     dream_dismissed: bool,
     copied_id: Option<(String, std::time::Instant)>,
     chat_revision: u64,
@@ -352,6 +354,8 @@ impl Desktop {
                 .new(|cx| InputState::new(window, cx).placeholder("Recall character budget")),
             residency: Value::Null,
             dream_status: Value::Null,
+            residency_request: 0,
+            adapters_request: 0,
             dream_dismissed: false,
             copied_id: None,
             appearance,
@@ -804,6 +808,12 @@ impl Desktop {
                     self.panel["pending_browser_approval"] = Value::Null;
                 }
             }
+            Event::MemoryMatches(mut data) => {
+                if self.page == Page::Memories {
+                    self.panel["data"] = data["data"].take();
+                    self.notice = "Search results".into();
+                }
+            }
             Event::AgentSnapshot(id, data) => {
                 if !self.busy && self.page == Page::Agent(id) {
                     self.panel = data;
@@ -933,6 +943,9 @@ impl Desktop {
             Event::Host(generation, host, profile, warning) => {
                 self.connection_generation = generation;
                 self.queue_client = None;
+                self.residency = Value::Null;
+                self.dream_status = Value::Null;
+                self.manage.adapters.clear();
                 self.computer.reset_permissions();
                 self.chat_computer_proposal = None;
                 self.chat_computer_grants = Default::default();
