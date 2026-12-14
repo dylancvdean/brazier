@@ -16,6 +16,7 @@ const PYTHON_ENGINES: &[&str] = &[
     "mlx-lm",
     "mlx-vlm",
     "vllm",
+    "vllm-omni",
     "streaming-asr",
     "personaplex",
     "personaplex-mlx",
@@ -289,6 +290,7 @@ pub fn list(
                 "mlx-lm" => "MLX-LM",
                 "mlx-vlm" => "MLX-VLM",
                 "vllm" => "vLLM",
+                "vllm-omni" => "vLLM-Omni",
                 "streaming-asr" => "Streaming ASR",
                 "personaplex" => "PersonaPlex",
                 "personaplex-mlx" => "PersonaPlex MLX",
@@ -299,7 +301,7 @@ pub fn list(
                 "mlx-vlm" => &active.mlx_vlm,
                 "vllm" => &active.vllm,
                 "streaming-asr" => &active.streaming_asr,
-                "personaplex" | "personaplex-mlx" => &active.voice,
+                "personaplex" | "personaplex-mlx" | "vllm-omni" => &active.voice,
                 _ => &None,
             };
             entries.push(RuntimeEntry {
@@ -623,6 +625,7 @@ fn source_id_prefix(engine: &str) -> &'static str {
     match engine {
         "mlx-lm" => "mlx-lm-source-",
         "mlx-vlm" => "mlx-vlm-source-",
+        "vllm-omni" => "vllm-omni-source-",
         "streaming-asr" => "streaming-asr-source-",
         "personaplex" => "personaplex-source-",
         "personaplex-mlx" => "personaplex-mlx-source-",
@@ -637,6 +640,7 @@ fn source_engine_label(engine: &str) -> &str {
     match engine {
         "mlx-lm" => "MLX-LM",
         "mlx-vlm" => "MLX-VLM",
+        "vllm-omni" => "vLLM-Omni",
         "streaming-asr" => "Streaming ASR",
         "personaplex" => "PersonaPlex",
         "personaplex-mlx" => "PersonaPlex MLX",
@@ -652,6 +656,7 @@ pub fn check_source_updates(data_dir: &Path) -> Vec<SourceUpdate> {
         ENGINE,
         "mlx-lm",
         "mlx-vlm",
+        "vllm-omni",
         "streaming-asr",
         "personaplex",
         "personaplex-mlx",

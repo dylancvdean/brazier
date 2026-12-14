@@ -9,7 +9,7 @@ pub(crate) const AGENT: &str = "/api/v1/preferences/agent";
 impl Section {
     fn path(self) -> &'static str {
         match self {
-            Engine | Chat | Voice | Generate | Web => RUNTIME,
+            Engine | Chat | Voice | Generate | Web | Advanced => RUNTIME,
             Agent => AGENT,
             Computer => "/api/v1/preferences/computer",
             Automations => "/api/v1/automations/overview",

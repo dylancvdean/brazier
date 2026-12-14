@@ -1602,9 +1602,10 @@ pub async fn download_personaplex_snapshot_with_progress(
     cancel: Option<Arc<StopFlag>>,
 ) -> anyhow::Result<DownloadResult> {
     validate_repo_id(&request.repo_id)?;
+    let is_vllm_omni = request.engine == crate::voice::ENGINE_VLLM_OMNI;
     anyhow::ensure!(
-        request.engine == crate::voice::ENGINE,
-        "unsupported PersonaPlex engine `{}`",
+        request.engine == crate::voice::ENGINE || is_vllm_omni,
+        "unsupported voice snapshot engine `{}`",
         request.engine
     );
     anyhow::ensure!(
@@ -1651,8 +1652,11 @@ pub async fn download_personaplex_snapshot_with_progress(
             "download",
             format!("Fetching {} ({}/{})", file.path, index + 1, files.len()),
         ));
-        let destination =
-            crate::voice::download_destination(data_dir, &request.repo_id, &file.path)?;
+        let destination = if is_vllm_omni {
+            crate::voice::vllm_omni_download_destination(data_dir, &request.repo_id, &file.path)?
+        } else {
+            crate::voice::download_destination(data_dir, &request.repo_id, &file.path)?
+        };
         let bytes = download_file_to_with_opts(
             FileDownload {
                 client,
@@ -1679,11 +1683,22 @@ pub async fn download_personaplex_snapshot_with_progress(
         .await?;
         total_bytes += bytes;
     }
-    let root = crate::voice::download_root(data_dir, &request.repo_id)?;
-    let model_id = crate::voice::model_id_for_repo(&request.repo_id)?;
+    let (root, model_id, engine) = if is_vllm_omni {
+        (
+            crate::voice::vllm_omni_download_root(data_dir, &request.repo_id)?,
+            crate::voice::vllm_omni_model_id_for_repo(&request.repo_id)?,
+            crate::voice::ENGINE_VLLM_OMNI,
+        )
+    } else {
+        (
+            crate::voice::download_root(data_dir, &request.repo_id)?,
+            crate::voice::model_id_for_repo(&request.repo_id)?,
+            crate::voice::ENGINE,
+        )
+    };
     progress(ProgressEvent::phase(
         "verify",
-        "Finalizing verified PersonaPlex snapshot",
+        format!("Finalizing verified {engine} snapshot"),
     ));
     let sha256 = snapshot_manifest_sha256(&files);
     let result = DownloadResult {
@@ -1692,7 +1707,7 @@ pub async fn download_personaplex_snapshot_with_progress(
         bytes: total_bytes,
         sha256,
         resumed: false,
-        engine: Some(crate::voice::ENGINE.to_owned()),
+        engine: Some(engine.to_owned()),
         notice: None,
     };
     if let Some((db, job_id)) = &job {

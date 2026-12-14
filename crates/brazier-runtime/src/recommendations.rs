@@ -169,7 +169,7 @@ pub struct Tier {
 pub struct VoiceModel {
     pub id: String,
     pub label: String,
-    /// `personaplex` or `whisper`.
+    /// `vllm-omni`, `personaplex`, or `whisper`.
     pub kind: String,
     pub repo_id: String,
     /// This snapshot requires a Hugging Face token and accepted access terms.
@@ -181,16 +181,49 @@ pub struct VoiceModel {
     pub summary: Option<String>,
 }
 
-/// Voice is not tiered.
-///
-/// PersonaPlex is the only realtime voice family Brazier runs and the
-/// recogniser beside it is small, so there is no choice to make by memory. What
-/// a new installation is missing is not which model but the fact that voice
-/// needs two of them plus a runtime, which is what this describes.
+/// License terms and attribution requirements for a recommended voice stack.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VoiceLicense {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub summary: String,
+    #[serde(default)]
+    pub attribution: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub requires_acceptance: bool,
+}
+
+/// Hardware-conditional voice recommendation (for example Fish Realtime1-Mini
+/// via vLLM-Omni on high-VRAM Linux GPU hosts).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VoiceTierRecommendation {
+    pub id: String,
+    /// Minimum usable GPU memory (in GiB) needed for this voice stack.
+    pub min_gb: u32,
+    /// Operating systems where the backend is supported (empty means any).
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    /// Require a discrete CUDA/ROCm GPU rather than unified/CPU memory.
+    #[serde(default)]
+    pub requires_discrete_gpu: bool,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<VoiceLicense>,
+    #[serde(default)]
+    pub models: Vec<VoiceModel>,
+}
+
+/// Recommended realtime voice stack for the host.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VoiceRecommendation {
     #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<VoiceLicense>,
     #[serde(default)]
     pub models: Vec<VoiceModel>,
 }
@@ -202,6 +235,8 @@ pub struct Catalog {
     pub tiers: Vec<Tier>,
     #[serde(default)]
     pub voice: Option<VoiceRecommendation>,
+    #[serde(default)]
+    pub voice_tiers: Vec<VoiceTierRecommendation>,
 }
 
 impl Catalog {
@@ -223,6 +258,66 @@ impl Catalog {
                 memory_bytes.saturating_add(TIER_BOUNDARY_TOLERANCE) >= threshold
             })
             .max_by_key(|tier| tier.min_gb)
+    }
+
+    /// Best voice recommendation that fits `hardware` and the user's HF auth.
+    ///
+    /// Checks `voice_tiers` (for example Fish Realtime1-Mini via vLLM-Omni on
+    /// high-VRAM Linux GPU hosts) before falling back to the default `voice`
+    /// entry. A tier or fallback containing any gated model is skipped when
+    /// `has_hf_token` is false.
+    pub fn voice_for(
+        &self,
+        hardware: &crate::hardware::HardwareInfo,
+        has_hf_token: bool,
+    ) -> Option<VoiceRecommendation> {
+        const TIER_BOUNDARY_TOLERANCE: u64 = 256 * 1024 * 1024;
+        let memory_bytes = crate::hardware::recommendation_memory_bytes(hardware).unwrap_or(0);
+        let has_discrete_gpu = hardware.gpu.is_some()
+            && !hardware.integrated_gpu()
+            && hardware.targets.iter().any(|target| {
+                target.available
+                    && matches!(
+                        target.id,
+                        crate::runtime_settings::RuntimeTarget::Cuda
+                            | crate::runtime_settings::RuntimeTarget::Rocm
+                    )
+            });
+
+        if let Some(tier) = self
+            .voice_tiers
+            .iter()
+            .filter(|tier| {
+                if !tier.platforms.is_empty() && !tier.platforms.iter().any(|os| os == hardware.os)
+                {
+                    return false;
+                }
+                if tier.requires_discrete_gpu && !has_discrete_gpu {
+                    return false;
+                }
+                let threshold = u64::from(tier.min_gb) * 1024 * 1024 * 1024;
+                if memory_bytes.saturating_add(TIER_BOUNDARY_TOLERANCE) < threshold {
+                    return false;
+                }
+                if tier.models.iter().any(|model| model.gated) && !has_hf_token {
+                    return false;
+                }
+                true
+            })
+            .max_by_key(|tier| tier.min_gb)
+        {
+            return Some(VoiceRecommendation {
+                summary: tier.summary.clone(),
+                license: tier.license.clone(),
+                models: tier.models.clone(),
+            });
+        }
+
+        let fallback = self.voice.as_ref()?;
+        if fallback.models.iter().any(|model| model.gated) && !has_hf_token {
+            return None;
+        }
+        Some(fallback.clone())
     }
 }
 
@@ -705,6 +800,69 @@ mod tests {
             .expect("the shipped voice recommendation includes PersonaPlex");
         assert_eq!(personaplex.repo_id, "nvidia/personaplex-7b-v1");
         assert!(personaplex.gated);
+    }
+
+    #[test]
+    fn recommends_fish_realtime_when_linux_gpu_memory_fits() {
+        use crate::{
+            hardware::{HardwareInfo, RuntimeTargetInfo},
+            runtime_settings::RuntimeTarget,
+        };
+
+        let catalog: Catalog = serde_json::from_str(CATALOG).unwrap();
+        let make_hw = |os: &'static str, vram_gb: Option<u64>, ram_gb: u64, cuda: bool| {
+            let vram = vram_gb.map(gb);
+            HardwareInfo {
+                os,
+                architecture: "x86_64",
+                logical_cpus: 32,
+                memory_bytes: Some(gb(ram_gb)),
+                vram_bytes: vram,
+                gpu_offload_memory_bytes: vram,
+                usable_model_memory_bytes: vram.or(Some(gb(ram_gb))),
+                gpu: cuda.then(|| "NVIDIA B200".into()),
+                gpu_arch: None,
+                amd_apu: false,
+                intel_igpu: false,
+                targets: vec![RuntimeTargetInfo {
+                    id: RuntimeTarget::Cuda,
+                    name: "CUDA",
+                    available: cuda,
+                    recommended: cuda,
+                    managed_install: false,
+                    detail: String::new(),
+                }],
+                recommended_target: if cuda {
+                    RuntimeTarget::Cuda
+                } else {
+                    RuntimeTarget::Cpu
+                },
+            }
+        };
+
+        // 192 GB Linux CUDA host recommends Fish Realtime1-Mini even without HF token.
+        let big_linux = make_hw("linux", Some(192), 256, true);
+        let voice = catalog
+            .voice_for(&big_linux, false)
+            .expect("Fish Realtime1-Mini should be recommended without an HF token");
+        assert_eq!(voice.models[0].id, "fish-realtime1-mini-thinker");
+        assert_eq!(voice.models[0].kind, "vllm-omni");
+        assert_eq!(voice.models[0].repo_id, "fishaudio/realtime1-mini-thinker");
+
+        // 24 GB Linux CUDA host falls back to PersonaPlex (requires HF token).
+        let small_linux = make_hw("linux", Some(24), 128, true);
+        assert!(catalog.voice_for(&small_linux, false).is_none());
+        let fallback = catalog
+            .voice_for(&small_linux, true)
+            .expect("PersonaPlex fallback with HF token");
+        assert_eq!(fallback.models[0].id, "personaplex");
+
+        // 192 GB macOS unified memory does not recommend Linux-only vLLM-Omni Fish.
+        let big_mac = make_hw("macos", None, 192, false);
+        let mac_voice = catalog
+            .voice_for(&big_mac, true)
+            .expect("macOS falls back to PersonaPlex");
+        assert_eq!(mac_voice.models[0].id, "personaplex");
     }
 
     /// Every tier names a computer-use model, the 16 GB tier picks a quant

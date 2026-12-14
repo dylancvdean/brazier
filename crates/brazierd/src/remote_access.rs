@@ -988,6 +988,7 @@ exec python3 -m http.server --bind 127.0.0.1 "$2"
                         owner_client_id,
                         python: &interpreter,
                         model_path: None,
+                        model_ref: None,
                         persona_text: "Test".into(),
                         voice_prompt: None,
                         hf_token: None,

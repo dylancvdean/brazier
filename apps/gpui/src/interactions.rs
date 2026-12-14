@@ -1313,43 +1313,47 @@ async fn stale_model_reads_cannot_replace_current_residency_or_adapters(cx: &mut
 }
 
 #[gpui_kit::test]
-async fn voice_approval_waits_for_ack_and_allows_retry_after_failure(cx: &mut TestAppContext) {
+async fn voice_native_tool_events_track_call_and_result(cx: &mut TestAppContext) {
     use crate::domains::voice::types::VoiceEvent;
     in_workspace(cx, |view, _, w, cx| {
         view.update(cx, |v, cx| {
             let mut emit = |v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>, event| {
                 v.receive(Event::Voice(event), w, cx);
             };
-            emit(v, cx, VoiceEvent::ApprovalRequired(json!({"id":"first"})));
-            emit(v, cx, VoiceEvent::ApprovalSubmitting("first".into()));
-            assert!(v.voice.pending_approval.is_some());
-            assert_ne!(v.voice.route_status, "Approved once by voice");
             emit(
                 v,
                 cx,
-                VoiceEvent::ApprovalSubmitted {
-                    id: "first".into(),
-                    approve: true,
-                    spoken: true,
-                    error: Some("Not accepted".into()),
+                VoiceEvent::SessionInfo {
+                    engine: "vllm-omni".into(),
+                    wire_protocol: "openai-realtime-duplex".into(),
+                    native_tools: true,
                 },
             );
-            assert!(v.voice.pending_approval.is_some());
-            assert_eq!(v.voice.notice, "Not accepted");
-            emit(v, cx, VoiceEvent::ApprovalSubmitting("first".into()));
-            emit(v, cx, VoiceEvent::ApprovalRequired(json!({"id":"second"})));
+            assert_eq!(v.voice.engine, "vllm-omni");
+            assert!(v.voice.native_tools);
             emit(
                 v,
                 cx,
-                VoiceEvent::ApprovalSubmitted {
-                    id: "first".into(),
-                    approve: true,
-                    spoken: true,
-                    error: None,
+                VoiceEvent::ToolCall {
+                    call_id: "call_1".into(),
+                    name: "calculator".into(),
+                    arguments: "{\"expression\":\"2+2\"}".into(),
                 },
             );
-            assert_eq!(v.voice.pending_approval.as_ref().unwrap()["id"], "second");
-            assert_eq!(v.voice.route_status, "Approved once by voice");
+            assert_eq!(v.voice.tool_activity.len(), 1);
+            assert!(v.voice.tool_activity[0].output.is_none());
+            emit(
+                v,
+                cx,
+                VoiceEvent::ToolResult {
+                    call_id: "call_1".into(),
+                    name: "calculator".into(),
+                    output: "4".into(),
+                    ok: true,
+                },
+            );
+            assert_eq!(v.voice.tool_activity[0].output.as_deref(), Some("4"));
+            assert_eq!(v.voice.tool_activity[0].ok, Some(true));
         });
     })
     .await;

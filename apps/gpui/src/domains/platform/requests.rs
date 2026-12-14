@@ -131,7 +131,10 @@ pub(crate) async fn execute(
         Configure(change) => {
             let (section, message) = preferences::save(api, change).await?;
             *notice = message;
-            if section == Section::Remote {
+            if matches!(
+                section,
+                Section::Remote | Section::Advanced | Section::Voice
+            ) {
                 crate::session::refresh(api, events).await?;
             }
             Page::Preferences(section)

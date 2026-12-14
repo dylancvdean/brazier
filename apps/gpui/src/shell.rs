@@ -87,6 +87,11 @@ const MANAGE: &[(&str, Glyph, Page)] = &[
         Page::Customization,
     ),
     ("Desktop Updates", Glyph::RefreshCw, Page::Updates),
+    (
+        "Advanced",
+        Glyph::SlidersHorizontal,
+        Page::Preferences(Section::Advanced),
+    ),
     ("Support", Glyph::Settings, Page::Support),
 ];
 

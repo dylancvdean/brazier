@@ -393,8 +393,55 @@
       }
     }
   ],
+  "voice_tiers": [
+    {
+      "id": "fish-realtime1-mini",
+      "min_gb": 160,
+      "platforms": ["linux"],
+      "requires_discrete_gpu": true,
+      "summary": "Fish Realtime1-Mini on vLLM-Omni: full-duplex speech-to-speech with native tool calling, 320 ms turn detection, and S2-Pro synthesis.",
+      "license": {
+        "id": "fish-audio-realtime1-mini-s2-pro",
+        "name": "Fish Audio Community License v1.1 + Fish Audio Research License",
+        "version": "community-1.1+research-2026-03-07",
+        "summary": "Thinker and ATD use Fish Audio Community License v1.1 (free for research, non-commercial, and commercial use under $500k annual revenue; no hosted inference services; voice-cloning consent and watermark rules apply). S2-Pro uses Fish Audio Research License (research and non-commercial use only; commercial use requires a separate written license from Fish Audio).",
+        "attribution": "Built with Fish Audio",
+        "urls": [
+          "https://huggingface.co/fishaudio/realtime1-mini-thinker/blob/main/LICENSE",
+          "https://huggingface.co/fishaudio/s2-pro/blob/main/LICENSE.md"
+        ],
+        "requires_acceptance": true
+      },
+      "models": [
+        {
+          "id": "fish-realtime1-mini-thinker",
+          "label": "Fish Realtime1-Mini Thinker",
+          "kind": "vllm-omni",
+          "repo_id": "fishaudio/realtime1-mini-thinker",
+          "gated": false,
+          "summary": "35B/3B-active MoE full-duplex speech-in/text-out thinker with native tool calling."
+        },
+        {
+          "id": "fish-realtime1-mini-atd",
+          "label": "Fish Realtime1-Mini ATD",
+          "kind": "vllm-omni",
+          "repo_id": "fishaudio/realtime1-mini-atd",
+          "gated": false,
+          "summary": "320 ms acoustic turn detector for natural duplex interruptions."
+        },
+        {
+          "id": "fish-s2-pro",
+          "label": "Fish S2-Pro",
+          "kind": "vllm-omni",
+          "repo_id": "fishaudio/s2-pro",
+          "gated": false,
+          "summary": "Streaming speech synthesiser and DAC vocoder paired with Fish Realtime1-Mini."
+        }
+      ]
+    }
+  ],
   "voice": {
-    "summary": "PersonaPlex speaks and listens; a small recogniser transcribes what you say. The same pair suits every machine.",
+    "summary": "PersonaPlex speaks and listens on smaller GPUs and Apple Silicon; a small recogniser transcribes what you say.",
     "models": [
       {
         "id": "personaplex",

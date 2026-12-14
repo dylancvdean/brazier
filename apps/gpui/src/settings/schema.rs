@@ -163,11 +163,19 @@ pub fn fields(section: Section) -> &'static [Field] {
             ),
         ],
         Voice => &[
+            Flag("voice_enabled", "Enable realtime voice mode"),
             Model("default_voice_model", "Default voice model"),
             Input(
                 "default_voice_persona",
                 "Persona",
                 Text("Instructions for new voice calls"),
+            ),
+        ],
+        Advanced => &[
+            Heading("Experimental features"),
+            Flag("voice_enabled", "Enable realtime voice mode"),
+            Hint(
+                "Enables Voice mode in the workspace bar, Fish Realtime1-Mini via vLLM-Omni with native tool calling, and voice model recommendations.",
             ),
         ],
         Generate => &[

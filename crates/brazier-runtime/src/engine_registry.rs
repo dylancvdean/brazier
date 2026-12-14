@@ -72,6 +72,11 @@ const BUILTINS: &[BuiltinEngine] = &[
         namespaces: &[],
         slot: RuntimeSlot::Voice,
     },
+    BuiltinEngine {
+        id: voice::ENGINE_VLLM_OMNI,
+        namespaces: &["vllm-omni"],
+        slot: RuntimeSlot::Voice,
+    },
 ];
 
 pub(crate) fn builtin_for_model(model_id: &str) -> Option<&'static str> {

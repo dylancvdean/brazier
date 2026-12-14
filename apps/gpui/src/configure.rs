@@ -13,7 +13,7 @@ type Field = (&'static str, Kind, Entity<InputState>);
 
 fn schema(model: &str) -> (&'static str, &'static str, &'static str, &'static str) {
     match model.split(':').next().unwrap_or_default() {
-        "personaplex" => (
+        "personaplex" | "vllm-omni" => (
             "voice",
             "quantization",
             "",
@@ -123,6 +123,7 @@ pub const ENGINES: &[(&str, &str, &str)] = &[
     ("mlx-lm", "ml-explore/mlx-lm", "main"),
     ("mlx-vlm", "Blaizzy/mlx-vlm", "main"),
     ("vllm", "vllm-project/vllm", "main"),
+    ("vllm-omni", "vllm-project/vllm-omni", "main"),
     ("personaplex", "NVIDIA/personaplex", "main"),
     ("personaplex-mlx", "mu-hashmi/personaplex-mlx", "main"),
     ("streaming-asr", "huggingface/transformers", "bundled"),
