@@ -1004,7 +1004,10 @@ async fn voice_enabled(state: &AppState) -> bool {
 }
 
 async fn require_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
-    if !voice_enabled(&state).await && request.uri().path().starts_with("/api/v1/voice/sessions") {
+    if !voice_enabled(&state).await
+        && request.uri().path().starts_with("/api/v1/voice/sessions")
+        && request.method() != axum::http::Method::DELETE
+    {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": { "message": "Voice is disabled. Enable it in Settings → Advanced." } })),
@@ -4512,6 +4515,12 @@ async fn update_runtime_settings(
         .update_settings(settings)
         .await
         .map_err(ApiError::bad_request)?;
+    if !settings.voice_enabled.unwrap_or(cfg!(feature = "voice")) {
+        let voice_state = state.runtime.voice_state().await;
+        if let Some(active) = voice_state.sessions.active_session().await {
+            let _ = voice_state.sessions.end_session(&active.id).await;
+        }
+    }
     Ok(Json(json!(settings)))
 }
 
