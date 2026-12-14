@@ -1123,6 +1123,54 @@ async fn browser_review_ack_clears_only_the_matching_approval(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+async fn local_recovery_refresh_preserves_unsent_work(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Support;
+            v.chat = "local chat".into();
+            v.draft.update(cx, |s, cx| s.set_value("my draft", w, cx));
+            let attachment = std::path::PathBuf::from("attachment");
+            v.options.files.push(attachment.clone());
+            let followup = (uuid::Uuid::new_v4(), "queued draft".into());
+            v.followups
+                .entry("agent".into())
+                .or_default()
+                .push_back(followup.clone());
+            v.start(Job::RecoverLocal);
+            assert!(matches!(requests.try_recv(), Ok(Job::RecoverLocal)));
+            v.receive(
+                Event::Library(
+                    vec![json!({"id": "local chat"})],
+                    vec![],
+                    vec![],
+                    serde_json::Value::Null,
+                    "local".into(),
+                    crate::session::QueueClient::fixture(0, v.runtime.clone()),
+                ),
+                w,
+                cx,
+            );
+            v.receive(
+                Event::Panel(
+                    Page::Support,
+                    json!({}),
+                    "Reconnected to the local daemon.".into(),
+                ),
+                w,
+                cx,
+            );
+            v.receive(Event::Finished(Ok(())), w, cx);
+            assert!(v.page == Page::Support);
+            assert_eq!(v.chat, "local chat");
+            assert_eq!(v.draft.read(cx).value(), "my draft");
+            assert_eq!(v.options.files, vec![attachment]);
+            assert_eq!(v.followups["agent"].front(), Some(&followup));
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn late_library_results_cannot_restore_the_previous_host(cx: &mut TestAppContext) {
     in_workspace(cx, |view, _, w, cx| {
         view.update(cx, |v, cx| {

@@ -1772,15 +1772,17 @@ async fn close_host_turn(
     active: &mut ActiveTurn,
     sessions: &ChatComputerSession,
     local: Option<&Daemon>,
-) {
+) -> Option<String> {
     if let Some((_, _, cancel)) = active.take() {
         let _ = cancel.send(());
     }
     if let Some(local) = local
-        && let Some((_, mut computer)) = sessions.lock().await.0.take()
+        && let Some((key, mut computer)) = sessions.lock().await.0.take()
     {
         computer.close(local).await;
+        return Some(key.1);
     }
+    None
 }
 
 pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
@@ -1999,22 +2001,18 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                     "Switch to this computer before recovering its daemon"
                 );
                 let owned = api.as_ref().is_some_and(Daemon::owns_child);
-                close_host_turn(&mut active_stream, &sessions, api.as_ref()).await;
+                if let Some(chat) =
+                    close_host_turn(&mut active_stream, &sessions, api.as_ref()).await
+                {
+                    events.unbounded_send(Event::ChatComputerActive(chat, false))?;
+                }
                 // Only dropping our own child can stop a daemon. A daemon
                 // started by another app is reconnected, never terminated.
                 drop(api.take());
-                let mut new = local().await?;
-                new.generation = generation.wrapping_add(1);
-                let data_event = library(&new, &events).await?;
-                generation = new.generation;
-                let candidate = api.insert(new);
-                events.unbounded_send(Event::Host(
-                    generation,
-                    "This computer".into(),
-                    None,
-                    None,
-                ))?;
-                events.unbounded_send(data_event)?;
+                let mut candidate = local().await?;
+                candidate.generation = generation;
+                let candidate = api.insert(candidate);
+                refresh(candidate, &events).await?;
                 let data = crate::workspace::visit(candidate, &Page::Support).await?;
                 let message = if owned {
                     "Restarted the local daemon."
