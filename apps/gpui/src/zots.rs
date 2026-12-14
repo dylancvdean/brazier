@@ -3,7 +3,6 @@ use crate::daemon::checked;
 use brazier_protocol::automations::DEFAULT_ZOT_TOOLS;
 use reqwest::Method;
 use serde_json::json;
-use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ZotTab {
@@ -195,7 +194,7 @@ impl Desktop {
                 if !v
                     .queue_client
                     .as_ref()
-                    .is_some_and(|q| Arc::ptr_eq(&current, &q.api()))
+                    .is_some_and(|q| current.generation == q.api().generation)
                 {
                     return;
                 }
@@ -374,7 +373,7 @@ impl Desktop {
                     || !v
                         .queue_client
                         .as_ref()
-                        .is_some_and(|q| Arc::ptr_eq(&current, &q.api()))
+                        .is_some_and(|q| current.generation == q.api().generation)
                 {
                     return;
                 }

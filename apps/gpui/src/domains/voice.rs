@@ -536,7 +536,7 @@ impl Desktop {
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
                     v.muted = !v.muted;
-                    let _ = v.jobs.send(Job::Mute(v.muted));
+                    v.foreground_control(Job::Mute(v.muted));
                     cx.notify();
                 })),
             );
@@ -553,9 +553,7 @@ impl Desktop {
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
                     v.voice.playback_muted = !v.voice.playback_muted;
-                    let _ = v
-                        .jobs
-                        .send(Job::Voice(VoiceJob::StopSpeaking(v.voice.playback_muted)));
+                    v.foreground_control(Job::Voice(VoiceJob::StopSpeaking(v.voice.playback_muted)));
                     cx.notify();
                 })),
             );
@@ -563,7 +561,7 @@ impl Desktop {
                 controls = controls.child(
                     control("voice-cancel-task", "Cancel task", false, cx).on_click(cx.listener(
                         |v, _, _, cx| {
-                            let _ = v.jobs.send(Job::Voice(VoiceJob::CancelTask));
+                            v.foreground_control(Job::Voice(VoiceJob::CancelTask));
                             cx.notify();
                         },
                     )),
@@ -572,7 +570,7 @@ impl Desktop {
             controls = controls.child(
                 control("voice-hangup", "End call", true, cx).on_click(cx.listener(
                     |v, _, _, cx| {
-                        let _ = v.jobs.send(Job::Stop);
+                        v.cancel_foreground();
                         v.voice.phase = VoicePhase::Ending;
                         v.status = "Ending call…".into();
                         cx.notify();
@@ -814,7 +812,7 @@ impl Desktop {
                     .child(
                         control("voice-approve", "Approve once", true, cx).on_click(cx.listener(
                             move |v, _, _, cx| {
-                                let _ = v.jobs.send(Job::Voice(VoiceJob::DecideApproval {
+                                v.foreground_control(Job::Voice(VoiceJob::DecideApproval {
                                     id: approve_id.clone(),
                                     approve: true,
                                 }));
@@ -825,7 +823,7 @@ impl Desktop {
                     .child(
                         control("voice-refuse", "Refuse", false, cx).on_click(cx.listener(
                             move |v, _, _, cx| {
-                                let _ = v.jobs.send(Job::Voice(VoiceJob::DecideApproval {
+                                v.foreground_control(Job::Voice(VoiceJob::DecideApproval {
                                     id: deny_id.clone(),
                                     approve: false,
                                 }));

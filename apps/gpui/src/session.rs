@@ -6,7 +6,7 @@ use crate::domains::computer::chat_hook::{
 use crate::workspace::{COMPUTER, control::SafetyOverlay};
 use anyhow::{Context, Result, bail};
 use brazier_protocol::computer_types::{ComputerAction, ComputerPermissionMode};
-use futures::channel::mpsc::UnboundedSender;
+use futures::{StreamExt, channel::mpsc::UnboundedSender};
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -92,7 +92,7 @@ pub enum Job {
     Connect(Option<crate::pairing::Connection>),
     RecoverLocal,
     Open(String),
-    CloseComputer(String),
+    CloseComputer(String, Option<uuid::Uuid>),
     ResumeComputer(String, Options),
     Sync(String),
     Poll(Poll),
@@ -113,6 +113,9 @@ pub enum Job {
         options: Options,
     },
     Work(crate::workspace::Action),
+    Controlled(crate::workspace::Action, UnboundedReceiver<Job>),
+    Turn(uuid::Uuid, Box<Job>),
+    StopTurn(uuid::Uuid),
     UseRecording,
     Mute(bool),
     Voice(crate::domains::voice::types::VoiceJob),
@@ -131,7 +134,8 @@ pub enum Event {
     Invitation(Value, std::sync::Arc<gpui_kit::Image>),
     Devices(Value),
     Forgotten(String),
-    Host(String, Option<crate::pairing::Profile>, Option<String>),
+    Host(u64, String, Option<crate::pairing::Profile>, Option<String>),
+    Turn(u64, uuid::Uuid, Box<Event>),
     DesktopReview(
         Value,
         std::sync::Arc<gpui_kit::Image>,
@@ -158,7 +162,7 @@ pub enum Event {
     Created(String, String),
     Title(String, String, String, Option<String>),
     Watching(String, bool),
-    BrowserResolved(String),
+    BrowserResolved(String, Option<String>),
     Snapshot(String, Vec<Value>, bool),
     Matches(String, Vec<Value>),
     Reasoning(String),
@@ -199,6 +203,20 @@ pub struct QueueClient {
 impl QueueClient {
     pub fn api(&self) -> std::sync::Arc<Daemon> {
         self.api.clone()
+    }
+
+    #[cfg(all(test, not(sparkle)))]
+    pub(crate) fn fixture(generation: u64, runtime: tokio::runtime::Handle) -> Box<Self> {
+        let mut api = Daemon::test_daemon(None);
+        api.generation = generation;
+        let (events, _) = futures::channel::mpsc::unbounded();
+        Box::new(Self {
+            default_chat: String::new(),
+            local_control: false,
+            api: std::sync::Arc::new(api),
+            runtime,
+            events,
+        })
     }
 }
 
@@ -463,6 +481,11 @@ fn cancelled_computer_result(id: Value) -> Value {
 }
 
 pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
+    events.unbounded_send(library(api, events).await?)?;
+    Ok(())
+}
+
+async fn library(api: &Daemon, events: &Events) -> Result<Event> {
     let (chats, models, jobs, modes, default_chat) = tokio::join!(
         api.list(CHATS),
         api.list("/v1/models"),
@@ -471,7 +494,7 @@ pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
         crate::workspace::preferences::default_chat(api)
     );
     let downloads = download_list(api, jobs)?;
-    events.unbounded_send(Event::Library(
+    Ok(Event::Library(
         chats?,
         models?,
         downloads,
@@ -484,8 +507,7 @@ pub async fn refresh(api: &Daemon, events: &Events) -> Result<()> {
             runtime: tokio::runtime::Handle::current(),
             events: events.clone(),
         }),
-    ))?;
-    Ok(())
+    ))
 }
 
 fn download_list(api: &Daemon, jobs: Result<Vec<Value>>) -> Result<Vec<Value>> {
@@ -1682,12 +1704,7 @@ async fn attachment_part(
     Ok(part)
 }
 
-async fn execute(
-    api: &Daemon,
-    job: Job,
-    events: &Events,
-    jobs: &mut UnboundedReceiver<Job>,
-) -> Result<()> {
+async fn execute(api: &Daemon, job: Job, events: &Events) -> Result<()> {
     match job {
         Job::Poll(_) => unreachable!(),
         Job::Cancel(id) => {
@@ -1710,14 +1727,22 @@ async fn execute(
             return Ok(());
         }
         Job::Open(id) => return open(api, events, &id).await,
-        Job::Work(action) => return crate::workspace::execute(api, action, events, jobs).await,
+        Job::Work(action) => {
+            let (_controls, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            return crate::workspace::execute(api, action, events, &mut rx).await;
+        }
+        Job::Controlled(action, mut controls) => {
+            return crate::workspace::execute(api, action, events, &mut controls).await;
+        }
         Job::Regenerate { .. }
         | Job::Send { .. }
         | Job::ResumeComputer(..)
-        | Job::CloseComputer(_)
+        | Job::CloseComputer(..)
         | Job::UseRecording
         | Job::Mute(_)
         | Job::Voice(_)
+        | Job::Turn(..)
+        | Job::StopTurn(_)
         | Job::Stop
         | Job::RecoverLocal
         | Job::Connect(_) => return Ok(()),
@@ -1732,18 +1757,37 @@ async fn local() -> Result<Daemon> {
     Daemon::connect(&brazier_protocol::desktop::default_data_dir(), &binary).await
 }
 
+type ActiveTurn = Option<(uuid::Uuid, bool, tokio::sync::oneshot::Sender<()>)>;
+
+async fn close_host_turn(
+    active: &mut ActiveTurn,
+    sessions: &ChatComputerSession,
+    local: Option<&Daemon>,
+) {
+    if let Some((_, _, cancel)) = active.take() {
+        let _ = cancel.send(());
+    }
+    if let Some(local) = local
+        && let Some((_, mut computer)) = sessions.lock().await.0.take()
+    {
+        computer.close(local).await;
+    }
+}
+
 pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
     let mut api: Option<Daemon> = None;
     let mut remote: Option<Daemon> = None;
     let sessions = ChatComputerSession::default();
-    let mut active_stream: Option<(bool, tokio::sync::oneshot::Sender<()>)> = None;
+    let mut generation = 0u64;
+    let mut active_stream: ActiveTurn = None;
     let mut next = jobs.recv().await;
     while let Some(job) = next {
         if let Job::Poll(poll) = job {
             if api.is_none()
                 && remote.is_none()
-                && let Ok(host) = local().await
+                && let Ok(mut host) = local().await
             {
+                host.generation = generation;
                 api = Some(host);
             }
             let background = async {
@@ -1800,11 +1844,11 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             };
             continue;
         }
-        if let Job::CloseComputer(chat) = &job {
+        if let Job::CloseComputer(chat, turn) = &job {
             if active_stream
                 .as_ref()
-                .is_some_and(|(computer, _)| *computer)
-                && let Some((_, tx)) = active_stream.take()
+                .is_some_and(|(id, computer, _)| *computer && *turn == Some(*id))
+                && let Some((_, _, tx)) = active_stream.take()
             {
                 let _ = tx.send(());
             }
@@ -1841,18 +1885,17 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             next = jobs.recv().await;
             continue;
         }
-        if matches!(job, Job::Stop) {
-            if let Some((_, tx)) = active_stream.take() {
+        if let Job::StopTurn(turn) = job {
+            if active_stream.as_ref().is_some_and(|(id, _, _)| *id == turn)
+                && let Some((_, _, tx)) = active_stream.take()
+            {
                 let _ = tx.send(());
             }
             next = jobs.recv().await;
             continue;
         }
-        if matches!(
-            job,
-            Job::Send { .. } | Job::Regenerate { .. } | Job::ResumeComputer(..)
-        ) {
-            let computer = match &job {
+        if let Job::Turn(turn, job) = job {
+            let computer = match job.as_ref() {
                 Job::Send { options, .. } | Job::Regenerate { options, .. } => {
                     options.chat_computer.is_some()
                 }
@@ -1861,14 +1904,21 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             };
             if (remote.is_none() || computer) && api.is_none() {
                 match local().await {
-                    Ok(host) => api = Some(host),
+                    Ok(mut host) => {
+                        host.generation = generation;
+                        api = Some(host);
+                    }
                     Err(err) => {
-                        let chat_id = match &job {
+                        let chat_id = match job.as_ref() {
                             Job::Send { chat, .. } | Job::Regenerate { chat, .. } => chat.clone(),
                             Job::ResumeComputer(chat, _) => chat.clone(),
                             _ => String::new(),
                         };
-                        let _ = events.unbounded_send(Event::StreamFinished(chat_id, Err(err)));
+                        let _ = events.unbounded_send(Event::Turn(
+                            generation,
+                            turn,
+                            Box::new(Event::StreamFinished(chat_id, Err(err))),
+                        ));
                         next = jobs.recv().await;
                         continue;
                     }
@@ -1884,43 +1934,43 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
             } else {
                 None
             };
-            if let Some((_, tx)) = active_stream.take() {
+            if let Some((_, _, tx)) = active_stream.take() {
                 let _ = tx.send(());
             }
             let (tx, rx) = tokio::sync::oneshot::channel();
+            let (turn_events, mut turn_rx) = futures::channel::mpsc::unbounded();
+            let output = events.clone();
+            tokio::spawn(async move {
+                while let Some(mut event) = turn_rx.next().await {
+                    if let Event::Library(_, _, _, _, _, client) = &mut event {
+                        client.events = output.clone();
+                    }
+                    if output
+                        .unbounded_send(Event::Turn(generation, turn, Box::new(event)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
             tokio::spawn(run_stream_job(
                 bg,
                 computer_api,
                 sessions.clone(),
-                job,
-                events.clone(),
+                *job,
+                turn_events,
                 rx,
             ));
-            active_stream = Some((computer, tx));
-            next = jobs.recv().await;
-            continue;
-        }
-        if matches!(job, Job::UseRecording | Job::Mute(_) | Job::Voice(_)) {
+            active_stream = Some((turn, computer, tx));
             next = jobs.recv().await;
             continue;
         }
         if matches!(
             job,
-            Job::Connect(_)
-                | Job::RecoverLocal
-                | Job::Work(
-                    crate::workspace::Action::Claim(..) | crate::workspace::Action::Reconnect(_)
-                )
+            Job::Stop | Job::UseRecording | Job::Mute(_) | Job::Voice(_)
         ) {
-            if let Some((_, tx)) = active_stream.take() {
-                let _ = tx.send(());
-            }
-            if let Some((key, mut computer)) = sessions.lock().await.0.take()
-                && let Some(local) = &api
-            {
-                computer.close(local).await;
-                let _ = events.unbounded_send(Event::ChatComputerActive(key.1, false));
-            }
+            next = jobs.recv().await;
+            continue;
         }
         // A rejected remote connection must not tear down the working local daemon.
         let connecting = matches!(
@@ -1940,11 +1990,22 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                     "Switch to this computer before recovering its daemon"
                 );
                 let owned = api.as_ref().is_some_and(Daemon::owns_child);
+                close_host_turn(&mut active_stream, &sessions, api.as_ref()).await;
                 // Only dropping our own child can stop a daemon. A daemon
                 // started by another app is reconnected, never terminated.
                 drop(api.take());
-                let candidate = api.insert(local().await?);
-                refresh(candidate, &events).await?;
+                let mut new = local().await?;
+                new.generation = generation.wrapping_add(1);
+                let data_event = library(&new, &events).await?;
+                generation = new.generation;
+                let candidate = api.insert(new);
+                events.unbounded_send(Event::Host(
+                    generation,
+                    "This computer".into(),
+                    None,
+                    None,
+                ))?;
+                events.unbounded_send(data_event)?;
                 let data = crate::workspace::visit(candidate, &Page::Support).await?;
                 let message = if owned {
                     "Restarted the local daemon."
@@ -1972,31 +2033,49 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                 Job::Work(Action::Reconnect(id)) => Some(crate::pairing::reconnect(id).await?),
                 _ => None,
             };
-            if let Some(connected) = candidate {
-                refresh(&connected.daemon, &events).await?;
+            if let Some(mut connected) = candidate {
+                connected.daemon.generation = generation.wrapping_add(1);
+                let data = library(&connected.daemon, &events).await?;
+                close_host_turn(&mut active_stream, &sessions, api.as_ref()).await;
+                generation = connected.daemon.generation;
                 events.unbounded_send(Event::Host(
+                    generation,
                     connected.daemon.origin().to_owned(),
                     connected.profile,
                     connected.warning,
                 ))?;
+                events.unbounded_send(data)?;
                 remote = Some(connected.daemon);
                 return Ok(());
             }
             if let Some(host) = remote.as_ref()
                 && !matches!(job, Job::Connect(None))
             {
-                return execute(host, job, &events, &mut jobs).await;
+                return execute(host, job, &events).await;
             }
             if api.is_none() {
-                api = Some(local().await?);
+                let mut host = local().await?;
+                host.generation = generation;
+                api = Some(host);
             }
             if matches!(job, Job::Connect(None)) {
-                refresh(api.as_ref().unwrap(), &events).await?;
+                let mut candidate = api.as_ref().unwrap().computer_client();
+                candidate.generation = generation.wrapping_add(1);
+                let data = library(&candidate, &events).await?;
+                close_host_turn(&mut active_stream, &sessions, api.as_ref()).await;
+                generation = candidate.generation;
+                api.as_mut().unwrap().generation = generation;
                 remote = None;
-                events.unbounded_send(Event::Host("This computer".into(), None, None))?;
+                events.unbounded_send(Event::Host(
+                    generation,
+                    "This computer".into(),
+                    None,
+                    None,
+                ))?;
+                events.unbounded_send(data)?;
                 return Ok(());
             }
-            execute(api.as_ref().unwrap(), job, &events, &mut jobs).await
+            execute(api.as_ref().unwrap(), job, &events).await
         }
         .await;
         if !connecting
@@ -2778,12 +2857,12 @@ mod tests {
         .await?;
         assert_eq!(api.list(&path).await?[0]["content"], "Hello");
         let (events, mut responses) = futures::channel::mpsc::unbounded();
-        execute(&api, Job::Sync(id.into()), &events, &mut jobs).await?;
+        execute(&api, Job::Sync(id.into()), &events).await?;
         assert!(matches!(responses.try_recv(), Ok(Event::Library(..))));
         assert!(
             matches!(responses.try_recv(),Ok(Event::Snapshot(chat,m,false)) if chat==id&&m[0]["content"]=="Hello")
         );
-        execute(&api, Job::Search("Hello".into()), &events, &mut jobs).await?;
+        execute(&api, Job::Search("Hello".into()), &events).await?;
         assert!(matches!(responses.try_recv(),Ok(Event::Matches(_,m)) if m[0]["id"]==id));
         let stale = Job::Send {
             chat: id.into(),

@@ -244,7 +244,7 @@ impl Desktop {
                 if v.page == Page::Profile(id.clone())
                     && v.queue_client
                         .as_ref()
-                        .is_some_and(|q| std::sync::Arc::ptr_eq(&q.api(), &host))
+                        .is_some_and(|q| q.api().generation == host.generation)
                 {
                     v.notice.clear();
                     v.manage.projector_search = Some(ProjectorSearch {
@@ -277,7 +277,7 @@ impl Desktop {
                         && !v.busy
                         && v.queue_client
                             .as_ref()
-                            .is_some_and(|q| std::sync::Arc::ptr_eq(&q.api(), &host))
+                            .is_some_and(|q| q.api().generation == host.generation)
                     {
                         v.start(Job::Work(A::ModelManage(requests::Edit::AttachProjector(
                             id,
@@ -411,7 +411,7 @@ impl Desktop {
                         && !v.busy
                         && v.queue_client
                             .as_ref()
-                            .is_some_and(|q| std::sync::Arc::ptr_eq(&q.api(), &host))
+                            .is_some_and(|q| q.api().generation == host.generation)
                     {
                         v.update_library_path(&original, path, true, cx);
                     }

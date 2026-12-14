@@ -191,7 +191,7 @@ fn show(window: &mut Window, cx: &mut App) {
 impl Desktop {
     pub(super) fn stop_interactive_capture(&self) {
         if self.dictating || self.voice_live || (self.busy && self.page == Page::Control) {
-            let _ = self.jobs.send(Job::Stop);
+            self.foreground_control(Job::Stop);
         }
     }
 

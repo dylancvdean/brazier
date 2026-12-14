@@ -75,7 +75,7 @@ impl Scope {
             && view
                 .queue_client
                 .as_ref()
-                .is_some_and(|client| Arc::ptr_eq(&client.api(), &self.api))
+                .is_some_and(|client| client.api().generation == self.api.generation)
             && workspace(view, cx) == self.workspace
     }
 }
@@ -152,6 +152,9 @@ impl Desktop {
         cx.spawn_in(window, async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update_in(cx, |view, window, cx| {
+                if view.connection_generation != scope.api.generation {
+                    return;
+                }
                 view.agent_editor.pending = false;
                 if scope.current(view, cx) {
                     view.agent_editor.scope = Some(scope);
@@ -169,7 +172,7 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn agent_options_pending(&self) -> bool {
+    pub(crate) fn agent_options_pending(&self) -> bool {
         self.agent_editor.pending
     }
 

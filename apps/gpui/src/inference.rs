@@ -6,7 +6,6 @@ use crate::settings::{
 use crate::workspace::{PROFILES, get, preferences};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use serde_json::json;
-use std::sync::Arc;
 
 const FIELDS: &[Field] = &[
     Field::Input(
@@ -272,7 +271,7 @@ impl Desktop {
                 if !v
                     .queue_client
                     .as_ref()
-                    .is_some_and(|client| Arc::ptr_eq(&client.api(), &current_api))
+                    .is_some_and(|client| client.api().generation == current_api.generation)
                 {
                     return;
                 }
