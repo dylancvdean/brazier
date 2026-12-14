@@ -7550,6 +7550,11 @@ async fn create_voice_session(
     let model_ref = selected_model_id
         .and_then(|id| voice::repo_id_for_vllm_omni_model_id(id).ok())
         .map(str::to_owned);
+    if voice::detect_backend(&python) == Some(voice::VoiceBackend::VllmOmni)
+        && model_ref.as_deref().is_none_or(voice::is_fish_model_repo)
+    {
+        ensure_fish_license_consent(&state.db).await?;
+    }
     let persona = request
         .persona_text
         .or(settings.default_voice_persona.clone())
