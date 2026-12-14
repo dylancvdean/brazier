@@ -26,6 +26,7 @@ pub enum Section {
     Automations,
     Mcp,
     Remote,
+    Advanced,
 }
 use Section::*;
 impl Section {
@@ -42,6 +43,7 @@ impl Section {
             Automations => "Automations",
             Mcp => "MCP Servers",
             Remote => "Remote Models",
+            Advanced => "Advanced",
         }
     }
 }

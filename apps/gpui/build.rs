@@ -3,7 +3,7 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(voice_enabled)");
     println!("cargo:rerun-if-env-changed=BRAZIER_ENABLE_VOICE");
-    if env::var("BRAZIER_ENABLE_VOICE").as_deref() == Ok("1") {
+    if env::var("BRAZIER_ENABLE_VOICE").as_deref() != Ok("0") {
         println!("cargo:rustc-cfg=voice_enabled");
     }
     // Only bundle.sh opts into the AppKit bridges. Plain cargo builds need no Swift toolchain.

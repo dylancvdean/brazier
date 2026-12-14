@@ -1,24 +1,17 @@
-//! Full duplex Moshi transport with adaptive energy VAD, live mic/playback RMS
-//! metering, separate playback silence/interrupt, and spoken Chat/Agent routing.
-//! Keep device streams on their owning thread and bound both audio queues so a
-//! slow host can't accumulate seconds of lag.
+//! Full-duplex realtime voice transport supporting vLLM-Omni (Fish Realtime1-Mini
+//! over `/v1/realtime?duplex=1` with native tool calling) and PersonaPlex (Moshi
+//! over Opus/Ogg). Keep device streams on their owning thread and bound both audio
+//! queues so a slow host can't accumulate seconds of lag.
 use crate::{
     daemon::{Daemon, checked},
     domains::voice::{
-        requests::{
-            TranscriptionMetric, decide_agent_approval, run_spoken_agent_turn,
-            run_spoken_chat_turn, transcribe_wav,
-        },
-        routing::{self, VoiceTarget},
-        types::{HearingState, LiveSessionConfig, VoiceEvent, VoiceJob, VoicePhase},
-        vad::{
-            AudioFrame, FRAME, LEADING_SILENCE_BYTES, RATE, TRAILING_SILENCE_BYTES, VadEvent,
-            VoiceActivityDetector, append_pcm_16k, rms, wav_from_pcm_16k,
-        },
+        types::{LiveSessionConfig, VoiceEvent, VoiceJob, VoicePhase},
+        vad::{AudioFrame, FRAME, RATE, append_pcm_16k, rms, wav_from_pcm_16k},
     },
     session::{Event, Job, text},
 };
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine;
 use cpal::{
     Device, FromSample, SampleFormat, SizedSample, Stream, SupportedStreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -48,6 +41,10 @@ use tokio_tungstenite::{
 };
 
 type Mic = Sender<AudioFrame>;
+
+/// 80 ms of 16 kHz mono PCM16LE (1280 samples * 2 bytes) sent per realtime chunk.
+const VLLM_OMNI_PCM_CHUNK_BYTES: usize = 2560;
+const DEFAULT_VLLM_OMNI_OUTPUT_RATE: u32 = 44_100;
 
 #[derive(Clone)]
 struct PlaybackState {
@@ -209,6 +206,44 @@ fn devices(
     Ok((input, output))
 }
 
+struct AudioEngine {
+    mute: Arc<AtomicBool>,
+    playback_state: PlaybackState,
+    frames: Receiver<AudioFrame>,
+    speaker: Sender<Vec<f32>>,
+    _shutdown: std::sync::mpsc::Sender<()>,
+}
+
+async fn start_audio_engine() -> Result<AudioEngine> {
+    let mute = Arc::new(AtomicBool::new(false));
+    let playback_state = PlaybackState::new();
+    let (mic, frames) = mpsc::channel(8);
+    let (speaker, rx) = mpsc::channel(32);
+    let (shutdown, stop) = std::sync::mpsc::channel::<()>();
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let muted_clone = mute.clone();
+    let pb_clone = playback_state.clone();
+    std::thread::Builder::new()
+        .name("Brazier audio".into())
+        .spawn(move || match devices(mic, rx, muted_clone, pb_clone) {
+            Ok(_streams) => {
+                let _ = ready.send(Ok(()));
+                let _ = stop.recv();
+            }
+            Err(e) => {
+                let _ = ready.send(Err(e));
+            }
+        })?;
+    started.await??;
+    Ok(AudioEngine {
+        mute,
+        playback_state,
+        frames,
+        speaker,
+        _shutdown: shutdown,
+    })
+}
+
 struct Outgoing {
     writer: PacketWriter<'static, Vec<u8>>,
     encoder: opus::Encoder,
@@ -303,16 +338,23 @@ async fn connect(
     session: &Value,
     prompt: &str,
     path: &str,
+    include_moshi_prompts: bool,
 ) -> Result<WebSocketStream<reqwest::Upgraded>> {
     ensure!(session["ws_url"] == path, "Unexpected voice stream path");
     let ticket = session["ws_protocol"]
         .as_str()
         .context("Missing session ticket")?;
     let key = generate_key();
-    let response = api
+    let mut req = api
         .request(Method::GET, path)
         .version(reqwest::Version::HTTP_11)
-        .query(&[
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", &key)
+        .header("sec-websocket-protocol", ticket);
+    if include_moshi_prompts {
+        req = req.query(&[
             (
                 "text_prompt",
                 session["persona_text"].as_str().unwrap_or(prompt),
@@ -321,15 +363,9 @@ async fn connect(
                 "voice_prompt",
                 session["voice_prompt"].as_str().unwrap_or("NATF2.pt"),
             ),
-        ])
-        .header("connection", "Upgrade")
-        .header("upgrade", "websocket")
-        .header("sec-websocket-version", "13")
-        .header("sec-websocket-key", &key)
-        .header("sec-websocket-protocol", ticket)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
+        ]);
+    }
+    let response = req.send().await.map_err(reqwest::Error::without_url)?;
     let headers = response.headers();
     ensure!(
         response.status() == 101
@@ -344,107 +380,299 @@ async fn connect(
     Ok(WebSocketStream::from_raw_socket(response.upgrade().await?, Role::Client, None).await)
 }
 
-enum InternalEvent {
-    Transcribed {
-        result: Result<(String, TranscriptionMetric)>,
-        heard_approval_id: Option<String>,
-    },
-    ChatFinished {
-        conversation_id: String,
-        messages: Vec<Value>,
-        result: Result<()>,
-    },
-    AgentApproval(Option<Value>),
-    ApprovalSubmitted {
-        id: String,
-        approve: bool,
-        spoken: bool,
-        result: Result<()>,
-    },
-    AgentFinished(Result<()>),
-}
-
-struct ActiveTask {
-    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    abort: tokio::task::AbortHandle,
-    chat_conversation: Option<String>,
-    agent_run: Option<(String, String)>,
-}
-
-#[derive(Default)]
-struct ApprovalSubmission(Option<String>);
-
-impl ApprovalSubmission {
-    fn begin(&mut self, id: &str) -> bool {
-        if self.0.is_some() {
-            return false;
-        }
-        self.0 = Some(id.to_owned());
-        true
+/// Decode base64-encoded mono PCM16LE audio at `source_rate` Hz and resample
+/// linearly to `target_rate` Hz float samples in `[-1.0, 1.0]`.
+fn decode_pcm16_to_rate(b64: &str, source_rate: u32, target_rate: u32) -> Result<Vec<f32>> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .context("Invalid realtime audio base64")?;
+    if bytes.len() < 2 {
+        return Ok(Vec::new());
     }
+    let src: Vec<f32> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0)
+        .collect();
+    if source_rate == target_rate || source_rate == 0 || src.len() <= 1 {
+        return Ok(src);
+    }
+    let ratio = source_rate as f64 / target_rate as f64;
+    let out_len = ((src.len() as f64) / ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = (pos.floor() as usize).min(src.len() - 1);
+        let next = (idx + 1).min(src.len() - 1);
+        let frac = (pos - idx as f64) as f32;
+        out.push(src[idx] * (1.0 - frac) + src[next] * frac);
+    }
+    Ok(out)
+}
 
-    fn finish(&mut self, id: &str) -> bool {
-        if self.0.as_deref() != Some(id) {
-            return false;
+fn build_vllm_omni_session_update(persona: &str, session: &Value) -> Value {
+    let mut cfg = json!({
+        "modalities": ["audio", "text"],
+        "input_audio_format": "pcm16",
+        "output_audio_format": "pcm16",
+    });
+    let instructions = persona.trim();
+    if !instructions.is_empty() {
+        cfg["instructions"] = json!(instructions);
+    }
+    if let Some(tools) = session["tools"].as_array()
+        && !tools.is_empty()
+    {
+        cfg["tools"] = Value::Array(tools.clone());
+        cfg["tool_choice"] = json!("auto");
+    }
+    json!({
+        "type": "session.update",
+        "session": cfg,
+    })
+}
+
+struct FunctionCallEvent {
+    call_id: String,
+    name: String,
+    arguments_raw: String,
+    arguments_value: Value,
+}
+
+fn parse_function_call_done(payload: &Value) -> Option<FunctionCallEvent> {
+    if payload["type"].as_str() != Some("response.function_call_arguments.done") {
+        return None;
+    }
+    let call_id = payload["call_id"].as_str()?.trim();
+    let name = payload["name"].as_str()?.trim();
+    if call_id.is_empty() || name.is_empty() {
+        return None;
+    }
+    let (arguments_raw, arguments_value) = match &payload["arguments"] {
+        Value::String(s) => {
+            let parsed = serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}));
+            (s.clone(), parsed)
         }
-        self.0 = None;
-        true
+        other @ Value::Object(_) => (other.to_string(), other.clone()),
+        _ => ("{}".to_owned(), json!({})),
+    };
+    Some(FunctionCallEvent {
+        call_id: call_id.to_owned(),
+        name: name.to_owned(),
+        arguments_raw,
+        arguments_value,
+    })
+}
+
+struct CompletedToolCall {
+    call_id: String,
+    name: String,
+    output: String,
+    ok: bool,
+}
+
+async fn talk_vllm_omni(
+    api: &Daemon,
+    session_id: &str,
+    session: &Value,
+    persona: &str,
+    path: &str,
+    events: &UnboundedSender<Event>,
+    jobs: &mut UnboundedReceiver<Job>,
+) -> Result<()> {
+    let mut ws = tokio::time::timeout(
+        Duration::from_secs(60),
+        connect(api, session, persona, path, false),
+    )
+    .await??;
+
+    let session_update = build_vllm_omni_session_update(persona, session);
+    ws.send(Message::Text(session_update.to_string().into()))
+        .await?;
+
+    let mut audio = start_audio_engine().await?;
+    let output_rate = session["audio"]["output_sample_rate"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(DEFAULT_VLLM_OMNI_OUTPUT_RATE);
+
+    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Live)));
+    let _ = events.unbounded_send(Event::Status("Listening".into()));
+
+    let (tool_tx, mut tool_rx) = mpsc::unbounded_channel::<CompletedToolCall>();
+    let mut pcm_16k_buf = Vec::with_capacity(VLLM_OMNI_PCM_CHUNK_BYTES * 2);
+    let mut last_level_emit = Instant::now();
+
+    loop {
+        tokio::select! {
+            job = jobs.recv() => match job {
+                Some(Job::Mute(muted)) => audio.mute.store(muted, Ordering::Relaxed),
+                Some(Job::Voice(VoiceJob::StopSpeaking(stop))) => {
+                    audio.playback_state.muted.store(stop, Ordering::Relaxed);
+                    if stop {
+                        audio.playback_state.interrupt_now();
+                    }
+                }
+                _ => break Ok(()),
+            },
+            frame = audio.frames.recv() => {
+                let frame = frame.context("Microphone disconnected")?;
+                let input_level = rms(&frame);
+                append_pcm_16k(&mut pcm_16k_buf, &frame);
+                while pcm_16k_buf.len() >= VLLM_OMNI_PCM_CHUNK_BYTES {
+                    let chunk: Vec<u8> = pcm_16k_buf.drain(..VLLM_OMNI_PCM_CHUNK_BYTES).collect();
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&chunk);
+                    let msg = json!({
+                        "type": "input_audio_buffer.append",
+                        "audio": encoded,
+                    });
+                    ws.send(Message::Text(msg.to_string().into())).await?;
+                }
+                if last_level_emit.elapsed() >= Duration::from_millis(60) {
+                    last_level_emit = Instant::now();
+                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Levels {
+                        input: input_level,
+                        output: audio.playback_state.level(),
+                        playback_muted: audio.playback_state.muted.load(Ordering::Relaxed),
+                    }));
+                }
+            }
+            Some(done) = tool_rx.recv() => {
+                let _ = events.unbounded_send(Event::Voice(VoiceEvent::ToolResult {
+                    call_id: done.call_id.clone(),
+                    name: done.name.clone(),
+                    output: done.output.clone(),
+                    ok: done.ok,
+                }));
+                let item_event = json!({
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": done.call_id,
+                        "output": done.output,
+                    }
+                });
+                ws.send(Message::Text(item_event.to_string().into())).await?;
+                // Fish Realtime1-Mini uses client_response_create continuation after tool output.
+                let cont_event = json!({ "type": "response.create" });
+                ws.send(Message::Text(cont_event.to_string().into())).await?;
+            }
+            msg = ws.next() => match msg.context("Voice disconnected")?? {
+                Message::Text(raw) => {
+                    let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
+                        continue;
+                    };
+                    match payload["type"].as_str() {
+                        Some("response.audio.delta" | "response.output_audio.delta") => {
+                            if !audio.playback_state.muted.load(Ordering::Relaxed)
+                                && let Some(delta) = payload["delta"].as_str()
+                                && let Ok(samples) = decode_pcm16_to_rate(delta, output_rate, RATE)
+                                && !samples.is_empty()
+                            {
+                                let _ = audio.speaker.try_send(samples);
+                            }
+                        }
+                        Some(
+                            "response.audio_transcript.delta"
+                            | "response.output_audio_transcript.delta"
+                            | "response.text.delta"
+                            | "response.output_text.delta",
+                        ) => {
+                            if let Some(delta) = payload["delta"].as_str()
+                                && !delta.is_empty()
+                            {
+                                let _ = events.unbounded_send(Event::VoiceText(delta.to_owned()));
+                            }
+                        }
+                        Some("conversation.item.input_audio_transcription.completed") => {
+                            if let Some(transcript) = payload["transcript"].as_str() {
+                                let _ = events.unbounded_send(Event::Voice(
+                                    VoiceEvent::UserTranscript(transcript.to_owned()),
+                                ));
+                            }
+                        }
+                        Some("response.function_call_arguments.done") => {
+                            if let Some(call) = parse_function_call_done(&payload) {
+                                let _ = events.unbounded_send(Event::Voice(VoiceEvent::ToolCall {
+                                    call_id: call.call_id.clone(),
+                                    name: call.name.clone(),
+                                    arguments: call.arguments_raw.clone(),
+                                }));
+                                let bg = api.background_client();
+                                let tool_path = format!(
+                                    "/api/v1/voice/sessions/{session_id}/tools/execute"
+                                );
+                                let tx = tool_tx.clone();
+                                tokio::spawn(async move {
+                                    let resp = checked(
+                                        bg.request(Method::POST, &tool_path)
+                                            .timeout(Duration::from_secs(45))
+                                            .json(&json!({
+                                                "call_id": call.call_id,
+                                                "name": call.name,
+                                                "arguments": call.arguments_value,
+                                            })),
+                                    )
+                                    .await;
+                                    let completed = match resp {
+                                        Ok(res) => match res.json::<Value>().await {
+                                            Ok(body) => CompletedToolCall {
+                                                call_id: call.call_id,
+                                                name: call.name,
+                                                output: text(&body["output"]),
+                                                ok: body["ok"] == true,
+                                            },
+                                            Err(err) => CompletedToolCall {
+                                                call_id: call.call_id,
+                                                name: call.name,
+                                                output: format!("Failed to parse tool response: {err}"),
+                                                ok: false,
+                                            },
+                                        },
+                                        Err(err) => CompletedToolCall {
+                                            call_id: call.call_id,
+                                            name: call.name,
+                                            output: format!("Tool execution failed: {err:#}"),
+                                            ok: false,
+                                        },
+                                    };
+                                    let _ = tx.send(completed);
+                                });
+                            }
+                        }
+                        Some("error") => {
+                            let message = payload["error"]["message"]
+                                .as_str()
+                                .or_else(|| payload["message"].as_str())
+                                .unwrap_or("Realtime voice server error");
+                            let _ = events.unbounded_send(Event::Voice(VoiceEvent::Notice(
+                                message.to_owned(),
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                Message::Close(_) => break Ok(()),
+                _ => {}
+            }
+        }
     }
 }
 
-#[cfg(test)]
-#[test]
-fn decision_submission_waits_for_its_matching_acknowledgement() {
-    let mut submission = ApprovalSubmission::default();
-    assert!(submission.begin("first"));
-    assert!(!submission.begin("first"));
-    assert!(!submission.begin("second"));
-    assert!(!submission.finish("second"));
-    assert!(!submission.begin("first"));
-    assert!(submission.finish("first"));
-    assert!(submission.begin("first"));
-}
-
-impl ActiveTask {
-    fn cancel(mut self, api: &Daemon) {
-        if let Some(tx) = self.cancel_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(chat_id) = self.chat_conversation.take() {
-            let bg = api.background_client();
-            tokio::spawn(async move {
-                let _ = checked(bg.request(
-                    Method::POST,
-                    &format!("/api/v1/conversations/{chat_id}/turn/cancel"),
-                ))
-                .await;
-            });
-        }
-        if let Some((session, run)) = self.agent_run.take() {
-            let bg = api.background_client();
-            tokio::spawn(async move {
-                let _ = checked(bg.request(
-                    Method::POST,
-                    &format!("/api/v1/agent/sessions/{session}/runs/{run}/cancel"),
-                ))
-                .await;
-            });
-        }
-        self.abort.abort();
-    }
-}
-
-async fn talk(
+async fn talk_moshi(
     api: &Daemon,
     session: &Value,
     prompt: &str,
     path: &str,
-    config: &mut LiveSessionConfig,
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
 ) -> Result<()> {
-    let mut ws = tokio::time::timeout(Duration::from_secs(60), connect(api, session, prompt, path))
-        .await??;
+    let mut ws = tokio::time::timeout(
+        Duration::from_secs(60),
+        connect(api, session, prompt, path, true),
+    )
+    .await??;
     let hello = tokio::time::timeout(Duration::from_secs(60), ws.next())
         .await?
         .context("Voice disconnected")??;
@@ -456,472 +684,45 @@ async fn talk(
     let mut incoming = Incoming::new()?;
     ws.send(outgoing.take()).await?;
 
-    let mute = Arc::new(AtomicBool::new(false));
-    let playback_state = PlaybackState::new();
-    let (mic, mut frames) = mpsc::channel(5);
-    let (speaker, rx) = mpsc::channel(24);
-    let (shutdown, stop) = std::sync::mpsc::channel::<()>();
-    let (ready, started) = tokio::sync::oneshot::channel();
-    let muted_clone = mute.clone();
-    let pb_clone = playback_state.clone();
-    std::thread::Builder::new()
-        .name("Brazier audio".into())
-        .spawn(move || match devices(mic, rx, muted_clone, pb_clone) {
-            Ok(_streams) => {
-                let _ = ready.send(Ok(()));
-                let _ = stop.recv();
-            }
-            Err(e) => {
-                let _ = ready.send(Err(e));
-            }
-        })?;
-    let _shutdown = shutdown;
-    started.await??;
-
+    let mut audio = start_audio_engine().await?;
     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Live)));
     let _ = events.unbounded_send(Event::Status("Listening".into()));
 
-    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
-    let mut vad = VoiceActivityDetector::new();
-    let mut utterance_pcm: Option<Vec<u8>> = None;
-    let mut utterance_approval_id: Option<String> = None;
-    let mut pending_approval: Option<Value> = None;
-    let mut submission = ApprovalSubmission::default();
-    let submit_approval = |submission: &mut ApprovalSubmission,
-                           approval: &Value,
-                           (session_id, run_id): (String, String),
-                           id: String,
-                           approve: bool,
-                           spoken: bool| {
-        if !submission.begin(&id) {
-            return false;
-        }
-        let bg = api.background_client();
-        let location = approval["execution_location"].clone();
-        let tx = internal_tx.clone();
-        let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalSubmitting(id.clone())));
-        tokio::spawn(async move {
-            let result =
-                decide_agent_approval(&bg, &session_id, &run_id, &id, location, approve).await;
-            let _ = tx.send(InternalEvent::ApprovalSubmitted {
-                id,
-                approve,
-                spoken,
-                result,
-            });
-        });
-        true
-    };
-    let mut model_text = String::new();
-    let mut asr_in_flight: Option<tokio::task::AbortHandle> = None;
-    let mut active_task: Option<ActiveTask> = None;
     let mut last_level_emit = Instant::now();
-    let mut last_output_active = Instant::now() - Duration::from_secs(10);
 
-    let finish_utterance =
-        |valid: bool,
-         utterance_pcm: &mut Option<Vec<u8>>,
-         utterance_approval_id: &mut Option<String>,
-         asr_in_flight: &mut Option<tokio::task::AbortHandle>,
-         config: &LiveSessionConfig,
-         api: &Daemon,
-         events: &UnboundedSender<Event>,
-         internal_tx: &mpsc::UnboundedSender<InternalEvent>| {
-            let Some(mut captured) = utterance_pcm.take() else {
-                return;
-            };
-            let heard_approval_id = utterance_approval_id.take();
-            if !valid || captured.len() <= LEADING_SILENCE_BYTES {
-                let _ = events
-                    .unbounded_send(Event::Voice(VoiceEvent::Hearing(HearingState::Listening)));
-                return;
-            }
-            if asr_in_flight.is_some() {
-                return;
-            }
-            captured.extend(std::iter::repeat_n(0u8, TRAILING_SILENCE_BYTES));
-            let wav = wav_from_pcm_16k(&captured);
-            let audio_ms = ((captured.len() / 2) * 1000 / 16_000) as u64;
-            let bg = api.background_client();
-            let pref = config.asr_preference;
-            let avail = config.asr_available;
-            let ev = events.clone();
-            let tx = internal_tx.clone();
-            let _ = events.unbounded_send(Event::Voice(VoiceEvent::Hearing(
-                HearingState::Transcribing,
-            )));
-            let handle = tokio::spawn(async move {
-                let result = transcribe_wav(&bg, wav, audio_ms, pref, avail, Some(&ev)).await;
-                let _ = tx.send(InternalEvent::Transcribed {
-                    result,
-                    heard_approval_id,
-                });
-            });
-            *asr_in_flight = Some(handle.abort_handle());
-        };
-
-    let result = loop {
+    loop {
         tokio::select! {
-            biased;
-            cmd = jobs.recv() => match cmd {
-                Some(Job::Mute(m)) => {
-                    mute.store(m, Ordering::Relaxed);
-                    if m {
-                        if let VadEvent::End { valid } = vad.finish() {
-                            finish_utterance(
-                                valid,
-                                &mut utterance_pcm,
-                                &mut utterance_approval_id,
-                                &mut asr_in_flight,
-                                config,
-                                api,
-                                events,
-                                &internal_tx,
-                            );
-                        }
-                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::Levels {
-                            input: 0.0,
-                            output: playback_state.level(),
-                            noise_floor: vad.noise_floor(),
-                            speaking: false,
-                            playback_muted: playback_state.muted.load(Ordering::Relaxed),
-                        }));
-                    }
-                }
+            job = jobs.recv() => match job {
+                Some(Job::Mute(muted)) => audio.mute.store(muted, Ordering::Relaxed),
                 Some(Job::Voice(VoiceJob::StopSpeaking(stop))) => {
-                    playback_state.muted.store(stop, Ordering::Relaxed);
+                    audio.playback_state.muted.store(stop, Ordering::Relaxed);
                     if stop {
-                        playback_state.interrupt_now();
-                    }
-                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Levels {
-                        input: 0.0,
-                        output: playback_state.level(),
-                        noise_floor: vad.noise_floor(),
-                        speaking: vad.is_speaking(),
-                        playback_muted: stop,
-                    }));
-                }
-                Some(Job::Voice(VoiceJob::CancelTask)) => {
-                    if let Some(task) = active_task.take() {
-                        task.cancel(api);
-                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::ChatWorking(false)));
-                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::AgentWorking(false)));
-                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalCancelled));
-                        pending_approval = None;
-                        submission = ApprovalSubmission::default();
-                    }
-                }
-                Some(Job::Voice(VoiceJob::DecideApproval { id, approve })) => {
-                    if let Some(approval) = pending_approval.as_ref()
-                        && approval["id"].as_str() == Some(id.as_str())
-                        && let Some(run) = active_task
-                            .as_ref()
-                            .and_then(|t| t.agent_run.clone())
-                    {
-                        submit_approval(&mut submission, approval, run, id, approve, false);
+                        audio.playback_state.interrupt_now();
                     }
                 }
                 _ => break Ok(()),
             },
-            internal = internal_rx.recv() => match internal {
-                Some(InternalEvent::Transcribed { result, heard_approval_id }) => {
-                    asr_in_flight = None;
-                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Hearing(HearingState::Listening)));
-                    match result {
-                        Ok((raw, metric)) => {
-                            let _ = events.unbounded_send(Event::Voice(VoiceEvent::AsrMetric {
-                                engine: metric.engine,
-                                duration_ms: metric.duration_ms,
-                                audio_ms: metric.audio_ms,
-                                wait_ms: metric.wait_ms,
-                            }));
-                            let transcript = raw.trim().to_owned();
-                            if transcript.is_empty() {
-                                let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptFinal {
-                                    text: String::new(),
-                                    route_status: "No speech recognized".into(),
-                                }));
-                                continue;
-                            }
-                            if routing::is_echo(&transcript, &model_text) {
-                                let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptFinal {
-                                    text: transcript,
-                                    route_status: "Playback echo ignored".into(),
-                                }));
-                                continue;
-                            }
-                            if config.target == VoiceTarget::Agent
-                                && (heard_approval_id.is_some() || pending_approval.is_some())
-                            {
-                                if let Some(expected) = heard_approval_id.as_deref()
-                                    && let Some(approval) = pending_approval.as_ref()
-                                    && approval["id"].as_str() == Some(expected)
-                                    && let Some(decision) = routing::approval_decision(&transcript)
-                                    && let Some(run) = active_task.as_ref().and_then(|t| t.agent_run.clone())
-                                {
-                                    let submitted = submit_approval(&mut submission, approval, run, expected.to_owned(), decision, true);
-                                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptFinal {
-                                        text: transcript,
-                                        route_status: if submitted { "Submitting approval decision…" } else { "A decision is already being submitted" }.into(),
-                                    }));
-                                } else {
-                                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptFinal {
-                                        text: transcript,
-                                        route_status: "Approval still pending — say yes or no".into(),
-                                    }));
-                                }
-                                continue;
-                            }
-                            if !config.routing.should_route(&transcript, active_task.is_some()) {
-                                let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptFinal {
-                                    text: transcript,
-                                    route_status: "Kept with PersonaPlex".into(),
-                                }));
-                                continue;
-                            }
-                            match config.target {
-                                VoiceTarget::Neither => {}
-                                VoiceTarget::Chat => {
-                                    if active_task.is_some() {
-                                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptFinal {
-                                            text: transcript,
-                                            route_status: "Chat is already responding".into(),
-                                        }));
-                                    } else if config.chat_model.is_empty() {
-                                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptFinal {
-                                            text: transcript,
-                                            route_status: "Choose a chat model first".into(),
-                                        }));
-                                    } else {
-                                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptFinal {
-                                            text: transcript.clone(),
-                                            route_status: "Sent to Chat".into(),
-                                        }));
-                                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::ChatWorking(true)));
-                                        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-                                        let bg = api.background_client();
-                                        let chat_id = config.conversation_id.clone();
-                                        let model = config.chat_model.clone();
-                                        let history = config.recent_messages.clone();
-                                        let options = config.chat_options.clone();
-                                        let ev = events.clone();
-                                        let tx = internal_tx.clone();
-                                        let handle = tokio::spawn(async move {
-                                            let res = run_spoken_chat_turn(
-                                                &bg, &ev, chat_id, model, transcript, history, options, cancel_rx,
-                                            )
-                                            .await;
-                                            let (cid, msgs, outcome) = match res {
-                                                Ok((cid, msgs)) => (cid, msgs, Ok(())),
-                                                Err(err) => (String::new(), Vec::new(), Err(err)),
-                                            };
-                                            let _ = tx.send(InternalEvent::ChatFinished {
-                                                conversation_id: cid,
-                                                messages: msgs,
-                                                result: outcome,
-                                            });
-                                        });
-                                        let cancel_chat = (!config.conversation_id.is_empty()
-                                            && !config.chat_options.private)
-                                            .then(|| config.conversation_id.clone());
-                                        active_task = Some(ActiveTask {
-                                            cancel_tx: Some(cancel_tx),
-                                            abort: handle.abort_handle(),
-                                            chat_conversation: cancel_chat,
-                                            agent_run: None,
-                                        });
-                                    }
-                                }
-                                VoiceTarget::Agent => {
-                                    if active_task.is_some() {
-                                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptFinal {
-                                            text: transcript,
-                                            route_status: "Agent is already working".into(),
-                                        }));
-                                    } else if let Some(session_id) = config.agent_session_id.clone() {
-                                        let run_id = uuid::Uuid::new_v4().to_string();
-                                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptFinal {
-                                            text: transcript.clone(),
-                                            route_status: "Sent to Agent".into(),
-                                        }));
-                                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::AgentWorking(true)));
-                                        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-                                        let bg = api.background_client();
-                                        let ev = events.clone();
-                                        let tx = internal_tx.clone();
-                                        let sid = session_id.clone();
-                                        let rid = run_id.clone();
-                                        let handle = tokio::spawn(async move {
-                                            let res = run_spoken_agent_turn(
-                                                &bg, &ev, &sid, &rid, &transcript, cancel_rx,
-                                                |approval| {
-                                                    let _ = tx.send(InternalEvent::AgentApproval(approval));
-                                                },
-                                            )
-                                            .await;
-                                            let _ = tx.send(InternalEvent::AgentFinished(res));
-                                        });
-                                        active_task = Some(ActiveTask {
-                                            cancel_tx: Some(cancel_tx),
-                                            abort: handle.abort_handle(),
-                                            chat_conversation: None,
-                                            agent_run: Some((session_id, run_id)),
-                                        });
-                                    } else {
-                                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptFinal {
-                                            text: transcript,
-                                            route_status: "Bind an agent workspace before routing to Agent".into(),
-                                        }));
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            let _ = events.unbounded_send(Event::Voice(VoiceEvent::Notice(format!(
-                                "Transcription failed: {err:#}"
-                            ))));
-                        }
-                    }
-                }
-                Some(InternalEvent::ChatFinished { conversation_id, messages, result }) => {
-                    active_task = None;
-                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::ChatWorking(false)));
-                    if !conversation_id.is_empty() {
-                        config.conversation_id = conversation_id;
-                    }
-                    if !messages.is_empty() {
-                        config.recent_messages = messages;
-                    }
-                    if let Err(err) = result {
-                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::Notice(format!("{err:#}"))));
-                    }
-                }
-                Some(InternalEvent::AgentApproval(approval)) => {
-                    match &approval {
-                        Some(approval) => {
-                            let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalRequired(approval.clone())));
-                        }
-                        None => {
-                            let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalResolved));
-                        }
-                    }
-                    pending_approval = approval;
-                }
-                Some(InternalEvent::ApprovalSubmitted { id, approve, spoken, result }) => {
-                    if submission.finish(&id) {
-                        if result.is_ok() && pending_approval.as_ref().is_some_and(|a| a["id"] == id) {
-                            pending_approval = None;
-                        }
-                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalSubmitted {
-                            id, approve, spoken, error: result.err().map(|error| format!("{error:#}")),
-                        }));
-                    }
-                }
-                Some(InternalEvent::AgentFinished(result)) => {
-                    active_task = None;
-                    pending_approval = None;
-                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::AgentWorking(false)));
-                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalResolved));
-                    if let Err(err) = result {
-                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::Notice(format!("{err:#}"))));
-                    }
-                }
-                None => {}
-            },
-            input = frames.recv() => {
-                let frame = input.context("Microphone disconnected")?;
-                let is_muted = mute.load(Ordering::Relaxed);
-                let msg = outgoing.encode(if is_muted { &[0.; FRAME] } else { &frame })?;
-                ws.send(msg).await?;
-
-                let out_level = playback_state.level();
-                if out_level > 0.01 {
-                    last_output_active = Instant::now();
-                }
-                let input_level = if is_muted { 0.0 } else { rms(&frame) };
-
-                if !is_muted && config.routes_to_background() {
-                    let playback_active = out_level > 0.01 || last_output_active.elapsed() < Duration::from_millis(180);
-                    for ev in vad.push(frame, playback_active) {
-                        match ev {
-                            VadEvent::Start(preroll) => {
-                                playback_state.interrupt_now();
-                                if config.interrupt_cancels_agent
-                                    && pending_approval.is_none()
-                                    && let Some(task) = active_task.take()
-                                {
-                                    task.cancel(api);
-                                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::ChatWorking(false)));
-                                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::AgentWorking(false)));
-                                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::ApprovalCancelled));
-                                    pending_approval = None;
-                                    submission = ApprovalSubmission::default();
-                                }
-                                if asr_in_flight.is_none() {
-                                    let mut buf = vec![0u8; LEADING_SILENCE_BYTES];
-                                    for pre in &preroll {
-                                        append_pcm_16k(&mut buf, pre);
-                                    }
-                                    utterance_pcm = Some(buf);
-                                    utterance_approval_id = pending_approval
-                                        .as_ref()
-                                        .and_then(|a| a["id"].as_str())
-                                        .map(str::to_owned);
-                                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Hearing(
-                                        HearingState::Speaking,
-                                    )));
-                                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptPartial(
-                                        String::new(),
-                                    )));
-                                }
-                            }
-                            VadEvent::Frame(f) => {
-                                if let Some(buf) = utterance_pcm.as_mut() {
-                                    append_pcm_16k(buf, f.as_slice());
-                                }
-                            }
-                            VadEvent::End { valid } => {
-                                finish_utterance(
-                                    valid,
-                                    &mut utterance_pcm,
-                                    &mut utterance_approval_id,
-                                    &mut asr_in_flight,
-                                    config,
-                                    api,
-                                    events,
-                                    &internal_tx,
-                                );
-                            }
-                        }
-                    }
-                }
-
+            frame = audio.frames.recv() => {
+                let frame = frame.context("Microphone disconnected")?;
+                let input_level = rms(&frame);
+                ws.send(outgoing.encode(&frame)?).await?;
                 if last_level_emit.elapsed() >= Duration::from_millis(60) {
                     last_level_emit = Instant::now();
                     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Levels {
                         input: input_level,
-                        output: out_level,
-                        noise_floor: vad.noise_floor(),
-                        speaking: vad.is_speaking(),
-                        playback_muted: playback_state.muted.load(Ordering::Relaxed),
+                        output: audio.playback_state.level(),
+                        playback_muted: audio.playback_state.muted.load(Ordering::Relaxed),
                     }));
                 }
             }
             msg = ws.next() => match msg.context("Voice disconnected")?? {
                 Message::Binary(b) => match b.first() {
                     Some(1) => {
-                        let play = !playback_state.muted.load(Ordering::Relaxed)
-                            && !vad.is_speaking()
-                            && active_task.is_none();
-                        incoming.push(&b[1..], play.then_some(&speaker))?;
+                        let play = !audio.playback_state.muted.load(Ordering::Relaxed);
+                        incoming.push(&b[1..], play.then_some(&audio.speaker))?;
                     }
                     Some(2) => {
                         let chunk = String::from_utf8_lossy(&b[1..]).into_owned();
-                        model_text.push_str(&chunk);
-                        if model_text.len() > 2_000 {
-                            let cut = model_text.ceil_char_boundary(model_text.len() - 1_500);
-                            model_text.drain(..cut);
-                        }
                         events.unbounded_send(Event::VoiceText(chunk))?;
                     }
                     _ => {}
@@ -930,36 +731,22 @@ async fn talk(
                 _ => {}
             }
         }
-    };
-
-    if let Some(handle) = asr_in_flight.take() {
-        handle.abort();
     }
-    if let Some(task) = active_task.take() {
-        task.cancel(api);
-    }
-    result
 }
 
 pub async fn run(
     api: &Daemon,
-    mut config: LiveSessionConfig,
+    config: LiveSessionConfig,
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
 ) -> Result<()> {
     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Starting)));
-    let prompt = routing::build_prompt(
-        &config.persona,
-        config.conversation_summary.as_deref(),
-        &config.recent_messages,
-        config.routes_to_background(),
-    );
     let mut body = json!({});
     if !config.voice_model.is_empty() {
         body["model_id"] = json!(config.voice_model);
     }
-    if !prompt.is_empty() {
-        body["persona_text"] = json!(prompt);
+    if !config.persona.is_empty() {
+        body["persona_text"] = json!(config.persona);
     }
     if !config.speaker.is_empty() {
         body["voice_prompt_path"] = json!(config.speaker);
@@ -974,16 +761,30 @@ pub async fn run(
     let path = format!("{base_path}/{id}");
     let stream_path = format!("{path}/stream");
 
-    let result = talk(
-        api,
-        &session,
-        &prompt,
-        &stream_path,
-        &mut config,
-        events,
-        jobs,
-    )
-    .await;
+    let engine = text(&session["engine"]);
+    let wire_protocol = text(&session["wire_protocol"]);
+    let native_tools = session["native_tools"] == true;
+    let _ = events.unbounded_send(Event::Voice(VoiceEvent::SessionInfo {
+        engine,
+        wire_protocol: wire_protocol.clone(),
+        native_tools,
+    }));
+
+    let result = if wire_protocol == "openai-realtime-duplex" {
+        talk_vllm_omni(
+            api,
+            &id,
+            &session,
+            &config.persona,
+            &stream_path,
+            events,
+            jobs,
+        )
+        .await
+    } else {
+        talk_moshi(api, &session, &config.persona, &stream_path, events, jobs).await
+    };
+
     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Ending)));
     let cleanup = checked(
         api.request(Method::DELETE, &path)
@@ -1116,5 +917,44 @@ mod tests {
         decoder.push(&b2[1..], Some(&tx))?;
         assert_eq!(rx.try_recv()?.len(), FRAME);
         Ok(())
+    }
+
+    #[test]
+    fn decode_pcm16_resamples_44100_to_24000() -> Result<()> {
+        let samples: Vec<i16> = (0..441).map(|_| 16384).collect();
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let resampled = decode_pcm16_to_rate(&encoded, 44_100, 24_000)?;
+        assert_eq!(resampled.len(), 240);
+        assert!((resampled[0] - 0.5).abs() < 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn build_vllm_omni_session_update_includes_tools_and_instructions() {
+        let session = json!({
+            "tools": [
+                {"type": "function", "name": "calculator", "parameters": {"type": "object"}}
+            ]
+        });
+        let update = build_vllm_omni_session_update("Be concise.", &session);
+        assert_eq!(update["type"], "session.update");
+        assert_eq!(update["session"]["instructions"], "Be concise.");
+        assert_eq!(update["session"]["tool_choice"], "auto");
+        assert_eq!(update["session"]["tools"][0]["name"], "calculator");
+    }
+
+    #[test]
+    fn parse_function_call_done_extracts_call_id_and_json_arguments() {
+        let payload = json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "call_123",
+            "name": "current_time",
+            "arguments": "{\"timezone\":\"UTC\"}"
+        });
+        let parsed = parse_function_call_done(&payload).expect("parsed function call");
+        assert_eq!(parsed.call_id, "call_123");
+        assert_eq!(parsed.name, "current_time");
+        assert_eq!(parsed.arguments_value["timezone"], "UTC");
     }
 }

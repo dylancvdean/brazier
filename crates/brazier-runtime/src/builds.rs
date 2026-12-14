@@ -432,7 +432,7 @@ fn rocm_torch_backend_for_version(version: &str) -> String {
 }
 
 fn build_environment(engine: &str, target: RuntimeTarget) -> Vec<(String, String)> {
-    if engine != crate::vllm::ENGINE {
+    if engine != crate::vllm::ENGINE && engine != crate::voice::ENGINE_VLLM_OMNI {
         return Vec::new();
     }
     match target {
@@ -460,7 +460,7 @@ fn validate_engine_target(
     target: RuntimeTarget,
     platform: &str,
 ) -> anyhow::Result<()> {
-    if engine != crate::vllm::ENGINE {
+    if engine != crate::vllm::ENGINE && engine != crate::voice::ENGINE_VLLM_OMNI {
         return Ok(());
     }
     anyhow::ensure!(

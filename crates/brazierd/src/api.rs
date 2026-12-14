@@ -594,6 +594,14 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
             "/api/v1/voice/sessions/{id}/stream",
             get(stream_voice_session),
         )
+        .route(
+            "/api/v1/voice/sessions/{id}/tools/execute",
+            post(execute_voice_tool),
+        )
+        .route(
+            "/api/v1/voice/license-consent",
+            post(accept_voice_license_consent),
+        )
         .route("/api/v1/agent/capabilities", get(agent_capabilities))
         .route("/api/v1/agent/tools", get(agent_tool_catalog))
         .route(
@@ -926,7 +934,10 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
     if matches!(path, "/api/v1/daemon/info" | "/api/v1/models/prepare") {
         return Some(AuthRequirement::Authenticated);
     }
-    if path == "/api/v1/automations/access" || path.starts_with("/api/v1/automations/access/") {
+    if path == "/api/v1/automations/access"
+        || path.starts_with("/api/v1/automations/access/")
+        || path == "/api/v1/voice/license-consent"
+    {
         return Some(AuthRequirement::Scoped(Management));
     }
     if path.starts_with("/v1/")
@@ -983,11 +994,15 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
     None
 }
 
+async fn voice_enabled(state: &AppState) -> bool {
+    cfg!(feature = "voice") || state.runtime.settings().await.voice_enabled
+}
+
 async fn require_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
-    if !cfg!(feature = "voice") && request.uri().path().starts_with("/api/v1/voice/") {
+    if !voice_enabled(&state).await && request.uri().path().starts_with("/api/v1/voice/sessions") {
         return (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": { "message": "Voice is disabled in this build." } })),
+            Json(json!({ "error": { "message": "Voice is disabled. Enable it in Settings → Advanced." } })),
         )
             .into_response();
     }
@@ -1949,11 +1964,20 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             .default_video_gen_model
             .as_deref()
             .is_some_and(|id| sdcpp::path_for_model_id(&state.data_dir, id).is_ok());
-    let voice_python = voice::resolve_python(&state.data_dir, settings.voice_python.as_deref());
+    let voice_is_enabled = cfg!(feature = "voice") || settings.voice_enabled;
+    let voice_python = voice::resolve_python_for_model(
+        &state.data_dir,
+        settings.voice_python.as_deref(),
+        settings.default_voice_model.as_deref(),
+    );
+    let voice_backend = voice_python.as_deref().and_then(voice::detect_backend);
     let voice_model =
         voice::resolve_model_path(&state.data_dir, settings.default_voice_model.as_deref());
-    let realtime_voice_available = cfg!(feature = "voice")
+    let realtime_voice_available = voice_is_enabled
         && voice::realtime_voice_available(voice_python.as_deref(), voice_model.as_deref());
+    let voice_engine = voice_backend
+        .map(voice::VoiceBackend::engine_name)
+        .unwrap_or(voice::ENGINE_VLLM_OMNI);
     Ok(Json(json!({
         "schema_version": 1,
         "models": models,
@@ -1965,8 +1989,9 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             "whisper_cpp_engine": true,
             "streaming_asr_engine": true,
             "stable_diffusion_cpp_engine": true,
-            "personaplex_engine": cfg!(feature = "voice"),
-            "voice_enabled": cfg!(feature = "voice"),
+            "personaplex_engine": voice_is_enabled,
+            "vllm_omni_engine": voice_is_enabled,
+            "voice_enabled": voice_is_enabled,
             "openai_chat_completions": true,
             "openai_responses": true,
             "openai_audio_transcriptions": true,
@@ -1999,9 +2024,10 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                 "realtime_voice": {
                     "id": "realtime_voice",
                     "available": realtime_voice_available,
-                    "planned": cfg!(feature = "voice") && !realtime_voice_available,
-                    "engine": "personaplex",
-                    "summary": "Full-duplex speech-to-speech via Moshi protocol (PersonaPlex). Dedicated Voice mode; not file-attach chat."
+                    "planned": voice_is_enabled && !realtime_voice_available,
+                    "engine": voice_engine,
+                    "native_tools": voice_backend.is_some_and(voice::VoiceBackend::supports_native_tools),
+                    "summary": "Full-duplex speech-to-speech via vLLM-Omni (Fish Realtime1-Mini, native tool calling) or PersonaPlex. Dedicated Voice mode; not file-attach chat."
                 }
             },
             "generation_interfaces": {
@@ -3204,7 +3230,7 @@ fn apply_active_flags(
             "whisper.cpp" | "whisperkit" => &active.whisper,
             "streaming-asr" => &active.streaming_asr,
             "stable-diffusion.cpp" => &active.sdcpp,
-            "personaplex" | "personaplex-mlx" => &active.voice,
+            "personaplex" | "personaplex-mlx" | "vllm-omni" => &active.voice,
             _ => &active.llama,
         };
         entry.active = selected.as_ref().is_some_and(|active_path| {
@@ -3648,7 +3674,7 @@ async fn workspace_preference(State(state): State<AppState>) -> ApiResult<Json<V
         })
         .unwrap_or_default()
         .normalize();
-    modes.voice &= cfg!(feature = "voice");
+    modes.voice &= voice_enabled(&state).await;
     Ok(Json(json!({ "modes": modes.normalize() })))
 }
 
@@ -3662,7 +3688,7 @@ async fn update_workspace_preference(
     Json(preference): Json<UpdateWorkspacePreference>,
 ) -> ApiResult<Json<Value>> {
     let mut modes = preference.modes;
-    modes.voice &= cfg!(feature = "voice");
+    modes.voice &= voice_enabled(&state).await;
     let modes = modes.normalize();
     state
         .db
@@ -5215,11 +5241,23 @@ async fn model_recommendations(State(state): State<AppState>) -> ApiResult<Json<
     let catalog = recommendations::catalog(&state.data_dir);
     let recorded = recommendations::load_state(&state.data_dir);
     let has_token = crate::hf_auth::token_configured(&state.data_dir);
-    // PersonaPlex is the only voice family Brazier runs and it is gated, so
-    // without a token voice is shut out entirely rather than offering a
-    // recogniser that has nothing to transcribe for.
-    let voice = if cfg!(feature = "voice") && has_token {
-        catalog.voice.clone()
+    let voice = if voice_enabled(&state).await {
+        match catalog.voice_for(&hardware, has_token) {
+            Some(rec) => {
+                let mut val = serde_json::to_value(&rec).unwrap_or(Value::Null);
+                if let Some(lic) = rec.license.as_ref()
+                    && let Some(obj) = val.get_mut("license").and_then(Value::as_object_mut)
+                {
+                    let accepted =
+                        crate::license_store::has_consent(&state.db, &lic.id, &lic.version)
+                            .await
+                            .unwrap_or(false);
+                    obj.insert("accepted".into(), Value::Bool(accepted));
+                }
+                Some(val)
+            }
+            None => None,
+        }
     } else {
         None
     };
@@ -7424,25 +7462,50 @@ async fn require_voice_session_owner(
     }
 }
 
+fn realtime_voice_tool_definitions(data_dir: &std::path::Path) -> Vec<Value> {
+    let defs = brazier_runtime::tools::definitions_for(data_dir);
+    defs.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let function = item.get("function")?;
+                    Some(json!({
+                        "type": "function",
+                        "name": function.get("name")?.clone(),
+                        "description": function.get("description").cloned().unwrap_or_else(|| json!("")),
+                        "parameters": function.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 async fn create_voice_session(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Json(request): Json<CreateVoiceSessionRequest>,
 ) -> ApiResult<Json<Value>> {
     let settings = state.runtime.settings().await;
-    let python = voice::resolve_python(&state.data_dir, settings.voice_python.as_deref())
-        .ok_or_else(|| {
-            ApiError::bad_request(
-                "PersonaPlex runtime is not installed. Build it from Manage → Runtimes.",
-            )
-        })?;
-    let model_path = voice::resolve_model_path(
+    let selected_model_id = request
+        .model_id
+        .as_deref()
+        .or(settings.default_voice_model.as_deref());
+    let python = voice::resolve_python_for_model(
         &state.data_dir,
-        request
-            .model_id
-            .as_deref()
-            .or(settings.default_voice_model.as_deref()),
-    );
+        settings.voice_python.as_deref(),
+        selected_model_id,
+    )
+    .ok_or_else(|| {
+        ApiError::bad_request(
+            "No voice runtime is installed. Build vLLM-Omni or PersonaPlex from Manage → Runtimes.",
+        )
+    })?;
+    let model_path = voice::resolve_model_path(&state.data_dir, selected_model_id);
+    let model_ref = selected_model_id
+        .and_then(|id| voice::repo_id_for_vllm_omni_model_id(id).ok())
+        .map(str::to_owned);
     let persona = request
         .persona_text
         .or(settings.default_voice_persona.clone())
@@ -7451,15 +7514,11 @@ async fn create_voice_session(
     let hf_token = crate::hf_auth::load_token(&state.data_dir);
     // The voice model's own configuration fills in whatever the session did not
     // name — its persona, its voice, and how heavily it is quantised.
-    let voice_profile = request
-        .model_id
-        .as_deref()
-        .or(settings.default_voice_model.as_deref())
-        .and_then(|model_id| {
-            model_settings::load(&state.data_dir)
-                .voice(model_id)
-                .cloned()
-        });
+    let voice_profile = selected_model_id.and_then(|model_id| {
+        model_settings::load(&state.data_dir)
+            .voice(model_id)
+            .cloned()
+    });
     let voice_state = state.runtime.voice_state().await;
     if !voice_owner_is_active(&state.db, auth.decision_actor_id()).await {
         return Err(voice_owner_revoked());
@@ -7470,6 +7529,7 @@ async fn create_voice_session(
             owner_client_id: auth.decision_actor_id().to_owned(),
             python: &python,
             model_path: model_path.as_deref(),
+            model_ref,
             persona_text: persona.clone(),
             voice_prompt: voice_prompt.clone(),
             hf_token,
@@ -7481,21 +7541,147 @@ async fn create_voice_session(
         let _ = voice_state.sessions.end_session(&session.id).await;
         return Err(voice_owner_revoked());
     }
+    let backend = session.backend().await;
     let ws_url = voice_stream_path(&session.id);
     let ws_protocol =
         voice_stream_protocol(&session.stream_tickets().issue(auth.decision_actor_id()));
+    let tools = if backend.supports_native_tools() {
+        realtime_voice_tool_definitions(&state.data_dir)
+    } else {
+        Vec::new()
+    };
+    let audio = match backend {
+        voice::VoiceBackend::VllmOmni => json!({
+            "format": "pcm16",
+            "input_sample_rate": 16000,
+            "output_sample_rate": 44100,
+        }),
+        voice::VoiceBackend::Moshi | voice::VoiceBackend::Mlx => json!({
+            "format": "opus",
+            "input_sample_rate": 24000,
+            "output_sample_rate": 24000,
+        }),
+    };
     Ok(Json(json!({
         "id": session.id,
         "ws_url": ws_url,
         "ws_protocol": ws_protocol,
         "persona_text": persona,
         "voice_prompt": voice_prompt.map(|p| p.display().to_string()),
+        "wire_protocol": backend.wire_protocol(),
+        "native_tools": backend.supports_native_tools(),
+        "tools": tools,
+        "audio": audio,
         "protocol": {
             "handshake": voice::protocol::HANDSHAKE,
             "audio": voice::protocol::AUDIO,
             "text": voice::protocol::TEXT,
         },
-        "engine": "personaplex",
+        "engine": backend.engine_name(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecuteVoiceToolRequest {
+    call_id: String,
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+async fn execute_voice_tool(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<ExecuteVoiceToolRequest>,
+) -> ApiResult<Json<Value>> {
+    let voice_state = state.runtime.voice_state().await;
+    let session = voice_state
+        .sessions
+        .get_session(&id)
+        .await
+        .ok_or_else(|| ApiError::not_found("voice session not found"))?;
+    require_voice_session_owner(&state, &auth, session.owner_client_id()).await?;
+    if !session.backend().await.supports_native_tools() {
+        return Err(ApiError::bad_request(
+            "active voice session backend does not support native tool calling",
+        ));
+    }
+    let allowed = realtime_voice_tool_definitions(&state.data_dir)
+        .into_iter()
+        .any(|tool| tool["name"].as_str() == Some(request.name.as_str()));
+    if !allowed {
+        return Err(ApiError::bad_request(format!(
+            "voice tool `{}` is not enabled for this host",
+            request.name
+        )));
+    }
+    let arguments = match request.arguments {
+        Value::String(raw) => raw,
+        Value::Null => "{}".to_owned(),
+        other => other.to_string(),
+    };
+    let invocation = brazier_runtime::tools::execute_with_data_dir(
+        &state.http,
+        Some(&state.data_dir),
+        &request.call_id,
+        &request.name,
+        &arguments,
+    )
+    .await;
+    Ok(Json(json!({
+        "call_id": invocation.call_id,
+        "name": invocation.name,
+        "output": invocation.output,
+        "ok": !invocation.is_error,
+    })))
+}
+
+async fn ensure_fish_license_consent(state: &AppState, repo_id: &str) -> anyhow::Result<()> {
+    let accepted = crate::license_store::has_consent(
+        &state.db,
+        voice::FISH_LICENSE_ID,
+        voice::FISH_LICENSE_VERSION,
+    )
+    .await?;
+    anyhow::ensure!(
+        accepted,
+        "{repo_id} requires accepting the Fish Audio Community License v1.1 (Thinker/ATD) and \
+         Fish Audio Research License (S2-Pro, non-commercial/research only) before downloading."
+    );
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceLicenseConsentRequest {
+    #[serde(default)]
+    license_id: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+async fn accept_voice_license_consent(
+    State(state): State<AppState>,
+    Json(request): Json<VoiceLicenseConsentRequest>,
+) -> ApiResult<Json<Value>> {
+    let license_id = request
+        .license_id
+        .unwrap_or_else(|| voice::FISH_LICENSE_ID.to_owned());
+    let version = request
+        .version
+        .unwrap_or_else(|| voice::FISH_LICENSE_VERSION.to_owned());
+    if license_id != voice::FISH_LICENSE_ID || version != voice::FISH_LICENSE_VERSION {
+        return Err(ApiError::bad_request(
+            "unknown voice model license agreement",
+        ));
+    }
+    crate::license_store::record_consent(&state.db, &license_id, &version)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "license_id": license_id,
+        "version": version,
+        "accepted": true,
     })))
 }
 
@@ -7506,6 +7692,7 @@ async fn list_voice_session(
     let voice_state = state.runtime.voice_state().await;
     if let Some(session) = voice_state.sessions.active_session().await {
         require_voice_session_owner(&state, &auth, session.owner_client_id()).await?;
+        let backend = session.backend().await;
         let ws_url = voice_stream_path(&session.id);
         let ws_protocol =
             voice_stream_protocol(&session.stream_tickets().issue(auth.decision_actor_id()));
@@ -7515,6 +7702,9 @@ async fn list_voice_session(
                 "ws_url": ws_url,
                 "ws_protocol": ws_protocol,
                 "persona_text": session.persona_text,
+                "engine": backend.engine_name(),
+                "wire_protocol": backend.wire_protocol(),
+                "native_tools": backend.supports_native_tools(),
             }
         })))
     } else {
@@ -7538,9 +7728,10 @@ async fn stream_voice_session(
         .ok_or_else(|| ApiError::not_found("voice session not found"))?;
     let (protocol, permit) =
         authorize_voice_ticket(&state, session.stream_tickets(), &headers, &extensions).await?;
+    let backend = session.backend().await;
     let mut upstream_url =
         reqwest::Url::parse(&session.proxy_url().await).map_err(ApiError::internal)?;
-    {
+    if backend != voice::VoiceBackend::VllmOmni {
         let mut pairs = upstream_url.query_pairs_mut();
         if let Some(prompt) = query.text_prompt.as_deref() {
             pairs.append_pair("text_prompt", prompt);
@@ -8568,6 +8759,7 @@ async fn queue_snapshot_download(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let engine = request.engine.unwrap_or_else(|| match kind.as_str() {
         "personaplex" => voice::ENGINE.to_owned(),
+        "vllm-omni" => voice::ENGINE_VLLM_OMNI.to_owned(),
         "streaming-asr" => streaming_asr::ENGINE.to_owned(),
         _ => "mlx-lm".to_owned(),
     });
@@ -8576,9 +8768,14 @@ async fn queue_snapshot_download(
         engine,
         revision: request.revision,
     };
+    if snapshot.engine == voice::ENGINE_VLLM_OMNI || voice::is_fish_model_repo(&snapshot.repo_id) {
+        ensure_fish_license_consent(&state, &snapshot.repo_id)
+            .await
+            .map_err(ApiError::bad_request)?;
+    }
     let work = match kind.as_str() {
         "mlx" => crate::download_queue::QueuedWork::Mlx(snapshot),
-        "personaplex" => crate::download_queue::QueuedWork::Personaplex(snapshot),
+        "personaplex" | "vllm-omni" => crate::download_queue::QueuedWork::Personaplex(snapshot),
         "streaming-asr" => crate::download_queue::QueuedWork::StreamingAsr(snapshot),
         other => {
             return Err(ApiError::bad_request(format!(
@@ -12286,6 +12483,73 @@ mod tests {
                 crate::client_auth::ClientScope::Management
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn runtime_voice_setting_enables_voice_mode_and_routes() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let mut settings = state.runtime.settings().await;
+        settings.voice_enabled = true;
+        state.runtime.update_settings(settings).await.unwrap();
+        let app = router(state);
+
+        let (_, preference) = get_request(&app, "/api/v1/preferences/workspace").await;
+        assert_eq!(preference["modes"]["voice"], true);
+
+        let (_, caps) = get_request(&app, "/api/v1/capabilities").await;
+        assert_eq!(caps["features"]["voice_enabled"], true);
+        assert_eq!(caps["features"]["vllm_omni_engine"], true);
+
+        let (status, _) = get_request(&app, "/api/v1/voice/sessions").await;
+        assert_eq!(status, StatusCode::OK);
+
+        let tool_defs = realtime_voice_tool_definitions(dir.path());
+        assert!(
+            tool_defs
+                .iter()
+                .any(|tool| tool["type"] == "function" && tool["name"] == "get_current_time")
+        );
+    }
+
+    #[tokio::test]
+    async fn fish_voice_download_requires_license_consent() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let db = state.db.clone();
+        let app = router(state);
+
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/models/download/queue/snapshot/vllm-omni",
+            json!({ "repo_id": voice::FISH_REALTIME_THINKER_REPO }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains("Fish Audio"));
+
+        let (status, body) = json_request(
+            &app,
+            "POST",
+            "/api/v1/voice/license-consent",
+            json!({
+                "license_id": voice::FISH_LICENSE_ID,
+                "version": voice::FISH_LICENSE_VERSION,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["accepted"], true);
+        assert!(
+            crate::license_store::has_consent(
+                &db,
+                voice::FISH_LICENSE_ID,
+                voice::FISH_LICENSE_VERSION,
+            )
+            .await
+            .unwrap()
+        );
     }
 
     #[test]

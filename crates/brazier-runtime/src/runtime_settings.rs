@@ -155,10 +155,14 @@ pub struct RuntimeSettings {
     /// machines; a slow CPU-only host may want hours instead.
     #[serde(default)]
     pub generation_timeout_secs: u32,
-    /// Absolute path of an activated PersonaPlex / Moshi Python interpreter.
+    /// Opt-in runtime toggle enabling realtime voice mode and voice routes.
+    #[serde(default)]
+    pub voice_enabled: bool,
+    /// Absolute path of an activated voice Python interpreter (`vllm-omni`,
+    /// `personaplex`, or `personaplex-mlx`).
     #[serde(default)]
     pub voice_python: Option<String>,
-    /// Preferred PersonaPlex model id (`personaplex:…`) or absolute path.
+    /// Preferred voice model id (`vllm-omni:…`, `personaplex:…`) or absolute path.
     #[serde(default)]
     pub default_voice_model: Option<String>,
     /// Default persona text prompt for realtime voice sessions.
@@ -297,6 +301,7 @@ impl Default for RuntimeSettings {
             default_image_gen_model: None,
             default_video_gen_model: None,
             generation_timeout_secs: 0,
+            voice_enabled: false,
             voice_python: None,
             default_voice_model: None,
             default_voice_persona: None,

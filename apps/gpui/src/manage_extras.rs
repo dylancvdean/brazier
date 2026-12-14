@@ -24,7 +24,9 @@ pub const DISCOVER_ENGINES: &[(&str, &str)] = &[
     ("streaming-asr", "Streaming ASR"),
     ("stable-diffusion.cpp", "Image / Video"),
     #[cfg(voice_enabled)]
-    ("personaplex", "Voice"),
+    ("vllm-omni", "vLLM-Omni Voice"),
+    #[cfg(voice_enabled)]
+    ("personaplex", "PersonaPlex Voice"),
 ];
 
 pub struct ManageState {

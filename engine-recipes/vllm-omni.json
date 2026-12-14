@@ -1,0 +1,26 @@
+{
+  "id": "vllm-omni",
+  "display_name": "vLLM-Omni",
+  "upstream_origins": [
+    "https://github.com/vllm-project/vllm-omni.git",
+    "https://github.com/vllm-project/vllm-omni"
+  ],
+  "supported_platforms": ["linux-x64", "linux-arm64"],
+  "steps": [
+    {
+      "label": "Create isolated environment",
+      "program": "uv",
+      "args": ["venv", "--python", "3.12", "{venv}"]
+    },
+    {
+      "label": "Install vLLM runtime dependency",
+      "program": "uv",
+      "args": ["pip", "install", "--python", "{python}", "vllm"]
+    },
+    {
+      "label": "Install vLLM-Omni from source",
+      "program": "uv",
+      "args": ["pip", "install", "--python", "{python}", "{source}"]
+    }
+  ]
+}

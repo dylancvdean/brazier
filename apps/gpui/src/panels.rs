@@ -31,7 +31,6 @@ pub struct Fields {
     pub deleting_memory: Option<String>,
     pub(crate) persona: Entity<InputState>,
     pub(crate) speaker: Entity<InputState>,
-    pub(crate) voice_workspace: Entity<InputState>,
     pub(crate) knowledge: Entity<InputState>,
     pub(crate) folder: Entity<InputState>,
     pub(crate) zot: Entity<InputState>,
@@ -82,7 +81,6 @@ impl Fields {
             deleting_memory: None,
             persona: field("Optional persona or instructions"),
             speaker: field("Optional voice prompt path on host"),
-            voice_workspace: field("Optional agent workspace folder on host"),
             folder,
             zot,
             desktop: field("Task for this computer"),
@@ -324,6 +322,7 @@ impl Desktop {
                         | settings::Section::Computer
                         | settings::Section::Generate
                         | settings::Section::Voice
+                        | settings::Section::Advanced
                         | settings::Section::Web
                         | settings::Section::Server
                         | settings::Section::Mcp

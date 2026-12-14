@@ -149,6 +149,8 @@ async fn queue_hub(api: &Daemon, repo: String, engine: &str, files: Vec<String>)
         "streaming-asr" => Some("streaming-asr"),
         #[cfg(voice_enabled)]
         "personaplex" => Some("personaplex"),
+        #[cfg(voice_enabled)]
+        "vllm-omni" => Some("vllm-omni"),
         _ => None,
     };
     if let Some(kind) = snapshot {
@@ -383,7 +385,10 @@ pub(crate) async fn execute(
         #[cfg(voice_enabled)]
         Snapshot(kind, repo) => {
             ensure!(
-                matches!(kind.as_str(), "mlx" | "streaming-asr" | "personaplex"),
+                matches!(
+                    kind.as_str(),
+                    "mlx" | "streaming-asr" | "personaplex" | "vllm-omni"
+                ),
                 "Unknown snapshot"
             );
             post(

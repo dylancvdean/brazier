@@ -564,17 +564,61 @@ impl Desktop {
             }
         }
         #[cfg(voice_enabled)]
-        for (i, entry) in entries(&data["voice"]["models"]).iter().enumerate() {
-            if entry["kind"] == "personaplex" || entry["kind"] == "streaming-asr" {
-                body = body
-                    .child(heading("Voice"))
-                    .child(text(&entry["summary"]))
-                    .child(task(
-                        ("voice", i),
-                        format!("Queue {}", text(&entry["label"])),
-                        A::Snapshot(text(&entry["kind"]), text(&entry["repo_id"])),
+        {
+            let voice_license = &data["voice"]["license"];
+            let voice_license_needed = voice_license["requires_acceptance"] == true
+                && voice_license["accepted"] != true;
+            if voice_license.is_object() {
+                let mut lic = column()
+                    .gap(px(space::XS))
+                    .child(heading("Voice License"))
+                    .child(caption(text(&voice_license["name"]), cx))
+                    .child(caption(text(&voice_license["summary"]), cx));
+                for url in entries(&voice_license["urls"]) {
+                    let href = text(url);
+                    if !href.is_empty() {
+                        lic = lic.child(caption(href, cx));
+                    }
+                }
+                if voice_license_needed {
+                    let license_id = text(&voice_license["id"]);
+                    let version = text(&voice_license["version"]);
+                    lic = lic.child(task(
+                        "voice-license-accept",
+                        "Accept License Terms",
+                        A::Voice(crate::domains::voice::types::VoiceAction::AcceptLicense {
+                            license_id,
+                            version,
+                        }),
                         cx,
                     ));
+                } else {
+                    lic = lic.child(caption("License accepted.", cx));
+                }
+                body = body.child(lic);
+            }
+            for (i, entry) in entries(&data["voice"]["models"]).iter().enumerate() {
+                if entry["kind"] == "vllm-omni"
+                    || entry["kind"] == "personaplex"
+                    || entry["kind"] == "streaming-asr"
+                {
+                    body = body
+                        .child(heading("Voice"))
+                        .child(text(&entry["summary"]));
+                    if entry["kind"] == "vllm-omni" && voice_license_needed {
+                        body = body.child(caption(
+                            "Accept the Fish Audio license terms above before downloading.",
+                            cx,
+                        ));
+                    } else {
+                        body = body.child(task(
+                            ("voice", i),
+                            format!("Queue {}", text(&entry["label"])),
+                            A::Snapshot(text(&entry["kind"]), text(&entry["repo_id"])),
+                            cx,
+                        ));
+                    }
+                }
             }
         }
         body
