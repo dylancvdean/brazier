@@ -741,7 +741,9 @@ pub async fn run(
     jobs: &mut UnboundedReceiver<Job>,
 ) -> Result<()> {
     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Starting)));
-    let mut body = json!({});
+    let mut body = json!({
+        "supported_protocols": ["openai-realtime-duplex", "moshi-binary"],
+    });
     if !config.voice_model.is_empty() {
         body["model_id"] = json!(config.voice_model);
     }

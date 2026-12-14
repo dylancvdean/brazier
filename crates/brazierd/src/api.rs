@@ -7447,6 +7447,8 @@ struct CreateVoiceSessionRequest {
     persona_text: Option<String>,
     #[serde(default)]
     voice_prompt_path: Option<String>,
+    #[serde(default)]
+    supported_protocols: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -7510,7 +7512,7 @@ async fn create_voice_session(
         .model_id
         .as_deref()
         .or(settings.default_voice_model.as_deref());
-    let python = voice::resolve_python_for_model(
+    let mut python = voice::resolve_python_for_model(
         &state.data_dir,
         settings.voice_python.as_deref(),
         selected_model_id,
@@ -7520,6 +7522,30 @@ async fn create_voice_session(
             "No voice runtime is installed. Build vLLM-Omni or PersonaPlex from Manage → Runtimes.",
         )
     })?;
+    let supports_duplex = request
+        .supported_protocols
+        .iter()
+        .any(|protocol| protocol == "openai-realtime-duplex");
+    if voice::detect_backend(&python) == Some(voice::VoiceBackend::VllmOmni) && !supports_duplex {
+        let explicit_vllm_omni = selected_model_id.is_some_and(voice::is_vllm_omni_model_id);
+        let personaplex = (!explicit_vllm_omni)
+            .then(|| {
+                voice::resolve_python_for_model(
+                    &state.data_dir,
+                    settings.voice_python.as_deref(),
+                    Some("personaplex:"),
+                )
+            })
+            .flatten()
+            .filter(|path| voice::detect_backend(path) != Some(voice::VoiceBackend::VllmOmni));
+        if let Some(fallback) = personaplex {
+            python = fallback;
+        } else {
+            return Err(ApiError::bad_request(
+                "Fish Realtime1-Mini via vLLM-Omni requires a voice client that supports the openai-realtime-duplex protocol.",
+            ));
+        }
+    }
     let model_path = voice::resolve_model_path(&state.data_dir, selected_model_id);
     let model_ref = selected_model_id
         .and_then(|id| voice::repo_id_for_vllm_omni_model_id(id).ok())
