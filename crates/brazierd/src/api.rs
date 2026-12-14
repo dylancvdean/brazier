@@ -3699,15 +3699,34 @@ async fn update_workspace_preference(
     State(state): State<AppState>,
     Json(preference): Json<UpdateWorkspacePreference>,
 ) -> ApiResult<Json<Value>> {
-    let mut modes = preference.modes;
-    modes.voice &= voice_enabled(&state).await;
-    let modes = modes.normalize();
+    let voice_is_enabled = voice_enabled(&state).await;
+    let mut stored = preference.modes;
+    if !voice_is_enabled {
+        // Preserve the user's saved Voice workspace visibility while Voice is
+        // disabled in Advanced so toggling other modes does not clear it.
+        stored.voice = state
+            .db
+            .application_preference(WORKSPACE_PREFERENCE_KEY)
+            .await
+            .map_err(ApiError::internal)?
+            .and_then(|value| {
+                serde_json::from_value::<crate::computer_types::WorkspaceModesPreference>(
+                    value.get("modes").cloned().unwrap_or(value),
+                )
+                .ok()
+            })
+            .unwrap_or_default()
+            .voice;
+    }
+    let stored = stored.normalize();
     state
         .db
-        .set_application_preference(WORKSPACE_PREFERENCE_KEY, &json!({ "modes": modes }))
+        .set_application_preference(WORKSPACE_PREFERENCE_KEY, &json!({ "modes": stored }))
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "modes": modes })))
+    let mut visible = stored;
+    visible.voice &= voice_is_enabled;
+    Ok(Json(json!({ "modes": visible.normalize() })))
 }
 
 pub const COMPUTER_PREFERENCE_KEY: &str = "computer";
