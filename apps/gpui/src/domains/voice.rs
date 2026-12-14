@@ -331,7 +331,7 @@ impl Desktop {
                 )
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.muted = next_muted;
-                    v.start(Job::Mute(next_muted));
+                    v.foreground_control(Job::Mute(next_muted));
                     cx.notify();
                 })),
             );
@@ -349,7 +349,7 @@ impl Desktop {
                 )
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.voice.playback_muted = next_stop;
-                    v.start(Job::Voice(VoiceJob::StopSpeaking(next_stop)));
+                    v.foreground_control(Job::Voice(VoiceJob::StopSpeaking(next_stop)));
                     cx.notify();
                 })),
             );
@@ -364,7 +364,7 @@ impl Desktop {
             controls = controls.child(
                 control("voice-stop", "End Voice", false, cx).on_click(cx.listener(|v, _, _, cx| {
                     v.voice.phase = VoicePhase::Ending;
-                    v.start(Job::Stop);
+                    v.cancel_foreground();
                     cx.notify();
                 })),
             );
