@@ -463,9 +463,12 @@ impl Desktop {
         self.page = Page::Chat;
     }
     fn streaming_here(&self) -> bool {
+        self.page == Page::Chat && self.streaming_this_chat()
+    }
+
+    fn streaming_this_chat(&self) -> bool {
         self.streaming
             && self.streaming_revision == self.chat_revision
-            && self.page == Page::Chat
             && self.chat == self.streaming_chat
     }
 

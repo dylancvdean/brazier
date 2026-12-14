@@ -1072,6 +1072,27 @@ async fn stopped_turn_waits_for_ack_and_late_events_cannot_clear_its_successor(
 }
 
 #[gpui_kit::test]
+async fn chat_tools_stop_targets_the_active_computer_turn(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, _, cx| {
+        view.update(cx, |v, _| {
+            let turn = uuid::Uuid::new_v4();
+            v.page = Page::Tools;
+            v.chat = "current".into();
+            v.streaming_chat = v.chat.clone();
+            v.streaming_revision = v.chat_revision;
+            v.streaming = true;
+            v.turn_id = Some(turn);
+            v.close_chat_computer();
+            assert!(matches!(requests.try_recv(), Ok(Job::CloseComputer(chat, Some(id))) if chat == "current" && id == turn));
+            v.chat = "other".into();
+            v.close_chat_computer();
+            assert!(matches!(requests.try_recv(), Ok(Job::CloseComputer(chat, None)) if chat == "other"));
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn browser_review_ack_clears_only_the_matching_approval(cx: &mut TestAppContext) {
     in_workspace(cx, |view, _, w, cx| {
         view.update(cx, |v, cx| {

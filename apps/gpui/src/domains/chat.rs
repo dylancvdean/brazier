@@ -97,7 +97,7 @@ impl Desktop {
 
     pub(crate) fn close_chat_computer(&mut self) {
         self.chat_computer_grants.forget(&self.chat);
-        let turn = self.streaming_here().then_some(self.turn_id).flatten();
+        let turn = self.streaming_this_chat().then_some(self.turn_id).flatten();
         let _ = self.jobs.send(Job::CloseComputer(self.chat.clone(), turn));
         self.chat_computer_active = false;
         self.chat_computer_proposal = None;
