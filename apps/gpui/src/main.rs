@@ -80,6 +80,7 @@ struct Desktop {
     models: Vec<Value>,
     downloads: Vec<Value>,
     download_tracker: domains::models::downloads::DownloadTracker,
+    pending_model_refresh: bool,
     download_action: bool,
     download_error: Option<String>,
     pending_browser: std::collections::HashMap<String, (Value, Value)>,
@@ -329,6 +330,7 @@ impl Desktop {
             models: vec![],
             downloads: vec![],
             download_tracker: Default::default(),
+            pending_model_refresh: false,
             download_action: false,
             download_error: None,
             pending_browser: Default::default(),
@@ -752,8 +754,12 @@ impl Desktop {
                     std::time::Instant::now(),
                 );
                 self.downloads = downloads;
-                if completed && !self.busy && !self.polling {
-                    self.polling = self.jobs.send(Job::Poll(session::Poll::Models)).is_ok();
+                if completed {
+                    if !self.busy && !self.polling {
+                        self.polling = self.jobs.send(Job::Poll(session::Poll::Models)).is_ok();
+                    } else {
+                        self.pending_model_refresh = true;
+                    }
                 }
             }
             Event::Devices(data) => {
@@ -774,6 +780,9 @@ impl Desktop {
                 self.polling = false;
                 if !self.busy {
                     self.sync_error = error;
+                    if std::mem::take(&mut self.pending_model_refresh) {
+                        self.polling = self.jobs.send(Job::Poll(session::Poll::Models)).is_ok();
+                    }
                 }
             }
             Event::Removed(id) => {
