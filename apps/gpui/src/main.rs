@@ -969,6 +969,7 @@ impl Desktop {
                 self.settings = Default::default();
                 self.editor = Default::default();
                 self.agent_editor = Default::default();
+                self.zots = zots::ZotsState::new(window, cx);
                 self.inference = None;
                 self.build = configure::Build::new(window, cx);
                 self.fields = Fields::new(window, cx);
