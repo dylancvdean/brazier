@@ -10,10 +10,10 @@ use std::collections::HashSet;
 
 const WORKSPACE_WIDTH: f32 = 820.;
 
-pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<Desktop>) -> Div {
+pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<Desktop>) -> Div {
     match &view.page {
         Page::Agents => pane.child(view.workspace_scroll().child(view.new_agent(cx))),
-        Page::Zots => pane.child(view.workspace_scroll().child(view.zots_workspace(cx))),
+        Page::Zots => pane.child(view.workspace_scroll().child(view.zots_workspace(window, cx))),
         Page::Agent(id) => pane.child(view.agent_header(id, cx))
             .child(view.workspace_scroll().child(view.agents_panel(
                 column().id("agent-timeline").w_full().max_w(px(WORKSPACE_WIDTH)).p(px(space::LG)).gap(px(space::MD)).flex_shrink_0(), cx,

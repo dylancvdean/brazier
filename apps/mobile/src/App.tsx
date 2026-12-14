@@ -112,19 +112,28 @@ function Shell({ preferences, onPreferences }: {
     if (!onDevice && !starting) void deviceEngine.unload().catch(() => undefined);
   }, [onDevice, starting]);
 
-  // Check whether Zots (persistent agents) are enabled on the active paired host.
+  const hostReady = !!(credential && hostBackend && verified?.credential === credential);
+
+  // Reset per-host Zots state only when switching hosts, not when foreground re-verification refreshes `verified`.
   useEffect(() => {
     setAutomations(null);
     setAutomationsChecked(false);
     setZotsOpened(false);
-    if (!credential || !hostBackend || !verified || verified.credential !== credential) return;
+  }, [credential]);
+
+  // Check whether Zots (persistent agents) are enabled on the active paired host.
+  useEffect(() => {
+    if (!hostReady || !hostBackend) return;
     let active = true;
     const load = () => {
       void hostBackend.automationsOverview().then((overview) => {
         if (active) { setAutomations(overview); setAutomationsChecked(true); }
-      }, () => {
-        // Older hosts or hosts without automations access stay quiet.
-        if (active) { setAutomations(null); setAutomationsChecked(true); }
+      }, (error) => {
+        if (!active) return;
+        // Older hosts or hosts without automations access stay quiet, but keep an already-loaded
+        // overview across transient network blips so returning from the app switcher never unmounts Zots.
+        if (!(error instanceof UnreachableError)) setAutomations(null);
+        setAutomationsChecked(true);
       });
     };
     load();
@@ -132,7 +141,7 @@ function Shell({ preferences, onPreferences }: {
       if (state === 'active') load();
     });
     return () => { active = false; listener.remove(); };
-  }, [credential, hostBackend, verified, revision]);
+  }, [hostReady, hostBackend, revision]);
 
   // Auto-dismiss in-app foreground completion banner after 6 seconds or when navigating to its destination.
   useEffect(() => {
@@ -377,6 +386,11 @@ function Shell({ preferences, onPreferences }: {
 
 
   const zotsEnabled = !onDevice && !!credential && automations?.settings.persistent_agent_enabled === true;
+  useEffect(() => {
+    if (view === 'zots' && (onDevice || (automationsChecked && !zotsEnabled))) {
+      setView('chat');
+    }
+  }, [view, onDevice, automationsChecked, zotsEnabled]);
   const zotUnreadTotal = Object.values(automations?.unread_counts ?? {}).reduce((sum, n) => sum + (n > 0 ? n : 0), 0);
   const completionBanner = banner ? <View style={{
     flexDirection: 'row', alignItems: 'center', gap: 10, marginHorizontal: 10, marginTop: 6, marginBottom: 2,
@@ -395,16 +409,19 @@ function Shell({ preferences, onPreferences }: {
   </View> : null;
 
   // Chat stays mounted behind Settings and Models so a draft or a running reply survives the visit.
+  const overlay = view === 'settings' ? settings : view === 'models' ? models : view === 'hostModels' ? hostModels : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : view === 'memory' ? memory : view === 'users' ? users : null;
   if (onDevice || !credential || !hostBackend || !generator) {
+    const showGenerate = view === 'generate' && generateOpened;
+    const showMain = !overlay && !showGenerate;
     return <>
       {completionBanner}
-      {view === 'settings' ? settings : view === 'models' ? models : view === 'hostModels' ? hostModels : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : view === 'memory' ? memory : view === 'users' ? users : null}
-      {generateOpened ? <View style={view === 'generate' ? styles.flex : { display: 'none' }}>
-        <Generate key={DEVICE_ID} generator={deviceGenerator} hostName="This device" visible={view === 'generate'}
+      {overlay}
+      {generateOpened ? <View style={showGenerate ? styles.flex : { display: 'none' }}>
+        <Generate key={DEVICE_ID} generator={deviceGenerator} hostName="This device" visible={showGenerate}
           onBackgroundComplete={(notice) => setBanner({ ...notice, target: { screen: 'generate', targetId: 'active' } })}
           onUnauthorized={() => undefined} onClose={() => setView('chat')} onOpenModels={() => setView('models')} />
       </View> : null}
-      {agent === 'unopened' ? null : <View style={view === 'chat' && agentShown ? styles.flex : { display: 'none' }}>
+      {agent === 'unopened' ? null : <View style={showMain && agentShown ? styles.flex : { display: 'none' }}>
         <Chat key="device-agent" backend={agentBackend} workspace={agentBackend.workspace} credential={null}
           hostName="This device · Agent" modelsRevision={modelsRevision} disabledTools={disabledAgentTools}
           onDisabledTools={setDisabledAgentTools} onUnauthorized={() => undefined}
@@ -412,7 +429,7 @@ function Shell({ preferences, onPreferences }: {
           onOpenGenerate={() => { setAgent('hidden'); setGenerateOpened(true); setView('generate'); }}
           onOpenAgent={() => setAgent('hidden')} />
       </View>}
-      <View style={view === 'chat' && !agentShown ? styles.flex : { display: 'none' }}>
+      <View style={showMain && !agentShown ? styles.flex : { display: 'none' }}>
         <Chat key={DEVICE_ID} backend={deviceBackend} credential={null} hostName="This device" modelsRevision={modelsRevision}
           disabledTools={preferences.disabledLocalTools}
           onDisabledTools={(disabledLocalTools) => onPreferences({ disabledLocalTools })} onUnauthorized={() => undefined}
@@ -464,23 +481,25 @@ function Shell({ preferences, onPreferences }: {
   }
 
   // Chat stays mounted behind Settings, Generate, Zots and Agent so a draft or a running reply survives the visit.
-  const main = view !== 'chat' ? null : agent === 'shown' ? 'agent' : 'chat';
+  const showGenerate = view === 'generate' && generateOpened;
+  const showZots = view === 'zots' && zotsOpened && zotsEnabled;
+  const main = overlay || showGenerate || showZots ? null : agent === 'shown' ? 'agent' : 'chat';
   return <>
     {completionBanner}
     {offline ? <Pressable accessibilityRole="button" accessibilityLabel={`Can’t reach ${name}. Retry now`}
       style={{ paddingHorizontal: 12, paddingVertical: 6 }} onPress={() => setRevision((value) => value + 1)}>
       <Text accessibilityLiveRegion="polite" style={styles.listMeta}>Can’t reach {name}. Reconnecting… Tap to retry now.</Text>
     </Pressable> : null}
-    {view === 'settings' ? settings : view === 'models' ? models : view === 'hostModels' ? hostModels : view === 'knowledge' ? knowledge : view === 'licenses' ? licenses : view === 'memory' ? memory : view === 'users' ? users : null}
+    {overlay}
     {/* Stays mounted once opened so a running generation is not lost on returning to the chat. */}
-    {generateOpened ? <View style={view === 'generate' ? styles.flex : { display: 'none' }}>
-      <Generate key={hostId(credential) + userKey(identity)} generator={generator} hostName={name} visible={view === 'generate'}
+    {generateOpened ? <View style={showGenerate ? styles.flex : { display: 'none' }}>
+      <Generate key={hostId(credential) + userKey(identity)} generator={generator} hostName={name} visible={showGenerate}
         onBackgroundComplete={(notice) => setBanner({ ...notice, target: { screen: 'generate', targetId: 'active' } })}
         onUnauthorized={reportAccess} onClose={() => setView('chat')} />
     </View> : null}
     {/* Stays mounted once opened so a running Zot reply survives switching back to Chat. */}
-    {zotsOpened && zotsEnabled ? <View style={view === 'zots' ? styles.flex : { display: 'none' }}>
-      <Zots key={hostId(credential) + userKey(identity)} client={hostBackend} hostName={name} visible={view === 'zots'}
+    {zotsOpened && zotsEnabled ? <View style={showZots ? styles.flex : { display: 'none' }}>
+      <Zots key={hostId(credential) + userKey(identity)} client={hostBackend} hostName={name} visible={showZots}
         initialOverview={automations} requestedAgent={requestedZot}
         onOverview={setAutomations}
         onBackgroundComplete={({ title, body, agentId }) => setBanner({ title, body, target: { screen: 'zots', targetId: agentId } })}

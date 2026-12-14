@@ -611,7 +611,7 @@ impl Desktop {
             })
     }
 
-    pub fn zots_workspace(&self, cx: &Context<Self>) -> Div {
+    pub fn zots_workspace(&self, window: &Window, cx: &Context<Self>) -> Div {
         if self.panel["settings"]["persistent_agent_enabled"] == false {
             return column().items_center().p(px(space::LG)).child(
                 section_card(cx)
@@ -735,7 +735,7 @@ impl Desktop {
             .child(tab_bar);
 
         let content = match self.zots.tab {
-            ZotTab::Chat => self.zot_chat_pane(&agent_id, &name, cx),
+            ZotTab::Chat => self.zot_chat_pane(&agent_id, &name, window, cx),
             ZotTab::Tasks => self.zot_tasks_pane(&agent_id, cx),
             ZotTab::Settings => self.zot_settings_pane(agent, cx),
         };
@@ -754,7 +754,32 @@ impl Desktop {
             .child(content)
     }
 
-    fn zot_chat_pane(&self, agent_id: &str, name: &str, cx: &Context<Self>) -> Div {
+    fn zot_avatar(user: bool, cx: &App) -> Div {
+        if user {
+            return avatar(true, cx);
+        }
+        card(cx, 8.)
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(28.))
+            .flex_shrink_0()
+            .bg(cx.theme().accent)
+            .border_color(cx.theme().primary.opacity(0.3))
+            .child(
+                Icon::new(Glyph::Sparkles)
+                    .with_size(px(14.))
+                    .text_color(cx.theme().primary),
+            )
+    }
+
+    fn zot_chat_pane(
+        &self,
+        agent_id: &str,
+        name: &str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let turn = self.zots.turns.get(agent_id);
         let mut thread = column()
             .id("zot-chat-scroll")
@@ -762,8 +787,10 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p_5()
-            .gap_3();
+            .items_center()
+            .gap(px(space::LG + space::SM))
+            .px(px(space::LG + space::SM))
+            .py(px(space::LG));
 
         let goals = panels::entries(&self.panel["goals"]);
         if self.zots.loading && self.zots.messages.is_empty() {
@@ -772,10 +799,12 @@ impl Desktop {
             let description = format!(
                 "Message {name} directly, ask it to add or update ongoing tasks, and receive proactive updates here when something changes."
             );
-            let mut intro = column()
+            let intro = column()
+                .flex_1()
                 .items_center()
+                .justify_center()
                 .text_center()
-                .gap(px(10.))
+                .gap(px(space::MD))
                 .py(px(48.))
                 .flex_shrink_0()
                 .child(
@@ -786,34 +815,38 @@ impl Desktop {
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(18.))
+                        .text_size(px(type_scale::TITLE))
+                        .line_height(relative(1.2))
                         .child(format!("Chat with {name}")),
                 )
                 .child(
                     div()
                         .max_w(px(440.))
-                        .mb_2()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(cx.theme().secondary_foreground.opacity(0.8))
                         .child(description),
+                )
+                .child(
+                    row().gap_2().flex_wrap().justify_center().children(
+                        [
+                            "Add a daily task to prepare a morning briefing on my active goals",
+                            if goals.iter().any(|g| g["agent_id"] == agent_id) {
+                                "Summarize the tasks you are currently tracking"
+                            } else {
+                                "Help me set up my first ongoing task"
+                            },
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, prompt)| {
+                            let aid = agent_id.to_owned();
+                            control(("zot-starter", i), prompt, false, cx).on_click(cx.listener(
+                                move |v, _, w, cx| {
+                                    v.zot_send_prompt(aid.clone(), prompt.to_owned(), w, cx)
+                                },
+                            ))
+                        }),
+                    ),
                 );
-            for (i, prompt) in [
-                "Add a daily task to prepare a morning briefing on my active goals",
-                if goals.iter().any(|g| g["agent_id"] == agent_id) {
-                    "Summarize the tasks you are currently tracking"
-                } else {
-                    "Help me set up my first ongoing task"
-                },
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let aid = agent_id.to_owned();
-                intro = intro.child(row().justify_center().max_w_full().child(
-                    control(("zot-starter", i), prompt, false, cx).on_click(cx.listener(
-                        move |v, _, w, cx| v.zot_send_prompt(aid.clone(), prompt.to_owned(), w, cx),
-                    )),
-                ));
-            }
             thread = thread.child(intro);
         }
         for (i, msg) in self.zots.messages.iter().enumerate() {
@@ -826,114 +859,167 @@ impl Desktop {
             let needs_input = pending_goal.is_some();
             let proactive = matches!(kind.as_str(), "proactive" | "task_update");
             let body = text(&msg["content"]);
-            let mut message = column()
-                .gap_1()
-                .flex_shrink_0()
-                .max_w(relative(0.82))
-                .when_else(user, |d| d.self_end(), |d| d.self_start());
-            if !user {
-                let badge = if needs_input {
-                    "Needs your input"
-                } else if request {
-                    "Input resolved"
-                } else if proactive {
-                    "Proactive update"
-                } else {
-                    ""
-                };
-                message = message.child(
-                    row()
-                        .gap_2()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(12.))
-                                .child(name.to_owned()),
-                        )
-                        .when(!badge.is_empty(), |r| {
-                            r.child(caption(badge, cx).text_color(cx.theme().primary))
-                        }),
-                );
-            }
-            for event in panels::entries(&msg["tool_events"]) {
-                message = message.child(
-                    caption(
+            let label = if user {
+                "You".to_owned()
+            } else {
+                name.to_owned()
+            };
+            let badge = if user {
+                ""
+            } else if needs_input {
+                "Needs your input"
+            } else if request {
+                "Input resolved"
+            } else if proactive {
+                "Proactive update"
+            } else {
+                ""
+            };
+            let header = row()
+                .gap_2()
+                .h(px(26.))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.))
+                        .child(label),
+                )
+                .when(!badge.is_empty(), |r| {
+                    r.child(
+                        caption(badge, cx).when(needs_input, |c| c.text_color(cx.theme().primary)),
+                    )
+                });
+            let tool_events = panels::entries(&msg["tool_events"]);
+            let mut content = column().min_w_0().flex_1().gap(px(space::XS)).child(header);
+            if !tool_events.is_empty() {
+                let mut events = column().gap(px(2.));
+                for event in tool_events {
+                    events = events.child(caption(
                         format!(
                             "{} {}",
                             if event["ok"] == true { "✓" } else { "×" },
                             text(&event["summary"])
                         ),
                         cx,
-                    )
-                    .p_1()
-                    .bg(cx.theme().muted)
-                    .rounded(px(6.)),
-                );
+                    ));
+                }
+                content = content.child(events);
             }
+            content = content
+                .when(!body.is_empty(), |d| {
+                    d.child(markdown(("zot-msg", i), &body))
+                })
+                .when_some(pending_goal, |d, goal| {
+                    d.child(div().pt_1().child(self.zot_review_response(i, goal, cx)))
+                });
             thread = thread.child(
-                message.child(
-                    column()
-                        .rounded(px(12.))
-                        .px(px(13.))
-                        .py(px(10.))
-                        .gap_2()
-                        .text_size(px(14.))
-                        .line_height(relative(1.5))
-                        .bg(if user {
-                            cx.theme().primary.opacity(0.18)
-                        } else {
-                            cx.theme().muted
-                        })
-                        .when(proactive || needs_input, |d| {
-                            d.border_1()
-                                .border_color(cx.theme().primary)
-                                .bg(cx.theme().primary.opacity(0.09))
-                        })
-                        .child(markdown(("zot-msg", i), &body))
-                        .when_some(pending_goal, |d, goal| {
-                            d.child(self.zot_review_response(i, goal, cx))
-                        }),
-                ),
+                row()
+                    .id(("zot-row", i))
+                    .w_full()
+                    .max_w(px(780.))
+                    .flex_shrink_0()
+                    .items_start()
+                    .gap_3()
+                    .child(Self::zot_avatar(user, cx))
+                    .child(content),
             );
         }
 
         if let Some(turn) = turn {
             thread = thread.child(
-                card(cx, 10.)
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(markdown("zot-stream-prompt", &turn.prompt))
-                    .child(caption(format!("{name} is replying…"), cx))
-                    .when(!turn.reply.is_empty(), |d| {
-                        d.child(markdown("zot-stream", &turn.reply))
-                    }),
+                row()
+                    .w_full()
+                    .max_w(px(780.))
+                    .flex_shrink_0()
+                    .items_start()
+                    .gap_3()
+                    .child(Self::zot_avatar(true, cx))
+                    .child(
+                        column()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(space::XS))
+                            .child(caption("You", cx))
+                            .child(markdown("zot-stream-prompt", &turn.prompt)),
+                    ),
+            );
+            thread = thread.child(
+                row()
+                    .w_full()
+                    .max_w(px(780.))
+                    .flex_shrink_0()
+                    .items_start()
+                    .gap_3()
+                    .child(Self::zot_avatar(false, cx))
+                    .child(
+                        column()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(space::XS))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .h(px(26.))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(13.))
+                                            .child(name.to_owned()),
+                                    )
+                                    .child(caption("Replying…", cx)),
+                            )
+                            .when(!turn.reply.is_empty(), |d| {
+                                d.child(markdown("zot-stream", &turn.reply))
+                            }),
+                    ),
             );
         }
 
-        let composer = card(cx, 14.)
-            .flex()
-            .mx_5()
-            .mb_4()
-            .p_3()
-            .border_color(cx.theme().input)
-            .gap_2()
-            .items_end()
+        let focused = self.zots.draft.read(cx).focus_handle(cx).is_focused(window);
+        let send_disabled = turn.is_some() || self.zots.draft.read(cx).value().trim().is_empty();
+        let composer = column()
+            .w_full()
+            .items_center()
+            .px(px(space::LG + space::SM))
+            .pt(px(space::SM))
+            .pb(px(space::MD))
+            .flex_shrink_0()
             .child(
-                div().flex_1().child(
-                    Textarea::new(&self.zots.draft)
-                        .appearance(false)
-                        .bordered(false),
-                ),
-            )
-            .child(
-                control("zot-send", "Send", true, cx)
-                    .icon(Glyph::ArrowUp)
-                    .disabled(turn.is_some() || self.zots.draft.read(cx).value().trim().is_empty())
-                    .on_click(cx.listener(|v, _, window, cx| {
-                        v.zot_send_message(window, cx);
-                    })),
+                card(cx, radius::CARD)
+                    .flex()
+                    .w_full()
+                    .max_w(px(780.))
+                    .px(px(space::MD))
+                    .py(px(space::SM))
+                    .border_color(if focused {
+                        cx.theme().primary.opacity(0.45)
+                    } else {
+                        cx.theme().input
+                    })
+                    .gap_2()
+                    .items_end()
+                    .child(
+                        div().flex_1().child(
+                            Textarea::new(&self.zots.draft)
+                                .appearance(false)
+                                .p_0()
+                                .bordered(false)
+                                .text_size(px(type_scale::BODY)),
+                        ),
+                    )
+                    .child(
+                        icon_button("zot-send", Glyph::ArrowUp, "Send")
+                            .primary()
+                            .tooltip("Send (Return) · Shift+Return for a new line")
+                            .disabled(send_disabled)
+                            .when(send_disabled, |b| {
+                                b.bg(cx.theme().muted)
+                                    .text_color(cx.theme().muted_foreground)
+                            })
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.zot_send_message(window, cx);
+                            })),
+                    ),
             );
 
         column().flex_1().min_h_0().child(thread).child(composer)
