@@ -357,20 +357,27 @@ fn vram_bytes() -> (Option<u64>, Option<u64>) {
     }
     #[cfg(target_os = "linux")]
     {
-        // AMD and Intel expose it through the DRM sysfs nodes.
+        // AMD and Intel expose it through the DRM sysfs nodes. Both `cardN`
+        // and `renderDN` symlink to the same physical PCI device, so deduplicate
+        // by canonicalized `device` path before summing across cards.
         let mut best = 0_u64;
         let mut total = 0_u64;
+        let mut seen_devices = std::collections::HashSet::new();
         for entry in std::fs::read_dir("/sys/class/drm")
             .into_iter()
             .flatten()
             .flatten()
         {
-            let total_path = entry.path().join("device").join("mem_info_vram_total");
+            let device_dir = entry.path().join("device");
+            let total_path = device_dir.join("mem_info_vram_total");
             if let Ok(text) = std::fs::read_to_string(total_path)
                 && let Ok(bytes) = text.trim().parse::<u64>()
             {
-                best = best.max(bytes);
-                total = total.saturating_add(bytes);
+                let canonical = std::fs::canonicalize(&device_dir).unwrap_or(device_dir);
+                if seen_devices.insert(canonical) {
+                    best = best.max(bytes);
+                    total = total.saturating_add(bytes);
+                }
             }
         }
         if best > 0 {
