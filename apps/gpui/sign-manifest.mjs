@@ -1,9 +1,10 @@
 // Sign the version and both package digests as a single immutable update record.
-import { execFileSync } from 'node:child_process'
-import { createHash, verify } from 'node:crypto'
+import { createHash, createPrivateKey, sign, verify } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+
+// RFC 8410 PKCS#8 DER prefix for a raw 32-byte Ed25519 private key seed.
+const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex')
 
 const dir = process.argv[2]
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url)))
@@ -18,10 +19,16 @@ const manifest = JSON.stringify({
 })
 const path = join(dir, 'gpui.json')
 writeFileSync(path, manifest)
-const signer = fileURLToPath(new URL('../macos/.build/artifacts/sparkle/Sparkle/bin/sign_update', import.meta.url))
-const signature = execFileSync(signer, ['--ed-key-file', '-', '-p', path], {
-  input: process.env.SPARKLE_PRIVATE_KEY.trim() + '\n', encoding: 'utf8'
-}).trim()
+const rawKey = Buffer.from((process.env.SPARKLE_PRIVATE_KEY ?? '').trim(), 'base64')
+if (rawKey.length !== 32) {
+  throw new Error(`Expected a 32-byte base64 Ed25519 seed in SPARKLE_PRIVATE_KEY, got ${rawKey.length} bytes`)
+}
+const privateKey = createPrivateKey({
+  key: Buffer.concat([ED25519_PKCS8_PREFIX, rawKey]),
+  format: 'der',
+  type: 'pkcs8',
+})
+const signature = sign(null, Buffer.from(manifest), privateKey).toString('base64')
 const key = readFileSync(new URL('update-key.txt', import.meta.url), 'utf8')
 const jwk = { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(key, 'base64').toString('base64url') }
 if (!verify(null, Buffer.from(manifest), { key: jwk, format: 'jwk' }, Buffer.from(signature, 'base64'))) {
