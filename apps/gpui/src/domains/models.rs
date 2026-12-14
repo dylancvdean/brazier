@@ -331,10 +331,13 @@ impl Desktop {
         if model_id.starts_with("personaplex:") || model_id.starts_with("vllm-omni:") {
             self.voice_model = model_id;
             if Page::Voice.available_in_build() {
-                self.page = Page::Voice;
+                self.navigate(Page::Voice);
             }
         } else if model_id.starts_with("sdcpp-image:") || model_id.starts_with("sdcpp-video:") {
-            self.page = Page::Generate;
+            let is_video = model_id.starts_with("sdcpp-video:");
+            self.generation.switch_modality(is_video);
+            self.generation.select_model(model_id);
+            self.navigate(Page::Generate);
         } else {
             self.model = model_id;
             self.remember();
@@ -344,7 +347,9 @@ impl Desktop {
     }
 
     fn is_downloaded_model_in_use(&self, model_id: &str) -> bool {
-        self.model == model_id || self.voice_model == model_id
+        self.model == model_id
+            || self.voice_model == model_id
+            || self.generation.selected_model() == model_id
     }
 
     fn download_job_row(
