@@ -1,3 +1,4 @@
+pub(crate) mod downloads;
 mod knowledge;
 pub(crate) mod library;
 pub(crate) mod pirate;
@@ -325,11 +326,343 @@ impl Desktop {
             .child(panel)
     }
 
+    fn activate_downloaded_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        self.picker = None;
+        if model_id.starts_with("personaplex:") || model_id.starts_with("vllm-omni:") {
+            self.voice_model = model_id;
+            if Page::Voice.available_in_build() {
+                self.page = Page::Voice;
+            }
+        } else if model_id.starts_with("sdcpp-image:") || model_id.starts_with("sdcpp-video:") {
+            self.page = Page::Generate;
+        } else {
+            self.model = model_id;
+            self.remember();
+            self.page = Page::Chat;
+        }
+        cx.notify();
+    }
+
+    fn is_downloaded_model_in_use(&self, model_id: &str) -> bool {
+        self.model == model_id || self.voice_model == model_id
+    }
+
+    fn download_job_row(
+        &self,
+        id_prefix: &'static str,
+        i: usize,
+        job: &Value,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let status = job["status"].as_str().unwrap_or_default();
+        let failed = status == "failed";
+        let paused = status == "paused";
+        let completed = status == "completed";
+        let open = downloads::is_open_job(job);
+        let active = downloads::is_active_job(job);
+        let pct = downloads::job_percent(job);
+        let rate = job["id"]
+            .as_str()
+            .and_then(|id| self.download_tracker.rate(id));
+        let detail = downloads::job_detail(job, rate);
+        let title = downloads::job_title(job);
+        let resolved_model = downloads::resolve_completed_job_model(job, &self.models);
+        let show_bar = open && (pct.is_some() || active);
+        let bar_frac = match pct {
+            Some(p) => (p / 100.0).clamp(0.0, 1.0),
+            None if active => 0.12,
+            None => 0.0,
+        };
+        let bar_fill = if paused {
+            cx.theme().muted_foreground.opacity(0.45)
+        } else {
+            cx.theme().primary
+        };
+        let detail_color = if failed {
+            cx.theme().danger
+        } else {
+            cx.theme().muted_foreground
+        };
+
+        let mut controls = row().gap_1().items_center().flex_shrink_0();
+        if let Some(model_id) = resolved_model {
+            if self.is_downloaded_model_in_use(&model_id) {
+                controls = controls.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(radius::CONTROL))
+                        .bg(cx.theme().accent)
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("In use"),
+                );
+            } else {
+                let use_id = model_id;
+                let label = if compact { "Use" } else { "Use model" };
+                controls = controls.child(
+                    control((id_prefix, i * 16 + 15), label, true, cx)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.activate_downloaded_model(use_id.clone(), cx);
+                        })),
+                );
+            }
+        }
+        controls = controls.child(self.transfer_controls(id_prefix, i, job, cx));
+
+        column()
+            .gap_1()
+            .when(compact, |d| d.px_3().py_2())
+            .when(!compact, |d| d.pt_2())
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(if compact { 12. } else { 13. }))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title),
+                    )
+                    .when_some(pct.filter(|_| !completed), |r, p| {
+                        r.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{p:.0}%")),
+                        )
+                    })
+                    .when(completed, |r| {
+                        r.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().primary)
+                                .child("Done"),
+                        )
+                    }),
+            )
+            .when(show_bar, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(bar_frac))
+                                .rounded_full()
+                                .bg(bar_fill),
+                        ),
+                )
+            })
+            .child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(detail_color)
+                            .child(detail),
+                    )
+                    .child(controls),
+            )
+    }
+
+    pub(crate) fn download_tray(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        if self.picker == Some(Picker::Downloads) || self.page == Page::Downloads {
+            return None;
+        }
+        let visible = self
+            .download_tracker
+            .visible_tray_jobs(&self.downloads, std::time::Instant::now());
+        if visible.is_empty() {
+            return None;
+        }
+        let running = visible.iter().filter(|j| downloads::is_active_job(j)).count();
+        let queued = visible
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j["status"].as_str(),
+                    Some("pending" | "queued" | "paused")
+                )
+            })
+            .count();
+        let summary = match (running, queued) {
+            (r, q) if r > 0 && q > 0 => format!("{r} running · {q} queued"),
+            (r, 0) if r > 0 => format!("{r} running"),
+            (0, q) if q > 0 => format!("{q} queued"),
+            _ => "Finished".to_owned(),
+        };
+        let collapsed = self.download_tracker.tray_collapsed;
+        let chevron = if collapsed {
+            Glyph::ChevronUp
+        } else {
+            Glyph::ChevronDown
+        };
+        let mut tray = column()
+            .id("download-tray")
+            .absolute()
+            .bottom(px(16.))
+            .right(px(16.))
+            .w(px(348.))
+            .max_w(relative(0.92))
+            .rounded(px(radius::CARD))
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .occlude()
+            .child(
+                row()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        row()
+                            .id("download-tray-toggle")
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .cursor_pointer()
+                            .child(
+                                Icon::new(chevron)
+                                    .with_size(px(13.))
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Activity"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(cx.theme().secondary)
+                                    .text_size(px(11.))
+                                    .text_color(if running > 0 {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(summary),
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.download_tracker.tray_collapsed =
+                                    !v.download_tracker.tray_collapsed;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        control("download-tray-open", "Open", false, cx)
+                            .on_click(cx.listener(|v, _, w, cx| v.open_downloads(w, cx))),
+                    ),
+            );
+        if !collapsed {
+            let mut list = column()
+                .id("download-tray-list")
+                .max_h(px(280.))
+                .overflow_y_scroll();
+            for (i, job) in visible.iter().enumerate() {
+                list = list.child(self.download_job_row("tray-dl", i, job, true, cx));
+            }
+            tray = tray.child(list);
+            if let Some(err) = self.download_error.as_ref() {
+                tray = tray.child(div().px_3().pb_2().child(notice(err, cx)));
+            }
+        }
+        Some(tray)
+    }
+
     pub(crate) fn download_content(&self, cx: &Context<Self>) -> Div {
+        let running = self
+            .downloads
+            .iter()
+            .filter(|j| downloads::is_active_job(j))
+            .count();
+        let queued = self
+            .downloads
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j["status"].as_str(),
+                    Some("pending" | "queued" | "paused")
+                )
+            })
+            .count();
+        let has_finished = self.downloads.iter().any(|job| {
+            matches!(
+                job["status"].as_str(),
+                Some("completed" | "cancelled" | "canceled" | "failed")
+            )
+        });
+        let queue_summary = match (running, queued) {
+            (r, q) if r > 0 && q > 0 => Some(format!("{r} running · {q} queued")),
+            (r, 0) if r > 0 => Some(format!("{r} running")),
+            (0, q) if q > 0 => Some(format!("{q} queued")),
+            _ => None,
+        };
         let mut queue = section_card(cx).child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Download Queue"),
+            row()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    row()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Download Queue"),
+                        )
+                        .when_some(queue_summary, |r, text| {
+                            r.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(cx.theme().secondary)
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().primary)
+                                    .child(text),
+                            )
+                        }),
+                )
+                .when(has_finished, |r| {
+                    r.child(
+                        task(
+                            "clear-finished-downloads",
+                            "Clear Finished",
+                            A::ModelManage(requests::Edit::ClearFinished),
+                            cx,
+                        )
+                        .disabled(self.busy),
+                    )
+                }),
         );
         if self.downloads.is_empty() {
             queue = queue.child(
@@ -338,105 +671,8 @@ impl Desktop {
                     .child("No downloads"),
             );
         }
-        if self.page == Page::Downloads
-            && self.downloads.iter().any(|job| {
-                matches!(
-                    job["status"].as_str(),
-                    Some("completed" | "cancelled" | "failed")
-                )
-            })
-        {
-            queue = queue.child(
-                task(
-                    "clear-finished-downloads",
-                    "Clear Finished",
-                    A::ModelManage(requests::Edit::ClearFinished),
-                    cx,
-                )
-                .disabled(self.busy),
-            );
-        }
         for (i, job) in self.downloads.iter().enumerate() {
-            let dl_bytes = job["bytes_downloaded"].as_u64().unwrap_or_default();
-            let total_bytes = job["total_bytes"]
-                .as_u64()
-                .or_else(|| job["bytes_total"].as_u64())
-                .unwrap_or_default();
-            let mb = dl_bytes / 1_000_000;
-            let total_mb = total_bytes / 1_000_000;
-            let frac = if total_bytes > 0 {
-                (dl_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let status_str = text(&job["status"]);
-            let completed = status_str == "completed";
-            let model_id = text(&job["model_id"]);
-            let detail = job["error"]
-                .as_str()
-                .or(job["message"].as_str())
-                .unwrap_or_default();
-            let progress_text = if total_bytes > 0 {
-                format!(
-                    "{status_str} · {mb} / {total_mb} MB ({:.0}%)  {detail}",
-                    frac * 100.0
-                )
-            } else {
-                format!("{status_str} · {mb} MB  {detail}")
-            };
-            queue = queue.child(
-                column()
-                    .gap_1()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(
-                                column()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        div().truncate().child(text(
-                                            job.get("label")
-                                                .filter(|v| v.is_string())
-                                                .unwrap_or(&job["filename"]),
-                                        )),
-                                    )
-                                    .child(caption(progress_text, cx)),
-                            )
-                            .when(completed && !model_id.is_empty(), |r| {
-                                let use_id = model_id.clone();
-                                r.child(control(("use-dl", i), "Use model", true, cx).on_click(
-                                    cx.listener(move |v, _, _, cx| {
-                                        v.model = use_id.clone();
-                                        v.remember();
-                                        v.picker = None;
-                                        v.page = Page::Chat;
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
-                            .child(self.transfer(i, job, cx)),
-                    )
-                    .when(total_bytes > 0 && !completed, |d| {
-                        d.child(
-                            div()
-                                .w_full()
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(cx.theme().secondary)
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(frac))
-                                        .rounded_full()
-                                        .bg(cx.theme().primary),
-                                ),
-                        )
-                    }),
-            );
+            queue = queue.child(self.download_job_row("modal-dl", i, job, false, cx));
         }
         column()
             .w_full()
@@ -474,27 +710,29 @@ impl Desktop {
             )
     }
 
-    pub(crate) fn transfer(&self, i: usize, job: &Value, cx: &Context<Self>) -> Div {
-        if job["kind"] == "runtime-build"
-            && matches!(
-                job["status"].as_str(),
-                Some("pending" | "running" | "downloading" | "queued")
-            )
-        {
+    fn transfer_controls(
+        &self,
+        id_prefix: &'static str,
+        i: usize,
+        job: &Value,
+        cx: &Context<Self>,
+    ) -> Div {
+        if downloads::is_runtime_build(job) && downloads::is_open_job(job) {
             return row().child(task(
-                ("cancel-build", i),
+                (id_prefix, i * 16 + 14),
                 "Cancel build",
                 A::CancelBuild(text(&job["id"])),
                 cx,
             ));
         }
+        let status = job["status"].as_str().unwrap_or_default();
         let ops = transfer_ops(job);
-        let mut line = row();
+        let mut line = row().gap_1();
         for (j, op) in ops.iter().enumerate() {
             line = line.child(task(
-                ("transfer", i * 2 + j),
-                *op,
-                A::Transfer(text(&job["id"]), op.to_string()),
+                (id_prefix, i * 16 + j),
+                downloads::action_label(op, status),
+                A::Transfer(text(&job["id"]), (*op).to_owned()),
                 cx,
             ))
         }
@@ -564,14 +802,23 @@ impl Desktop {
             }
         }
         #[cfg(voice_enabled)]
-        {
+        if data["voice"].is_object() {
+            let voice_models = entries(&data["voice"]["models"]);
             let voice_license = &data["voice"]["license"];
             let voice_license_needed = voice_license["requires_acceptance"] == true
                 && voice_license["accepted"] != true;
+            if !voice_models.is_empty() || voice_license.is_object() {
+                body = body.child(heading("Voice"));
+                if let Some(summary) = data["voice"]["summary"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    body = body.child(summary.to_owned());
+                }
+            }
             if voice_license.is_object() {
                 let mut lic = column()
                     .gap(px(space::XS))
-                    .child(heading("Voice License"))
                     .child(caption(text(&voice_license["name"]), cx))
                     .child(caption(text(&voice_license["summary"]), cx));
                 for url in entries(&voice_license["urls"]) {
@@ -597,14 +844,18 @@ impl Desktop {
                 }
                 body = body.child(lic);
             }
-            for (i, entry) in entries(&data["voice"]["models"]).iter().enumerate() {
+            for (i, entry) in voice_models.iter().enumerate() {
                 if entry["kind"] == "vllm-omni"
                     || entry["kind"] == "personaplex"
                     || entry["kind"] == "streaming-asr"
                 {
                     body = body
-                        .child(heading("Voice"))
-                        .child(text(&entry["summary"]));
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(text(&entry["label"])),
+                        )
+                        .child(caption(text(&entry["summary"]), cx));
                     if entry["kind"] == "vllm-omni" && voice_license_needed {
                         body = body.child(caption(
                             "Accept the Fish Audio license terms above before downloading.",

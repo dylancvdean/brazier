@@ -396,7 +396,7 @@
   "voice_tiers": [
     {
       "id": "fish-realtime1-mini",
-      "min_gb": 160,
+      "min_gb": 96,
       "platforms": ["linux"],
       "requires_discrete_gpu": true,
       "summary": "Fish Realtime1-Mini on vLLM-Omni: full-duplex speech-to-speech with native tool calling, 320 ms turn detection, and S2-Pro synthesis.",

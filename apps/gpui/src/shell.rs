@@ -1163,7 +1163,16 @@ impl Desktop {
                     })),
             );
         }
-        let downloading = self.downloads.iter().any(session::downloading);
+        let open_downloads = self
+            .downloads
+            .iter()
+            .filter(|j| domains::models::downloads::is_open_job(j))
+            .count();
+        let active_downloads = self
+            .downloads
+            .iter()
+            .filter(|j| domains::models::downloads::is_active_job(j))
+            .count();
         let actions = group(cx)
             .child(
                 icon_button("commands", Glyph::Command, "Command Palette")
@@ -1171,11 +1180,50 @@ impl Desktop {
                     .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Commands, w, cx))),
             )
             .child(
-                icon_button("downloads", Glyph::Download, "Downloads")
+                crate::ember::button("downloads")
                     .ghost()
-                    .when(downloading || section == Page::Downloads, |b| {
-                        b.text_color(cx.theme().primary)
-                    })
+                    .h(px(28.))
+                    .px(px(if open_downloads > 0 { 8. } else { 6. }))
+                    .rounded(px(radius::CONTROL))
+                    .tooltip("Downloads")
+                    .when(
+                        active_downloads > 0 || open_downloads > 0 || section == Page::Downloads,
+                        |d| d.text_color(cx.theme().primary),
+                    )
+                    .when(section == Page::Downloads, |d| d.bg(cx.theme().accent))
+                    .child(
+                        row()
+                            .gap(px(5.))
+                            .items_center()
+                            .child(Icon::new(Glyph::Download).with_size(px(15.)).text_color(
+                                if active_downloads > 0 || section == Page::Downloads {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().foreground
+                                },
+                            ))
+                            .when(open_downloads > 0, |r| {
+                                r.child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(if active_downloads > 0 {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().secondary
+                                        })
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if active_downloads > 0 {
+                                            cx.theme().primary_foreground
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(open_downloads.to_string()),
+                                )
+                            }),
+                    )
                     .on_click(cx.listener(|v, _, w, cx| v.open_downloads(w, cx))),
             )
             .child(

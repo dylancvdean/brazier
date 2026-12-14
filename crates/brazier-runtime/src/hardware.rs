@@ -26,6 +26,11 @@ pub struct HardwareInfo {
     /// draws on system memory and reporting a separate figure would be a
     /// fiction.
     pub vram_bytes: Option<u64>,
+    /// Aggregate dedicated video memory across all GPUs on multi-GPU hosts.
+    /// Multi-GPU runtimes like vLLM-Omni can span cards, so voice/omni
+    /// recommendations size against this when present.
+    #[serde(default)]
+    pub total_vram_bytes: Option<u64>,
     /// Memory that a Vulkan backend can use for model weights. On a discrete
     /// GPU this is dedicated VRAM; on an AMD APU it is the kernel-reported GTT
     /// aperture, which is a safer placement ceiling than all system RAM.
@@ -328,45 +333,51 @@ fn run_all_lines(program: &str, args: &[&str]) -> Option<Vec<String>> {
 /// The DRM sysfs node `mem_info_vram_total` exists on AMD APUs too, where it
 /// reports only a small firmware carveout. The caller decides whether a small
 /// value is meaningful after it has combined this result with KFD topology.
-fn vram_bytes() -> Option<u64> {
+fn vram_bytes() -> (Option<u64>, Option<u64>) {
     if let Some(lines) = run_all_lines(
         "nvidia-smi",
         &["--query-gpu=memory.total", "--format=csv,noheader,nounits"],
     ) {
-        // nvidia-smi reports mebibytes. The largest card wins, since that is
-        // the one a model would be loaded onto.
+        // nvidia-smi reports mebibytes. Single-GPU sizing uses the largest card;
+        // multi-GPU runtimes (like vLLM-Omni) also inspect aggregate VRAM.
         let mut best = 0_u64;
+        let mut total = 0_u64;
         for line in lines {
             if let Ok(mib) = line.trim().parse::<u64>() {
                 best = best.max(mib);
+                total = total.saturating_add(mib);
             }
         }
         if best > 0 {
-            return Some(best * 1024 * 1024);
+            return (
+                Some(best * 1024 * 1024),
+                Some(total.saturating_mul(1024 * 1024)),
+            );
         }
     }
     #[cfg(target_os = "linux")]
     {
-        // AMD and Intel expose it through the DRM sysfs nodes. The largest card
-        // wins, since that is the one a model would be loaded onto.
+        // AMD and Intel expose it through the DRM sysfs nodes.
         let mut best = 0_u64;
+        let mut total = 0_u64;
         for entry in std::fs::read_dir("/sys/class/drm")
             .into_iter()
             .flatten()
             .flatten()
         {
-            let total = entry.path().join("device").join("mem_info_vram_total");
-            if let Ok(text) = std::fs::read_to_string(total)
+            let total_path = entry.path().join("device").join("mem_info_vram_total");
+            if let Ok(text) = std::fs::read_to_string(total_path)
                 && let Ok(bytes) = text.trim().parse::<u64>()
             {
                 best = best.max(bytes);
+                total = total.saturating_add(bytes);
             }
         }
         if best > 0 {
-            return Some(best);
+            return (Some(best), Some(total));
         }
     }
-    None
+    (None, None)
 }
 
 /// The amount of shared system memory that amdgpu exposes to GPU clients.
@@ -525,17 +536,17 @@ fn detect_uncached() -> HardwareInfo {
     let gpus = amd_gpus();
     let amd_apu_only = !gpus.is_empty() && gpus.iter().all(|gpu| gpu.integrated);
     let intel = intel_gpu();
-    let raw_vram = vram_bytes();
+    let (raw_vram, raw_total_vram) = vram_bytes();
     // An integrated device's small firmware carveout is not a model-placement
     // budget. A multi-gigabyte DRM value, however, is decisive evidence of a
     // discrete card even if KFD topology happened to report it as integrated.
     let integrated_only = amd_apu_only || matches!(intel, Some(true));
-    let vram = if integrated_only && raw_vram.is_some_and(|bytes| bytes < MIN_DEDICATED_VRAM_BYTES)
-    {
-        None
-    } else {
-        raw_vram
-    };
+    let (vram, total_vram) =
+        if integrated_only && raw_vram.is_some_and(|bytes| bytes < MIN_DEDICATED_VRAM_BYTES) {
+            (None, None)
+        } else {
+            (raw_vram, raw_total_vram)
+        };
     let amd_apu = amd_apu_only && vram.is_none();
     // An Intel iGPU with no discrete VRAM anywhere draws on system memory, the
     // same situation an AMD APU is in. A discrete Intel Arc (or any discrete
@@ -669,6 +680,7 @@ fn detect_uncached() -> HardwareInfo {
             .unwrap_or(1),
         memory_bytes: system_memory,
         vram_bytes: vram,
+        total_vram_bytes: total_vram,
         gpu_offload_memory_bytes: gpu_offload_memory,
         usable_model_memory_bytes: usable_model_memory_bytes(vram, system_memory),
         gpu: gpu_name.or_else(|| {
@@ -726,6 +738,7 @@ mod tests {
             logical_cpus: 8,
             memory_bytes: Some(64 * 1024 * 1024 * 1024),
             vram_bytes: None,
+            total_vram_bytes: None,
             gpu_offload_memory_bytes: None,
             usable_model_memory_bytes: Some(64 * 1024 * 1024 * 1024),
             gpu: Some("AMD GPU".into()),
@@ -748,6 +761,7 @@ mod tests {
             logical_cpus: 16,
             memory_bytes: Some(32 * 1024 * 1024 * 1024),
             vram_bytes: None,
+            total_vram_bytes: None,
             gpu_offload_memory_bytes: Some(32 * 1024 * 1024 * 1024),
             usable_model_memory_bytes: Some(32 * 1024 * 1024 * 1024),
             gpu: Some("Intel GPU".into()),
@@ -774,6 +788,7 @@ mod tests {
             logical_cpus: 16,
             memory_bytes: Some(64 * 1024 * 1024 * 1024),
             vram_bytes: Some(16 * 1024 * 1024 * 1024),
+            total_vram_bytes: Some(16 * 1024 * 1024 * 1024),
             gpu_offload_memory_bytes: Some(16 * 1024 * 1024 * 1024),
             usable_model_memory_bytes: Some(16 * 1024 * 1024 * 1024),
             gpu: Some("Intel Arc".into()),

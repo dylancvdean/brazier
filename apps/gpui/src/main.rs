@@ -79,6 +79,7 @@ struct Desktop {
     chats: Vec<Value>,
     models: Vec<Value>,
     downloads: Vec<Value>,
+    download_tracker: domains::models::downloads::DownloadTracker,
     download_action: bool,
     download_error: Option<String>,
     pending_browser: std::collections::HashMap<String, (Value, Value)>,
@@ -231,10 +232,15 @@ impl Desktop {
         .detach();
         cx.spawn(async move |this, cx| {
             let mut tick = 0u64;
+            let mut fast_downloads = false;
             loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(3))
-                    .await;
+                let wait = if fast_downloads {
+                    std::time::Duration::from_millis(1200)
+                } else {
+                    std::time::Duration::from_secs(3)
+                };
+                cx.background_executor().timer(wait).await;
+                let mut next_fast = false;
                 if this
                     .update(cx, |view, cx| {
                         tick = tick.wrapping_add(1);
@@ -246,6 +252,15 @@ impl Desktop {
                             view.connections.expire();
                             cx.notify();
                         }
+                        let active_downloads = view.downloads.iter().any(session::downloading);
+                        let tray_visible = !view
+                            .download_tracker
+                            .visible_tray_jobs(&view.downloads, std::time::Instant::now())
+                            .is_empty();
+                        next_fast = active_downloads || view.picker == Some(Picker::Downloads);
+                        if !active_downloads && tray_visible {
+                            cx.notify();
+                        }
                         if view.busy || view.polling {
                             return;
                         }
@@ -253,6 +268,11 @@ impl Desktop {
                         let poll = match &view.page {
                             _ if invites && view.connections.pending() => Poll::Devices,
                             _ if view.picker == Some(Picker::Downloads) => Poll::Downloads,
+                            _ if active_downloads
+                                && (view.page != Page::Chat || tick.is_multiple_of(2)) =>
+                            {
+                                Poll::Downloads
+                            }
                             Page::Chat
                                 if !view.options.private
                                     && !view.chat.is_empty()
@@ -268,13 +288,10 @@ impl Desktop {
                             {
                                 Poll::Agent(id.clone())
                             }
-                            Page::Models | Page::Downloads
-                                if tick.is_multiple_of(5)
-                                    || view.downloads.iter().any(session::downloading) =>
-                            {
+                            Page::Models | Page::Downloads if tick.is_multiple_of(5) => {
                                 Poll::Models
                             }
-                            _ if view.downloads.iter().any(session::downloading) => Poll::Downloads,
+                            _ if active_downloads => Poll::Downloads,
                             _ => return,
                         };
                         view.polling = view.jobs.send(Job::Poll(poll)).is_ok();
@@ -283,6 +300,7 @@ impl Desktop {
                 {
                     break;
                 }
+                fast_downloads = next_fast;
             }
         })
         .detach();
@@ -310,6 +328,7 @@ impl Desktop {
             chats: vec![],
             models: vec![],
             downloads: vec![],
+            download_tracker: Default::default(),
             download_action: false,
             download_error: None,
             pending_browser: Default::default(),
@@ -523,12 +542,16 @@ impl Desktop {
             }
             return;
         }
-        if self.picker == Some(Picker::Downloads)
-            && matches!(
-                job,
-                Job::Work(Command::Download(..) | Command::Transfer(..) | Command::CancelBuild(_))
+        let is_download_cmd = matches!(
+            job,
+            Job::Work(
+                Command::Download(..)
+                    | Command::Transfer(..)
+                    | Command::CancelBuild(_)
+                    | Command::ModelManage(domains::models::requests::Edit::ClearFinished)
             )
-        {
+        );
+        if is_download_cmd && (self.picker == Some(Picker::Downloads) || self.picker.is_none()) {
             self.download_error = None;
             self.busy = self.jobs.send(job).is_ok();
             self.download_action = self.busy;
@@ -722,7 +745,17 @@ impl Desktop {
                     self.receive(*event, window, cx);
                 }
             }
-            Event::Downloads(downloads) => self.downloads = downloads,
+            Event::Downloads(downloads) => {
+                let completed = self.download_tracker.observe(
+                    &self.downloads,
+                    &downloads,
+                    std::time::Instant::now(),
+                );
+                self.downloads = downloads;
+                if completed && !self.busy && !self.polling {
+                    self.polling = self.jobs.send(Job::Poll(session::Poll::Models)).is_ok();
+                }
+            }
             Event::Devices(data) => {
                 if self.showing_invitations() {
                     self.connections.update_devices(data);
@@ -1206,6 +1239,11 @@ impl Desktop {
                     self.reset_chat(false, window, cx);
                 }
                 self.models = models;
+                self.download_tracker.observe(
+                    &self.downloads,
+                    &downloads,
+                    std::time::Instant::now(),
+                );
                 self.downloads = downloads;
                 if !self.welcome.initialized {
                     self.welcome.initialized = true;
@@ -1381,7 +1419,12 @@ impl Desktop {
                 }
                 if std::mem::take(&mut self.download_action) {
                     self.download_error = result.err().map(|e| format!("{e:#}"));
+                    let tray_visible = !self
+                        .download_tracker
+                        .visible_tray_jobs(&self.downloads, std::time::Instant::now())
+                        .is_empty();
                     if self.picker != Some(Picker::Downloads)
+                        && !tray_visible
                         && let Some(error) = self.download_error.take()
                     {
                         self.status = error;
@@ -1752,6 +1795,7 @@ impl Render for Desktop {
                     .when(self.sidebar_visible, |d| d.child(self.sidebar(cx)))
                     .child(pane),
             )
+            .when_some(self.download_tray(cx), |d, tray| d.child(tray))
             .when(self.picker.is_some(), |d| d.child(self.picker_overlay(cx)))
             .when_some(self.chat_image_overlay(cx), |d, preview| d.child(preview))
     }
