@@ -772,19 +772,32 @@ pub async fn run(
         native_tools,
     }));
 
+    let resolved_persona = if config.persona.trim().is_empty() {
+        text(&session["persona_text"])
+    } else {
+        config.persona.clone()
+    };
     let result = if wire_protocol == "openai-realtime-duplex" {
         talk_vllm_omni(
             api,
             &id,
             &session,
-            &config.persona,
+            &resolved_persona,
             &stream_path,
             events,
             jobs,
         )
         .await
     } else {
-        talk_moshi(api, &session, &config.persona, &stream_path, events, jobs).await
+        talk_moshi(
+            api,
+            &session,
+            &resolved_persona,
+            &stream_path,
+            events,
+            jobs,
+        )
+        .await
     };
 
     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Ending)));
