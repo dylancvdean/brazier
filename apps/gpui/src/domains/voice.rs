@@ -60,6 +60,7 @@ fn voice_agent_tool_options<'a>(
 #[derive(Clone, Debug)]
 pub(crate) struct VoiceState {
     pub phase: VoicePhase,
+    active_setup: Option<(VoiceTarget, VoiceRouting, AsrPreference, AsrAvailability)>,
     pub target: VoiceTarget,
     pub routing: VoiceRouting,
     pub asr_preference: AsrPreference,
@@ -79,6 +80,7 @@ pub(crate) struct VoiceState {
     pub agent_working: bool,
     pub agent_stream: String,
     pub pending_approval: Option<Value>,
+    approval_submitting: Option<String>,
     pub agent_sessions: std::collections::HashMap<String, String>,
     pub agent_permission_mode: String,
     pub enabled_tools: Vec<String>,
@@ -93,6 +95,7 @@ impl Default for VoiceState {
     fn default() -> Self {
         Self {
             phase: VoicePhase::Idle,
+            active_setup: None,
             target: VoiceTarget::Chat,
             routing: VoiceRouting::Auto,
             asr_preference: AsrPreference::Auto,
@@ -112,6 +115,7 @@ impl Default for VoiceState {
             agent_working: false,
             agent_stream: String::new(),
             pending_approval: None,
+            approval_submitting: None,
             agent_sessions: std::collections::HashMap::new(),
             agent_permission_mode: "ask".into(),
             enabled_tools: Vec::new(),
@@ -150,7 +154,8 @@ impl VoiceState {
         toggle_voice_tool(&mut self.enabled_tools, name);
     }
 
-    pub(crate) fn on_start(&mut self) {
+    pub(crate) fn on_start(&mut self, config: &LiveSessionConfig) {
+        self.active_setup = Some((config.target, config.routing, config.asr_preference, config.asr_available));
         self.phase = VoicePhase::Starting;
         self.playback_muted = false;
         self.input_level = 0.0;
@@ -164,11 +169,13 @@ impl VoiceState {
         self.agent_working = false;
         self.agent_stream.clear();
         self.pending_approval = None;
+        self.approval_submitting = None;
         self.notice.clear();
         self.show_config = false;
     }
 
     pub(crate) fn on_done(&mut self) {
+        self.active_setup = None;
         self.phase = VoicePhase::Idle;
         self.playback_muted = false;
         self.input_level = 0.0;
@@ -178,10 +185,15 @@ impl VoiceState {
         self.chat_working = false;
         self.agent_working = false;
         self.pending_approval = None;
+        self.approval_submitting = None;
     }
 
     pub(crate) fn task_working(&self) -> bool {
         self.chat_working || self.agent_working
+    }
+
+    fn active_target(&self) -> VoiceTarget {
+        self.active_setup.map_or(self.target, |(target, ..)| target)
     }
 }
 
@@ -221,6 +233,11 @@ impl Desktop {
     pub(crate) fn handle_voice_event(&mut self, ev: VoiceEvent) {
         match ev {
             VoiceEvent::Phase(phase) => {
+                if self.voice.phase == VoicePhase::Ending
+                    && matches!(phase, VoicePhase::Starting | VoicePhase::Live)
+                {
+                    return;
+                }
                 self.voice.phase = phase;
                 if phase == VoicePhase::Live {
                     self.status = "Listening".into();
@@ -298,6 +315,34 @@ impl Desktop {
             VoiceEvent::ApprovalResolved => {
                 self.voice.pending_approval = None;
             }
+            VoiceEvent::ApprovalCancelled => {
+                self.voice.pending_approval = None;
+                self.voice.approval_submitting = None;
+            }
+            VoiceEvent::ApprovalSubmitting(id) => {
+                if self.voice.pending_approval.as_ref().is_some_and(|approval| approval["id"] == id) {
+                    self.voice.approval_submitting = Some(id);
+                }
+            }
+            VoiceEvent::ApprovalSubmitted { id, approve, spoken, error } => {
+                if self.voice.approval_submitting.as_deref() != Some(&id) {
+                    return;
+                }
+                self.voice.approval_submitting = None;
+                if let Some(error) = error {
+                    self.voice.notice = error;
+                    if spoken {
+                        self.voice.route_status = "Approval decision was not accepted".into();
+                    }
+                } else {
+                    if self.voice.pending_approval.as_ref().is_some_and(|approval| approval["id"] == id) {
+                        self.voice.pending_approval = None;
+                    }
+                    if spoken {
+                        self.voice.route_status = if approve { "Approved once by voice" } else { "Refused by voice" }.into();
+                    }
+                }
+            }
             VoiceEvent::AgentSessionBound(chat_id, session) => {
                 let id = text(&session["id"]);
                 if !id.is_empty() {
@@ -319,14 +364,15 @@ impl Desktop {
     }
 
     fn voice_status_label(&self) -> &'static str {
-        if !self.voice_live {
-            return match self.voice.phase {
-                VoicePhase::Starting => "Starting",
-                VoicePhase::Ending => "Ending",
-                _ => "Ready",
-            };
+        match self.voice.phase {
+            VoicePhase::Starting => return "Starting",
+            VoicePhase::Ending => return "Ending",
+            VoicePhase::Idle => return "Ready",
+            VoicePhase::Live => {}
         }
-        if self.voice.pending_approval.is_some() {
+        if self.voice.approval_submitting.is_some() {
+            "Submitting decision"
+        } else if self.voice.pending_approval.is_some() {
             "Approval needed"
         } else if self.muted {
             "Muted"
@@ -392,16 +438,16 @@ impl Desktop {
             body = body.child(self.voice_activity_card(avail, cx));
         }
 
-        if self.voice_live {
+        if let Some((target, routing, asr, _)) = self.voice.active_setup {
             body = body.child(
                 row()
                     .justify_between()
                     .child(caption(
                         format!(
                             "Target: {} · Routing: {} · ASR: {}",
-                            self.voice.target.label(),
-                            self.voice.routing.label(),
-                            self.voice.asr_preference.label()
+                            target.label(),
+                            routing.label(),
+                            asr.label()
                         ),
                         cx,
                     ))
@@ -411,7 +457,7 @@ impl Desktop {
                             if self.voice.show_config {
                                 "Hide setup"
                             } else {
-                                "Session setup"
+                                "Next-call setup"
                             },
                             false,
                             cx,
@@ -430,7 +476,7 @@ impl Desktop {
 
         if !self.voice.chat_stream.is_empty()
             || !self.voice.agent_stream.is_empty()
-            || (self.voice.target != VoiceTarget::Neither && !self.messages.is_empty())
+            || (self.voice.active_target() != VoiceTarget::Neither && !self.messages.is_empty())
         {
             body = body.child(self.voice_conversation_card(cx));
         }
@@ -536,7 +582,7 @@ impl Desktop {
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
                     v.muted = !v.muted;
-                    let _ = v.jobs.send(Job::Mute(v.muted));
+                    v.foreground_control(Job::Mute(v.muted));
                     cx.notify();
                 })),
             );
@@ -553,9 +599,7 @@ impl Desktop {
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
                     v.voice.playback_muted = !v.voice.playback_muted;
-                    let _ = v
-                        .jobs
-                        .send(Job::Voice(VoiceJob::StopSpeaking(v.voice.playback_muted)));
+                    v.foreground_control(Job::Voice(VoiceJob::StopSpeaking(v.voice.playback_muted)));
                     cx.notify();
                 })),
             );
@@ -563,7 +607,7 @@ impl Desktop {
                 controls = controls.child(
                     control("voice-cancel-task", "Cancel task", false, cx).on_click(cx.listener(
                         |v, _, _, cx| {
-                            let _ = v.jobs.send(Job::Voice(VoiceJob::CancelTask));
+                            v.foreground_control(Job::Voice(VoiceJob::CancelTask));
                             cx.notify();
                         },
                     )),
@@ -572,7 +616,7 @@ impl Desktop {
             controls = controls.child(
                 control("voice-hangup", "End call", true, cx).on_click(cx.listener(
                     |v, _, _, cx| {
-                        let _ = v.jobs.send(Job::Stop);
+                        v.cancel_foreground();
                         v.voice.phase = VoicePhase::Ending;
                         v.status = "Ending call…".into();
                         cx.notify();
@@ -624,6 +668,10 @@ impl Desktop {
     }
 
     fn voice_activity_card(&self, avail: AsrAvailability, cx: &Context<Self>) -> Div {
+        let (asr, avail) = self.voice.active_setup.map_or(
+            (self.voice.asr_preference, avail),
+            |(_, _, asr, active_avail)| (asr, active_avail),
+        );
         let mic_pct = meter_percent(self.voice.input_level);
         let out_pct = meter_percent(self.voice.output_level);
         let mic_state = if self.muted {
@@ -700,7 +748,7 @@ impl Desktop {
                         format!(
                             "Noise floor {:.3} · ASR: {}",
                             self.voice.noise_floor,
-                            routing::resolve_asr_engine(self.voice.asr_preference, avail)
+                            routing::resolve_asr_engine(asr, avail)
                                 .map(routing::asr_engine_label)
                                 .unwrap_or("Unavailable")
                         ),
@@ -783,6 +831,7 @@ impl Desktop {
             .as_str()
             .unwrap_or("host");
         let approve_id = id.clone();
+        let submitting = self.voice.approval_submitting.is_some() || self.foreground_controls.is_none();
         let deny_id = id;
 
         section_card(cx)
@@ -805,16 +854,16 @@ impl Desktop {
                     .child(summary.to_owned()),
             )
             .child(caption(
-                "Approvals are single-use. Click below or say \"yes\" / \"no\".",
+                if submitting { "Submitting approval decision…" } else { "Approvals are single-use. Click below or say \"yes\" / \"no\"." },
                 cx,
             ))
             .child(
                 row()
                     .gap(px(space::SM))
                     .child(
-                        control("voice-approve", "Approve once", true, cx).on_click(cx.listener(
+                        control("voice-approve", "Approve once", true, cx).disabled(submitting).on_click(cx.listener(
                             move |v, _, _, cx| {
-                                let _ = v.jobs.send(Job::Voice(VoiceJob::DecideApproval {
+                                v.foreground_control(Job::Voice(VoiceJob::DecideApproval {
                                     id: approve_id.clone(),
                                     approve: true,
                                 }));
@@ -823,9 +872,9 @@ impl Desktop {
                         )),
                     )
                     .child(
-                        control("voice-refuse", "Refuse", false, cx).on_click(cx.listener(
+                        control("voice-refuse", "Refuse", false, cx).disabled(submitting).on_click(cx.listener(
                             move |v, _, _, cx| {
-                                let _ = v.jobs.send(Job::Voice(VoiceJob::DecideApproval {
+                                v.foreground_control(Job::Voice(VoiceJob::DecideApproval {
                                     id: deny_id.clone(),
                                     approve: false,
                                 }));
@@ -851,10 +900,13 @@ impl Desktop {
                     div()
                         .text_size(px(type_scale::BODY))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Session configuration"),
+                        .child(if self.voice_live { "Next-call configuration" } else { "Session configuration" }),
                 ),
         );
 
+        if self.voice_live {
+            config = config.child(caption("Edits here apply to your next call, not the active call.", cx));
+        }
         if !voice_enabled {
             return config.child(notice("This host needs a voice-enabled daemon.", cx));
         }
@@ -1348,7 +1400,7 @@ impl Desktop {
                     div()
                         .text_size(px(type_scale::BODY))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(if self.voice.target == VoiceTarget::Agent {
+                        .child(if self.voice.active_target() == VoiceTarget::Agent {
                             "Routed agent output"
                         } else {
                             "Shared conversation"
@@ -1455,7 +1507,7 @@ fn toggle_voice_tool(tools: &mut Vec<String>, name: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{VoicePhase, VoiceState, meter_percent, voice_agent_tool_options, voice_catalog};
+    use super::{AsrPreference, LiveSessionConfig, VoicePhase, VoiceRouting, VoiceState, VoiceTarget, meter_percent, voice_agent_tool_options, voice_catalog};
 
     #[core::prelude::v1::test]
     fn successful_bind_clears_pending_edits_and_uses_current_session_tools() {
@@ -1556,10 +1608,28 @@ mod tests {
         assert_eq!(state.phase, VoicePhase::Idle);
         assert!(state.show_config);
 
-        state.on_start();
+        state.on_start(&LiveSessionConfig {
+            voice_model: String::new(),
+            persona: String::new(),
+            speaker: String::new(),
+            target: VoiceTarget::Agent,
+            routing: VoiceRouting::Auto,
+            asr_preference: AsrPreference::Whisper,
+            asr_available: Default::default(),
+            interrupt_cancels_agent: false,
+            conversation_id: String::new(),
+            conversation_summary: None,
+            recent_messages: vec![],
+            chat_model: String::new(),
+            chat_options: Default::default(),
+            agent_session_id: None,
+        });
         assert_eq!(state.phase, VoicePhase::Starting);
         assert!(!state.show_config);
         assert!(!state.playback_muted);
+        state.target = VoiceTarget::Neither;
+        assert_eq!(state.active_target(), VoiceTarget::Agent);
+        assert_eq!(state.active_setup.unwrap().2, AsrPreference::Whisper);
 
         state.chat_working = true;
         state.playback_muted = true;
@@ -1571,6 +1641,7 @@ mod tests {
         assert!(!state.task_working());
         assert!(!state.playback_muted);
         assert!(state.pending_approval.is_none());
+        assert!(state.active_setup.is_none());
     }
 
     #[core::prelude::v1::test]

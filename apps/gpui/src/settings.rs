@@ -220,6 +220,12 @@ impl Form {
         }
         Ok(changes)
     }
+
+    pub(crate) fn acknowledge(&mut self, patch: &serde_json::Map<String, Value>) {
+        for (key, value) in patch {
+            self.original[key] = value.clone();
+        }
+    }
 }
 
 fn action(

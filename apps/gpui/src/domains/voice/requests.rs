@@ -555,17 +555,10 @@ where
                                         }
                                     }
                                     Some("approval-required") => {
-                                        let approval = v["approval"].clone();
-                                        on_approval(Some(approval.clone()));
-                                        let _ = events.unbounded_send(Event::Voice(
-                                            VoiceEvent::ApprovalRequired(approval),
-                                        ));
+                                        on_approval(Some(v["approval"].clone()));
                                     }
                                     Some("approval-resolved") => {
                                         on_approval(None);
-                                        let _ = events.unbounded_send(Event::Voice(
-                                            VoiceEvent::ApprovalResolved,
-                                        ));
                                     }
                                     Some("run-completed")
                                     | Some("run-cancelled")

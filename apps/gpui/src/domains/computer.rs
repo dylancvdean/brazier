@@ -281,10 +281,12 @@ impl Desktop {
                 .justify_between()
                 .child(panel_title(Glyph::Monitor, "Desktop Control Review", cx))
                 .child(
-                    control("end-control", "Stop desktop control", true, cx).on_click(cx.listener(
+                    control("end-control", "Stop desktop control", true, cx)
+                        .disabled(self.foreground_controls.is_none())
+                        .on_click(cx.listener(
                         |v, _, _, cx| {
                             v.decision = None;
-                            let _ = v.jobs.send(Job::Stop);
+                            v.cancel_foreground();
                             cx.notify();
                         },
                     )),
@@ -539,8 +541,8 @@ impl Desktop {
                                     "Deny",
                                     A::Review(id.to_owned(), pending.clone(), false),
                                     cx,
-                                ))
-                                .child(control("approve", "Approve once", true, cx).on_click(
+                                ).disabled(self.busy))
+                                .child(control("approve", "Approve once", true, cx).disabled(self.busy).on_click(
                                     cx.listener({
                                         let review =
                                             A::Review(id.to_owned(), pending.clone(), true);

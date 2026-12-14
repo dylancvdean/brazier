@@ -253,7 +253,7 @@ pub async fn try_followup(
     if let Some(existing) = runs.iter().find(|r| r["id"] == run.to_string()) {
         return Ok(Some(existing.clone()));
     }
-    if runs.iter().any(crate::session::active_run) {
+    if runs.iter().any(crate::session::occupied_run) {
         return Ok(None);
     }
     start_run(api, id, run, prompt).await.map(Some)
@@ -296,8 +296,9 @@ mod tests {
         let token = uuid::Uuid::new_v4();
         let server = tokio::spawn(async move {
             let mut pending = true;
+            let mut interrupted = false;
             let mut accepted = false;
-            for _ in 0..13 {
+            for _ in 0..15 {
                 let (stream, _) = listener.accept().await?;
                 let mut stream = BufReader::new(stream);
                 let mut line = String::new();
@@ -346,6 +347,8 @@ mod tests {
                             json!({"data":[{"id":token,"status":"running"}]})
                         } else if pending {
                             json!({"data":[{"id":"first","status":"awaiting-approval","approvalId":"review"}]})
+                        } else if interrupted {
+                            json!({"data":[{"id":"first","status":"interrupted","canResume":false}]})
                         } else {
                             json!({"data":[{"id":"first","status":"completed"}]})
                         }
@@ -355,10 +358,16 @@ mod tests {
                             "decision":"approve","scope":"once","expected_execution_location":{"kind":"daemon"}
                         }));
                         pending = false;
+                        interrupted = true;
+                        json!({})
+                    }
+                    ("POST", "/api/v1/agent/sessions/task/runs/first/cancel") => {
+                        assert!(interrupted);
+                        interrupted = false;
                         json!({})
                     }
                     ("POST", "/api/v1/agent/sessions/task/runs") => {
-                        assert!(!pending && !accepted);
+                        assert!(!pending && !interrupted && !accepted);
                         assert_eq!(serde_json::from_slice::<Value>(&body)?["runId"], token.to_string());
                         accepted = true;
                         json!({"id":token,"status":"running"})
@@ -395,6 +404,14 @@ mod tests {
         execute(
             &api,
             Action::Decide("task".into(), "first".into(), snapshot["approvals"]["review"].clone(), true, "once"),
+            &events,
+            &mut jobs,
+            &mut String::new(),
+        ).await?;
+        assert!(try_followup(&api, "task", token, "next").await?.is_none());
+        execute(
+            &api,
+            Action::CancelRun("task".into(), "first".into()),
             &events,
             &mut jobs,
             &mut String::new(),

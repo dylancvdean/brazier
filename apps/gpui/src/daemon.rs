@@ -9,6 +9,7 @@ use std::{
 };
 
 pub struct Daemon {
+    pub(crate) generation: u64,
     client: Client,
     origin: String,
     key: String,
@@ -93,6 +94,7 @@ impl Daemon {
     ) -> Result<(Self, Value)> {
         ensure!(!key.is_empty(), "Missing credential");
         let api = Self {
+            generation: 0,
             local_control: None,
             client,
             origin,
@@ -122,6 +124,7 @@ impl Daemon {
     /// Shared HTTP connection pool, without process ownership or desktop authority.
     pub fn background_client(&self) -> Self {
         Self {
+            generation: self.generation,
             client: self.client.clone(),
             origin: self.origin.clone(),
             key: self.key.clone(),
@@ -191,6 +194,7 @@ impl Daemon {
                     .context("Missing desktop key")?
                     .to_owned();
                 return Ok(Self {
+                    generation: 0,
                     client,
                     origin: origin.to_owned(),
                     key,
@@ -232,6 +236,7 @@ impl Daemon {
     #[cfg(test)]
     pub fn test_daemon(proof: Option<&str>) -> Self {
         Self {
+            generation: 0,
             client: Client::new(),
             origin: "http://127.0.0.1:1234".into(),
             key: "fixture".into(),

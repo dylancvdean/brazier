@@ -119,7 +119,7 @@ async fn reopening_a_streaming_conversation_selects_it_again(cx: &mut TestAppCon
                 options: Default::default(),
                 branching: false,
             });
-            assert!(matches!(requests.try_recv(), Ok(Job::Send { .. })));
+            assert!(matches!(requests.try_recv(), Ok(Job::Turn(_, job)) if matches!(*job, Job::Send { .. })));
             v.new_chat(false, w, cx);
             let reply = vec![json!({"id":"a","role":"assistant","content":"Answer"})];
             v.receive(Event::StreamThread(id.into(), reply.clone()), w, cx);
@@ -417,7 +417,9 @@ async fn composer_popovers_and_return(cx: &mut TestAppContext) {
         w.press("enter", cx);
     })
     .await;
-    assert!(matches!(requests.try_recv(), Ok(Job::Send{prompt, ..}) if prompt == "hello"));
+    assert!(
+        matches!(requests.try_recv(), Ok(Job::Turn(_, job)) if matches!(&*job, Job::Send{prompt, ..} if prompt == "hello"))
+    );
 }
 
 #[gpui_kit::test]
@@ -850,17 +852,20 @@ async fn background_keeps_work_and_drafts_but_stops_interactive_capture(cx: &mut
             assert_eq!(v.draft.read(cx).value().as_ref(), "unfinished draft");
             assert!(v.streaming);
             v.streaming = false;
+            let (controls, mut control_requests) = tokio::sync::mpsc::unbounded_channel();
+            v.foreground_controls = Some(controls);
             v.voice_live = true;
             v.stop_interactive_capture();
-            assert!(matches!(requests.try_recv(), Ok(Job::Stop)));
+            assert!(matches!(control_requests.try_recv(), Ok(Job::Stop)));
             v.voice_live = false;
             v.dictating = true;
             v.stop_interactive_capture();
-            assert!(matches!(requests.try_recv(), Ok(Job::Stop)));
+            assert!(matches!(control_requests.try_recv(), Ok(Job::Stop)));
             v.dictating = false;
             v.page = Page::Control;
             v.stop_interactive_capture();
-            assert!(matches!(requests.try_recv(), Ok(Job::Stop)));
+            assert!(matches!(control_requests.try_recv(), Ok(Job::Stop)));
+            assert!(requests.try_recv().is_err());
         });
     })
     .await;
@@ -899,7 +904,7 @@ async fn generation_enter_submits_multiline_prompt(cx: &mut TestAppContext) {
     })
     .await;
     assert!(
-        matches!(requests.try_recv(), Ok(Job::Work(Command::Generate(_,_,body,_))) if body["prompt"]=="forest\nat dusk")
+        matches!(requests.try_recv(), Ok(Job::Controlled(Command::Generate(_,_,body,_), _)) if body["prompt"]=="forest\nat dusk")
     );
 }
 
@@ -927,7 +932,7 @@ async fn generation_history_only_replaces_the_draft_on_reuse(cx: &mut TestAppCon
         view.update(cx, |v, cx| v.submit_generation(cx));
         assert!(matches!(
             requests.try_recv(),
-            Ok(Job::Work(Command::Generate(kind, _, body, _)))
+            Ok(Job::Controlled(Command::Generate(kind, _, body, _), _))
                 if kind == "video" && body["fps"] == 24 && body["guidance"] == 2.5 && body["seed"] == 42
         ));
     })
@@ -985,12 +990,13 @@ async fn chat_starter_fills_the_draft_and_interrupt_waits_for_the_saved_thread(
         view.update(cx, |v, cx| {
             v.chat = "chat".into();
             v.streaming = true;
+            v.turn_id = Some(uuid::Uuid::new_v4());
             v.streaming_chat = v.chat.clone();
             v.streaming_revision = v.chat_revision;
             v.receive(Event::Ready, w, cx);
         });
         w.click("interrupt-chat", cx);
-        assert!(matches!(requests.try_recv(), Ok(Job::Stop)));
+        assert!(matches!(requests.try_recv(), Ok(Job::StopTurn(id)) if Some(id) == view.read(cx).turn_id));
         view.update(cx, |v, cx| {
             v.receive(Event::Watching("chat".into(), true), w, cx);
             v.receive(Event::StreamFinished("chat".into(), Ok(())), w, cx);
@@ -1008,9 +1014,343 @@ async fn chat_starter_fills_the_draft_and_interrupt_waits_for_the_saved_thread(
             );
         });
         assert!(
-            matches!(requests.try_recv(), Ok(Job::Send { prompt, history, .. })
-            if prompt == "Explain a concept" && history[0]["id"] == "user")
+            matches!(requests.try_recv(), Ok(Job::Turn(_, job))
+            if matches!(&*job, Job::Send { prompt, history, .. }
+                if prompt == "Explain a concept" && history[0]["id"] == "user"))
         );
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn stopped_turn_waits_for_ack_and_late_events_cannot_clear_its_successor(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            let send = || Job::Send {
+                chat: String::new(),
+                model: "test".into(),
+                prompt: "Question".into(),
+                history: vec![],
+                options: crate::session::Options {
+                    private: true,
+                    ..Default::default()
+                },
+                branching: false,
+            };
+            v.start(send());
+            let Ok(Job::Turn(old, _)) = requests.try_recv() else {
+                panic!("first turn")
+            };
+            v.stop_response();
+            v.start(send());
+            v.stop_response();
+            assert!(v.streaming && v.stopping);
+            assert!(matches!(requests.try_recv(), Ok(Job::StopTurn(id)) if id == old));
+            assert!(requests.try_recv().is_err());
+            let finish = || Box::new(Event::StreamFinished(String::new(), Ok(())));
+            v.receive(Event::Turn(1, old, finish()), w, cx);
+            assert!(v.stopping);
+            v.receive(Event::Turn(0, old, finish()), w, cx);
+            v.start(send());
+            let Ok(Job::Turn(new, _)) = requests.try_recv() else {
+                panic!("next turn")
+            };
+            v.receive(
+                Event::Turn(0, new, Box::new(Event::Delta("new reply".into()))),
+                w,
+                cx,
+            );
+            v.receive(Event::Turn(0, old, finish()), w, cx);
+            assert_eq!(v.reply, "new reply");
+            assert_eq!(v.turn_id, Some(new));
+            assert!(v.streaming && !v.stopping);
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_tools_stop_targets_the_active_computer_turn(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, _, cx| {
+        view.update(cx, |v, _| {
+            let turn = uuid::Uuid::new_v4();
+            v.page = Page::Tools;
+            v.chat = "current".into();
+            v.streaming_chat = v.chat.clone();
+            v.streaming_revision = v.chat_revision;
+            v.streaming = true;
+            v.turn_id = Some(turn);
+            v.close_chat_computer();
+            assert!(matches!(requests.try_recv(), Ok(Job::CloseComputer(chat, Some(id))) if chat == "current" && id == turn));
+            v.chat = "other".into();
+            v.close_chat_computer();
+            assert!(matches!(requests.try_recv(), Ok(Job::CloseComputer(chat, None)) if chat == "other"));
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn browser_review_ack_clears_only_the_matching_approval(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Steps("browser".into());
+            v.panel = json!({"pending": {"approval_id": "current"}, "proposal": {}});
+            v.receive(
+                Event::BrowserResolved("browser".into(), Some("old".into())),
+                w,
+                cx,
+            );
+            assert_eq!(v.panel["pending"]["approval_id"], "current");
+            v.receive(
+                Event::BrowserResolved("browser".into(), Some("current".into())),
+                w,
+                cx,
+            );
+            v.receive(
+                Event::Finished(Err(anyhow::anyhow!("History unavailable"))),
+                w,
+                cx,
+            );
+            assert!(v.panel["pending"].is_null());
+            assert!(v.panel["proposal"].is_null());
+            assert_eq!(v.status, "History unavailable");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn local_recovery_refresh_preserves_unsent_work(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Support;
+            v.chat = "local chat".into();
+            v.draft.update(cx, |s, cx| s.set_value("my draft", w, cx));
+            let attachment = std::path::PathBuf::from("attachment");
+            v.options.files.push(attachment.clone());
+            let followup = (uuid::Uuid::new_v4(), "queued draft".into());
+            v.followups
+                .entry("agent".into())
+                .or_default()
+                .push_back(followup.clone());
+            v.start(Job::RecoverLocal);
+            assert!(matches!(requests.try_recv(), Ok(Job::RecoverLocal)));
+            v.receive(
+                Event::Library(
+                    vec![json!({"id": "local chat"})],
+                    vec![],
+                    vec![],
+                    serde_json::Value::Null,
+                    "local".into(),
+                    crate::session::QueueClient::fixture(0, v.runtime.clone()),
+                ),
+                w,
+                cx,
+            );
+            v.receive(
+                Event::Panel(
+                    Page::Support,
+                    json!({}),
+                    "Reconnected to the local daemon.".into(),
+                ),
+                w,
+                cx,
+            );
+            v.receive(Event::Finished(Ok(())), w, cx);
+            assert!(v.page == Page::Support);
+            assert_eq!(v.chat, "local chat");
+            assert_eq!(v.draft.read(cx).value(), "my draft");
+            assert_eq!(v.options.files, vec![attachment]);
+            assert_eq!(v.followups["agent"].front(), Some(&followup));
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn late_library_results_cannot_restore_the_previous_host(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            let runtime = v.runtime.clone();
+            let library = |generation, model| {
+                Event::Library(
+                    vec![],
+                    vec![json!({"id": model})],
+                    vec![],
+                    serde_json::Value::Null,
+                    String::new(),
+                    crate::session::QueueClient::fixture(generation, runtime.clone()),
+                )
+            };
+            v.receive(library(0, "original"), w, cx);
+            v.receive(Event::Host(1, "New host".into(), None, None), w, cx);
+            v.receive(library(1, "new host"), w, cx);
+            v.receive(library(0, "old host"), w, cx);
+            assert_eq!(v.models[0]["id"], "new host");
+            let current = v.queue_client.as_ref().unwrap().api();
+            v.receive(library(1, "same host refreshed"), w, cx);
+            let refreshed = v.queue_client.as_ref().unwrap().api();
+            assert!(!std::sync::Arc::ptr_eq(&current, &refreshed));
+            assert_eq!(current.generation, refreshed.generation);
+            assert_eq!(v.models[0]["id"], "same host refreshed");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_run_recovery_buttons_follow_the_run_state(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let set_runs = |status, resumable, w: &mut Window, cx: &mut App| {
+            view.update(cx, |v, cx| {
+                v.page = Page::Agent("session".into());
+                v.panel = json!({"runs":[{"id":"run","status":status,"canResume":resumable}]});
+                v.fields.agent.read(cx).focus_handle(cx).focus(w, cx);
+                cx.notify();
+            });
+        };
+        set_runs("running", true, w, cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("resume", 0usize)).is_none());
+        set_runs("interrupted", false, w, cx);
+        w.input("preserve this draft", cx);
+        w.press("enter", cx);
+        assert!(requests.try_recv().is_err());
+        w.render_frame(cx);
+        assert!(w.try_find("continue-agent").is_none());
+        assert!(w.try_find(("resume", 0usize)).is_none());
+        set_runs("interrupted", true, w, cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("resume", 0usize)).is_some());
+        w.click(("cancel", 0usize), cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::CancelRun(id, run))) if id == "session" && run == "run"));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_settings_and_followups_do_not_dispatch_over_each_other(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({"session":{"id":"session","permission_mode":"ask"},"runs":[]});
+            v.queue_client = Some(crate::session::QueueClient::fixture(0, v.runtime.clone()));
+            v.followups
+                .entry("session".into())
+                .or_default()
+                .push_back((uuid::Uuid::new_v4(), "next".into()));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(("agent-session-permission", 1usize), cx);
+        view.update(cx, |v, cx| {
+            assert!(v.agent_options_pending());
+            v.advance_queues();
+            assert!(v.queued_in_flight.is_empty());
+            // Simulate the permission response arriving before the next dispatch.
+            v.agent_editor = Default::default();
+            v.advance_queues();
+            assert!(v.queued_in_flight.contains_key("session"));
+            assert!(!v.can_change_agent_model());
+            cx.notify();
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn memory_search_replaces_results_without_replacing_settings(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            let preferences =
+                json!({"enabled":true,"recall_chars":2000,"recall_count":3,"dreaming":"ask"});
+            v.receive(
+                Event::Panel(
+                    Page::Memories,
+                    json!({"preferences":preferences,"data":[{"id":"old"}]}),
+                    String::new(),
+                ),
+                w,
+                cx,
+            );
+            v.recall_chars
+                .update(cx, |input, cx| input.set_value("2048", w, cx));
+            v.receive(
+                Event::MemoryMatches(json!({"data":[{"id":"match"}]})),
+                w,
+                cx,
+            );
+            assert_eq!(v.panel["data"][0]["id"], "match");
+            assert_eq!(v.panel["preferences"], preferences);
+            assert_eq!(v.recall_chars.read(cx).value().as_ref(), "2048");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn stale_model_reads_cannot_replace_current_residency_or_adapters(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, _, cx| {
+        view.update(cx, |v, _| {
+            v.connection_generation = 2;
+            v.residency_request = 3;
+            v.adapters_request = 4;
+            assert!(v.apply_adapters(2, 4, vec![json!("current")]));
+            assert!(v.apply_residency(2, 3, json!("loaded"), json!({"dreaming":true})));
+            assert!(!v.apply_adapters(2, 3, vec![]));
+            assert!(!v.apply_adapters(1, 4, vec![]));
+            assert!(!v.apply_residency(2, 2, json!("stale"), json!({"dreaming":false})));
+            assert!(!v.apply_residency(1, 3, json!("stale"), json!({"dreaming":false})));
+            assert_eq!(v.manage.adapters, [json!("current")]);
+            assert_eq!(v.residency, "loaded");
+            assert_eq!(v.dream_status["dreaming"], true);
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn voice_approval_waits_for_ack_and_allows_retry_after_failure(cx: &mut TestAppContext) {
+    use crate::domains::voice::types::VoiceEvent;
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            let mut emit = |v: &mut Desktop, cx: &mut gpui_kit::Context<Desktop>, event| {
+                v.receive(Event::Voice(event), w, cx);
+            };
+            emit(v, cx, VoiceEvent::ApprovalRequired(json!({"id":"first"})));
+            emit(v, cx, VoiceEvent::ApprovalSubmitting("first".into()));
+            assert!(v.voice.pending_approval.is_some());
+            assert_ne!(v.voice.route_status, "Approved once by voice");
+            emit(
+                v,
+                cx,
+                VoiceEvent::ApprovalSubmitted {
+                    id: "first".into(),
+                    approve: true,
+                    spoken: true,
+                    error: Some("Not accepted".into()),
+                },
+            );
+            assert!(v.voice.pending_approval.is_some());
+            assert_eq!(v.voice.notice, "Not accepted");
+            emit(v, cx, VoiceEvent::ApprovalSubmitting("first".into()));
+            emit(v, cx, VoiceEvent::ApprovalRequired(json!({"id":"second"})));
+            emit(
+                v,
+                cx,
+                VoiceEvent::ApprovalSubmitted {
+                    id: "first".into(),
+                    approve: true,
+                    spoken: true,
+                    error: None,
+                },
+            );
+            assert_eq!(v.voice.pending_approval.as_ref().unwrap()["id"], "second");
+            assert_eq!(v.voice.route_status, "Approved once by voice");
+        });
     })
     .await;
 }
@@ -1022,6 +1362,7 @@ async fn chat_slash_command_does_not_interrupt_a_stream(cx: &mut TestAppContext)
             v.page = Page::Chat;
             v.model = "model".into();
             v.chat = "chat".into();
+            v.streaming = true;
             v.streaming_chat = v.chat.clone();
             v.streaming_revision = v.chat_revision;
             v.receive(Event::Ready, w, cx);

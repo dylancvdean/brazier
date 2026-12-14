@@ -6,7 +6,6 @@ use crate::settings::{
 use crate::workspace::{PROFILES, get, preferences};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use serde_json::json;
-use std::sync::Arc;
 
 const FIELDS: &[Field] = &[
     Field::Input(
@@ -132,6 +131,7 @@ impl Desktop {
         self.overlay_focus.focus(window, cx);
         cx.notify();
         let Some(api) = api else { return };
+        let host = api.generation;
         let handle = self.runtime.spawn(async move {
             let settings = get(&api, preferences::RUNTIME).await?;
             let profile = if model.is_empty() {
@@ -145,7 +145,7 @@ impl Desktop {
         cx.spawn_in(window, async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update_in(cx, move |v, w, cx| {
-                if v.picker != Some(Picker::Inference) {
+                if v.picker != Some(Picker::Inference) || v.connection_generation != host {
                     return;
                 }
                 let Some(state) = v
@@ -250,30 +250,40 @@ impl Desktop {
             .map(|editor| editor.original.clone())
             .unwrap_or_default();
         let source = state.source.clone();
-        let current_api = api.clone();
+        let host = api.generation;
         state.error = None;
         state.saving = true;
         let handle = self.runtime.spawn(async move {
-            if global_changed {
-                preferences::save(
+            if global_changed
+                && let Err(error) = preferences::save(
                     &api,
-                    preferences::Change::Settings(Section::Engine, source, global),
+                    preferences::Change::Settings(Section::Engine, source, global.clone()),
                 )
-                .await?;
+                .await
+            {
+                return (None, Err(error.context("Host defaults were not saved")));
             }
-            if let Some(profile) = profile {
-                domains::models::requests::save_profile(&api, &model, &profile, &original).await?;
-            }
-            anyhow::Ok(())
+            let result = if let Some(profile) = profile {
+                domains::models::requests::save_profile(&api, &model, &profile, &original)
+                    .await
+                    .map_err(|error| {
+                        error.context(if global_changed {
+                            "Host defaults saved; model profile was not saved"
+                        } else {
+                            "Model profile was not saved"
+                        })
+                    })
+            } else {
+                Ok(())
+            };
+            (global_changed.then_some(global), result)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let (saved, result) = handle
+                .await
+                .unwrap_or_else(|error| (None, Err(error.into())));
             let _ = this.update_in(cx, |v, window, cx| {
-                if !v
-                    .queue_client
-                    .as_ref()
-                    .is_some_and(|client| Arc::ptr_eq(&client.api(), &current_api))
-                {
+                if v.connection_generation != host {
                     return;
                 }
                 let Some(state) = v
@@ -284,6 +294,14 @@ impl Desktop {
                     return;
                 };
                 state.saving = false;
+                if let Some(Value::Object(saved)) = saved
+                    && let Some(form) = &mut state.form
+                {
+                    form.acknowledge(&saved);
+                    for (key, value) in saved {
+                        state.source[key] = value;
+                    }
+                }
                 match result {
                     Ok(()) if v.picker == Some(Picker::Inference) => {
                         v.notice = "Inference settings saved".into();
@@ -550,6 +568,31 @@ mod tests {
                 assert_eq!(
                     host_changes(&form, &source, cx).unwrap(),
                     json!({"top_p":0.9})
+                );
+            });
+        })
+        .await;
+    }
+
+    #[cfg(not(sparkle))]
+    #[gpui_kit::test]
+    async fn acknowledged_host_defaults_are_not_retried_with_a_failed_profile(
+        cx: &mut TestAppContext,
+    ) {
+        crate::interactions::in_workspace(cx, |view, _, w, cx| {
+            view.update(cx, |_, cx| {
+                let mut source = json!({"context_size":4096});
+                let mut form = Form::new(FIELDS, &source, w, cx);
+                form.inputs["context_size"].update(cx, |input, cx| input.set_value("8192", w, cx));
+                let applied = host_changes(&form, &source, cx).unwrap();
+                assert_eq!(applied, json!({"context_size":8192}));
+                form.acknowledge(applied.as_object().unwrap());
+                source["context_size"] = applied["context_size"].clone();
+                assert_eq!(host_changes(&form, &source, cx).unwrap(), json!({}));
+                form.inputs["context_size"].update(cx, |input, cx| input.set_value("4096", w, cx));
+                assert_eq!(
+                    host_changes(&form, &source, cx).unwrap(),
+                    json!({"context_size":4096})
                 );
             });
         })

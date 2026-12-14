@@ -140,6 +140,9 @@ impl Desktop {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
+        let host = client.generation;
+        self.adapters_request = self.adapters_request.wrapping_add(1);
+        let request = self.adapters_request;
         let handle = self.runtime.spawn(async move {
             let adapters = checked(client.request(Method::GET, "/api/v1/adapters"))
                 .await
@@ -157,12 +160,21 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             if let Ok(list) = handle.await {
                 let _ = this.update(cx, |v, cx| {
-                    v.manage.adapters = list;
-                    cx.notify();
+                    if v.apply_adapters(host, request, list) {
+                        cx.notify();
+                    }
                 });
             }
         })
         .detach();
+    }
+
+    pub(crate) fn apply_adapters(&mut self, host: u64, request: u64, adapters: Vec<Value>) -> bool {
+        if host != self.connection_generation || request != self.adapters_request {
+            return false;
+        }
+        self.manage.adapters = adapters;
+        true
     }
 
     pub fn delete_model_from_disk(&mut self, model_id: String, cx: &mut Context<Self>) {

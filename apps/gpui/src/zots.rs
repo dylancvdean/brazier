@@ -3,7 +3,139 @@ use crate::daemon::checked;
 use brazier_protocol::automations::DEFAULT_ZOT_TOOLS;
 use reqwest::Method;
 use serde_json::json;
-use std::sync::Arc;
+use std::collections::HashMap;
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ZotStreamEvent {
+    Delta {
+        content: String,
+    },
+    Error {
+        message: String,
+    },
+    Done,
+    #[serde(other)]
+    Other,
+}
+
+async fn read_zot_stream(
+    mut response: reqwest::Response,
+    deltas: futures::channel::mpsc::UnboundedSender<String>,
+) -> anyhow::Result<()> {
+    let mut pending = Vec::new();
+    while let Some(bytes) = response.chunk().await? {
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            pending.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                if let Some(data) = std::str::from_utf8(&pending)?.strip_prefix("data:") {
+                    match serde_json::from_str(data.trim())? {
+                        ZotStreamEvent::Delta { content } => deltas.unbounded_send(content)?,
+                        ZotStreamEvent::Error { message } => anyhow::bail!("{message}"),
+                        ZotStreamEvent::Done => return Ok(()),
+                        ZotStreamEvent::Other => {}
+                    }
+                }
+                pending.clear();
+            }
+        }
+    }
+    anyhow::bail!("Zot reply stream ended before completion")
+}
+
+#[derive(Default)]
+struct ZotTurn {
+    prompt: String,
+    reply: String,
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::read_zot_stream;
+    #[cfg(not(sparkle))]
+    use super::{Page, ZotTurn};
+    #[cfg(not(sparkle))]
+    use gpui_kit::TestAppContext;
+    #[cfg(not(sparkle))]
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn zot_stream_distinguishes_done_error_and_early_eof() -> anyhow::Result<()> {
+        for (body, expected_error) in [
+            ("data: {\"type\":\"done\"}\n\n", None),
+            (
+                "data: {\"type\":\"error\",\"message\":\"Model failed\"}\n\ndata: {\"type\":\"done\"}\n\n",
+                Some("Model failed"),
+            ),
+            ("", Some("Zot reply stream ended before completion")),
+        ] {
+            let body = format!("data: {{\"type\":\"delta\",\"content\":\"Hello\"}}\n\n{body}");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}", listener.local_addr()?);
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await?;
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                while socket.read_line(&mut line).await? != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                socket.get_mut().write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len(),
+                ).as_bytes()).await
+            });
+            let (tx, mut rx) = futures::channel::mpsc::unbounded();
+            let result = read_zot_stream(reqwest::get(url).await?, tx).await;
+            assert_eq!(rx.try_recv()?, "Hello");
+            assert_eq!(
+                result.err().map(|err| err.to_string()).as_deref(),
+                expected_error
+            );
+            server.await??;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(sparkle))]
+    #[gpui_kit::test]
+    async fn zot_selection_and_detail_generation_reject_late_results(cx: &mut TestAppContext) {
+        crate::interactions::in_workspace(cx, |view, _, w, cx| {
+            view.update(cx, |v, cx| {
+                v.page = Page::Zots;
+                v.queue_client = Some(crate::session::QueueClient::fixture(0, v.runtime.clone()));
+                v.select_zot("a".into(), w, cx);
+                let a_request = v.zots.detail_request;
+                v.zots
+                    .draft
+                    .update(cx, |draft, cx| draft.set_value("Unsent draft", w, cx));
+                v.zots.messages = vec![json!({"content":"A only"})];
+                v.zots.turns.insert(
+                    "a".into(),
+                    ZotTurn {
+                        prompt: "A prompt".into(),
+                        reply: "A reply".into(),
+                    },
+                );
+                v.select_zot("b".into(), w, cx);
+                assert_eq!(v.zots.draft.read(cx).value(), "Unsent draft");
+                assert!(v.zots.messages.is_empty());
+                assert!(!v.zots.turns.contains_key("b"));
+                assert!(v.zots.loading);
+                assert!(!v.zot_detail_current(0, a_request, Some("a")));
+                let b_request = v.zots.detail_request;
+                v.zots.turns.remove("a");
+                v.select_zot("a".into(), w, cx);
+                assert_eq!(v.zots.draft.read(cx).value(), "Unsent draft");
+                assert!(!v.zot_detail_current(0, a_request, Some("a")));
+                assert!(!v.zot_detail_current(0, b_request, Some("b")));
+                assert!(v.zot_detail_current(0, v.zots.detail_request, Some("a")));
+                assert!(!v.zot_detail_current(1, v.zots.detail_request, Some("a")));
+            });
+        })
+        .await;
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ZotTab {
@@ -18,8 +150,8 @@ pub struct ZotsState {
     pub messages: Vec<Value>,
     pub activity: Vec<Value>,
     pub loading: bool,
-    pub streaming: bool,
-    pub streaming_reply: String,
+    turns: HashMap<String, ZotTurn>,
+    detail_request: u64,
     pub error: Option<String>,
     pub show_quiet: bool,
     expanded_report: Option<String>,
@@ -58,8 +190,8 @@ impl ZotsState {
             messages: Vec::new(),
             activity: Vec::new(),
             loading: false,
-            streaming: false,
-            streaming_reply: String::new(),
+            turns: HashMap::new(),
+            detail_request: 0,
             error: None,
             show_quiet: false,
             expanded_report: None,
@@ -114,7 +246,7 @@ impl Desktop {
     pub(crate) fn zot_created(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.zots.creating = false;
         self.zots.tab = ZotTab::Chat;
-        self.zots.selected_id = Some(id);
+        self.select_zot(id, window, cx);
         self.zots.create_model = None;
         self.zots.create_shared_memory = true;
         self.fields
@@ -130,9 +262,14 @@ impl Desktop {
 
     pub fn select_zot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.zots.creating = false;
+        if self.zots.selected_id.as_deref() != Some(&id) {
+            self.zots.messages.clear();
+            self.zots.activity.clear();
+            self.zots.loading = false;
+            self.zots.error = None;
+            self.zots.detail_request = self.zots.detail_request.wrapping_add(1);
+        }
         self.zots.selected_id = Some(id.clone());
-        self.zots.error = None;
-        self.zots.streaming_reply.clear();
         self.zots.steer_goal = None;
         self.zots.expanded_report = None;
         self.zots.show_models = false;
@@ -156,11 +293,17 @@ impl Desktop {
     }
 
     pub(crate) fn zot_load_detail(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.zots.selected_id.as_deref() != Some(id) || self.zots.turns.contains_key(id) {
+            return;
+        }
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
         let current = client.clone();
         let agent_id = id.to_owned();
+        let selected = agent_id.clone();
+        let request = self.zots.detail_request.wrapping_add(1);
+        self.zots.detail_request = request;
         self.zots.loading = true;
         let handle = self.runtime.spawn(async move {
             let msgs_resp = checked(client.request(
@@ -192,11 +335,7 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
-                if !v
-                    .queue_client
-                    .as_ref()
-                    .is_some_and(|q| Arc::ptr_eq(&current, &q.api()))
-                {
+                if !v.zot_detail_current(current.generation, request, Some(&selected)) {
                     return;
                 }
                 v.zots.loading = false;
@@ -217,12 +356,19 @@ impl Desktop {
                             });
                         }
                     }
-                    Err(e) => v.zots.error = Some(format!("{e:#}")),
+                    Err(e) if v.zots.error.is_none() => v.zots.error = Some(format!("{e:#}")),
+                    Err(_) => {}
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn zot_detail_current(&self, host: u64, request: u64, selected: Option<&str>) -> bool {
+        self.connection_generation == host
+            && self.zots.detail_request == request
+            && self.zots.selected_id.as_deref() == selected
     }
 
     pub(crate) fn zot_detail_loaded(
@@ -253,7 +399,7 @@ impl Desktop {
         let Some(agent_id) = self.zots.selected_id.clone() else {
             return;
         };
-        if self.zots.streaming {
+        if self.zots.turns.contains_key(&agent_id) {
             return;
         }
         let content = self.zots.draft.read(cx).value().trim().to_owned();
@@ -270,24 +416,34 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.zots.selected_id.as_deref() != Some(&agent_id)
+            || self.zots.turns.contains_key(&agent_id)
+        {
+            return;
+        }
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
         self.zots
             .draft
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.zots.streaming = true;
-        self.zots.streaming_reply.clear();
+        let host = client.generation;
+        self.zots.detail_request = self.zots.detail_request.wrapping_add(1);
+        self.zots.loading = false;
+        self.zots.turns.insert(
+            agent_id.clone(),
+            ZotTurn {
+                prompt: content.clone(),
+                reply: String::new(),
+            },
+        );
         self.zots.error = None;
-        self.zots
-            .messages
-            .push(json!({"role": "user", "content": content}));
         self.zots.scroll.scroll_to_bottom();
 
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
         let aid = agent_id.clone();
         let handle = self.runtime.spawn(async move {
-            let mut resp = checked(
+            let resp = checked(
                 client
                     .request(
                         Method::POST,
@@ -297,37 +453,22 @@ impl Desktop {
                     .json(&json!({"content": content})),
             )
             .await?;
-            let mut pending = Vec::new();
-            while let Some(bytes) = resp.chunk().await? {
-                for part in bytes.split_inclusive(|b| *b == b'\n') {
-                    pending.extend_from_slice(part);
-                    if part.ends_with(b"\n") {
-                        if let Ok(line) = std::str::from_utf8(&pending)
-                            && let Some(data) = line.strip_prefix("data:").map(str::trim)
-                            && !data.is_empty()
-                            && data != "[DONE]"
-                            && let Ok(v) = serde_json::from_str::<Value>(data)
-                            && let Some(delta) = v["delta"]
-                                .as_str()
-                                .or_else(|| v["content"].as_str())
-                                .or_else(|| v["choices"][0]["delta"]["content"].as_str())
-                        {
-                            let _ = tx.unbounded_send(delta.to_owned());
-                        }
-                        pending.clear();
-                    }
-                }
-            }
-            anyhow::Ok(())
+            read_zot_stream(resp, tx).await
         });
 
         cx.spawn(async move |this, cx| {
             while let Some(delta) = rx.next().await {
                 if this
                     .update(cx, |v, cx| {
-                        v.zots.streaming_reply.push_str(&delta);
-                        v.zots.scroll.scroll_to_bottom();
-                        cx.notify();
+                        if v.connection_generation == host
+                            && let Some(turn) = v.zots.turns.get_mut(&agent_id)
+                        {
+                            turn.reply.push_str(&delta);
+                            if v.zots.selected_id.as_deref() == Some(&agent_id) {
+                                v.zots.scroll.scroll_to_bottom();
+                                cx.notify();
+                            }
+                        }
                     })
                     .is_err()
                 {
@@ -336,8 +477,13 @@ impl Desktop {
             }
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
-                v.zots.streaming = false;
-                v.zots.streaming_reply.clear();
+                if v.connection_generation != host {
+                    return;
+                }
+                v.zots.turns.remove(&agent_id);
+                if v.zots.selected_id.as_deref() != Some(&agent_id) {
+                    return;
+                }
                 if let Err(e) = result {
                     v.zots.error = Some(format!("{e:#}"));
                 }
@@ -356,7 +502,9 @@ impl Desktop {
             return;
         };
         let selected = self.zots.selected_id.clone();
-        let current = client.clone();
+        let host = client.generation;
+        let request = self.zots.detail_request.wrapping_add(1);
+        self.zots.detail_request = request;
         self.zots.loading = true;
         self.zots.error = None;
         let handle = self.runtime.spawn(async move {
@@ -369,13 +517,11 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
+                if !v.zot_detail_current(host, request, selected.as_deref()) {
+                    return;
+                }
                 v.zots.loading = false;
-                if v.page != Page::Zots
-                    || !v
-                        .queue_client
-                        .as_ref()
-                        .is_some_and(|q| Arc::ptr_eq(&current, &q.api()))
-                {
+                if v.page != Page::Zots {
                     return;
                 }
                 match result {
@@ -629,7 +775,14 @@ impl Desktop {
             )
     }
 
-    fn zot_chat_pane(&self, agent_id: &str, name: &str, window: &Window, cx: &Context<Self>) -> Div {
+    fn zot_chat_pane(
+        &self,
+        agent_id: &str,
+        name: &str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let turn = self.zots.turns.get(agent_id);
         let mut thread = column()
             .id("zot-chat-scroll")
             .track_scroll(&self.zots.scroll)
@@ -644,7 +797,7 @@ impl Desktop {
         let goals = panels::entries(&self.panel["goals"]);
         if self.zots.loading && self.zots.messages.is_empty() {
             thread = thread.child(caption("Loading messages…", cx));
-        } else if self.zots.messages.is_empty() && !self.zots.streaming {
+        } else if self.zots.messages.is_empty() && turn.is_none() {
             let description = format!(
                 "Message {name} directly, ask it to add or update ongoing tasks, and receive proactive updates here when something changes."
             );
@@ -708,7 +861,11 @@ impl Desktop {
             let needs_input = pending_goal.is_some();
             let proactive = matches!(kind.as_str(), "proactive" | "task_update");
             let body = text(&msg["content"]);
-            let label = if user { "You".to_owned() } else { name.to_owned() };
+            let label = if user {
+                "You".to_owned()
+            } else {
+                name.to_owned()
+            };
             let badge = if user {
                 ""
             } else if needs_input {
@@ -730,16 +887,12 @@ impl Desktop {
                         .child(label),
                 )
                 .when(!badge.is_empty(), |r| {
-                    r.child(caption(badge, cx).when(needs_input, |c| {
-                        c.text_color(cx.theme().primary)
-                    }))
+                    r.child(
+                        caption(badge, cx).when(needs_input, |c| c.text_color(cx.theme().primary)),
+                    )
                 });
             let tool_events = panels::entries(&msg["tool_events"]);
-            let mut content = column()
-                .min_w_0()
-                .flex_1()
-                .gap(px(space::XS))
-                .child(header);
+            let mut content = column().min_w_0().flex_1().gap(px(space::XS)).child(header);
             if !tool_events.is_empty() {
                 let mut events = column().gap(px(2.));
                 for event in tool_events {
@@ -774,7 +927,24 @@ impl Desktop {
             );
         }
 
-        if self.zots.streaming {
+        if let Some(turn) = turn {
+            thread = thread.child(
+                row()
+                    .w_full()
+                    .max_w(px(780.))
+                    .flex_shrink_0()
+                    .items_start()
+                    .gap_3()
+                    .child(Self::zot_avatar(true, cx))
+                    .child(
+                        column()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(space::XS))
+                            .child(caption("You", cx))
+                            .child(markdown("zot-stream-prompt", &turn.prompt)),
+                    ),
+            );
             thread = thread.child(
                 row()
                     .w_full()
@@ -800,16 +970,15 @@ impl Desktop {
                                     )
                                     .child(caption("Replying…", cx)),
                             )
-                            .when(!self.zots.streaming_reply.is_empty(), |d| {
-                                d.child(markdown("zot-stream", &self.zots.streaming_reply))
+                            .when(!turn.reply.is_empty(), |d| {
+                                d.child(markdown("zot-stream", &turn.reply))
                             }),
                     ),
             );
         }
 
         let focused = self.zots.draft.read(cx).focus_handle(cx).is_focused(window);
-        let send_disabled =
-            self.zots.streaming || self.zots.draft.read(cx).value().trim().is_empty();
+        let send_disabled = turn.is_some() || self.zots.draft.read(cx).value().trim().is_empty();
         let composer = column()
             .w_full()
             .items_center()

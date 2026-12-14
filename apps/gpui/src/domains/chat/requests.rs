@@ -41,7 +41,7 @@ pub(crate) async fn execute(
             .await?
             .json()
             .await?;
-            events.unbounded_send(Event::Panel(Page::Memories, data, "Search results".into()))?;
+            events.unbounded_send(Event::MemoryMatches(data))?;
             return Ok(None);
         }
         EditMemory(id, body) => {

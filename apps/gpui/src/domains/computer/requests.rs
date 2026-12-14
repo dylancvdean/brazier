@@ -116,7 +116,10 @@ pub(crate) async fn execute(
             .await?
             .json::<Value>()
             .await?;
-            events.unbounded_send(Event::BrowserResolved(id.clone()))?;
+            events.unbounded_send(Event::BrowserResolved(
+                id.clone(),
+                pending["approval_id"].as_str().map(str::to_owned),
+            ))?;
             let frame = &response["result"];
             if frame["screenshot_base64"].is_string() {
                 let data = browser::history(api, &id).await?;
@@ -131,12 +134,12 @@ pub(crate) async fn execute(
                 json!({}),
             )
             .await?;
-            events.unbounded_send(Event::BrowserResolved(id))?;
+            events.unbounded_send(Event::BrowserResolved(id, None))?;
             Page::Computer
         }
         DeleteComputer(id) => {
             checked(api.request(Method::DELETE, &format!("{COMPUTER}/{}", segment(&id)?))).await?;
-            events.unbounded_send(Event::BrowserResolved(id))?;
+            events.unbounded_send(Event::BrowserResolved(id, None))?;
             Page::Computer
         }
         _ => unreachable!(),

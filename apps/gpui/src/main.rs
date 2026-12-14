@@ -84,6 +84,7 @@ struct Desktop {
     pending_browser: std::collections::HashMap<String, (Value, Value)>,
     followups: std::collections::HashMap<String, std::collections::VecDeque<(uuid::Uuid, String)>>,
     queue_client: Option<Box<session::QueueClient>>,
+    connection_generation: u64,
     matches: Option<(String, Vec<Value>)>,
     watching: bool,
     after_discard: Option<AfterDiscard>,
@@ -130,6 +131,7 @@ struct Desktop {
     voice: domains::voice::VoiceState,
     dictating: bool,
     media_cancel: Option<&'static str>,
+    foreground_controls: Option<UnboundedSender<Job>>,
     generation: domains::generate::State,
     preview: Option<(String, std::sync::Arc<Image>)>,
     video_player: Option<(String, Entity<workspace::video::VideoPlayer>)>,
@@ -139,6 +141,8 @@ struct Desktop {
     recall_chars: Entity<InputState>,
     residency: Value,
     dream_status: Value,
+    residency_request: u64,
+    adapters_request: u64,
     dream_dismissed: bool,
     copied_id: Option<(String, std::time::Instant)>,
     chat_revision: u64,
@@ -146,6 +150,8 @@ struct Desktop {
     polling: bool,
     busy: bool,
     streaming: bool,
+    stopping: bool,
+    turn_id: Option<uuid::Uuid>,
     interrupt_draft: Option<String>,
     stream_ready: bool,
     streaming_chat: String,
@@ -337,6 +343,7 @@ impl Desktop {
             voice: Default::default(),
             dictating: false,
             media_cancel: None,
+            foreground_controls: None,
             generation: domains::generate::State::new(window, cx),
             preview: None,
             video_player: None,
@@ -347,6 +354,8 @@ impl Desktop {
                 .new(|cx| InputState::new(window, cx).placeholder("Recall character budget")),
             residency: Value::Null,
             dream_status: Value::Null,
+            residency_request: 0,
+            adapters_request: 0,
             dream_dismissed: false,
             copied_id: None,
             appearance,
@@ -362,9 +371,12 @@ impl Desktop {
             chat_revision: 0,
             queued_in_flight: Default::default(),
             queue_client: None,
+            connection_generation: 0,
             polling: false,
             busy: false,
             streaming: false,
+            stopping: false,
+            turn_id: None,
             interrupt_draft: None,
             stream_ready: false,
             streaming_chat: String::new(),
@@ -451,9 +463,12 @@ impl Desktop {
         self.page = Page::Chat;
     }
     fn streaming_here(&self) -> bool {
+        self.page == Page::Chat && self.streaming_this_chat()
+    }
+
+    fn streaming_this_chat(&self) -> bool {
         self.streaming
             && self.streaming_revision == self.chat_revision
-            && self.page == Page::Chat
             && self.chat == self.streaming_chat
     }
 
@@ -500,8 +515,7 @@ impl Desktop {
             self.chat_computer_proposal = None;
             self.reply.clear();
             self.status = "Sending…".into();
-            self.streaming = self.jobs.send(job).is_ok();
-            self.stream_ready = false;
+            self.start_turn(job);
             if self.streaming {
                 self.streaming_chat = chat_id;
                 self.streaming_revision = self.chat_revision;
@@ -626,11 +640,11 @@ impl Desktop {
                 self.panel = Value::Null;
                 "Starting safety indicator and Escape shortcut…"
             }
-            Job::Work(Command::Voice(domains::voice::types::VoiceAction::Start(_))) => {
+            Job::Work(Command::Voice(domains::voice::types::VoiceAction::Start(ref config))) => {
                 self.voice_live = true;
                 self.muted = false;
                 self.voice_text.clear();
-                self.voice.on_start();
+                self.voice.on_start(config);
                 "Starting voice…"
             }
             Job::Work(Command::Dictate(_)) => {
@@ -654,16 +668,61 @@ impl Desktop {
             _ => "Loading…",
         }
         .into();
+        let job = match job {
+            Job::Work(
+                action @ (Command::Desktop(..)
+                | Command::Generate(..)
+                | Command::Preview(_)
+                | Command::PlayVideo(_)
+                | Command::Dictate(_)
+                | Command::Voice(domains::voice::types::VoiceAction::Start(_))),
+            ) => {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                self.foreground_controls = Some(tx);
+                Job::Controlled(action, rx)
+            }
+            other => other,
+        };
         self.busy = self.jobs.send(job).is_ok();
         if !self.busy {
+            self.foreground_controls = None;
+            self.voice_live = false;
+            self.voice.on_done();
+            self.dictating = false;
+            self.media_cancel = None;
             self.loading_page = None;
             self.status = "Session ended. Restart Brazier.".into()
+        }
+    }
+
+    fn start_turn(&mut self, job: Job) {
+        let id = uuid::Uuid::new_v4();
+        self.streaming = self.jobs.send(Job::Turn(id, Box::new(job))).is_ok();
+        self.turn_id = self.streaming.then_some(id);
+        self.stopping = false;
+        self.stream_ready = false;
+    }
+
+    fn foreground_control(&self, job: Job) {
+        if let Some(controls) = &self.foreground_controls {
+            let _ = controls.send(job);
+        }
+    }
+
+    fn cancel_foreground(&mut self) {
+        if let Some(controls) = self.foreground_controls.take() {
+            let _ = controls.send(Job::Stop);
         }
     }
 
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         let opened_thread = matches!(&event, Event::Thread(..));
         match event {
+            Event::Turn(generation, turn, event) => {
+                if generation == self.connection_generation && self.turn_id == Some(turn) {
+                    self.receive(*event, window, cx);
+                }
+            }
             Event::Downloads(downloads) => self.downloads = downloads,
             Event::Devices(data) => {
                 if self.showing_invitations() {
@@ -734,8 +793,30 @@ impl Desktop {
                     self.send_interrupted_draft(window, cx);
                 }
             }
-            Event::BrowserResolved(id) => {
-                self.pending_browser.remove(&id);
+            Event::BrowserResolved(id, approval) => {
+                let matches = |pending: &Value| {
+                    approval
+                        .as_deref()
+                        .is_none_or(|approval| pending["approval_id"] == approval)
+                };
+                if self
+                    .pending_browser
+                    .get(&id)
+                    .is_some_and(|(_, pending)| matches(pending))
+                {
+                    self.pending_browser.remove(&id);
+                }
+                if self.page == Page::Steps(id) && matches(&self.panel["pending"]) {
+                    self.panel["pending"] = Value::Null;
+                    self.panel["proposal"] = Value::Null;
+                    self.panel["pending_browser_approval"] = Value::Null;
+                }
+            }
+            Event::MemoryMatches(mut data) => {
+                if self.page == Page::Memories {
+                    self.panel["data"] = data["data"].take();
+                    self.notice = "Search results".into();
+                }
             }
             Event::AgentSnapshot(id, data) => {
                 if !self.busy && self.page == Page::Agent(id) {
@@ -863,7 +944,12 @@ impl Desktop {
                     self.options.files.retain(|p| p != &file);
                 }
             }
-            Event::Host(host, profile, warning) => {
+            Event::Host(generation, host, profile, warning) => {
+                self.connection_generation = generation;
+                self.queue_client = None;
+                self.residency = Value::Null;
+                self.dream_status = Value::Null;
+                self.manage.adapters.clear();
                 self.computer.reset_permissions();
                 self.chat_computer_proposal = None;
                 self.chat_computer_grants = Default::default();
@@ -880,6 +966,9 @@ impl Desktop {
                 self.paused_queues.clear();
                 self.matches = None;
                 self.streaming = false;
+                self.stopping = false;
+                self.turn_id = None;
+                self.stream_ready = false;
                 self.streaming_chat.clear();
                 self.reset_chat(false, window, cx);
                 self.host = host;
@@ -896,6 +985,8 @@ impl Desktop {
                 };
                 self.settings = Default::default();
                 self.editor = Default::default();
+                self.agent_editor = Default::default();
+                self.zots = zots::ZotsState::new(window, cx);
                 self.inference = None;
                 self.build = configure::Build::new(window, cx);
                 self.fields = Fields::new(window, cx);
@@ -1085,6 +1176,9 @@ impl Desktop {
                 }
             }
             Event::Library(chats, models, downloads, modes, scope, client) => {
+                if client.api().generation != self.connection_generation {
+                    return;
+                }
                 if modes.is_object() || scope != self.preference_scope {
                     self.set_modes(modes, cx);
                 }
@@ -1205,22 +1299,27 @@ impl Desktop {
                         .update(cx, |state, cx| state.set_value("", window, cx));
                 }
             }
-            Event::Status(msg) => self.status = msg,
+            Event::Status(msg) => {
+                if !self.stopping {
+                    self.status = msg;
+                }
+            }
             Event::Delta(delta) => {
                 if self.streaming_revision != self.chat_revision {
                     return;
                 }
                 let stick = self.is_near_bottom();
                 self.reply.push_str(&delta);
-                self.status.clear();
+                if !self.stopping {
+                    self.status.clear();
+                }
                 if stick {
                     self.scroll.scroll_to_bottom();
                 }
             }
             Event::Ready => {
-                self.streaming = true;
-                self.stream_ready = true;
-                if self.streaming_revision == self.chat_revision {
+                self.stream_ready = !self.stopping;
+                if !self.stopping && self.streaming_revision == self.chat_revision {
                     self.status = "Generating…".into();
                 }
             }
@@ -1256,6 +1355,8 @@ impl Desktop {
                     self.naming.insert(self.chat.clone(), task);
                 }
                 self.streaming = false;
+                self.stopping = false;
+                self.turn_id = None;
                 self.stream_ready = false;
                 self.streaming_chat.clear();
                 self.reply.clear();
@@ -1272,6 +1373,7 @@ impl Desktop {
             Event::Finished(result) => {
                 self.loading_page = None;
                 self.busy = false;
+                self.foreground_controls = None;
                 if std::mem::take(&mut self.tools_request)
                     && result.is_err()
                     && self.picker == Some(Picker::Tools)
@@ -1344,11 +1446,21 @@ impl Desktop {
     }
 
     fn advance_queues(&mut self) {
+        if self.busy || self.agent_options_pending() {
+            return;
+        }
         let Some(client) = &self.queue_client else {
             return;
         };
         for (session, queue) in &self.followups {
             if self.queued_in_flight.contains_key(session) || self.paused_queues.contains(session) {
+                continue;
+            }
+            if matches!(&self.page, Page::Agent(id) if id == session)
+                && panels::entries(&self.panel["runs"])
+                    .iter()
+                    .any(session::occupied_run)
+            {
                 continue;
             }
             if let Some((id, prompt)) = queue.front() {
@@ -1359,19 +1471,33 @@ impl Desktop {
     }
 
     fn stop_response(&mut self) {
-        self.interrupt_draft = None;
         if self.streaming {
-            let _ = self.jobs.send(Job::Stop);
+            if !self.request_turn_stop() {
+                return;
+            }
+            self.interrupt_draft = None;
             if self.chat_computer_active {
                 self.close_chat_computer();
-            } else {
-                self.streaming = false;
             }
             self.chat_computer_proposal = None;
             self.status = "Stopping…".into();
         } else if self.watching && self.page == Page::Chat {
+            self.interrupt_draft = None;
             self.start(Job::Cancel(self.chat.clone()));
         }
+    }
+
+    fn request_turn_stop(&mut self) -> bool {
+        if self.stopping
+            || !self
+                .turn_id
+                .is_some_and(|id| self.jobs.send(Job::StopTurn(id)).is_ok())
+        {
+            return false;
+        }
+        self.stopping = true;
+        self.stream_ready = false;
+        true
     }
 
     fn can_interrupt_chat(&self, cx: &App) -> bool {
@@ -1393,7 +1519,7 @@ impl Desktop {
     }
 
     fn interrupt_and_send(&mut self, cx: &mut Context<Self>) {
-        if self.can_interrupt_chat(cx) && self.jobs.send(Job::Stop).is_ok() {
+        if self.can_interrupt_chat(cx) && self.request_turn_stop() {
             self.interrupt_draft = Some(self.draft.read(cx).value().trim().to_owned());
             self.status = "Interrupting…".into();
             cx.notify();
@@ -1563,7 +1689,7 @@ impl Render for Desktop {
                         control("discard-audio", "Discard", false, cx)
                             .danger()
                             .on_click(cx.listener(|v, _, _, cx| {
-                                let _ = v.jobs.send(Job::Stop);
+                                v.cancel_foreground();
                                 v.dictating = false;
                                 cx.notify();
                             })),
@@ -1576,7 +1702,7 @@ impl Render for Desktop {
                             cx,
                         )
                         .on_click(cx.listener(|v, _, _, cx| {
-                            let _ = v.jobs.send(Job::UseRecording);
+                            v.foreground_control(Job::UseRecording);
                             v.dictating = false;
                             cx.notify();
                         })),
@@ -1585,12 +1711,12 @@ impl Render for Desktop {
         }
         if let Some(label) = self.media_cancel {
             pane = pane.child(
-                control("cancel-media", label, false, cx).on_click(cx.listener(
-                    |view, _, _, cx| {
-                        let _ = view.jobs.send(Job::Stop);
+                control("cancel-media", label, false, cx)
+                    .disabled(self.foreground_controls.is_none())
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.cancel_foreground();
                         cx.notify()
-                    },
-                )),
+                    })),
             )
         }
         pane = if let Some(page) = &self.loading_page {

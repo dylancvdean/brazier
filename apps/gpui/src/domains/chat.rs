@@ -97,7 +97,8 @@ impl Desktop {
 
     pub(crate) fn close_chat_computer(&mut self) {
         self.chat_computer_grants.forget(&self.chat);
-        let _ = self.jobs.send(Job::CloseComputer(self.chat.clone()));
+        let turn = self.streaming_this_chat().then_some(self.turn_id).flatten();
+        let _ = self.jobs.send(Job::CloseComputer(self.chat.clone(), turn));
         self.chat_computer_active = false;
         self.chat_computer_proposal = None;
     }
@@ -117,8 +118,8 @@ impl Desktop {
         }
         let mut options = self.chat_turn_options();
         options.chat_computer = self.configured_chat_computer_target();
-        if self.jobs.send(Job::ResumeComputer(self.chat.clone(), options)).is_ok() {
-            self.streaming = true;
+        self.start_turn(Job::ResumeComputer(self.chat.clone(), options));
+        if self.streaming {
             self.streaming_chat = self.chat.clone();
             self.streaming_revision = self.chat_revision;
             self.chat_computer_active = true;
@@ -554,7 +555,7 @@ impl Desktop {
         let composer = cx.weak_entity();
         let focused = self.draft.read(cx).focus_handle(cx).is_focused(window);
         let stopping = self.streaming_here() || self.watching;
-        let disabled = !stopping
+        let disabled = self.stopping || !stopping
             && (self.busy
                 || self.streaming
                 || self.model.is_empty()
@@ -665,7 +666,7 @@ impl Desktop {
                     } else {
                         Glyph::ArrowUp
                     },
-                    if stopping { "Stop" } else { "Send" },
+                    if self.stopping { "Stopping…" } else if stopping { "Stop" } else { "Send" },
                 )
                 .primary()
                 .when(!stopping, |b| {

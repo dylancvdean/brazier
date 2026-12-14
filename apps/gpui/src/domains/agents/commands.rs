@@ -47,7 +47,7 @@ impl Desktop {
     }
 
     pub(super) fn send_agent_input(&mut self, interrupt: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.agent_options_pending() {
+        if self.busy || self.agent_options_pending() || self.agent_dispatching() {
             return;
         }
         let prompt = self.fields.agent.read(cx).value().trim().to_string();
@@ -55,11 +55,11 @@ impl Desktop {
             return;
         }
         let active = entries(&self.panel["runs"]).iter()
-            .find(|run| session::active_run(run)).map(|run| text(&run["id"]));
+            .find(|run| session::occupied_run(run));
         let typed_command = prompt.to_ascii_lowercase();
         if let Some((command, _)) = COMMANDS.into_iter().find(|(name, _)| typed_command == *name) {
-            if active.is_some() {
-                self.notice = "Stop the running task before using an agent command.".into();
+            if active.is_some() && command != "/new" {
+                self.notice = "Finish or discard the current run before using an agent command.".into();
                 cx.notify();
                 return;
             }
@@ -93,7 +93,11 @@ impl Desktop {
             self.fields.agent.update(cx, |field, cx| field.set_value("", window, cx));
         } else if let Page::Agent(id) = self.page.clone() {
             if let Some(run) = active {
-                self.queue_agent(id, interrupt.then_some(run), window, cx);
+                if session::interrupted_run(run) {
+                    self.notice = "Resume or discard the interrupted run first.".into();
+                } else {
+                    self.queue_agent(id, interrupt.then(|| text(&run["id"])), window, cx);
+                }
             } else {
                 self.start(Job::Work(A::Run(id, prompt)));
             }
