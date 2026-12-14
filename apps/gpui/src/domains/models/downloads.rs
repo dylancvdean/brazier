@@ -263,6 +263,14 @@ pub(crate) fn action_label(op: &str, status: &str) -> &'static str {
     }
 }
 
+fn normalize_token(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 fn strip_gguf_shard_suffix(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     let Some(stem) = lower.strip_suffix(".gguf") else {
@@ -334,6 +342,11 @@ pub(crate) fn resolve_completed_job_model(job: &Value, models: &[Value]) -> Opti
     let stripped_job_file = strip_gguf_shard_suffix(filename.rsplit('/').next().unwrap_or(filename));
     let repo_lower = repo_id.to_ascii_lowercase();
     let file_lower = filename.to_ascii_lowercase();
+    let label_base = job["label"]
+        .as_str()
+        .map(|label| label.split('(').next().unwrap_or(label).trim())
+        .map(normalize_token)
+        .filter(|s| !s.is_empty());
     selectable
         .iter()
         .find(|m| {
@@ -346,11 +359,24 @@ pub(crate) fn resolve_completed_job_model(job: &Value, models: &[Value]) -> Opti
                 let base = strip_gguf_shard_suffix(key.rsplit('/').next().unwrap_or(key));
                 return base == stripped_job_file;
             }
-            if id.starts_with("sdcpp-image:") || id.starts_with("sdcpp-video:") {
+            if let Some(key) = id
+                .strip_prefix("sdcpp-image:")
+                .or_else(|| id.strip_prefix("sdcpp-video:"))
+            {
                 let id_lower = id.to_ascii_lowercase();
-                return m["repo_id"].as_str() == Some(repo_id)
+                if m["repo_id"].as_str() == Some(repo_id)
                     || id_lower.ends_with(&format!(":{repo_lower}"))
-                    || (filename != "snapshot" && id_lower.ends_with(&format!(":{file_lower}")));
+                    || (filename != "snapshot" && id_lower.ends_with(&format!(":{file_lower}")))
+                {
+                    return true;
+                }
+                let key_tail = normalize_token(key.rsplit('/').next().unwrap_or(key));
+                if let Some(label_norm) = label_base.as_deref()
+                    && !key_tail.is_empty()
+                    && key_tail == label_norm
+                {
+                    return true;
+                }
             }
             false
         })
@@ -426,8 +452,20 @@ mod tests {
         let models = vec![
             json!({ "id": "gguf:org/model/model-00001-of-00003.gguf" }),
             json!({ "id": "vllm-omni:fishaudio/realtime1-mini-thinker" }),
+            json!({ "id": "sdcpp-image:qwen/qwen-image" }),
             json!({ "id": "whisper:large-v3" }),
         ];
+        let curated_bundle = json!({
+            "status": "completed",
+            "kind": "sdcpp-bundle",
+            "label": "Qwen-Image",
+            "repo_id": "unsloth/Qwen-Image-GGUF",
+            "filename": "3 files",
+        });
+        assert_eq!(
+            resolve_completed_job_model(&curated_bundle, &models).as_deref(),
+            Some("sdcpp-image:qwen/qwen-image")
+        );
         let sharded = json!({
             "status": "completed",
             "repo_id": "org/model",
