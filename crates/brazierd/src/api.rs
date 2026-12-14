@@ -7553,7 +7553,12 @@ async fn create_voice_session(
     if voice::detect_backend(&python) == Some(voice::VoiceBackend::VllmOmni)
         && model_ref.as_deref().is_none_or(voice::is_fish_model_repo)
     {
-        ensure_fish_license_consent(&state.db).await?;
+        let repo_id = model_ref
+            .as_deref()
+            .unwrap_or(voice::FISH_REALTIME_THINKER_REPO);
+        ensure_fish_license_consent(&state, repo_id)
+            .await
+            .map_err(ApiError::bad_request)?;
     }
     let persona = request
         .persona_text
