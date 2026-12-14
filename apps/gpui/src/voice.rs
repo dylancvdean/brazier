@@ -789,15 +789,7 @@ pub async fn run(
         )
         .await
     } else {
-        talk_moshi(
-            api,
-            &session,
-            &resolved_persona,
-            &stream_path,
-            events,
-            jobs,
-        )
-        .await
+        talk_moshi(api, &session, &resolved_persona, &stream_path, events, jobs).await
     };
 
     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Ending)));
