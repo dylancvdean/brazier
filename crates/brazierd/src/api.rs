@@ -995,7 +995,12 @@ fn auth_requirement(path: &str) -> Option<AuthRequirement> {
 }
 
 async fn voice_enabled(state: &AppState) -> bool {
-    cfg!(feature = "voice") || state.runtime.settings().await.voice_enabled
+    state
+        .runtime
+        .settings()
+        .await
+        .voice_enabled
+        .unwrap_or(cfg!(feature = "voice"))
 }
 
 async fn require_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
@@ -1964,7 +1969,7 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             .default_video_gen_model
             .as_deref()
             .is_some_and(|id| sdcpp::path_for_model_id(&state.data_dir, id).is_ok());
-    let voice_is_enabled = cfg!(feature = "voice") || settings.voice_enabled;
+    let voice_is_enabled = settings.voice_enabled.unwrap_or(cfg!(feature = "voice"));
     let voice_python = voice::resolve_python_for_model(
         &state.data_dir,
         settings.voice_python.as_deref(),
@@ -3417,7 +3422,11 @@ async fn setup_toolchain(Json(request): Json<ToolchainSetupRequest>) -> ApiResul
 }
 
 async fn runtime_settings(State(state): State<AppState>) -> Json<Value> {
-    Json(json!(state.runtime.settings().await))
+    let mut settings = state.runtime.settings().await;
+    if settings.voice_enabled.is_none() {
+        settings.voice_enabled = Some(cfg!(feature = "voice"));
+    }
+    Json(json!(settings))
 }
 
 const WELCOME_PREFERENCE_KEY: &str = "welcome";
@@ -12490,7 +12499,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let state = test_state(dir.path()).await;
         let mut settings = state.runtime.settings().await;
-        settings.voice_enabled = true;
+        settings.voice_enabled = Some(true);
         state.runtime.update_settings(settings).await.unwrap();
         let app = router(state);
 

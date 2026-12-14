@@ -156,8 +156,10 @@ pub struct RuntimeSettings {
     #[serde(default)]
     pub generation_timeout_secs: u32,
     /// Opt-in runtime toggle enabling realtime voice mode and voice routes.
+    /// `None` falls back to the daemon build's `voice` feature default; an
+    /// explicit `Some(false)` turns voice off even on voice-featured builds.
     #[serde(default)]
-    pub voice_enabled: bool,
+    pub voice_enabled: Option<bool>,
     /// Absolute path of an activated voice Python interpreter (`vllm-omni`,
     /// `personaplex`, or `personaplex-mlx`).
     #[serde(default)]
@@ -301,7 +303,7 @@ impl Default for RuntimeSettings {
             default_image_gen_model: None,
             default_video_gen_model: None,
             generation_timeout_secs: 0,
-            voice_enabled: false,
+            voice_enabled: None,
             voice_python: None,
             default_voice_model: None,
             default_voice_persona: None,
