@@ -1,4 +1,6 @@
+import os
 import struct
+import tempfile
 import unittest
 
 from brazier_fish_mlx.__main__ import (
@@ -6,6 +8,7 @@ from brazier_fish_mlx.__main__ import (
     parse_thinker_output,
     pcm16_rms,
     resample_float_to_pcm16,
+    verify_snapshot_script,
 )
 
 
@@ -44,6 +47,15 @@ class FishMlxProtocolTests(unittest.TestCase):
         samples = [0.0, 0.5, -0.5, 0.0]
         pcm = resample_float_to_pcm16(samples, 22050, 44100)
         self.assertEqual(len(pcm), 8 * 2)
+
+    def test_verify_snapshot_script_rejects_tampered_or_unpinned_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "audio_encoder.py"), "wb") as fh:
+                fh.write(b"print('tampered')\n")
+            with self.assertRaises(RuntimeError):
+                verify_snapshot_script(tmp, "audio_encoder.py")
+            with self.assertRaises(RuntimeError):
+                verify_snapshot_script(tmp, "evil.py")
 
 
 if __name__ == "__main__":

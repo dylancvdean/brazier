@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -21,6 +23,48 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
+
+# Pinned SHA-256 digests for the helper scripts bundled in
+# `pratikgx/realtime1-mini-thinker-mlx-4bit`. Refusing unverified Python files
+# prevents downloaded snapshots from executing arbitrary publisher code.
+TRUSTED_SNAPSHOT_SCRIPT_SHA256: dict[str, str] = {
+    "audio_encoder.py": (
+        "d3221f3c5c943ab9a4e84ed7cc35c89fcf977eefc04abe9f44c52b8489cf8361"
+    ),
+    "fish_mel.py": (
+        "30e33cac8119bb6ff9cf5f7c1eb9c142c0391188180c03ebda748a8c3d590de6"
+    ),
+    "fish_omni_shim.py": (
+        "57b6201fe7cea667d6f72498cb7a4836ff8faa4a4c7080cc961fc42d2cf9a2e0"
+    ),
+}
+
+
+def verify_snapshot_script(model_dir: str, filename: str) -> str:
+    expected = TRUSTED_SNAPSHOT_SCRIPT_SHA256.get(filename)
+    if expected is None:
+        raise RuntimeError(f"Refusing to execute unpinned snapshot script: {filename}")
+    path = os.path.join(model_dir, filename)
+    if not os.path.isfile(path):
+        raise RuntimeError(f"Missing required Fish MLX snapshot script: {path}")
+    with open(path, "rb") as fh:
+        digest = hashlib.sha256(fh.read()).hexdigest()
+    if digest != expected:
+        raise RuntimeError(
+            f"Refusing to execute unverified Fish MLX script {filename} "
+            f"(sha256={digest}, expected={expected})"
+        )
+    return path
+
+
+def _load_verified_module(model_dir: str, module_name: str, filename: str) -> Any:
+    path = verify_snapshot_script(model_dir, filename)
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load Fish MLX module {filename}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 INPUT_SAMPLE_RATE = 16_000
 OUTPUT_SAMPLE_RATE = 44_100
@@ -198,18 +242,22 @@ class FishMlxEngine:
         import mlx_lm
         from transformers import AutoTokenizer
 
-        if self.model_dir not in sys.path:
-            sys.path.insert(0, self.model_dir)
-
-        shim_src = os.path.join(self.model_dir, "fish_omni_shim.py")
+        shim_src = verify_snapshot_script(self.model_dir, "fish_omni_shim.py")
         shim_dst = os.path.join(
             os.path.dirname(mlx_lm.__file__), "models", "fish_omni.py"
         )
-        if os.path.isfile(shim_src) and not os.path.exists(shim_dst):
+        if not os.path.exists(shim_dst):
             shutil.copy(shim_src, shim_dst)
 
-        from audio_encoder import load_encoder, out_len
-        from fish_mel import log_mel
+        audio_encoder_mod = _load_verified_module(
+            self.model_dir, "_brazier_fish_audio_encoder", "audio_encoder.py"
+        )
+        fish_mel_mod = _load_verified_module(
+            self.model_dir, "_brazier_fish_mel", "fish_mel.py"
+        )
+        load_encoder = audio_encoder_mod.load_encoder
+        out_len = audio_encoder_mod.out_len
+        log_mel = fish_mel_mod.log_mel
         from mlx_lm import load as load_lm
         from mlx_lm.models.cache import make_prompt_cache
 
