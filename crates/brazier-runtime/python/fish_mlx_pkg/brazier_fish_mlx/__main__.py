@@ -286,34 +286,57 @@ class FishMlxEngine:
                     flush=True,
                 )
 
+    def encode_audio(self, audio_pcm16: bytes) -> tuple[int, Any] | None:
+        import numpy as np
+
+        pcm = (
+            np.frombuffer(audio_pcm16, dtype=np.int16).astype(np.float32) / 32768.0
+        )
+        if len(pcm) < 400:
+            return None
+        n_audio = int(self._out_len((len(pcm) - 400) // 160 + 1))
+        if n_audio <= 0:
+            return None
+        feats = self._encoder(self._mx.array(self._log_mel(pcm)))
+        self._mx.eval(feats)
+        return n_audio, feats
+
     def generate(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
-        audio_pcm16: bytes | None = None,
+        audio_turn: tuple[int, Any] | None = None,
     ) -> str:
         import numpy as np
 
         mx = self._mx
-        convo = list(messages)
-        feats = None
-        n_audio = 0
+        convo: list[dict[str, Any]] = []
+        feats_list: list[Any] = []
+        total_audio = 0
 
-        if audio_pcm16:
-            pcm = (
-                np.frombuffer(audio_pcm16, dtype=np.int16).astype(np.float32)
-                / 32768.0
-            )
-            if len(pcm) >= 400:
-                n_audio = int(self._out_len((len(pcm) - 400) // 160 + 1))
+        for msg in messages:
+            encoded = msg.get("_audio")
+            if encoded is not None:
+                n_audio, feats = encoded
                 audio_tag = (
                     "<|audio_start|>"
                     + "<|audio_pad|>" * n_audio
                     + "<|audio_end|>"
                 )
-                convo.append({"role": "user", "content": audio_tag})
-                feats = self._encoder(mx.array(self._log_mel(pcm)))
-                mx.eval(feats)
+                convo.append({"role": msg["role"], "content": audio_tag})
+                feats_list.append(feats)
+                total_audio += n_audio
+            else:
+                convo.append({k: v for k, v in msg.items() if k != "_audio"})
+
+        if audio_turn is not None:
+            n_audio, feats = audio_turn
+            audio_tag = (
+                "<|audio_start|>" + "<|audio_pad|>" * n_audio + "<|audio_end|>"
+            )
+            convo.append({"role": "user", "content": audio_tag})
+            feats_list.append(feats)
+            total_audio += n_audio
 
         template_kwargs: dict[str, Any] = {
             "add_generation_prompt": True,
@@ -330,14 +353,19 @@ class FishMlxEngine:
         ids_mx = mx.array(ids)[None]
         cache = self._make_prompt_cache(self._model)
 
-        if feats is not None and n_audio > 0:
+        if feats_list and total_audio > 0:
+            all_feats = (
+                feats_list[0]
+                if len(feats_list) == 1
+                else mx.concatenate(feats_list, axis=0)
+            )
             emb = self._lm.embed_tokens(ids_mx)
             mask = ids_np == AUDIO_PAD_TOKEN
             if mask.any():
-                sel = np.clip(np.cumsum(mask) - 1, 0, n_audio - 1)
+                sel = np.clip(np.cumsum(mask) - 1, 0, total_audio - 1)
                 emb = mx.where(
                     mx.array(mask)[None, :, None],
-                    feats[mx.array(sel)][None],
+                    all_feats[mx.array(sel)][None],
                     emb,
                 )
             logits = self._model(ids_mx, cache=cache, input_embeddings=emb)
@@ -408,15 +436,33 @@ async def _serve(
         async def run_turn(audio_pcm16: bytes | None) -> None:
             nonlocal cancel_generation
             cancel_generation = False
+            audio_turn = (
+                await loop.run_in_executor(executor, engine.encode_audio, audio_pcm16)
+                if audio_pcm16
+                else None
+            )
+            if cancel_generation:
+                return
             messages = [{"role": "system", "content": instructions}, *history]
             raw = await loop.run_in_executor(
-                executor, engine.generate, messages, tools, audio_pcm16
+                executor, engine.generate, messages, tools, audio_turn
             )
             if cancel_generation:
                 return
             spoken, tool_calls = parse_thinker_output(raw)
-            if audio_pcm16:
-                history.append({"role": "user", "content": "[spoken audio turn]"})
+            if audio_turn is not None:
+                history.append({"role": "user", "content": "", "_audio": audio_turn})
+                # Keep audio embeddings on the 6 most recent spoken user turns
+                # so follow-ups and post-tool continuations preserve what the
+                # user actually said while bounding memory.
+                audio_indices = [
+                    idx for idx, item in enumerate(history) if "_audio" in item
+                ]
+                for stale_idx in audio_indices[:-6]:
+                    history[stale_idx] = {
+                        "role": "user",
+                        "content": "[earlier spoken audio turn]",
+                    }
             assistant_msg: dict[str, Any] = {
                 "role": "assistant",
                 "content": spoken,
