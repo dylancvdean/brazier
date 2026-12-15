@@ -1,7 +1,11 @@
+pub(crate) mod asr;
+pub(crate) mod capture;
 pub(crate) mod config;
 pub(crate) mod qualification;
 pub(crate) mod requests;
 pub(crate) mod routing;
+pub(crate) mod segmenter;
+pub(crate) mod silero;
 pub(crate) mod types;
 pub(crate) mod vad;
 
@@ -46,6 +50,10 @@ pub(crate) struct VoiceMetrics {
     pub vad_window_p95_ms: f64,
     pub vad_queue_lag_p95_ms: f64,
     pub capture_vad: String,
+    pub vad_processed_windows: u64,
+    pub vad_last_inference_ms: f64,
+    pub vad_average_inference_ms: f64,
+    pub vad_current_queue_lag_ms: f64,
 }
 
 impl Default for VoiceMetrics {
@@ -58,6 +66,10 @@ impl Default for VoiceMetrics {
             vad_window_p95_ms: f64::INFINITY,
             vad_queue_lag_p95_ms: f64::INFINITY,
             capture_vad: "unavailable".into(),
+            vad_processed_windows: 0,
+            vad_last_inference_ms: 0.0,
+            vad_average_inference_ms: 0.0,
+            vad_current_queue_lag_ms: 0.0,
         }
     }
 }
@@ -113,6 +125,7 @@ pub(crate) struct VoiceState {
     pub input_level: f32,
     pub output_level: f32,
     pub user_transcript: String,
+    pub partial_transcript: String,
     pub tool_activity: Vec<VoiceToolActivity>,
     pub show_config: bool,
     pub notice: String,
@@ -137,6 +150,7 @@ impl Default for VoiceState {
             input_level: 0.0,
             output_level: 0.0,
             user_transcript: String::new(),
+            partial_transcript: String::new(),
             tool_activity: Vec::new(),
             show_config: true,
             notice: String::new(),
@@ -162,6 +176,7 @@ impl VoiceState {
         self.input_level = 0.0;
         self.output_level = 0.0;
         self.user_transcript.clear();
+        self.partial_transcript.clear();
         self.tool_activity.clear();
         self.notice.clear();
         self.route_status.clear();
@@ -182,6 +197,7 @@ impl VoiceState {
         self.input_level = 0.0;
         self.output_level = 0.0;
         self.native_tools = false;
+        self.partial_transcript.clear();
         self.notice.clear();
         self.route_status.clear();
         self.active_agent = None;
@@ -197,6 +213,7 @@ impl VoiceState {
             return;
         }
         self.user_transcript = trimmed.to_owned();
+        self.partial_transcript.clear();
         self.metrics.transcript_texts.push(trimmed.to_owned());
         if self.metrics.transcript_texts.len() > 500 {
             let drop = self.metrics.transcript_texts.len() - 500;
@@ -395,6 +412,9 @@ impl Desktop {
             VoiceEvent::UserTranscript(line) => {
                 self.voice.record_user_transcript(line);
             }
+            VoiceEvent::UserTranscriptPartial(line) => {
+                self.voice.partial_transcript = line.trim().to_owned();
+            }
             VoiceEvent::ToolCall {
                 call_id,
                 name,
@@ -437,11 +457,19 @@ impl Desktop {
                 vad_window_p95_ms,
                 vad_queue_lag_p95_ms,
                 capture_vad,
+                processed_windows,
+                last_inference_ms,
+                average_inference_ms,
+                current_queue_lag_ms,
             } => {
                 self.voice.metrics.vad_samples = vad_samples;
                 self.voice.metrics.vad_window_p95_ms = vad_window_p95_ms;
                 self.voice.metrics.vad_queue_lag_p95_ms = vad_queue_lag_p95_ms;
                 self.voice.metrics.capture_vad = capture_vad.to_owned();
+                self.voice.metrics.vad_processed_windows = processed_windows;
+                self.voice.metrics.vad_last_inference_ms = last_inference_ms;
+                self.voice.metrics.vad_average_inference_ms = average_inference_ms;
+                self.voice.metrics.vad_current_queue_lag_ms = current_queue_lag_ms;
             }
             VoiceEvent::TranscriptWait(wait) => {
                 self.voice.metrics.transcript_wait_ms.push(wait);
@@ -950,7 +978,9 @@ impl Desktop {
         }
 
         if self.voice_config.show_voice_transcripts
-            && (!self.voice_text.is_empty() || !self.voice.user_transcript.is_empty())
+            && (!self.voice_text.is_empty()
+                || !self.voice.user_transcript.is_empty()
+                || !self.voice.partial_transcript.is_empty())
         {
             body = body.child(self.voice_transcript_card(cx));
         }
@@ -1433,6 +1463,16 @@ impl Desktop {
                         out_pct
                     },
                     theme.success,
+                ))
+                .child(caption(
+                    format!(
+                        "Speech detection: {} · {} windows · inference p95 {:.1} ms · queue lag p95 {:.1} ms",
+                        self.voice.metrics.capture_vad,
+                        self.voice.metrics.vad_processed_windows,
+                        self.voice.metrics.vad_window_p95_ms,
+                        self.voice.metrics.vad_queue_lag_p95_ms,
+                    ),
+                    cx,
                 )),
         )
     }
@@ -1526,6 +1566,20 @@ impl Desktop {
                             .line_height(relative(1.5))
                             .text_color(theme.foreground)
                             .child(self.voice.user_transcript.clone()),
+                    ),
+            );
+        }
+        if !self.voice.partial_transcript.is_empty() {
+            card = card.child(
+                column()
+                    .gap(px(space::XS))
+                    .child(caption("You · live", cx))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::MESSAGE))
+                            .line_height(relative(1.5))
+                            .text_color(theme.muted_foreground)
+                            .child(self.voice.partial_transcript.clone()),
                     ),
             );
         }
@@ -2170,10 +2224,14 @@ mod tests {
 
     #[test]
     fn transcript_metrics_feed_qualification_baselines() {
-        let mut state = VoiceState::default();
+        let mut state = VoiceState {
+            partial_transcript: "hel".into(),
+            ..Default::default()
+        };
         state.record_user_transcript("hello".into());
         state.record_user_transcript("  ".into());
         assert_eq!(state.user_transcript, "hello");
+        assert!(state.partial_transcript.is_empty());
         assert_eq!(state.metrics.transcript_texts, vec!["hello"]);
     }
 }

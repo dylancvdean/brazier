@@ -38,6 +38,7 @@ futures.workspace = true
 brazier-protocol = { path = "../../crates/brazier-protocol" }
 uuid.workspace = true
 if-addrs = "0.14"
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "download-binaries"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
