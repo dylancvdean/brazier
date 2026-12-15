@@ -604,6 +604,19 @@ pub enum NoticeKind {
 }
 
 pub fn notice_kind(text: impl Into<SharedString>, kind: NoticeKind, cx: &App) -> Div {
+    notice_body(
+        div()
+            .flex_1()
+            .min_w_0()
+            .text_size(px(12.))
+            .line_height(relative(1.45))
+            .child(text.into()),
+        kind,
+        cx,
+    )
+}
+
+pub(crate) fn notice_body(body: impl IntoElement, kind: NoticeKind, cx: &App) -> Div {
     let theme = cx.theme();
     let (tint, icon) = match kind {
         NoticeKind::Info => (theme.primary, Glyph::Info),
@@ -622,19 +635,16 @@ pub fn notice_kind(text: impl Into<SharedString>, kind: NoticeKind, cx: &App) ->
         .border_1()
         .border_color(tint.opacity(0.32))
         .child(Icon::new(icon).small().text_color(tint))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(12.))
-                .line_height(relative(1.45))
-                .child(text.into()),
-        )
+        .child(body)
 }
 
 pub fn notice(text: &str, cx: &App) -> Div {
+    notice_kind(text.to_owned(), notice_kind_for_text(text), cx)
+}
+
+pub(crate) fn notice_kind_for_text(text: &str) -> NoticeKind {
     let lower = text.to_lowercase();
-    let kind = if [
+    if [
         "error",
         "failed",
         "could not",
@@ -672,8 +682,7 @@ pub fn notice(text: &str, cx: &App) -> Div {
         NoticeKind::Success
     } else {
         NoticeKind::Info
-    };
-    notice_kind(text.to_owned(), kind, cx)
+    }
 }
 
 #[cfg(test)]

@@ -3768,8 +3768,16 @@ impl Render for Desktop {
             );
         }
         if self.loading_page.is_none() && !self.status.is_empty() {
+            let banner = if self.page == Page::Chat
+                && (notice_kind_for_text(&self.status) == NoticeKind::Error
+                    || self.status.contains('\n'))
+            {
+                self.chat_status_notice(cx)
+            } else {
+                notice(&self.status, cx)
+            };
             pane = pane.child(
-                notice(&self.status, cx).child(
+                banner.child(
                     icon_button("dismiss-status", Glyph::X, "Dismiss")
                         .ghost()
                         .size(px(20.))

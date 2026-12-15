@@ -1402,6 +1402,39 @@ async fn voice_native_tool_events_track_call_and_result(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+async fn chat_engine_error_is_bounded_and_copyable(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        let log = format!(
+            "llama-server crashed\n{}\n<end> & details",
+            "stderr line\n".repeat(100)
+        );
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.receive(
+                Event::StreamFinished(String::new(), Err(anyhow::anyhow!(log.clone()))),
+                w,
+                cx,
+            );
+        });
+        w.render_frame(cx);
+        assert!(w.find("chat-status-details").bounds().size.height <= gpui::px(144.));
+        w.scroll(
+            "chat-status-details",
+            gpui::ScrollDelta::Lines(gpui::point(0., -8.)),
+            cx,
+        );
+        w.click("copy-chat-status", cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(log)
+        );
+        w.click("dismiss-status", cx);
+        assert!(w.try_find("chat-status-details").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn chat_slash_command_does_not_interrupt_a_stream(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
