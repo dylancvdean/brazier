@@ -327,17 +327,28 @@ impl Desktop {
     }
 
     fn activate_downloaded_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.picker = None;
         if model_id.starts_with("personaplex:") || model_id.starts_with("vllm-omni:") {
             self.voice_model = model_id;
             if Page::Voice.available_in_build() {
-                self.navigate(Page::Voice);
+                if self.page == Page::Voice {
+                    self.start(Job::Work(Command::Visit(Page::Voice)));
+                } else {
+                    self.navigate(Page::Voice);
+                }
             }
         } else if model_id.starts_with("sdcpp-image:") || model_id.starts_with("sdcpp-video:") {
             let is_video = model_id.starts_with("sdcpp-video:");
             self.generation.switch_modality(is_video);
             self.generation.select_model(model_id);
-            self.navigate(Page::Generate);
+            if self.page == Page::Generate {
+                self.start(Job::Work(Command::Visit(Page::Generate)));
+            } else {
+                self.navigate(Page::Generate);
+            }
         } else {
             self.model = model_id;
             self.remember();
@@ -408,6 +419,7 @@ impl Desktop {
                 let label = if compact { "Use" } else { "Use model" };
                 controls = controls.child(
                     control((id_prefix, i * 16 + 15), label, true, cx)
+                        .disabled(self.busy)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.activate_downloaded_model(use_id.clone(), cx);
                         })),
