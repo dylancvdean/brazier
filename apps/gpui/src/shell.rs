@@ -644,7 +644,9 @@ impl Desktop {
                         self.start(Job::Work(Command::Load(id.clone())));
                     } else {
                         self.model = id.clone();
+                        self.model_is_explicit = true;
                         self.remember();
+                        self.refresh_residency(cx);
                     }
                 }
             }

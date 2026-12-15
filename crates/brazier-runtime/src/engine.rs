@@ -3201,6 +3201,14 @@ impl Runtime {
                 }
             }
         }
+        let mut extension = self.extension.lock().await;
+        if let Some(server) = extension.as_mut()
+            && model_id.is_none_or(|id| id == server.model_id)
+            && server.running()
+            && self.resolve_model(&server.model_id, &[]).is_ok()
+        {
+            return Some((server.model_id.clone(), None));
+        }
         None
     }
 

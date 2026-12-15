@@ -583,10 +583,10 @@ impl Desktop {
         let host = client.generation;
         self.residency_request = self.residency_request.wrapping_add(1);
         let request = self.residency_request;
-        let model = self.model.clone();
+        let model = self.model_is_explicit.then(|| self.model.clone());
         let handle = self.runtime.spawn(async move {
             let mut loaded_request = client.request(Method::GET, "/api/v1/models/loaded");
-            if !model.is_empty() {
+            if let Some(model) = model {
                 loaded_request = loaded_request.query(&[("model_id", model)]);
             }
             let loaded = checked(loaded_request).await.ok();
@@ -625,18 +625,22 @@ impl Desktop {
         if host != self.connection_generation || request != self.residency_request {
             return false;
         }
-        let externally_managed = self.residency["model_id"] == self.model
-            && matches!(
-                self.residency["backend"].as_str(),
-                Some("remote" | "extension")
-            )
+        let remote_ready = self.residency["model_id"] == self.model
+            && self.residency["backend"] == "remote"
             && !self.model.starts_with("vllm:");
         if !loaded.is_null() {
-            let matches_selection = self.model.is_empty() || loaded["model_id"] == self.model;
-            if matches_selection {
-                self.set_chat_residency(loaded);
-            } else if !externally_managed {
-                self.set_chat_residency(json!({"model_id": null}));
+            if let Some(id) = loaded["model_id"].as_str().filter(|id| {
+                *id == self.model
+                    || !self.model_is_explicit
+                        && self
+                            .models
+                            .iter()
+                            .any(|model| model["id"] == *id && chat_model(model))
+            }) {
+                self.model = id.to_owned();
+                self.residency = loaded;
+            } else if !remote_ready {
+                self.residency = json!({"model_id": null});
             }
         }
         if dream.is_object() {
@@ -648,19 +652,6 @@ impl Desktop {
             }
         }
         true
-    }
-
-    pub(crate) fn set_chat_residency(&mut self, loaded: Value) {
-        if self.model.is_empty()
-            && let Some(id) = loaded["model_id"].as_str()
-            && self
-                .models
-                .iter()
-                .any(|model| model["id"] == id && chat_model(model))
-        {
-            self.model = id.to_owned();
-        }
-        self.residency = loaded;
     }
 
     fn dream_pending_id(&self) -> Option<String> {

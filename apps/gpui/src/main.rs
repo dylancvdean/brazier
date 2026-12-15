@@ -239,6 +239,7 @@ struct Desktop {
     stats: String,
     chat: String,
     model: String,
+    model_is_explicit: bool,
     messages: Vec<Value>,
     leaf: Option<String>,
     edit_parent: Option<String>,
@@ -1040,6 +1041,7 @@ impl Desktop {
             stats: String::new(),
             chat: String::new(),
             model: String::new(),
+            model_is_explicit: false,
             messages: vec![],
             leaf: None,
             edit_parent: None,
@@ -1151,7 +1153,7 @@ impl Desktop {
             serde_json::to_writer(
                 &mut file,
                 &serde_json::json!({
-                    "model": self.model,
+                    "model": if self.model_is_explicit { &self.model } else { "" },
                     "tools": self.options.tools,
                     "computer_model": self.computer.model,
                     "memory": self.options.memory,
@@ -1999,6 +2001,7 @@ impl Desktop {
                     && result.is_ok()
                 {
                     self.model = id;
+                    self.model_is_explicit = true;
                     self.remember();
                 } else if result.is_err() {
                     self.refresh_residency(cx);
@@ -2262,7 +2265,7 @@ impl Desktop {
             }
             Event::ModelResidency(residency) => {
                 self.residency_request = self.residency_request.wrapping_add(1);
-                self.set_chat_residency(residency);
+                self.residency = residency;
             }
             Event::Downloads(downloads) => {
                 let completed = self.download_tracker.observe(
@@ -3086,6 +3089,7 @@ impl Desktop {
                     }
                     if section == settings::Section::Chat && !notice.is_empty() {
                         self.model = text(&data["default_chat_model"]);
+                        self.model_is_explicit = false;
                         if self.model.is_empty() {
                             self.model = self
                                 .models
@@ -3254,6 +3258,7 @@ impl Desktop {
                         .and_then(|f| serde_json::from_reader(f).ok())
                         .unwrap_or_default();
                     self.model = text(&prefs["model"]);
+                    self.model_is_explicit = !self.model.is_empty();
                     self.computer.model = text(&prefs["computer_model"]);
                     self.options.tools =
                         serde_json::from_value(prefs["tools"].clone()).unwrap_or_default();
@@ -3319,13 +3324,13 @@ impl Desktop {
                         let _ = self.jobs.send(Job::Open(id));
                     }
                 }
-                self.refresh_residency(cx);
                 self.load_library_extras(cx);
                 if !self
                     .models
                     .iter()
                     .any(|m| m["id"] == self.model && chat_model(m))
                 {
+                    self.model_is_explicit = false;
                     self.model = self
                         .models
                         .iter()
@@ -3334,6 +3339,7 @@ impl Desktop {
                         .map(|m| text(&m["id"]))
                         .unwrap_or_default();
                 }
+                self.refresh_residency(cx);
             }
             Event::StreamThread(id, _)
                 if self.page != Page::Chat
