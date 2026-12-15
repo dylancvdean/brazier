@@ -32,6 +32,41 @@ pub(super) fn render(view: &Desktop, pane: Div, window: &Window, cx: &Context<De
 }
 
 impl Desktop {
+    pub(crate) fn chat_status_notice(&self, cx: &Context<Self>) -> Div {
+        let log = self.status.clone();
+        let escaped = log.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let details = div()
+            .id("chat-status-details")
+            .flex_1()
+            .min_w_0()
+            .max_h(px(144.))
+            .overflow_y_scroll()
+            .child(
+                gpui_kit::component::text::TextView::html(
+                    "chat-status-text",
+                    format!("<pre>{escaped}</pre>"),
+                )
+                .selectable(true)
+                .text_size(px(12.)),
+            );
+        #[cfg(test)]
+        let details = {
+            use gpui_kit::TestSupportExt as _;
+            details.test_support()
+        };
+        notice_body(details, notice_kind_for_text(&log), cx)
+            .flex_shrink_0()
+            .items_start()
+            .child(
+                icon_button("copy-chat-status", Glyph::Copy, "Copy details")
+                    .ghost()
+                    .size(px(20.))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(log.clone()));
+                    }),
+            )
+    }
+
     pub(crate) fn chat_computer_available(&self) -> bool {
         !self.options.private
             && !cfg!(windows)

@@ -1424,6 +1424,61 @@ async fn voice_native_tool_events_track_call_and_result(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+async fn chat_engine_error_is_bounded_and_copyable(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        let log = format!(
+            "llama-server crashed\n{}\n<end> & details",
+            "stderr line\n".repeat(100)
+        );
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.receive(
+                Event::StreamFinished(String::new(), Err(anyhow::anyhow!(log.clone()))),
+                w,
+                cx,
+            );
+        });
+        w.render_frame(cx);
+        assert!(w.find("chat-status-details").bounds().size.height <= gpui::px(144.));
+        w.scroll(
+            "chat-status-details",
+            gpui::ScrollDelta::Lines(gpui::point(0., -8.)),
+            cx,
+        );
+        w.click("copy-chat-status", cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(format!("Chat stream failed: {log}"))
+        );
+        w.click("dismiss-status", cx);
+        assert!(w.try_find("chat-status-details").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn single_line_engine_stream_failure_is_copyable(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        let error = "upstream stream ended unexpectedly before finishing (the model may have crashed or been unloaded)";
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.receive(
+                Event::StreamFinished(String::new(), Err(anyhow::anyhow!(error))),
+                w,
+                cx,
+            );
+        });
+        w.render_frame(cx);
+        w.click("copy-chat-status", cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(format!("Chat stream failed: {error}")),
+        );
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn chat_model_settings_target_the_row_without_loading_the_model(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
