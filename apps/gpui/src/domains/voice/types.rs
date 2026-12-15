@@ -12,8 +12,11 @@ pub enum VoicePhase {
 #[derive(Clone, Debug)]
 pub struct LiveSessionConfig {
     pub voice_model: String,
+    /// Rendered persona + bounded context prompt sent to the voice backend.
     pub persona: String,
     pub speaker: String,
+    /// Recreate the live session after this long; 0 disables renewal.
+    pub max_duration_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -57,4 +60,19 @@ pub enum VoiceEvent {
         ok: bool,
     },
     Notice(String),
+    /// Informational routing/renewal/status text shown in the voice panel.
+    RouteStatus(String),
+    /// Local VAD detected that the user spoke over model playback.
+    BargeIn,
+    /// Live VAD diagnostics used by the hardware qualification report.
+    Capture {
+        vad_samples: u64,
+        vad_window_p95_ms: f64,
+        vad_queue_lag_p95_ms: f64,
+        capture_vad: &'static str,
+    },
+    /// Measured delay from local end-of-speech to a finalized transcript.
+    TranscriptWait(f64),
+    /// Measured delay from barge-in detection until model playback stopped.
+    InterruptLatency(f64),
 }

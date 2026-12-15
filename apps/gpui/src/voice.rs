@@ -6,7 +6,10 @@ use crate::{
     daemon::{Daemon, checked},
     domains::voice::{
         types::{LiveSessionConfig, VoiceEvent, VoiceJob, VoicePhase},
-        vad::{AudioFrame, FRAME, RATE, append_pcm_16k, rms, wav_from_pcm_16k},
+        vad::{
+            AudioFrame, FRAME, RATE, VadOptions, VadSignal, VadState, append_pcm_16k, rms,
+            wav_from_pcm_16k,
+        },
     },
     session::{Event, Job, text},
 };
@@ -45,6 +48,121 @@ type Mic = Sender<AudioFrame>;
 /// 80 ms of 16 kHz mono PCM16LE (1280 samples * 2 bytes) sent per realtime chunk.
 const VLLM_OMNI_PCM_CHUNK_BYTES: usize = 2560;
 const DEFAULT_VLLM_OMNI_OUTPUT_RATE: u32 = 44_100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TalkOutcome {
+    Ended,
+    Renew,
+}
+
+fn p95(values: &[f64]) -> f64 {
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let index = ((sorted.len() as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[index]
+}
+
+/// Local speech activity, barge-in and qualification timing for a live session.
+struct CaptureVad {
+    vad: VadState,
+    samples: u64,
+    durations: Vec<f64>,
+    last_capture_emit: Instant,
+    last_speech_end: Option<Instant>,
+    last_output_heard: Option<Instant>,
+}
+
+struct CaptureFrame {
+    barge_in: Option<f64>,
+}
+
+impl CaptureVad {
+    fn new() -> Self {
+        Self {
+            vad: VadState::new(VadOptions::default()),
+            samples: 0,
+            durations: Vec::with_capacity(512),
+            last_capture_emit: Instant::now(),
+            last_speech_end: None,
+            last_output_heard: None,
+        }
+    }
+
+    fn frame(&mut self, input: f32, output: f32, now: Instant) -> CaptureFrame {
+        if output > 0.01 {
+            self.last_output_heard = Some(now);
+        }
+        let started = Instant::now();
+        let signal = self.vad.push_at(input, now);
+        self.samples += 1;
+        self.durations
+            .push(started.elapsed().as_secs_f64() * 1000.0);
+        if self.durations.len() > 512 {
+            let drop = self.durations.len() - 512;
+            self.durations.drain(..drop);
+        }
+        let mut barge_in = None;
+        match signal {
+            VadSignal::Started => {
+                if input >= 0.012
+                    && self
+                        .last_output_heard
+                        .is_some_and(|at| now.duration_since(at) < Duration::from_millis(250))
+                {
+                    let latency = self
+                        .vad
+                        .first_loud_at()
+                        .map(|at| now.duration_since(at).as_secs_f64() * 1000.0)
+                        .unwrap_or(60.0);
+                    barge_in = Some(latency);
+                }
+            }
+            VadSignal::Ended { valid } if valid => {
+                self.last_speech_end = Some(now);
+            }
+            _ => {}
+        }
+        CaptureFrame { barge_in }
+    }
+
+    fn take_transcript_wait(&mut self, now: Instant) -> Option<f64> {
+        let ended = self.last_speech_end.take()?;
+        Some(now.duration_since(ended).as_secs_f64() * 1000.0)
+    }
+
+    fn emit_capture(&mut self, events: &UnboundedSender<Event>, now: Instant) {
+        if now.duration_since(self.last_capture_emit) < Duration::from_millis(500) {
+            return;
+        }
+        self.last_capture_emit = now;
+        let _ = events.unbounded_send(Event::Voice(VoiceEvent::Capture {
+            vad_samples: self.samples,
+            vad_window_p95_ms: p95(&self.durations),
+            vad_queue_lag_p95_ms: 0.0,
+            capture_vad: "energy-fallback",
+        }));
+    }
+
+    fn finish_frame(
+        &mut self,
+        frame: CaptureFrame,
+        events: &UnboundedSender<Event>,
+        now: Instant,
+    ) -> bool {
+        let barge_in = frame.barge_in.is_some();
+        if let Some(latency) = frame.barge_in {
+            let _ = events.unbounded_send(Event::Voice(VoiceEvent::BargeIn));
+            let _ = events.unbounded_send(Event::Voice(VoiceEvent::InterruptLatency(latency)));
+        }
+        self.emit_capture(events, now);
+        barge_in
+    }
+}
 
 #[derive(Clone)]
 struct PlaybackState {
@@ -480,7 +598,8 @@ async fn talk_vllm_omni(
     path: &str,
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
-) -> Result<()> {
+    deadline: Option<Instant>,
+) -> Result<TalkOutcome> {
     let connecting = tokio::time::timeout(
         Duration::from_secs(60),
         connect(api, session, persona, path, false),
@@ -490,8 +609,8 @@ async fn talk_vllm_omni(
         tokio::select! {
             result = &mut connecting => break result??,
             job = jobs.recv() => match job {
-                Some(Job::Stop) | None => return Ok(()),
-                Some(Job::Voice(VoiceJob::StopSpeaking(true))) => return Ok(()),
+                Some(Job::Stop) | None => return Ok(TalkOutcome::Ended),
+                Some(Job::Voice(VoiceJob::StopSpeaking(true))) => return Ok(TalkOutcome::Ended),
                 _ => {}
             },
         }
@@ -512,6 +631,10 @@ async fn talk_vllm_omni(
     let (tool_tx, mut tool_rx) = mpsc::unbounded_channel::<CompletedToolCall>();
     let mut pcm_16k_buf = Vec::with_capacity(VLLM_OMNI_PCM_CHUNK_BYTES * 2);
     let mut last_level_emit = Instant::now();
+    let mut capture = CaptureVad::new();
+    let mut active_tools: usize = 0;
+    let mut renew_requested = false;
+    let renewal_deadline = deadline;
 
     loop {
         tokio::select! {
@@ -523,11 +646,27 @@ async fn talk_vllm_omni(
                         audio.playback_state.interrupt_now();
                     }
                 }
-                _ => break Ok(()),
+                _ => break Ok(TalkOutcome::Ended),
             },
+            _ = async {
+                match renewal_deadline {
+                    Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if !renew_requested => {
+                if active_tools == 0 {
+                    break Ok(TalkOutcome::Renew);
+                }
+                renew_requested = true;
+            }
             frame = audio.frames.recv() => {
                 let frame = frame.context("Microphone disconnected")?;
+                let now = Instant::now();
                 let input_level = rms(&frame);
+                let captured = capture.frame(input_level, audio.playback_state.level(), now);
+                if capture.finish_frame(captured, events, now) {
+                    audio.playback_state.interrupt_now();
+                }
                 append_pcm_16k(&mut pcm_16k_buf, &frame);
                 while pcm_16k_buf.len() >= VLLM_OMNI_PCM_CHUNK_BYTES {
                     let chunk: Vec<u8> = pcm_16k_buf.drain(..VLLM_OMNI_PCM_CHUNK_BYTES).collect();
@@ -539,7 +678,7 @@ async fn talk_vllm_omni(
                     ws.send(Message::Text(msg.to_string().into())).await?;
                 }
                 if last_level_emit.elapsed() >= Duration::from_millis(60) {
-                    last_level_emit = Instant::now();
+                    last_level_emit = now;
                     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Levels {
                         input: input_level,
                         output: audio.playback_state.level(),
@@ -548,6 +687,7 @@ async fn talk_vllm_omni(
                 }
             }
             Some(done) = tool_rx.recv() => {
+                active_tools = active_tools.saturating_sub(1);
                 let _ = events.unbounded_send(Event::Voice(VoiceEvent::ToolResult {
                     call_id: done.call_id.clone(),
                     name: done.name.clone(),
@@ -566,6 +706,9 @@ async fn talk_vllm_omni(
                 // Fish Realtime1-Mini uses client_response_create continuation after tool output.
                 let cont_event = json!({ "type": "response.create" });
                 ws.send(Message::Text(cont_event.to_string().into())).await?;
+                if renew_requested && active_tools == 0 {
+                    break Ok(TalkOutcome::Renew);
+                }
             }
             msg = ws.next() => match msg.context("Voice disconnected")?? {
                 Message::Text(raw) => {
@@ -596,6 +739,12 @@ async fn talk_vllm_omni(
                         }
                         Some("conversation.item.input_audio_transcription.completed") => {
                             if let Some(transcript) = payload["transcript"].as_str() {
+                                let now = Instant::now();
+                                if let Some(wait) = capture.take_transcript_wait(now) {
+                                    let _ = events.unbounded_send(Event::Voice(
+                                        VoiceEvent::TranscriptWait(wait),
+                                    ));
+                                }
                                 let _ = events.unbounded_send(Event::Voice(
                                     VoiceEvent::UserTranscript(transcript.to_owned()),
                                 ));
@@ -603,11 +752,15 @@ async fn talk_vllm_omni(
                         }
                         Some("response.function_call_arguments.done") => {
                             if let Some(call) = parse_function_call_done(&payload) {
+                                active_tools += 1;
                                 let _ = events.unbounded_send(Event::Voice(VoiceEvent::ToolCall {
                                     call_id: call.call_id.clone(),
                                     name: call.name.clone(),
                                     arguments: call.arguments_raw.clone(),
                                 }));
+                                // The daemon has no interactive approval protocol for native
+                                // voice tools: allowed tools execute directly and return a
+                                // result (or an explicit failure output) here.
                                 let bg = api.background_client();
                                 let tool_path = format!(
                                     "/api/v1/voice/sessions/{session_id}/tools/execute"
@@ -650,6 +803,12 @@ async fn talk_vllm_omni(
                                 });
                             }
                         }
+                        Some("sessionLimitApproaching") => {
+                            if active_tools == 0 {
+                                break Ok(TalkOutcome::Renew);
+                            }
+                            renew_requested = true;
+                        }
                         Some("error") => {
                             let message = payload["error"]["message"]
                                 .as_str()
@@ -662,7 +821,7 @@ async fn talk_vllm_omni(
                         _ => {}
                     }
                 }
-                Message::Close(_) => break Ok(()),
+                Message::Close(_) => break Ok(TalkOutcome::Ended),
                 _ => {}
             }
         }
@@ -676,7 +835,8 @@ async fn talk_moshi(
     path: &str,
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
-) -> Result<()> {
+    deadline: Option<Instant>,
+) -> Result<TalkOutcome> {
     let connecting = tokio::time::timeout(
         Duration::from_secs(60),
         connect(api, session, prompt, path, true),
@@ -686,8 +846,8 @@ async fn talk_moshi(
         tokio::select! {
             result = &mut connecting => break result??,
             job = jobs.recv() => match job {
-                Some(Job::Stop) | None => return Ok(()),
-                Some(Job::Voice(VoiceJob::StopSpeaking(true))) => return Ok(()),
+                Some(Job::Stop) | None => return Ok(TalkOutcome::Ended),
+                Some(Job::Voice(VoiceJob::StopSpeaking(true))) => return Ok(TalkOutcome::Ended),
                 _ => {}
             },
         }
@@ -707,6 +867,8 @@ async fn talk_moshi(
     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Live)));
 
     let mut last_level_emit = Instant::now();
+    let mut capture = CaptureVad::new();
+    let deadline = deadline;
 
     loop {
         tokio::select! {
@@ -718,14 +880,27 @@ async fn talk_moshi(
                         audio.playback_state.interrupt_now();
                     }
                 }
-                _ => break Ok(()),
+                _ => break Ok(TalkOutcome::Ended),
             },
+            _ = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                break Ok(TalkOutcome::Renew);
+            }
             frame = audio.frames.recv() => {
                 let frame = frame.context("Microphone disconnected")?;
+                let now = Instant::now();
                 let input_level = rms(&frame);
+                let captured = capture.frame(input_level, audio.playback_state.level(), now);
+                if capture.finish_frame(captured, events, now) {
+                    audio.playback_state.interrupt_now();
+                }
                 ws.send(outgoing.encode(&frame)?).await?;
                 if last_level_emit.elapsed() >= Duration::from_millis(60) {
-                    last_level_emit = Instant::now();
+                    last_level_emit = now;
                     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Levels {
                         input: input_level,
                         output: audio.playback_state.level(),
@@ -745,7 +920,7 @@ async fn talk_moshi(
                     }
                     _ => {}
                 },
-                Message::Close(_) => break Ok(()),
+                Message::Close(_) => break Ok(TalkOutcome::Ended),
                 _ => {}
             }
         }
@@ -772,82 +947,119 @@ pub async fn run(
         body["voice_prompt_path"] = json!(config.speaker);
     }
     let base_path = "/api/v1/voice/sessions";
-    // The daemon allows one active voice session. End a stale session left by
-    // a previous crashed or reloaded client before asking for a new one.
-    if let Ok(response) = checked(api.request(Method::GET, base_path)).await
-        && let Ok(existing) = response.json::<Value>().await
-        && let Some(old_id) = existing["session"]["id"].as_str()
-        && uuid::Uuid::parse_str(old_id).is_ok()
-    {
-        let _ = checked(
-            api.request(Method::DELETE, &format!("{base_path}/{old_id}"))
-                .timeout(Duration::from_secs(5)),
+    let mut renewal_count = 0u32;
+    loop {
+        // The daemon allows one active voice session. End a stale session left by
+        // a previous crashed or reloaded client before asking for a new one.
+        if let Ok(response) = checked(api.request(Method::GET, base_path)).await
+            && let Ok(existing) = response.json::<Value>().await
+            && let Some(old_id) = existing["session"]["id"].as_str()
+            && uuid::Uuid::parse_str(old_id).is_ok()
+        {
+            let _ = checked(
+                api.request(Method::DELETE, &format!("{base_path}/{old_id}"))
+                    .timeout(Duration::from_secs(5)),
+            )
+            .await;
+        }
+        let creating = checked(api.request(Method::POST, base_path).json(&body));
+        tokio::pin!(creating);
+        let response = loop {
+            tokio::select! {
+                result = &mut creating => break result?,
+                job = jobs.recv() => match job {
+                    Some(Job::Stop) | None => {
+                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Idle)));
+                        return Ok(());
+                    }
+                    Some(Job::Voice(VoiceJob::StopSpeaking(true))) => {
+                        let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Idle)));
+                        return Ok(());
+                    }
+                    _ => {}
+                },
+            }
+        };
+        let session = response.json::<Value>().await?;
+        let id = text(&session["id"]);
+        uuid::Uuid::parse_str(&id)?;
+        let path = format!("{base_path}/{id}");
+        let stream_path = format!("{path}/stream");
+
+        let engine = text(&session["engine"]);
+        let wire_protocol = text(&session["wire_protocol"]);
+        let native_tools = session["native_tools"] == true;
+        let _ = events.unbounded_send(Event::Voice(VoiceEvent::SessionInfo {
+            engine,
+            wire_protocol: wire_protocol.clone(),
+            native_tools,
+        }));
+
+        let resolved_persona = if config.persona.trim().is_empty() {
+            text(&session["persona_text"])
+        } else {
+            config.persona.clone()
+        };
+        let deadline = (config.max_duration_ms > 0)
+            .then(|| Instant::now() + Duration::from_millis(config.max_duration_ms));
+        let outcome = if wire_protocol == "openai-realtime-duplex" {
+            talk_vllm_omni(
+                api,
+                &id,
+                &session,
+                &resolved_persona,
+                &stream_path,
+                events,
+                jobs,
+                deadline,
+            )
+            .await
+        } else {
+            talk_moshi(
+                api,
+                &session,
+                &resolved_persona,
+                &stream_path,
+                events,
+                jobs,
+                deadline,
+            )
+            .await
+        };
+        let cleanup = checked(
+            api.request(Method::DELETE, &path)
+                .timeout(Duration::from_secs(10)),
         )
         .await;
-    }
-    let creating = checked(api.request(Method::POST, base_path).json(&body));
-    tokio::pin!(creating);
-    let response = loop {
-        tokio::select! {
-            result = &mut creating => break result?,
-            job = jobs.recv() => match job {
-                Some(Job::Stop) | None => {
-                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Idle)));
-                    return Ok(());
+        match outcome {
+            Ok(TalkOutcome::Renew) => {
+                renewal_count += 1;
+                if let Err(error) = cleanup {
+                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Notice(format!(
+                        "Voice session cleanup failed: {error:#}"
+                    ))));
                 }
-                Some(Job::Voice(VoiceJob::StopSpeaking(true))) => {
-                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Idle)));
-                    return Ok(());
-                }
-                _ => {}
-            },
+                let _ = events.unbounded_send(Event::Voice(VoiceEvent::RouteStatus(format!(
+                    "Renewing voice session (#{renewal_count})…"
+                ))));
+                let _ =
+                    events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Starting)));
+                continue;
+            }
+            Ok(TalkOutcome::Ended) => {
+                let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Ending)));
+                let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Idle)));
+                cleanup?;
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Ending)));
+                let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Idle)));
+                let _ = cleanup;
+                return Err(error);
+            }
         }
-    };
-    let session = response.json::<Value>().await?;
-    let id = text(&session["id"]);
-    uuid::Uuid::parse_str(&id)?;
-    let path = format!("{base_path}/{id}");
-    let stream_path = format!("{path}/stream");
-
-    let engine = text(&session["engine"]);
-    let wire_protocol = text(&session["wire_protocol"]);
-    let native_tools = session["native_tools"] == true;
-    let _ = events.unbounded_send(Event::Voice(VoiceEvent::SessionInfo {
-        engine,
-        wire_protocol: wire_protocol.clone(),
-        native_tools,
-    }));
-
-    let resolved_persona = if config.persona.trim().is_empty() {
-        text(&session["persona_text"])
-    } else {
-        config.persona.clone()
-    };
-    let result = if wire_protocol == "openai-realtime-duplex" {
-        talk_vllm_omni(
-            api,
-            &id,
-            &session,
-            &resolved_persona,
-            &stream_path,
-            events,
-            jobs,
-        )
-        .await
-    } else {
-        talk_moshi(api, &session, &resolved_persona, &stream_path, events, jobs).await
-    };
-
-    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Ending)));
-    let cleanup = checked(
-        api.request(Method::DELETE, &path)
-            .timeout(Duration::from_secs(10)),
-    )
-    .await;
-    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Idle)));
-    result?;
-    cleanup?;
-    Ok(())
+    }
 }
 
 pub async fn dictate(
@@ -878,15 +1090,22 @@ pub async fn dictate(
         result = started => result??,
         _ = jobs.recv() => return Ok(None),
     }
+    events.unbounded_send(Event::Status("Listening for speech…".into()))?;
     let mut pcm = Vec::new();
+    let mut vad = VadState::new(VadOptions::default());
+    let mut pre_roll: Vec<AudioFrame> = Vec::with_capacity(10);
+    let mut speaking = false;
     let limit = tokio::time::sleep(Duration::from_secs(60));
     tokio::pin!(limit);
-    let mut seconds = 0;
+    let began = Instant::now();
+    let mut next_second = 0u64;
     let mut approved = false;
     while pcm.len() < 60 * 32000 {
-        if pcm.len() >= seconds * 32000 {
-            events.unbounded_send(Event::Status(format!("Recording · {seconds} / 60 s")))?;
-            seconds += 1;
+        let elapsed = began.elapsed().as_secs();
+        if elapsed >= next_second {
+            let label = if speaking { "Listening" } else { "Recording" };
+            events.unbounded_send(Event::Status(format!("{label} · {elapsed} / 60 s")))?;
+            next_second = elapsed + 1;
         }
         tokio::select! {
             _ = &mut limit => break,
@@ -894,7 +1113,43 @@ pub async fn dictate(
                 Some(Job::UseRecording) => {approved = true; break},
                 _ => return Ok(None),
             },
-            frame = frames.recv() => append_pcm_16k(&mut pcm, &frame.context("Microphone disconnected")?),
+            frame = frames.recv() => {
+                let frame = frame.context("Microphone disconnected")?;
+                if !speaking {
+                    pre_roll.push(frame);
+                    if pre_roll.len() > 10 {
+                        pre_roll.remove(0);
+                    }
+                }
+                let level = rms(&frame);
+                match vad.push(level) {
+                    VadSignal::Started => {
+                        speaking = true;
+                        for buffered in pre_roll.drain(..) {
+                            append_pcm_16k(&mut pcm, &buffered);
+                        }
+                    }
+                    VadSignal::Speaking => {
+                        if speaking {
+                            append_pcm_16k(&mut pcm, &frame);
+                        }
+                    }
+                    VadSignal::Ended { valid } => {
+                        if speaking {
+                            append_pcm_16k(&mut pcm, &frame);
+                        }
+                        speaking = false;
+                        pre_roll.clear();
+                        if valid {
+                            approved = true;
+                            break;
+                        }
+                        pcm.clear();
+                        vad.finish();
+                    }
+                    VadSignal::Idle => {}
+                }
+            }
         }
     }
     drop(shutdown);
