@@ -272,9 +272,7 @@ impl Catalog {
         has_hf_token: bool,
     ) -> Option<VoiceRecommendation> {
         const TIER_BOUNDARY_TOLERANCE: u64 = 256 * 1024 * 1024;
-        let memory_bytes = crate::hardware::recommendation_memory_bytes(hardware).unwrap_or(0);
-        let has_discrete_gpu = hardware.gpu.is_some()
-            && !hardware.integrated_gpu()
+        let has_cuda_or_rocm = hardware.gpu.is_some()
             && hardware.targets.iter().any(|target| {
                 target.available
                     && matches!(
@@ -283,6 +281,14 @@ impl Catalog {
                             | crate::runtime_settings::RuntimeTarget::Rocm
                     )
             });
+        // Multi-GPU runtimes like vLLM-Omni can span cards, and unified-memory
+        // Linux CUDA/ROCm hosts (e.g. DGX Spark / Strix Halo) draw from shared
+        // system memory when discrete VRAM is absent.
+        let memory_bytes = hardware
+            .total_vram_bytes
+            .or_else(|| crate::hardware::recommendation_memory_bytes(hardware))
+            .or_else(|| has_cuda_or_rocm.then_some(hardware.memory_bytes).flatten())
+            .unwrap_or(0);
 
         if let Some(tier) = self
             .voice_tiers
@@ -292,7 +298,7 @@ impl Catalog {
                 {
                     return false;
                 }
-                if tier.requires_discrete_gpu && !has_discrete_gpu {
+                if tier.requires_discrete_gpu && !has_cuda_or_rocm {
                     return false;
                 }
                 let threshold = u64::from(tier.min_gb) * 1024 * 1024 * 1024;
@@ -818,6 +824,7 @@ mod tests {
                 logical_cpus: 32,
                 memory_bytes: Some(gb(ram_gb)),
                 vram_bytes: vram,
+                total_vram_bytes: vram,
                 gpu_offload_memory_bytes: vram,
                 usable_model_memory_bytes: vram.or(Some(gb(ram_gb))),
                 gpu: cuda.then(|| "NVIDIA B200".into()),
@@ -839,6 +846,28 @@ mod tests {
                 },
             }
         };
+
+        // 96 GB single-GPU Linux CUDA host recommends Fish Realtime1-Mini.
+        let rtx_96 = make_hw("linux", Some(96), 128, true);
+        let voice_96 = catalog
+            .voice_for(&rtx_96, false)
+            .expect("96 GB Linux CUDA host should recommend Fish Realtime1-Mini");
+        assert_eq!(voice_96.models[0].id, "fish-realtime1-mini-thinker");
+
+        // 2x48 GB multi-GPU Linux CUDA host (aggregate 96 GB) recommends Fish.
+        let mut dual_48 = make_hw("linux", Some(48), 128, true);
+        dual_48.total_vram_bytes = Some(gb(96));
+        let voice_dual = catalog
+            .voice_for(&dual_48, false)
+            .expect("2x48 GB Linux CUDA host should recommend Fish Realtime1-Mini");
+        assert_eq!(voice_dual.models[0].id, "fish-realtime1-mini-thinker");
+
+        // 128 GB unified-memory Linux CUDA host (e.g. DGX Spark) recommends Fish.
+        let spark = make_hw("linux", None, 128, true);
+        let voice_spark = catalog
+            .voice_for(&spark, false)
+            .expect("128 GB unified Linux CUDA host should recommend Fish");
+        assert_eq!(voice_spark.models[0].id, "fish-realtime1-mini-thinker");
 
         // 192 GB Linux CUDA host recommends Fish Realtime1-Mini even without HF token.
         let big_linux = make_hw("linux", Some(192), 256, true);

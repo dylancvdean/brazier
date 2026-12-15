@@ -94,7 +94,11 @@ impl State {
         panel["runtime"].is_object() && self.effective_model(panel).is_empty()
     }
 
-    pub(super) fn select_model(&mut self, model: String) {
+    pub(crate) fn selected_model(&self) -> &str {
+        &self.model
+    }
+
+    pub(crate) fn select_model(&mut self, model: String) {
         if self.model != model {
             self.model = model;
             self.references = References::default();
@@ -102,7 +106,7 @@ impl State {
         }
     }
 
-    pub(super) fn switch_modality(&mut self, video: bool) {
+    pub(crate) fn switch_modality(&mut self, video: bool) {
         self.video = video;
         self.model.clear();
         self.references = References::default();

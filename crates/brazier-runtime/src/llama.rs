@@ -3820,6 +3820,7 @@ llama_kv_cache_init:   ROCm_Host KV buffer size = 2048.00 MiB
             logical_cpus: 8,
             memory_bytes: Some(48 * 1024 * 1024 * 1024),
             vram_bytes: None,
+            total_vram_bytes: None,
             gpu_offload_memory_bytes: Some(23 * 1024 * 1024 * 1024),
             usable_model_memory_bytes: Some(48 * 1024 * 1024 * 1024),
             gpu: Some("integrated GPU".into()),
