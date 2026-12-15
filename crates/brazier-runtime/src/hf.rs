@@ -133,6 +133,44 @@ fn compatible(tags: &[String], engine: &str) -> bool {
                         || tag.contains("speech-to-speech")
                 })
         }
+        "fish-mlx" => {
+            mlx_lm_tags(tags)
+                && (tags_contain_any(
+                    tags,
+                    &[
+                        "fish_omni",
+                        "fish-audio",
+                        "audio-to-audio",
+                        "text-to-speech",
+                        "speech",
+                    ],
+                ) || tags.iter().any(|tag| {
+                    let tag = tag.to_ascii_lowercase();
+                    tag.contains("fish")
+                        || tag.contains("realtime1")
+                        || tag.contains("s2-pro")
+                        || tag.contains("speech-to-speech")
+                }))
+        }
+        "vllm-omni" => {
+            tags_contain_any(
+                tags,
+                &[
+                    "fish_omni",
+                    "fish-audio",
+                    "audio-to-audio",
+                    "text-to-speech",
+                    "speech",
+                ],
+            ) || tags.iter().any(|tag| {
+                let tag = tag.to_ascii_lowercase();
+                tag.contains("fish")
+                    || tag.contains("realtime1")
+                    || tag.contains("s2-pro")
+                    || tag.contains("vllm-omni")
+                    || tag.contains("speech-to-speech")
+            })
+        }
         _ => true,
     }
 }
@@ -248,10 +286,10 @@ const MIN_SUGGESTED_DOWNLOADS: u64 = 100;
 fn engine_filter_tag(engine: &str) -> Option<&'static str> {
     match engine {
         "llama.cpp" => Some("gguf"),
-        "mlx-lm" | "mlx-vlm" => Some("mlx"),
+        "mlx-lm" | "mlx-vlm" | "fish-mlx" => Some("mlx"),
         "whisper.cpp" | "streaming-asr" => Some("automatic-speech-recognition"),
         "stable-diffusion.cpp" => Some("text-to-image"),
-        "personaplex" => Some("text-to-speech"),
+        "personaplex" | "vllm-omni" => Some("text-to-speech"),
         _ => None,
     }
 }
@@ -824,6 +862,15 @@ mod tests {
         assert!(compatible(
             &["mlx".into(), "text-generation".into()],
             "mlx-lm"
+        ));
+        assert!(compatible(&["mlx".into(), "fish_omni".into()], "fish-mlx"));
+        assert!(!compatible(
+            &["mlx".into(), "text-generation".into()],
+            "fish-mlx"
+        ));
+        assert!(!compatible(
+            &["safetensors".into(), "text-generation".into()],
+            "fish-mlx"
         ));
         assert!(!compatible(
             &["mlx".into(), "image-text-to-text".into()],
