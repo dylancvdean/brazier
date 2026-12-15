@@ -1806,9 +1806,13 @@ impl Runtime {
         &self,
         request: &ChatCompletionRequest,
         load_tx: LoadNotifier,
+        explicitly_loading: bool,
     ) -> anyhow::Result<Prepared> {
         self.apply_model_binding(&request.model).await?;
-        match self.prepare_generation(request, load_tx.clone()).await {
+        match self
+            .prepare_generation(request, load_tx.clone(), explicitly_loading)
+            .await
+        {
             Ok(value) => Ok(value),
             Err(error) => {
                 let Some(load_err) = error.downcast_ref::<ModelLoadError>() else {
@@ -1829,7 +1833,9 @@ impl Runtime {
                             }))
                             .await;
                     }
-                    return self.prepare_generation(request, load_tx).await;
+                    return self
+                        .prepare_generation(request, load_tx, explicitly_loading)
+                        .await;
                 }
                 Err(ModelLoadError {
                     cause: load_err.cause.clone(),
@@ -2475,6 +2481,7 @@ impl Runtime {
         &self,
         request: &ChatCompletionRequest,
         load_tx: LoadNotifier,
+        explicitly_loading: bool,
     ) -> anyhow::Result<Prepared> {
         async fn emit(load_tx: &LoadNotifier, phase: &str, message: &str) {
             if let Some(tx) = load_tx {
@@ -2522,7 +2529,10 @@ impl Runtime {
             effective_profile
         };
         let jit_loading = self.settings.lock().await.jit_loading;
-        if !jit_loading && !self.model_is_resident(&backend, &model_id, &extra).await {
+        if !explicitly_loading
+            && !jit_loading
+            && !self.model_is_resident(&backend, &model_id, &extra).await
+        {
             anyhow::bail!(
                 "JIT model loading is disabled and `{model_id}` is not resident; load it in Brazier before sending API requests"
             );
@@ -3026,7 +3036,7 @@ impl Runtime {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
             let prepared = runtime
-                .prepare_with_recovery(&request, Some(tx.clone()))
+                .prepare_with_recovery(&request, Some(tx.clone()), false)
                 .await;
             let Prepared {
                 backend,
@@ -3114,7 +3124,7 @@ impl Runtime {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
             if let Err(error) = runtime
-                .prepare_with_recovery(&request, Some(tx.clone()))
+                .prepare_with_recovery(&request, Some(tx.clone()), true)
                 .await
             {
                 let _ = tx.send(Err(error)).await;
@@ -3129,8 +3139,10 @@ impl Runtime {
     /// footprint in bytes, if a local chat engine process is running.
     pub async fn loaded_chat_model(&self) -> Option<(String, Option<u64>)> {
         {
-            let guard = self.llama.lock().await;
-            if let Some(server) = guard.server.as_ref() {
+            let mut guard = self.llama.lock().await;
+            if guard.server.as_mut().is_some_and(LlamaServer::is_running)
+                && let Some(server) = guard.server.as_ref()
+            {
                 let bytes = file_size(&server.model_path);
                 let id = guard
                     .last_model_id
@@ -3140,8 +3152,10 @@ impl Runtime {
             }
         }
         {
-            let guard = self.mlx.lock().await;
-            if let Some(server) = guard.server.as_ref() {
+            let mut guard = self.mlx.lock().await;
+            if guard.server.as_mut().is_some_and(MlxServer::is_running)
+                && let Some(server) = guard.server.as_ref()
+            {
                 let path = std::path::Path::new(&server.model_ref);
                 let bytes = if path.exists() {
                     crate::sdcpp::path_disk_bytes(path)
@@ -3156,8 +3170,10 @@ impl Runtime {
             }
         }
         {
-            let guard = self.vllm.lock().await;
-            if let Some(server) = guard.server.as_ref() {
+            let mut guard = self.vllm.lock().await;
+            if guard.server.as_mut().is_some_and(vllm::Server::is_running)
+                && let Some(server) = guard.server.as_ref()
+            {
                 let id = guard
                     .last_model_id
                     .clone()
@@ -3235,7 +3251,7 @@ impl Engine for Runtime {
             images,
             documents,
             known_blobs,
-        } = self.prepare_generation(request, None).await?;
+        } = self.prepare_generation(request, None, false).await?;
         let mut endpoint = self.backend_endpoint(&backend).await?;
         let tools_active = tool_registry::tools_enabled(
             &self.data_dir,
@@ -3958,6 +3974,30 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn explicit_prepare_bypasses_the_jit_loading_gate() {
+        let dir = tempdir().unwrap();
+        let runtime = Arc::new(Runtime::new(
+            dir.path().to_path_buf(),
+            reqwest::Client::new(),
+        ));
+        runtime.settings.lock().await.jit_loading = false;
+        let mut events = runtime
+            .prepare_model_stream("vllm:org/model", false)
+            .await
+            .unwrap();
+        while let Some(event) = events.recv().await {
+            if let Err(error) = event {
+                assert!(
+                    error.to_string().contains("no active vLLM runtime"),
+                    "{error}"
+                );
+                return;
+            }
+        }
+        panic!("expected the unconfigured runtime to fail");
+    }
 
     #[tokio::test]
     async fn updating_vllm_repositories_refreshes_the_cached_model_list() {

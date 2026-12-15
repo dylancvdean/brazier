@@ -40,6 +40,7 @@ const FIELDS: &[Field] = &[
 pub(crate) struct State {
     request: uuid::Uuid,
     pub(crate) model: String,
+    pub(crate) from_model_picker: bool,
     source: Value,
     capabilities: Value,
     context_presets: Vec<u64>,
@@ -95,11 +96,42 @@ fn host_changes(form: &Form, source: &Value, cx: &App) -> anyhow::Result<Value> 
 
 impl Desktop {
     pub(crate) fn open_inference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_model_inference(self.picker_model().to_owned(), false, window, cx);
+    }
+
+    pub(crate) fn refresh_model_picker_profiles(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.queue_client.as_ref().map(|client| client.api()) else {
+            return;
+        };
+        self.model_picker_profiles_request = self.model_picker_profiles_request.wrapping_add(1);
+        let request = self.model_picker_profiles_request;
+        let host = api.generation;
+        let task = self.runtime.spawn(async move { get(&api, PROFILES).await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(mut settings)) = task.await {
+                let _ = this.update(cx, |v, cx| {
+                    if v.connection_generation == host && v.model_picker_profiles_request == request
+                    {
+                        v.model_picker_profiles = settings["models"].take();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_model_inference(
+        &mut self,
+        model: String,
+        from_model_picker: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.options.private || self.busy {
             return;
         }
         let request = uuid::Uuid::new_v4();
-        let model = self.picker_model().to_owned();
         let capabilities = self
             .models
             .iter()
@@ -111,6 +143,7 @@ impl Desktop {
         self.inference = Some(State {
             request,
             model: model.clone(),
+            from_model_picker,
             source: Value::Null,
             capabilities,
             context_presets: presets,
@@ -260,6 +293,7 @@ impl Desktop {
             .map(|editor| editor.original.clone())
             .unwrap_or_default();
         let source = state.source.clone();
+        let saved_profile = profile.clone();
         let host = api.generation;
         state.error = None;
         state.saving = true;
@@ -314,6 +348,11 @@ impl Desktop {
                 }
                 match result {
                     Ok(()) if v.picker == Some(Picker::Inference) => {
+                        if let Some(profile) = saved_profile {
+                            v.model_picker_profiles_request =
+                                v.model_picker_profiles_request.wrapping_add(1);
+                            v.model_picker_profiles[&state.model] = profile;
+                        }
                         v.notice = "Inference settings saved".into();
                         v.dismiss_picker(window, cx);
                     }
@@ -344,6 +383,20 @@ impl Desktop {
             });
         };
         let disabled = state.saving || self.busy;
+        if state.from_model_picker {
+            return body
+                .child(heading(model_name(&state.model)))
+                .child(caption(
+                    "Inherit uses the host defaults. Overrides apply on the next model load.",
+                    cx,
+                ))
+                .children(
+                    state
+                        .profile
+                        .iter()
+                        .flat_map(|profile| profile.rows(150., disabled, cx)),
+                );
+        }
         body = body
             .child(self.model_residency_card(
                 &state.residency,

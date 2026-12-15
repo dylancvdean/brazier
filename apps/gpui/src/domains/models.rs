@@ -499,9 +499,8 @@ impl Desktop {
                 self.navigate(Page::Generate);
             }
         } else {
-            self.model = model_id;
-            self.remember();
-            self.page = Page::Chat;
+            self.navigate(Page::Chat);
+            self.start(Job::Work(Command::Load(model_id)));
         }
         cx.notify();
     }

@@ -695,6 +695,7 @@ impl Desktop {
         let disabled = self.stopping || !stopping
             && (self.busy
                 || self.streaming
+                || self.model_operation.is_some()
                 || self.model.is_empty()
                 || (!attached && self.draft.read(cx).value().trim().is_empty()));
         let tools = self.options.tools.len() + usize::from(self.chat_computer_target().is_some());
@@ -927,15 +928,21 @@ impl Desktop {
         let name = model_name(model);
         crate::ember::select(
             "picker",
-            if name.is_empty() {
+            if name.is_empty() && self.page == Page::Chat {
+                "Choose Model".to_owned()
+            } else if name.is_empty() {
                 "No Model Selected".to_owned()
+            } else if self.page == Page::Chat && matches!(self.model_operation, Some(Command::Load(_))) {
+                format!("Loading {name}…")
             } else {
                 name
             },
             Some(Glyph::Box),
             cx,
         )
-            .disabled(self.busy || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model())
+            .disabled(self.busy
+                || self.page == Page::Chat && self.model_operation.is_some()
+                || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model())
             .max_w_full()
             .accessibility_label("Choose Model")
             .tooltip(if model.is_empty() {

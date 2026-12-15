@@ -292,6 +292,9 @@ struct Desktop {
     recall_chars: Entity<InputState>,
     recall_count: Entity<InputState>,
     residency: Value,
+    model_operation: Option<Command>,
+    model_picker_profiles: Value,
+    model_picker_profiles_request: u64,
     placement: Value,
     dream_status: Value,
     residency_request: u64,
@@ -1077,6 +1080,9 @@ impl Desktop {
                 .new(|cx| InputState::new(window, cx).placeholder("Recall character budget")),
             recall_count: cx.new(|cx| InputState::new(window, cx).placeholder("Memories per turn")),
             residency: Value::Null,
+            model_operation: None,
+            model_picker_profiles: Value::Null,
+            model_picker_profiles_request: 0,
             placement: Value::Null,
             dream_status: Value::Null,
             residency_request: 0,
@@ -1564,6 +1570,9 @@ impl Desktop {
             return;
         }
         let requested_kind = job.kind();
+        if requested_kind == session::JobKind::Model && self.model_operation.is_some() {
+            return;
+        }
         if matches!(
             requested_kind,
             session::JobKind::Voice
@@ -1639,6 +1648,7 @@ impl Desktop {
                 Job::Send { .. }
                     | Job::Regenerate { .. }
                     | Job::Refresh
+                    | Job::Work(Command::Load(_))
                     | Job::Work(Command::Dictate(_))
             )
         {
@@ -1757,6 +1767,11 @@ impl Desktop {
         .into();
         let kind = job.kind();
         let exclusive = job.is_exclusive();
+        let model_operation = match &job {
+            Job::Work(Command::Load(id)) => Some(Command::Load(id.clone())),
+            Job::Work(Command::Unload) => Some(Command::Unload),
+            _ => None,
+        };
         let job = match job {
             Job::Work(
                 action @ (Command::Desktop(..)
@@ -1775,6 +1790,10 @@ impl Desktop {
             other => other,
         };
         let sent = self.jobs.send(job).is_ok();
+        if sent && model_operation.is_some() {
+            self.model_operation = model_operation;
+            self.residency_request = self.residency_request.wrapping_add(1);
+        }
         if exclusive {
             self.busy = sent;
         }
@@ -1972,6 +1991,14 @@ impl Desktop {
             }
             JobKind::Dictate => self.dictating = false,
             JobKind::Generate | JobKind::Media => self.media_cancel = None,
+            JobKind::Model => {
+                if let Some(Command::Load(id)) = self.model_operation.take()
+                    && result.is_ok()
+                {
+                    self.model = id;
+                    self.remember();
+                }
+            }
             JobKind::Desktop => {
                 self.decision = None;
                 if self.page == Page::Control {
@@ -2227,6 +2254,10 @@ impl Desktop {
                 if generation == self.connection_generation {
                     self.handle_operation_finished(kind, key, result, window, cx);
                 }
+            }
+            Event::ModelResidency(residency) => {
+                self.residency_request = self.residency_request.wrapping_add(1);
+                self.set_chat_residency(residency);
             }
             Event::Downloads(downloads) => {
                 let completed = self.download_tracker.observe(
@@ -2720,6 +2751,8 @@ impl Desktop {
                 self.connection_generation = generation;
                 self.queue_client = None;
                 self.residency = Value::Null;
+                self.model_operation = None;
+                self.model_picker_profiles = Value::Null;
                 self.placement = Value::Null;
                 self.dream_status = Value::Null;
                 self.manage.adapters.clear();
@@ -3388,6 +3421,7 @@ impl Desktop {
                 }
             }
             Event::StreamFinished(chat_id, result) => {
+                self.refresh_residency(cx);
                 let finished_correlation = self.turn_id.map(|id| id.to_string());
                 let was_stopping = self.stopping;
                 if result.is_err() {
@@ -3642,6 +3676,9 @@ impl Desktop {
         }
         let prompt = self.draft.read(cx).value().trim().to_owned();
         if self.try_run_slash_command(&prompt, window, cx) {
+            return;
+        }
+        if self.model_operation.is_some() {
             return;
         }
         if self.model.is_empty() {

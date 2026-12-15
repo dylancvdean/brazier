@@ -623,7 +623,7 @@ impl Desktop {
             return false;
         }
         if !loaded.is_null() {
-            self.residency = loaded;
+            self.set_chat_residency(loaded);
         }
         if dream.is_object() {
             let previous_pending = self.dream_pending_id();
@@ -634,6 +634,18 @@ impl Desktop {
             }
         }
         true
+    }
+
+    pub(crate) fn set_chat_residency(&mut self, loaded: Value) {
+        if let Some(id) = loaded["model_id"].as_str()
+            && self
+                .models
+                .iter()
+                .any(|model| model["id"] == id && chat_model(model))
+        {
+            self.model = id.to_owned();
+        }
+        self.residency = loaded;
     }
 
     fn dream_pending_id(&self) -> Option<String> {

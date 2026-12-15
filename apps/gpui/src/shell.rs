@@ -353,11 +353,28 @@ fn move_highlight(index: usize, count: usize, up: bool, wrap: bool) -> usize {
     }
 }
 
+fn model_override_count(profile: &Value) -> usize {
+    profile.as_object().map_or(0, |fields| {
+        fields
+            .iter()
+            .filter(|(key, value)| {
+                key.as_str() != "kind"
+                    && !value.is_null()
+                    && !value.as_array().is_some_and(Vec::is_empty)
+            })
+            .count()
+    })
+}
+
 impl Desktop {
     pub(crate) fn picker_model(&self) -> &str {
         match self.page {
             Page::Agent(_) => self.panel["session"]["model"].as_str().unwrap_or_default(),
             Page::Computer => self.computer_model(),
+            Page::Chat => match &self.model_operation {
+                Some(Command::Load(id)) => id,
+                _ => self.residency["model_id"].as_str().unwrap_or_default(),
+            },
             _ => &self.model,
         }
     }
@@ -439,6 +456,9 @@ impl Desktop {
             return;
         }
         self.picker = Some(picker);
+        if picker == Picker::Models && self.page == Page::Chat && !self.options.private {
+            self.refresh_model_picker_profiles(cx);
+        }
         self.filter.update(cx, |s, cx| {
             s.set_placeholder(
                 if picker == Picker::Models {
@@ -461,7 +481,16 @@ impl Desktop {
             if self.inference.as_ref().is_some_and(|state| state.saving) {
                 return;
             }
-            self.inference = None;
+            if self
+                .inference
+                .take()
+                .is_some_and(|state| state.from_model_picker)
+            {
+                self.picker = Some(Picker::Models);
+                self.filter.read(cx).focus_handle(cx).focus(window, cx);
+                cx.notify();
+                return;
+            }
         }
         if self.picker == Some(Picker::Connections) {
             if self.busy {
@@ -607,10 +636,16 @@ impl Desktop {
                     }
                     return;
                 }
-                self.model = id.clone();
-                self.remember();
                 if !picking_model {
                     self.navigate(Page::Chat);
+                }
+                if self.page == Page::Chat && self.model_operation.is_none() {
+                    if id != self.picker_model() {
+                        self.start(Job::Work(Command::Load(id.clone())));
+                    } else {
+                        self.model = id.clone();
+                        self.remember();
+                    }
                 }
             }
         }
@@ -926,7 +961,15 @@ impl Desktop {
             let title = if tools {
                 "Tools and memory"
             } else if picker == Picker::Inference {
-                "Inference settings"
+                if self
+                    .inference
+                    .as_ref()
+                    .is_some_and(|state| state.from_model_picker)
+                {
+                    "Model settings"
+                } else {
+                    "Inference settings"
+                }
             } else {
                 "Chat settings"
             };
@@ -1068,8 +1111,14 @@ impl Desktop {
             } else {
                 list_button(("entry", i), label.clone(), highlighted, cx).child(caption(detail, cx))
             };
+            let settings_model = match &entry {
+                Entry::Model(id) if models && self.page == Page::Chat && !self.options.private => {
+                    Some(id.clone())
+                }
+                _ => None,
+            };
             list = list.child(
-                div()
+                row()
                     .flex_shrink_0()
                     .on_mouse_move(cx.listener(move |v, _, _, cx| {
                         if v.selected_index != i {
@@ -1078,10 +1127,34 @@ impl Desktop {
                         }
                     }))
                     .child(
-                        button
-                            .tooltip(label)
-                            .on_click(cx.listener(move |v, _, w, cx| v.execute(&entry, w, cx))),
-                    ),
+                        div().flex_1().min_w_0().child(
+                            button
+                                .tooltip(label)
+                                .on_click(cx.listener(move |v, _, w, cx| v.execute(&entry, w, cx))),
+                        ),
+                    )
+                    .when_some(settings_model, |row, id| {
+                        let count = model_override_count(&self.model_picker_profiles[&id]);
+                        let tooltip = if count == 0 {
+                            format!("Settings for {}", model_name(&id))
+                        } else {
+                            format!("Settings for {} · {count} overrides", model_name(&id))
+                        };
+                        row.child(
+                            icon_button(("model-settings", i), Glyph::Settings, "Model settings")
+                                .ghost()
+                                .tooltip(tooltip.clone())
+                                .accessibility_label(tooltip)
+                                .when(count > 0, |button| {
+                                    button
+                                        .toggled(true)
+                                        .child(div().text_size(px(11.)).child(count.to_string()))
+                                })
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.open_model_inference(id.clone(), true, w, cx);
+                                })),
+                        )
+                    }),
             );
         }
         backdrop.child(place(

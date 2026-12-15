@@ -104,6 +104,7 @@ pub enum JobKind {
     Desktop,
     Agent,
     Chat,
+    Model,
     Search,
     Other,
 }
@@ -165,6 +166,7 @@ impl Job {
                 | A::Configure(_)
                 | A::Profile(..) => JobKind::Exclusive,
                 A::Visit(_) => JobKind::Navigate,
+                A::Load(_) | A::Unload => JobKind::Model,
                 A::Download(..) | A::Transfer(..) | A::CancelBuild(_) => JobKind::Download,
                 A::ModelManage(crate::domains::models::requests::Edit::HubDownload(..))
                 | A::ModelManage(crate::domains::models::requests::Edit::ClearFinished) => {
@@ -264,6 +266,7 @@ pub enum TranscriptTarget {
 #[allow(clippy::enum_variant_names)]
 pub enum Event {
     Downloads(Vec<Value>),
+    ModelResidency(Value),
     Invitation(Value, std::sync::Arc<gpui_kit::Image>),
     Devices(Value),
     Forgotten(String),
