@@ -190,3 +190,170 @@ async fn disposable_model_and_runtime_paths() -> Result<()> {
     assert!(model.is_file());
     Ok(())
 }
+
+#[tokio::test]
+async fn sdcpp_catalog_assemble_save_and_delete_use_the_daemon_contract() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let proposal_bundle = json!({
+        "id": "custom-1",
+        "label": "My Model",
+        "modality": "image",
+        "key": "acme/my-model",
+        "summary": "A custom model",
+        "requires_license_acceptance": true,
+        "license": "acme-license",
+        "license_url": "https://example.com/license",
+        "license_version": "1",
+        "license_summary": "Terms",
+        "defaults": {},
+        "supports_init_image": false,
+        "featured": false,
+        "components": [{
+            "repo_id": "acme/repo",
+            "path": "model.gguf",
+            "role": "Checkpoint",
+            "gated": false
+        }]
+    });
+    let expected = [
+        (
+            "GET /api/v1/daemon/info",
+            Value::Null,
+            json!({"product":"brazier","management_api":{"major":1},"daemon":{}}),
+        ),
+        (
+            "GET /api/v1/models/sdcpp/catalog",
+            Value::Null,
+            json!({"data":[{"id":"cat-bundle"}]}),
+        ),
+        ("GET /api/v1/hardware", Value::Null, json!({"os":"macos"})),
+        (
+            "POST /api/v1/models/sdcpp/assemble",
+            json!({
+                "repo_id":"city96/FLUX.1-dev-gguf",
+                "path":"flux1-dev-Q4_K_S.gguf",
+                "modality":"image"
+            }),
+            json!({"bundle":{"id":"custom-1"},"architecture_label":"Flux"}),
+        ),
+        (
+            "PUT /api/v1/models/sdcpp/bundles",
+            proposal_bundle.clone(),
+            proposal_bundle.clone(),
+        ),
+        (
+            "GET /api/v1/models/sdcpp/catalog",
+            Value::Null,
+            json!({"data":[proposal_bundle.clone()]}),
+        ),
+        ("GET /api/v1/hardware", Value::Null, json!({"os":"macos"})),
+        (
+            "DELETE /api/v1/models/sdcpp/bundles/custom-1",
+            Value::Null,
+            json!({"deleted":"custom-1"}),
+        ),
+        (
+            "GET /api/v1/models/sdcpp/catalog",
+            Value::Null,
+            json!({"data":[]}),
+        ),
+        ("GET /api/v1/hardware", Value::Null, json!({"os":"macos"})),
+    ];
+    let server = tokio::spawn(async move {
+        for (route, body, response) in expected {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            let (end, len) = loop {
+                anyhow::ensure!(
+                    stream.read_buf(&mut request).await? > 0,
+                    "Premature end of request"
+                );
+                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let header = std::str::from_utf8(&request[..end])?;
+                    assert!(header.lines().next().unwrap_or_default().starts_with(route));
+                    let len = header
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or_default();
+                    break (end + 4, len);
+                }
+            };
+            while request.len() < end + len {
+                anyhow::ensure!(
+                    stream.read_buf(&mut request).await? > 0,
+                    "Premature end of body"
+                );
+            }
+            if len > 0 {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&request[end..end + len])?,
+                    body
+                );
+            } else {
+                assert!(body.is_null());
+            }
+            let response = response.to_string();
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await?;
+        }
+        anyhow::Ok(())
+    });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()?;
+    let (api, _) = Daemon::verified(client, origin, "test-key".into(), None).await?;
+    let (events, _rx) = futures::channel::mpsc::unbounded::<Event>();
+
+    let (payload, _) = run_sdcpp(&api, SdcppOperation::Catalog, &events).await;
+    assert_eq!(payload["outcome"], "catalog");
+    assert_eq!(payload["bundles"][0]["id"], "cat-bundle");
+    assert_eq!(payload["hardware"]["os"], "macos");
+
+    let (payload, _) = run_sdcpp(
+        &api,
+        SdcppOperation::Assemble {
+            repo_id: " city96/FLUX.1-dev-gguf ".into(),
+            path: " flux1-dev-Q4_K_S.gguf ".into(),
+            modality: Some("image".into()),
+        },
+        &events,
+    )
+    .await;
+    assert_eq!(payload["outcome"], "proposal");
+    assert_eq!(payload["response"]["bundle"]["id"], "custom-1");
+
+    let (payload, notice) = run_sdcpp(
+        &api,
+        SdcppOperation::Save {
+            bundle: proposal_bundle.clone(),
+            install: true,
+            hf_token_source: "stored".into(),
+        },
+        &events,
+    )
+    .await;
+    assert_eq!(payload["outcome"], "saved");
+    assert_eq!(payload["consent_bundle"]["id"], "custom-1");
+    assert!(payload.get("installed").is_none());
+    assert!(notice.contains("license acceptance required"));
+
+    let (payload, notice) = run_sdcpp(
+        &api,
+        SdcppOperation::Delete {
+            id: "custom-1".into(),
+        },
+        &events,
+    )
+    .await;
+    assert_eq!(payload["outcome"], "deleted");
+    assert_eq!(payload["bundles"], json!([]));
+    assert_eq!(notice, "Bundle forgotten");
+
+    server.await??;
+    Ok(())
+}

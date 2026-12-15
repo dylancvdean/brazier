@@ -4,6 +4,7 @@ pub(crate) mod library;
 pub(crate) mod pirate;
 mod quant;
 pub(crate) mod requests;
+pub(crate) mod sdcpp;
 pub(crate) mod vllm;
 
 use crate::ember::space;
@@ -1958,11 +1959,15 @@ impl Desktop {
                 .disabled(self.busy)
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.manage.discover_engine = eng_id;
+                    if eng_id == "stable-diffusion.cpp" {
+                        v.sdcpp_refresh_catalog(cx);
+                    }
                     cx.notify();
                 })),
             );
         }
         let engine = self.manage.discover_engine;
+        let is_sdcpp = engine == "stable-diffusion.cpp";
         let mut rows = if self.panel["engine"] == engine {
             entries(&self.panel["data"]).iter().collect::<Vec<_>>()
         } else {
@@ -1989,71 +1994,80 @@ impl Desktop {
         body = body
             .child(
                 section_card(cx)
-                    .child(heading("Search Hugging Face"))
+                    .child(heading(if is_sdcpp {
+                        "Stable Diffusion models"
+                    } else {
+                        "Search Hugging Face"
+                    }))
                     .child(eng_row)
                     .when(!engine_help.is_empty(), |c| c.child(hint(engine_help, cx)))
-                    .child(
-                        div().child(
-                            crate::ember::field(&self.fields.search, cx)
-                                .aria_label("Search Hugging Face models"),
-                        ),
-                    )
-                    .child(
-                        row()
-                            .gap(px(space::SM))
-                            .flex_wrap()
-                            .child(
-                                control("search-hub", "Search", true, cx)
+                    .when(!is_sdcpp, |c| {
+                        c.child(
+                            div().child(
+                                crate::ember::field(&self.fields.search, cx)
+                                    .aria_label("Search Hugging Face models"),
+                            ),
+                        )
+                        .child(
+                            row()
+                                .gap(px(space::SM))
+                                .flex_wrap()
+                                .child(
+                                    control("search-hub", "Search", true, cx)
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            let q =
+                                                v.fields.search.read(cx).value().trim().to_owned();
+                                            v.start(Job::Work(A::Search(
+                                                q,
+                                                v.manage.discover_engine,
+                                            )));
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    task(
+                                        "trending-hub",
+                                        "Browse Trending",
+                                        A::Search(String::new(), engine),
+                                        cx,
+                                    )
+                                    .disabled(self.busy),
+                                )
+                                .child(
+                                    ember::choice_button(
+                                        "hf-public",
+                                        "Public only",
+                                        self.manage.hub_public,
+                                        cx,
+                                    )
                                     .disabled(self.busy)
                                     .on_click(cx.listener(|v, _, _, cx| {
-                                        let q = v.fields.search.read(cx).value().trim().to_owned();
-                                        v.start(Job::Work(A::Search(q, v.manage.discover_engine)));
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                task(
-                                    "trending-hub",
-                                    "Browse Trending",
-                                    A::Search(String::new(), engine),
-                                    cx,
-                                )
-                                .disabled(self.busy),
-                            )
-                            .child(
-                                ember::choice_button(
-                                    "hf-public",
-                                    "Public only",
-                                    self.manage.hub_public,
-                                    cx,
-                                )
-                                .disabled(self.busy)
-                                .on_click(cx.listener(
-                                    |v, _, _, cx| {
                                         v.manage.hub_public = !v.manage.hub_public;
                                         cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                ember::choice_button(
-                                    "hf-popular",
-                                    "Most downloaded",
-                                    self.manage.hub_popular,
-                                    cx,
+                                    })),
                                 )
-                                .disabled(self.busy)
-                                .on_click(cx.listener(
-                                    |v, _, _, cx| {
+                                .child(
+                                    ember::choice_button(
+                                        "hf-popular",
+                                        "Most downloaded",
+                                        self.manage.hub_popular,
+                                        cx,
+                                    )
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|v, _, _, cx| {
                                         v.manage.hub_popular = !v.manage.hub_popular;
                                         cx.notify();
-                                    },
-                                )),
-                            )
-                            .when(self.busy, |r| r.child(ember::spinner(cx))),
-                    ),
+                                    })),
+                                )
+                                .when(self.busy, |r| r.child(ember::spinner(cx))),
+                        )
+                    }),
             )
             .child(self.hf_token_card(cx));
+        if is_sdcpp {
+            return body.child(self.sdcpp_panel(cx));
+        }
         if self.panel["engine"] == engine && rows.is_empty() {
             let query = self.fields.search.read(cx).value().trim().to_owned();
             body = body.child(if query.is_empty() {

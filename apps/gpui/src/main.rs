@@ -77,6 +77,7 @@ struct Desktop {
     agent_outcome: Option<String>,
     computer_stream: Option<(u64, String, tokio::task::AbortHandle)>,
     manage: manage_extras::ManageState,
+    sdcpp: domains::models::sdcpp::State,
     manage_page: Page,
     modes: Value,
     tools_request: bool,
@@ -381,6 +382,7 @@ impl Desktop {
             agent_outcome: None,
             computer_stream: None,
             manage: manage_extras::ManageState::new(window, cx),
+            sdcpp: domains::models::sdcpp::State::new(window, cx),
             manage_page: Page::Models,
             modes: Value::Null,
             tools_request: false,
@@ -1522,6 +1524,7 @@ impl Desktop {
                 self.manage.error = None;
                 self.manage.integration_status.clear();
                 self.manage.pirate = crate::domains::models::pirate::Form::new(window, cx);
+                self.sdcpp = domains::models::sdcpp::State::new(window, cx);
                 self.manage
                     .archive_filter
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1602,6 +1605,16 @@ impl Desktop {
                     self.notice = notice;
                     self.welcome.recommendations = Value::Null;
                     self.welcome_load_recommendations(cx);
+                    cx.notify();
+                    return;
+                }
+                if page == Page::Discover
+                    && let Some(event) = data.get("sdcpp").cloned()
+                {
+                    self.sdcpp.apply(&event, window, cx);
+                    if !notice.is_empty() {
+                        self.notice = notice;
+                    }
                     cx.notify();
                     return;
                 }
