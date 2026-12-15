@@ -393,6 +393,7 @@ impl Desktop {
         self.picker_return = window.focused(cx);
         self.picker = Some(Picker::Downloads);
         self.download_error = None;
+        self.load_extension_recipes(cx);
         self.overlay_focus.focus(window, cx);
         if !self.busy && !self.polling {
             self.polling = self.jobs.send(Job::Poll(session::Poll::Downloads)).is_ok();

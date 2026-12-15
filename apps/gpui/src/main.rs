@@ -1516,7 +1516,7 @@ impl Desktop {
                 self.manage.projector_search = None;
                 self.manage.deleting_model = None;
                 self.manage.hf_token_source = "none".into();
-                self.manage.extension_recipes.clear();
+                self.manage.reset_extensions(window, cx);
                 self.manage.runtime_updates = None;
                 self.manage.loading = false;
                 self.manage.error = None;
@@ -1807,6 +1807,9 @@ impl Desktop {
                 let preserve_discover_panel =
                     page == Page::Discover && data.is_null() && self.panel["engine"].is_string();
                 self.page = page;
+                if matches!(self.page, Page::Runtimes | Page::Discover | Page::Downloads) {
+                    self.load_extension_recipes(cx);
+                }
                 if self.page == Page::Generate
                     && self.generation.model.is_empty()
                     && self.generation.effective_model(&data).is_empty()
