@@ -927,7 +927,7 @@ fn coalesce_gguf_shards(files: Vec<(PathBuf, u64)>) -> Vec<(PathBuf, u64)> {
 }
 
 /// Sibling shard files for a first-shard GGUF path (including itself).
-fn sibling_gguf_shards(path: &Path) -> Vec<PathBuf> {
+pub(crate) fn sibling_gguf_shards(path: &Path) -> Vec<PathBuf> {
     let Some(directory) = path.parent() else {
         return vec![path.to_path_buf()];
     };

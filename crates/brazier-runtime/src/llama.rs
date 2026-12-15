@@ -2407,7 +2407,12 @@ impl LlamaServer {
             .timeout(Duration::from_secs(5))
             .build()?;
         let health_url = format!("{base_url}/health");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let startup_secs = if plan.placement.ssd_bytes.is_some_and(|bytes| bytes > 0) {
+            300
+        } else {
+            60
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(startup_secs);
         loop {
             if let Some(status) = child.try_wait().context("poll llama-server")? {
                 let _ = stderr_task.await;
