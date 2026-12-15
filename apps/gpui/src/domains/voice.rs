@@ -387,8 +387,14 @@ impl Desktop {
                 self.voice.phase = phase;
                 if phase == VoicePhase::Live {
                     self.status = "Listening".into();
+                    for coordinator in self.coordinators.values_mut() {
+                        coordinator.note_voice_live();
+                    }
                 } else if phase == VoicePhase::Idle {
                     self.voice.on_done();
+                    for coordinator in self.coordinators.values_mut() {
+                        coordinator.note_voice_off();
+                    }
                 }
             }
             VoiceEvent::SessionInfo {
@@ -562,7 +568,21 @@ impl Desktop {
             return;
         }
         self.voice.last_transcript = Some((trimmed.to_owned(), std::time::Instant::now()));
-        if let Some(_pending) = self.voice.pending_approval.clone() {
+        let target_agent = self.voice_config.voice_session_target == VoiceSessionTarget::Agent;
+        let key = if target_agent {
+            if let Some(session) = self.voice_agent_session.clone() {
+                self.ensure_agent_coordinator(&session)
+            } else {
+                self.prepare_chat_coordinator()
+            }
+        } else {
+            self.prepare_chat_coordinator()
+        };
+        let coordinator_pending = self
+            .coordinators
+            .get(&key)
+            .is_some_and(|coordinator| coordinator.snapshot().pending_approval.is_some());
+        if self.voice.pending_approval.is_some() && !coordinator_pending {
             if let Some(allow) = routing::approval_decision(trimmed) {
                 self.resolve_voice_approval(allow);
             } else {
@@ -573,109 +593,92 @@ impl Desktop {
             cx.notify();
             return;
         }
-        let task_active = self.voice.active_agent.is_some();
-        match routing::route_voice_transcript(&self.voice_config, trimmed, task_active) {
-            routing::VoiceRouteDecision::LocalOnly => {
-                self.voice.route_status =
-                    format!("PersonaPlex-only: “{trimmed}” — not sent anywhere.");
-            }
-            routing::VoiceRouteDecision::BackgroundNotCalled => {
-                self.voice.route_status =
-                    format!("PersonaPlex-only: “{trimmed}” — background model not called.");
-            }
-            routing::VoiceRouteDecision::Background => {
-                match self.voice_config.voice_session_target {
-                    VoiceSessionTarget::Chat => self.route_voice_to_chat(trimmed),
-                    VoiceSessionTarget::Agent => self.route_voice_to_agent(trimmed),
-                    VoiceSessionTarget::Neither => {}
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    fn route_voice_to_chat(&mut self, trimmed: &str) {
-        if self.streaming {
-            self.voice.notice =
-                "Chat is already answering a turn. Wait for it to finish before sending a voice turn."
-                    .into();
-            return;
-        }
-        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
-            self.voice.notice = "No host connection is available to route this voice turn.".into();
-            return;
+        self.voice_utterance_seq = self.voice_utterance_seq.wrapping_add(1);
+        let utterance_id = format!("gpui-utt-{}", self.voice_utterance_seq);
+        let config = self.voice_config.clone();
+        let effects = {
+            let coordinator = self.coordinators.get_mut(&key).expect("prepared");
+            coordinator.set_config(config);
+            coordinator.note_voice_live();
+            coordinator.on_voice_event(coordinator::CoordinatorVoiceEvent::UserTranscriptFinal {
+                utterance_id,
+                text: trimmed.to_owned(),
+            });
+            coordinator.drain_effects()
         };
-        let model = if !self.model.is_empty() {
-            self.model.clone()
-        } else {
-            self.models
-                .iter()
-                .filter(|model| crate::panels::chat_model(model))
-                .map(|model| text(&model["id"]))
-                .next()
-                .unwrap_or_default()
-        };
-        if model.is_empty() {
-            self.voice.notice =
-                "Choose a chat model before sending spoken turns to Chat.".into();
-            return;
-        }
-        let target = self.edit_parent.clone().or_else(|| self.leaf.clone());
-        let mut options = self.chat_turn_options();
-        options.clear_attachments();
-        let job = Job::Send {
-            chat: self.chat.clone(),
-            model,
-            prompt: trimmed.to_owned(),
-            options,
-            branching: target.is_some(),
-            history: crate::session::branch(&self.messages, target.as_deref()),
-        };
-        crate::session::spawn_voice_chat(client, job, self.events_tx.clone());
-        self.voice.route_status = format!("Sent to Chat: “{trimmed}”");
-        self.voice.notice.clear();
-    }
-
-    fn route_voice_to_agent(&mut self, trimmed: &str) {
-        let Some(session) = self.voice_agent_session.clone() else {
-            self.voice.notice =
-                "Voice is set to reach the agent, but no agent session is bound. Open or start a task in Agent mode, or choose one in Voice setup."
-                    .into();
-            return;
-        };
-        if self.voice.active_agent.is_some() {
-            self.voice.notice =
-                "The agent is already working. Wait for it to finish before sending another voice turn."
-                    .into();
-            return;
-        }
-        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
-            self.voice.notice = "No host connection is available to route this voice turn.".into();
-            return;
-        };
-        let events = self.events_tx.clone();
-        let prompt = trimmed.to_owned();
-        self.voice.route_status = format!("Sent to Agent: “{trimmed}”");
-        self.voice.notice.clear();
-        self.runtime.spawn(async move {
-            match requests::submit_agent_prompt(&client, &session, &prompt).await {
-                Ok(run) => {
-                    let _ = events.unbounded_send(Event::AgentSent(prompt, run));
-                }
-                Err(error) => {
-                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Notice(format!(
-                        "Could not route voice turn to Agent: {error:#}"
-                    ))));
-                }
-            }
+        let sent_chat = effects.iter().any(|effect| {
+            matches!(
+                effect,
+                coordinator::CoordinatorEffect::ChatResponseStarted { .. }
+            )
         });
+        let sent_agent = effects.iter().any(|effect| {
+            matches!(
+                effect,
+                coordinator::CoordinatorEffect::AgentSubmit { .. }
+            )
+        });
+        let queued = effects.iter().any(|effect| {
+            matches!(
+                effect,
+                coordinator::CoordinatorEffect::PatchMessage { metadata, .. }
+                    if metadata["queued"] == true
+            )
+        });
+        let persona_only = effects.iter().find_map(|effect| match effect {
+            coordinator::CoordinatorEffect::ShowStatus(Some(status))
+                if status.contains("PersonaPlex-only") =>
+            {
+                Some(status.clone())
+            }
+            _ => None,
+        });
+        if self.voice_config.voice_session_target == VoiceSessionTarget::Neither {
+            self.voice.route_status =
+                format!("PersonaPlex-only: “{trimmed}” — not sent anywhere.");
+        } else if sent_chat {
+            self.voice.route_status = format!("Sent to Chat: “{trimmed}”");
+            self.voice.notice.clear();
+        } else if sent_agent {
+            self.voice.route_status = format!("Sent to Agent: “{trimmed}”");
+            self.voice.notice.clear();
+        } else if queued {
+            self.voice.route_status = format!("Queued: “{trimmed}”");
+            self.voice.notice.clear();
+        } else if let Some(status) = persona_only {
+            self.voice.route_status = status;
+        }
+        self.apply_coordinator_effects(effects);
+        cx.notify();
     }
 
     pub(crate) fn handle_voice_barge_in(&mut self, cx: &mut Context<Self>) {
         if self.voice.active_agent.is_some() {
             if routing::barge_in_cancels_agent(&self.voice_config, true) {
+                let mut cancelled = false;
+                if let Some(session) = self.voice_agent_session.clone() {
+                    let key = self.ensure_agent_coordinator(&session);
+                    let effects = {
+                        let coordinator = self.coordinators.get_mut(&key).expect("prepared");
+                        coordinator.note_voice_live();
+                        coordinator.on_voice_event(
+                            coordinator::CoordinatorVoiceEvent::UserSpeechStarted {
+                                utterance_id: "barge-in".into(),
+                            },
+                        );
+                        coordinator.drain_effects()
+                    };
+                    cancelled = effects.iter().any(|effect| {
+                        matches!(effect, coordinator::CoordinatorEffect::AgentCancel { .. })
+                    });
+                    if cancelled {
+                        self.apply_coordinator_effects(effects);
+                    }
+                }
                 self.voice.route_status = "Barge-in cancelled the agent task".into();
-                self.cancel_active_voice_agent();
+                if !cancelled {
+                    self.cancel_active_voice_agent();
+                }
             } else {
                 self.voice.route_status =
                     "Agent keeps running while the voice stops speaking".into();
@@ -892,6 +895,22 @@ impl Desktop {
         let Some(pending) = self.voice.pending_approval.clone() else {
             return;
         };
+        let approval_id = text(&pending.approval["id"]);
+        let coordinator_key = self.coordinators.iter().find_map(|(key, coordinator)| {
+            coordinator
+                .snapshot()
+                .pending_approval
+                .filter(|pending| pending.approval_id == approval_id)
+                .map(|_| key.clone())
+        });
+        if let Some(key) = coordinator_key
+            && let Some(coordinator) = self.coordinators.get_mut(&key)
+        {
+            coordinator.resolve_approval(if allow { "approve" } else { "deny" });
+            let effects = coordinator.drain_effects();
+            self.apply_coordinator_effects(effects);
+            return;
+        }
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             self.voice.notice = "No host connection is available to answer the approval.".into();
             return;
@@ -1324,7 +1343,7 @@ impl Desktop {
                     .disabled(ending)
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.voice.phase = VoicePhase::Ending;
-                        v.cancel_foreground();
+                        v.cancel_voice_control();
                         cx.notify();
                     })),
             );
@@ -1341,7 +1360,7 @@ impl Desktop {
                             .danger()
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.voice.phase = VoicePhase::Ending;
-                                v.cancel_foreground();
+                                v.cancel_voice_control();
                                 cx.notify();
                             })),
                     ),
