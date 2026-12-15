@@ -1,6 +1,26 @@
 import { verify } from 'node:crypto'
 import { parseReleaseVersion } from '../../scripts/release-version.mjs'
 
+export function nativeMigrationAppcast({ version, build }) {
+  parseReleaseVersion(version)
+  if (!/^[1-9][0-9]*$/.test(build)) throw new Error('Invalid Sparkle build number')
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+<channel>
+  <title>Brazier Native for macOS</title>
+  <item>
+    <title>Move to Brazier ${version}</title>
+    <sparkle:version>${build}</sparkle:version>
+    <sparkle:shortVersionString>${version}</sparkle:shortVersionString>
+    <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+    <description>Brazier Native has been replaced by Brazier. Download and install the new app to continue receiving updates.</description>
+    <link>https://github.com/dylancvdean/brazier/releases/download/v${version}/Brazier.dmg</link>
+  </item>
+</channel>
+</rss>
+`
+}
+
 export function appcast({ version, build, bytes, publicKey, signature }) {
   const { beta } = parseReleaseVersion(version)
   if (!/^[1-9][0-9]*$/.test(build)) throw new Error('Invalid Sparkle build number')

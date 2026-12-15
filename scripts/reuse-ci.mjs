@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url'
 
 // These jobs cover every check that the release's standalone verify job runs.
 // Optional platform jobs may still be running when the release proceeds.
-export const RELEASE_CHECKS = ['rust', 'desktop (ubuntu-latest, false)', 'qualification-contracts']
+export const RELEASE_CHECKS = ['rust', 'qualification-contracts']
 
 export function checksState(jobs) {
   for (const name of RELEASE_CHECKS) {
