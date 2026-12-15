@@ -552,6 +552,7 @@ impl Desktop {
                 Command::Download(..)
                     | Command::Transfer(..)
                     | Command::CancelBuild(_)
+                    | Command::ModelManage(domains::models::requests::Edit::HubDownload(..))
                     | Command::ModelManage(domains::models::requests::Edit::ClearFinished)
             )
         );
