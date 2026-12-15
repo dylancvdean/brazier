@@ -1,0 +1,24 @@
+[project]
+name = "brazier-fish-mlx"
+version = "0.5.3-beta.4"
+description = "Experimental Brazier OpenAI Realtime duplex worker for Fish Realtime1-Mini on Apple Silicon MLX"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9",
+    "mlx>=0.32.4",
+    "mlx-audio>=0.4.0",
+    "mlx-lm>=0.32.2",
+    "numpy",
+    "transformers",
+]
+
+[project.scripts]
+brazier-fish-mlx = "brazier_fish_mlx.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["brazier_fish_mlx*"]

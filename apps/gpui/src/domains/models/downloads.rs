@@ -327,6 +327,7 @@ pub(crate) fn resolve_completed_job_model(job: &Value, models: &[Value]) -> Opti
         format!("mlx-vlm:{repo_id}"),
         format!("personaplex:{repo_id}"),
         format!("vllm-omni:{repo_id}"),
+        format!("fish-mlx:{repo_id}"),
         format!("sdcpp-image:{repo_id}"),
         format!("sdcpp-video:{repo_id}"),
     ];
@@ -452,6 +453,7 @@ mod tests {
         let models = vec![
             json!({ "id": "gguf:org/model/model-00001-of-00003.gguf" }),
             json!({ "id": "vllm-omni:fishaudio/realtime1-mini-thinker" }),
+            json!({ "id": "fish-mlx:pratikgx/realtime1-mini-thinker-mlx-4bit" }),
             json!({ "id": "sdcpp-image:qwen/qwen-image" }),
             json!({ "id": "whisper:large-v3" }),
         ];
@@ -483,6 +485,15 @@ mod tests {
         assert_eq!(
             resolve_completed_job_model(&fish, &models).as_deref(),
             Some("vllm-omni:fishaudio/realtime1-mini-thinker")
+        );
+        let fish_mlx = json!({
+            "status": "completed",
+            "repo_id": "pratikgx/realtime1-mini-thinker-mlx-4bit",
+            "filename": "snapshot",
+        });
+        assert_eq!(
+            resolve_completed_job_model(&fish_mlx, &models).as_deref(),
+            Some("fish-mlx:pratikgx/realtime1-mini-thinker-mlx-4bit")
         );
         let projector = json!({
             "status": "completed",

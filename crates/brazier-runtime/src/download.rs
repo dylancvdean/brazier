@@ -1603,8 +1603,9 @@ pub async fn download_personaplex_snapshot_with_progress(
 ) -> anyhow::Result<DownloadResult> {
     validate_repo_id(&request.repo_id)?;
     let is_vllm_omni = request.engine == crate::voice::ENGINE_VLLM_OMNI;
+    let is_fish_mlx = request.engine == crate::voice::ENGINE_FISH_MLX;
     anyhow::ensure!(
-        request.engine == crate::voice::ENGINE || is_vllm_omni,
+        request.engine == crate::voice::ENGINE || is_vllm_omni || is_fish_mlx,
         "unsupported voice snapshot engine `{}`",
         request.engine
     );
@@ -1617,13 +1618,23 @@ pub async fn download_personaplex_snapshot_with_progress(
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')),
         "invalid revision"
     );
-    let files = crate::hf::list_personaplex_snapshot_files(
-        client,
-        data_dir,
-        &request.repo_id,
-        &request.revision,
-    )
-    .await?;
+    let files = if is_fish_mlx {
+        crate::hf::list_fish_mlx_snapshot_files(
+            client,
+            data_dir,
+            &request.repo_id,
+            &request.revision,
+        )
+        .await?
+    } else {
+        crate::hf::list_personaplex_snapshot_files(
+            client,
+            data_dir,
+            &request.repo_id,
+            &request.revision,
+        )
+        .await?
+    };
     anyhow::ensure!(
         !files.is_empty(),
         "no PersonaPlex snapshot files were found for {}",
@@ -1654,6 +1665,8 @@ pub async fn download_personaplex_snapshot_with_progress(
         ));
         let destination = if is_vllm_omni {
             crate::voice::vllm_omni_download_destination(data_dir, &request.repo_id, &file.path)?
+        } else if is_fish_mlx {
+            crate::voice::fish_mlx_download_destination(data_dir, &request.repo_id, &file.path)?
         } else {
             crate::voice::download_destination(data_dir, &request.repo_id, &file.path)?
         };
@@ -1688,6 +1701,12 @@ pub async fn download_personaplex_snapshot_with_progress(
             crate::voice::vllm_omni_download_root(data_dir, &request.repo_id)?,
             crate::voice::vllm_omni_model_id_for_repo(&request.repo_id)?,
             crate::voice::ENGINE_VLLM_OMNI,
+        )
+    } else if is_fish_mlx {
+        (
+            crate::voice::fish_mlx_download_root(data_dir, &request.repo_id)?,
+            crate::voice::fish_mlx_model_id_for_repo(&request.repo_id)?,
+            crate::voice::ENGINE_FISH_MLX,
         )
     } else {
         (

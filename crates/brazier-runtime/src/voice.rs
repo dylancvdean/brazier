@@ -38,11 +38,16 @@ pub const ENGINE: &str = "personaplex";
 pub const ENGINE_MLX: &str = "personaplex-mlx";
 /// vLLM-Omni full-duplex realtime voice server (e.g. Fish Realtime1-Mini).
 pub const ENGINE_VLLM_OMNI: &str = "vllm-omni";
+/// Experimental Apple Silicon MLX realtime voice server for Fish Realtime1-Mini.
+pub const ENGINE_FISH_MLX: &str = "fish-mlx";
 
 /// Default Hugging Face checkpoints for Fish Realtime1-Mini on vLLM-Omni.
 pub const FISH_REALTIME_THINKER_REPO: &str = "fishaudio/realtime1-mini-thinker";
 pub const FISH_REALTIME_ATD_REPO: &str = "fishaudio/realtime1-mini-atd";
 pub const FISH_REALTIME_TALKER_REPO: &str = "fishaudio/s2-pro";
+/// Experimental community 4-bit MLX Thinker and 8-bit MLX S2-Pro checkpoints.
+pub const FISH_REALTIME_MLX_THINKER_REPO: &str = "pratikgx/realtime1-mini-thinker-mlx-4bit";
+pub const FISH_REALTIME_MLX_TALKER_REPO: &str = "mlx-community/fish-audio-s2-pro-8bit";
 pub const FISH_REALTIME_DEPLOY_CONFIG: &str = "fish_realtime_duplex_s2_pro.yaml";
 pub const FISH_LICENSE_ID: &str = "fish-audio-realtime1-mini-s2-pro";
 pub const FISH_LICENSE_VERSION: &str = "community-1.1+research-2026-03-07";
@@ -53,6 +58,9 @@ pub fn is_fish_model_repo(repo_id: &str) -> bool {
         || lower == FISH_REALTIME_THINKER_REPO
         || lower == FISH_REALTIME_ATD_REPO
         || lower == FISH_REALTIME_TALKER_REPO
+        || lower == FISH_REALTIME_MLX_THINKER_REPO
+        || lower == FISH_REALTIME_MLX_TALKER_REPO
+        || lower.starts_with("mlx-community/fish-audio-s2-pro")
 }
 
 /// Weight quantization the MLX backend runs at; 4-bit is the practical
@@ -68,6 +76,8 @@ pub enum VoiceBackend {
     Mlx,
     /// `vllm_omni` full-duplex OpenAI Realtime server (`vllm serve --omni`).
     VllmOmni,
+    /// Experimental `brazier_fish_mlx` Apple Silicon MLX OpenAI Realtime server.
+    FishMlx,
 }
 
 impl VoiceBackend {
@@ -76,18 +86,23 @@ impl VoiceBackend {
             Self::Moshi => ENGINE,
             Self::Mlx => ENGINE_MLX,
             Self::VllmOmni => ENGINE_VLLM_OMNI,
+            Self::FishMlx => ENGINE_FISH_MLX,
         }
     }
 
     pub fn wire_protocol(self) -> &'static str {
         match self {
             Self::Moshi | Self::Mlx => "moshi",
-            Self::VllmOmni => "openai-realtime-duplex",
+            Self::VllmOmni | Self::FishMlx => "openai-realtime-duplex",
         }
     }
 
     pub fn supports_native_tools(self) -> bool {
-        matches!(self, Self::VllmOmni)
+        matches!(self, Self::VllmOmni | Self::FishMlx)
+    }
+
+    pub fn is_openai_realtime_duplex(self) -> bool {
+        matches!(self, Self::VllmOmni | Self::FishMlx)
     }
 }
 
@@ -112,6 +127,10 @@ pub fn models_root(data_dir: &Path) -> PathBuf {
 
 pub fn vllm_omni_models_root(data_dir: &Path) -> PathBuf {
     data_dir.join("models").join("vllm-omni")
+}
+
+pub fn fish_mlx_models_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("models").join("fish-mlx")
 }
 
 /// Stable model id for a downloaded PersonaPlex/Moshi snapshot.
@@ -142,7 +161,27 @@ pub fn repo_id_for_vllm_omni_model_id(model_id: &str) -> anyhow::Result<&str> {
     Ok(repo_id)
 }
 
-/// Resolve a `personaplex:...` or `vllm-omni:...` model id to an on-disk snapshot directory.
+/// Stable model id for an experimental Fish MLX voice snapshot.
+///
+/// Format: `fish-mlx:{owner}/{name}`.
+pub fn fish_mlx_model_id_for_repo(repo_id: &str) -> anyhow::Result<String> {
+    models_store::validate_repo_id(repo_id)?;
+    Ok(format!("{ENGINE_FISH_MLX}:{repo_id}"))
+}
+
+pub fn is_fish_mlx_model_id(model_id: &str) -> bool {
+    model_id.starts_with(&format!("{ENGINE_FISH_MLX}:"))
+}
+
+pub fn repo_id_for_fish_mlx_model_id(model_id: &str) -> anyhow::Result<&str> {
+    let repo_id = model_id
+        .strip_prefix(&format!("{ENGINE_FISH_MLX}:"))
+        .ok_or_else(|| anyhow::anyhow!("not a Fish MLX model id: {model_id}"))?;
+    models_store::validate_repo_id(repo_id)?;
+    Ok(repo_id)
+}
+
+/// Resolve a `personaplex:...`, `vllm-omni:...`, or `fish-mlx:...` model id to an on-disk snapshot directory.
 pub fn path_for_model_id(data_dir: &Path, model_id: &str) -> anyhow::Result<PathBuf> {
     if let Some(repo_id) = model_id.strip_prefix(&format!("{ENGINE_VLLM_OMNI}:")) {
         models_store::validate_repo_id(repo_id)?;
@@ -150,6 +189,15 @@ pub fn path_for_model_id(data_dir: &Path, model_id: &str) -> anyhow::Result<Path
         anyhow::ensure!(
             path.is_dir() && directory_is_personaplex_model(&path),
             "vLLM-Omni model not found: {model_id}"
+        );
+        return Ok(path);
+    }
+    if let Some(repo_id) = model_id.strip_prefix(&format!("{ENGINE_FISH_MLX}:")) {
+        models_store::validate_repo_id(repo_id)?;
+        let path = fish_mlx_models_root(data_dir).join(repo_id);
+        anyhow::ensure!(
+            path.is_dir() && directory_is_personaplex_model(&path),
+            "Fish MLX model not found: {model_id}"
         );
         return Ok(path);
     }
@@ -173,6 +221,11 @@ pub fn download_root(data_dir: &Path, repo_id: &str) -> anyhow::Result<PathBuf> 
 pub fn vllm_omni_download_root(data_dir: &Path, repo_id: &str) -> anyhow::Result<PathBuf> {
     models_store::validate_repo_id(repo_id)?;
     Ok(vllm_omni_models_root(data_dir).join(repo_id))
+}
+
+pub fn fish_mlx_download_root(data_dir: &Path, repo_id: &str) -> anyhow::Result<PathBuf> {
+    models_store::validate_repo_id(repo_id)?;
+    Ok(fish_mlx_models_root(data_dir).join(repo_id))
 }
 
 /// Destination path for one file inside a PersonaPlex/Moshi snapshot.
@@ -200,9 +253,24 @@ pub fn vllm_omni_download_destination(
     Ok(vllm_omni_models_root(data_dir).join(repo_id).join(filename))
 }
 
+pub fn fish_mlx_download_destination(
+    data_dir: &Path,
+    repo_id: &str,
+    filename: &str,
+) -> anyhow::Result<PathBuf> {
+    models_store::validate_repo_id(repo_id)?;
+    models_store::validate_relative_path(filename)?;
+    Ok(fish_mlx_models_root(data_dir).join(repo_id).join(filename))
+}
+
 fn is_vllm_omni_companion_repo(repo_id: &str) -> bool {
     repo_id.eq_ignore_ascii_case(FISH_REALTIME_ATD_REPO)
         || repo_id.eq_ignore_ascii_case(FISH_REALTIME_TALKER_REPO)
+}
+
+fn is_fish_mlx_companion_repo(repo_id: &str) -> bool {
+    let lower = repo_id.trim().to_ascii_lowercase();
+    lower == FISH_REALTIME_MLX_TALKER_REPO || lower.starts_with("mlx-community/fish-audio-s2-pro")
 }
 
 /// Heuristic check that a directory holds a usable Moshi/PersonaPlex checkpoint.
@@ -233,6 +301,7 @@ pub fn list_models(data_dir: &Path) -> anyhow::Result<Vec<ModelDescriptor>> {
             true,
             true,
         ),
+        (fish_mlx_models_root(data_dir), ENGINE_FISH_MLX, true, true),
     ] {
         if !root.exists() {
             continue;
@@ -255,11 +324,16 @@ pub fn list_models(data_dir: &Path) -> anyhow::Result<Vec<ModelDescriptor>> {
                 }
                 let name = model_dir.file_name().to_string_lossy().into_owned();
                 let repo_id = format!("{org_name}/{name}");
-                if skip_companions && is_vllm_omni_companion_repo(&repo_id) {
+                if skip_companions
+                    && ((engine == ENGINE_VLLM_OMNI && is_vllm_omni_companion_repo(&repo_id))
+                        || (engine == ENGINE_FISH_MLX && is_fish_mlx_companion_repo(&repo_id)))
+                {
                     continue;
                 }
                 let id = if engine == ENGINE_VLLM_OMNI {
                     vllm_omni_model_id_for_repo(&repo_id)?
+                } else if engine == ENGINE_FISH_MLX {
+                    fish_mlx_model_id_for_repo(&repo_id)?
                 } else {
                     model_id_for_repo(&repo_id)?
                 };
@@ -413,17 +487,19 @@ pub fn resolve_python_for_model(
     model_id: Option<&str>,
 ) -> Option<PathBuf> {
     let want_vllm_omni = model_id.is_some_and(is_vllm_omni_model_id);
+    let want_fish_mlx = model_id.is_some_and(is_fish_mlx_model_id);
     let want_personaplex = model_id.is_some_and(|id| id.starts_with(&format!("{ENGINE}:")));
 
     if let Some(path) = override_path
         .map(PathBuf::from)
         .filter(|path| path.is_file())
     {
-        if !want_vllm_omni && !want_personaplex {
+        if !want_vllm_omni && !want_fish_mlx && !want_personaplex {
             return Some(path);
         }
         let backend = detect_backend(&path);
         if (want_vllm_omni && backend == Some(VoiceBackend::VllmOmni))
+            || (want_fish_mlx && backend == Some(VoiceBackend::FishMlx))
             || (want_personaplex
                 && matches!(backend, Some(VoiceBackend::Moshi | VoiceBackend::Mlx)))
         {
@@ -433,10 +509,12 @@ pub fn resolve_python_for_model(
 
     let engines: &[&str] = if want_vllm_omni {
         &[ENGINE_VLLM_OMNI]
+    } else if want_fish_mlx {
+        &[ENGINE_FISH_MLX]
     } else if want_personaplex {
         &[ENGINE, ENGINE_MLX]
     } else {
-        &[ENGINE_VLLM_OMNI, ENGINE, ENGINE_MLX]
+        &[ENGINE_VLLM_OMNI, ENGINE_FISH_MLX, ENGINE, ENGINE_MLX]
     };
 
     for engine in engines {
@@ -468,7 +546,7 @@ fn python_has_module(python: &Path, module: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// Detect whether a Python env provides Moshi, PersonaPlex-MLX, or vLLM-Omni.
+/// Detect whether a Python env provides Moshi, PersonaPlex-MLX, vLLM-Omni, or Fish-MLX.
 pub fn detect_backend(python: &Path) -> Option<VoiceBackend> {
     if python_has_module(python, "moshi") {
         Some(VoiceBackend::Moshi)
@@ -476,6 +554,8 @@ pub fn detect_backend(python: &Path) -> Option<VoiceBackend> {
         Some(VoiceBackend::Mlx)
     } else if python_has_module(python, "vllm_omni") {
         Some(VoiceBackend::VllmOmni)
+    } else if python_has_module(python, "brazier_fish_mlx") {
+        Some(VoiceBackend::FishMlx)
     } else {
         None
     }
@@ -609,7 +689,7 @@ impl VoiceServer {
         );
         let backend = detect_backend(python).ok_or_else(|| {
             anyhow::anyhow!(
-                "{} does not provide `vllm_omni`, `moshi`, or `personaplex_mlx`",
+                "{} does not provide `vllm_omni`, `brazier_fish_mlx`, `moshi`, or `personaplex_mlx`",
                 python.display()
             )
         })?;
@@ -753,6 +833,37 @@ impl VoiceServer {
                     command.arg("--init-timeout").arg("1200");
                 }
             }
+            VoiceBackend::FishMlx => {
+                let model_dir = model_path.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Fish Realtime1-Mini (MLX) requires a downloaded local snapshot directory"
+                    )
+                })?;
+                served_model_ref = Some(
+                    options
+                        .model_ref
+                        .clone()
+                        .unwrap_or_else(|| FISH_REALTIME_MLX_THINKER_REPO.to_owned()),
+                );
+                command
+                    .arg("-m")
+                    .arg("brazier_fish_mlx")
+                    .arg("--model")
+                    .arg(model_dir)
+                    .arg("--host")
+                    .arg("127.0.0.1")
+                    .arg("--port")
+                    .arg(port.to_string());
+                if !has_cli_flag(&options.extra_args, "--talker")
+                    && let Some(talker_dir) = model_dir
+                        .parent()
+                        .and_then(Path::parent)
+                        .map(|root| root.join(FISH_REALTIME_MLX_TALKER_REPO))
+                        .filter(|path| directory_is_personaplex_model(path))
+                {
+                    command.arg("--talker").arg(talker_dir);
+                }
+            }
         }
 
         for arg in &options.extra_args {
@@ -763,6 +874,7 @@ impl VoiceServer {
             VoiceBackend::Moshi => "moshi.server",
             VoiceBackend::Mlx => "personaplex_mlx.local_web",
             VoiceBackend::VllmOmni => "vllm.entrypoints.cli.main serve --omni",
+            VoiceBackend::FishMlx => "brazier_fish_mlx",
         };
         let mut child = command
             .spawn()
@@ -773,11 +885,11 @@ impl VoiceServer {
         let base_url = format!("http://127.0.0.1:{port}");
         let timeout_secs = match backend {
             VoiceBackend::Moshi => 180,
-            VoiceBackend::Mlx => 600,
+            VoiceBackend::Mlx | VoiceBackend::FishMlx => 600,
             VoiceBackend::VllmOmni => 900,
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-        if backend == VoiceBackend::VllmOmni {
+        if backend.is_openai_realtime_duplex() {
             wait_until_http_healthy(&mut child, &base_url, deadline, &stderr_output, stderr_task)
                 .await?;
         } else {
@@ -814,7 +926,7 @@ impl VoiceServer {
     pub fn proxy_url(&self) -> String {
         match self.backend {
             VoiceBackend::Moshi | VoiceBackend::Mlx => proxy_ws_url(self.port()),
-            VoiceBackend::VllmOmni => {
+            VoiceBackend::VllmOmni | VoiceBackend::FishMlx => {
                 vllm_omni_proxy_ws_url(self.port(), self.model_ref.as_deref())
             }
         }
@@ -1264,6 +1376,32 @@ mod tests {
             vllm_omni_proxy_ws_url(8091, None),
             "ws://127.0.0.1:8091/v1/realtime?duplex=1"
         );
+    }
+
+    #[test]
+    fn fish_mlx_model_ids_round_trip_and_hide_companions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fish_mlx_models_root(dir.path());
+        write_snapshot(&root, FISH_REALTIME_MLX_THINKER_REPO);
+        write_snapshot(&root, FISH_REALTIME_MLX_TALKER_REPO);
+
+        assert!(is_fish_model_repo(FISH_REALTIME_MLX_THINKER_REPO));
+        assert!(is_fish_model_repo(FISH_REALTIME_MLX_TALKER_REPO));
+
+        let id = fish_mlx_model_id_for_repo(FISH_REALTIME_MLX_THINKER_REPO).unwrap();
+        assert_eq!(id, "fish-mlx:pratikgx/realtime1-mini-thinker-mlx-4bit");
+        assert!(is_fish_mlx_model_id(&id));
+        assert_eq!(
+            repo_id_for_fish_mlx_model_id(&id).unwrap(),
+            FISH_REALTIME_MLX_THINKER_REPO
+        );
+        assert!(path_for_model_id(dir.path(), &id).unwrap().is_dir());
+
+        let models = list_models(dir.path()).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, id);
+        assert_eq!(models[0].engine, ENGINE_FISH_MLX);
+        assert!(models[0].capabilities.tools);
     }
 
     #[test]

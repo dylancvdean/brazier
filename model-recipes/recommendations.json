@@ -396,9 +396,11 @@
   "voice_tiers": [
     {
       "id": "fish-realtime1-mini",
+      "label": "Fish Realtime1-Mini (vLLM-Omni)",
       "min_gb": 96,
       "platforms": ["linux"],
       "requires_discrete_gpu": true,
+      "experimental": false,
       "summary": "Fish Realtime1-Mini on vLLM-Omni: full-duplex speech-to-speech with native tool calling, 320 ms turn detection, and S2-Pro synthesis.",
       "license": {
         "id": "fish-audio-realtime1-mini-s2-pro",
@@ -438,9 +440,52 @@
           "summary": "Streaming speech synthesiser and DAC vocoder paired with Fish Realtime1-Mini."
         }
       ]
+    },
+    {
+      "id": "fish-realtime1-mini-mlx",
+      "label": "Fish Realtime1-Mini (MLX)",
+      "min_gb": 32,
+      "platforms": ["macos"],
+      "architectures": ["aarch64"],
+      "requires_discrete_gpu": false,
+      "experimental": true,
+      "summary": "Experimental community 4-bit MLX port of Fish Realtime1-Mini Thinker (~22 GB peak memory) paired with 8-bit MLX S2-Pro speech synthesis for Apple Silicon.",
+      "license": {
+        "id": "fish-audio-realtime1-mini-s2-pro",
+        "name": "Fish Audio Community License v1.1 + Fish Audio Research License",
+        "version": "community-1.1+research-2026-03-07",
+        "summary": "Thinker uses Fish Audio Community License v1.1 (free for research, non-commercial, and commercial use under $500k annual revenue; no hosted inference services). S2-Pro uses Fish Audio Research License (research and non-commercial use only; commercial use requires a separate written license from Fish Audio).",
+        "attribution": "Built with Fish Audio",
+        "urls": [
+          "https://huggingface.co/pratikgx/realtime1-mini-thinker-mlx-4bit/blob/main/LICENSE",
+          "https://huggingface.co/fishaudio/s2-pro/blob/main/LICENSE.md"
+        ],
+        "requires_acceptance": true
+      },
+      "models": [
+        {
+          "id": "fish-realtime1-mini-thinker-mlx-4bit",
+          "label": "Fish Realtime1-Mini Thinker (4-bit MLX)",
+          "kind": "fish-mlx",
+          "repo_id": "pratikgx/realtime1-mini-thinker-mlx-4bit",
+          "gated": false,
+          "experimental": true,
+          "summary": "Unofficial community 4-bit MLX port (~20.8 GB) of the 35B/3B-active MoE speech-in/text-out thinker with native tool calling."
+        },
+        {
+          "id": "fish-s2-pro-mlx-8bit",
+          "label": "Fish S2-Pro (8-bit MLX)",
+          "kind": "fish-mlx",
+          "repo_id": "mlx-community/fish-audio-s2-pro-8bit",
+          "gated": false,
+          "experimental": true,
+          "summary": "8-bit MLX port of Fish Audio S2-Pro speech synthesiser for Apple Silicon."
+        }
+      ]
     }
   ],
   "voice": {
+    "label": "PersonaPlex",
     "summary": "PersonaPlex speaks and listens on smaller GPUs and Apple Silicon; a small recogniser transcribes what you say.",
     "models": [
       {

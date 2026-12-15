@@ -169,12 +169,15 @@ pub struct Tier {
 pub struct VoiceModel {
     pub id: String,
     pub label: String,
-    /// `vllm-omni`, `personaplex`, or `whisper`.
+    /// `vllm-omni`, `fish-mlx`, `personaplex`, or `whisper`.
     pub kind: String,
     pub repo_id: String,
     /// This snapshot requires a Hugging Face token and accepted access terms.
     #[serde(default)]
     pub gated: bool,
+    /// Marks unofficial or early community ports (such as Fish MLX).
+    #[serde(default)]
+    pub experimental: bool,
     #[serde(default)]
     pub filename: Option<String>,
     #[serde(default)]
@@ -197,18 +200,26 @@ pub struct VoiceLicense {
 }
 
 /// Hardware-conditional voice recommendation (for example Fish Realtime1-Mini
-/// via vLLM-Omni on high-VRAM Linux GPU hosts).
+/// via vLLM-Omni on high-VRAM Linux GPU hosts, or experimental MLX on Apple Silicon).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VoiceTierRecommendation {
     pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
     /// Minimum usable GPU memory (in GiB) needed for this voice stack.
     pub min_gb: u32,
     /// Operating systems where the backend is supported (empty means any).
     #[serde(default)]
     pub platforms: Vec<String>,
+    /// CPU architectures where the backend is supported (empty means any).
+    #[serde(default)]
+    pub architectures: Vec<String>,
     /// Require a discrete CUDA/ROCm GPU rather than unified/CPU memory.
     #[serde(default)]
     pub requires_discrete_gpu: bool,
+    /// Marks unofficial or early community voice stacks (such as Fish MLX).
+    #[serde(default)]
+    pub experimental: bool,
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -221,11 +232,19 @@ pub struct VoiceTierRecommendation {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VoiceRecommendation {
     #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub experimental: bool,
+    #[serde(default)]
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<VoiceLicense>,
     #[serde(default)]
     pub models: Vec<VoiceModel>,
+    /// Additional eligible voice stacks for this host (for example an
+    /// experimental MLX option shown alongside PersonaPlex on Apple Silicon).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<VoiceRecommendation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,11 +309,19 @@ impl Catalog {
             .or_else(|| has_cuda_or_rocm.then_some(hardware.memory_bytes).flatten())
             .unwrap_or(0);
 
-        if let Some(tier) = self
+        let mut matching_tiers: Vec<&VoiceTierRecommendation> = self
             .voice_tiers
             .iter()
             .filter(|tier| {
                 if !tier.platforms.is_empty() && !tier.platforms.iter().any(|os| os == hardware.os)
+                {
+                    return false;
+                }
+                if !tier.architectures.is_empty()
+                    && !tier
+                        .architectures
+                        .iter()
+                        .any(|arch| arch == hardware.architecture)
                 {
                     return false;
                 }
@@ -310,20 +337,48 @@ impl Catalog {
                 }
                 true
             })
-            .max_by_key(|tier| tier.min_gb)
-        {
-            return Some(VoiceRecommendation {
+            .collect();
+        matching_tiers.sort_by(|left, right| {
+            left.experimental
+                .cmp(&right.experimental)
+                .then_with(|| right.min_gb.cmp(&left.min_gb))
+        });
+
+        let fallback = self
+            .voice
+            .as_ref()
+            .filter(|rec| !rec.models.iter().any(|model| model.gated) || has_hf_token)
+            .cloned();
+
+        let mut eligible: Vec<VoiceRecommendation> = Vec::new();
+        for tier in matching_tiers.iter().filter(|tier| !tier.experimental) {
+            eligible.push(VoiceRecommendation {
+                label: tier.label.clone(),
+                experimental: false,
                 summary: tier.summary.clone(),
                 license: tier.license.clone(),
                 models: tier.models.clone(),
+                alternatives: Vec::new(),
+            });
+        }
+        if let Some(fallback) = fallback {
+            eligible.push(fallback);
+        }
+        for tier in matching_tiers.iter().filter(|tier| tier.experimental) {
+            eligible.push(VoiceRecommendation {
+                label: tier.label.clone(),
+                experimental: true,
+                summary: tier.summary.clone(),
+                license: tier.license.clone(),
+                models: tier.models.clone(),
+                alternatives: Vec::new(),
             });
         }
 
-        let fallback = self.voice.as_ref()?;
-        if fallback.models.iter().any(|model| model.gated) && !has_hf_token {
-            return None;
-        }
-        Some(fallback.clone())
+        let mut iter = eligible.into_iter();
+        let mut primary = iter.next()?;
+        primary.alternatives = iter.collect();
+        Some(primary)
     }
 }
 
@@ -886,12 +941,42 @@ mod tests {
             .expect("PersonaPlex fallback with HF token");
         assert_eq!(fallback.models[0].id, "personaplex");
 
-        // 192 GB macOS unified memory does not recommend Linux-only vLLM-Omni Fish.
-        let big_mac = make_hw("macos", None, 192, false);
+        // 192 GB macOS Apple Silicon unified memory keeps PersonaPlex primary
+        // when HF token is set and also surfaces experimental Fish MLX.
+        let mut big_mac = make_hw("macos", None, 192, false);
+        big_mac.architecture = "aarch64";
         let mac_voice = catalog
             .voice_for(&big_mac, true)
-            .expect("macOS falls back to PersonaPlex");
+            .expect("macOS offers PersonaPlex + experimental Fish MLX");
         assert_eq!(mac_voice.models[0].id, "personaplex");
+        assert!(!mac_voice.experimental);
+        assert_eq!(mac_voice.alternatives.len(), 1);
+        assert!(mac_voice.alternatives[0].experimental);
+        assert_eq!(
+            mac_voice.alternatives[0].models[0].id,
+            "fish-realtime1-mini-thinker-mlx-4bit"
+        );
+        assert_eq!(mac_voice.alternatives[0].models[0].kind, "fish-mlx");
+
+        // Without an HF token, 32 GB+ Apple Silicon still recommends experimental Fish MLX.
+        let mut mac_32 = make_hw("macos", None, 32, false);
+        mac_32.architecture = "aarch64";
+        let mac_32_voice = catalog
+            .voice_for(&mac_32, false)
+            .expect("32 GB Apple Silicon should offer experimental Fish MLX without HF token");
+        assert!(mac_32_voice.experimental);
+        assert_eq!(
+            mac_32_voice.models[0].repo_id,
+            "pratikgx/realtime1-mini-thinker-mlx-4bit"
+        );
+
+        // 16 GB Apple Silicon is too small for Fish MLX; Intel Mac cannot run MLX.
+        let mut mac_16 = make_hw("macos", None, 16, false);
+        mac_16.architecture = "aarch64";
+        assert!(catalog.voice_for(&mac_16, false).is_none());
+        let mut intel_mac = make_hw("macos", None, 64, false);
+        intel_mac.architecture = "x86_64";
+        assert!(catalog.voice_for(&intel_mac, false).is_none());
     }
 
     /// Every tier names a computer-use model, the 16 GB tier picks a quant

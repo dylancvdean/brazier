@@ -47,7 +47,10 @@ pub fn kind_for(model_id: &str) -> ModelKind {
     if model_id.starts_with("whisper:") || model_id.starts_with("streaming-asr:") {
         return ModelKind::Transcription;
     }
-    if model_id.starts_with("personaplex:") || model_id.starts_with("vllm-omni:") {
+    if model_id.starts_with("personaplex:")
+        || model_id.starts_with("vllm-omni:")
+        || model_id.starts_with("fish-mlx:")
+    {
         return ModelKind::Voice;
     }
     ModelKind::Text

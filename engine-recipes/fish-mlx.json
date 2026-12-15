@@ -1,0 +1,28 @@
+{
+  "id": "fish-mlx",
+  "display_name": "Fish Realtime1-Mini (MLX, Experimental)",
+  "upstream_origins": [
+    "https://github.com/ml-explore/mlx-lm.git",
+    "https://github.com/ml-explore/mlx-lm"
+  ],
+  "supported_platforms": ["macos-arm64"],
+  "skip_checkout": true,
+  "steps": [
+    {
+      "label": "Create isolated environment",
+      "program": "uv",
+      "args": ["venv", "--python", "3.12", "{venv}"]
+    },
+    {
+      "label": "Install Brazier Fish MLX realtime worker",
+      "program": "uv",
+      "args": [
+        "pip",
+        "install",
+        "--python",
+        "{python}",
+        "{recipe}/fish_mlx_pkg"
+      ]
+    }
+  ]
+}

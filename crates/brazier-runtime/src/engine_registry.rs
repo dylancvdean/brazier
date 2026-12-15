@@ -77,6 +77,11 @@ const BUILTINS: &[BuiltinEngine] = &[
         namespaces: &["vllm-omni"],
         slot: RuntimeSlot::Voice,
     },
+    BuiltinEngine {
+        id: voice::ENGINE_FISH_MLX,
+        namespaces: &["fish-mlx"],
+        slot: RuntimeSlot::Voice,
+    },
 ];
 
 pub(crate) fn builtin_for_model(model_id: &str) -> Option<&'static str> {

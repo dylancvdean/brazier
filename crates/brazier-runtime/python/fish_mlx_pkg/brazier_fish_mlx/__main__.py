@@ -1,0 +1,505 @@
+"""Experimental Apple Silicon MLX realtime voice server for Fish Realtime1-Mini.
+
+Exposes the same OpenAI Realtime duplex WebSocket subset used by Brazier's
+vLLM-Omni transport (`/health` + `/v1/realtime?duplex=1`) so GPUI voice and
+native tool calling work unchanged on Apple Silicon.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import sys
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any
+
+INPUT_SAMPLE_RATE = 16_000
+OUTPUT_SAMPLE_RATE = 44_100
+AUDIO_PAD_TOKEN = 248076
+EOS_TOKEN = 248046
+AUDIO_CHUNK_SAMPLES = 4410  # 100 ms at 44.1 kHz
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_FUNCTION_RE = re.compile(
+    r"<function=([^>\s]+)>\s*(.*?)\s*</function>", re.DOTALL
+)
+_PARAM_RE = re.compile(
+    r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>", re.DOTALL
+)
+
+
+def _coerce_param_value(raw: str) -> Any:
+    value = raw.strip()
+    if not value:
+        return ""
+    if value in ("true", "false", "null") or value[0] in "{[\"-0123456789":
+        try:
+            return json.loads(value)
+        except Exception:
+            return value
+    return value
+
+
+def parse_thinker_output(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Strip `<think>` reasoning and extract Fish/Qwen XML `<tool_call>` blocks.
+
+    Returns `(spoken_text, tool_calls)` where each tool call has
+    `{"call_id", "name", "arguments"}`.
+    """
+    cleaned = _THINK_BLOCK_RE.sub("", raw_text)
+    if "<think>" in cleaned:
+        cleaned = cleaned.split("<think>", 1)[0]
+
+    tool_calls: list[dict[str, Any]] = []
+    for match in _TOOL_CALL_RE.finditer(cleaned):
+        body = match.group(1)
+        for fn_match in _FUNCTION_RE.finditer(body):
+            name = fn_match.group(1).strip()
+            if not name:
+                continue
+            params: dict[str, Any] = {}
+            for p_match in _PARAM_RE.finditer(fn_match.group(2)):
+                key = p_match.group(1).strip()
+                if key:
+                    params[key] = _coerce_param_value(p_match.group(2))
+            tool_calls.append(
+                {
+                    "call_id": f"call_{uuid.uuid4().hex[:12]}",
+                    "name": name,
+                    "arguments": json.dumps(params),
+                }
+            )
+
+    spoken = _TOOL_CALL_RE.sub("", cleaned)
+    spoken = spoken.replace("<|im_end|>", "").replace("<|endoftext|>", "").strip()
+    return spoken, tool_calls
+
+
+def pcm16_rms(pcm_bytes: bytes) -> float:
+    """Compute normalized RMS amplitude in [0.0, 1.0] for mono PCM16LE bytes."""
+    count = len(pcm_bytes) // 2
+    if count == 0:
+        return 0.0
+    samples = struct.unpack(f"<{count}h", pcm_bytes[: count * 2])
+    total = sum((s / 32768.0) ** 2 for s in samples)
+    return math.sqrt(total / count)
+
+
+def resample_float_to_pcm16(
+    samples: list[float], source_rate: int, target_rate: int = OUTPUT_SAMPLE_RATE
+) -> bytes:
+    """Linearly resample mono float audio in [-1, 1] to PCM16LE bytes."""
+    if not samples or source_rate <= 0:
+        return b""
+    if source_rate == target_rate or len(samples) == 1:
+        out = samples
+    else:
+        ratio = source_rate / float(target_rate)
+        out_len = max(1, int(round(len(samples) / ratio)))
+        last = len(samples) - 1
+        out = []
+        for i in range(out_len):
+            pos = i * ratio
+            idx = min(int(pos), last)
+            nxt = min(idx + 1, last)
+            frac = pos - idx
+            out.append(samples[idx] * (1.0 - frac) + samples[nxt] * frac)
+    clipped = [max(-32768, min(32767, int(round(v * 32767.0)))) for v in out]
+    return struct.pack(f"<{len(clipped)}h", *clipped)
+
+
+@dataclass
+class EnergyTurnDetector:
+    """Lightweight energy-based end-of-turn detector for 16 kHz mono PCM16."""
+
+    rms_threshold: float = 0.015
+    silence_ms: int = 700
+    min_speech_ms: int = 200
+    max_utterance_ms: int = 30_000
+
+    def __post_init__(self) -> None:
+        self._buf = bytearray()
+        self._in_speech = False
+        self._speech_ms = 0.0
+        self._silence_ms = 0.0
+
+    def clear(self) -> None:
+        self._buf.clear()
+        self._in_speech = False
+        self._speech_ms = 0.0
+        self._silence_ms = 0.0
+
+    def push(self, pcm_bytes: bytes) -> bytes | None:
+        """Append 16 kHz PCM16LE audio and return a completed utterance if ready."""
+        if not pcm_bytes:
+            return None
+        chunk_ms = (len(pcm_bytes) / 2.0) * 1000.0 / INPUT_SAMPLE_RATE
+        level = pcm16_rms(pcm_bytes)
+        if level >= self.rms_threshold:
+            self._in_speech = True
+            self._silence_ms = 0.0
+            self._speech_ms += chunk_ms
+            self._buf.extend(pcm_bytes)
+        elif self._in_speech:
+            self._silence_ms += chunk_ms
+            self._buf.extend(pcm_bytes)
+        else:
+            # Keep a short pre-roll (up to 240 ms) so word onsets aren't clipped.
+            self._buf.extend(pcm_bytes)
+            max_preroll = int(INPUT_SAMPLE_RATE * 2 * 0.24)
+            if len(self._buf) > max_preroll:
+                del self._buf[: len(self._buf) - max_preroll]
+            return None
+
+        total_ms = (len(self._buf) / 2.0) * 1000.0 / INPUT_SAMPLE_RATE
+        if total_ms >= self.max_utterance_ms or (
+            self._silence_ms >= self.silence_ms
+        ):
+            return self.commit()
+        return None
+
+    def commit(self) -> bytes | None:
+        if not self._buf or self._speech_ms < self.min_speech_ms:
+            self.clear()
+            return None
+        utterance = bytes(self._buf)
+        self.clear()
+        return utterance
+
+
+class FishMlxEngine:
+    """Loads `pratikgx/realtime1-mini-thinker-mlx-4bit` and optional S2-Pro MLX."""
+
+    def __init__(
+        self,
+        model_dir: str,
+        talker_dir: str | None = None,
+        enable_thinking: bool = False,
+        max_tokens: int = 512,
+    ) -> None:
+        self.model_dir = os.path.abspath(model_dir)
+        self.talker_dir = os.path.abspath(talker_dir) if talker_dir else None
+        self.enable_thinking = enable_thinking
+        self.max_tokens = max_tokens
+        self._load()
+
+    def _load(self) -> None:
+        import mlx.core as mx
+        import mlx_lm
+        from transformers import AutoTokenizer
+
+        if self.model_dir not in sys.path:
+            sys.path.insert(0, self.model_dir)
+
+        shim_src = os.path.join(self.model_dir, "fish_omni_shim.py")
+        shim_dst = os.path.join(
+            os.path.dirname(mlx_lm.__file__), "models", "fish_omni.py"
+        )
+        if os.path.isfile(shim_src) and not os.path.exists(shim_dst):
+            shutil.copy(shim_src, shim_dst)
+
+        from audio_encoder import load_encoder, out_len
+        from fish_mel import log_mel
+        from mlx_lm import load as load_lm
+        from mlx_lm.models.cache import make_prompt_cache
+
+        self._mx = mx
+        self._log_mel = log_mel
+        self._out_len = out_len
+        self._make_prompt_cache = make_prompt_cache
+        self._tokenizer = AutoTokenizer.from_pretrained(self.model_dir)
+        self._model, _ = load_lm(self.model_dir)
+        self._encoder = load_encoder(
+            os.path.join(self.model_dir, "audio_encoder.safetensors")
+        )
+        self._lm = self._model.language_model.model
+
+        self._talker = None
+        if self.talker_dir and os.path.isdir(self.talker_dir):
+            try:
+                from mlx_audio.tts.utils import load_model as load_tts
+
+                self._talker = load_tts(self.talker_dir)
+            except Exception as exc:
+                print(
+                    f"[fish-mlx] warning: failed to load S2-Pro MLX talker at "
+                    f"{self.talker_dir}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    def generate(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        audio_pcm16: bytes | None = None,
+    ) -> str:
+        import numpy as np
+
+        mx = self._mx
+        convo = list(messages)
+        feats = None
+        n_audio = 0
+
+        if audio_pcm16:
+            pcm = (
+                np.frombuffer(audio_pcm16, dtype=np.int16).astype(np.float32)
+                / 32768.0
+            )
+            if len(pcm) >= 400:
+                n_audio = int(self._out_len((len(pcm) - 400) // 160 + 1))
+                audio_tag = (
+                    "<|audio_start|>"
+                    + "<|audio_pad|>" * n_audio
+                    + "<|audio_end|>"
+                )
+                convo.append({"role": "user", "content": audio_tag})
+                feats = self._encoder(mx.array(self._log_mel(pcm)))
+                mx.eval(feats)
+
+        template_kwargs: dict[str, Any] = {
+            "add_generation_prompt": True,
+            "tokenize": False,
+        }
+        if not self.enable_thinking:
+            template_kwargs["enable_thinking"] = False
+        if tools:
+            template_kwargs["tools"] = tools
+
+        prompt = self._tokenizer.apply_chat_template(convo, **template_kwargs)
+        ids = self._tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        ids_np = np.array(ids)
+        ids_mx = mx.array(ids)[None]
+        cache = self._make_prompt_cache(self._model)
+
+        if feats is not None and n_audio > 0:
+            emb = self._lm.embed_tokens(ids_mx)
+            mask = ids_np == AUDIO_PAD_TOKEN
+            if mask.any():
+                sel = np.clip(np.cumsum(mask) - 1, 0, n_audio - 1)
+                emb = mx.where(
+                    mx.array(mask)[None, :, None],
+                    feats[mx.array(sel)][None],
+                    emb,
+                )
+            logits = self._model(ids_mx, cache=cache, input_embeddings=emb)
+        else:
+            logits = self._model(ids_mx, cache=cache)
+
+        y = mx.argmax(logits[:, -1, :], axis=-1)
+        mx.eval(y)
+        out = [int(y.item())]
+        while len(out) < self.max_tokens and out[-1] != EOS_TOKEN:
+            y = mx.argmax(self._model(y[:, None], cache=cache)[:, -1, :], axis=-1)
+            mx.eval(y)
+            out.append(int(y.item()))
+
+        return self._tokenizer.decode(
+            [tok for tok in out if tok != EOS_TOKEN],
+            skip_special_tokens=False,
+        )
+
+    def synthesize(self, text: str) -> bytes:
+        if self._talker is None or not text.strip():
+            return b""
+        chunks: list[float] = []
+        sample_rate = getattr(self._talker, "sample_rate", OUTPUT_SAMPLE_RATE)
+        for result in self._talker.generate(text=text):
+            audio = getattr(result, "audio", result)
+            sr = getattr(result, "sample_rate", None)
+            if sr:
+                sample_rate = int(sr)
+            arr = audio.tolist() if hasattr(audio, "tolist") else list(audio)
+            if arr and isinstance(arr[0], list):
+                arr = arr[0]
+            chunks.extend(float(v) for v in arr)
+        return resample_float_to_pcm16(chunks, int(sample_rate), OUTPUT_SAMPLE_RATE)
+
+
+async def _serve(
+    engine: FishMlxEngine, host: str, port: int
+) -> None:
+    from aiohttp import WSMsgType, web
+
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    async def health(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "status": "ok",
+                "engine": "fish-mlx",
+                "talker_loaded": engine._talker is not None,
+            }
+        )
+
+    async def realtime_ws(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(max_msg_size=16 * 1024 * 1024)
+        await ws.prepare(request)
+
+        instructions = "You are a helpful voice assistant."
+        tools: list[dict[str, Any]] = []
+        history: list[dict[str, Any]] = []
+        vad = EnergyTurnDetector()
+        cancel_generation = False
+        loop = asyncio.get_running_loop()
+
+        async def send_event(payload: dict[str, Any]) -> None:
+            if not ws.closed:
+                await ws.send_str(json.dumps(payload))
+
+        async def run_turn(audio_pcm16: bytes | None) -> None:
+            nonlocal cancel_generation
+            cancel_generation = False
+            messages = [{"role": "system", "content": instructions}, *history]
+            raw = await loop.run_in_executor(
+                executor, engine.generate, messages, tools, audio_pcm16
+            )
+            if cancel_generation:
+                return
+            spoken, tool_calls = parse_thinker_output(raw)
+            if audio_pcm16:
+                history.append({"role": "user", "content": "[spoken audio turn]"})
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": spoken,
+            }
+            if tool_calls:
+                assistant_msg["tool_calls"] = [
+                    {
+                        "function": {
+                            "name": tc["name"],
+                            "arguments": json.loads(tc["arguments"]),
+                        }
+                    }
+                    for tc in tool_calls
+                ]
+            history.append(assistant_msg)
+            if len(history) > 24:
+                del history[: len(history) - 24]
+
+            if spoken:
+                await send_event(
+                    {"type": "response.audio_transcript.delta", "delta": spoken}
+                )
+                pcm_out = await loop.run_in_executor(
+                    executor, engine.synthesize, spoken
+                )
+                if pcm_out and not cancel_generation:
+                    step = AUDIO_CHUNK_SAMPLES * 2
+                    for offset in range(0, len(pcm_out), step):
+                        if cancel_generation:
+                            break
+                        chunk = pcm_out[offset : offset + step]
+                        await send_event(
+                            {
+                                "type": "response.audio.delta",
+                                "delta": base64.b64encode(chunk).decode("ascii"),
+                            }
+                        )
+
+            for tc in tool_calls:
+                await send_event(
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "call_id": tc["call_id"],
+                        "name": tc["name"],
+                        "arguments": tc["arguments"],
+                    }
+                )
+
+            await send_event({"type": "response.done"})
+
+        await send_event({"type": "session.created", "session": {"engine": "fish-mlx"}})
+
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            try:
+                event = json.loads(msg.data)
+            except Exception:
+                continue
+            kind = event.get("type")
+            if kind == "session.update":
+                sess = event.get("session") or {}
+                if isinstance(sess.get("instructions"), str) and sess["instructions"].strip():
+                    instructions = sess["instructions"].strip()
+                if isinstance(sess.get("tools"), list):
+                    tools = sess["tools"]
+                await send_event({"type": "session.updated"})
+            elif kind == "input_audio_buffer.append":
+                b64 = event.get("audio")
+                if isinstance(b64, str) and b64:
+                    try:
+                        pcm = base64.b64decode(b64)
+                    except Exception:
+                        continue
+                    utterance = vad.push(pcm)
+                    if utterance is not None:
+                        await run_turn(utterance)
+            elif kind == "input_audio_buffer.commit":
+                utterance = vad.commit()
+                if utterance is not None:
+                    await run_turn(utterance)
+            elif kind == "input_audio_buffer.clear":
+                vad.clear()
+            elif kind == "response.cancel":
+                cancel_generation = True
+            elif kind == "conversation.item.create":
+                item = event.get("item") or {}
+                if item.get("type") == "function_call_output":
+                    output = item.get("output", "")
+                    history.append({"role": "tool", "content": str(output)})
+            elif kind == "response.create":
+                await run_turn(None)
+
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/health", health)
+    app.router.add_get("/v1/realtime", realtime_ws)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host, port)
+    await site.start()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+        executor.shutdown(wait=False)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Brazier experimental Fish Realtime1-Mini MLX voice server"
+    )
+    parser.add_argument("--model", required=True, help="Path to MLX Thinker snapshot")
+    parser.add_argument(
+        "--talker", default=None, help="Optional path to MLX S2-Pro snapshot"
+    )
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8091)
+    parser.add_argument("--think", action="store_true")
+    parser.add_argument("--max-tokens", type=int, default=512)
+    args = parser.parse_args(argv)
+
+    engine = FishMlxEngine(
+        model_dir=args.model,
+        talker_dir=args.talker,
+        enable_thinking=args.think,
+        max_tokens=args.max_tokens,
+    )
+    asyncio.run(_serve(engine, args.host, args.port))
+
+
+if __name__ == "__main__":
+    main()

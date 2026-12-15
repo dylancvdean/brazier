@@ -2008,13 +2008,18 @@ pub fn delete_model(
         prune_empty_parents(path.parent(), &crate::whisper::whisper_root(data_dir));
         return Ok(path);
     }
-    if model_id.starts_with("personaplex:") || model_id.starts_with("vllm-omni:") {
+    if model_id.starts_with("personaplex:")
+        || model_id.starts_with("vllm-omni:")
+        || model_id.starts_with("fish-mlx:")
+    {
         let path = crate::voice::path_for_model_id(data_dir, model_id)?;
         anyhow::ensure!(path.is_dir(), "model directory not found for {model_id}");
         std::fs::remove_dir_all(&path)
             .map_err(|error| anyhow::anyhow!("delete {}: {error}", path.display()))?;
         let root = if model_id.starts_with("vllm-omni:") {
             crate::voice::vllm_omni_models_root(data_dir)
+        } else if model_id.starts_with("fish-mlx:") {
+            crate::voice::fish_mlx_models_root(data_dir)
         } else {
             crate::voice::models_root(data_dir)
         };
