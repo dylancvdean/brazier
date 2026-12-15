@@ -9,6 +9,7 @@ use serde_json::json;
 
 #[derive(Clone)]
 pub struct ToolTrace {
+    pub call_id: String,
     pub name: String,
     pub args: String,
     pub result: String,
@@ -60,6 +61,7 @@ impl TurnTrace {
     }
 }
 
+#[cfg(test)]
 pub fn structured_display(path: Vec<Value>) -> Vec<(Value, TurnTrace)> {
     let mut rows: Vec<(Value, TurnTrace)> = Vec::new();
     for message in path {
@@ -79,6 +81,7 @@ pub fn structured_display(path: Vec<Value>) -> Vec<(Value, TurnTrace)> {
         if let Some(calls) = message["tool_calls"].as_array() {
             for call in calls {
                 tools.push(ToolTrace {
+                    call_id: text(&call["id"]),
                     name: text(&call["function"]["name"]),
                     args: text(&call["function"]["arguments"]),
                     result: String::new(),
@@ -88,6 +91,124 @@ pub fn structured_display(path: Vec<Value>) -> Vec<(Value, TurnTrace)> {
         }
         rows.push((message, TurnTrace { reasoning, tools }));
     }
+    rows
+}
+
+pub struct DisplayRow {
+    pub message: Value,
+    pub trace: TurnTrace,
+    pub answer: String,
+    pub branch_id: String,
+    pub has_array_content: bool,
+}
+
+/// Group a branch into display turns: each user row stays on its own, while a
+/// multi-step assistant reply (assistant tool call -> tool result -> final
+/// assistant answer) collapses into one assistant row with a combined trace.
+pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
+    use crate::session::{is_computer_screenshot, message_text};
+
+    let mut rows: Vec<DisplayRow> = Vec::new();
+    let mut assistant: Option<DisplayRow> = None;
+
+    let flush = |assistant: &mut Option<DisplayRow>, rows: &mut Vec<DisplayRow>| {
+        if let Some(row) = assistant.take() {
+            if !row.answer.trim().is_empty() || !row.trace.is_empty() || row.has_array_content {
+                rows.push(row);
+            }
+        }
+    };
+
+    for message in path {
+        if is_computer_screenshot(&message) {
+            continue;
+        }
+        match message["role"].as_str().unwrap_or_default() {
+            "user" => {
+                flush(&mut assistant, &mut rows);
+                let answer = message_text(&message["content"]);
+                let branch_id = text(&message["id"]);
+                let has_array_content = message["content"].is_array();
+                rows.push(DisplayRow {
+                    message,
+                    trace: TurnTrace {
+                        reasoning: String::new(),
+                        tools: Vec::new(),
+                    },
+                    answer,
+                    branch_id,
+                    has_array_content,
+                });
+            }
+            "assistant" => {
+                let content = message_text(&message["content"]);
+                let reasoning = text(&message["metadata"]["reasoning_content"]);
+                let calls = message["tool_calls"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let tools = calls
+                    .iter()
+                    .map(|call| ToolTrace {
+                        call_id: text(&call["id"]),
+                        name: text(&call["function"]["name"]),
+                        args: text(&call["function"]["arguments"]),
+                        result: String::new(),
+                        is_error: call["function"]["is_error"] == true || call["is_error"] == true,
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(row) = assistant.as_mut() {
+                    if !reasoning.is_empty() {
+                        if !row.trace.reasoning.is_empty() {
+                            row.trace.reasoning.push('\n');
+                        }
+                        row.trace.reasoning.push_str(&reasoning);
+                    }
+                    row.trace.tools.extend(tools);
+                    if !content.trim().is_empty() {
+                        if !row.answer.is_empty() {
+                            row.answer.push_str("\n\n");
+                        }
+                        row.answer.push_str(&content);
+                    }
+                    row.has_array_content |= message["content"].is_array();
+                    if text(&row.message["model"]).is_empty() && !text(&message["model"]).is_empty()
+                    {
+                        row.message["model"] = message["model"].clone();
+                    }
+                } else {
+                    let branch_id = text(&message["id"]);
+                    let has_array_content = message["content"].is_array();
+                    assistant = Some(DisplayRow {
+                        message,
+                        trace: TurnTrace { reasoning, tools },
+                        answer: content,
+                        branch_id,
+                        has_array_content,
+                    });
+                }
+            }
+            "tool" => {
+                let call_id = message["tool_call_id"].as_str();
+                let result = message_text(&message["content"]);
+                let is_error = message["is_error"] == true || message["isError"] == true;
+                if let Some(row) = assistant.as_mut() {
+                    let position = call_id
+                        .and_then(|id| row.trace.tools.iter().rposition(|tool| tool.call_id == id))
+                        .or_else(|| {
+                            (!row.trace.tools.is_empty()).then_some(row.trace.tools.len() - 1)
+                        });
+                    if let Some(position) = position {
+                        let tool = &mut row.trace.tools[position];
+                        tool.result = result;
+                        tool.is_error |= is_error;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut assistant, &mut rows);
     rows
 }
 
@@ -793,6 +914,37 @@ mod tests {
         assert_eq!(rows[0].1.tools[0].name, "search");
         assert_eq!(rows[0].1.tools[0].result, "found 3 hits");
         assert_eq!(rows[0].1.summary(), "Reasoning · 1 tool");
+    }
+
+    #[::core::prelude::v1::test]
+    fn display_rows_collapse_multi_step_assistant_turns() {
+        let path = vec![
+            json!({"id":"u","role":"user","content":"solve this"}),
+            json!({
+                "id":"a1",
+                "role":"assistant",
+                "parent_id":"u",
+                "model":"gguf:test",
+                "metadata": {"reasoning_content": "thinking"},
+                "tool_calls": [{"id":"c1", "function": {"name": "search", "arguments": "{}"}}]
+            }),
+            json!({"id":"t1", "role": "tool", "tool_call_id": "c1", "content": "found"}),
+            json!({
+                "id":"a2",
+                "role":"assistant",
+                "parent_id":"t1",
+                "content": "Final answer"
+            }),
+        ];
+        let rows = super::display_rows(path);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].branch_id, "u");
+        assert_eq!(rows[1].branch_id, "a1");
+        assert_eq!(rows[1].answer, "Final answer");
+        assert_eq!(rows[1].trace.reasoning, "thinking");
+        assert_eq!(rows[1].trace.tools.len(), 1);
+        assert_eq!(rows[1].trace.tools[0].result, "found");
+        assert_eq!(rows[1].message["parent_id"], "u");
     }
 
     #[::core::prelude::v1::test]

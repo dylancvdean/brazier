@@ -153,6 +153,8 @@ fn parse_list(key: &str, raw: &str) -> Result<Vec<String>> {
 #[derive(Default)]
 pub struct Editor {
     fields: Vec<Field>,
+    areas: std::collections::HashMap<&'static str, Entity<TextareaState>>,
+    order: Vec<(&'static str, bool)>,
     pub(crate) original: Value,
     explicit_empty: std::collections::HashSet<&'static str>,
     pub(crate) loras: Vec<Value>,
@@ -169,9 +171,33 @@ impl Editor {
             json!({"kind":kind})
         };
         let mut fields = vec![];
+        let mut areas = std::collections::HashMap::new();
+        let mut order = vec![];
         for (keys, ty) in [(numbers, Number), (flags, Flag), (strings, Text)] {
             for key in keys.split_whitespace() {
                 let value = &original[key];
+                let multiline = matches!(
+                    key,
+                    "system_prompt"
+                        | "negative_prompt"
+                        | "initial_prompt"
+                        | "persona_text"
+                        | "chat_template"
+                );
+                if multiline {
+                    let area = cx.new(|cx| {
+                        TextareaState::new(window, cx)
+                            .rows(if key == "chat_template" { 10 } else { 3 })
+                            .placeholder("Inherit")
+                    });
+                    if !value.is_null() {
+                        let display = field_display(key, value);
+                        area.update(cx, |v, cx| v.set_value(display, window, cx));
+                    }
+                    areas.insert(key, area);
+                    order.push((key, true));
+                    continue;
+                }
                 let input = cx.new(|cx| {
                     InputState::new(window, cx).placeholder(match ty {
                         Flag => "Default",
@@ -183,6 +209,7 @@ impl Editor {
                     input.update(cx, |v, cx| v.set_value(display, window, cx));
                 }
                 fields.push((key, ty, input));
+                order.push((key, false));
             }
         }
         let loras = original["loras"].as_array().cloned().unwrap_or_default();
@@ -190,8 +217,11 @@ impl Editor {
             .as_array()
             .cloned()
             .unwrap_or_default();
+        order.sort_by_key(|(key, _)| profile_group_rank(key));
         Self {
             fields,
+            areas,
+            order,
             original,
             explicit_empty: Default::default(),
             loras,
@@ -210,12 +240,9 @@ impl Editor {
         self.bundled_chat_template = template.map(str::to_owned);
         if self.original["chat_template"].is_null()
             && let Some(template) = template
-            && let Some((_, _, input)) = self
-                .fields
-                .iter()
-                .find(|(key, _, _)| *key == "chat_template")
+            && let Some(area) = self.areas.get("chat_template")
         {
-            input.update(cx, |state, cx| state.set_value(template, window, cx));
+            area.update(cx, |state, cx| state.set_value(template, window, cx));
         }
     }
 
@@ -233,6 +260,9 @@ impl Editor {
             .sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
     }
     pub(crate) fn field_value(&self, key: &str, cx: &App) -> Option<String> {
+        if let Some(area) = self.areas.get(key) {
+            return Some(area.read(cx).value().to_string());
+        }
         self.fields
             .iter()
             .find(|(field, _, _)| *field == key)
@@ -252,7 +282,10 @@ impl Editor {
         } else {
             self.explicit_empty.remove(key);
         }
-        if let Some((_, _, input)) = self.fields.iter().find(|(field, _, _)| *field == key) {
+        if let Some(area) = self.areas.get(key) {
+            let value = value.to_owned();
+            area.update(cx, |state, cx| state.set_value(value, window, cx));
+        } else if let Some((_, _, input)) = self.fields.iter().find(|(field, _, _)| *field == key) {
             let value = value.to_owned();
             input.update(cx, |state, cx| state.set_value(value, window, cx));
         }
@@ -269,36 +302,48 @@ impl Editor {
         if !self.control_nets.is_empty() {
             value["control_nets"] = json!(self.control_nets);
         }
-        for (key, ty, input) in &self.fields {
-            let raw = input.read(cx).value().to_string();
+        let entry = |key: &'static str| -> Option<(&'static str, Kind, String)> {
+            if let Some(area) = self.areas.get(key) {
+                Some((key, Text, area.read(cx).value().to_string()))
+            } else {
+                self.fields
+                    .iter()
+                    .find(|(field, _, _)| *field == key)
+                    .map(|(field, ty, input)| (*field, *ty, input.read(cx).value().to_string()))
+            }
+        };
+        for (key, _) in &self.order {
+            let Some((key, ty, raw)) = entry(key) else {
+                continue;
+            };
             if raw.is_empty() && self.explicit_empty.contains(key) {
-                value[*key] = json!("");
+                value[key] = json!("");
                 continue;
             }
-            if matches!(*key, "stop" | "extra_args") {
-                let parsed = parse_list(key, &raw).with_context(|| *key)?;
+            if matches!(key, "stop" | "extra_args") {
+                let parsed = parse_list(key, &raw).with_context(|| key)?;
                 if parsed.is_empty() {
                     if let Some(object) = value.as_object_mut() {
-                        object.remove(*key);
+                        object.remove(key);
                     }
                 } else {
-                    value[*key] = json!(parsed);
+                    value[key] = json!(parsed);
                 }
                 continue;
             }
-            if *key == "chat_template"
-                && self.original[*key].is_null()
+            if key == "chat_template"
+                && self.original[key].is_null()
                 && (raw.trim().is_empty()
                     || self.bundled_chat_template.as_deref() == Some(raw.as_str()))
             {
                 continue;
             }
-            let parsed = convert(&raw, *ty).with_context(|| key.to_string())?;
-            if parsed != self.original[*key] {
-                value[*key] = parsed;
+            let parsed = convert(&raw, ty).with_context(|| key.to_string())?;
+            if parsed != self.original[key] {
+                value[key] = parsed;
             } else if let Some(object) = value.as_object_mut() {
-                if self.original.get(*key).is_none() {
-                    object.remove(*key);
+                if self.original.get(key).is_none() {
+                    object.remove(key);
                 }
             }
         }
@@ -966,6 +1011,82 @@ fn placement_gb(bytes: &Value) -> String {
         .unwrap_or_else(|| "—".to_owned())
 }
 
+fn profile_group(key: &str) -> &'static str {
+    match key {
+        "temperature" | "top_k" | "top_p" | "min_p" | "typical_p" | "seed" | "sampling_method"
+        | "schedule" | "rng" | "cfg_scale" | "guidance" | "img_cfg_scale" | "steps" | "width"
+        | "height" | "batch_count" | "strength" | "clip_skip" | "eta" | "slg_scale"
+        | "skip_layer_start" | "skip_layer_end" | "flow_shift" | "video_frames" | "fps" => {
+            "Sampling and generation"
+        }
+        "repeat_penalty" | "repeat_last_n" | "presence_penalty" | "frequency_penalty" => {
+            "Repetition"
+        }
+        "enable_reasoning"
+        | "reasoning_budget_tokens"
+        | "dry_multiplier"
+        | "dry_base"
+        | "dry_allowed_length"
+        | "mirostat"
+        | "mirostat_tau"
+        | "mirostat_eta"
+        | "lookahead" => "Reasoning",
+        "capability_vision"
+        | "capability_reasoning"
+        | "capability_tools"
+        | "capability_computer_use" => "Capabilities",
+        "max_subagents" | "subagent_model" | "parallel_subagents" => "Agent",
+        "system_prompt" | "chat_template" | "negative_prompt" | "initial_prompt"
+        | "persona_text" | "voice_id" | "voice_prompt_path" => "Prompts and conditioning",
+        "context_size" | "max_tokens" | "batch_size" | "ubatch_size" | "gpu_layers"
+        | "gpu_memory_gib" | "ram_memory_gib" | "max_vram" | "threads" | "main_gpu"
+        | "tensor_split" | "split_mode" | "kv_cache_type_k" | "kv_cache_type_v"
+        | "rope_freq_base" | "rope_freq_scale" | "yarn_orig_ctx" | "rope_scaling"
+        | "ssd_streaming" | "stream_layers" | "offload_to_cpu" | "vae_on_cpu" | "clip_on_cpu"
+        | "auto_fit" | "n_cpu_moe" | "mlock" | "no_mmap" | "skip_layers" | "params_backend"
+        | "vae_tiling" | "diffusion_fa" => "Memory and placement",
+        "flash_attention"
+        | "jinja"
+        | "cache_reuse"
+        | "defrag_threshold"
+        | "mtp"
+        | "mtp_draft_tokens"
+        | "speculative_draft_model"
+        | "speculative_draft_type" => "Loading and speculative decoding",
+        "beam_size"
+        | "best_of"
+        | "max_context"
+        | "max_len"
+        | "word_threshold"
+        | "entropy_threshold"
+        | "logprob_threshold"
+        | "no_speech_threshold"
+        | "translate"
+        | "split_on_word"
+        | "no_fallback"
+        | "suppress_nst"
+        | "language" => "Transcription",
+        "extra_args" | "stop" => "Engine options",
+        _ => "Other",
+    }
+}
+
+fn profile_group_rank(key: &str) -> usize {
+    match profile_group(key) {
+        "Sampling and generation" => 0,
+        "Repetition" => 1,
+        "Reasoning" => 2,
+        "Capabilities" => 3,
+        "Agent" => 4,
+        "Memory and placement" => 5,
+        "Loading and speculative decoding" => 6,
+        "Transcription" => 7,
+        "Prompts and conditioning" => 8,
+        "Engine options" => 9,
+        _ => 10,
+    }
+}
+
 fn profile_field_label(key: &str) -> String {
     match key {
         "gpu_memory_gib" => "GPU budget (GiB)".to_owned(),
@@ -1376,90 +1497,124 @@ impl Editor {
 
     pub(crate) fn rows(&self, label_width: f32, disabled: bool, cx: &Context<Desktop>) -> Vec<Div> {
         let mut rows = Vec::new();
-        for (fi, (key, ty, input)) in self.fields.iter().enumerate() {
+        let mut current_group = "";
+        for (fi, (key, is_area)) in self.order.iter().enumerate() {
             if matches!(*key, "speculative_draft_model" | "speculative_draft_type") {
                 continue;
             }
-            let label = profile_field_label(key);
-            let field_widget: Div = if *key == "subagent_model" {
-                let current = input.read(cx).value().trim().to_owned();
-                let mut btns = row().gap_2().flex_wrap();
-                for (oi, (opt_label, opt_val)) in
-                    std::iter::once(("This model".to_owned(), String::new()))
-                        .chain(self.model_options.iter().cloned())
-                        .enumerate()
-                {
-                    let target = input.clone();
-                    let value = opt_val.clone();
-                    btns = btns.child(
-                        control(
-                            ("model-option", fi * 128 + oi),
-                            opt_label,
-                            current == opt_val,
-                            cx,
-                        )
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            target.update(cx, |s, cx| s.set_value(value.clone(), window, cx));
-                            cx.notify();
-                        })),
-                    );
-                }
-                btns
-            } else if let Some(options) = select_options(key) {
-                let current = input.read(cx).value().trim().to_owned();
-                let mut btns = row().gap_2().flex_wrap();
-                btns = btns.child(
-                    control(("select-default", fi), "Default", current.is_empty(), cx)
-                        .disabled(disabled)
-                        .on_click(cx.listener({
-                            let target = input.clone();
-                            move |_, _, window, cx| {
-                                target.update(cx, |s, cx| s.set_value("", window, cx));
-                                cx.notify();
-                            }
-                        })),
+            let group = profile_group(key);
+            if group != current_group {
+                current_group = group;
+                rows.push(
+                    div()
+                        .mt_2()
+                        .pt_3()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(crate::ember::section_label(group, cx)),
                 );
-                for (oi, option) in options.iter().copied().enumerate() {
-                    let target = input.clone();
-                    btns = btns.child(
-                        control(("select", fi * 32 + oi), option, current == option, cx)
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                target.update(cx, |s, cx| s.set_value(option, window, cx));
-                                cx.notify();
-                            })),
-                    );
+            }
+            let label = profile_field_label(key);
+            let field_widget: Div = if *is_area {
+                if let Some(area) = self.areas.get(key) {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(crate::ember::text_area(area, cx).disabled(disabled))
+                } else {
+                    continue;
                 }
-                btns
-            } else if matches!(ty, Flag) {
-                let current = input.read(cx).value().trim().to_owned();
-                let mut btns = row().gap_2().flex_wrap();
-                for (oi, (opt_label, opt_val)) in
-                    [("Default", ""), ("On", "true"), ("Off", "false")]
-                        .into_iter()
-                        .enumerate()
-                {
-                    let target = input.clone();
-                    btns = btns.child(
-                        control(("flag", fi * 3 + oi), opt_label, current == opt_val, cx)
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                target.update(cx, |s, cx| s.set_value(opt_val, window, cx));
-                                cx.notify();
-                            })),
-                    );
-                }
-                btns
             } else {
-                div()
-                    .flex_1()
-                    .child(crate::ember::field(input, cx).disabled(disabled))
+                let Some((_, ty, input)) = self.fields.iter().find(|(field, _, _)| field == key)
+                else {
+                    continue;
+                };
+                if *key == "subagent_model" {
+                    let current = input.read(cx).value().trim().to_owned();
+                    let mut btns = row().gap_2().flex_wrap();
+                    for (oi, (opt_label, opt_val)) in
+                        std::iter::once(("This model".to_owned(), String::new()))
+                            .chain(self.model_options.iter().cloned())
+                            .enumerate()
+                    {
+                        let target = input.clone();
+                        let value = opt_val.clone();
+                        btns = btns.child(
+                            control(
+                                ("model-option", fi * 128 + oi),
+                                opt_label,
+                                current == opt_val,
+                                cx,
+                            )
+                            .disabled(disabled)
+                            .on_click(cx.listener(
+                                move |_, _, window, cx| {
+                                    target
+                                        .update(cx, |s, cx| s.set_value(value.clone(), window, cx));
+                                    cx.notify();
+                                },
+                            )),
+                        );
+                    }
+                    btns
+                } else if let Some(options) = select_options(key) {
+                    let current = input.read(cx).value().trim().to_owned();
+                    let mut btns = row().gap_2().flex_wrap();
+                    btns = btns.child(
+                        control(("select-default", fi), "Default", current.is_empty(), cx)
+                            .disabled(disabled)
+                            .on_click(cx.listener({
+                                let target = input.clone();
+                                move |_, _, window, cx| {
+                                    target.update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                    for (oi, option) in options.iter().copied().enumerate() {
+                        let target = input.clone();
+                        btns = btns.child(
+                            control(("select", fi * 32 + oi), option, current == option, cx)
+                                .disabled(disabled)
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    target.update(cx, |s, cx| s.set_value(option, window, cx));
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    btns
+                } else if matches!(ty, Flag) {
+                    let current = input.read(cx).value().trim().to_owned();
+                    let mut btns = row().gap_2().flex_wrap();
+                    for (oi, (opt_label, opt_val)) in
+                        [("Default", ""), ("On", "true"), ("Off", "false")]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        let target = input.clone();
+                        btns = btns.child(
+                            control(("flag", fi * 3 + oi), opt_label, current == opt_val, cx)
+                                .disabled(disabled)
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    target.update(cx, |s, cx| s.set_value(opt_val, window, cx));
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    btns
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(crate::ember::field(input, cx).disabled(disabled))
+                }
             };
             rows.push(
                 row()
                     .gap_2()
                     .flex_shrink_0()
+                    .items_start()
                     .child(div().w(px(label_width)).child(label))
                     .child(field_widget),
             );

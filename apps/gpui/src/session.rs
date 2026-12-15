@@ -184,6 +184,8 @@ pub enum Event {
     GenerationActivity(Value),
     AgentSent(String, Value),
     AgentSnapshot(String, Value),
+    AgentEvent(u64, String, String, Value),
+    ComputerFrame(u64, String, String),
     Polled(Option<String>),
     Removed(String),
     Delta(String),
@@ -319,6 +321,149 @@ impl QueueClient {
             })
             .abort_handle()
     }
+}
+
+pub fn follow_agent_stream(
+    api: std::sync::Arc<Daemon>,
+    host: u64,
+    session: String,
+    run: String,
+    events: UnboundedSender<Event>,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        let mut after = 0i64;
+        loop {
+            let path = match crate::workspace::segment(&session).and_then(|s| {
+                crate::workspace::segment(&run)
+                    .map(|r| format!("{}/{s}/runs/{r}/events", crate::workspace::AGENTS))
+            }) {
+                Ok(path) => path,
+                Err(_) => return,
+            };
+            let response = checked(
+                api.request(Method::GET, &path)
+                    .query(&[("after", after.to_string())])
+                    .header("accept", "text/event-stream"),
+            )
+            .await;
+            let Ok(mut response) = response else {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            };
+            let mut buffer = String::new();
+            let mut data = String::new();
+            let mut saw_terminal = false;
+            while let Some(chunk) = response.chunk().await.ok().flatten() {
+                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = buffer.find('\n') {
+                    let line = buffer[..pos].trim_end_matches('\r').to_owned();
+                    buffer.drain(..=pos);
+                    if line.is_empty() {
+                        if !data.is_empty() {
+                            if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                                let seq = value["sequence"].as_i64().unwrap_or(after);
+                                if seq > after {
+                                    after = seq;
+                                    let kind = text(&value["type"]);
+                                    saw_terminal = matches!(
+                                        kind.as_str(),
+                                        "run-completed"
+                                            | "run-failed"
+                                            | "run-cancelled"
+                                            | "run-interrupted"
+                                    );
+                                    let _ = events.unbounded_send(Event::AgentEvent(
+                                        host,
+                                        session.clone(),
+                                        run.clone(),
+                                        value,
+                                    ));
+                                    if saw_terminal {
+                                        return;
+                                    }
+                                }
+                            }
+                            data.clear();
+                        }
+                    } else if let Some(rest) = line.strip_prefix("data:") {
+                        data.push_str(rest.trim_start());
+                    }
+                }
+            }
+            if saw_terminal {
+                return;
+            }
+            let status_path = match (
+                crate::workspace::segment(&session),
+                crate::workspace::segment(&run),
+            ) {
+                (Ok(s), Ok(r)) => format!("{}/{s}/runs/{r}", crate::workspace::AGENTS),
+                _ => return,
+            };
+            match crate::workspace::get(&api, &status_path).await {
+                Ok(value) if active_run(&value) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                _ => return,
+            }
+        }
+    })
+    .abort_handle()
+}
+
+pub fn follow_computer_stream(
+    api: std::sync::Arc<Daemon>,
+    host: u64,
+    session: String,
+    events: UnboundedSender<Event>,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        let path = match crate::workspace::segment(&session) {
+            Ok(s) => format!("/api/v1/computer/sessions/{s}/stream"),
+            Err(_) => return,
+        };
+        let mut failures = 0;
+        loop {
+            let response = checked(
+                api.request(Method::GET, &path)
+                    .header("accept", "text/event-stream"),
+            )
+            .await;
+            let Ok(mut response) = response else {
+                failures += 1;
+                if failures > 2 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            };
+            failures = 0;
+            let mut buffer = String::new();
+            while let Some(chunk) = response.chunk().await.ok().flatten() {
+                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = buffer.find('\n') {
+                    let line = buffer[..pos].trim_end_matches('\r').to_owned();
+                    buffer.drain(..=pos);
+                    if let Some(data) = line.strip_prefix("data:") {
+                        let data = data.trim();
+                        if !data.is_empty()
+                            && events
+                                .unbounded_send(Event::ComputerFrame(
+                                    host,
+                                    session.clone(),
+                                    data.to_owned(),
+                                ))
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    })
+    .abort_handle()
 }
 
 pub fn active_run(run: &Value) -> bool {
@@ -631,6 +776,7 @@ fn round_frame(
     let tool = &v["brazier"]["tool_call"];
     if let Some(name) = tool["name"].as_str() {
         events.unbounded_send(Event::ChatTool(crate::chat_extras::ToolTrace {
+            call_id: text(&tool["id"]),
             name: name.into(),
             args: text(&tool["arguments"]),
             result: text(&tool["output"]),

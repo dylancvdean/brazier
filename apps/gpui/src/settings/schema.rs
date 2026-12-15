@@ -189,15 +189,19 @@ pub fn fields(section: Section) -> &'static [Field] {
             ),
         ],
         Voice => &[
+            Heading("Default model and persona"),
             Flag("voice_enabled", "Enable realtime voice mode"),
             Model("default_voice_model", "Default voice model"),
-            Input(
-                "default_voice_persona",
-                "Default voice persona",
-                Text("You are a helpful assistant."),
+            Multiline("default_voice_persona", "Default voice persona"),
+            Hint(
+                "Leave the persona blank to use the app default. Voice mode uses the selected default model unless you choose another in Voice setup.",
             ),
+            Heading("Transcription"),
             Model("whisper_model", "Default whisper.cpp transcription model"),
             Model("streaming_asr_model", "Default streaming ASR model"),
+            Hint(
+                "Dictation and voice prompts try whisper.cpp first and fall back to Streaming ASR when a streaming model or worker is configured.",
+            ),
         ],
         Advanced => &[
             Heading("Experimental features"),

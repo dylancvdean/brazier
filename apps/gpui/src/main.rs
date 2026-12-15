@@ -39,7 +39,7 @@ use gpui_kit::{
     *,
 };
 use panels::{Fields, chat_model, task};
-use serde_json::Value;
+use serde_json::{Value, json};
 use session::{Event, Job, TranscriptTarget, branch, text};
 use shell::Picker;
 use tokio::sync::mpsc::UnboundedSender;
@@ -68,6 +68,14 @@ struct Desktop {
     welcome: onboarding::Welcome,
     zots: zots::ZotsState,
     agent_editor: domains::agents::Editor,
+    events_tx: futures::channel::mpsc::UnboundedSender<Event>,
+    agent_stream: Option<(u64, String, String, tokio::task::AbortHandle)>,
+    agent_stream_cursor: i64,
+    agent_live_text: String,
+    agent_live_reasoning: String,
+    agent_progress: Option<String>,
+    agent_outcome: Option<String>,
+    computer_stream: Option<(u64, String, tokio::task::AbortHandle)>,
     manage: manage_extras::ManageState,
     manage_page: Page,
     modes: Value,
@@ -188,6 +196,7 @@ impl Desktop {
         cx: &mut Context<Self>,
         runtime: tokio::runtime::Handle,
         jobs: UnboundedSender<Job>,
+        events_tx: futures::channel::mpsc::UnboundedSender<Event>,
         mut events: futures::channel::mpsc::UnboundedReceiver<Event>,
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversations"));
@@ -363,6 +372,14 @@ impl Desktop {
             welcome: onboarding::Welcome::new(window, cx),
             zots: zots::ZotsState::new(window, cx),
             agent_editor: Default::default(),
+            events_tx,
+            agent_stream: None,
+            agent_stream_cursor: 0,
+            agent_live_text: String::new(),
+            agent_live_reasoning: String::new(),
+            agent_progress: None,
+            agent_outcome: None,
+            computer_stream: None,
             manage: manage_extras::ManageState::new(window, cx),
             manage_page: Page::Models,
             modes: Value::Null,
@@ -550,6 +567,269 @@ impl Desktop {
         self.fields.clear_title(window, cx);
         self.page = Page::Chat;
     }
+    pub(crate) fn abort_agent_stream(&mut self) {
+        if let Some((_, _, _, abort)) = self.agent_stream.take() {
+            abort.abort();
+        }
+    }
+
+    pub(crate) fn follow_agent_run(&mut self, session: &str, run: &str, cx: &mut Context<Self>) {
+        if self
+            .agent_stream
+            .as_ref()
+            .is_some_and(|(_, s, r, _)| s == session && r == run)
+        {
+            return;
+        }
+        self.abort_agent_stream();
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let host = self.connection_generation;
+        self.agent_stream_cursor = 0;
+        self.agent_live_text.clear();
+        self.agent_live_reasoning.clear();
+        self.agent_progress = None;
+        self.agent_outcome = None;
+        let abort = session::follow_agent_stream(
+            client,
+            host,
+            session.to_owned(),
+            run.to_owned(),
+            self.events_tx.clone(),
+        );
+        self.agent_stream = Some((host, session.to_owned(), run.to_owned(), abort));
+        cx.notify();
+    }
+
+    fn apply_agent_event(
+        &mut self,
+        session: &str,
+        run: &str,
+        event: Value,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Agent(session.to_owned()) {
+            return;
+        }
+        let sequence = event["sequence"].as_i64().unwrap_or_default();
+        if sequence <= self.agent_stream_cursor && sequence != 0 {
+            return;
+        }
+        if sequence > self.agent_stream_cursor {
+            self.agent_stream_cursor = sequence;
+        }
+        let kind = text(&event["type"]);
+        match kind.as_str() {
+            "run-started" | "run-resumed" => {
+                self.agent_live_text.clear();
+                self.agent_live_reasoning.clear();
+                self.agent_progress = None;
+                self.agent_outcome = None;
+            }
+            "text-delta" => {
+                let delta = text(&event["delta"]);
+                if event["channel"] == "reasoning" {
+                    self.agent_live_reasoning.push_str(&delta);
+                } else {
+                    self.agent_live_text.push_str(&delta);
+                }
+                self.agent_progress = None;
+            }
+            "model-loading" => {
+                let message = text(&event["message"]);
+                if !message.is_empty() {
+                    self.agent_progress = Some(message);
+                }
+            }
+            "prefill-progress" => {
+                let processed = event["processed"].as_u64().unwrap_or_default();
+                let total = event["total"].as_u64().unwrap_or_default();
+                if total > 0 {
+                    self.agent_progress = Some(format!(
+                        "Reading context: {} / {}",
+                        format_count(processed),
+                        format_count(total)
+                    ));
+                }
+            }
+            "message-committed" => {
+                if event["message"]["role"] == "assistant" {
+                    self.agent_live_text.clear();
+                    self.agent_live_reasoning.clear();
+                }
+            }
+            "compacted" => {
+                self.agent_live_text.clear();
+                self.agent_live_reasoning.clear();
+                self.agent_progress = Some("Context compacted".into());
+            }
+            "approval-required" => {
+                let approval = event["approval"].clone();
+                if approval.is_object() {
+                    let approval_id = text(&approval["id"]);
+                    if let Some(approvals) = self.panel["approvals"].as_object_mut() {
+                        approvals.insert(approval_id.clone(), approval.clone());
+                    }
+                    if let Some(runs) = self.panel["runs"].as_array_mut() {
+                        if let Some(existing) = runs.iter_mut().find(|r| r["id"] == run) {
+                            existing["status"] = json!("awaiting-approval");
+                            existing["approvalId"] = json!(approval_id);
+                        } else {
+                            runs.push(json!({
+                                "id": run,
+                                "status": "awaiting-approval",
+                                "approvalId": approval_id
+                            }));
+                        }
+                    }
+                    self.agent_progress = None;
+                }
+            }
+            "approval-resolved" => {
+                let approval_id = text(&event["approvalId"]);
+                if let Some(approvals) = self.panel["approvals"].as_object_mut() {
+                    approvals.remove(&approval_id);
+                }
+                if let Some(runs) = self.panel["runs"].as_array_mut() {
+                    for entry in runs {
+                        if entry["id"] == run {
+                            entry["status"] = json!("running");
+                            entry["approvalId"] = Value::Null;
+                        }
+                    }
+                }
+            }
+            "tool-started" => {
+                let call_id = text(&event["toolCallId"]);
+                if !call_id.is_empty() && event["tool"] != "spawn_subagent" {
+                    if let Some(outputs) = self.panel["tool_executions"].as_array_mut() {
+                        let entry = outputs
+                            .iter_mut()
+                            .find(|output| output["tool_call_id"] == call_id);
+                        let value = json!({
+                            "id": format!("live-{call_id}"),
+                            "tool_call_id": call_id,
+                            "tool": event["tool"],
+                            "arguments": event["args"],
+                            "environment": event["environment"],
+                            "status": "running",
+                            "sandbox": event["sandbox"],
+                            "output_preview": ""
+                        });
+                        if let Some(entry) = entry {
+                            *entry = value;
+                        } else {
+                            outputs.push(value);
+                        }
+                    }
+                }
+            }
+            "tool-output" => {
+                let call_id = text(&event["toolCallId"]);
+                let chunk = text(&event["chunk"]);
+                if let Some(outputs) = self.panel["tool_executions"].as_array_mut()
+                    && let Some(output) = outputs
+                        .iter_mut()
+                        .find(|output| output["tool_call_id"] == call_id)
+                {
+                    let existing = text(&output["output_preview"]);
+                    output["output_preview"] = Value::String(format!("{existing}{chunk}"));
+                }
+            }
+            "tool-completed" => {
+                let call_id = text(&event["toolCallId"]);
+                if let Some(outputs) = self.panel["tool_executions"].as_array_mut()
+                    && let Some(output) = outputs
+                        .iter_mut()
+                        .find(|output| output["tool_call_id"] == call_id)
+                {
+                    output["status"] = json!("completed");
+                    output["output_preview"] = event["output"].clone();
+                    output["environment"] = event["environment"].clone();
+                    output["sandbox"] = event["sandbox"].clone();
+                    output["exit_code"] = event["exitCode"].clone();
+                    output["changed_paths"] = event["changedPaths"].clone();
+                    output["truncated"] = event["truncated"].clone();
+                    output["artifact_id"] = event["artifactId"].clone();
+                    output["duration_ms"] = event["durationMs"].clone();
+                    output["error"] = Value::Null;
+                }
+            }
+            "tool-failed" => {
+                let call_id = text(&event["toolCallId"]);
+                if let Some(outputs) = self.panel["tool_executions"].as_array_mut()
+                    && let Some(output) = outputs
+                        .iter_mut()
+                        .find(|output| output["tool_call_id"] == call_id)
+                {
+                    output["status"] = if event["denied"] == true {
+                        json!("denied")
+                    } else {
+                        json!("failed")
+                    };
+                    output["error"] = event["error"].clone();
+                    output["environment"] = event["environment"].clone();
+                    output["sandbox"] = event["sandbox"].clone();
+                    output["duration_ms"] = event["durationMs"].clone();
+                }
+            }
+            "run-completed" | "run-failed" | "run-cancelled" | "run-interrupted" => {
+                self.agent_live_text.clear();
+                self.agent_live_reasoning.clear();
+                self.agent_progress = None;
+                self.agent_outcome = Some(if kind == "run-completed" {
+                    "Run completed".to_owned()
+                } else if let Some(error) = event["error"].as_str().filter(|e| !e.is_empty()) {
+                    error.to_owned()
+                } else {
+                    match kind.as_str() {
+                        "run-failed" => "Run failed".to_owned(),
+                        "run-cancelled" => "Run cancelled".to_owned(),
+                        _ => "Run interrupted".to_owned(),
+                    }
+                });
+                if self
+                    .agent_stream
+                    .as_ref()
+                    .is_some_and(|(_, s, r, _)| s == session && r == run)
+                {
+                    self.abort_agent_stream();
+                }
+                if !self.busy {
+                    self.start(Job::Work(Command::Visit(Page::Agent(session.to_owned()))));
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn abort_computer_stream(&mut self) {
+        if let Some((_, _, abort)) = self.computer_stream.take() {
+            abort.abort();
+        }
+    }
+
+    pub(crate) fn follow_computer_preview(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self
+            .computer_stream
+            .as_ref()
+            .is_some_and(|(_, current, _)| current == id)
+        {
+            return;
+        }
+        self.abort_computer_stream();
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        let host = self.connection_generation;
+        let abort =
+            session::follow_computer_stream(client, host, id.to_owned(), self.events_tx.clone());
+        self.computer_stream = Some((host, id.to_owned(), abort));
+        cx.notify();
+    }
+
     fn streaming_here(&self) -> bool {
         self.page == Page::Chat && self.streaming_this_chat()
     }
@@ -981,9 +1261,47 @@ impl Desktop {
                 }
             }
             Event::AgentSnapshot(id, data) => {
-                if !self.busy && self.page == Page::Agent(id) {
-                    self.panel = data;
-                    self.auto_approve_agent_computer(cx);
+                if self.page == Page::Agent(id.clone()) {
+                    if !self.busy {
+                        self.panel = data;
+                        self.auto_approve_agent_computer(cx);
+                    }
+                    let live = self.panel["runs"]
+                        .as_array()
+                        .and_then(|runs| {
+                            runs.iter()
+                                .find(|run| session::active_run(run))
+                                .and_then(|run| run["id"].as_str())
+                        })
+                        .map(str::to_owned);
+                    if let Some(run) = live {
+                        self.follow_agent_run(&id, &run, cx);
+                    } else if self
+                        .agent_stream
+                        .as_ref()
+                        .is_some_and(|(_, s, _, _)| *s == id)
+                    {
+                        self.abort_agent_stream();
+                    }
+                }
+            }
+            Event::AgentEvent(host, session, run, event) => {
+                if host == self.connection_generation {
+                    self.apply_agent_event(&session, &run, event, cx);
+                }
+            }
+            Event::ComputerFrame(host, session, data) => {
+                if host != self.connection_generation {
+                    return;
+                }
+                if self.page != Page::Steps(session.clone()) {
+                    return;
+                }
+                use base64::Engine as _;
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+                    let image = Image::from_bytes(ImageFormat::Jpeg, bytes);
+                    self.preview = Some((session, std::sync::Arc::new(image)));
+                    cx.notify();
                 }
             }
             Event::GenerationActivity(data) => {
@@ -1093,6 +1411,12 @@ impl Desktop {
                 )
             }
             Event::AgentCreated(id) => {
+                self.abort_agent_stream();
+                self.abort_computer_stream();
+                self.agent_live_text.clear();
+                self.agent_live_reasoning.clear();
+                self.agent_progress = None;
+                self.agent_outcome = None;
                 self.fields.agent_settings.enabled_tools = None;
                 self.fields.agent_settings.worktree = None;
                 self.page = Page::Agent(id);
@@ -1100,29 +1424,41 @@ impl Desktop {
             }
             Event::ZotCreated(id) => self.zot_created(id, window, cx),
             Event::AgentSent(prompt, run) => {
-                if let Some(runs) = self.panel["runs"].as_array_mut() {
-                    if !runs.iter().any(|existing| existing["id"] == run["id"]) {
-                        runs.push(run);
-                    }
+                let session_id =
+                    run["sessionId"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| match &self.page {
+                            Page::Agent(id) => Some(id.clone()),
+                            _ => None,
+                        });
+                let run_id = run["id"].as_str().map(str::to_owned);
+                if let Some(runs) = self.panel["runs"].as_array_mut()
+                    && !runs.iter().any(|existing| existing["id"] == run["id"])
+                {
+                    runs.push(run);
                 }
-                if let Some(messages) = self.panel["data"].as_array_mut() {
-                    if !messages.iter().any(|message| {
+                if let Some(messages) = self.panel["data"].as_array_mut()
+                    && !messages.iter().any(|message| {
                         message["role"] == "user"
                             && session::message_text(&message["payload"]["content"]) == prompt
-                    }) {
-                        let id = format!("pending-{}", uuid::Uuid::new_v4());
-                        messages.push(serde_json::json!({
-                            "id": id,
-                            "role": "user",
-                            "payload": {"content": prompt}
-                        }));
-                    }
+                    })
+                {
+                    let id = format!("pending-{}", uuid::Uuid::new_v4());
+                    messages.push(serde_json::json!({
+                        "id": id,
+                        "role": "user",
+                        "payload": {"content": prompt}
+                    }));
                 }
                 self.fields.agent.update(cx, |s, cx| {
                     if s.value().trim() == prompt {
                         s.set_value("", window, cx)
                     }
                 });
+                if let (Some(session_id), Some(run_id)) = (session_id, run_id) {
+                    self.follow_agent_run(&session_id, &run_id, cx);
+                }
                 cx.notify();
             }
             Event::DesktopReview(data, image, decision) => {
@@ -1237,6 +1573,13 @@ impl Desktop {
                 self.settings = Default::default();
                 self.editor = Default::default();
                 self.agent_editor = Default::default();
+                self.abort_agent_stream();
+                self.abort_computer_stream();
+                self.agent_live_text.clear();
+                self.agent_live_reasoning.clear();
+                self.agent_progress = None;
+                self.agent_outcome = None;
+                self.agent_stream_cursor = 0;
                 self.zots = zots::ZotsState::new(window, cx);
                 self.inference = None;
                 self.build = configure::Build::new(window, cx);
@@ -1500,8 +1843,49 @@ impl Desktop {
                         self.remember();
                     }
                 }
-                if matches!(self.page, Page::Agent(_)) {
+                let agent_page = match &self.page {
+                    Page::Agent(id) => Some(id.clone()),
+                    _ => None,
+                };
+                let computer_page = match &self.page {
+                    Page::Steps(id) if self.panel["session"]["target"] == "browser" => {
+                        Some(id.clone())
+                    }
+                    Page::Control | Page::Steps(_) => None,
+                    _ => None,
+                };
+                if let Some(id) = computer_page {
+                    self.follow_computer_preview(&id, cx);
+                    self.computer.auto_armed = true;
+                    if !self.busy {
+                        self.advance_computer_auto(cx);
+                    }
+                } else {
+                    self.abort_computer_stream();
+                    self.computer.auto_session = None;
+                    self.computer.auto_armed = false;
+                }
+                if let Some(id) = agent_page {
                     self.auto_approve_agent_computer(cx);
+                    let live = self.panel["runs"]
+                        .as_array()
+                        .and_then(|runs| {
+                            runs.iter()
+                                .find(|run| session::active_run(run))
+                                .and_then(|run| run["id"].as_str())
+                        })
+                        .map(str::to_owned);
+                    if let Some(run) = live {
+                        self.follow_agent_run(&id, &run, cx);
+                    } else {
+                        self.abort_agent_stream();
+                    }
+                } else {
+                    self.abort_agent_stream();
+                    self.agent_live_text.clear();
+                    self.agent_live_reasoning.clear();
+                    self.agent_progress = None;
+                    self.agent_outcome = None;
                 }
                 if let Some(id) = auto_select_zot {
                     self.select_zot(id, window, cx);
@@ -1788,6 +2172,10 @@ impl Desktop {
                 {
                     self.hosts.error = Some(std::mem::take(&mut self.status));
                 }
+                if self.page == Page::Control {
+                    self.computer.auto_session = None;
+                }
+                self.advance_computer_auto(cx);
             }
             Event::Followup(id, run, result) => {
                 if self
@@ -1938,6 +2326,18 @@ impl Desktop {
         });
         cx.notify();
     }
+}
+
+fn format_count(value: u64) -> String {
+    let raw = value.to_string();
+    let mut out = String::new();
+    for (i, ch) in raw.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
 }
 
 fn row() -> Div {
@@ -2166,6 +2566,7 @@ fn main() {
     };
     let (jobs, rx) = tokio::sync::mpsc::unbounded_channel();
     let (tx, events) = futures::channel::mpsc::unbounded();
+    let desktop_events = tx.clone();
     let worker = runtime.spawn(session::run(rx, tx)).map(|_| ()).shared();
     let shutdown = worker.clone();
     let handle = runtime.handle().clone();
@@ -2214,7 +2615,7 @@ fn main() {
             #[cfg(target_os = "linux")]
             window.set_app_id("brazier");
             let view = cx.new(|cx| {
-                let mut view = Desktop::new(window, cx, handle, jobs, events);
+                let mut view = Desktop::new(window, cx, handle, jobs, desktop_events, events);
                 view.load_chat_computer();
                 view
             });

@@ -16,13 +16,13 @@ pub(crate) async fn in_workspace(
         .unwrap();
     let handle = runtime.handle().clone();
     let (jobs, mut requests) = tokio::sync::mpsc::unbounded_channel();
-    let (_tx, events) = futures::channel::mpsc::unbounded();
+    let (events_tx, events) = futures::channel::mpsc::unbounded();
     let (window, view) = cx
         .update(|cx| {
             gpui_kit::init(cx);
             gpui_kit::open_window(WindowOptions::default(), cx, move |w, cx| {
                 cx.new(|cx| {
-                    let mut view = Desktop::new(w, cx, handle, jobs, events);
+                    let mut view = Desktop::new(w, cx, handle, jobs, events_tx, events);
                     view.busy = false;
                     view.status.clear();
                     view.hosts.saved.push(Profile {
@@ -1488,6 +1488,130 @@ async fn zot_chat_starters_give_way_to_messages(cx: &mut TestAppContext) {
         w.render_frame(cx);
         assert!(w.try_find(("zot-starter", 0usize)).is_none());
         assert!(w.try_find("zot-send").is_some());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_stream_events_update_live_text_tools_and_approvals(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _requests, _w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({
+                "runs": [{"id": "run", "status": "running"}],
+                "approvals": {},
+                "tool_executions": [],
+                "data": []
+            });
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({"type":"text-delta","sequence":1,"channel":"reasoning","delta":"think"}),
+                cx,
+            );
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({"type":"text-delta","sequence":2,"channel":"text","delta":"Hello"}),
+                cx,
+            );
+            assert_eq!(v.agent_live_reasoning, "think");
+            assert_eq!(v.agent_live_text, "Hello");
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({"type":"tool-started","sequence":3,"toolCallId":"c1","tool":"read","args":{"path":"a"},"environment":"sandbox"}),
+                cx,
+            );
+            assert_eq!(v.panel["tool_executions"][0]["status"], "running");
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({"type":"tool-completed","sequence":4,"toolCallId":"c1","tool":"read","output":"contents","durationMs":12}),
+                cx,
+            );
+            assert_eq!(v.panel["tool_executions"][0]["status"], "completed");
+            assert_eq!(v.panel["tool_executions"][0]["output_preview"], "contents");
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({
+                    "type":"approval-required",
+                    "sequence":5,
+                    "toolCallId":"c2",
+                    "approval":{"id":"ap","summary":"Run command","execution_location":{"kind":"daemon"}}
+                }),
+                cx,
+            );
+            assert_eq!(v.panel["approvals"]["ap"]["summary"], "Run command");
+            assert_eq!(v.panel["runs"][0]["status"], "awaiting-approval");
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({"type":"approval-resolved","sequence":6,"approvalId":"ap"}),
+                cx,
+            );
+            assert!(v.panel["approvals"].get("ap").is_none());
+            assert_eq!(v.panel["runs"][0]["status"], "running");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn computer_auto_advances_browser_steps_and_pauses_for_approval(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, _w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Steps("browser".into());
+            v.panel = json!({
+                "session": {"target": "browser", "status": "active"},
+                "steps": [{"role": "user", "content": "Open the page"}],
+                "pending": null,
+                "proposal": null
+            });
+            v.computer.auto_loop = true;
+            v.computer.auto_session = None;
+            v.computer.auto_armed = true;
+            v.advance_computer_auto(cx);
+        });
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Suggest(id, _))) if id == "browser"
+        ));
+
+        view.update(cx, |v, cx| {
+            v.busy = false;
+            v.panel["proposal"] = json!({"type":"visit_url","url":"https://example.com"});
+            v.computer.auto_armed = true;
+            v.advance_computer_auto(cx);
+        });
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Submit(id, _))) if id == "browser"
+        ));
+
+        view.update(cx, |v, cx| {
+            v.busy = false;
+            v.panel["proposal"] = json!(null);
+            v.panel["pending"] = json!({"approval_id":"a"});
+            v.computer.auto_armed = true;
+            v.advance_computer_auto(cx);
+        });
+        assert!(requests.try_recv().is_err());
+
+        view.update(cx, |v, cx| {
+            v.busy = false;
+            v.panel["pending"] = json!(null);
+            v.panel["steps"] = json!([
+                {"role":"user","content":"Open the page"},
+                {"role":"assistant","action":{"type":"terminate","response":"done"},"result":{"status":"ok"}}
+            ]);
+            v.computer.auto_session = Some("browser".into());
+            v.computer.auto_armed = true;
+            v.advance_computer_auto(cx);
+            assert!(v.computer.auto_session.is_none());
+        });
+        assert!(requests.try_recv().is_err());
     })
     .await;
 }

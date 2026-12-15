@@ -800,6 +800,46 @@ impl Desktop {
                             )),
                     ),
             ),
+            Voice => body
+                .child(
+                    section_card(cx)
+                        .child(heading("Voice & transcription"))
+                        .child(caption(
+                            "The default voice model and persona are used when no model is selected in Voice. Realtime voice requires a vLLM-Omni or PersonaPlex runtime.",
+                            cx,
+                        ))
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(task(
+                                    "voice-open",
+                                    "Open Voice",
+                                    Command::Visit(Page::Voice),
+                                    cx,
+                                ))
+                                .child(task(
+                                    "voice-runtimes",
+                                    "Runtimes",
+                                    Command::Visit(Page::Runtimes),
+                                    cx,
+                                ))
+                                .child(task(
+                                    "voice-recommendations",
+                                    "Voice models",
+                                    Command::Visit(Page::Recommendations),
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(caption(
+                    if self.panel["features"]["audio_interfaces"]["batch_asr"]["available"] == true {
+                        "Batch ASR is available on this host."
+                    } else {
+                        "Batch ASR is not installed on this host yet."
+                    },
+                    cx,
+                )),
             Chat => {
                 let prefs = &self.panel["memory_preferences"];
                 let enabled = prefs["enabled"] != false;

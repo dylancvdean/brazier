@@ -103,18 +103,38 @@ pub(crate) async fn execute(
 
 async fn transcribe_batch_wav(api: &Daemon, wav: &[u8]) -> Result<String> {
     let encoded = base64::engine::general_purpose::STANDARD.encode(wav);
-    let transcript = checked(
-        api.request(Method::POST, "/v1/audio/transcriptions")
-            .timeout(Duration::from_secs(120))
-            .json(&json!({
-                "file_base64": encoded,
-                "mime_type": "audio/wav",
-                "engine": "whisper.cpp",
-                "stream": false
-            })),
-    )
-    .await?
-    .json::<Value>()
-    .await?;
-    Ok(text(&transcript["text"]))
+    let request = |engine: Option<&str>| {
+        let encoded = encoded.clone();
+        let mut body = json!({
+            "file_base64": encoded,
+            "mime_type": "audio/wav",
+            "stream": false
+        });
+        if let Some(engine) = engine {
+            body["engine"] = json!(engine);
+        }
+        async move {
+            let transcript = checked(
+                api.request(Method::POST, "/v1/audio/transcriptions")
+                    .timeout(Duration::from_secs(120))
+                    .json(&body),
+            )
+            .await?
+            .json::<Value>()
+            .await?;
+            Ok::<String, anyhow::Error>(text(&transcript["text"]))
+        }
+    };
+    match request(None).await {
+        Ok(transcript) => Ok(transcript),
+        Err(primary) => {
+            let settings = get(api, "/api/v1/runtime/settings").await.unwrap_or(Value::Null);
+            let streaming_configured = settings["streaming_asr_model"].is_string()
+                || settings["streaming_asr_python"].is_string();
+            if !streaming_configured {
+                return Err(primary);
+            }
+            request(Some("streaming-asr")).await.or(Err(primary))
+        }
+    }
 }

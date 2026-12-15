@@ -203,14 +203,17 @@ impl Desktop {
                     }),
             );
         }
-        let rows = chat_extras::structured_display(branch(&self.messages, self.leaf.as_deref()));
-        for (i, (m, trace)) in rows.into_iter().enumerate() {
-            if session::is_computer_screenshot(&m) {
-                continue;
-            }
-            let body = session::message_text(&m["content"]);
+        let rows = chat_extras::display_rows(branch(&self.messages, self.leaf.as_deref()));
+        for (i, display_row) in rows.into_iter().enumerate() {
+            let chat_extras::DisplayRow {
+                message: m,
+                trace,
+                answer: body,
+                branch_id,
+                has_array_content,
+            } = display_row;
             let user = m["role"] == "user";
-            let id = text(&m["id"]);
+            let id = branch_id;
             let label = if user { "You" } else { "Brazier" };
             let copy = body.clone();
             let copy_id = id.clone();
@@ -239,7 +242,21 @@ impl Desktop {
                         .when(!user, |d| {
                             let model = text(&m["model"]);
                             d.when(!model.is_empty(), |d| d.child(model_name(&model)))
-                        }),
+                        })
+                        .when(
+                            matches!(
+                                m["status"].as_str(),
+                                Some("cancelled" | "canceled" | "failed" | "queued" | "superseded")
+                            ),
+                            |d| {
+                                let status = text(&m["status"]);
+                                d.child(crate::ember::badge(
+                                    status.replace('_', " "),
+                                    crate::ember::Tone::from_status(&status),
+                                    cx,
+                                ))
+                            },
+                        ),
                 )
                 .when(!trace.is_empty(), |d| {
                     d.child(control(("details", i), trace.summary(), show, cx).on_click(
@@ -446,7 +463,7 @@ impl Desktop {
                             .when(!body.is_empty(), |d| {
                                 d.child(markdown(("message", i), &body))
                             })
-                            .when(m["content"].is_array(), |d| {
+                            .when(has_array_content, |d| {
                                 d.child(self.chat_attachments(&m, cx))
                             }),
                     ),

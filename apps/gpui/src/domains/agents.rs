@@ -590,6 +590,56 @@ impl Desktop {
                     body = body.child(self.agent_tool_card(index, output, "", cx));
                 }
             }
+            if !self.agent_live_text.trim().is_empty()
+                || !self.agent_live_reasoning.trim().is_empty()
+                || self.agent_progress.is_some()
+            {
+                let mut live_card = card(cx, radius::CARD)
+                    .p(px(space::MD))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(Icon::new(Glyph::Bot).small().text_color(cx.theme().primary))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Brazier"))
+                            .child(crate::ember::spinner(cx))
+                            .when_some(self.agent_progress.as_ref(), |r, progress| {
+                                r.child(caption(progress.clone(), cx))
+                            }),
+                    );
+                if !self.agent_live_reasoning.trim().is_empty() {
+                    live_card = live_card.child(
+                        card(cx, radius::GROUP)
+                            .p_2()
+                            .child(caption("Reasoning", cx))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(self.agent_live_reasoning.clone()),
+                            ),
+                    );
+                }
+                if !self.agent_live_text.trim().is_empty() {
+                    live_card = live_card
+                        .child(markdown("agent-live-stream", self.agent_live_text.trim()));
+                }
+                body = body.child(live_card);
+            }
+            if let Some(outcome) = self.agent_outcome.as_deref() {
+                let is_error = !matches!(outcome, "Run completed");
+                body = body.child(crate::ember::notice_kind(
+                    outcome.to_owned(),
+                    if is_error {
+                        crate::ember::NoticeKind::Error
+                    } else {
+                        crate::ember::NoticeKind::Success
+                    },
+                    cx,
+                ));
+            }
             body = body.child(live);
             if let Some(q) = self.followups.get(id).filter(|q| !q.is_empty()) {
                 if self.paused_queues.contains(id) {

@@ -1,4 +1,5 @@
 use crate::*;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{
     MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView, markdown_ast::Node,
 };
@@ -11,21 +12,42 @@ use std::sync::{Arc, Mutex};
 pub(crate) fn markdown(id: impl Into<ElementId>, body: &str) -> TextView {
     TextView::markdown(id, body.to_owned())
         .selectable(true)
+        .text_size(px(14.))
+        .line_height(relative(1.6))
         .image_source(|_| ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
         .on_link_click(|link, _, _, cx| {
             if let Ok(url) = reqwest::Url::parse(link)
-                && matches!(url.scheme(), "https" | "http")
+                && matches!(url.scheme(), "https" | "http" | "mailto")
             {
                 cx.open_url(url.as_str())
             }
         })
-        .code_block_actions(|block, _, _| {
+        .code_block_actions(|block, _, cx| {
             let code = block.code().to_string();
-            icon_button("copy-code", Glyph::Copy, "Copy code")
-                .ghost()
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()))
-                })
+            let lang = block
+                .lang()
+                .map(|lang| lang.to_string())
+                .unwrap_or_default();
+            let bar = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .when(!lang.is_empty(), |bar| {
+                    bar.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(lang),
+                    )
+                });
+            bar.child(
+                crate::ember::control("copy-code", "Copy", false, cx)
+                    .ghost()
+                    .icon(Glyph::Copy)
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(code.clone()))
+                    }),
+            )
         })
         .plugin(Formula(false))
         .plugin(Formula(true))
@@ -71,7 +93,7 @@ impl ParsedFormula {
         let math = layout(&self.ast, &options);
         validate_layout(&math).ok()?;
         let display_list = to_display_list(&math);
-        let font_size = ember::type_scale::BODY;
+        let font_size = ember::type_scale::MESSAGE;
         let width = display_list.width as f32 * font_size + 2.;
         let height = (display_list.height + display_list.depth) as f32 * font_size + 2.;
         if !(1.0..=4096.).contains(&width) || !(1.0..=1024.).contains(&height) {
@@ -133,8 +155,17 @@ impl MarkdownPlugin for Formula {
         if let Some((image, width, height)) = node.data::<ParsedFormula>()
             .and_then(|parsed| parsed.render(self.0, cx.theme().foreground.into()))
         {
-            formula = formula.child(img(image).w(px(width)).h(px(height)).max_w_full()
-                .object_fit(ObjectFit::Contain));
+            let image = img(image).w(px(width)).h(px(height));
+            if self.0 {
+                formula = formula.child(
+                    div()
+                        .w_full()
+                        .overflow_x_scrollbar()
+                        .child(image),
+                );
+            } else {
+                formula = formula.child(image.max_w_full().object_fit(ObjectFit::Contain));
+            }
         } else {
             formula = formula.child(node.as_text().to_owned());
         }

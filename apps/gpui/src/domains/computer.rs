@@ -22,6 +22,9 @@ pub(crate) struct Controls {
     pub(crate) fullscreen: Option<(String, bool)>,
     pub(crate) agent_without_asking: bool,
     pub(crate) auto_approved: std::collections::HashSet<String>,
+    pub(crate) auto_loop: bool,
+    pub(crate) auto_session: Option<String>,
+    pub(crate) auto_armed: bool,
     last_scroll: Option<(String, Instant)>,
 }
 
@@ -43,6 +46,9 @@ impl Controls {
             fullscreen: None,
             agent_without_asking,
             auto_approved: Default::default(),
+            auto_loop: true,
+            auto_session: None,
+            auto_armed: false,
             last_scroll: None,
             address: cx.new(|cx| InputState::new(window, cx).placeholder("https://")),
         }
@@ -191,6 +197,73 @@ fn permission_labels(mode: Mode) -> (&'static str, &'static str) {
 }
 
 impl Desktop {
+    pub(crate) fn advance_computer_auto(&mut self, cx: &mut Context<Self>) {
+        if !self.computer.auto_loop || self.busy || !self.computer.auto_armed {
+            return;
+        }
+        let Page::Steps(id) = self.page.clone() else {
+            self.computer.auto_session = None;
+            self.computer.auto_armed = false;
+            return;
+        };
+        if self.panel["session"]["target"] != "browser" {
+            self.computer.auto_session = None;
+            self.computer.auto_armed = false;
+            return;
+        }
+        let session_status = text(&self.panel["session"]["status"]);
+        if matches!(session_status.as_str(), "stopped" | "failed" | "cancelled") {
+            self.computer.auto_session = None;
+            self.computer.auto_armed = false;
+            return;
+        }
+        let steps = entries(&self.panel["steps"]);
+        let last = steps.last();
+        if self.computer.auto_session.as_deref() != Some(id.as_str()) {
+            if last.is_some_and(|step| step["role"] == "user") {
+                self.computer.auto_session = Some(id.clone());
+            } else {
+                self.computer.auto_armed = false;
+                return;
+            }
+        }
+        let assistant_steps = steps
+            .iter()
+            .filter(|step| step["role"] == "assistant" || step["action"].is_object())
+            .count();
+        if let Some(last) = last {
+            let action_kind = text(&last["action"]["type"]);
+            let status = text(&last["result"]["status"]);
+            if action_kind == "terminate"
+                || matches!(status.as_str(), "refused" | "denied" | "failed" | "error")
+            {
+                self.computer.auto_session = None;
+                self.computer.auto_armed = false;
+                return;
+            }
+        }
+        if assistant_steps >= 24 {
+            self.computer.auto_session = None;
+            self.computer.auto_armed = false;
+            self.notice = "Computer Use stopped at the 24-step limit.".into();
+            return;
+        }
+        if !self.panel["pending"].is_null() {
+            self.computer.auto_armed = false;
+            return;
+        }
+        self.computer.auto_armed = false;
+        if self.panel["proposal"].is_object() {
+            self.start(Job::Work(A::Submit(
+                id,
+                self.panel["proposal"].clone(),
+            )));
+        } else {
+            self.start(Job::Work(A::Suggest(id, self.computer.adapter)));
+        }
+        cx.notify();
+    }
+
     pub(crate) fn exit_computer_fullscreen(&mut self, window: &mut Window) {
         if let Some((_, true)) = self.computer.fullscreen.take()
             && window.is_fullscreen()
@@ -434,6 +507,22 @@ impl Desktop {
                 .when(!local, |d| d.child(caption("Desktop control requires a local macOS or Linux host.", cx)))
                 .child(toolbar().child(caption("Vision model", cx)).child(div().flex_1().min_w_0().child(self.model_button(cx))))
                 .child(self.permission_picker(mode, false, cx))
+                .child(
+                    crate::ember::toggle("computer-auto")
+                        .label("Run automatically")
+                        .checked(self.computer.auto_loop)
+                        .on_change(cx.listener(|v, on, _, cx| {
+                            v.computer.auto_loop = *on;
+                            if !*on {
+                                v.computer.auto_session = None;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(caption(
+                    "Runs up to 24 model steps automatically and pauses for approvals according to the permission mode.",
+                    cx,
+                ))
                 .when(self.computer_model().is_empty(), |d| d.child(caption("Install a vision model to start a session.", cx)))
                 .when(self.staged_permission().is_none() && !self.computer_model().is_empty(), |d| d.child(start)));
         if local {
@@ -636,7 +725,25 @@ impl Desktop {
                                 format!("Execution host · {}", self.host_name()),
                                 true,
                                 cx,
-                            )),
+                            ))
+                            .when(
+                                self.computer.auto_session.as_deref() == Some(id),
+                                |r| {
+                                    r.child(
+                                        row()
+                                            .gap_1()
+                                            .child(crate::ember::spinner(cx))
+                                            .child(caption(
+                                                if self.busy {
+                                                    "Auto-running"
+                                                } else {
+                                                    "Auto-run active"
+                                                },
+                                                cx,
+                                            )),
+                                    )
+                                },
+                            ),
                     ),
             );
         let mode = browser::permission_mode(&session["permission_mode"]).ok();
