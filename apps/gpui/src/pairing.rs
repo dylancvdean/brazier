@@ -223,6 +223,29 @@ pub struct Connected {
     pub warning: Option<String>,
 }
 
+fn device_name() -> String {
+    if let Ok(name) = std::env::var("BRAZIER_DEVICE_NAME") {
+        let name = name.trim();
+        if !name.is_empty() {
+            return name.chars().take(80).collect();
+        }
+    }
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+        });
+    host.map(|host| format!("Brazier on {}", host.chars().take(64).collect::<String>()))
+        .unwrap_or_else(|| "Brazier desktop".into())
+}
+
 pub async fn claim(review: Value, save: bool) -> Result<Connected> {
     let invite = &review["invite"];
     let origin = validate(invite)?;
@@ -231,7 +254,7 @@ pub async fn claim(review: Value, save: bool) -> Result<Connected> {
         .as_str()
         .context("Preview the invitation first")?;
     let client = client(&invite["certificateSha256"])?;
-    let body = json!({"code":invite["code"],"expected_daemon_instance_id":instance,"client_name":"Brazier desktop"});
+    let body = json!({"code":invite["code"],"expected_daemon_instance_id":instance,"client_name":device_name()});
     let data = checked(
         client
             .post(format!("{origin}{PAIRS}/{id}/claim"))

@@ -453,6 +453,21 @@ impl Desktop {
                         ));
                         continue;
                     }
+                    if key == "fallback_model"
+                        && form.record.is_none()
+                        && form.draft["model_selection_policy"].as_str()
+                            != Some("auto_fit_fallback")
+                    {
+                        continue;
+                    }
+                    if form.record == Some(automations::Record::Job) {
+                        let kind = form.draft["schedule_kind"].as_str().unwrap_or("daily");
+                        if (key == "interval_minutes" && kind != "interval")
+                            || (matches!(key, "daily_hour" | "daily_minute") && kind != "daily")
+                        {
+                            continue;
+                        }
+                    }
                     let gated = match key {
                         "gpu_layers" => form.draft["target"] == "cpu",
                         "generation_memory_headroom_mb" => {
@@ -463,7 +478,12 @@ impl Desktop {
                     };
                     let input = crate::ember::field(&form.inputs[key], cx)
                         .aria_label(label)
-                        .disabled(self.busy || (secret && form.clear_key) || gated);
+                        .disabled(
+                            self.busy
+                                || (secret && form.clear_key)
+                                || gated
+                                || (key == "server_port" && form.draft["enabled"] != true),
+                        );
                     content = content.child(
                         row()
                             .gap_3()
@@ -718,6 +738,24 @@ impl Desktop {
             Automations => return self.automations_panel(body, cx),
             Server => return self.server_panel(body, cx),
             _ => {}
+        }
+        let summary = match section {
+            Engine => {
+                "Host-wide inference defaults: hardware target, context, sampling, loading, and runtime builds."
+            }
+            Chat => "Default chat model and conversation memory preferences for this host.",
+            Agent => "Defaults for new agent tasks on this host.",
+            Computer => "Chat and agent computer use, permissions, and desktop safety.",
+            Generate => "Default image and video models and how generations are shared with chat.",
+            Voice => "Default voice model and persona used when no model is selected.",
+            Web => "Search provider, SafeSearch, and region for chat and tools.",
+            Server => "OpenAI-compatible API server for other apps on your network.",
+            Automations => "Global Zot settings, schedules, dreaming, and resource limits.",
+            Mcp | Remote => "",
+            Advanced => "Experimental features.",
+        };
+        if !summary.is_empty() {
+            body = body.child(hint(summary, cx));
         }
         let fields = schema::fields(section);
         for group in fields.chunk_by(|_, next| !matches!(next, Field::Heading(_))) {

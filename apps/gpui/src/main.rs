@@ -50,6 +50,15 @@ enum AfterDiscard {
     Start(Box<Job>),
 }
 
+#[derive(Clone)]
+struct EditSnapshot {
+    tip: Option<String>,
+    draft: String,
+    files: Vec<std::path::PathBuf>,
+    images: Vec<std::sync::Arc<gpui_kit::Image>>,
+    restored: Vec<Value>,
+}
+
 struct Desktop {
     tray: Option<background::TrayIcon>,
     updater: updates::Updater,
@@ -100,6 +109,7 @@ struct Desktop {
     messages: Vec<Value>,
     leaf: Option<String>,
     edit_parent: Option<String>,
+    edit_snapshot: Option<EditSnapshot>,
     pending_delete_chat: Option<String>,
     details: std::collections::HashSet<String>,
     preference_scope: String,
@@ -203,7 +213,7 @@ impl Desktop {
         .detach();
         let draft = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .rows(4)
+                .auto_grow(1, 7)
                 .submit_on_enter(true)
                 .placeholder("Message Brazier…")
         });
@@ -262,11 +272,33 @@ impl Desktop {
                             .download_tracker
                             .visible_tray_jobs(&view.downloads, std::time::Instant::now())
                             .is_empty();
-                        next_fast = active_downloads || view.picker == Some(Picker::Downloads);
+                        next_fast = active_downloads
+                            || view.picker == Some(Picker::Downloads)
+                            || (view.page == Page::Generate
+                                && (view.generation.active.is_object()
+                                    || view.generation.waiting_for_other_user));
                         if !active_downloads && tray_visible {
                             cx.notify();
                         }
                         if view.busy || view.polling {
+                            return;
+                        }
+                        if view.page == Page::Discover
+                            && matches!(
+                                view.manage.discover_source,
+                                manage_extras::DiscoverSource::PirateFace
+                            )
+                            && view.panel["pirate"].is_object()
+                            && !view.manage.loading
+                            && tick > 0
+                        {
+                            let query = view.manage.pirate.query.read(cx).value().trim().to_owned();
+                            view.start(Job::Work(Command::ModelManage(
+                                domains::models::requests::Edit::Pirate(
+                                    domains::models::pirate::Operation::Refresh,
+                                    query,
+                                ),
+                            )));
                             return;
                         }
                         use session::Poll;
@@ -293,9 +325,20 @@ impl Desktop {
                             {
                                 Poll::Agent(id.clone())
                             }
+                            Page::Zots
+                                if !view.zots.loading
+                                    && !view.zots.creating
+                                    && !view.zots.streaming()
+                                    && view.panel["settings"]["persistent_agent_enabled"]
+                                        == true
+                                    && tick.is_multiple_of(3) =>
+                            {
+                                Poll::Zots(view.zots.selected_id.clone().unwrap_or_default())
+                            }
                             Page::Models | Page::Downloads if tick.is_multiple_of(5) => {
                                 Poll::Models
                             }
+                            Page::Generate => Poll::Generation,
                             _ if active_downloads => Poll::Downloads,
                             _ => return,
                         };
@@ -352,6 +395,7 @@ impl Desktop {
             messages: vec![],
             leaf: None,
             edit_parent: None,
+            edit_snapshot: None,
             pending_delete_chat: None,
             details: Default::default(),
             preference_scope: String::new(),
@@ -451,7 +495,17 @@ impl Desktop {
             let mut file = tempfile::NamedTempFile::new_in(dir)?;
             serde_json::to_writer(
                 &mut file,
-                &serde_json::json!({"model":self.model,"tools":self.options.tools,"computer_model":self.computer.model}),
+                &serde_json::json!({
+                    "model": self.model,
+                    "tools": self.options.tools,
+                    "computer_model": self.computer.model,
+                    "memory": self.options.memory,
+                    "reasoning": self.options.reasoning,
+                    "temperature": self.options.temperature,
+                    "top_p": self.options.top_p,
+                    "tokens": self.options.tokens,
+                    "context_length": self.options.context_length
+                }),
             )?;
             file.persist(&path)?;
             Ok(())
@@ -474,6 +528,7 @@ impl Desktop {
         self.details.clear();
         self.leaf = None;
         self.edit_parent = None;
+        self.edit_snapshot = None;
         self.pending_delete_chat = None;
         self.reasoning.clear();
         self.chat_tools.clear();
@@ -533,6 +588,7 @@ impl Desktop {
                 approval.clone(),
                 true,
                 "once",
+                None,
             )));
             cx.notify();
             return;
@@ -574,6 +630,7 @@ impl Desktop {
             }
             self.picker = None;
             self.confirm_delete = false;
+            self.edit_snapshot = None;
             self.sync_error = None;
             self.notice.clear();
             self.stats.clear();
@@ -850,7 +907,20 @@ impl Desktop {
                     if let Some(clients) = self.panel["clients"].as_array_mut() {
                         clients.push(client);
                     }
+                    let issued = key.clone();
                     self.settings.issued_key = Some(key);
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(30))
+                            .await;
+                        let _ = this.update(cx, |v, cx| {
+                            if v.settings.issued_key.as_deref() == Some(issued.as_str()) {
+                                v.settings.issued_key = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
             Event::Created(id, title) => {
@@ -916,6 +986,38 @@ impl Desktop {
                     self.auto_approve_agent_computer(cx);
                 }
             }
+            Event::GenerationActivity(data) => {
+                let was_active = self.generation.active.is_object();
+                self.generation.active = data["active"].clone();
+                self.generation.waiting_for_other_user = data["waiting_for_other_user"] == true;
+                if self.generation.active.is_null() {
+                    self.generation.stopping = false;
+                }
+                if was_active && self.generation.active.is_null() && self.page == Page::Generate {
+                    self.generation.active = Value::Null;
+                    if !self.busy {
+                        self.start(Job::Work(Command::Visit(Page::Generate)));
+                    }
+                }
+                cx.notify();
+            }
+            Event::ZotPoll(overview, id, messages, activity) => {
+                if self.page != Page::Zots || self.zots.creating {
+                    return;
+                }
+                self.panel = overview;
+                if !id.is_empty() && self.zots.selected_id.as_deref() == Some(id.as_str()) {
+                    if self.zots.messages != messages || self.zots.activity != activity {
+                        let follow = self.is_near_bottom();
+                        self.zots.messages = messages;
+                        self.zots.activity = activity;
+                        if follow {
+                            self.zots.scroll.scroll_to_bottom();
+                        }
+                    }
+                }
+                cx.notify();
+            }
             Event::Snapshot(id, messages, active) => {
                 if id == self.chat && !self.options.private {
                     if self.messages != messages {
@@ -977,9 +1079,17 @@ impl Desktop {
             }
             Event::Stats(v) => {
                 self.fast_model = session::fast_model(&v);
+                let prompt = v["prompt_tokens"].as_u64().unwrap_or(0);
+                let completion = v["completion_tokens"].as_u64().unwrap_or(0);
+                let ms = v["decode_duration_ms"].as_f64().unwrap_or(0.);
+                let rate = if ms > 0. {
+                    format!(" · {:.1} tok/s", completion as f64 * 1000.0 / ms)
+                } else {
+                    String::new()
+                };
                 self.stats = format!(
-                    "{} prompt tokens · {} generated · {} ms",
-                    v["prompt_tokens"], v["completion_tokens"], v["decode_duration_ms"]
+                    "{prompt} prompt tokens · {completion} generated · {:.0} ms{rate}",
+                    ms
                 )
             }
             Event::AgentCreated(id) => {
@@ -991,13 +1101,29 @@ impl Desktop {
             Event::ZotCreated(id) => self.zot_created(id, window, cx),
             Event::AgentSent(prompt, run) => {
                 if let Some(runs) = self.panel["runs"].as_array_mut() {
-                    runs.push(run);
+                    if !runs.iter().any(|existing| existing["id"] == run["id"]) {
+                        runs.push(run);
+                    }
+                }
+                if let Some(messages) = self.panel["data"].as_array_mut() {
+                    if !messages.iter().any(|message| {
+                        message["role"] == "user"
+                            && session::message_text(&message["payload"]["content"]) == prompt
+                    }) {
+                        let id = format!("pending-{}", uuid::Uuid::new_v4());
+                        messages.push(serde_json::json!({
+                            "id": id,
+                            "role": "user",
+                            "payload": {"content": prompt}
+                        }));
+                    }
                 }
                 self.fields.agent.update(cx, |s, cx| {
                     if s.value().trim() == prompt {
                         s.set_value("", window, cx)
                     }
                 });
+                cx.notify();
             }
             Event::DesktopReview(data, image, decision) => {
                 self.status = "Review the exact desktop input. Escape stops the session.".into();
@@ -1129,6 +1255,13 @@ impl Desktop {
                 }
             }
             Event::Panel(page, mut data, notice) => {
+                if self.picker == Some(Picker::Welcome) && page == Page::Recommendations {
+                    self.notice = notice;
+                    self.welcome.recommendations = Value::Null;
+                    self.welcome_load_recommendations(cx);
+                    cx.notify();
+                    return;
+                }
                 if page == Page::Host {
                     self.connections.review = data;
                     return;
@@ -1332,6 +1465,13 @@ impl Desktop {
                     page == Page::Discover && data.is_null() && self.panel["engine"].is_string();
                 self.page = page;
                 if self.page == Page::Generate
+                    && self.generation.model.is_empty()
+                    && self.generation.effective_model(&data).is_empty()
+                {
+                    let library = self.models.clone();
+                    self.generation.ensure_model(&data, &library, window, cx);
+                }
+                if self.page == Page::Generate
                     && let Some(items) = data["data"].as_array()
                 {
                     for item in items.iter().take(12) {
@@ -1392,6 +1532,26 @@ impl Desktop {
                     self.options.tools =
                         serde_json::from_value(prefs["tools"].clone()).unwrap_or_default();
                     self.options.memory = prefs["memory"].as_bool().unwrap_or(true);
+                    if prefs.get("reasoning").is_some() {
+                        self.options.reasoning =
+                            serde_json::from_value(prefs["reasoning"].clone()).unwrap_or(None);
+                    }
+                    if prefs.get("temperature").is_some() {
+                        self.options.temperature =
+                            serde_json::from_value(prefs["temperature"].clone()).unwrap_or(None);
+                    }
+                    if prefs.get("top_p").is_some() {
+                        self.options.top_p =
+                            serde_json::from_value(prefs["top_p"].clone()).unwrap_or(None);
+                    }
+                    if prefs.get("tokens").is_some() {
+                        self.options.tokens =
+                            serde_json::from_value(prefs["tokens"].clone()).unwrap_or(None);
+                    }
+                    if prefs.get("context_length").is_some() {
+                        self.options.context_length =
+                            serde_json::from_value(prefs["context_length"].clone()).unwrap_or(None);
+                    }
                 }
                 self.matches = None;
                 self.chats = chats
@@ -1566,6 +1726,9 @@ impl Desktop {
                 self.turn_id = None;
                 self.stream_ready = false;
                 self.streaming_chat.clear();
+                if self.stopping || result.is_err() {
+                    self.stats.clear();
+                }
                 self.reply.clear();
                 self.reasoning.clear();
                 self.chat_tools.clear();
@@ -1785,7 +1948,6 @@ fn column() -> Div {
 }
 fn heading(label: impl Into<SharedString>) -> Div {
     div()
-        .mt_3()
         .text_size(px(type_scale::HEADING))
         .font_weight(FontWeight::SEMIBOLD)
         .child(label.into())
@@ -1893,6 +2055,11 @@ impl Render for Desktop {
                         })),
                 ),
             )
+        }
+        if let Some(activity) = self.generation_activity_banner(cx) {
+            if self.page != Page::Generate {
+                pane = pane.child(activity);
+            }
         }
         if self.dictating {
             pane = pane.child(

@@ -352,13 +352,50 @@ impl Desktop {
                         }
                     })),
             );
-            workspace_controls = workspace_controls.child(caption(source.to_owned(), cx));
+            workspace_controls = workspace_controls.child(
+                caption(source.to_owned(), cx).max_w(px(320.)).truncate(),
+            );
         }
+        let grants = entries(&self.panel["grants"]).len();
+        let sandbox = &self.panel["sandbox"];
+        let sandbox_label = if sandbox["isolated"] == true {
+            format!("Sandbox · {}", text(&sandbox["backend"]))
+        } else {
+            "Unsandboxed".to_owned()
+        };
         column().gap(px(space::SM))
-            .child(row().gap(px(space::SM))
-                .child(Icon::new(Glyph::Bot).small().text_color(cx.theme().primary))
-                .child(heading(text(&session["title"])))
-                .child(caption(model_name(&text(&session["model"])), cx)))
+            .child(
+                row()
+                    .gap(px(space::SM))
+                    .min_w_0()
+                    .child(Icon::new(Glyph::Bot).small().text_color(cx.theme().primary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(type_scale::HEADING))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(text(&session["title"])),
+                    )
+                    .child(caption(model_name(&text(&session["model"])), cx))
+                    .child(crate::ember::badge(
+                        sandbox_label,
+                        if sandbox["isolated"] == true {
+                            crate::ember::Tone::Success
+                        } else {
+                            crate::ember::Tone::Warning
+                        },
+                        cx,
+                    ))
+                    .when(grants > 0, |r| {
+                        r.child(crate::ember::badge(
+                            format!("{grants} session {}", if grants == 1 { "grant" } else { "grants" }),
+                            crate::ember::Tone::Accent,
+                            cx,
+                        ))
+                    }),
+            )
             .child(workspace_controls)
             .child(permissions)
     }

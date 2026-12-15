@@ -6,6 +6,7 @@ pub(crate) use editor::Editor;
 use crate::*;
 use crate::workspace::Action as A;
 use crate::panels::{entries, heading_role};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use std::collections::HashSet;
 
 const WORKSPACE_WIDTH: f32 = 820.;
@@ -48,6 +49,10 @@ impl Desktop {
 
     fn agent_header(&self, id: &str, cx: &Context<Self>) -> Div {
         let active = entries(&self.panel["runs"]).iter().any(session::occupied_run);
+        let has_messages = !entries(&self.panel["data"]).is_empty();
+        let delete_id = id.to_owned();
+        let sandbox = &self.panel["sandbox"];
+        let unsandboxed = sandbox["isolated"] == false && sandbox["sandboxed_execution"] != true;
         row().justify_center().px(px(space::LG)).pt(px(space::LG)).flex_shrink_0().child(
             section_card(cx).w_full().max_w(px(WORKSPACE_WIDTH)).gap(px(space::SM))
                 .child(row().flex_wrap().gap(px(space::SM))
@@ -57,10 +62,308 @@ impl Desktop {
                             .tooltip("Stop the running task before starting a new task."),
                     )
                     .child(div().flex_1())
-                    .child(task("compact-agent", "Compact context", A::CompactAgent(id.to_owned()), cx).disabled(self.busy || active))
-                    .child(task("delete-agent", "Delete session", A::DeleteAgent(id.to_owned()), cx).disabled(self.busy || active)))
+                    .when(has_messages, |r| r.child(
+                        task("compact-agent", "Compact context", A::CompactAgent(id.to_owned()), cx)
+                            .disabled(self.busy || active)
+                    ))
+                    .child(
+                        control("delete-agent", "Delete session", false, cx)
+                            .danger()
+                            .disabled(self.busy || active)
+                            .tooltip("Stop the running task before deleting this session.")
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                v.confirm_delete_agent(delete_id.clone(), window, cx);
+                            })),
+                    ))
+                .when(unsandboxed, |c| {
+                    c.child(
+                        row()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.))
+                            .bg(cx.theme().warning.opacity(0.10))
+                            .border_1()
+                            .border_color(cx.theme().warning.opacity(0.32))
+                            .child(Icon::new(Glyph::TriangleAlert).small().text_color(cx.theme().warning))
+                            .child(caption(
+                                "This host has no OS sandbox. Commands run unsandboxed with your privileges and ask first.",
+                                cx,
+                            )),
+                    )
+                })
                 .child(self.agent_session_options(id, cx)),
         )
+    }
+
+    pub(crate) fn confirm_delete_agent(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let worktree = self.panel["session"]["runtime_metadata"]["worktree"].clone();
+        let message = if worktree.is_object() {
+            format!(
+                "This task uses a managed worktree{} at {}. Deleting it removes the worktree and discards unapplied changes. This cannot be undone.",
+                worktree["branch"]
+                    .as_str()
+                    .filter(|branch| !branch.is_empty())
+                    .map(|branch| format!(" on branch {branch}"))
+                    .unwrap_or_default(),
+                text(&worktree["path"])
+            )
+        } else {
+            "Delete this task and its transcript? This cannot be undone.".to_owned()
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Delete session?",
+            Some(&message),
+            &[
+                PromptButton::Cancel("Cancel".into()),
+                PromptButton::Other("Delete session".into()),
+            ],
+            cx,
+        );
+        let discard = worktree.is_object();
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(1) {
+                let _ = this.update_in(cx, |v, _, cx| {
+                    if !v.busy {
+                        v.start(Job::Work(A::DeleteAgent(id.clone(), discard)));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn agent_approval_card(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        approval: &Value,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> Div {
+        let host = approval["environment"] == "host"
+            || approval["elevation"]["requested_host_execution"] == true;
+        let computer = approval["tool"] == "computer_use";
+        let tint = if host { cx.theme().danger } else { cx.theme().warning };
+        let location = &approval["execution_location"];
+        let elevation = &approval["elevation"];
+        let paths = entries(&elevation["requested_filesystem_paths"])
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{} ({})",
+                    text(&entry["path"]),
+                    if entry["write"] == true { "write" } else { "read" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let environment = if host {
+            "Host — no sandbox, full user privileges".to_owned()
+        } else {
+            format!("Sandbox · {}", text(&approval["sandbox"]["backend"]))
+        };
+        let facts = [
+            (
+                "Tool",
+                format!(
+                    "{} · {}",
+                    text(&approval["tool"]).replace('_', " "),
+                    text(&approval["risk"])
+                ),
+            ),
+            ("Environment", environment),
+            (
+                "Runs on",
+                format!(
+                    "{} · {}/{} · daemon {}",
+                    text(&location["daemon_display_name"]),
+                    text(&location["platform"]),
+                    text(&location["arch"]),
+                    text(&location["daemon_instance_id"])
+                ),
+            ),
+            (
+                "Filesystem",
+                if paths.is_empty() {
+                    "Inside the workspace only".into()
+                } else {
+                    paths
+                },
+            ),
+            (
+                "Network",
+                if elevation["requested_network_access"] == true {
+                    "Outbound access requested".into()
+                } else {
+                    "Blocked".into()
+                },
+            ),
+            (
+                "Host execution",
+                if elevation["requested_host_execution"] == true {
+                    "Yes".into()
+                } else {
+                    "No".into()
+                },
+            ),
+        ];
+        let decide_session = session_id.to_owned();
+        let decide_run = run_id.to_owned();
+        let decide_approval = approval.clone();
+        let mut card_div = card(cx, radius::CARD)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .bg(tint.opacity(0.08))
+            .border_color(tint.opacity(0.42));
+        card_div = card_div
+            .child(
+                row()
+                    .gap_2()
+                    .child(Icon::new(Glyph::TriangleAlert).small().text_color(tint))
+                    .child(
+                        column()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(text(&approval["summary"])),
+                            )
+                            .when(
+                                elevation["reason"].as_str().is_some_and(|r| !r.is_empty()),
+                                |c| c.child(caption(text(&elevation["reason"]), cx)),
+                            ),
+                    ),
+            );
+        for (label, value) in facts {
+            card_div = card_div.child(
+                row()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(98.))
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(label),
+                    )
+                    .child(div().flex_1().min_w_0().text_size(px(12.)).child(value)),
+            );
+        }
+        if let Some(command) = elevation["proposed_command"].as_str().filter(|c| !c.is_empty()) {
+            card_div = card_div.child(
+                div()
+                    .rounded(px(7.))
+                    .bg(cx.theme().background.opacity(0.6))
+                    .p_2()
+                    .font_family("monospace")
+                    .text_size(px(11.))
+                    .child(command.to_owned()),
+            );
+        }
+        if approval["sandbox"]["isolated"] == false {
+            card_div = card_div.child(
+                row()
+                    .gap_2()
+                    .child(Icon::new(Glyph::TriangleAlert).small().text_color(tint))
+                    .child(caption(text(&approval["sandbox"]["detail"]), cx)),
+            );
+        }
+        card_div = card_div.child(crate::ember::field(&self.fields.agent_note, cx));
+        let mut actions = row().gap_2().flex_wrap().child(
+            control(("decision-deny", index), "Deny", false, cx)
+                .danger()
+                .disabled(self.busy)
+                .on_click(cx.listener({
+                    let session = decide_session.clone();
+                    let run = decide_run.clone();
+                    let approval = decide_approval.clone();
+                    move |v, _, _, cx| {
+                        let note = v.fields.agent_note.read(cx).value().trim().to_owned();
+                        let note = (!note.is_empty()).then_some(note);
+                        v.start(Job::Work(A::Decide(
+                            session.clone(),
+                            run.clone(),
+                            approval.clone(),
+                            false,
+                            "once",
+                            note,
+                        )));
+                        cx.notify();
+                    }
+                })),
+        );
+        actions = actions.child(div().flex_1());
+        if approval["allow_session_scope"] == true {
+            actions = actions.child(
+                control(
+                    ("decision-session", index),
+                    if computer {
+                        "Allow for this session"
+                    } else {
+                        "Allow for session"
+                    },
+                    false,
+                    cx,
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener({
+                    let session = decide_session.clone();
+                    let run = decide_run.clone();
+                    let approval = decide_approval.clone();
+                    move |v, _, _, cx| {
+                        v.start(Job::Work(A::Decide(
+                            session.clone(),
+                            run.clone(),
+                            approval.clone(),
+                            true,
+                            "session",
+                            None,
+                        )));
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        actions = actions.child(
+            control(
+                ("decision-once", index),
+                if computer {
+                    "Allow this action"
+                } else {
+                    "Allow once"
+                },
+                true,
+                cx,
+            )
+            .disabled(self.busy)
+            .on_click(cx.listener({
+                let session = decide_session.clone();
+                let run = decide_run.clone();
+                let approval = decide_approval.clone();
+                move |v, _, _, cx| {
+                    v.start(Job::Work(A::Decide(
+                        session.clone(),
+                        run.clone(),
+                        approval.clone(),
+                        true,
+                        "once",
+                        None,
+                    )));
+                    cx.notify();
+                }
+            })),
+        );
+        card_div.child(actions)
     }
 
     fn agents_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
@@ -87,86 +390,7 @@ impl Desktop {
                     && run["status"] == "awaiting-approval"
                     && let Some(approval) = data["approvals"].get(approval_id)
                 {
-                    let cmd_preview = approval["arguments"]["command"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| {
-                            serde_json::to_string_pretty(&approval["arguments"])
-                                .unwrap_or_else(|_| approval["arguments"].to_string())
-                        });
-                    live = live.child(
-                        section_card(cx)
-                            .border_color(cx.theme().primary.opacity(0.5))
-                            .bg(cx.theme().primary.opacity(0.06))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(row().gap(px(space::SM))
-                                .child(Icon::new(Glyph::TriangleAlert).small().text_color(cx.theme().primary))
-                                .child(heading("Approval required")))
-                            .child(text(&approval["summary"]))
-                            .child(caption(
-                                format!(
-                                    "{} · {} · Risk: {}",
-                                    approval["execution_location"]["daemon_display_name"].as_str().unwrap_or(&self.host),
-                                    approval["environment"].as_str().unwrap_or("unknown environment"),
-                                    text(&approval["risk"])
-                                ),
-                                cx,
-                            ))
-                            .child(
-                                card(cx, radius::GROUP)
-                                    .p(px(space::SM))
-                                    .text_size(px(type_scale::LABEL))
-                                    .text_color(cx.theme().secondary_foreground)
-                                    .child(cmd_preview),
-                            )
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .flex_wrap()
-                                    .child(task(
-                                        ("decision-deny", i),
-                                        "Deny",
-                                        A::Decide(
-                                            id.clone(),
-                                            text(&run["id"]),
-                                            approval.clone(),
-                                            false,
-                                            "once",
-                                        ),
-                                        cx,
-                                    ))
-                                    .child(div().flex_1())
-                                    .when(approval["allow_session_scope"] == true, |actions| actions.child(task(
-                                        ("decision-session", i),
-                                        "Allow for session",
-                                        A::Decide(
-                                            id.clone(),
-                                            text(&run["id"]),
-                                            approval.clone(),
-                                            true,
-                                            "session",
-                                        ),
-                                        cx,
-                                    )))
-                                    .child(
-                                        task(
-                                            ("decision-once", i),
-                                            "Allow once",
-                                            A::Decide(
-                                                id.clone(),
-                                                text(&run["id"]),
-                                                approval.clone(),
-                                                true,
-                                                "once",
-                                            ),
-                                            cx,
-                                        )
-                                        .primary(),
-                                    ),
-                            ),
-                    );
+                    live = live.child(self.agent_approval_card(id, &text(&run["id"]), approval, i, cx));
                 }
                 if session::occupied_run(run) {
                     let cancel_session = id.clone();
@@ -218,6 +442,28 @@ impl Desktop {
                         c
                     }
                 };
+                if content == "null" || content == "undefined" {
+                    continue;
+                }
+                if role == "system" {
+                    body = body.child(
+                        row()
+                            .w_full()
+                            .justify_center()
+                            .gap_2()
+                            .py_2()
+                            .child(Icon::new(Glyph::Box).small().text_color(cx.theme().muted_foreground))
+                            .child(caption(
+                                if content.is_empty() {
+                                    "Context compacted".to_owned()
+                                } else {
+                                    content
+                                },
+                                cx,
+                            )),
+                    );
+                    continue;
+                }
                 if role == "tool" {
                     let (call_id, tool_name, preview) = tool_result(&msg["payload"], &content);
                     if let Some((index, output)) = next_tool_execution(outputs, call_id, &placed_outputs) {
@@ -254,6 +500,11 @@ impl Desktop {
                     );
                 } else {
                     let user = role == "user";
+                    let reasoning = text(&msg["payload"]["reasoning"]);
+                    let has_calls = msg["payload"]["tool_calls"].as_array().is_some_and(|a| !a.is_empty());
+                    if !user && content.trim().is_empty() && reasoning.trim().is_empty() && !has_calls {
+                        continue;
+                    }
                     let mut card_div =
                         div()
                             .flex_1()
@@ -268,6 +519,19 @@ impl Desktop {
                             } else {
                                 role
                             }));
+                    if !reasoning.trim().is_empty() {
+                        card_div = card_div.child(
+                            card(cx, radius::GROUP)
+                                .p_2()
+                                .child(caption("Reasoning", cx))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(reasoning),
+                                ),
+                        );
+                    }
                     if let Some(calls) = msg["payload"]["tool_calls"].as_array() {
                         for call in calls {
                             if next_tool_execution(outputs, call["id"].as_str(), &placed_outputs).is_some() {
@@ -303,6 +567,13 @@ impl Desktop {
                     }
                     if !content.is_empty() {
                         card_div = card_div.child(markdown(("agent-msg", mi), &content));
+                    }
+                    if let Some(error) = msg["payload"]["error"].as_str().filter(|e| !e.is_empty()) {
+                        card_div = card_div.child(crate::ember::notice_kind(
+                            error.to_owned(),
+                            crate::ember::NoticeKind::Error,
+                            cx,
+                        ));
                     }
                     body = body.child(row()
                             .items_start()
@@ -363,33 +634,123 @@ impl Desktop {
     fn agent_tool_card(&self, index: usize, output: &Value, fallback: &str, cx: &Context<Self>) -> Div {
         let id = text(&output["id"]);
         let expanded = self.agent_editor.expanded_tool.as_ref() == Some(&id);
+        let status = text(&output["status"]);
+        let failed = matches!(status.as_str(), "failed" | "denied" | "rejected" | "error")
+            || output["error"].as_str().is_some_and(|e| !e.is_empty());
+        let running = matches!(status.as_str(), "running" | "reviewing" | "awaiting-approval" | "pending");
+        let tint = if failed {
+            cx.theme().danger
+        } else if running {
+            cx.theme().warning
+        } else {
+            cx.theme().primary
+        };
         let preview: String = output["error"].as_str()
             .or_else(|| output["output_preview"].as_str())
-            .unwrap_or(fallback).chars().take(900).collect();
+            .unwrap_or(fallback).chars().take(4000).collect();
+        let arguments = text(&output["arguments"]);
+        let args_preview: String = arguments.chars().take(100).collect();
         let artifact = output["artifact_id"].as_str().map(str::to_owned);
+        let truncated = output["truncated"] == true;
         let changed = entries(&output["changed_paths"]).iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
-        let meta = ["environment", "status"].into_iter().filter_map(|key| output[key].as_str()).collect::<Vec<_>>().join(" · ");
-        section_card(cx).gap(px(space::SM))
+        let meta = ["environment", "status"].into_iter().filter_map(|key| output[key].as_str()).filter(|v| !v.is_empty()).collect::<Vec<_>>().join(" · ");
+        let location = output["execution_location"]["daemon_display_name"].as_str().unwrap_or_default();
+        let mut card_div = card(cx, 10.)
+            .when(failed, |c| c.border_color(cx.theme().danger.opacity(0.4)))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(space::SM))
             .child(crate::ember::button(("agent-tool-card", index)).ghost().w_full().cursor_pointer()
+                .accessibility_label(format!("Toggle {} output", text(&output["tool"])))
                 .child(row().w_full().gap(px(space::SM))
-                    .child(Icon::new(Glyph::Wrench).small().text_color(cx.theme().primary))
-                    .child(heading(output["tool"].as_str().unwrap_or("Tool output").to_owned()))
+                    .when(running, |r| r.child(crate::ember::spinner(cx)))
+                    .when(!running, |r| r.child(
+                        Icon::new(if failed { Glyph::CircleAlert } else { Glyph::Wrench })
+                            .small()
+                            .text_color(tint)
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::BODY))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(output["tool"].as_str().unwrap_or("Tool output").to_owned()),
+                    )
+                    .when(!args_preview.is_empty() && args_preview != "{}", |r| {
+                        r.child(
+                            caption(args_preview, cx)
+                                .max_w(px(280.))
+                                .truncate(),
+                        )
+                    })
                     .child(div().flex_1())
-                    .child(caption(meta, cx))
+                    .when(!meta.is_empty(), |r| r.child(caption(meta.clone(), cx)))
                     .child(Icon::new(if expanded { Glyph::ChevronDown } else { Glyph::ChevronRight }).small()))
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.agent_editor.expanded_tool = (!expanded).then(|| id.clone());
                     cx.notify();
-                })))
-            .when(expanded && !preview.is_empty(), |card| card.child(div().rounded(px(radius::GROUP)).p(px(space::SM))
-                .bg(cx.theme().muted).text_size(px(type_scale::LABEL)).child(preview)))
-            .when(expanded && !changed.is_empty(), |card| card.child(caption(format!("Changed: {changed}"), cx)))
-            .when_some(artifact.filter(|_| expanded), |card, artifact| card.child(
-                control(("agent-artifact", index), "Show full output", false, cx)
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        v.open_agent_artifact(artifact.clone(), window, cx);
-                    })),
-            ))
+                })));
+        if expanded {
+            if !arguments.is_empty() && arguments != "{}" {
+                card_div = card_div.child(
+                    column().gap_1().child(caption("Arguments", cx)).child(
+                        div()
+                            .max_h(px(140.))
+                            .overflow_y_scrollbar()
+                            .rounded(px(6.))
+                            .bg(cx.theme().background.opacity(0.55))
+                            .p_2()
+                            .font_family("monospace")
+                            .text_size(px(11.))
+                            .child(arguments),
+                    ),
+                );
+            }
+            if !preview.is_empty() {
+                card_div = card_div.child(
+                    column().gap_1().child(caption("Output", cx)).child(
+                        div()
+                            .max_h(px(260.))
+                            .overflow_y_scrollbar()
+                            .rounded(px(6.))
+                            .bg(cx.theme().background.opacity(0.55))
+                            .p_2()
+                            .font_family("monospace")
+                            .text_size(px(11.))
+                            .when(failed, |d| d.text_color(cx.theme().danger))
+                            .child(preview),
+                    ),
+                );
+            }
+            if let Some(detail) = output["sandbox"]["detail"].as_str().filter(|_| output["sandbox"]["isolated"] == false) {
+                card_div = card_div.child(caption(detail.to_owned(), cx).text_color(cx.theme().warning));
+            }
+            if !changed.is_empty() {
+                card_div = card_div.child(caption(format!("Changed: {changed}"), cx));
+            }
+            let mut meta_parts = Vec::new();
+            if let Some(exit) = output["exit_code"].as_i64() {
+                meta_parts.push(format!("exit {exit}"));
+            }
+            if let Some(ms) = output["duration_ms"].as_u64() {
+                meta_parts.push(format!("{:.1}s", ms as f64 / 1000.));
+            }
+            if !location.is_empty() {
+                meta_parts.push(format!("on {location}"));
+            }
+            if !meta_parts.is_empty() {
+                card_div = card_div.child(caption(meta_parts.join(" · "), cx));
+            }
+            if let Some(artifact) = artifact.filter(|_| truncated) {
+                card_div = card_div.child(
+                    control(("agent-artifact", index), "Show full output", false, cx)
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.open_agent_artifact(artifact.clone(), window, cx);
+                        })),
+                );
+            }
+        }
+        card_div
     }
 
     pub(crate) fn can_change_agent_model(&self) -> bool {
@@ -459,7 +820,7 @@ impl Desktop {
             .child(section_card(cx)
                 .w_full().max_w(px(WORKSPACE_WIDTH))
                 .gap(px(space::SM)).border_color(cx.theme().input).p(px(space::MD))
-                .child(Input::new(&self.fields.agent).appearance(false).bordered(false))
+                .child(Textarea::new(&self.fields.agent).appearance(false).bordered(false).p_0().min_h(px(44.)).text_size(px(type_scale::BODY)).line_height(relative(1.5)))
                 .child(self.agent_command_suggestions(cx))
                 .child(actions))
     }
@@ -508,9 +869,21 @@ impl Desktop {
                     settings.permission_mode == mode_id,
                     cx,
                 )
-                .disabled(self.busy || (mode_id == "skip-permissions" && !self.can_skip_agent_permissions()))
+                .disabled(
+                    self.busy
+                        || (mode_id == "skip-permissions" && !self.can_skip_agent_permissions())
+                        || (mode_id == "sandbox-only"
+                            && self.panel["sandbox"]["sandboxed_execution"] != true),
+                )
                 .when(mode_id == "skip-permissions", |button| button.tooltip(
                     editor::SKIP_PERMISSIONS_WARNING
+                ))
+                .when(mode_id == "sandbox-only", |button| button.tooltip(
+                    if self.panel["sandbox"]["sandboxed_execution"] == true {
+                        "Run only inside the OS sandbox"
+                    } else {
+                        "No OS sandbox is available on this host"
+                    }
                 ))
                 .on_click(cx.listener(move |v, _, window, cx| {
                     v.change_agent_permission(mode_id, window, cx);

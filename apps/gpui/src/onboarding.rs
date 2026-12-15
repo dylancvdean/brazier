@@ -23,6 +23,7 @@ pub struct Welcome {
     pub toolchain: Value,
     pub recommendations: Value,
     pub setup_output: String,
+    pub queued: std::collections::HashSet<String>,
     pub loading: bool,
     pub error: Option<String>,
     pub initialized: bool,
@@ -41,6 +42,30 @@ const FEATURES: &[(&str, &str, &str)] = &[
     ("voice", "Voice (alpha)", "Speak with a model in real time."),
 ];
 
+fn platform_lines(hardware: &Value) -> Vec<String> {
+    let os = text(&hardware["os"]).to_ascii_lowercase();
+    let arch = text(&hardware["architecture"]).to_ascii_lowercase();
+    let mut lines = Vec::new();
+    if os == "macos" {
+        if arch.contains("arm") || arch.contains("aarch64") {
+            lines.push("Apple silicon Mac: MLX text and vision models are supported.".into());
+            lines.push("Metal runs llama.cpp and stable-diffusion.cpp models.".into());
+        } else {
+            lines.push("Intel Mac: MLX models are unavailable; use llama.cpp models.".into());
+        }
+    } else if os == "windows" {
+        lines.push(
+            "Windows: llama.cpp and stable-diffusion.cpp run on CPU or a supported GPU.".into(),
+        );
+    } else if os == "linux" {
+        lines.push(
+            "Linux: llama.cpp runs on CPU, CUDA, ROCm, or Vulkan depending on the host.".into(),
+        );
+    }
+    lines.push("Building or installing custom tools may require uv, git, and a compiler.".into());
+    lines
+}
+
 impl Welcome {
     pub fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let token_input = cx.new(|cx| InputState::new(window, cx).placeholder("hf_…").masked(true));
@@ -55,6 +80,7 @@ impl Welcome {
             toolchain: Value::Null,
             recommendations: Value::Null,
             setup_output: String::new(),
+            queued: Default::default(),
             loading: false,
             error: None,
             initialized: false,
@@ -109,6 +135,52 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.welcome.computer_use
+            && let Some(client) = self.queue_client.as_ref().map(|q| q.api())
+        {
+            self.welcome.loading = true;
+            self.welcome.error = None;
+            let handle = self.runtime.spawn(async move {
+                let data = crate::workspace::get(&client, crate::workspace::MODES).await?;
+                let mut modes = data["modes"].clone();
+                if modes.is_object() && modes["computer"] != true {
+                    modes["computer"] = json!(true);
+                    crate::workspace::post(
+                        &client,
+                        crate::workspace::MODES,
+                        json!({"modes": modes}),
+                    )
+                    .await?;
+                }
+                anyhow::Ok(())
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+                let _ = this.update_in(cx, |v, window, cx| {
+                    v.welcome.loading = false;
+                    match result {
+                        Ok(()) => v.complete_welcome(show_downloads, window, cx),
+                        Err(error) => {
+                            v.welcome.error =
+                                Some(format!("Could not turn on Computer Use mode · {error:#}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        self.complete_welcome(show_downloads, window, cx);
+    }
+
+    fn complete_welcome(
+        &mut self,
+        show_downloads: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut settings = self.appearance.clone();
         if !settings.is_object() {
             settings = json!({});
@@ -116,25 +188,6 @@ impl Desktop {
         settings["welcome_done"] = json!(true);
         if settings::appearance::save(&settings).is_ok() {
             self.appearance = settings;
-        }
-        if self.welcome.computer_use
-            && let Some(client) = self.queue_client.as_ref().map(|q| q.api())
-        {
-            self.runtime.spawn(async move {
-                let modes = crate::workspace::get(&client, crate::workspace::MODES).await;
-                if let Ok(data) = modes {
-                    let mut modes = data["modes"].clone();
-                    if modes.is_object() && modes["computer"] != true {
-                        modes["computer"] = json!(true);
-                        let _ = crate::workspace::post(
-                            &client,
-                            crate::workspace::MODES,
-                            json!({"modes": modes}),
-                        )
-                        .await;
-                    }
-                }
-            });
         }
         if show_downloads {
             self.open_downloads(window, cx);
@@ -277,12 +330,13 @@ impl Desktop {
         .detach();
     }
 
-    fn welcome_load_recommendations(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn welcome_load_recommendations(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
         self.welcome.loading = true;
         self.welcome.error = None;
+        self.welcome.queued.clear();
         let handle = self.runtime.spawn(async move {
             let data = checked(client.request(Method::GET, "/api/v1/models/recommendations"))
                 .await?
@@ -505,8 +559,22 @@ impl Desktop {
                     .overflow_y_scroll()
                     .child(body),
             )
-            .when_some(w.error.as_ref(), |d, err| d.child(notice(err, cx)))
-            .when(w.loading, |d| d.child(caption("Working…", cx)))
+            .when_some(w.error.as_ref(), |d, err| {
+                d.child(crate::ember::notice_kind(
+                    err.clone(),
+                    crate::ember::NoticeKind::Error,
+                    cx,
+                ))
+            })
+            .when(w.loading, |d| {
+                d.child(
+                    row()
+                        .gap_2()
+                        .items_center()
+                        .child(crate::ember::spinner(cx))
+                        .child(caption("Working…", cx)),
+                )
+            })
             .child(div().h(px(1.)).bg(cx.theme().border))
             .child(footer)
     }
@@ -683,27 +751,51 @@ impl Desktop {
             .filter(|s| !s.is_empty() && s != "AUTO")
             .collect::<Vec<_>>()
             .join(" · ");
+            let mut hw_card = section_card(cx).child(caption("Hardware", cx));
             if !summary.is_empty() {
-                col = col.child(
-                    section_card(cx)
-                        .child(caption("Hardware", cx))
-                        .child(summary),
-                );
+                hw_card = hw_card.child(summary);
             }
+            for line in platform_lines(&w.hardware) {
+                hw_card = hw_card.child(caption(line, cx));
+            }
+            col = col.child(hw_card);
         }
+        let tools = w.toolchain["tools"].as_array();
+        let found = tools
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter(|tool| tool["available"].as_bool().unwrap_or(false))
+                    .count()
+            })
+            .unwrap_or_default();
+        let total = tools.map(Vec::len).unwrap_or_default();
         let mut tools_card = section_card(cx).child(
             row()
                 .justify_between()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Host Tools"))
+                .gap_2()
                 .child(
-                    control("welcome-recheck", "Recheck", false, cx)
-                        .disabled(w.loading)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.welcome_check_toolchain(false, cx);
-                        })),
+                    column()
+                        .gap(px(2.))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Host tools"))
+                        .when(total > 0, |d| {
+                            d.child(caption(format!("{found} of {total} found"), cx))
+                        }),
+                )
+                .child(
+                    row()
+                        .gap_2()
+                        .when(w.loading, |r| r.child(crate::ember::spinner(cx)))
+                        .child(
+                            control("welcome-recheck", "Recheck", false, cx)
+                                .disabled(w.loading)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.welcome_check_toolchain(false, cx);
+                                })),
+                        ),
                 ),
         );
-        if let Some(tools) = w.toolchain["tools"].as_array() {
+        if let Some(tools) = tools {
             if tools.is_empty() {
                 tools_card = tools_card.child(caption("Nothing extra to install.", cx));
             } else {
@@ -717,13 +809,17 @@ impl Desktop {
                             .gap_2()
                             .items_start()
                             .child(
-                                Icon::new(if ok { Glyph::Check } else { Glyph::CircleAlert })
-                                    .small()
-                                    .text_color(if ok {
-                                        cx.theme().primary
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    }),
+                                Icon::new(if ok {
+                                    Glyph::CircleCheck
+                                } else {
+                                    Glyph::TriangleAlert
+                                })
+                                .small()
+                                .text_color(if ok {
+                                    cx.theme().success
+                                } else {
+                                    cx.theme().warning
+                                }),
                             )
                             .child(
                                 column()
@@ -742,11 +838,24 @@ impl Desktop {
                 }
             }
         } else if w.loading {
-            tools_card = tools_card.child(caption("Checking toolchain…", cx));
+            tools_card = tools_card.child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .child(crate::ember::spinner(cx))
+                    .child(caption("Checking toolchain…", cx)),
+            );
         }
         col = col.child(tools_card);
         if !w.setup_output.is_empty() {
-            col = col.child(section_card(cx).child(caption(w.setup_output.clone(), cx)));
+            col = col.child(
+                section_card(cx).child(
+                    div()
+                        .font_family("monospace")
+                        .text_size(px(11.))
+                        .child(w.setup_output.clone()),
+                ),
+            );
         }
         col
     }
@@ -914,6 +1023,11 @@ impl Desktop {
             }
             let rec = &w.recommendations["categories"][key];
             if !rec.is_object() {
+                col = col.child(
+                    section_card(cx)
+                        .child(caption(label, cx))
+                        .child(caption("Nothing fits this host yet.", cx)),
+                );
                 continue;
             }
             let name = text(&rec["display_name"]);
@@ -923,35 +1037,69 @@ impl Desktop {
                 name
             };
             let detail = text(&rec["reason"]);
+            let queued_key = format!("{key}:{idx}");
+            let queued = w.queued.contains(&queued_key);
             let rec_clone = rec.clone();
             let action = if let Some(bundle_id) = rec["bundle_id"].as_str() {
                 Command::Bundle(bundle_id.to_owned())
             } else {
                 Command::Recommended(key, rec_clone)
             };
-            col = col.child(
-                section_card(cx).child(
-                    row()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            column()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(caption(label, cx))
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                                .when(!detail.is_empty(), |d| d.child(caption(detail, cx))),
-                        )
-                        .child(
-                            control(("welcome-install", idx), "Install", true, cx).on_click(
-                                cx.listener(move |v, _, _, _| {
-                                    v.start(Job::Work(action.clone()));
-                                }),
-                            ),
-                        ),
-                ),
+            let mut meta = Vec::new();
+            if let Some(quant) = rec["quant"].as_str().filter(|q| !q.is_empty()) {
+                meta.push(quant.to_owned());
+            }
+            if let Some(bytes) = rec["bytes"].as_u64().filter(|b| *b > 0) {
+                meta.push(format!("{:.1} GB", bytes as f64 / 1e9));
+            }
+            if let Some(context) = rec["context_length"].as_u64() {
+                meta.push(format!("{}K context", context / 1024));
+            }
+            if let Some(repo) = rec["repo_id"].as_str().filter(|r| !r.is_empty()) {
+                meta.push(repo.to_owned());
+            }
+            let mut rec_card = section_card(cx)
+                .child(caption(label, cx))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title));
+            if !meta.is_empty() {
+                rec_card = rec_card.child(caption(meta.join(" · "), cx));
+            }
+            if !detail.is_empty() {
+                rec_card = rec_card.child(caption(detail, cx));
+            }
+            if rec["gated"] == true && w.token_source == "none" {
+                rec_card = rec_card.child(caption(
+                    "Gated model · add a Hugging Face token on the previous step before installing.",
+                    cx,
+                ));
+            }
+            if let Some(license) = rec["license"].as_str().filter(|l| !l.is_empty()) {
+                rec_card = rec_card.child(caption(format!("License: {license}"), cx));
+            }
+            if let Some(warning) = rec["unresolved"].as_str().filter(|w| !w.is_empty()) {
+                rec_card = rec_card.child(caption(warning, cx));
+            }
+            let blocked = queued
+                || (rec["gated"] == true && w.token_source == "none")
+                || rec["unresolved"].is_string();
+            rec_card = rec_card.child(
+                control(
+                    ("welcome-install", idx),
+                    if queued { "Queued" } else { "Install" },
+                    true,
+                    cx,
+                )
+                .disabled(blocked)
+                .on_click(cx.listener({
+                    let queued_key = queued_key.clone();
+                    let action = action.clone();
+                    move |v, _, _, _| {
+                        v.welcome.queued.insert(queued_key.clone());
+                        v.start(Job::Work(action.clone()));
+                    }
+                })),
             );
+            col = col.child(rec_card);
         }
         col.child(caption("Find more in Manage → Recommended.", cx))
     }

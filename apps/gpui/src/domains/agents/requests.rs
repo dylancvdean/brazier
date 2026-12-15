@@ -19,6 +19,9 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
             if let Ok(pref) = get(api, preferences::AGENT).await {
                 data["default_runtime_id"] = pref["default_runtime_id"].clone();
             }
+            if let Ok(caps) = get(api, "/api/v1/agent/capabilities").await {
+                data["sandbox"] = caps["sandbox"].clone();
+            }
             data
         }
         Page::Agent(id) => {
@@ -43,7 +46,8 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
             }
             json!({
                 "data":detail["messages"], "session":detail["session"], "sandbox":detail["sandbox"],
-                "tool_executions":detail["tool_executions"], "runs":runs, "approvals":approvals
+                "tool_executions":detail["tool_executions"], "runs":runs, "approvals":approvals,
+                "pending_approvals":detail["pending_approvals"], "grants":detail["grants"]
             })
         }
         Page::Zots => zot_overview(api).await?,
@@ -68,23 +72,22 @@ pub(crate) async fn execute(
 ) -> Result<Option<Page>> {
     use Action::*;
     let page = match action {
-        Decide(id, run, approval, allow, scope) => {
+        Decide(id, run, approval, allow, scope, note) => {
             let approval_id = segment(approval["id"].as_str().context("Missing approval")?)?;
             let path = format!(
                 "{AGENTS}/{}/runs/{}/approvals/{approval_id}",
                 segment(&id)?,
                 segment(&run)?
             );
-            post(
-                api,
-                &path,
-                json!({
-                    "decision": if allow { "approve" } else { "deny" },
-                    "scope": scope,
-                    "expected_execution_location": approval["execution_location"]
-                }),
-            )
-            .await?;
+            let mut body = json!({
+                "decision": if allow { "approve" } else { "deny" },
+                "scope": scope,
+                "expected_execution_location": approval["execution_location"]
+            });
+            if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
+                body["note"] = json!(note.trim());
+            }
+            post(api, &path, body).await?;
             Page::Agent(id)
         }
         CompactAgent(id) => {
@@ -96,8 +99,13 @@ pub(crate) async fn execute(
             .await?;
             Page::Agent(id)
         }
-        DeleteAgent(id) => {
-            checked(api.request(Method::DELETE, &format!("{AGENTS}/{}", segment(&id)?))).await?;
+        DeleteAgent(id, discard_unapplied) => {
+            let mut request =
+                api.request(Method::DELETE, &format!("{AGENTS}/{}", segment(&id)?));
+            if discard_unapplied {
+                request = request.query(&[("discard_unapplied", "true")]);
+            }
+            checked(request).await?;
             Page::Agents
         }
         Resume(id, run) => {
@@ -115,13 +123,16 @@ pub(crate) async fn execute(
             Page::Zots
         }
         EnableZot(name) => {
+            let (timezone, offset) = crate::zots::local_timezone();
             checked(
                 api.request(Method::PUT, "/api/v1/automations/settings")
                     .json(&json!({
                         "enabled": true,
                         "paused": false,
                         "persistent_agent_enabled": true,
-                        "onboarding_completed": true
+                        "onboarding_completed": true,
+                        "timezone": timezone,
+                        "utc_offset_minutes": offset
                     })),
             )
             .await?;
@@ -192,8 +203,24 @@ pub(crate) async fn execute(
         }
         ApplyAgentWorktree(id) => {
             let path = format!("{AGENTS}/{}", segment(&id)?);
-            post(api, &format!("{path}/apply-worktree"), json!({})).await?;
-            *notice = "Applied to source checkout".into();
+            let result: Value = checked(
+                api.request(Method::POST, &format!("{path}/apply-worktree"))
+                    .json(&json!({})),
+            )
+            .await?
+            .json()
+            .await?;
+            let files = result["applied"]["changed_files"].as_u64()
+                .or_else(|| result["applied"]["files"].as_u64())
+                .or_else(|| result["applied"]["changed_paths"].as_array().map(|a| a.len() as u64));
+            *notice = match files {
+                Some(0) => "Source checkout is already up to date".into(),
+                Some(count) => format!(
+                    "Applied {count} {} to source checkout",
+                    if count == 1 { "file" } else { "files" }
+                ),
+                None => "Applied worktree changes to source checkout".into(),
+            };
             Page::Agent(id)
         }
         AgentPermission(id, mode) => {
@@ -434,7 +461,7 @@ mod tests {
         assert!(notice.contains("running in the source checkout"));
         execute(
             &api,
-            Action::Decide("task".into(), "first".into(), snapshot["approvals"]["review"].clone(), true, "once"),
+            Action::Decide("task".into(), "first".into(), snapshot["approvals"]["review"].clone(), true, "once", None),
             &events,
             &mut jobs,
             &mut String::new(),

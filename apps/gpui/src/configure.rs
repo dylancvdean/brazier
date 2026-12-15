@@ -630,14 +630,33 @@ impl Desktop {
     ) -> Stateful<Div> {
         let editor = &self.editor;
         let model = id.to_owned();
+        let kind = editor.original["kind"].as_str().unwrap_or_default();
+        let kind_blurb = match kind {
+            "image" => "Image generation defaults for this model.",
+            "video" => "Video generation defaults for this model.",
+            "voice" => "Realtime voice defaults for this model.",
+            "transcription" => "Speech transcription defaults for this model.",
+            _ => "Chat and reasoning defaults for this model.",
+        };
+        let dirty = editor
+            .collect(cx)
+            .ok()
+            .is_some_and(|profile| profile != editor.original);
         body = body
-            .child(id.to_owned())
-            .child("Settings apply whenever this model is used on the selected host. Clear a field to inherit its default. Launch changes can restart the runtime.")
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(type_scale::TITLE)).child(model_name(id)))
+            .child(caption(format!("{id} · {kind_blurb}"), cx))
+            .child(hint(
+                "Settings apply whenever this model is used on the selected host. Clear a field to inherit its default. Launch changes can restart the runtime.",
+                cx,
+            ))
             .child(
                 row()
                     .gap_2()
+                    .flex_wrap()
                     .child(task("back", "Models", Command::Visit(Page::Models), cx))
-                    .child(control("save-profile", "Save changes", true, cx).on_click(
+                    .child(control("save-profile", "Save changes", true, cx)
+                        .disabled(self.busy || !dirty)
+                        .on_click(
                         cx.listener(move |v, _, _, cx| {
                             match v.editor.collect(cx) {
                                 Ok(profile) => v.start(Job::Work(Command::Profile(
@@ -873,9 +892,9 @@ impl Desktop {
                     .child(heading("Reference voice clip"))
                     .child(caption(
                         if clip.is_empty() {
-                            "No reference clip selected. A clip clones its voice and takes precedence over the built-in voice id."
+                            "No reference clip selected. A clip clones its voice and takes precedence over the built-in voice id.".to_owned()
                         } else {
-                            "A reference clip is set on this host."
+                            format!("Reference clip: {clip}")
                         },
                         cx,
                     ))
@@ -1082,7 +1101,20 @@ impl Editor {
         };
         let loras = compatible("lora");
         let mut card = section_card(cx)
-            .child(heading("LoRA adapters"))
+            .child(
+                row()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(heading("LoRA adapters"))
+                    .child(
+                        control("profile-add-lora", "Add from disk…", false, cx)
+                            .disabled(disabled)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.register_adapter_kind("lora", cx);
+                            })),
+                    ),
+            )
             .child(caption(
                 "A LoRA adjusts this model without replacing it. Only adapters this engine can load are offered.",
                 cx,
@@ -1185,7 +1217,20 @@ impl Editor {
         if allow_control_nets {
             let control_nets = compatible("controlnet");
             let mut card = section_card(cx)
-                .child(heading("ControlNet"))
+                .child(
+                    row()
+                        .justify_between()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(heading("ControlNet"))
+                        .child(
+                            control("profile-add-controlnet", "Add from disk…", false, cx)
+                                .disabled(disabled)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.register_adapter_kind("controlnet", cx);
+                                })),
+                        ),
+                )
                 .child(caption(
                     "A ControlNet steers composition from a reference image. stable-diffusion.cpp applies one enabled ControlNet per job.",
                     cx,
@@ -1332,6 +1377,9 @@ impl Editor {
     pub(crate) fn rows(&self, label_width: f32, disabled: bool, cx: &Context<Desktop>) -> Vec<Div> {
         let mut rows = Vec::new();
         for (fi, (key, ty, input)) in self.fields.iter().enumerate() {
+            if matches!(*key, "speculative_draft_model" | "speculative_draft_type") {
+                continue;
+            }
             let label = profile_field_label(key);
             let field_widget: Div = if *key == "subagent_model" {
                 let current = input.read(cx).value().trim().to_owned();

@@ -213,14 +213,79 @@ impl Desktop {
                     A::ModelManage(requests::Edit::Pirate(Operation::Refresh, q)), cx))
                 .child(row().gap(px(space::SM)).flex_wrap()
                     .child(self.pirate_button("pf-refresh", "Refresh", Operation::Refresh, false, cx))
-                    .child(self.pirate_button("pf-update", "Update Index", Operation::Update,
-                        consent.is_none() || catalogue["updating"] == true, cx))
+                    .child(self.pirate_button(
+                        "pf-update",
+                        if catalogue["updating"] == true {
+                            "Updating index…"
+                        } else if catalogue["count"].as_u64().unwrap_or_default() > 0 {
+                            "Update model list"
+                        } else {
+                            "Download model list"
+                        },
+                        Operation::Update,
+                        consent.is_none() || catalogue["updating"] == true,
+                        cx,
+                    ))
                     .when(self.manage.pirate.query.read(cx).value().trim().split('/').count() == 2, |row| row.child(self.pirate_button(
                         "pf-lookup", "Look Up Repository", Operation::Preview(self.manage.pirate.query.read(cx).value().trim().to_owned(), None), false, cx))))
                 .child(caption(format!("{} models · {} matches{}",
                     catalogue["count"].as_u64().unwrap_or_default(), catalogue["matches"].as_u64().unwrap_or_default(),
                     if catalogue["updating"] == true { " · Updating index…" } else { "" }), cx))
-                .when_some(catalogue["error"].as_str(), |d, error| d.child(notice(error, cx))));
+                .when(catalogue["updating"] == true, |d| {
+                    d.child(row().gap_2().items_center()
+                        .child(crate::ember::spinner(cx))
+                        .child(caption("Updating the model list…", cx)))
+                })
+                .when_some(catalogue["error"].as_str(), |d, error| d.child(crate::ember::notice_kind(error.to_owned(), crate::ember::NoticeKind::Error, cx))));
+        if consent.is_none() {
+            let mut consent_card = card(cx, radius::CARD)
+                .p(px(space::MD))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .bg(cx.theme().warning.opacity(0.08))
+                .border_color(cx.theme().warning.opacity(0.42))
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            Icon::new(Glyph::TriangleAlert)
+                                .small()
+                                .text_color(cx.theme().warning),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Seed completed Pirate Face downloads?"),
+                        ),
+                )
+                .child(hint(
+                    "Seeding shares completed downloads back to peers using your upload limit. You can change this later. Downloads upload pieces while in progress even if seeding is off.",
+                    cx,
+                ));
+            let enable = json!({"seeding_enabled": true});
+            let disable = json!({"seeding_enabled": false});
+            consent_card = consent_card.child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        control("pf-consent-seed", "Yes, seed completed downloads", true, cx)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.pirate(Operation::Settings(enable.clone()), cx);
+                            })),
+                    )
+                    .child(
+                        control("pf-consent-no-seed", "No, do not seed", false, cx)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.pirate(Operation::Settings(disable.clone()), cx);
+                            })),
+                    ),
+            );
+            panel = panel.child(consent_card);
+        }
         if settings.is_object() {
             panel = panel.child(self.pirate_settings(settings, data["key_configured"] == true, cx));
         }
@@ -238,6 +303,19 @@ impl Desktop {
             let total = stats["total_bytes"].as_u64().unwrap_or_default() as f64 / 1e6;
             let fallback = torrent["http_fallback"] == true;
             let paused = stats.is_null() || stats["state"] == "paused";
+            let downloaded = stats["progress_bytes"].as_u64().unwrap_or_default();
+            let total_bytes = stats["total_bytes"].as_u64().unwrap_or_default();
+            let progress = if total_bytes > 0 {
+                (downloaded as f32 / total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let uploaded = stats["uploaded_bytes"].as_u64().unwrap_or_default() as f64 / 1e6;
+            let ratio = stats["ratio"].as_f64().unwrap_or_default();
+            let download_rate = stats["download_rate"].as_u64().unwrap_or_default() as f64 / 1e6;
+            let upload_rate = stats["upload_rate"].as_u64().unwrap_or_default() as f64 / 1e6;
+            let peers = stats["peers"].as_u64().unwrap_or_default();
+            let seeds = stats["seeds"].as_u64().unwrap_or_default();
             let mut actions = row().gap(px(space::SM)).flex_wrap();
             for (op, label, disabled) in [
                 (
@@ -281,7 +359,8 @@ impl Desktop {
                             if fallback {
                                 "HTTP fallback".to_owned()
                             } else {
-                                text(&stats["state"])
+                                let state = text(&stats["state"]);
+                                if state.is_empty() { "queued".into() } else { state }
                             },
                             if torrent["installed"] == true {
                                 " · Installed"
@@ -291,8 +370,33 @@ impl Desktop {
                         ),
                         cx,
                     ))
+                    .when(!stats.is_null() && !fallback, |d| {
+                        d.child(
+                            div()
+                                .h(px(5.))
+                                .w_full()
+                                .rounded_full()
+                                .bg(cx.theme().secondary)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(progress))
+                                        .rounded_full()
+                                        .bg(cx.theme().primary),
+                                ),
+                        )
+                        .child(caption(
+                            format!(
+                                "↑ {uploaded:.1} MB · ratio {ratio:.2} · ↓ {download_rate:.2} MB/s · ↑ {upload_rate:.2} MB/s · {peers} peers · {seeds} seeds",
+                            ),
+                            cx,
+                        ))
+                    })
+                    .when_some(torrent["output_dir"].as_str().or_else(|| torrent["path"].as_str()), |d, path| {
+                        d.child(caption(format!("Output · {path}"), cx))
+                    })
                     .when_some(torrent["error"].as_str(), |d, error| {
-                        d.child(notice(error, cx))
+                        d.child(crate::ember::notice_kind(error.to_owned(), crate::ember::NoticeKind::Error, cx))
                     })
                     .child(actions),
             );
@@ -308,8 +412,31 @@ impl Desktop {
                         .child(
                             column()
                                 .flex_1()
-                                .child(repo.clone())
-                                .child(caption(text(&listing["fit_note"]), cx)),
+                                .min_w_0()
+                                .child(div().font_weight(FontWeight::MEDIUM).child(repo.clone()))
+                                .when(!text(&listing["fit_note"]).is_empty(), |d| {
+                                    d.child(caption(text(&listing["fit_note"]), cx))
+                                })
+                                .child(caption({
+                                    let mut meta = Vec::new();
+                                    if let Some(quant) = listing["recommended_quant"]
+                                        .as_str()
+                                        .or_else(|| listing["quant"].as_str())
+                                        .filter(|q| !q.is_empty())
+                                    {
+                                        meta.push(format!("Recommended: {quant}"));
+                                    }
+                                    if let Some(bytes) = listing["estimated_bytes"]
+                                        .as_u64()
+                                        .or_else(|| listing["size_bytes"].as_u64())
+                                    {
+                                        meta.push(format!("{:.1} GB", bytes as f64 / 1e9));
+                                    }
+                                    if let Some(url) = listing["url"].as_str().filter(|u| !u.is_empty()) {
+                                        meta.push(url.to_owned());
+                                    }
+                                    meta.join(" · ")
+                                }, cx)),
                         )
                         .child(self.pirate_button(
                             ("pf-choose-files", i),
@@ -331,23 +458,24 @@ impl Desktop {
                 "Choose whether to keep sharing completed torrents. 0 means unlimited.",
                 cx,
             ));
-        let mut choices = row().gap(px(space::SM)).flex_wrap();
-        for (i, (label, enabled)) in [
-            ("Seed Completed Downloads", true),
-            ("Do Not Seed After Download", false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            choices = choices.child(self.pirate_button(
-                ("seed-choice", i),
-                label,
-                Operation::Settings(json!({"seeding_enabled":enabled})),
-                settings["seeding_enabled"] == enabled,
+        let seeding = settings["seeding_enabled"] == true;
+        card = card
+            .child(
+                crate::ember::toggle("pf-seeding")
+                    .label("Seed completed downloads")
+                    .checked(seeding)
+                    .disabled(self.busy)
+                    .on_change(cx.listener(|v, on, _, cx| {
+                        v.pirate(
+                            Operation::Settings(json!({"seeding_enabled": *on})),
+                            cx,
+                        );
+                    })),
+            )
+            .child(hint(
+                "When off, completed downloads stop uploading. In-progress torrents may still exchange pieces.",
                 cx,
             ));
-        }
-        card = card.child(choices);
         for (i, (_, label)) in LIMITS.iter().enumerate() {
             card = card.child(caption(*label, cx)).child(
                 crate::ember::field(&self.manage.pirate.limits[i], cx)
@@ -380,7 +508,7 @@ impl Desktop {
             if configured {
                 "Community key saved on host"
             } else {
-                "Optional community key for gated models"
+                "Optional community key for gated models. Get a key from the Pirate Face community site and paste it here; it is stored only on this host."
             },
             cx,
         ))
@@ -393,7 +521,10 @@ impl Desktop {
                 ))
                 .child(
                     control("save-pirate-key", "Save Key", false, cx)
-                        .disabled(self.busy)
+                        .disabled(
+                            self.busy
+                                || self.manage.pirate.key.read(cx).value().trim().is_empty(),
+                        )
                         .on_click(cx.listener(|v, _, _w, cx| {
                             let key = v.manage.pirate.key.read(cx).value().trim().to_owned();
                             if !key.is_empty() {
@@ -416,13 +547,33 @@ impl Desktop {
     fn pirate_preview(&self, preview: &Value, seeding: Option<bool>, cx: &Context<Self>) -> Div {
         let form = &self.manage.pirate;
         let repo = text(&preview["requested_repo"]);
-        let mut card = section_card(cx).child(heading(repo.clone())).child(caption(
+        let mut card = section_card(cx).child(
+            row()
+                .gap_2()
+                .flex_wrap()
+                .child(heading(repo.clone()))
+                .when(preview["listing"]["gated"] == true, |r| {
+                    r.child(crate::ember::badge("Gated", crate::ember::Tone::Warning, cx))
+                }),
+        ).child(caption(
             format!(
                 "Revision {} · choose all shards for split GGUFs or all snapshot files for MLX.",
                 text(&preview["listing"]["revision"])
             ),
             cx,
-        ));
+        ))
+        .when_some(
+            preview["listing"]["license"].as_str().or_else(|| preview["license"].as_str()).filter(|l| !l.is_empty()),
+            |d, license| d.child(caption(format!("License: {license}"), cx)),
+        )
+        .when_some(
+            preview["listing"]["url"].as_str().or_else(|| preview["url"].as_str()).filter(|u| !u.is_empty()),
+            |d, url| d.child(caption(format!("Model page: {url}"), cx)),
+        )
+        .when_some(
+            preview["fit_note"].as_str().or_else(|| preview["listing"]["fit_note"].as_str()).filter(|f| !f.is_empty()),
+            |d, fit| d.child(hint(format!("Fit: {fit}"), cx)),
+        );
         let mut variants = row().gap(px(space::SM)).flex_wrap();
         for (i, quant) in entries(&preview["listing"]["quants"]).iter().enumerate() {
             let name = text(&quant["quant"]);
@@ -435,6 +586,48 @@ impl Desktop {
             ));
         }
         card = card.child(variants);
+        let all_paths: Vec<String> = entries(&preview["files"])
+            .iter()
+            .map(|file| text(&file["path"]))
+            .collect();
+        let all_selected = !all_paths.is_empty()
+            && all_paths.iter().all(|path| form.selected.contains(path));
+        let selected_bytes: u64 = entries(&preview["files"])
+            .iter()
+            .filter(|file| form.selected.contains(&text(&file["path"])))
+            .filter_map(|file| file["size"].as_u64())
+            .sum();
+        card = card.child(
+            row()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    control("pirate-select-all", "Select all", false, cx)
+                        .disabled(self.busy || all_selected)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            for path in &all_paths {
+                                v.manage.pirate.selected.insert(path.clone());
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    control("pirate-clear-selection", "Clear selection", false, cx)
+                        .disabled(self.busy || form.selected.is_empty())
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.manage.pirate.selected.clear();
+                            cx.notify();
+                        })),
+                )
+                .child(caption(
+                    format!(
+                        "{} selected · {:.1} MB",
+                        form.selected.len(),
+                        selected_bytes as f64 / 1e6
+                    ),
+                    cx,
+                )),
+        );
         for (i, file) in entries(&preview["files"]).iter().enumerate() {
             let path = text(&file["path"]);
             card = card.child(

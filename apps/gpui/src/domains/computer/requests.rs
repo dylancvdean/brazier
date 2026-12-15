@@ -16,14 +16,15 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
         Page::Computer => {
             let mut data = get(api, COMPUTER).await?;
             data["local_control"] = json!(api.has_local_control());
-            if data["local_control"] == true && cfg!(target_os = "linux") {
-                data["input_guard"] = serde_json::to_value(input_guard::status().await)?;
-            }
-            if super::chat_hook::can_use_desktop_target(
-                api.is_local(),
-                cfg!(windows),
-            ) {
+            if super::chat_hook::can_use_desktop_target(api.is_local(), cfg!(windows)) {
                 data["permissions"] = get(api, "/api/v1/computer/permissions").await?;
+            }
+            if data["local_control"] == true
+                && cfg!(target_os = "linux")
+                && (data["permissions"]["display_server"] == "wayland"
+                    || data["permissions"]["platform"] == "wayland")
+            {
+                data["input_guard"] = serde_json::to_value(input_guard::status().await)?;
             }
             data
         }
@@ -134,8 +135,8 @@ pub(crate) async fn execute(
                 json!({}),
             )
             .await?;
-            events.unbounded_send(Event::BrowserResolved(id, None))?;
-            Page::Computer
+            events.unbounded_send(Event::BrowserResolved(id.clone(), None))?;
+            Page::Steps(id)
         }
         DeleteComputer(id) => {
             checked(api.request(Method::DELETE, &format!("{COMPUTER}/{}", segment(&id)?))).await?;

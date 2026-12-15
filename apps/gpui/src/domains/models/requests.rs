@@ -78,6 +78,7 @@ pub(crate) enum Edit {
     BuildPlan(Value),
     SetBinding(String, Option<String>),
     ClearFinished,
+    SuppressRecommendations(bool),
     Pirate(super::pirate::Operation, String),
 }
 
@@ -148,6 +149,16 @@ async fn runtime_data(api: &Daemon, probe: bool) -> Result<Value> {
     } else {
         status.unwrap_or_default()
     };
+    let (llama_managed, whisper_managed, sdcpp_managed) = tokio::join!(
+        get(api, "/api/v1/engines/llama.cpp/managed-status"),
+        get(api, "/api/v1/engines/whisper.cpp/managed-status"),
+        get(api, "/api/v1/engines/stable-diffusion.cpp/managed-status"),
+    );
+    let managed = json!({
+        "llama.cpp": llama_managed.unwrap_or(Value::Null),
+        "whisper.cpp": whisper_managed.unwrap_or(Value::Null),
+        "stable-diffusion.cpp": sdcpp_managed.unwrap_or(Value::Null),
+    });
     let diagnostics = [
         "llama_binary",
         "llama_probe",
@@ -169,7 +180,7 @@ async fn runtime_data(api: &Daemon, probe: bool) -> Result<Value> {
             .collect(),
     );
     Ok(
-        json!({"data":list?,"hardware":hardware?,"runtime_settings":settings,"diagnostics":diagnostics,"probed":probe}),
+        json!({"data":list?,"hardware":hardware?,"runtime_settings":settings,"diagnostics":diagnostics,"managed":managed,"probed":probe}),
     )
 }
 
@@ -269,7 +280,11 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
                 "adapters": adapters["data"],
             })
         }
-        Page::Recommendations => get(api, "/api/v1/recommendations").await?,
+        Page::Recommendations => {
+            let mut data = get(api, "/api/v1/recommendations").await?;
+            data["setups"] = json!(api.list("/api/v1/recommendations/setups").await.unwrap_or_default());
+            data
+        },
         Page::Archives(source) => archive_library(api, source, false).await?,
         Page::Knowledge => get(api, "/api/v1/knowledge/sources").await?,
         Page::Models => {
@@ -281,10 +296,12 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
                 .ok();
             let bindings = get(api, "/api/v1/models/bindings").await.ok();
             let runtimes = api.list("/api/v1/runtimes?include_system=true").await.ok();
+            let profiles = get(api, PROFILES).await.ok();
             json!({"runtime_settings":settings,
                 "library_suggestions":paths.map(|mut p| p["suggestions"].take()),
                 "bindings":bindings.map(|mut b| b["bindings"].take()),
-                "runtimes":runtimes})
+                "runtimes":runtimes,
+                "profiles":profiles.map(|mut p| p["models"].take()).unwrap_or_else(|| json!({}))})
         }
         Page::Runtimes => runtime_data(api, false).await?,
         Page::Files(repo) => hub_files_data(api, repo, "llama.cpp").await?,
@@ -410,6 +427,19 @@ pub(crate) async fn execute(
                 checked(api.request(Method::PUT, path).json(&updated)).await?;
                 *notice = "Pack registry saved".into();
                 Page::Archives("packs")
+            }
+            Edit::SuppressRecommendations(suppressed) => {
+                checked(
+                    api.request(Method::PUT, "/api/v1/recommendations/state")
+                        .json(&json!({"suppressed": suppressed})),
+                )
+                .await?;
+                *notice = if suppressed {
+                    "Recommendation change notices are off".into()
+                } else {
+                    "Recommendation change notices are on".into()
+                };
+                Page::Recommendations
             }
             Edit::Settings(page, change) => {
                 let (_, message) = preferences::save(api, change).await?;

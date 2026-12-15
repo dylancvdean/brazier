@@ -82,9 +82,11 @@ impl Options {
 pub enum Poll {
     Chat(String),
     Agent(String),
+    Zots(String),
     Models,
     Downloads,
     Devices,
+    Generation,
 }
 
 pub enum Job {
@@ -178,6 +180,8 @@ pub enum Event {
     Stats(Value),
     AgentCreated(String),
     ZotCreated(String),
+    ZotPoll(Value, String, Vec<Value>, Vec<Value>),
+    GenerationActivity(Value),
     AgentSent(String, Value),
     AgentSnapshot(String, Value),
     Polled(Option<String>),
@@ -630,6 +634,7 @@ fn round_frame(
             name: name.into(),
             args: text(&tool["arguments"]),
             result: text(&tool["output"]),
+            is_error: tool["is_error"] == true,
         }))?;
     }
     if v["brazier"]["generation"].is_object() {
@@ -1831,10 +1836,43 @@ pub async fn run(mut jobs: UnboundedReceiver<Job>, events: Events) {
                     }
                     Poll::Chat(id) => sync(host, &events, &id).await,
                     Poll::Models => refresh(host, &events).await,
+                    Poll::Generation => {
+                        let data = crate::workspace::get(host, "/api/v1/generate/active").await?;
+                        events.unbounded_send(Event::GenerationActivity(data))?;
+                        Ok(())
+                    }
                     Poll::Agent(id) => {
                         let page = crate::workspace::Page::Agent(id.clone());
                         let data = crate::workspace::visit(host, &page).await?;
                         events.unbounded_send(Event::AgentSnapshot(id, data))?;
+                        Ok(())
+                    }
+                    Poll::Zots(id) => {
+                        let overview = crate::domains::agents::requests::zot_overview(host).await?;
+                        let (messages, activity) = if id.is_empty() {
+                            (Vec::new(), Vec::new())
+                        } else {
+                            let safe = crate::workspace::segment(&id)?;
+                            let messages = crate::workspace::get(
+                                host,
+                                &format!("/api/v1/automations/agents/{safe}/messages"),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|value| {
+                                value["data"]
+                                    .as_array()
+                                    .or_else(|| value["messages"].as_array())
+                                    .cloned()
+                            })
+                            .unwrap_or_default();
+                            let activity = host
+                                .list("/api/v1/automations/activity")
+                                .await
+                                .unwrap_or_default();
+                            (messages, activity)
+                        };
+                        events.unbounded_send(Event::ZotPoll(overview, id, messages, activity))?;
                         Ok(())
                     }
                 }

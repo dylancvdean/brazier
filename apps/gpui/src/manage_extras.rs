@@ -1,5 +1,6 @@
 use super::*;
 use crate::daemon::checked;
+use crate::panels::entries;
 use reqwest::Method;
 use serde_json::json;
 
@@ -52,6 +53,7 @@ pub struct ManageState {
     pub model_sort: ModelSort,
     pub deleting_model: Option<String>,
     pub adapters: Vec<Value>,
+    pub deleting_adapter: Option<String>,
     pub discover_source: DiscoverSource,
     pub discover_engine: &'static str,
     pub hf_token_input: Entity<InputState>,
@@ -106,6 +108,7 @@ impl ManageState {
             model_sort: ModelSort::Largest,
             deleting_model: None,
             adapters: Vec::new(),
+            deleting_adapter: None,
             discover_source: DiscoverSource::HuggingFace,
             discover_engine: "llama.cpp",
             hf_token_input,
@@ -238,7 +241,7 @@ impl Desktop {
         .detach();
     }
 
-    pub fn register_adapter_file(&mut self, cx: &mut Context<Self>) {
+    pub fn register_adapter_kind(&mut self, kind: &'static str, cx: &mut Context<Self>) {
         let pick = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -263,7 +266,7 @@ impl Desktop {
                         checked(
                             client
                                 .request(Method::POST, "/api/v1/adapters/register")
-                                .json(&json!({ "kind": "lora", "name": name, "path": path_str })),
+                                .json(&json!({ "kind": kind, "name": name, "path": path_str })),
                         )
                         .await?;
                         anyhow::Ok(())
@@ -379,6 +382,37 @@ impl Desktop {
                 }
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    pub fn confirm_delete_runtime(
+        &mut self,
+        runtime_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Delete runtime?",
+            Some("Remove this runtime from Brazier? The engine files managed by Brazier are removed. This cannot be undone."),
+            &[
+                PromptButton::Cancel("Cancel".into()),
+                PromptButton::Other("Delete runtime".into()),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(1) {
+                let _ = this.update_in(cx, |v, _, cx| {
+                    if !v.busy {
+                        v.delete_runtime_id(runtime_id.clone(), cx);
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -518,11 +552,15 @@ impl Desktop {
                     .child(
                         div()
                             .flex_1()
-                            .child(crate::ember::field(&self.manage.hf_token_input, cx).small()),
+                            .child(
+                                crate::ember::field(&self.manage.hf_token_input, cx)
+                                    .small()
+                                    .aria_label("Hugging Face token"),
+                            ),
                     )
                     .child(
                         control("save-hf-token", "Save token", true, cx)
-                            .disabled(!has_input || self.manage.loading)
+                            .disabled(!has_input || self.manage.loading || self.busy)
                             .on_click(cx.listener(|v, _, window, cx| {
                                 let token =
                                     v.manage.hf_token_input.read(cx).value().trim().to_owned();
@@ -562,7 +600,9 @@ impl Desktop {
                             })),
                     )
                     .when(src == "stored", |r| {
-                        r.child(control("clear-hf-token", "Clear", false, cx).on_click(
+                        r.child(control("clear-hf-token", "Clear", false, cx)
+                            .disabled(self.busy)
+                            .on_click(
                             cx.listener(|v, _, _, cx| {
                                 let Some(client) = v.queue_client.as_ref().map(|q| q.api()) else {
                                     return;
@@ -590,9 +630,9 @@ impl Desktop {
             )
             .child(caption(
                 match src {
-                    "stored" => "Token saved on host for gated models.",
+                    "stored" => "Token saved on host for gated models. Stored locally with owner-only permissions.",
                     "environment" => "Using HF_TOKEN from environment.",
-                    _ => "Optional token for license-gated Hugging Face models.",
+                    _ => "Optional token for license-gated Hugging Face models. Create one at huggingface.co/settings/tokens with read access.",
                 },
                 cx,
             ))
@@ -608,8 +648,23 @@ impl Desktop {
                         .child("Adapters (LoRA / ControlNet)"),
                 )
                 .child(
-                    control("add-adapter", "Register local file…", false, cx)
-                        .on_click(cx.listener(|v, _, _, cx| v.register_adapter_file(cx))),
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            control("add-adapter", "Add LoRA…", false, cx)
+                                .disabled(self.busy)
+                                .on_click(
+                                    cx.listener(|v, _, _, cx| v.register_adapter_kind("lora", cx)),
+                                ),
+                        )
+                        .child(
+                            control("add-controlnet", "Add ControlNet…", false, cx)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.register_adapter_kind("controlnet", cx)
+                                })),
+                        ),
                 ),
         );
         if self.manage.adapters.is_empty() {
@@ -619,24 +674,74 @@ impl Desktop {
             let id = text(&a["id"]);
             let name = text(&a["name"]);
             let kind = text(&a["kind"]);
+            let engines = entries(&a["engines"])
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let size = a["size_bytes"]
+                .as_u64()
+                .map(|b| format!("{:.1} MB", b as f64 / 1e6));
+            let external = a["external"] == true || a["read_only"] == true;
+            let detail = [
+                Some(kind.clone()),
+                (!engines.is_empty()).then_some(engines),
+                size,
+                external.then(|| "External".into()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+            let pending = self.manage.deleting_adapter.as_deref() == Some(id.as_str());
+            let del_id = id.clone();
             card_div = card_div.child(
                 row()
                     .pt_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .justify_between()
+                    .gap_2()
                     .child(
                         column()
+                            .flex_1()
+                            .min_w_0()
                             .child(if name.is_empty() { id.clone() } else { name })
-                            .child(caption(kind, cx)),
+                            .child(caption(detail, cx)),
                     )
-                    .child(
-                        control(("del-adapter", i), "Forget", false, cx)
-                            .danger()
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.delete_adapter(id.clone(), cx);
-                            })),
-                    ),
+                    .when(pending, |r| {
+                        r.child(
+                            row()
+                                .gap_2()
+                                .child(
+                                    control(("confirm-del-adapter", i), "Confirm", true, cx)
+                                        .danger()
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.manage.deleting_adapter = None;
+                                            v.delete_adapter(del_id.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    control(("cancel-del-adapter", i), "Cancel", false, cx)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.manage.deleting_adapter = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(!pending, |r| {
+                        let del_id = id.clone();
+                        r.child(
+                            control(("del-adapter", i), "Forget", false, cx)
+                                .danger()
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.manage.deleting_adapter = Some(del_id.clone());
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             );
         }
         card_div

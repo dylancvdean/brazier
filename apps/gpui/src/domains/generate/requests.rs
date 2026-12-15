@@ -15,12 +15,14 @@ use tokio::sync::mpsc::UnboundedReceiver;
 pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
         Page::Generate => {
-            let (history, bundles, runtime, capabilities, models) = tokio::join!(
+            let (history, bundles, runtime, capabilities, models, profiles, hardware) = tokio::join!(
                 get(api, "/api/v1/generate/history"),
                 get(api, "/api/v1/models/sdcpp/catalog"),
                 get(api, "/api/v1/runtime/settings"),
                 get(api, "/api/v1/capabilities"),
                 api.list("/v1/models"),
+                get(api, "/api/v1/models/settings"),
+                get(api, "/api/v1/hardware"),
             );
             let mut history = history?;
             history["bundles"] = bundles.unwrap_or_default()["data"].clone();
@@ -30,6 +32,11 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
             if let Ok(models) = models {
                 history["models"] = json!(models);
             }
+            history["profiles"] = profiles
+                .ok()
+                .map(|mut value| value["models"].take())
+                .unwrap_or_else(|| json!({}));
+            history["hardware"] = hardware.unwrap_or_default();
             history
         }
         _ => Value::Null,
@@ -130,6 +137,10 @@ pub(crate) async fn execute(
             }
             result?;
             Page::Generate
+        }
+        CancelGenerate => {
+            post(api, "/api/v1/generate/cancel", json!({})).await?;
+            return Ok(None);
         }
         Preview(ref blob) | PlayVideo(ref blob) | Save(ref blob) => {
             let hash = text(&blob["sha256"]);

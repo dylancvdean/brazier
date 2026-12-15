@@ -1,10 +1,11 @@
 //! GitHub publishes both legacy and native installers. Only consider releases
 //! with the GPUI marker, a matching architecture and a complete checksum set.
-use super::{Desktop, control};
+use super::{Desktop, control, row};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{StreamExt, channel::mpsc};
-use gpui_kit::{Context as ViewContext, Div, Stateful, prelude::*};
+use gpui_kit::component::{ActiveTheme, Disableable};
+use gpui_kit::{Context as ViewContext, Div, Stateful, div, prelude::*, px, relative};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,7 +23,7 @@ enum State {
     Failed(String),
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct UpdatePreferences {
     check_on_startup: bool,
@@ -122,10 +123,15 @@ impl Updater {
     }
 
     fn toggle_preference(&mut self, startup: bool) {
-        let next = UpdatePreferences {
-            check_on_startup: self.preferences.check_on_startup ^ startup,
-            auto_download: self.preferences.auto_download ^ !startup,
-        };
+        let mut next = self.preferences.clone();
+        if startup {
+            next.check_on_startup = !next.check_on_startup;
+            if !next.check_on_startup {
+                next.auto_download = false;
+            }
+        } else {
+            next.auto_download = !next.auto_download;
+        }
         match next.save(&self.path) {
             Ok(()) => {
                 self.preferences = next;
@@ -179,45 +185,90 @@ impl Updater {
 
     pub fn panel(&self, mut body: Stateful<Div>, cx: &ViewContext<Desktop>) -> Stateful<Div> {
         if let Err(error) = asset() {
-            return body.child(crate::ember::caption(error.to_string(), cx));
+            return body.child(crate::ember::notice_kind(
+                error.to_string(),
+                crate::ember::NoticeKind::Warning,
+                cx,
+            ));
         }
-        let mut prefs = crate::ember::section_card(cx)
+        let prefs = crate::ember::section_card(cx)
             .child(crate::heading("Update Preferences"))
             .child(crate::ember::caption(
                 "Downloads are signature-checked. You choose when to install and restart.",
                 cx,
-            ));
-        for (startup, label, enabled) in [
-            (
-                true,
-                "Check for updates on startup",
-                self.preferences.check_on_startup,
-            ),
-            (
-                false,
-                "Download available updates automatically",
-                self.preferences.auto_download,
-            ),
-        ] {
-            prefs = prefs.child(
-                crate::ember::choice_button(label, label, enabled, cx).on_click(cx.listener(
-                    move |v, _, _, cx| {
-                        v.updater.toggle_preference(startup);
+            ))
+            .child(
+                crate::ember::toggle("update-check-on-startup")
+                    .label("Check for updates on startup")
+                    .checked(self.preferences.check_on_startup)
+                    .disabled(matches!(
+                        self.state,
+                        State::Checking | State::Downloading(..)
+                    ))
+                    .on_change(cx.listener(|v, _, _, cx| {
+                        v.updater.toggle_preference(true);
                         cx.notify();
-                    },
-                )),
-            );
-        }
+                    })),
+            )
+            .child(
+                crate::ember::toggle("update-auto-download")
+                    .label("Download available updates automatically")
+                    .checked(self.preferences.auto_download)
+                    .disabled(
+                        !self.preferences.check_on_startup
+                            || matches!(self.state, State::Checking | State::Downloading(..)),
+                    )
+                    .on_change(cx.listener(|v, _, _, cx| {
+                        v.updater.toggle_preference(false);
+                        cx.notify();
+                    })),
+            )
+            .when(!self.preferences.check_on_startup, |d| {
+                d.child(crate::ember::caption(
+                    "Turn on startup checks before enabling automatic downloads.",
+                    cx,
+                ))
+            });
         body = body.child(prefs.when_some(self.preference_error.as_ref(), |d, error| {
-            d.child(crate::ember::notice(error, cx))
+            d.child(crate::ember::notice_kind(
+                error.clone(),
+                crate::ember::NoticeKind::Error,
+                cx,
+            ))
         }));
+        let installed = format!("Installed version · v{}", env!("CARGO_PKG_VERSION"));
+        let mut status = crate::ember::section_card(cx)
+            .child(crate::heading("Desktop updates"))
+            .child(crate::ember::caption(installed, cx));
         match &self.state {
-            State::Idle => {}
-            State::Checking => return body.child("Checking for updates…"),
-            State::Current => body = body.child("No newer compatible release found."),
-            State::Failed(error) => body = body.child(error.clone()),
+            State::Idle => {
+                status = status.child(crate::ember::caption("No update check has run yet.", cx));
+            }
+            State::Checking => {
+                status = status.child(
+                    row()
+                        .gap_2()
+                        .items_center()
+                        .child(crate::ember::spinner(cx))
+                        .child("Checking for updates…"),
+                );
+            }
+            State::Current => {
+                status = status.child(crate::ember::notice_kind(
+                    "Brazier Desktop is up to date.",
+                    crate::ember::NoticeKind::Success,
+                    cx,
+                ));
+            }
+            State::Failed(error) => {
+                status = status.child(crate::ember::notice_kind(
+                    error.clone(),
+                    crate::ember::NoticeKind::Error,
+                    cx,
+                ));
+            }
             State::Available(version) => {
-                body = body
+                status = status
                     .child(format!("Brazier {version} is available."))
                     .child(
                         control("download-update", "Download update", true, cx).on_click(
@@ -233,19 +284,53 @@ impl Updater {
                     Some(total) => format!("{} of {} MB", bytes / 1_000_000, total / 1_000_000),
                     None => format!("{} MB", bytes / 1_000_000),
                 };
-                return body.child(format!("Downloading · {progress}")).child(
-                    control("cancel-update", "Cancel download", false, cx).on_click(cx.listener(
-                        |v, _, _, _| {
-                            if let Some(cancel) = v.updater.cancel.take() {
-                                let _ = cancel.send(());
-                            }
-                        },
-                    )),
-                );
+                let frac = match size {
+                    Some(total) if *total > 0 => {
+                        Some((*bytes as f32 / *total as f32).clamp(0.0, 1.0))
+                    }
+                    _ => None,
+                };
+                status = status
+                    .child(
+                        row()
+                            .gap_2()
+                            .items_center()
+                            .child(crate::ember::spinner(cx))
+                            .child(format!("Downloading · {progress}")),
+                    )
+                    .when_some(frac, |d, frac| {
+                        d.child(
+                            div()
+                                .h(px(5.))
+                                .w_full()
+                                .rounded_full()
+                                .bg(cx.theme().secondary)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(frac))
+                                        .rounded_full()
+                                        .bg(cx.theme().primary),
+                                ),
+                        )
+                    })
+                    .child(
+                        control("cancel-update", "Cancel download", false, cx).on_click(
+                            cx.listener(|v, _, _, _| {
+                                if let Some(cancel) = v.updater.cancel.take() {
+                                    let _ = cancel.send(());
+                                }
+                            }),
+                        ),
+                    );
             }
             State::Verified(_) => {
-                return body
-                    .child("Update verified. Save your work before restarting.")
+                status = status
+                    .child(crate::ember::notice_kind(
+                        "Update verified. Save your work before restarting.",
+                        crate::ember::NoticeKind::Info,
+                        cx,
+                    ))
                     .child(
                         control("install-update", "Install and restart", true, cx).on_click(
                             cx.listener(|v, _, _, cx| {
@@ -258,7 +343,9 @@ impl Updater {
                                 {
                                     match package.install() {
                                         Ok(()) => cx.quit(),
-                                        Err(e) => v.updater.state = State::Failed(format!("{e:#}")),
+                                        Err(error) => {
+                                            v.updater.state = State::Failed(format!("{error:#}"));
+                                        }
                                     }
                                 }
                                 cx.notify();
@@ -267,14 +354,25 @@ impl Updater {
                     );
             }
         }
-        body.child(
-            control("check-updates", "Check for Updates…", true, cx).on_click(cx.listener(
-                |v, _, _, cx| {
-                    v.updater.check();
-                    cx.notify();
+        let checking = matches!(self.state, State::Checking | State::Downloading(..));
+        status = status.child(
+            control(
+                "check-updates",
+                if checking {
+                    "Checking…"
+                } else {
+                    "Check for Updates…"
                 },
-            )),
-        )
+                true,
+                cx,
+            )
+            .disabled(checking)
+            .on_click(cx.listener(|v, _, _, cx| {
+                v.updater.check();
+                cx.notify();
+            })),
+        );
+        body.child(status)
     }
 }
 

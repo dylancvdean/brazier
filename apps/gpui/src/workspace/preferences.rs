@@ -178,7 +178,12 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
             Automations
         }
     };
-    Ok((section, "Saved".into()))
+    let message = match section {
+        Server => "Server settings saved and applied",
+        Automations => "Automation settings saved",
+        _ => "Saved",
+    };
+    Ok((section, message.into()))
 }
 
 // Issue a normal revocable inference client. The host keeps the hash and
@@ -186,7 +191,7 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
 pub(crate) async fn issue_key(api: &Daemon, name: &str) -> Result<(Value, String)> {
     ensure!(api.is_local(), "Switch to this computer to create a key");
     let name = name.trim();
-    ensure!(!name.is_empty(), "Enter an app name");
+    let name = if name.is_empty() { "Unnamed key" } else { name };
     let mut issued = checked(
         api.local_request("/api/v1/auth/clients")?
             .json(&json!({"name":name})),

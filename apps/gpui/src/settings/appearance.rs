@@ -133,17 +133,35 @@ impl Desktop {
         let titles = self.appearance["titles"].as_str().unwrap_or("always");
         let mut swatches = row().gap_2().flex_wrap();
         for a in ACCENTS {
+            let selected = accent == a.id;
             let swatch = div()
+                .flex()
+                .items_center()
+                .justify_center()
                 .rounded_full()
-                .size(px(12.))
+                .size(px(20.))
                 .bg(rgb(if cx.theme().is_dark() {
                     a.dark
                 } else {
                     a.light
-                }));
+                }))
+                .border_1()
+                .border_color(if selected {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().border
+                })
+                .when(selected, |d| {
+                    d.child(
+                        Icon::new(Glyph::Check)
+                            .with_size(px(12.))
+                            .text_color(rgb(0x111111)),
+                    )
+                });
             swatches = swatches.child(
-                self.local_option("accent", a.id, a.name, accent == a.id, cx)
-                    .h(px(34.))
+                self.local_option("accent", a.id, a.name, selected, cx)
+                    .h(px(38.))
+                    .when(selected, |b| b.bg(cx.theme().accent))
                     .child(swatch),
             );
         }

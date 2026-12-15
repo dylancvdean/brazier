@@ -146,6 +146,23 @@ mod tests {
     }
 }
 
+fn schedule_summary(job: &Value) -> String {
+    match job["schedule_kind"].as_str() {
+        Some("daily") => {
+            let hour = job["daily_hour"].as_u64().unwrap_or(9);
+            let minute = job["daily_minute"].as_u64().unwrap_or(0);
+            format!("Daily at {hour:02}:{minute:02}")
+        }
+        Some("interval") => {
+            let minutes = job["interval_minutes"]
+                .as_u64()
+                .unwrap_or(DEFAULT_CADENCE_MINUTES);
+            format!("Every {}", crate::zots::format_cadence(minutes))
+        }
+        _ => text(&job["schedule_kind"]),
+    }
+}
+
 pub(super) fn settings_change(source: &Value, mut patch: Value) -> Result<Change> {
     if patch["enabled"] == true || patch["persistent_agent_enabled"] == true {
         patch["onboarding_completed"] = json!(true);
@@ -182,7 +199,7 @@ pub(super) fn settings_change(source: &Value, mut patch: Value) -> Result<Change
     Ok(Change::Settings(Automations, Value::Null, patch))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Record {
     Zot,
     Goal,
@@ -414,7 +431,7 @@ impl Desktop {
                         },
                     )),
                 )
-                .child(action(id, label, change, cx).disabled(self.busy))
+                .child(action(id, label, change, cx).danger().disabled(self.busy))
         } else {
             row().child(
                 control(id, format!("{label}…"), false, cx)
@@ -471,7 +488,7 @@ impl Desktop {
         {
             tabs = tabs.child(
                 segment(("automation-tab", i), name, i == form.tab, cx)
-                    .disabled(self.busy || dirty)
+                    .disabled(self.busy)
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.settings.tab = i;
                         v.settings.confirm = None;
@@ -488,8 +505,58 @@ impl Desktop {
             ),
             cx,
         ));
-        if let Some(reason) = data["host_resources"]["launch_blocked_reason"].as_str() {
-            body = body.child(reason.to_owned());
+        let resources = &data["host_resources"];
+        let mut resource_parts = Vec::new();
+        if let (Some(avail), Some(total)) = (
+            resources["available_memory_bytes"].as_f64(),
+            resources["total_memory_bytes"].as_f64(),
+        ) {
+            resource_parts.push(format!(
+                "RAM: {:.1} GiB free / {:.1} GiB",
+                avail / 1024.0_f64.powi(3),
+                total / 1024.0_f64.powi(3)
+            ));
+        }
+        if let Some(ac) = resources["on_ac_power"].as_bool() {
+            resource_parts.push(format!(
+                "Power: {}{}",
+                if ac { "AC" } else { "Battery" },
+                resources["battery_percent"]
+                    .as_u64()
+                    .map(|p| format!(" ({p}%)"))
+                    .unwrap_or_default()
+            ));
+        }
+        if let Some(load) = resources["cpu_load_ratio"].as_f64() {
+            resource_parts.push(format!("CPU load: {}%", (load * 100.0).round()));
+        }
+        if let Some(model) = resources["loaded_chat_model"]
+            .as_str()
+            .filter(|m| !m.is_empty())
+        {
+            resource_parts.push(format!("Loaded model: {}", crate::ember::model_name(model)));
+        }
+        if !resource_parts.is_empty() {
+            body = body.child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(radius::GROUP))
+                    .bg(cx.theme().muted)
+                    .children(resource_parts.into_iter().map(|part| caption(part, cx))),
+            );
+        }
+        if let Some(reason) = resources["launch_blocked_reason"]
+            .as_str()
+            .filter(|reason| !reason.is_empty())
+        {
+            body = body.child(crate::ember::notice_kind(
+                reason.to_owned(),
+                crate::ember::NoticeKind::Warning,
+                cx,
+            ));
         }
         match form.tab {
             0 => {
@@ -505,81 +572,122 @@ impl Desktop {
                 } else {
                     "Active"
                 };
-                body = body.child(caption(format!("Status · {status}"), cx));
-                if !dirty {
-                    let actions = if !enabled || stopped {
-                        row().gap_2().child(
-                            action(
-                                "enable-automations",
-                                "Enable Automations",
-                                Change::Automation(
-                                    Method::PUT,
-                                    "settings".into(),
-                                    json!({
-                                        "enabled": true,
-                                        "paused": false,
-                                        "onboarding_completed": true,
-                                        "timezone": data["settings"]["timezone"],
-                                        "utc_offset_minutes": data["settings"]["utc_offset_minutes"]
-                                    }),
-                                ),
-                                cx,
-                            )
-                            .disabled(self.busy),
+                let status_tone = crate::ember::Tone::from_status(status);
+                body = body.child(
+                    row()
+                        .gap_2()
+                        .child(caption("Status", cx))
+                        .child(crate::ember::badge(status, status_tone, cx)),
+                );
+                let actions = if !enabled || stopped {
+                    let (timezone, offset) = crate::zots::local_timezone();
+                    row().gap_2().child(
+                        action(
+                            "enable-automations",
+                            "Enable Automations",
+                            Change::Automation(
+                                Method::PUT,
+                                "settings".into(),
+                                json!({
+                                    "enabled": true,
+                                    "paused": false,
+                                    "onboarding_completed": true,
+                                    "timezone": timezone,
+                                    "utc_offset_minutes": offset
+                                }),
+                            ),
+                            cx,
                         )
-                    } else {
-                        row()
-                            .gap_2()
-                            .child(
-                                action(
-                                    "pause-automations",
-                                    if paused { "Resume" } else { "Pause" },
-                                    run(if paused { "resume" } else { "pause" }),
-                                    cx,
-                                )
-                                .disabled(self.busy),
-                            )
-                            .child(self.confirm_action(
-                                "stop-all".into(),
-                                "Stop all background work",
-                                run("stop"),
+                        .disabled(self.busy || dirty),
+                    )
+                } else {
+                    row()
+                        .gap_2()
+                        .child(
+                            action(
+                                "pause-automations",
+                                if paused { "Resume" } else { "Pause" },
+                                run(if paused { "resume" } else { "pause" }),
                                 cx,
-                            ))
-                    };
-                    body = body.child(actions);
-                    if data["admin_access"]["defaults"].is_object() {
-                        body = body.child(self.automation_editor(
+                            )
+                            .disabled(self.busy || dirty),
+                        )
+                        .child(self.confirm_action(
+                            "stop-all".into(),
+                            "Stop all background work",
+                            run("stop"),
+                            cx,
+                        ))
+                };
+                body = body.child(actions);
+                if data["admin_access"]["defaults"].is_object() {
+                    body = body.child(heading("Member access and quotas")).child(
+                        self.automation_editor(
                             "access",
                             "Member defaults…",
                             Record::Access,
                             data["admin_access"]["defaults"].clone(),
                             cx,
-                        ));
-                        for (i, member) in entries(&data["admin_access"]["users"])
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, user)| user["is_admin"] == false)
-                        {
-                            let path = format!("access/users/{}", text(&member["user_id"]));
-                            let policy = member["override_policy"].clone();
-                            let toggle = crate::ember::toggle(("zot-access",i))
-                                .checked(member["effective"]["persistent_agent_allowed"]==true)
-                                .label(format!("Allow {} to use Zot",text(&member["user_name"])))
-                                .disabled(self.busy)
-                                .on_change(cx.listener(move |v,on,_,cx| {
-                                    let patch=json!({
-                                        "persistent_agent_allowed":*on,
-                                        "additional_agents_allowed":policy["additional_agents_allowed"],
-                                        "max_additional_agents":policy["max_additional_agents"]
+                        ),
+                    );
+                    for (i, member) in entries(&data["admin_access"]["users"]).iter().enumerate() {
+                        let path = format!("access/users/{}", text(&member["user_id"]));
+                        let policy = member["override_policy"].clone();
+                        let is_admin = member["is_admin"] == true;
+                        let effective = &member["effective"];
+                        let stats = format!(
+                            "{} of {} extra Zots · {} runs today",
+                            effective["active_additional_agents"],
+                            effective["max_additional_agents"],
+                            member["runs_today"]
+                        );
+                        let mut access_row = column().gap(px(space::XS)).child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(text(&member["user_name"])),
+                                )
+                                .when(is_admin, |r| {
+                                    r.child(crate::ember::badge(
+                                        "Admin",
+                                        crate::ember::Tone::Neutral,
+                                        cx,
+                                    ))
+                                })
+                                .child(caption(stats, cx)),
+                        );
+                        if !is_admin {
+                            let toggle = crate::ember::toggle(("zot-access", i))
+                                .checked(effective["persistent_agent_allowed"] == true)
+                                .label(format!("Allow {} to use Zot", text(&member["user_name"])))
+                                .disabled(self.busy || dirty)
+                                .on_change(cx.listener(move |v, on, _, cx| {
+                                    let patch = json!({
+                                        "persistent_agent_allowed": *on,
+                                        "additional_agents_allowed": policy["additional_agents_allowed"],
+                                        "max_additional_agents": policy["max_additional_agents"]
                                     });
-                                    let change=Change::Automation(Method::PUT,path.clone(),patch);
+                                    let change = Change::Automation(Method::PUT, path.clone(), patch);
                                     v.start(Job::Work(Command::Configure(change)));
                                     cx.notify()
                                 }));
-                            body = body.child(toggle);
+                            access_row = access_row.child(toggle);
                         }
+                        body = body.child(
+                            access_row
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(cx.theme().border),
+                        );
                     }
                 }
+                body = body.child(caption(
+                    "Zot enablement, notification webhook, and host limits apply to every background run on this host.",
+                    cx,
+                ));
                 body.child(caption(
                     "Notification destinations: an ntfy topic or a compatible HTTP(S) webhook.",
                     cx,
@@ -587,19 +695,53 @@ impl Desktop {
                 .child(self.settings_fields(fields, cx))
             }
             1 => {
-                body = body.child(self.automation_editor(
-                    "new-zot",
-                    "New Zot…",
-                    Record::Zot,
-                    json!({"use_shared_memory":true}),
-                    cx,
-                ));
+                let access = &data["access"];
+                let can_add = data["settings"]["persistent_agent_enabled"] == true
+                    && access["additional_agents_allowed"] == true
+                    && access["available_additional_slots"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        > 0
+                    && access["over_quota"] != true;
+                if access["max_additional_agents"].as_u64().is_some() {
+                    body = body.child(caption(
+                        format!(
+                            "{} of {} additional Zot slots available",
+                            access["available_additional_slots"], access["max_additional_agents"]
+                        ),
+                        cx,
+                    ));
+                }
+                body = body.child(
+                    self.automation_editor(
+                        "new-zot",
+                        "New Zot…",
+                        Record::Zot,
+                        json!({"use_shared_memory":true}),
+                        cx,
+                    )
+                    .disabled(!can_add || self.busy)
+                    .tooltip(if can_add {
+                        "Create a named Zot"
+                    } else {
+                        "Zots are disabled or no additional Zot slots are available"
+                    }),
+                );
+                if entries(&data["agents"]).is_empty() {
+                    body = body.child(crate::ember::empty_state(
+                        Glyph::Sparkles,
+                        "No Zots on this host",
+                        "Create a named Zot or use the primary Zot to get started.",
+                        cx,
+                    ));
+                }
                 for (i, zot) in entries(&data["agents"]).iter().enumerate() {
                     let id = text(&zot["id"]);
                     let status = text(&zot["status"]);
                     let (label, op) = match status.as_str() {
                         "retired" => ("Restore", "restore"),
-                        "paused" => ("Resume", "resume"),
+                        "paused" | "needs_input" => ("Resume", "resume"),
+                        "completed" => ("Reopen", "resume"),
                         _ => ("Pause", "pause"),
                     };
                     let mut bar = row()
@@ -619,7 +761,7 @@ impl Desktop {
                                 run(format!("agents/{id}/{op}")),
                                 cx,
                             )
-                            .disabled(self.busy),
+                            .disabled(self.busy || (status == "retired" && !can_add)),
                         );
                     if status != "retired" {
                         bar = bar.child(self.automation_editor(
@@ -646,16 +788,27 @@ impl Desktop {
                         .enumerate()
                         .filter(|(_, g)| g["agent_id"] == id)
                     {
+                        let status = text(&goal["status"]);
+                        let cadence = goal["cadence_minutes"].as_u64().unwrap_or_default();
                         body = body
-                            .child(format!(
-                                "{} · {}",
-                                text(&goal["title"]),
-                                text(&goal["status"])
-                            ))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(text(&goal["title"])),
+                                    )
+                                    .child(crate::ember::badge(
+                                        crate::zots::goal_status_label(&status),
+                                        crate::zots::goal_status_tone(&status),
+                                        cx,
+                                    )),
+                            )
                             .child(caption(
                                 format!(
-                                    "Review every {} minutes · {}",
-                                    goal["cadence_minutes"],
+                                    "Review every {} · {}",
+                                    crate::zots::format_cadence(cadence),
                                     text(&goal["progress_summary"])
                                 ),
                                 cx,
@@ -687,14 +840,42 @@ impl Desktop {
                     schedule_defaults(),
                     cx,
                 ));
+                if entries(&data["jobs"]).is_empty() {
+                    body = body.child(crate::ember::empty_state(
+                        Glyph::RefreshCw,
+                        "No scheduled tasks yet",
+                        "Add a task to run on a repeating schedule or every day at a chosen time.",
+                        cx,
+                    ));
+                }
                 for (i, job) in entries(&data["jobs"]).iter().enumerate() {
+                    let enabled = job["enabled"] == true;
                     body = body
-                        .child(heading(format!(
-                            "{} · {}",
-                            text(&job["name"]),
-                            text(&job["schedule_kind"])
-                        )))
-                        .child(text(&job["prompt"]))
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(text(&job["name"])),
+                                )
+                                .child(crate::ember::badge(
+                                    schedule_summary(job),
+                                    crate::ember::Tone::Info,
+                                    cx,
+                                ))
+                                .child(crate::ember::badge(
+                                    if enabled { "Enabled" } else { "Paused" },
+                                    if enabled {
+                                        crate::ember::Tone::Success
+                                    } else {
+                                        crate::ember::Tone::Warning
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .child(caption(text(&job["prompt"]), cx))
                         .child(self.automation_row(i, job, true, cx));
                     for key in ["last_result", "defer_reason"] {
                         if let Some(note) = job[key].as_str() {
@@ -707,8 +888,31 @@ impl Desktop {
             3 => {
                 body = body
                     .child(heading("Dreaming"))
-                    .child("Consolidate recent conversations into saved memories.");
+                    .child(hint(
+                        "Consolidate recent conversations into saved memories. Ask first lets you review what will be considered before running; Automatic runs on the configured interval.",
+                        cx,
+                    ));
                 let memory = &data["memory_preference"];
+                if memory["enabled"] == false {
+                    body = body.child(crate::ember::notice_kind(
+                        "Memory is disabled on this host. Enable memory before dreaming can run.",
+                        crate::ember::NoticeKind::Warning,
+                        cx,
+                    ));
+                }
+                if let Some(last) = data["dream_last_success_ms"].as_i64()
+                    && let Some(local) = chrono::DateTime::from_timestamp_millis(last)
+                {
+                    body = body.child(caption(
+                        format!(
+                            "Last consolidated {}",
+                            local
+                                .with_timezone(&chrono::Local)
+                                .format("%b %-d, %Y at %-I:%M %p")
+                        ),
+                        cx,
+                    ));
+                }
                 if memory.is_object() {
                     body = body.child(self.automation_editor(
                         "dream-settings",
@@ -728,15 +932,57 @@ impl Desktop {
                 }
                 let pending = &data["pending_dream"];
                 if pending.is_object() {
-                    body = body.child(text(&pending["reason"])).child(
+                    let sources = pending["source_count"].as_u64().unwrap_or_default();
+                    let mut callout = column()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(radius::GROUP))
+                        .bg(cx.theme().warning.opacity(0.10))
+                        .border_1()
+                        .border_color(cx.theme().warning.opacity(0.32))
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(
+                                    Icon::new(Glyph::TriangleAlert)
+                                        .small()
+                                        .text_color(cx.theme().warning),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Approval needed before dreaming"),
+                                ),
+                        )
+                        .child(caption(text(&pending["reason"]), cx));
+                    if sources > 0 {
+                        callout = callout.child(caption(
+                            format!(
+                                "{sources} recent {} will be considered",
+                                if sources == 1 {
+                                    "conversation"
+                                } else {
+                                    "conversations"
+                                }
+                            ),
+                            cx,
+                        ));
+                    }
+                    body = body.child(callout).child(
                         row()
                             .gap_2()
                             .child(
-                                action("approve-dream", "Approve", run("dream/approve"), cx)
-                                    .disabled(self.busy),
+                                action(
+                                    "approve-dream",
+                                    "Approve & dream",
+                                    run("dream/approve"),
+                                    cx,
+                                )
+                                .disabled(self.busy)
+                                .primary(),
                             )
                             .child(
-                                action("decline-dream", "Decline", run("dream/decline"), cx)
+                                action("decline-dream", "Not now", run("dream/decline"), cx)
                                     .disabled(self.busy),
                             ),
                     );
@@ -746,23 +992,64 @@ impl Desktop {
                             .disabled(self.busy || memory["enabled"] == false),
                     );
                 }
-                for (i, dream) in entries(&data["dream_history"]).iter().enumerate() {
-                    body = body.child(heading(format!(
-                        "{} · {}",
-                        text(&dream["created_at"]),
-                        text(&dream["status"])
-                    )));
-                    for change in entries(&dream["changes"]) {
-                        body = body.child(format!(
-                            "{} · {} → {}",
-                            text(&change["action"]),
-                            text(&change["before_text"]),
-                            text(&change["after_text"])
-                        ));
+                let history = entries(&data["dream_history"]);
+                if history.is_empty() {
+                    body = body.child(caption("No dreaming runs yet.", cx));
+                }
+                for (i, dream) in history.iter().enumerate() {
+                    let status = text(&dream["status"]);
+                    let changes = entries(&dream["changes"]);
+                    body = body.child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(caption(text(&dream["created_at"]), cx))
+                            .child(crate::ember::badge(
+                                crate::zots::goal_status_label(&status),
+                                crate::zots::goal_status_tone(&status),
+                                cx,
+                            ))
+                            .when(!changes.is_empty(), |r| {
+                                r.child(caption(
+                                    format!(
+                                        "{} {}",
+                                        changes.len(),
+                                        if changes.len() == 1 {
+                                            "change"
+                                        } else {
+                                            "changes"
+                                        }
+                                    ),
+                                    cx,
+                                ))
+                            }),
+                    );
+                    if changes.is_empty() {
+                        body = body.child(caption("No memory changes.", cx));
+                    }
+                    for change in changes {
+                        body = body.child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(crate::ember::badge(
+                                    text(&change["action"]),
+                                    crate::ember::Tone::Neutral,
+                                    cx,
+                                ))
+                                .child(caption(
+                                    format!(
+                                        "{} → {}",
+                                        text(&change["before_text"]),
+                                        text(&change["after_text"])
+                                    ),
+                                    cx,
+                                )),
+                        );
                     }
                     if dream["reverted_at"].is_null()
                         && dream["status"] == "applied"
-                        && !entries(&dream["changes"]).is_empty()
+                        && !changes.is_empty()
                     {
                         body = body.child(self.confirm_action(
                             format!("revert-{i}"),
@@ -775,20 +1062,62 @@ impl Desktop {
                 body
             }
             _ => {
-                if entries(&data["activity"]).is_empty() {
-                    body = body.child("No recent activity");
+                let activity = entries(&data["activity"]);
+                if activity.is_empty() {
+                    body = body.child(crate::ember::empty_state(
+                        Glyph::RefreshCw,
+                        "No recent activity",
+                        "Background runs and scheduled tasks will appear here.",
+                        cx,
+                    ));
                 }
-                for (i, item) in entries(&data["activity"]).iter().enumerate() {
-                    body = body
-                        .child(heading(format!(
-                            "{} · {}",
-                            text(&item["title"]),
-                            text(&item["status"])
-                        )))
-                        .child(caption(text(&item["created_at"]), cx))
-                        .child(text(&item["summary"]));
+                for (i, item) in activity.iter().enumerate() {
+                    let status = text(&item["status"]);
+                    let mut meta = Vec::new();
+                    if let Some(model) = item["model"].as_str().filter(|m| !m.is_empty()) {
+                        meta.push(crate::ember::model_name(model));
+                    }
+                    if let Some(tokens) = item["tokens"]
+                        .as_u64()
+                        .or_else(|| item["tokens_used"].as_u64())
+                    {
+                        meta.push(format!("{tokens} tokens"));
+                    }
+                    if let Some(ms) = item["elapsed_ms"]
+                        .as_u64()
+                        .or_else(|| item["duration_ms"].as_u64())
+                    {
+                        meta.push(format!("{:.1}s", ms as f64 / 1000.));
+                    }
+                    body = body.child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(text(&item["title"])),
+                            )
+                            .child(crate::ember::badge(
+                                crate::zots::goal_status_label(&status),
+                                crate::zots::goal_status_tone(&status),
+                                cx,
+                            ))
+                            .child(caption(text(&item["created_at"]), cx))
+                            .when(!meta.is_empty(), |r| r.child(caption(meta.join(" · "), cx))),
+                    );
+                    if !text(&item["summary"]).is_empty() {
+                        body = body.child(caption(text(&item["summary"]), cx));
+                    }
                     if let Some(detail) = item["detail"].as_str() {
-                        body = body.child(detail.to_owned());
+                        body = body.child(
+                            card(cx, radius::GROUP)
+                                .p(px(space::SM))
+                                .child(div().text_size(px(12.)).child(detail.to_owned())),
+                        );
                     }
                     if item["finished_at"].is_null() {
                         body = body.child(
@@ -808,10 +1137,15 @@ impl Desktop {
     }
 
     fn automation_row(&self, i: usize, item: &Value, job: bool, cx: &Context<Self>) -> Div {
+        let status = text(&item["status"]);
         let (collection, record, enabled) = if job {
             ("jobs", Record::Job, item["enabled"] == true)
         } else {
-            ("goals", Record::Goal, item["status"] == "active")
+            (
+                "goals",
+                Record::Goal,
+                matches!(status.as_str(), "active" | "needs_input"),
+            )
         };
         let path = format!("{collection}/{}", text(&item["id"]));
         let patch = if job {
@@ -819,6 +1153,7 @@ impl Desktop {
         } else {
             json!({"status":if enabled{"paused"}else{"active"}})
         };
+        let complete_patch = json!({"status":"completed"});
         row()
             .gap_2()
             .flex_wrap()
@@ -835,12 +1170,29 @@ impl Desktop {
             .child(
                 action(
                     ("toggle-run", i),
-                    if enabled { "Disable" } else { "Enable" },
+                    if job {
+                        if enabled { "Disable" } else { "Enable" }
+                    } else if enabled {
+                        "Pause"
+                    } else {
+                        "Resume"
+                    },
                     Change::Automation(Method::PATCH, path.clone(), patch),
                     cx,
                 )
                 .disabled(self.busy),
             )
+            .when(!job && status != "completed", |bar| {
+                bar.child(
+                    action(
+                        ("complete-run", i),
+                        "Complete",
+                        Change::Automation(Method::PATCH, path.clone(), complete_patch),
+                        cx,
+                    )
+                    .disabled(self.busy),
+                )
+            })
             .child(
                 action(("start-run", i), "Run Now", run(format!("{path}/run")), cx)
                     .disabled(self.busy),

@@ -3,6 +3,7 @@ pub(crate) mod types;
 pub(crate) mod vad;
 
 use crate::ember::{radius, space, type_scale};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use crate::panels::entries;
 use crate::workspace::Action as A;
 use crate::*;
@@ -70,6 +71,8 @@ impl VoiceState {
         self.playback_muted = false;
         self.input_level = 0.0;
         self.output_level = 0.0;
+        self.native_tools = false;
+        self.notice.clear();
     }
 }
 
@@ -205,8 +208,8 @@ impl Desktop {
 
     fn voice_status_label(&self) -> &'static str {
         match self.voice.phase {
-            VoicePhase::Starting => "Starting",
-            VoicePhase::Ending => "Ending",
+            VoicePhase::Starting => "Loading voice model…",
+            VoicePhase::Ending => "Ending…",
             VoicePhase::Idle => "Ready",
             VoicePhase::Live => {
                 if self.muted {
@@ -217,9 +220,11 @@ impl Desktop {
                     .iter()
                     .any(|item| item.output.is_none())
                 {
-                    "Running tool"
+                    "Working…"
                 } else if self.voice.output_level > 0.01 && !self.voice.playback_muted {
                     "Speaking"
+                } else if self.voice.input_level > 0.015 {
+                    "Hearing you…"
                 } else {
                     "Listening"
                 }
@@ -232,21 +237,20 @@ impl Desktop {
         let realtime_ready =
             self.panel["features"]["audio_interfaces"]["realtime_voice"]["available"] == true;
         let status_label = self.voice_status_label();
+        let live = self.voice.phase == VoicePhase::Live;
+        let starting = self.voice.phase == VoicePhase::Starting;
 
         body = body.child(self.voice_header_card(voice_enabled, realtime_ready, status_label, cx));
 
         if !self.voice.notice.is_empty() {
-            body = body.child(
-                section_card(cx).child(
-                    div()
-                        .text_size(px(type_scale::LABEL))
-                        .text_color(cx.theme().warning)
-                        .child(self.voice.notice.clone()),
-                ),
-            );
+            body = body.child(crate::ember::notice_kind(
+                self.voice.notice.clone(),
+                crate::ember::NoticeKind::Warning,
+                cx,
+            ));
         }
 
-        if self.voice_live {
+        if live || starting {
             body = body.child(self.voice_activity_card(cx));
         }
 
@@ -254,7 +258,7 @@ impl Desktop {
             body = body.child(self.voice_tools_card(cx));
         }
 
-        if !self.voice_live || self.voice.show_config {
+        if !live || self.voice.show_config {
             body = body.child(self.voice_config_card(voice_enabled, realtime_ready, cx));
         }
 
@@ -273,58 +277,77 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let theme = cx.theme();
+        let live = self.voice.phase == VoicePhase::Live;
+        let starting = self.voice.phase == VoicePhase::Starting;
+        let ending = self.voice.phase == VoicePhase::Ending;
         let subtitle = if !voice_enabled {
-            "Realtime voice is disabled. Enable it in Manage → Advanced."
-        } else if self.voice_live && self.voice.native_tools {
+            "Realtime voice is disabled. Enable it in Voice & transcription settings or Advanced."
+        } else if live && self.voice.native_tools {
             "Full-duplex voice via vLLM-Omni with native tool calling."
-        } else if self.voice_live {
-            "Full-duplex realtime voice session."
+        } else if live {
+            "Full-duplex realtime voice session. Use headphones to avoid echo."
+        } else if starting {
+            "Loading the voice model and opening the audio session…"
         } else if realtime_ready {
-            "Full-duplex realtime voice via vLLM-Omni (Fish Realtime1-Mini) or PersonaPlex."
+            "Talk with a model in real time. Use headphones to avoid echo."
         } else {
-            "Install and activate a vLLM-Omni or PersonaPlex runtime to start a voice session."
+            "Choose a voice model or activate a vLLM-Omni / PersonaPlex runtime to start."
         };
 
         let using_fish = self.voice.engine == "vllm-omni"
             || self.voice.engine == "fish-mlx"
             || self.voice_model.starts_with("vllm-omni:")
-            || self.voice_model.starts_with("fish-mlx:")
-            || self.models.iter().any(|m| {
-                let id = text(&m["id"]);
-                id.starts_with("vllm-omni:") || id.starts_with("fish-mlx:")
-            });
+            || self.voice_model.starts_with("fish-mlx:");
 
+        let status_color = match self.voice.phase {
+            VoicePhase::Live => theme.success,
+            VoicePhase::Starting | VoicePhase::Ending => theme.warning,
+            VoicePhase::Idle => theme.muted_foreground,
+        };
         let mut header = column().gap(px(space::MD)).child(
             row()
                 .justify_between()
-                .items_center()
+                .items_start()
+                .gap_3()
                 .child(
                     column()
                         .gap(px(space::XS))
+                        .min_w_0()
+                        .flex_1()
                         .child(
-                            div()
-                                .text_size(px(type_scale::HEADING))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("Voice"),
+                            row()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(type_scale::HEADING))
+                                        .child(if live {
+                                            "Live voice"
+                                        } else if starting {
+                                            "Starting voice"
+                                        } else {
+                                            "Realtime voice"
+                                        }),
+                                )
+                                .when(using_fish, |r| {
+                                    r.child(crate::ember::badge(
+                                        "Fish Audio",
+                                        crate::ember::Tone::Accent,
+                                        cx,
+                                    ))
+                                }),
                         )
-                        .child(caption(subtitle, cx))
-                        .when(using_fish, |el| {
-                            el.child(caption("Built with Fish Audio", cx))
-                        }),
+                        .child(hint(subtitle, cx)),
                 )
-                .child(status_pill(
-                    status_label,
-                    if self.voice_live {
-                        theme.primary
-                    } else {
-                        theme.muted_foreground
-                    },
-                    cx,
-                )),
+                .child(
+                    row()
+                        .gap_2()
+                        .when(starting || ending, |r| r.child(crate::ember::spinner(cx)))
+                        .child(status_pill(status_label, status_color, cx)),
+                ),
         );
 
-        if self.voice_live {
+        if live {
             let mut controls = row().gap(px(space::SM)).flex_wrap();
             let next_muted = !self.muted;
             controls = controls.child(
@@ -334,6 +357,12 @@ impl Desktop {
                     self.muted,
                     cx,
                 )
+                .disabled(ending)
+                .tooltip(if self.muted {
+                    "Resume sending microphone audio"
+                } else {
+                    "Mute microphone audio"
+                })
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.muted = next_muted;
                     v.foreground_control(Job::Mute(next_muted));
@@ -347,11 +376,13 @@ impl Desktop {
                     if self.voice.playback_muted {
                         "Resume audio"
                     } else {
-                        "Mute audio"
+                        "Stop speaking"
                     },
                     self.voice.playback_muted,
                     cx,
                 )
+                .disabled(ending)
+                .tooltip("Silence model audio until you resume it")
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.voice.playback_muted = next_stop;
                     v.foreground_control(Job::Voice(VoiceJob::StopSpeaking(next_stop)));
@@ -367,17 +398,44 @@ impl Desktop {
                 ),
             );
             controls = controls.child(
-                control("voice-stop", "End Voice", false, cx).on_click(cx.listener(|v, _, _, cx| {
-                    v.voice.phase = VoicePhase::Ending;
-                    v.cancel_foreground();
-                    cx.notify();
-                })),
+                control("voice-stop", "End Voice", false, cx)
+                    .danger()
+                    .disabled(ending)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.voice.phase = VoicePhase::Ending;
+                        v.cancel_foreground();
+                        cx.notify();
+                    })),
             );
             header = header.child(controls);
+        } else if starting {
+            header = header.child(
+                row()
+                    .gap(px(space::SM))
+                    .items_center()
+                    .child(caption("Loading voice model…", cx))
+                    .child(crate::ember::spinner(cx))
+                    .child(
+                        control("voice-cancel-start", "Cancel Start", false, cx)
+                            .danger()
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.voice.phase = VoicePhase::Ending;
+                                v.cancel_foreground();
+                                cx.notify();
+                            })),
+                    ),
+            );
         } else if voice_enabled {
             let can_start = realtime_ready || !self.voice_model.is_empty();
-            let start_btn = control("voice-start", "Start Voice", can_start, cx).on_click(
-                cx.listener(move |v, _, _, cx| {
+            let reason = if can_start {
+                "Start a realtime voice session"
+            } else {
+                "Download a voice model or activate a voice runtime first"
+            };
+            let start_btn = control("voice-start", "Start Voice", can_start, cx)
+                .disabled(self.busy || !can_start)
+                .tooltip(reason)
+                .on_click(cx.listener(move |v, _, _, cx| {
                     let voice_model = if !v.voice_model.is_empty() {
                         v.voice_model.clone()
                     } else {
@@ -394,15 +452,14 @@ impl Desktop {
                     };
                     v.start(Job::Work(A::Voice(VoiceAction::Start(Box::new(cfg)))));
                     cx.notify();
-                }),
-            );
+                }));
             header = header.child(start_btn);
         } else {
             header = header.child(
-                control("voice-open-advanced", "Open Advanced Settings", true, cx).on_click(
+                control("voice-open-advanced", "Open Voice Settings", true, cx).on_click(
                     cx.listener(|v, _, _, cx| {
                         v.start(Job::Work(A::Visit(Page::Preferences(
-                            settings::Section::Advanced,
+                            settings::Section::Voice,
                         ))));
                         cx.notify();
                     }),
@@ -452,7 +509,11 @@ impl Desktop {
                     row()
                         .justify_between()
                         .items_center()
-                        .child(heading("Live Audio"))
+                        .child(heading(if self.voice.phase == VoicePhase::Starting {
+                            "Audio"
+                        } else {
+                            "Live Audio"
+                        }))
                         .child(caption(&engine_label, cx)),
                 )
                 .child(meter(
@@ -500,7 +561,9 @@ impl Desktop {
                 .gap(px(space::XS))
                 .p(px(space::SM))
                 .rounded(px(radius::CONTROL))
-                .bg(theme.secondary)
+                .bg(theme.group_box)
+                .border_1()
+                .border_color(theme.border)
                 .child(
                     row()
                         .justify_between()
@@ -515,18 +578,29 @@ impl Desktop {
                         .child(status_pill(status_text, status_color, cx)),
                 );
             if !item.arguments.is_empty() && item.arguments != "{}" {
-                entry = entry.child(caption(&item.arguments, cx));
+                entry = entry.child(
+                    div()
+                        .font_family("monospace")
+                        .text_size(px(11.))
+                        .text_color(theme.secondary_foreground)
+                        .child(item.arguments.clone()),
+                );
             }
             if let Some(output) = item.output.as_deref() {
-                let preview = if output.len() > 240 {
-                    format!("{}…", &output[..output.floor_char_boundary(240)])
+                let preview = if output.chars().count() > 1200 {
+                    let text: String = output.chars().take(1200).collect();
+                    format!("{text}…")
                 } else {
                     output.to_owned()
                 };
                 entry = entry.child(
                     div()
-                        .text_size(px(type_scale::LABEL))
-                        .text_color(theme.muted_foreground)
+                        .max_h(px(160.))
+                        .overflow_y_scrollbar()
+                        .font_family("monospace")
+                        .text_size(px(11.))
+                        .when(item.ok == Some(false), |d| d.text_color(theme.danger))
+                        .when(item.ok != Some(false), |d| d.text_color(theme.muted_foreground))
                         .child(preview),
                 );
             }
@@ -537,7 +611,10 @@ impl Desktop {
 
     fn voice_transcript_card(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let mut card = column().gap(px(space::SM)).child(heading("Transcript"));
+        let live = self.voice.phase == VoicePhase::Live;
+        let mut card = column()
+            .gap(px(space::SM))
+            .child(heading(if live { "Transcript" } else { "Last session" }));
         if !self.voice.user_transcript.is_empty() {
             card = card.child(
                 column()
@@ -545,7 +622,8 @@ impl Desktop {
                     .child(caption("You", cx))
                     .child(
                         div()
-                            .text_size(px(type_scale::LABEL))
+                            .text_size(px(type_scale::MESSAGE))
+                            .line_height(relative(1.5))
                             .text_color(theme.foreground)
                             .child(self.voice.user_transcript.clone()),
                     ),
@@ -555,10 +633,16 @@ impl Desktop {
             card = card.child(
                 column()
                     .gap(px(space::XS))
-                    .child(caption("Assistant", cx))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(caption("Assistant", cx))
+                            .child(caption("Live model speech · not saved to chat", cx)),
+                    )
                     .child(
                         div()
-                            .text_size(px(type_scale::LABEL))
+                            .text_size(px(type_scale::MESSAGE))
+                            .line_height(relative(1.5))
                             .text_color(theme.foreground)
                             .child(self.voice_text.clone()),
                     ),
@@ -570,7 +654,7 @@ impl Desktop {
     fn voice_config_card(
         &self,
         voice_enabled: bool,
-        realtime_ready: bool,
+        _realtime_ready: bool,
         cx: &Context<Self>,
     ) -> Div {
         let mut config = column().gap(px(space::MD)).child(heading("Voice Setup"));
@@ -582,7 +666,7 @@ impl Desktop {
             ));
         }
 
-        if voice_enabled && !realtime_ready {
+        if voice_enabled {
             let runtimes = entries(&self.panel["_voice_runtimes"]["data"]);
             let mut rt_row = row().gap(px(space::SM)).flex_wrap();
             let mut found = false;
@@ -597,30 +681,42 @@ impl Desktop {
                         label
                     };
                     rt_row = rt_row.child(
-                        choice_button(
-                            ("voice-rt", i),
-                            display,
-                            rt["active"] == true,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.start(Job::Work(A::Voice(VoiceAction::ActivateRuntime(
-                                activate_id.clone(),
-                            ))));
-                            cx.notify();
-                        })),
+                        choice_button(("voice-rt", i), display, rt["active"] == true, cx)
+                            .disabled(self.voice.phase != VoicePhase::Idle || self.busy && !self.voice_live)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.start(Job::Work(A::Voice(VoiceAction::ActivateRuntime(
+                                    activate_id.clone(),
+                                ))));
+                                cx.notify();
+                            })),
                     );
                 }
             }
+            config = config.child(crate::ember::field_label("Voice runtime", cx));
             if found {
-                config = config
-                    .child(caption("Activate a voice runtime:", cx))
-                    .child(rt_row);
+                config = config.child(rt_row);
             } else {
-                config = config.child(caption(
-                    "Build vLLM-Omni (for Fish Realtime1-Mini) or PersonaPlex in Manage → Runtimes.",
-                    cx,
-                ));
+                config = config
+                    .child(hint(
+                        "No vLLM-Omni (for Fish Realtime1-Mini) or PersonaPlex runtime is installed yet.",
+                        cx,
+                    ))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(task(
+                                "voice-runtimes",
+                                "Open Runtimes…",
+                                A::Visit(Page::Runtimes),
+                                cx,
+                            ))
+                            .child(task(
+                                "voice-find-models",
+                                "Find voice models…",
+                                A::Visit(Page::Recommendations),
+                                cx,
+                            )),
+                    );
             }
         }
 
@@ -630,6 +726,7 @@ impl Desktop {
             .filter(|m| is_voice_model(m))
             .map(|m| text(&m["id"]))
             .collect();
+        config = config.child(crate::ember::field_label("Voice model", cx));
         if !voice_models.is_empty() {
             let mut model_row = row().gap(px(space::SM)).flex_wrap().child(
                 choice_button("voice-model-default", "Host default", self.voice_model.is_empty(), cx)
@@ -644,22 +741,44 @@ impl Desktop {
                 model_row = model_row.child(
                     choice_button(("voice-model", i), model_name(&id), selected, cx)
                         .tooltip(id.clone())
-                        .on_click(cx.listener(
-                        move |v, _, _, cx| {
+                        .on_click(cx.listener(move |v, _, _, cx| {
                             v.voice_model = pick.clone();
                             cx.notify();
-                        },
-                    )),
+                        })),
                 );
             }
-            config = config.child(caption("Voice model", cx)).child(model_row);
+            config = config.child(model_row);
+        } else {
+            config = config
+                .child(hint(
+                    "No voice models are installed on this host yet.",
+                    cx,
+                ))
+                .child(task(
+                    "voice-browse-models",
+                    "Browse voice models…",
+                    A::Visit(Page::Recommendations),
+                    cx,
+                ));
         }
 
         config = config
-            .child(caption("Persona / system instructions", cx))
-            .child(Input::new(&self.fields.persona))
-            .child(caption("Optional voice prompt audio path", cx))
-            .child(Input::new(&self.fields.speaker));
+            .child(
+                column()
+                    .gap(px(space::XS))
+                    .child(crate::ember::field_label("Persona / instructions", cx))
+                    .child(crate::ember::text_area(&self.fields.persona, cx)),
+            )
+            .child(
+                column()
+                    .gap(px(space::XS))
+                    .child(crate::ember::field_label("Voice prompt path (optional)", cx))
+                    .child(crate::ember::field(&self.fields.speaker, cx))
+                    .child(hint(
+                        "Path to a reference voice clip on the host. Leave blank to use the model default.",
+                        cx,
+                    )),
+            );
         let configured_voice = if !self.voice_model.is_empty() {
             self.voice_model.clone()
         } else {

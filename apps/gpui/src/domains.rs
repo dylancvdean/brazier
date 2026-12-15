@@ -67,14 +67,14 @@ register_domains! {
     },
     agents => {
         pages: [Page::Agents, Page::Agent(_), Page::Zots],
-        actions: [Action::Decide(..), Action::CompactAgent(_), Action::DeleteAgent(_),
+        actions: [Action::Decide(..), Action::CompactAgent(_), Action::DeleteAgent(..),
             Action::Resume(..), Action::NewZot(..), Action::EnableZot(_), Action::CreateAgent(..), Action::Run(..),
             Action::SetAgentModel(..),
             Action::CancelRun(..), Action::ApplyAgentWorktree(_), Action::AgentPermission(..)]
     },
     generate => {
         pages: [Page::Generate],
-        actions: [Action::Generate(..), Action::Preview(_), Action::PlayVideo(_), Action::Save(_)]
+        actions: [Action::Generate(..), Action::CancelGenerate, Action::Preview(_), Action::PlayVideo(_), Action::Save(_)]
     },
     voice => {
         pages: [Page::Voice],

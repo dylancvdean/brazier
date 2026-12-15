@@ -58,7 +58,7 @@ impl Desktop {
                 control("new-generation", "New generation", false, cx)
                     .icon(Glyph::Image)
                     .disabled(self.busy)
-                    .on_click(cx.listener(|v, _, window, cx| {
+                    .on_click(cx.listener(|v, _, _window, cx| {
                         let state = &mut v.generation;
                         state.history_id = None;
                         v.video_player = None;
@@ -66,13 +66,6 @@ impl Desktop {
                         state.fullscreen_image = false;
                         state.references = Default::default();
                         state.revision += 1;
-                        state.locked_seed = None;
-                        for (_, input) in &state.params {
-                            input.update(cx, |s, cx| s.set_value("", window, cx));
-                        }
-                        v.fields
-                            .generate
-                            .update(cx, |s, cx| s.set_value("", window, cx));
                         v.preview = None;
                         cx.notify();
                     })),
@@ -94,6 +87,7 @@ impl Desktop {
             found = true;
             let prompt = text(&item["metadata"]["prompt"]);
             let item = item.clone();
+            let date = history_date(&item);
             list = list.child(
                 crate::ember::button(("generation-history", i))
                     .ghost()
@@ -143,11 +137,18 @@ impl Desktop {
                                             .w_full()
                                             .child(prompt),
                                     )
-                                    .child(caption(history_kind(&item), cx)),
+                                    .child(caption(
+                                        if date.is_empty() {
+                                            history_kind(&item).to_owned()
+                                        } else {
+                                            format!("{} · {date}", history_kind(&item))
+                                        },
+                                        cx,
+                                    )),
                             ),
                     )
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.select_generation(&item);
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        v.select_generation(&item, window, cx);
                         if !is_video(&item) {
                             v.start(Job::Work(A::Preview(item["blob"].clone())));
                         }
@@ -172,9 +173,12 @@ impl Desktop {
                 segment(label, label, video == state.video, cx)
                     .icon(icon)
                     .disabled(self.busy)
-                    .on_click(cx.listener(move |v, _, _, cx| {
+                    .on_click(cx.listener(move |v, _, window, cx| {
                         if v.generation.video != video {
                             v.generation.switch_modality(video);
+                            let library = v.models.clone();
+                            v.generation
+                                .ensure_model(&v.panel, &library, window, cx);
                             cx.notify();
                         }
                     })),
@@ -214,13 +218,16 @@ impl Desktop {
                     .tooltip(id.clone())
                     .disabled(self.busy)
                     .on_click(cx.listener(move |v, _, window, cx| {
-                        v.generation.select_model(id.clone());
-                        v.generation.apply_bundle_defaults(&v.panel, window, cx);
+                        if v.generation.model != id {
+                            v.generation.select_model(id.clone());
+                            v.generation.apply_bundle_defaults(&v.panel, window, cx);
+                        }
                         cx.notify();
                     })),
             );
         }
         let model = state.effective_model(&self.panel);
+        let available_count = available.clone().count();
         let form = section_card(cx)
             .child(caption("MODEL", cx))
             .child(models)
@@ -237,13 +244,38 @@ impl Desktop {
                     cx,
                 ))
             })
-            .when(available.count() == 0, |card| {
-                card.child(task(
-                    "generate-models",
-                    "Browse models",
-                    A::Visit(Page::Models),
-                    cx,
-                ))
+            .when(available_count == 0, |card| {
+                card.child(
+                    column()
+                        .gap_2()
+                        .child(hint(
+                            "No image or video models are installed for this media type yet.",
+                            cx,
+                        ))
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(task(
+                                    "generate-models",
+                                    "Model library",
+                                    A::Visit(Page::Models),
+                                    cx,
+                                ))
+                                .child(task(
+                                    "generate-recommended",
+                                    "Recommended models",
+                                    A::Visit(Page::Recommendations),
+                                    cx,
+                                ))
+                                .child(task(
+                                    "generate-discover",
+                                    "Download models",
+                                    A::Visit(Page::Discover),
+                                    cx,
+                                )),
+                        ),
+                )
             })
             .child(caption("PROMPT", cx))
             .child(
@@ -267,10 +299,9 @@ impl Desktop {
             .flatten();
         let mut body = body
             .child(header)
-            .when_some(
-                output.filter(|_| state.history_id.is_some()),
-                |body, item| body.child(self.generation_output(item, cx)),
-            )
+            .when_some(self.generation_activity_banner(cx), |body, banner| {
+                body.child(banner)
+            })
             .child(form)
             .when(!slots.is_empty(), |body| {
                 body.child(self.generation_inputs(slots, cx))
@@ -323,7 +354,7 @@ impl Desktop {
                 ),
             );
 
-        if let Some(item) = output.filter(|_| state.history_id.is_none()) {
+        if let Some(item) = output {
             body = body
                 .child(heading("Output"))
                 .child(self.generation_output(item, cx));
@@ -362,7 +393,7 @@ impl Desktop {
             presets = presets.child(
                 ember::choice_button(
                     ("resolution", (w * 2048 + h) as usize),
-                    format!("{w}×{h}"),
+                    resolution_label(w, h),
                     resolution_matches((&size.0, &size.1), (w, h)),
                     cx,
                 )
@@ -383,9 +414,14 @@ impl Desktop {
             if !state.video && names[0].0 == "video_frames" {
                 continue;
             }
-            let mut group = row().gap(px(ember::space::SM));
+            let mut group = row().flex_wrap().items_end().gap(px(ember::space::SM));
             for &(name, label) in names {
-                group = group.child(generation_field(label, state.field(name), cx));
+                group = group.child(
+                    div()
+                        .min_w(px(120.))
+                        .flex_1()
+                        .child(generation_field(label, state.field(name), cx)),
+                );
             }
             params = params.child(group);
         }
@@ -621,7 +657,10 @@ impl Desktop {
                         )
                     })
                     .when(!is_video(item), |row| {
-                        row.child(task("preview-gen", "Preview", A::Preview(blob.clone()), cx))
+                        row.child(
+                            task("preview-gen", "Preview", A::Preview(blob.clone()), cx)
+                                .disabled(self.busy),
+                        )
                     })
                     .when(expand, |row| {
                         row.child(control("expand-image", "Expand image", false, cx).on_click(
@@ -639,24 +678,45 @@ impl Desktop {
                                 A::PlayVideo(blob.clone()),
                                 cx,
                             )
+                            .disabled(self.busy),
                         )
                     })
                     .when(player.is_some(), |row| row.child(
                         control("close-video", "Close player", false, cx)
                             .on_click(cx.listener(|v, _, _, cx| { v.video_player = None; cx.notify(); }))
                     ))
-                    .child(task(
-                        "save-gen",
-                        "Save to Downloads",
-                        A::Save(blob.clone()),
-                        cx,
-                    )),
+                    .child(
+                        task(
+                            "save-gen",
+                            "Save to Downloads",
+                            A::Save(blob.clone()),
+                            cx,
+                        )
+                        .disabled(self.busy),
+                    ),
             )
     }
 
-    fn select_generation(&mut self, item: &Value) {
+    fn select_generation(&mut self, item: &Value, window: &mut Window, cx: &mut Context<Self>) {
         if self.video_player.as_ref().is_some_and(|(hash, _)| item["blob"]["sha256"] != hash.as_str()) {
             self.video_player = None;
+        }
+        // Reflect the selected item's modality and parameters without replacing
+        // an in-progress prompt draft.
+        let metadata = &item["metadata"];
+        let video = is_video(item);
+        self.generation.video = video;
+        if let Some(model) = metadata["model_id"].as_str().filter(|m| !m.is_empty()) {
+            self.generation.model = model.to_owned();
+        }
+        self.generation.locked_seed = history_seed(item);
+        for (name, input) in &self.generation.params {
+            let value = metadata[*name]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| metadata[*name].as_number().map(ToString::to_string))
+                .unwrap_or_default();
+            input.update(cx, |s, cx| s.set_value(value, window, cx));
         }
         self.generation.history_id = item["id"].as_str().map(str::to_owned);
         self.generation.show_output = true;
@@ -664,7 +724,7 @@ impl Desktop {
     }
 
     fn reuse_generation(&mut self, item: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_generation(item);
+        self.select_generation(item, window, cx);
         let metadata = &item["metadata"];
         let state = &mut self.generation;
         let video = is_video(item);
@@ -698,6 +758,125 @@ impl Desktop {
             .filter(|(key, _)| key == hash)
             .map(|(_, image)| image.clone())
             .or_else(|| self.image_cache.get(hash).cloned())
+    }
+
+    pub(crate) fn generation_activity_banner(&self, cx: &Context<Self>) -> Option<Div> {
+        let state = &self.generation;
+        if let Some(active) = state.active.as_object() {
+            let modality = text(&active["modality"]);
+            let by_model = active["origin"] == "model";
+            let current = active["current_step"].as_u64().unwrap_or(0);
+            let total = active["total_steps"].as_u64().unwrap_or(0);
+            let elapsed = active["elapsed_secs"].as_u64().unwrap_or(0);
+            let timeout = active["timeout_secs"].as_u64().unwrap_or(0);
+            let percent = if total > 0 {
+                (current.min(total) as f32 / total as f32) * 100.
+            } else {
+                0.
+            };
+            let prompt = text(&active["prompt"]);
+            let negative = text(&active["negative_prompt"]);
+            let model_id = text(&active["model_id"]);
+            return Some(
+                card(cx, radius::CARD)
+                    .w_full()
+                    .p(px(space::MD))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(crate::ember::spinner(cx))
+                            .child(
+                                Icon::new(if modality == "video" {
+                                    Glyph::Video
+                                } else {
+                                    Glyph::Image
+                                })
+                                .small()
+                                .text_color(cx.theme().primary),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!(
+                                        "{} a {}",
+                                        if by_model {
+                                            "The model is generating"
+                                        } else {
+                                            "Generating"
+                                        },
+                                        if modality.is_empty() { "image" } else { &modality }
+                                    )),
+                            )
+                            .child(caption(
+                                format!(
+                                    "{} · {}s elapsed · gives up after {}s",
+                                    if current > 0 && total > 0 {
+                                        format!("Step {current} of {total}")
+                                    } else {
+                                        format!("Preparing · {total} steps")
+                                    },
+                                    elapsed,
+                                    timeout
+                                ),
+                                cx,
+                            ))
+                            .child(div().flex_1())
+                            .child(
+                                control(
+                                    "stop-generation-activity",
+                                    if state.stopping { "Stopping…" } else { "Stop" },
+                                    false,
+                                    cx,
+                                )
+                                .danger()
+                                .disabled(state.stopping || self.busy)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.generation.stopping = true;
+                                    v.start(Job::Work(A::CancelGenerate));
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(5.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(cx.theme().muted)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(percent / 100.))
+                                    .rounded_full()
+                                    .bg(cx.theme().primary),
+                            ),
+                    )
+                    .when(!prompt.is_empty(), |c| {
+                        c.child(div().text_size(px(12.5)).child(prompt.clone()))
+                    })
+                    .when(!negative.is_empty(), |c| {
+                        c.child(caption(format!("Avoiding: {negative}"), cx))
+                    })
+                    .when(!model_id.is_empty(), |c| {
+                        c.child(caption(model_name(&model_id), cx))
+                    }),
+            );
+        }
+        if state.waiting_for_other_user {
+            return Some(crate::ember::notice_kind(
+                format!(
+                    "Waiting for another user’s job on {}. Yours starts as soon as it finishes.",
+                    self.host_name()
+                ),
+                crate::ember::NoticeKind::Info,
+                cx,
+            ));
+        }
+        None
     }
 
     pub(super) fn fullscreen_generation(&self, cx: &Context<Self>) -> Option<Div> {
@@ -741,7 +920,7 @@ fn generation_field(label: &str, input: &Entity<InputState>, cx: &App) -> Div {
         .min_w_0()
         .flex_1()
         .gap(px(ember::space::XS))
-        .child(caption(label.to_owned(), cx))
+        .child(crate::ember::field_label(label.to_owned(), cx))
         .child(crate::ember::field(input, cx).small().aria_label(label.to_owned()))
 }
 
@@ -754,6 +933,44 @@ fn generation_models<'a>(panel: &'a Value, library: &'a [Value]) -> &'a [Value] 
         entries(&panel["models"])
     } else {
         library
+    }
+}
+
+pub(super) fn generation_models_public<'a>(
+    panel: &'a Value,
+    library: &'a [Value],
+) -> &'a [Value] {
+    generation_models(panel, library)
+}
+
+fn resolution_label(w: u32, h: u32) -> String {
+    let ratio = match (w, h) {
+        (1280, 720) => Some("720p"),
+        (720, 1280) => Some("720p portrait"),
+        (1024, 768) => Some("4:3"),
+        (768, 1024) => Some("3:4"),
+        (1024, 1024) | (768, 768) | (512, 512) => Some("1:1"),
+        (832, 480) | (480, 832) => Some("16:9"),
+        _ => None,
+    };
+    ratio
+        .map(|label| format!("{w}×{h} · {label}"))
+        .unwrap_or_else(|| format!("{w}×{h}"))
+}
+
+fn history_date(item: &Value) -> String {
+    let raw = item["created_at"]
+        .as_str()
+        .or_else(|| item["metadata"]["created_at"].as_str());
+    let Some(raw) = raw else {
+        return String::new();
+    };
+    if let Ok(date) = chrono::DateTime::parse_from_rfc3339(raw) {
+        date.with_timezone(&chrono::Local)
+            .format("%b %-d, %H:%M")
+            .to_string()
+    } else {
+        raw.chars().take(16).collect()
     }
 }
 

@@ -50,7 +50,7 @@ impl Kind {
             Text(t) | Required(t) => t.into(),
             Password => "Leave blank to keep the saved key".into(),
             Integer(min, max) => format!("{min} – {max}"),
-            Optional(..) => "Automatic".into(),
+            Optional(..) => "Optional".into(),
             Decimal(min, max) => format!("{min} – {max}"),
             Arguments => "Quote arguments containing spaces".into(),
         }
@@ -88,7 +88,7 @@ pub fn fields(section: Section) -> &'static [Field] {
             Input(
                 "client_name",
                 "New key name",
-                Required("e.g. VS Code extension"),
+                Text("e.g. VS Code extension (optional)"),
             ),
         ],
         Engine => &[

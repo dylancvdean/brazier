@@ -54,9 +54,6 @@ fn copy(id: &'static str, label: &'static str, value: String, cx: &Context<Deskt
     control(id, label, false, cx).on_click(cx.listener(move |v, _, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
         v.notice = "Copied to clipboard".into();
-        if id == "copy-key" {
-            v.settings.issued_key = None;
-        }
         cx.notify()
     }))
 }
@@ -85,8 +82,11 @@ impl Form {
 impl Desktop {
     pub(super) fn server_panel(&self, body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         if self.panel["remote"] == true {
+            let host = self.host_name().to_owned();
             return body
-                .child("Switch to this computer to manage its OpenAI-compatible server.")
+                .child(format!(
+                    "OpenAI Server is managed by {host}. Switch to this computer to manage the local server."
+                ))
                 .child(
                     control("connect-local", "Switch to This Computer", false, cx).on_click(
                         cx.listener(|v, _, _, cx| {
@@ -166,7 +166,7 @@ impl Desktop {
                 },
                 cx,
             )))
-            .when(enabled && editable, |card| card.child(self.settings_fields(&fields[..1], cx)))
+            .when(editable, |card| card.child(self.settings_fields(&fields[..1], cx)))
             .when(enabled && !localhost && port.is_some() && base.is_none(), |card| {
                 card.child(caption(if lan.is_none() {
                     "Connect to a local network or Tailscale to copy the server URL."
@@ -242,19 +242,45 @@ impl Desktop {
         if let Some(key) = &self.settings.issued_key {
             auth = auth
                 .child(
-                    "Copy this key now. You can revoke it later, but it cannot be displayed again.",
+                    "Copy this key now. You can revoke it later; it will also hide automatically.",
                 )
-                .child(copy("copy-key", "Copy New API Key", key.clone(), cx));
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(7.))
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .p_2()
+                        .font_family("monospace")
+                        .text_size(px(11.5))
+                        .child(key.clone()),
+                )
+                .child(
+                    row()
+                        .gap_2()
+                        .child(copy("copy-key", "Copy New API Key", key.clone(), cx))
+                        .child(control("hide-key", "Hide", false, cx).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.settings.issued_key = None;
+                                cx.notify();
+                            },
+                        ))),
+                );
         } else if enabled && require_key {
-            let name = input("client_name");
             auth = auth.child(self.settings_fields(&fields[1..], cx)).child(
-                task(
-                    "new-key",
-                    "Generate key",
-                    Command::IssueKey(name.clone()),
-                    cx,
-                )
-                .disabled(self.busy || name.is_empty()),
+                control("new-key", "Generate key", true, cx)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        let name = v
+                            .settings
+                            .inputs
+                            .get("client_name")
+                            .map(|input| input.read(cx).value().trim().to_owned())
+                            .unwrap_or_default();
+                        v.start(Job::Work(Command::IssueKey(name)));
+                        cx.notify();
+                    })),
             );
         }
         let jit_loading = draft["jit_loading"] == true;
@@ -300,9 +326,111 @@ impl Desktop {
                 )
                 .disabled(self.busy || !editable || port.is_none() || keys_missing),
             )
-            .when(require_key, |body| {
-                body.child(self.device_list(&self.panel, Page::Preferences(Server), cx))
+            .when(require_key, |body| body.child(self.server_keys_list(cx)))
+    }
+    fn server_keys_list(&self, cx: &Context<Self>) -> Div {
+        let clients: Vec<(usize, &Value)> = self.panel["clients"]
+            .as_array()
+            .map(|clients| {
+                clients
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, client)| {
+                        client["scopes"]
+                            .as_array()
+                            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "inference"))
+                    })
+                    .collect()
             })
+            .unwrap_or_default();
+        let mut body = section_card(cx).child(
+            row()
+                .justify_between()
+                .gap_2()
+                .child(heading("API keys"))
+                .child(caption(
+                    format!(
+                        "{} active",
+                        clients
+                            .iter()
+                            .filter(|(_, client)| client["revoked_at"].is_null())
+                            .count()
+                    ),
+                    cx,
+                )),
+        );
+        if clients.is_empty() {
+            body = body.child(caption("No inference API keys yet.", cx));
+        }
+        for (i, d) in clients {
+            let id = text(&d["id"]);
+            let name = text(&d["name"]);
+            let name = if name.is_empty() {
+                "Unnamed key".to_owned()
+            } else {
+                name
+            };
+            let confirm = self.connections.confirm.as_ref() == Some(&format!("server-key-{id}"));
+            let revoked = d["revoked_at"].is_null() == false;
+            let mut detail = Vec::new();
+            if let Some(created) = d["created_at"].as_str().filter(|s| !s.is_empty()) {
+                detail.push(format!("created {created}"));
+            }
+            if let Some(used) = d["last_used_at"].as_str().filter(|s| !s.is_empty()) {
+                detail.push(format!("last used {used}"));
+            }
+            if revoked {
+                detail.push("Revoked".into());
+            }
+            let mut line = row()
+                .pt_2()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .gap_2()
+                .justify_between()
+                .child(
+                    column()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                        .when(!detail.is_empty(), |d| {
+                            d.child(caption(detail.join(" · "), cx))
+                        }),
+                );
+            if !revoked {
+                line = if confirm {
+                    line.child(caption("Revoke this key?", cx))
+                        .child(control(("cancel-revoke", i), "Cancel", false, cx).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.connections.confirm = None;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            task(
+                                ("revoke", i),
+                                "Revoke",
+                                Command::Revoke("clients", id, Page::Preferences(Server)),
+                                cx,
+                            )
+                            .danger()
+                            .disabled(self.busy),
+                        )
+                } else {
+                    let key = format!("server-key-{id}");
+                    line.child(
+                        control(("revoke-device", i), "Revoke…", false, cx)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.connections.confirm = Some(key.clone());
+                                cx.notify();
+                            })),
+                    )
+                };
+            }
+            body = body.child(line);
+        }
+        body
     }
 }
 

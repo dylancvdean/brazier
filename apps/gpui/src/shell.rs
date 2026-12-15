@@ -1524,7 +1524,7 @@ impl Desktop {
                 _ => None,
             } {
                 nav = nav.child(
-                    caption(header, cx)
+                    crate::ember::section_label(header, cx)
                         .px(px(space::SM))
                         .mt(px(space::SM))
                         .mb(px(space::HAIR)),
@@ -1532,7 +1532,7 @@ impl Desktop {
             }
             nav = nav.child(
                 list_button(("manage", i), label.to_string(), section == *page, cx)
-                    .h(px(26.))
+                    .h(px(30.))
                     .px(px(space::SM))
                     .icon(Icon::new(*glyph).with_size(px(14.)))
                     .on_click(cx.listener(move |v, _, w, cx| {

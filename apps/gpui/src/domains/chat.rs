@@ -77,7 +77,7 @@ impl Desktop {
 
     pub(crate) fn chat_desktop_available(&self) -> bool {
         self.queue_client.as_ref().is_some_and(|client| {
-            can_use_desktop_target(client.local_control || !client.api().is_local(), cfg!(windows))
+            can_use_desktop_target(client.local_control && client.api().is_local(), cfg!(windows))
         })
     }
 
@@ -88,10 +88,7 @@ impl Desktop {
                 return;
             }
         }
-        if !config.enabled
-            || config.target != self.chat_computer.target
-            || self.chat_computer.without_asking && !config.without_asking
-        {
+        if !config.enabled || config.target != self.chat_computer.target {
             self.close_chat_computer();
         }
         self.chat_computer = config;
@@ -239,7 +236,10 @@ impl Desktop {
                         .truncate()
                         .text_size(px(11.))
                         .text_color(cx.theme().muted_foreground)
-                        .when(!user, |d| d.child(text(&m["model"]))),
+                        .when(!user, |d| {
+                            let model = text(&m["model"]);
+                            d.when(!model.is_empty(), |d| d.child(model_name(&model)))
+                        }),
                 )
                 .when(!trace.is_empty(), |d| {
                     d.child(control(("details", i), trace.summary(), show, cx).on_click(
@@ -278,7 +278,23 @@ impl Desktop {
                     })
                     .on_click(cx.listener(move |v, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                        v.copied_id = Some((copy_id.clone(), std::time::Instant::now()));
+                        let at = std::time::Instant::now();
+                        let copied = copy_id.clone();
+                        v.copied_id = Some((copied.clone(), at));
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(1600))
+                                .await;
+                            let _ = this.update(cx, |v, cx| {
+                                if v.copied_id.as_ref().is_some_and(|(id, when)| {
+                                    id == &copied && *when == at
+                                }) {
+                                    v.copied_id = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
                         cx.notify();
                     })),
                 );
@@ -303,7 +319,7 @@ impl Desktop {
                     );
                 }
             }
-            if user && !self.busy && !self.watching {
+            if user && !self.busy && !self.watching && !self.streaming {
                 let turn = text(&m["id"]);
                 {
                     let (original, restored) = session::edit_content(&m["content"]);
@@ -314,21 +330,28 @@ impl Desktop {
                             .size(px(22.))
                             .text_color(cx.theme().muted_foreground)
                             .on_click(cx.listener(move |v, _, window, cx| {
-                                if !v.draft.read(cx).value().is_empty()
-                                    || v.options.has_attachments()
-                                {
-                                    v.status =
-                                        "Clear your draft and attachments before editing.".into();
-                                } else {
-                                    // An empty parent selects a new root in the same conversation.
-                                    v.options.restored = restored.clone();
-                                    v.edit_parent = Some(parent.clone());
-                                    v.draft.update(cx, |s, cx| {
-                                        s.set_value(original.clone(), window, cx)
-                                    });
-                                    v.draft.read(cx).focus_handle(cx).focus(window, cx);
-                                    v.status.clear();
+                                if v.streaming {
+                                    return;
                                 }
+                                if v.edit_snapshot.is_none() || v.edit_parent.as_deref() != Some(parent.as_str()) {
+                                    v.edit_snapshot = Some(EditSnapshot {
+                                        tip: v.leaf.clone(),
+                                        draft: v.draft.read(cx).value().to_string(),
+                                        files: v.options.files.clone(),
+                                        images: v.options.clipboard_images.clone(),
+                                        restored: v.options.restored.clone(),
+                                    });
+                                }
+                                // Show only the context before the edited message.
+                                v.leaf = Some(parent.clone());
+                                v.options.clear_attachments();
+                                v.options.restored = restored.clone();
+                                v.edit_parent = Some(parent.clone());
+                                v.draft.update(cx, |s, cx| {
+                                    s.set_value(original.clone(), window, cx)
+                                });
+                                v.draft.read(cx).focus_handle(cx).focus(window, cx);
+                                v.status.clear();
                                 cx.notify()
                             })),
                     );
@@ -340,6 +363,9 @@ impl Desktop {
                             .size(px(22.))
                             .text_color(cx.theme().muted_foreground)
                             .on_click(cx.listener(move |v, _, _, cx| {
+                                if v.streaming {
+                                    return;
+                                }
                                 v.leaf = Some(turn.clone());
                                 v.start(Job::Regenerate {
                                     chat: v.chat.clone(),
@@ -387,7 +413,13 @@ impl Desktop {
                         "Previous branch",
                         idx.checked_sub(1),
                     ))
-                    .child(caption(format!("{} / {}", idx + 1, siblings.len()), cx))
+                    .child(
+                        div()
+                            .px(px(4.))
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{}/{}", idx + 1, siblings.len())),
+                    )
                     .child(step(
                         "next",
                         Glyph::ChevronRight,
@@ -424,8 +456,55 @@ impl Desktop {
             reasoning: self.reasoning.clone(),
             tools: self.chat_tools.clone(),
         };
-        if self.streaming_here() && (!live_trace.is_empty() || !self.reply.is_empty()) {
-            let expanded = self.details.contains("live-trace");
+        if self.streaming_here() {
+            let expanded = !self.details.contains("live-trace");
+            if live_trace.is_empty() && self.reply.is_empty() {
+                thread = thread.child(
+                    row()
+                        .items_start()
+                        .gap_3()
+                        .w_full()
+                        .max_w(px(780.))
+                        .flex_shrink_0()
+                        .child(avatar(false, cx))
+                        .child(
+                            column()
+                                .min_w_0()
+                                .flex_1()
+                                .gap_2()
+                                .child(
+                                    row()
+                                        .h(px(space::LG + space::MD))
+                                        .gap(px(space::SM))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("Brazier"),
+                                        )
+                                        .child(caption(
+                                            if self.model.is_empty() {
+                                                String::new()
+                                            } else {
+                                                model_name(&self.model)
+                                            },
+                                            cx,
+                                        ))
+                                        .child(crate::ember::spinner(cx))
+                                        .child(caption(
+                                            if self.status.is_empty() {
+                                                "Thinking…".to_owned()
+                                            } else {
+                                                self.status.clone()
+                                            },
+                                            cx,
+                                        )),
+                                ),
+                        ),
+                );
+            }
+            if live_trace.is_empty() && self.reply.is_empty() {
+                // Placeholder already rendered above.
+            } else {
             thread =
                 thread.child(
                     row()
@@ -446,7 +525,8 @@ impl Desktop {
                                         .gap(px(space::SM))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child("Brazier")
-                                        .child(caption(self.model.clone(), cx))
+                                        .child(caption(model_name(&self.model), cx))
+                                        .child(crate::ember::spinner(cx))
                                         .when(!live_trace.is_empty(), |header| {
                                             header.child(
                                                 control(
@@ -472,21 +552,59 @@ impl Desktop {
                                 }),
                         ),
                 );
+            }
         }
         if !self.stats.is_empty() {
-            thread = thread.child(div().text_xs().child(self.stats.clone()));
+            thread = thread.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.stats.clone()),
+            );
         }
         if let Some((proposal, _)) = &self.chat_computer_proposal {
+            let host = self.host_name();
             thread = thread.child(
                 card(cx, radius::GROUP)
                     .w_full()
                     .max_w(px(780.))
                     .flex_shrink_0()
                     .p(px(space::MD))
+                    .border_color(cx.theme().warning.opacity(0.45))
+                    .bg(cx.theme().warning.opacity(0.08))
                     .child(
                         column().gap(px(space::SM))
-                            .child(format!("Computer Use · {}", proposal.target))
-                            .child(super::computer::execution_location(&proposal.location, "This computer", cx))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(Glyph::TriangleAlert)
+                                            .small()
+                                            .text_color(cx.theme().warning),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Approval needed"),
+                                    )
+                                    .child(caption(
+                                        if proposal.target == "desktop" {
+                                            "Computer Use · This computer"
+                                        } else {
+                                            "Computer Use · Browser"
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .child(caption(
+                                if proposal.target == "desktop" {
+                                    "Brazier wants to control the desktop on this computer."
+                                } else {
+                                    "Brazier wants to operate the browser for this chat."
+                                },
+                                cx,
+                            ))
+                            .child(super::computer::execution_location(&proposal.location, &host, cx))
                             .child(super::computer::format_computer_action(&proposal.action, cx))
                             .when(proposal.restore_browser, |card| {
                                 card.child(caption("The browser restarted. Allow a new screenshot so Brazier can re-plan without replaying the old action.", cx))
@@ -670,9 +788,10 @@ impl Desktop {
                     },
                     if self.stopping { "Stopping…" } else if stopping { "Stop" } else { "Send" },
                 )
-                .primary()
+                .when(stopping, |b| b.danger())
                 .when(!stopping, |b| {
-                    b.tooltip("Send (Return) · Shift+Return for a new line")
+                    b.primary()
+                        .tooltip("Send (Return) · Shift+Return for a new line")
                 })
                 .disabled(disabled)
                 .when(disabled, |b| {
@@ -714,8 +833,18 @@ impl Desktop {
                     control("cancel-edit-message", "Cancel", false, cx).on_click(cx.listener(
                         |v, _, w, cx| {
                             v.edit_parent = None;
-                            v.options.clear_attachments();
-                            v.draft.update(cx, |s, cx| s.set_value("", w, cx));
+                            if let Some(snapshot) = v.edit_snapshot.take() {
+                                v.leaf = snapshot.tip;
+                                v.options.files = snapshot.files;
+                                v.options.clipboard_images = snapshot.images;
+                                v.options.restored = snapshot.restored;
+                                v.draft.update(cx, |s, cx| {
+                                    s.set_value(snapshot.draft, w, cx)
+                                });
+                            } else {
+                                v.options.clear_attachments();
+                                v.draft.update(cx, |s, cx| s.set_value("", w, cx));
+                            }
                             cx.notify();
                         },
                     )),
@@ -761,8 +890,10 @@ impl Desktop {
                             .appearance(false)
                             .p_0()
                             .bordered(false)
-                            .h(px(space::LG * 4.))
-                            .text_size(px(type_scale::BODY)),
+                            .min_h(px(space::LG * 2.))
+                            .max_h(px(140.))
+                            .text_size(px(type_scale::BODY))
+                            .line_height(relative(1.5)),
                     )
                     .child(bar),
             )
@@ -1030,10 +1161,14 @@ impl Desktop {
             .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
             .collect();
         let none_names = all_names.clone();
+        let all_selected = !all_names.is_empty()
+            && all_names
+                .iter()
+                .all(|name| self.options.tools.contains(name));
         bulk = bulk
             .child(
-                control("tools-all", "All", false, cx)
-                    .disabled(self.busy || !supports_tools)
+                control("tools-all", "All", all_selected, cx)
+                    .disabled(self.busy || !supports_tools || all_selected)
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.options.tools.extend(all_names.iter().cloned());
                         v.remember();
@@ -1042,7 +1177,7 @@ impl Desktop {
             )
             .child(
                 control("tools-none", "None", false, cx)
-                    .disabled(self.busy || !supports_tools)
+                    .disabled(self.busy || !supports_tools || self.options.tools.is_empty())
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.options.tools.clear();
                         v.remember();
@@ -1147,16 +1282,16 @@ impl Desktop {
         }
         for (i, t) in rows.iter().enumerate() {
             let name = text(&t["name"]);
+            let title = t["title"]
+                .as_str()
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&name)
+                .to_owned();
             let enabled = self.options.tools.contains(&name);
-            let label = format!(
-                "{}  {}",
-                name,
-                if t["network"] == true {
-                    "· network"
-                } else {
-                    ""
-                }
-            );
+            let network = t["network"] == true;
+            let mcp = t["source"] == "mcp";
+            let server = text(&t["server_name"]);
+            let description = text(&t["description"]);
             body = body.child(
                 column()
                     .pt_2()
@@ -1164,27 +1299,45 @@ impl Desktop {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child(
-                        control(("tool", i), label, enabled, cx)
-                            .toggled(enabled)
-                            .icon(if enabled {
-                                Glyph::CircleCheck
-                            } else {
-                                Glyph::Circle
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                control(("tool", i), title, enabled, cx)
+                                    .toggled(enabled)
+                                    .icon(if enabled {
+                                        Glyph::CircleCheck
+                                    } else {
+                                        Glyph::Circle
+                                    })
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if !v.options.tools.remove(&name) {
+                                            v.options.tools.insert(name.clone());
+                                        }
+                                        v.remember();
+                                        cx.notify()
+                                    })),
+                            )
+                            .when(network, |r| {
+                                r.child(crate::ember::badge(
+                                    "Web",
+                                    crate::ember::Tone::Info,
+                                    cx,
+                                ))
                             })
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                if !v.options.tools.remove(&name) {
-                                    v.options.tools.insert(name.clone());
-                                }
-                                v.remember();
-                                cx.notify()
-                            })),
+                            .when(mcp, |r| {
+                                r.child(crate::ember::badge(
+                                    if server.is_empty() {
+                                        "MCP".to_owned()
+                                    } else {
+                                        format!("MCP · {server}")
+                                    },
+                                    crate::ember::Tone::Neutral,
+                                    cx,
+                                ))
+                            }),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().secondary_foreground)
-                            .child(text(&t["description"])),
-                    ),
+                    .when(!description.is_empty(), |d| d.child(hint(description, cx))),
             );
         }
         body

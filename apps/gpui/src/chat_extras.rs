@@ -1,6 +1,9 @@
 use super::*;
 use crate::daemon::checked;
 use crate::panels::entries;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 use reqwest::Method;
 use serde_json::json;
 
@@ -9,6 +12,7 @@ pub struct ToolTrace {
     pub name: String,
     pub args: String,
     pub result: String,
+    pub is_error: bool,
 }
 
 pub struct TurnTrace {
@@ -78,6 +82,7 @@ pub fn structured_display(path: Vec<Value>) -> Vec<(Value, TurnTrace)> {
                     name: text(&call["function"]["name"]),
                     args: text(&call["function"]["arguments"]),
                     result: String::new(),
+                    is_error: call["function"]["is_error"] == true || call["is_error"] == true,
                 });
             }
         }
@@ -164,46 +169,82 @@ pub fn render_trace(trace: &TurnTrace, cx: &App) -> Div {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(caption("Reasoning", cx))
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            Icon::new(Glyph::Brain)
+                                .small()
+                                .text_color(cx.theme().primary),
+                        )
+                        .child(caption("Reasoning", cx)),
+                )
                 .child(
                     div()
                         .text_size(px(12.5))
+                        .line_height(relative(1.5))
                         .text_color(cx.theme().secondary_foreground)
                         .child(trace.reasoning.clone()),
                 ),
         );
     }
     for tool in &trace.tools {
-        let mut tool_card = card(cx, 9.).p_3().flex().flex_col().gap_1().child(
-            row()
-                .gap_2()
-                .child(
-                    Icon::new(Glyph::Wrench)
-                        .small()
-                        .text_color(cx.theme().primary),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(tool.name.clone()),
-                ),
-        );
+        let tint = if tool.is_error {
+            cx.theme().danger
+        } else {
+            cx.theme().primary
+        };
+        let mut tool_card = card(cx, 9.)
+            .when(tool.is_error, |c| {
+                c.border_color(cx.theme().danger.opacity(0.4))
+            })
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                row()
+                    .gap_2()
+                    .child(Icon::new(Glyph::Wrench).small().text_color(tint))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tool.name.clone()),
+                    )
+                    .when(tool.is_error, |r| {
+                        r.child(crate::ember::badge("Error", crate::ember::Tone::Danger, cx))
+                    }),
+            );
         if !tool.args.is_empty() && tool.args != "{}" {
             tool_card = tool_card.child(caption("Arguments", cx)).child(
                 div()
-                    .text_size(px(11.5))
-                    .text_color(cx.theme().muted_foreground)
+                    .max_h(px(140.))
+                    .overflow_y_scrollbar()
+                    .rounded(px(6.))
+                    .bg(cx.theme().background.opacity(0.55))
+                    .p_2()
+                    .font_family("monospace")
+                    .text_size(px(11.))
+                    .text_color(cx.theme().secondary_foreground)
                     .child(tool.args.clone()),
             );
         }
         if !tool.result.is_empty() {
-            let preview: String = tool.result.chars().take(1200).collect();
             tool_card = tool_card.child(caption("Result", cx)).child(
                 div()
-                    .text_size(px(12.))
-                    .text_color(cx.theme().secondary_foreground)
-                    .child(preview),
+                    .max_h(px(260.))
+                    .overflow_y_scrollbar()
+                    .rounded(px(6.))
+                    .bg(cx.theme().background.opacity(0.55))
+                    .p_2()
+                    .font_family("monospace")
+                    .text_size(px(11.))
+                    .when(tool.is_error, |d| d.text_color(cx.theme().danger))
+                    .when(!tool.is_error, |d| {
+                        d.text_color(cx.theme().secondary_foreground)
+                    })
+                    .child(tool.result.clone()),
             );
         }
         box_div = box_div.child(tool_card);
@@ -378,6 +419,7 @@ impl Desktop {
         let hash_owned = hash.to_owned();
         let mime = blob["mime_type"].as_str().unwrap_or("image/png").to_owned();
         self.image_loading.insert(hash_owned.clone());
+        let loading_hash = hash_owned.clone();
         let handle = self.runtime.spawn(async move {
             let bytes =
                 checked(client.request(Method::GET, &format!("/api/v1/blobs/{hash_owned}")))
@@ -396,13 +438,19 @@ impl Desktop {
             ))
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok((hash, image))) = handle.await {
-                let _ = this.update(cx, |v, cx| {
-                    v.image_loading.remove(&hash);
-                    v.image_cache.insert(hash, image);
-                    cx.notify();
-                });
-            }
+            let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok((hash, image)) => {
+                        v.image_loading.remove(&hash);
+                        v.image_cache.insert(hash, image);
+                    }
+                    Err(_) => {
+                        v.image_loading.remove(&loading_hash);
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

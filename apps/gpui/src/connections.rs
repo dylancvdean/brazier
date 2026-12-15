@@ -64,7 +64,7 @@ fn input(label: &'static str, field: &Entity<InputState>, cx: &App) -> Div {
         div()
             .flex_1()
             .min_w_0()
-            .child(crate::ember::field(field, cx)),
+            .child(crate::ember::field(field, cx).aria_label(label)),
     )
 }
 
@@ -270,6 +270,13 @@ impl Desktop {
                     .child(self.host_list(cx)),
             )
             .child(tabs)
+            .when_some(c.error.as_ref(), |d, error| {
+                d.child(crate::ember::notice_kind(
+                    error.clone(),
+                    crate::ember::NoticeKind::Error,
+                    cx,
+                ))
+            })
             .child(match c.tab {
                 Tab::Add => self.add_host(cx),
                 Tab::Pair => self.pair_host(cx),
@@ -447,6 +454,10 @@ impl Desktop {
                 .child(crate::ember::field(&c.code, cx))
                 .child(actions.child(paste).child(review))
         } else {
+            let expires_at = review["pairing"]["expires_at"]
+                .as_u64()
+                .or_else(|| review["pairing"]["expiresAt"].as_u64());
+            let expired = expires_at.is_some_and(|at| at <= now_epoch());
             let mut actions = row()
                 .gap_2()
                 .child(
@@ -466,7 +477,7 @@ impl Desktop {
                         Command::Claim(c.review.clone(), false),
                         cx,
                     )
-                    .disabled(self.busy),
+                    .disabled(self.busy || expired),
                 );
             actions = actions.child(
                 task(
@@ -475,7 +486,7 @@ impl Desktop {
                     Command::Claim(c.review.clone(), true),
                     cx,
                 )
-                .disabled(self.busy),
+                .disabled(self.busy || expired),
             );
             let mut body = section_card(cx)
                 .gap_2()
@@ -502,6 +513,28 @@ impl Desktop {
                     ),
                     cx,
                 ));
+            if let Some(at) = expires_at.filter(|_| !expired) {
+                let seconds = at.saturating_sub(now_epoch());
+                body = body.child(caption(
+                    format!("Invitation expires in {}m {}s", seconds / 60, seconds % 60),
+                    cx,
+                ));
+            }
+            if expired {
+                body = body.child(crate::ember::notice_kind(
+                    "This invitation has expired. Ask the host for a new one.",
+                    crate::ember::NoticeKind::Warning,
+                    cx,
+                ));
+            }
+            body = body.child(caption(
+                if review["user"]["role"] == "admin" {
+                    "Joining as the host owner gives this device full access to the host and its users."
+                } else {
+                    "The host admin can see this device and revoke it at any time."
+                },
+                cx,
+            ));
             for warning in items(&review["warnings"]).filter_map(|v| v["message"].as_str()) {
                 body = body.child(notice(warning, cx));
             }
@@ -700,7 +733,15 @@ impl Desktop {
                         column()
                             .flex_1()
                             .min_w_0()
-                            .child(name.to_owned())
+                            .child(
+                                row().gap_2().flex_wrap().child(name.to_owned()).when_some(
+                                    p["user_name"]
+                                        .as_str()
+                                        .or_else(|| p["assigned_user_name"].as_str())
+                                        .filter(|n| !n.is_empty()),
+                                    |r, user| r.child(caption(format!("for {user}"), cx)),
+                                ),
+                            )
                             .child(caption(
                                 format!("{} · expires in {}m {}s", scopes(p), left / 60, left % 60),
                                 cx,
@@ -782,23 +823,37 @@ impl Desktop {
         for (i, d) in items(&data["clients"]).enumerate() {
             let id = text(&d["id"]);
             let confirm = self.connections.confirm.as_ref() == Some(&id);
-            let mut line =
-                row()
-                    .gap_2()
-                    .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .child(text(&d["name"]))
-                            .child(caption(
-                                if d["revoked_at"].is_null() {
-                                    scopes(d)
-                                } else {
-                                    "Revoked".into()
-                                },
-                                cx,
-                            )),
-                    );
+            let mut detail = Vec::new();
+            if !d["revoked_at"].is_null() {
+                detail.push("Revoked".to_owned());
+            } else {
+                detail.push(scopes(d));
+            }
+            if let Some(owner) = d["user_name"]
+                .as_str()
+                .or_else(|| d["user"]["name"].as_str())
+                .filter(|name| !name.is_empty())
+            {
+                detail.push(format!("user {owner}"));
+            }
+            for (field, label) in [("created_at", "created"), ("last_used_at", "last used")] {
+                if let Some(value) = d[field].as_str().filter(|v| !v.is_empty()) {
+                    detail.push(format!("{label} {value}"));
+                }
+            }
+            let mut line = row().gap_2().child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().font_weight(FontWeight::MEDIUM).child(
+                        if text(&d["name"]).is_empty() {
+                            "Unnamed device".to_owned()
+                        } else {
+                            text(&d["name"])
+                        },
+                    ))
+                    .child(caption(detail.join(" · "), cx)),
+            );
             if d["revoked_at"].is_null() {
                 line = if confirm {
                     line.child("Revoke access?")
@@ -861,18 +916,56 @@ impl Desktop {
         if items(&self.panel["users"]).any(|u| u["role"] == "member") {
             body = body.child(notice(&text(&self.panel["warning"]), cx));
         }
+        let agent_warning = {
+            let warning = text(&self.panel["warning"]);
+            if warning.is_empty() {
+                "Enabling Agent access lets this member's paired devices edit files and run commands on this host. Only enable it for someone you trust.".to_owned()
+            } else {
+                warning
+            }
+        };
         for (i, u) in items(&self.panel["users"]).enumerate() {
+            let id = text(&u["id"]);
+            let member = u["role"] == "member";
+            let owner = !member && u["role"] == "admin";
+            let role_label = if owner {
+                "Owner".to_owned()
+            } else if member {
+                "Member".to_owned()
+            } else {
+                text(&u["role"])
+            };
+            let devices = u["device_count"].as_u64().unwrap_or_default();
             body = body.child(
                 row()
                     .justify_between()
-                    .child(text(&u["name"]))
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(text(&u["name"])),
+                            )
+                            .when(owner, |r| {
+                                r.child(crate::ember::badge(
+                                    "Owner",
+                                    crate::ember::Tone::Accent,
+                                    cx,
+                                ))
+                            }),
+                    )
                     .child(caption(
-                        format!("{} · {} devices", text(&u["role"]), u["device_count"]),
+                        format!(
+                            "{} · {} {}",
+                            role_label,
+                            devices,
+                            if devices == 1 { "device" } else { "devices" }
+                        ),
                         cx,
                     )),
             );
-            let id = text(&u["id"]);
-            let member = u["role"] == "member";
             for (key, label) in [
                 ("agent_allowed", "Agent access"),
                 ("remote_computer_use", "Computer use from paired devices"),
@@ -880,7 +973,11 @@ impl Desktop {
                 if !member && key == "agent_allowed" {
                     continue;
                 }
-                let id = id.clone();
+                if key == "remote_computer_use" && u[key].is_null() {
+                    continue;
+                }
+                let closure_id = id.clone();
+                let confirm_key = format!("agent-enable-{id}");
                 body = body.child(
                     crate::ember::toggle((key, i))
                         .label(label)
@@ -892,14 +989,62 @@ impl Desktop {
                                     && u[key] != true),
                         )
                         .on_change(cx.listener(move |v, on, _, cx| {
-                            let mut patch = serde_json::json!({(key):*on});
-                            if key == "agent_allowed" && !on {
-                                patch["remote_computer_use"] = Value::Bool(false);
+                            if key == "agent_allowed" && *on {
+                                v.connections.confirm = Some(confirm_key.clone());
+                            } else {
+                                let mut patch = serde_json::json!({(key):*on});
+                                if key == "agent_allowed" && !on {
+                                    patch["remote_computer_use"] = Value::Bool(false);
+                                }
+                                v.start(Job::Work(Command::EditUser(closure_id.clone(), patch)));
                             }
-                            v.start(Job::Work(Command::EditUser(id.clone(), patch)));
                             cx.notify()
                         })),
                 );
+                if key == "agent_allowed" {
+                    let confirm_key = format!("agent-enable-{id}");
+                    if c.confirm.as_ref() == Some(&confirm_key) && u["agent_allowed"] != true {
+                        body = body
+                            .child(crate::ember::notice_kind(
+                                agent_warning.clone(),
+                                crate::ember::NoticeKind::Warning,
+                                cx,
+                            ))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(
+                                        control(("cancel-agent-access", i), "Cancel", false, cx)
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.connections.confirm = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        control(
+                                            ("confirm-agent-access", i),
+                                            "Enable Agent access",
+                                            true,
+                                            cx,
+                                        )
+                                        .disabled(self.busy)
+                                        .on_click(
+                                            cx.listener({
+                                                let id = id.clone();
+                                                move |v, _, _, cx| {
+                                                    v.connections.confirm = None;
+                                                    v.start(Job::Work(Command::EditUser(
+                                                        id.clone(),
+                                                        serde_json::json!({"agent_allowed": true}),
+                                                    )));
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    ),
+                            );
+                    }
+                }
             }
             if member {
                 let key = format!("user-{id}");
@@ -930,6 +1075,13 @@ impl Desktop {
         )
         .child(self.device_list(&self.panel, Page::Users, cx))
     }
+}
+
+fn now_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn seconds_left(expiry: &Value) -> u64 {

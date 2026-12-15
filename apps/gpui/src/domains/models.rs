@@ -49,22 +49,20 @@ impl Desktop {
                     .justify_between()
                     .child(panel_title(self.page.panel_icon(), self.page.label(), cx))
                     .child(
-                        icon_button("refresh", Glyph::RefreshCw, "Refresh").on_click(cx.listener(
-                            |v, _, _, cx| {
-                                v.start(Job::Refresh);
-                                cx.notify()
-                            },
-                        )),
+                        icon_button("refresh", Glyph::RefreshCw, "Refresh")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(
+                                |v, _, _, cx| {
+                                    v.start(Job::Refresh);
+                                    cx.notify()
+                                },
+                            )),
                     ),
             );
         if !downloads {
             let filter_q = self.manage.model_filter.read(cx).value().to_lowercase();
             let loaded_id = text(&self.residency["model_id"]);
-            let total_bytes: u64 = self
-                .models
-                .iter()
-                .filter_map(|m| m["size_bytes"].as_u64().or_else(|| m["bytes"].as_u64()))
-                .sum();
+            let total_bytes: u64 = self.models.iter().map(model_disk_bytes).sum();
             let total_gb = total_bytes as f64 / 1e9;
             let mut filtered: Vec<(usize, &Value)> = self
                 .models
@@ -98,26 +96,10 @@ impl Desktop {
                         .cmp(&model_name(&text(&b["id"])).to_lowercase())
                 }),
                 manage_extras::ModelSort::Largest => filtered.sort_by(|(_, a), (_, b)| {
-                    let sa = a["size_bytes"]
-                        .as_u64()
-                        .or_else(|| a["bytes"].as_u64())
-                        .unwrap_or(0);
-                    let sb = b["size_bytes"]
-                        .as_u64()
-                        .or_else(|| b["bytes"].as_u64())
-                        .unwrap_or(0);
-                    sb.cmp(&sa)
+                    model_disk_bytes(b).cmp(&model_disk_bytes(a))
                 }),
                 manage_extras::ModelSort::Smallest => filtered.sort_by(|(_, a), (_, b)| {
-                    let sa = a["size_bytes"]
-                        .as_u64()
-                        .or_else(|| a["bytes"].as_u64())
-                        .unwrap_or(0);
-                    let sb = b["size_bytes"]
-                        .as_u64()
-                        .or_else(|| b["bytes"].as_u64())
-                        .unwrap_or(0);
-                    sa.cmp(&sb)
+                    model_disk_bytes(a).cmp(&model_disk_bytes(b))
                 }),
             }
             let mut library = section_card(cx)
@@ -195,24 +177,46 @@ impl Desktop {
                 library = library.child(notice(err, cx));
             }
             if self.models.is_empty() {
-                library = library
-                    .child("No installed models. Discover a model or connect to a host.")
-                    .child(task(
-                        "discover",
-                        "Discover models",
-                        Command::Visit(Page::Discover),
-                        cx,
-                    ));
+                library = library.child(crate::ember::empty_state(
+                    Glyph::Box,
+                    "No installed models",
+                    "Download a model or connect to a host with models already installed.",
+                    cx,
+                ))
+                .child(
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(task(
+                            "discover",
+                            "Download models",
+                            Command::Visit(Page::Discover),
+                            cx,
+                        ))
+                        .child(task(
+                            "models-recommended",
+                            "Recommended models",
+                            Command::Visit(Page::Recommendations),
+                            cx,
+                        ))
+                        .child(task(
+                            "models-runtimes",
+                            "Runtimes",
+                            Command::Visit(Page::Runtimes),
+                            cx,
+                        )),
+                );
             }
             for (i, m) in filtered {
                 let id = text(&m["id"]);
                 let active = id == self.model;
                 let is_loaded = !loaded_id.is_empty() && loaded_id == id;
                 let name = model_name(&id);
-                let size_bytes = m["size_bytes"].as_u64().or_else(|| m["bytes"].as_u64());
-                let sub = match size_bytes {
-                    Some(b) if b > 0 => format!("{} · {:.1} GB", id, b as f64 / 1e9),
-                    _ => id.clone(),
+                let size_bytes = model_disk_bytes(m);
+                let sub = if size_bytes > 0 {
+                    format!("{} · {:.1} GB", id, size_bytes as f64 / 1e9)
+                } else {
+                    id.clone()
                 };
                 let label = column()
                     .flex_1()
@@ -234,15 +238,34 @@ impl Desktop {
                                     .child(name),
                             )
                             .when(is_loaded, |r| {
-                                r.child(
-                                    caption("Loaded", cx)
-                                        .rounded(px(4.))
-                                        .bg(rgb(0x4ade80).opacity(0.18))
-                                        .text_color(rgb(0x4ade80))
-                                        .px_2()
-                                        .py(px(1.)),
-                                )
-                            }),
+                                r.child(crate::ember::badge(
+                                    "Loaded",
+                                    crate::ember::Tone::Success,
+                                    cx,
+                                ))
+                            })
+                            .when(!text(&m["engine"]).is_empty(), |r| {
+                                r.child(crate::ember::badge(
+                                    text(&m["engine"]),
+                                    crate::ember::Tone::Neutral,
+                                    cx,
+                                ))
+                            })
+                            .when(configured_count(&self.panel, &id) > 0, |r| {
+                                r.child(crate::ember::badge(
+                                    format!("Configured · {}", configured_count(&self.panel, &id)),
+                                    crate::ember::Tone::Accent,
+                                    cx,
+                                ))
+                            })
+                            .when(
+                                id.starts_with("whisper") || id.contains("streaming-asr"),
+                                |r| r.child(crate::ember::badge(
+                                    "ASR",
+                                    crate::ember::Tone::Info,
+                                    cx,
+                                )),
+                            ),
                     )
                     .child(
                         div()
@@ -250,6 +273,14 @@ impl Desktop {
                             .text_color(cx.theme().muted_foreground)
                             .text_size(px(11.))
                             .child(sub),
+                    )
+                    .child(
+                        row()
+                            .gap_1()
+                            .flex_wrap()
+                            .children(model_capability_badges(m).into_iter().map(|label| {
+                                crate::ember::badge(label, crate::ember::Tone::Neutral, cx)
+                            })),
                     );
                 let mut line = row()
                     .gap_2()
@@ -646,11 +677,6 @@ impl Desktop {
             _ => "Finished".to_owned(),
         };
         let collapsed = self.download_tracker.tray_collapsed;
-        let chevron = if collapsed {
-            Glyph::ChevronUp
-        } else {
-            Glyph::ChevronDown
-        };
         let mut tray = column()
             .id("download-tray")
             .absolute()
@@ -680,15 +706,15 @@ impl Desktop {
                             .items_center()
                             .cursor_pointer()
                             .child(
-                                Icon::new(chevron)
-                                    .with_size(px(13.))
-                                    .text_color(cx.theme().muted_foreground),
+                                Icon::new(Glyph::Download)
+                                    .with_size(px(14.))
+                                    .text_color(cx.theme().primary),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Activity"),
+                                    .child("Downloads"),
                             )
                             .child(
                                 div()
@@ -799,11 +825,12 @@ impl Desktop {
                 }),
         );
         if self.downloads.is_empty() {
-            queue = queue.child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No downloads"),
-            );
+            queue = queue.child(crate::ember::empty_state(
+                Glyph::Download,
+                "No downloads yet",
+                "Queued model downloads, runtime installs, and recommendation setups will appear here.",
+                cx,
+            ));
         }
         for (i, job) in self.downloads.iter().enumerate() {
             queue = queue.child(self.download_job_row("modal-dl", i, job, false, cx));
@@ -819,10 +846,20 @@ impl Desktop {
             .child(
                 section_card(cx)
                     .child(heading("Download from Hugging Face"))
-                    .child(crate::ember::field(&self.repo, cx))
-                    .child(crate::ember::field(&self.file, cx))
+                    .child(crate::ember::field_label("Repository", cx))
                     .child(
-                        row().child(control("download", "Queue download", true, cx).on_click(
+                        crate::ember::field(&self.repo, cx)
+                            .aria_label("Hugging Face repository owner/name"),
+                    )
+                    .child(crate::ember::field_label("Filename", cx))
+                    .child(
+                        crate::ember::field(&self.file, cx)
+                            .aria_label("Model filename ending in .gguf"),
+                    )
+                    .child(
+                        row().child(control("download", "Queue download", true, cx)
+                            .disabled(self.busy)
+                            .on_click(
                             cx.listener(|view, _, _, cx| {
                                 if view.busy {
                                     return;
@@ -866,24 +903,73 @@ impl Desktop {
         let ops = transfer_ops(job);
         let mut line = row().gap_1();
         for (j, op) in ops.iter().enumerate() {
-            line = line.child(task(
-                (id_prefix, i * 16 + j),
-                downloads::action_label(op, status),
-                A::Transfer(text(&job["id"]), (*op).to_owned()),
-                cx,
-            ))
+            line = line.child(
+                task(
+                    (id_prefix, i * 16 + j),
+                    downloads::action_label(op, status),
+                    A::Transfer(text(&job["id"]), (*op).to_owned()),
+                    cx,
+                )
+                .disabled(self.busy),
+            )
         }
         line
     }
 
     fn recommendations_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;
-        body=body.child(heading("Set up your workspace")).child(format!("Selected host · {}",self.host))
-         .child("Choose a model below, then select it in Models & downloads. Use Runtimes to install the matching engine.")
-         .child(row().gap_2().child(task("models-back","Models & downloads",A::Visit(Page::Models),cx)).child(task("runtime","Runtimes",A::Visit(Page::Runtimes),cx)));
-        if let Some(reason) = data["reason"].as_str() {
-            body = body.child(reason.to_owned())
+        body = body
+            .child(heading("Set up your workspace"))
+            .child(caption(
+                format!("Selected host · {}", self.host_name()),
+                cx,
+            ))
+            .child(hint(
+                "Choose a model below, then select it in Models & downloads. Use Runtimes to install the matching engine.",
+                cx,
+            ))
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(task(
+                        "models-back",
+                        "Model library",
+                        A::Visit(Page::Models),
+                        cx,
+                    ))
+                    .child(task("runtime", "Runtimes", A::Visit(Page::Runtimes), cx)),
+            );
+        let suppressed = data["state"]["suppressed"] == true;
+        body = body.child(
+            crate::ember::toggle("recommended-suppress")
+                .label("Don't tell me when a recommendation changes")
+                .checked(suppressed)
+                .disabled(self.busy)
+                .on_change(cx.listener(|v, on, _, cx| {
+                    v.start(Job::Work(A::ModelManage(
+                        requests::Edit::SuppressRecommendations(*on),
+                    )));
+                    cx.notify();
+                })),
+        );
+        let any_gated = ["text", "agent", "computer_use", "image", "video"]
+            .into_iter()
+            .any(|key| data["categories"][key]["gated"] == true)
+            || data["voice"]["gated"] == true;
+        if any_gated {
+            body = body.child(self.hf_token_card(cx));
         }
+        if let Some(reason) = data["reason"].as_str().filter(|reason| !reason.is_empty()) {
+            body = body.child(crate::ember::notice_kind(
+                reason.to_owned(),
+                crate::ember::NoticeKind::Warning,
+                cx,
+            ));
+            return body;
+        }
+        let setups = entries(&data["setups"]);
+        let installed = &data["state"]["installed"];
         for (category_index, (key, title)) in [
             ("text", "Chat"),
             ("agent", "Agent"),
@@ -895,51 +981,134 @@ impl Desktop {
         .enumerate()
         {
             let entry = &data["categories"][key];
-            if entry.is_null() {
+            if !entry.is_object() {
                 continue;
             }
-            body = body
-                .child(heading(title))
-                .child(text(&entry["label"]))
-                .child(text(&entry["summary"]));
+            let installed_entry = installed[key]["recommendation_id"] == entry["id"];
+            let setup = setups.iter().find(|setup| {
+                setup["recommendation_id"] == entry["id"]
+                    && entries(&setup["categories"]).iter().any(|c| c == key)
+                    && matches!(
+                        setup["status"].as_str(),
+                        Some("pending" | "running" | "paused")
+                    )
+            });
+            let setup_status = setup.map(|setup| text(&setup["status"]));
+            let gated_blocked =
+                entry["gated"] == true && self.manage.hf_token_source == "none";
+            let mut card_div = card(cx, radius::CARD)
+                .p(px(18.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(crate::ember::section_label(title, cx))
+                        .when(entry["gated"] == true, |r| {
+                            r.child(crate::ember::badge(
+                                "Gated",
+                                crate::ember::Tone::Warning,
+                                cx,
+                            ))
+                        })
+                        .when(entry["tight"] == true, |r| {
+                            r.child(crate::ember::badge(
+                                "Tight fit",
+                                crate::ember::Tone::Warning,
+                                cx,
+                            ))
+                        })
+                        .when(installed_entry, |r| {
+                            r.child(crate::ember::badge(
+                                "Installed",
+                                crate::ember::Tone::Success,
+                                cx,
+                            ))
+                        })
+                        .when(setup.is_some(), |r| {
+                            r.child(crate::ember::badge(
+                                format!(
+                                    "Setup {}",
+                                    setup_status.clone().unwrap_or_default()
+                                ),
+                                crate::ember::Tone::Info,
+                                cx,
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(14.))
+                        .child(text(&entry["label"])),
+                )
+                .child(hint(text(&entry["summary"]), cx));
+            let mut meta = Vec::new();
+            if let Some(quant) = entry["quant"].as_str().filter(|q| !q.is_empty()) {
+                meta.push(quant.to_owned());
+            }
+            if let Some(bytes) = entry["bytes"].as_u64().filter(|b| *b > 0) {
+                meta.push(format!("{:.1} GB", bytes as f64 / 1e9));
+            }
+            if let Some(repo) = entry["repo_id"].as_str().filter(|r| !r.is_empty()) {
+                meta.push(repo.to_owned());
+            }
+            if !meta.is_empty() {
+                card_div = card_div.child(caption(meta.join(" · "), cx));
+            }
             if let Some(substituted) = entry["substituted"].as_str() {
-                body = body.child(caption(substituted, cx));
+                card_div = card_div.child(caption(substituted.to_owned(), cx));
+            }
+            if let Some(problem) = entry["unresolved"].as_str() {
+                card_div = card_div.child(crate::ember::notice_kind(
+                    problem.to_owned(),
+                    crate::ember::NoticeKind::Warning,
+                    cx,
+                ));
             }
             for field in ["unresolved_companions", "unresolved_drafts"] {
                 if let Some(warning) = entry[field].as_str() {
-                    body = body.child(notice(warning, cx));
+                    card_div = card_div.child(crate::ember::notice_kind(
+                        warning.to_owned(),
+                        crate::ember::NoticeKind::Warning,
+                        cx,
+                    ));
                 }
             }
             if entry["gated"] == true {
-                body = body.child(notice(
-                    "Gated on Hugging Face. Accept its terms there, then add a token on the Discover page.",
+                card_div = card_div.child(hint(
+                    "Gated on Hugging Face. Accept its terms there and save a token above before installing.",
                     cx,
                 ));
             }
             if key == "computer_use"
                 && let Some(context_tokens) = entry["context_tokens"].as_u64()
             {
-                body = body.child(caption(
+                card_div = card_div.child(caption(
                     format!(
-                        "Uses {} K tokens of context by default so long screenshot sessions fit.",
+                        "Uses {}K tokens of context by default so long screenshot sessions fit.",
                         context_tokens / 1024
                     ),
                     cx,
                 ));
             }
             if let Some(label) = entry["runtime_build"]["label"].as_str() {
-                body = body.child(caption(format!("Builds {label} automatically."), cx));
-            }
-            if let Some(problem) = entry["unresolved"].as_str() {
-                body = body.child(notice(problem, cx));
-                continue;
+                card_div = card_div.child(caption(
+                    format!("Builds {label} automatically."),
+                    cx,
+                ));
             }
             if entry["tight"] == true {
-                body = body.child(if entry["moe"] == true {
-                    "This model is larger than your memory. It's a mixture-of-experts model, so it can still run by streaming experts from the SSD, more slowly."
-                } else {
-                    "This model may exceed your available memory."
-                })
+                card_div = card_div.child(hint(
+                    if entry["moe"] == true {
+                        "This model is larger than your memory. It's a mixture-of-experts model, so it can still run by streaming experts from the SSD, more slowly."
+                    } else {
+                        "This model may exceed your available memory."
+                    },
+                    cx,
+                ));
             }
             let companion_files = entries(&entry["companion_files"]);
             let draft_files = entries(&entry["draft_files"]);
@@ -948,10 +1117,11 @@ impl Desktop {
             let drafts_enabled = !self.manage.recommended_skip_drafts.contains(key);
             if !companion_files.is_empty() && key != "computer_use" {
                 let category = key.to_owned();
-                body = body.child(
+                card_div = card_div.child(
                     crate::ember::toggle(("recommended-image-input", category_index))
                         .label("Image input")
                         .checked(companions_enabled)
+                        .disabled(self.busy)
                         .on_change(cx.listener(move |view, on, _, cx| {
                             if *on {
                                 view.manage
@@ -968,10 +1138,11 @@ impl Desktop {
             }
             if !draft_files.is_empty() {
                 let category = key.to_owned();
-                body = body.child(
+                card_div = card_div.child(
                     crate::ember::toggle(("recommended-faster-decoding", category_index))
                         .label("Faster decoding")
                         .checked(drafts_enabled)
+                        .disabled(self.busy)
                         .on_change(cx.listener(move |view, on, _, cx| {
                             if *on {
                                 view.manage.recommended_skip_drafts.remove(&category);
@@ -1011,29 +1182,101 @@ impl Desktop {
                 if !drafts_enabled {
                     recommended_entry["draft_files"] = json!([]);
                 }
-                body = body.child(task(
-                    key,
+                let label = if installed_entry {
+                    "Installed".to_owned()
+                } else if let Some(status) = setup_status.as_deref() {
                     format!(
-                        "Set up {} · {gb:.1} GB{included}",
-                        text(&entry["quant"]),
+                        "{}…",
+                        match status {
+                            "paused" => "Setup paused",
+                            "pending" => "Setup queued",
+                            _ => "Setting up",
+                        }
+                    )
+                } else {
+                    format!("Set up {} · {gb:.1} GB{included}", text(&entry["quant"]))
+                };
+                card_div = card_div.child(
+                    task(
+                        key,
+                        label,
+                        A::Recommended(key, recommended_entry),
+                        cx,
+                    )
+                    .primary()
+                    .disabled(
+                        installed_entry
+                            || setup.is_some()
+                            || gated_blocked
+                            || self.busy
+                            || entry["unresolved"].is_string(),
                     ),
-                    A::Recommended(key, recommended_entry),
-                    cx,
-                ));
+                );
+                if gated_blocked {
+                    card_div = card_div.child(caption(
+                        "Save a Hugging Face token above to install this gated model.",
+                        cx,
+                    ));
+                }
             }
+            let mut bundle_buttons = row().gap_2().flex_wrap();
             for (i, part) in entries(&entry["parts"])
                 .iter()
                 .chain(std::iter::once(entry))
                 .enumerate()
             {
                 if let Some(id) = part["bundle_id"].as_str() {
-                    body = body.child(task(
-                        (key, i),
-                        format!("Queue {id}"),
-                        A::Bundle(id.into()),
-                        cx,
-                    ));
+                    bundle_buttons = bundle_buttons.child(
+                        task(
+                            (key, i),
+                            format!("Queue {id}"),
+                            A::Bundle(id.into()),
+                            cx,
+                        )
+                        .disabled(self.busy || installed_entry),
+                    );
                 }
+            }
+            card_div = card_div.child(bundle_buttons);
+            body = body.child(card_div);
+        }
+        if let Some(options) = data["agent_options"].as_array().filter(|o| !o.is_empty()) {
+            body = body.child(heading("Other agent options"));
+            for (i, option) in options.iter().enumerate() {
+                if !option.is_object() {
+                    continue;
+                }
+                let mut card_div = card(cx, radius::CARD)
+                    .p(px(18.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(crate::ember::section_label("Agent", cx))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(text(&option["label"])),
+                    )
+                    .child(hint(text(&option["summary"]), cx));
+                if let Some(id) = option["id"].as_str() {
+                    let installed_option =
+                        installed["agent"]["recommendation_id"] == option["id"];
+                    card_div = card_div.child(
+                        task(
+                            ("agent-option", i),
+                            if installed_option {
+                                "Installed".to_owned()
+                            } else {
+                                format!("Set up {}", text(&option["label"]))
+                            },
+                            A::Recommended("agent", option.clone()),
+                            cx,
+                        )
+                        .disabled(installed_option || self.busy),
+                    );
+                    let _ = id;
+                }
+                body = body.child(card_div);
             }
         }
         #[cfg(voice_enabled)]
@@ -1211,10 +1454,16 @@ impl Desktop {
                 false,
                 cx,
             )
+            .disabled(self.busy)
             .on_click(cx.listener(|v, _, _, cx| v.import_knowledge_folder(cx))),
         );
         if entries(&data["sources"]).is_empty() {
-            installed = installed.child(caption("No sources installed.", cx));
+            installed = installed.child(crate::ember::empty_state(
+                Glyph::Library,
+                "No sources installed",
+                "Install an archive above or import a local folder of documents to start searching offline.",
+                cx,
+            ));
         }
         for (i, s) in entries(&data["sources"]).iter().enumerate() {
             let sid = text(&s["id"]);
@@ -1223,17 +1472,79 @@ impl Desktop {
                 .or_else(|| s["kind"].as_str())
                 .unwrap_or_default()
                 .to_owned();
+            let title = text(&s["title"]);
+            let status = text(&s["status"]);
+            let chunks = s["chunk_count"].as_u64().or_else(|| s["document_count"].as_u64());
             installed = installed.child(
                 row()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
                     .justify_between()
                     .gap_2()
-                    .child(format!("{}   {}", sid, text(&s["title"])))
                     .child(
-                        control(("rm-know", i), "Remove", false, cx).danger().on_click(cx.listener(
-                            move |v, _, _, cx| {
-                                v.remove_knowledge_source(skind.clone(), sid.clone(), cx);
-                            },
-                        )),
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(if title.is_empty() { sid.clone() } else { title }),
+                                    )
+                                    .child(crate::ember::badge(
+                                        skind.clone(),
+                                        crate::ember::Tone::Neutral,
+                                        cx,
+                                    ))
+                                    .when(!status.is_empty(), |r| {
+                                        r.child(crate::ember::badge(
+                                            status.clone(),
+                                            crate::ember::Tone::from_status(&status),
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                            .child(caption(
+                                format!(
+                                    "{sid}{}",
+                                    chunks
+                                        .map(|n| format!(" · {n} {}",
+                                            if skind == "packs" { "documents" } else { "chunks" }))
+                                        .unwrap_or_default()
+                                ),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        control(("rm-know", i), "Remove", false, cx)
+                            .danger()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |_v, _, window, cx| {
+                                let kind = skind.clone();
+                                let id = sid.clone();
+                                let answer = window.prompt(
+                                    PromptLevel::Warning,
+                                    "Remove source?",
+                                    Some("Remove this offline knowledge source? Its indexed data will be removed from the host."),
+                                    &[
+                                        PromptButton::Cancel("Cancel".into()),
+                                        PromptButton::Other("Remove source".into()),
+                                    ],
+                                    cx,
+                                );
+                                cx.spawn_in(window, async move |this, cx| {
+                                    if answer.await == Ok(1) {
+                                        let _ = this.update_in(cx, |v, _, cx| {
+                                            v.remove_knowledge_source(kind.clone(), id.clone(), cx);
+                                        });
+                                    }
+                                })
+                                .detach();
+                            })),
                     ),
             );
         }
@@ -1250,13 +1561,36 @@ impl Desktop {
         let data = &self.panel;
         let rows = entries(&self.panel["data"]);
         let hw = &data["hardware"];
+        let mut hardware_parts = vec![format!("{} · {}", text(&hw["os"]), text(&hw["architecture"]))];
+        if let Some(cpus) = hw["logical_cpus"].as_u64() {
+            hardware_parts.push(format!("{cpus} CPUs"));
+        }
+        if let Some(memory) = hw["memory_bytes"].as_u64() {
+            hardware_parts.push(format!("{:.1} GiB RAM", memory as f64 / 1024_f64.powi(3)));
+        }
+        if let Some(gpu) = hw["gpu"].as_str().filter(|gpu| !gpu.is_empty()) {
+            hardware_parts.push(if let Some(arch) = hw["gpu_arch"].as_str().filter(|a| !a.is_empty()) {
+                format!("{gpu} ({arch})")
+            } else {
+                gpu.to_owned()
+            });
+        }
+        if let Some(target) = hw["recommended_target"].as_str().filter(|t| !t.is_empty()) {
+            hardware_parts.push(format!("Recommended target: {target}"));
+        }
         body = body
-            .child(format!(
-                "{} · {} · {}",
-                text(&hw["os"]),
-                text(&hw["architecture"]),
-                text(&hw["gpu"])
-            ))
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .children(hardware_parts.into_iter().map(|part| caption(part, cx)))
+                    .child(
+                        control("check-rt-updates", "Check for updates", false, cx)
+                            .disabled(self.manage.loading)
+                            .on_click(cx.listener(|v, _, _, cx| v.check_runtime_updates(cx))),
+                    )
+                    .when(self.manage.loading, |r| r.child(crate::ember::spinner(cx))),
+            )
             .child(
                 row()
                     .gap(px(space::SM))
@@ -1266,12 +1600,7 @@ impl Desktop {
                         "Build from source",
                         A::Visit(Page::Build),
                         cx,
-                    ))
-                    .child(
-                        control("check-rt-updates", "Check for updates", false, cx)
-                            .disabled(self.manage.loading)
-                            .on_click(cx.listener(|v, _, _, cx| v.check_runtime_updates(cx))),
-                    ),
+                    )),
             );
         let runtime_settings = data["runtime_settings"].clone();
         let selected_target = text(&runtime_settings["target"]);
@@ -1317,6 +1646,7 @@ impl Desktop {
         for (key, label) in [
             ("llama_release_channel", "llama.cpp release channel"),
             ("whisper_release_channel", "whisper.cpp release channel"),
+            ("sdcpp_release_channel", "stable-diffusion.cpp release channel"),
         ] {
             let current = runtime_settings[key].as_str().unwrap_or("stable");
             let original = runtime_settings.clone();
@@ -1363,25 +1693,109 @@ impl Desktop {
             .child(heading("Managed installs"));
         for engine in ["llama.cpp", "whisper.cpp", "stable-diffusion.cpp"] {
             let detected = rows.iter().any(|r| r["engine"] == engine);
-            body = body.child(
-                row()
-                    .gap(px(space::SM))
-                    .flex_wrap()
-                    .child(div().flex_1().child(engine))
-                    .child(caption(
-                        if detected { "Detected" } else { "Not detected" },
+            let managed = &data["managed"][engine];
+            let targets = entries(&managed["targets"]);
+            let update_available = targets
+                .iter()
+                .any(|target| target["update_available"] == true);
+            let any_installed = targets.iter().any(|target| target["installed"] == true);
+            let supported = managed["managed_supported"] != false;
+            let latest = managed["latest_version"]
+                .as_str()
+                .filter(|version| !version.is_empty());
+            let note = managed["note"].as_str().filter(|note| !note.is_empty());
+            let mut card_div = card(cx, 10.)
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(engine.to_owned()),
+                        )
+                        .when(detected, |r| {
+                            r.child(crate::ember::badge(
+                                "Detected",
+                                crate::ember::Tone::Success,
+                                cx,
+                            ))
+                        })
+                        .when(update_available, |r| {
+                            r.child(crate::ember::badge(
+                                "Update available",
+                                crate::ember::Tone::Warning,
+                                cx,
+                            ))
+                        })
+                        .child(div().flex_1())
+                        .child(
+                            task(
+                                engine,
+                                if update_available {
+                                    format!("Update {engine}")
+                                } else if any_installed {
+                                    format!("Reinstall {engine}")
+                                } else {
+                                    format!("Install {engine}")
+                                },
+                                A::Install(engine.into()),
+                                cx,
+                            )
+                            .disabled(self.busy || !supported),
+                        ),
+                )
+                .when_some(latest, |d, version| {
+                    d.child(caption(format!("Latest release · {version}"), cx))
+                })
+                .when(targets.is_empty(), |d| {
+                    d.child(caption(
+                        if detected { "Detected on this host." } else { "Not installed yet." },
                         cx,
                     ))
-                    .child(
-                        task(
-                            engine,
-                            format!("Install {engine}"),
-                            A::Install(engine.into()),
+                });
+            for target in targets {
+                let installed = target["installed"] == true;
+                let update = target["update_available"] == true;
+                let installed_version = text(&target["installed_version"]);
+                card_div = card_div.child(
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(caption(text(&target["target"]), cx))
+                        .child(crate::ember::badge(
+                            if update {
+                                "Update available"
+                            } else if installed {
+                                "Installed"
+                            } else {
+                                "Not installed"
+                            },
+                            if update {
+                                crate::ember::Tone::Warning
+                            } else if installed {
+                                crate::ember::Tone::Success
+                            } else {
+                                crate::ember::Tone::Neutral
+                            },
                             cx,
-                        )
-                        .disabled(self.busy),
-                    ),
-            );
+                        ))
+                        .when(!installed_version.is_empty(), |r| {
+                            r.child(caption(installed_version, cx))
+                        })
+                        .when(target["managed_supported"] == false, |r| {
+                            r.child(caption("Managed prebuilt unavailable for this target", cx))
+                        }),
+                );
+            }
+            if let Some(note) = note {
+                card_div = card_div.child(caption(note.to_owned(), cx));
+            }
+            body = body.child(card_div);
         }
         body = body.child(heading("Detected runtimes"));
         if rows.is_empty() {
@@ -1426,8 +1840,8 @@ impl Desktop {
                                         .ghost()
                                         .size(px(26.))
                                         .text_color(cx.theme().muted_foreground)
-                                        .on_click(cx.listener(move |v, _, _, cx| {
-                                            v.delete_runtime_id(del_rid.clone(), cx);
+                                        .on_click(cx.listener(move |v, _, window, cx| {
+                                            v.confirm_delete_runtime(del_rid.clone(), window, cx);
                                         })),
                                 )
                             }),
@@ -1477,8 +1891,9 @@ impl Desktop {
         details
             .child(caption(
                 format!(
-                    "Release channels · llama.cpp: {} · stable-diffusion.cpp: {}",
+                    "Release channels · llama.cpp: {} · whisper.cpp: {} · stable-diffusion.cpp: {}",
                     text(&settings["llama_release_channel"]),
+                    text(&settings["whisper_release_channel"]),
                     text(&settings["sdcpp_release_channel"])
                 ),
                 cx,
@@ -1502,6 +1917,7 @@ impl Desktop {
                         source == manage_extras::DiscoverSource::HuggingFace,
                         cx,
                     )
+                    .disabled(self.busy)
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.manage.discover_source = manage_extras::DiscoverSource::HuggingFace;
                         cx.notify();
@@ -1514,6 +1930,7 @@ impl Desktop {
                         source == manage_extras::DiscoverSource::PirateFace,
                         cx,
                     )
+                    .disabled(self.busy)
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.manage.discover_source = manage_extras::DiscoverSource::PirateFace;
                         if v.panel["pirate"].is_null() {
@@ -1538,6 +1955,7 @@ impl Desktop {
                     self.manage.discover_engine == eng_id,
                     cx,
                 )
+                .disabled(self.busy)
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.manage.discover_engine = eng_id;
                     cx.notify();
@@ -1556,27 +1974,52 @@ impl Desktop {
                 std::cmp::Reverse(item["downloads"].as_u64().unwrap_or_default())
             });
         }
+        let engine_help = match engine {
+            "llama.cpp" => "GGUF models for llama.cpp. Split files download together with the selected quant.",
+            "whisper.cpp" => "Whisper GGML/GGUF speech recognition models for whisper.cpp.",
+            "mlx-lm" => "MLX text models for Apple Silicon.",
+            "mlx-vlm" => "MLX vision-language models for Apple Silicon.",
+            "streaming-asr" => "Streaming speech recognition models.",
+            "stable-diffusion.cpp" => "Curated image and video model bundles for stable-diffusion.cpp.",
+            "vllm-omni" => "vLLM-Omni multimodal and realtime voice models.",
+            "fish-mlx" => "Fish Audio MLX realtime voice models.",
+            "personaplex" => "PersonaPlex realtime voice models.",
+            _ => "",
+        };
         body = body
             .child(
                 section_card(cx)
                     .child(heading("Search Hugging Face"))
                     .child(eng_row)
-                    .child(form(
-                        &self.fields.search,
-                        "Search",
-                        |v, q, _| A::Search(q, v.manage.discover_engine),
-                        cx,
-                    ))
+                    .when(!engine_help.is_empty(), |c| c.child(hint(engine_help, cx)))
+                    .child(
+                        div().child(
+                            crate::ember::field(&self.fields.search, cx)
+                                .aria_label("Search Hugging Face models"),
+                        ),
+                    )
                     .child(
                         row()
                             .gap(px(space::SM))
                             .flex_wrap()
-                            .child(task(
-                                "trending-hub",
-                                "Browse Trending",
-                                A::Search(String::new(), engine),
-                                cx,
-                            ))
+                            .child(
+                                control("search-hub", "Search", true, cx)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        let q = v.fields.search.read(cx).value().trim().to_owned();
+                                        v.start(Job::Work(A::Search(q, v.manage.discover_engine)));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                task(
+                                    "trending-hub",
+                                    "Browse Trending",
+                                    A::Search(String::new(), engine),
+                                    cx,
+                                )
+                                .disabled(self.busy),
+                            )
                             .child(
                                 ember::choice_button(
                                     "hf-public",
@@ -1584,6 +2027,7 @@ impl Desktop {
                                     self.manage.hub_public,
                                     cx,
                                 )
+                                .disabled(self.busy)
                                 .on_click(cx.listener(
                                     |v, _, _, cx| {
                                         v.manage.hub_public = !v.manage.hub_public;
@@ -1598,20 +2042,40 @@ impl Desktop {
                                     self.manage.hub_popular,
                                     cx,
                                 )
+                                .disabled(self.busy)
                                 .on_click(cx.listener(
                                     |v, _, _, cx| {
                                         v.manage.hub_popular = !v.manage.hub_popular;
                                         cx.notify();
                                     },
                                 )),
-                            ),
+                            )
+                            .when(self.busy, |r| r.child(ember::spinner(cx))),
                     ),
             )
             .child(self.hf_token_card(cx));
         if self.panel["engine"] == engine && rows.is_empty() {
-            body = body.child(caption("No models match these filters.", cx));
+            let query = self.fields.search.read(cx).value().trim().to_owned();
+            body = body.child(if query.is_empty() {
+                crate::ember::empty_state(
+                    Glyph::CircleArrowDown,
+                    "Search or browse models",
+                    "Search Hugging Face above or browse trending models for the selected engine.",
+                    cx,
+                )
+            } else {
+                crate::ember::empty_state(
+                    Glyph::Search,
+                    "No matching models",
+                    "Try a different query or remove the public-only filter.",
+                    cx,
+                )
+            });
         }
+        let mut result_list = column().gap_2();
+        let mut has_results = false;
         for (i, model) in rows.into_iter().enumerate() {
+            has_results = true;
             let repo = text(&model["id"]);
             let action = match engine {
                 "llama.cpp" | "whisper.cpp" => Some(task(
@@ -1623,7 +2087,7 @@ impl Desktop {
                 "stable-diffusion.cpp" => None,
                 _ => Some(task(
                     ("hub-snapshot", i),
-                    "Queue Snapshot",
+                    "Download snapshot",
                     A::ModelManage(requests::Edit::HubDownload(
                         repo.clone(),
                         engine,
@@ -1632,35 +2096,72 @@ impl Desktop {
                     cx,
                 )),
             };
-            body = body.child(
-                section_card(cx).child(
-                    row()
-                        .gap(px(space::SM))
-                        .flex_wrap()
-                        .child(column().flex_1().min_w_0().child(repo).child(caption(
-                            format!(
-                                "{} downloads · {} likes{}",
-                                model["downloads"].as_u64().unwrap_or_default(),
-                                model["likes"].as_u64().unwrap_or_default(),
-                                if model["gated"] == true {
-                                    " · Gated"
-                                } else {
-                                    ""
-                                }
-                            ),
-                            cx,
-                        )))
-                        .when_some(action, |r, button| r.child(button.disabled(self.busy)))
-                        .when(engine == "stable-diffusion.cpp", |r| {
-                            r.child(task(
-                                ("hub-bundles", i),
-                                "Browse Recommended Bundles",
-                                A::Visit(Page::Recommendations),
+            let description = text(&model["description"]);
+            result_list = result_list.child(
+                card(cx, 10.)
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(repo.clone()),
+                            )
+                            .when(model["gated"] == true, |r| {
+                                r.child(ember::badge(
+                                    "Gated",
+                                    ember::Tone::Warning,
+                                    cx,
+                                ))
+                            })
+                            .when(model["trust"]["requires_acknowledgement"] == true, |r| {
+                                r.child(ember::badge(
+                                    "Acknowledgement required",
+                                    ember::Tone::Warning,
+                                    cx,
+                                ))
+                            }),
+                    )
+                    .when(!description.is_empty(), |c| c.child(hint(description, cx)))
+                    .child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(caption(
+                                format!(
+                                    "{} downloads · {} likes",
+                                    model["downloads"].as_u64().unwrap_or_default(),
+                                    model["likes"].as_u64().unwrap_or_default()
+                                ),
                                 cx,
                             ))
-                        }),
-                ),
+                            .child(div().flex_1())
+                            .when_some(action, |r, button| {
+                                r.child(button.disabled(self.busy))
+                            })
+                            .when(engine == "stable-diffusion.cpp", |r| {
+                                r.child(
+                                    task(
+                                        ("hub-bundles", i),
+                                        "Recommended Bundles",
+                                        A::Visit(Page::Recommendations),
+                                        cx,
+                                    )
+                                    .disabled(self.busy),
+                                )
+                            }),
+                    ),
             );
+        }
+        if has_results {
+            body = body.child(section_card(cx).child(result_list));
         }
         body
     }
@@ -1719,6 +2220,7 @@ impl Desktop {
                 cx,
                     )),
             );
+        let gated_without_token = trust["gated"] == true && self.manage.hf_token_source == "none";
         if requires_acknowledgement {
             let mut trust_card = section_card(cx).child(heading("Repository acknowledgement"));
             if let Some(license) = trust["license"].as_str().filter(|license| !license.is_empty())
@@ -1732,10 +2234,18 @@ impl Desktop {
                 ));
             }
             if trust["gated"] == true {
-                trust_card = trust_card.child(notice(
-                    "A Hugging Face token is required for this gated model. Accept the license on the model page, then save a token on the Discover page.",
+                trust_card = trust_card.child(crate::ember::notice_kind(
+                    if self.manage.hf_token_source == "none" {
+                        "A Hugging Face token is required for this gated model. Accept the license on the model page, then save a token in Download Models."
+                    } else {
+                        "This gated model needs access approval on Hugging Face before download can succeed."
+                    },
+                    crate::ember::NoticeKind::Warning,
                     cx,
                 ));
+            }
+            if let Some(url) = trust["url"].as_str().or_else(|| trust["model_url"].as_str()) {
+                trust_card = trust_card.child(caption(format!("Repository: {url}"), cx));
             }
             let ack_repo = repo.to_owned();
             trust_card = trust_card.child(
@@ -1831,17 +2341,17 @@ impl Desktop {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title));
             if !is_projector && !is_draft {
                 let fit = quant::generation_fit(group.size, &self.panel["hardware"]);
-                let color = match fit {
-                    quant::QuantFit::Gpu | quant::QuantFit::System => rgb(0x4ade80).into(),
-                    quant::QuantFit::Offload => rgb(0xf59e0b).into(),
-                    quant::QuantFit::None => rgb(0xef4444).into(),
-                    quant::QuantFit::Unknown => cx.theme().muted_foreground,
+                let tone = match fit {
+                    quant::QuantFit::Gpu | quant::QuantFit::System => crate::ember::Tone::Success,
+                    quant::QuantFit::Offload => crate::ember::Tone::Warning,
+                    quant::QuantFit::None => crate::ember::Tone::Danger,
+                    quant::QuantFit::Unknown => crate::ember::Tone::Neutral,
                 };
-                title_row = title_row.child(
-                    caption(quant::fit_label(fit), cx)
-                        .text_color(color)
-                        .flex_shrink_0(),
-                );
+                title_row = title_row.child(crate::ember::badge(
+                    quant::fit_label(fit),
+                    tone,
+                    cx,
+                ));
             }
             let mut details = vec![group.key.clone()];
             if let Some(size) = group.size {
@@ -1869,7 +2379,7 @@ impl Desktop {
                     download_files.push(draft.to_owned());
                 }
             }
-            let quant_row = section_card(cx).child(
+            let quant_row = card(cx, 10.).p_3().flex().flex_col().gap_2().child(
                 row()
                     .justify_between()
                     .gap(px(space::MD))
@@ -1892,11 +2402,71 @@ impl Desktop {
                             )),
                             cx,
                         )
-                        .disabled(self.busy || (requires_acknowledgement && !acknowledged)),
+                        .disabled(
+                            self.busy
+                                || (requires_acknowledgement && !acknowledged)
+                                || gated_without_token,
+                        ),
                     ),
             );
             content = content.child(quant_row);
         }
         content
     }
+}fn model_disk_bytes(model: &Value) -> u64 {
+    let base = model["size_bytes"]
+        .as_u64()
+        .or_else(|| model["bytes"].as_u64())
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let projector_bytes: u64 = entries(&model["projectors"])
+        .iter()
+        .filter_map(|projector| {
+            let key = projector["filename"]
+                .as_str()
+                .or_else(|| projector["name"].as_str())
+                .or_else(|| projector["path"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            if key.is_empty() || !seen.insert(key) {
+                return None;
+            }
+            projector["size_bytes"]
+                .as_u64()
+                .or_else(|| projector["bytes"].as_u64())
+        })
+        .sum();
+    base.saturating_add(projector_bytes)
+}
+
+fn configured_count(panel: &Value, id: &str) -> usize {
+    panel["profiles"][id]
+        .as_object()
+        .map(|profile| profile.keys().filter(|key| key.as_str() != "kind").count())
+        .unwrap_or_default()
+}
+
+fn model_capability_badges(model: &Value) -> Vec<String> {
+    let caps = &model["capabilities"];
+    let mut badges = Vec::new();
+    if entries(&caps["input_modalities"])
+        .iter()
+        .any(|mode| mode == "image")
+        || caps["vision"] == true
+    {
+        badges.push("Vision".to_owned());
+    }
+    if caps["tools"] == true {
+        badges.push("Tools".to_owned());
+    }
+    if caps["reasoning"] == true {
+        badges.push("Reasoning".to_owned());
+    }
+    if caps["computer_use"] == true {
+        badges.push("Computer use".to_owned());
+    }
+    if caps["audio_input"] == "native" {
+        badges.push("Audio".to_owned());
+    }
+    badges
 }

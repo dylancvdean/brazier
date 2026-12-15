@@ -32,14 +32,15 @@ pub struct Fields {
     pub agent_settings: workspace::AgentSettings,
     pub editing_memory: Option<String>,
     pub deleting_memory: Option<String>,
-    pub(crate) persona: Entity<InputState>,
+    pub(crate) persona: Entity<TextareaState>,
     pub(crate) speaker: Entity<InputState>,
     pub(crate) knowledge: Entity<InputState>,
     pub(crate) folder: Entity<InputState>,
     pub(crate) zot: Entity<InputState>,
     pub(crate) desktop: Entity<InputState>,
     pub(crate) browser: Entity<InputState>,
-    pub(super) agent: Entity<InputState>,
+    pub(super) agent: Entity<TextareaState>,
+    pub(crate) agent_note: Entity<InputState>,
     pub(super) generate: Entity<TextareaState>,
     pub(crate) memory_search: Entity<InputState>,
     pub(crate) search: Entity<InputState>,
@@ -59,7 +60,12 @@ impl Fields {
         });
         cx.subscribe(&generate, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
-        let agent = cx.new(|cx| InputState::new(window, cx).placeholder("Describe a task…"));
+        let agent = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 7)
+                .submit_on_enter(true)
+                .placeholder("Describe a task…")
+        });
         cx.subscribe(&agent, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
         let folder = cx.new(|cx| {
@@ -76,19 +82,27 @@ impl Fields {
         let zot = cx.new(|cx| InputState::new(window, cx).placeholder("New Zot name"));
         cx.subscribe(&zot, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
+        let persona = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(3)
+                .placeholder("Optional persona or instructions")
+        });
+        cx.subscribe(&persona, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         let mut field =
             |label: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(label));
         Self {
             agent_settings: Default::default(),
             editing_memory: None,
             deleting_memory: None,
-            persona: field("Optional persona or instructions"),
+            persona,
             speaker: field("Optional voice prompt path on host"),
             folder,
             zot,
             desktop: field("Task for this computer"),
             browser: field("What should the browser do?"),
             agent,
+            agent_note: field("Optional note for the agent (shown when you deny)…"),
             memory_search: field("Search memories"),
             generate,
             search: field("Search Hugging Face for GGUF models"),
@@ -110,7 +124,7 @@ pub fn task(
         A::Forget(_)
             | A::Revoke(..)
             | A::RepairDevices
-            | A::DeleteAgent(_)
+            | A::DeleteAgent(..)
             | A::DeleteComputer(_)
             | A::DeleteMemory(_)
             | A::RevokeDesktop
@@ -184,10 +198,24 @@ impl Desktop {
         if self.page == Page::Generate {
             return self.generation_history(cx);
         }
-        let (title, items) = match &self.page {
-            Page::Agents | Page::Agent(_) => ("Agent Sessions", self.agent_sessions.as_slice()),
-            Page::Zots => ("Zots", entries(&self.panel["agents"])),
-            _ => ("Computer Sessions", entries(&self.panel["sessions"])),
+        let agent_page = matches!(self.page, Page::Agents | Page::Agent(_));
+        let computer_page = matches!(self.page, Page::Computer | Page::Steps(_));
+        let title = if agent_page {
+            "Agent Sessions"
+        } else if computer_page {
+            "Computer Sessions"
+        } else {
+            "Zots"
+        };
+        let items: Vec<&Value> = if agent_page {
+            self.agent_sessions
+                .iter()
+                .filter(|session| session["runtime_metadata"]["kind"] != "subagent")
+                .collect()
+        } else if computer_page {
+            entries(&self.panel["sessions"]).iter().collect()
+        } else {
+            entries(&self.panel["agents"]).iter().collect()
         };
         let mut list = column()
             .id(title)
@@ -199,15 +227,28 @@ impl Desktop {
             .child(
                 row()
                     .pl_2()
+                    .pr_1()
                     .justify_between()
-                    .h(px(24.))
-                    .child(caption(title, cx))
-                    .when(matches!(self.page, Page::Agent(_)), |d| {
+                    .h(px(26.))
+                    .child(crate::ember::section_label(title, cx))
+                    .when(agent_page, |d| {
                         d.child(
-                            icon_button("add-agent", Glyph::SquarePen, "New Agent Session")
+                            icon_button("add-agent", Glyph::SquarePen, "New task")
                                 .ghost()
+                                .tooltip("New task")
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     v.start(Job::Work(A::Visit(Page::Agents)));
+                                    cx.notify()
+                                })),
+                        )
+                    })
+                    .when(computer_page, |d| {
+                        d.child(
+                            icon_button("add-computer", Glyph::Plus, "New computer session")
+                                .ghost()
+                                .tooltip("New computer session")
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.start(Job::Work(A::Visit(Page::Computer)));
                                     cx.notify()
                                 })),
                         )
@@ -216,15 +257,51 @@ impl Desktop {
         if self.page == Page::Zots {
             return list.child(self.zots_sidebar_list(cx));
         }
+        if items.is_empty() {
+            list = list.child(
+                column()
+                    .items_center()
+                    .gap_1()
+                    .py_6()
+                    .px_3()
+                    .child(caption(
+                        if agent_page {
+                            "No tasks yet."
+                        } else if computer_page {
+                            "No computer sessions yet."
+                        } else {
+                            "No saved items."
+                        },
+                        cx,
+                    ))
+                    .child(caption(
+                        if agent_page {
+                            "Start a task to see it here."
+                        } else if computer_page {
+                            "Start a browser or desktop session."
+                        } else {
+                            ""
+                        },
+                        cx,
+                    )),
+            );
+            return list;
+        }
         for (i, item) in items.iter().enumerate() {
             let id = text(&item["id"]);
-            let label = match self.page {
-                Page::Zots => text(&item["name"]),
-                _ => text(&item["title"]),
+            let label = if agent_page || computer_page {
+                text(&item["title"])
+            } else {
+                text(&item["name"])
+            };
+            let label = if label.trim().is_empty() {
+                "Untitled".to_owned()
+            } else {
+                label
             };
             let action = match self.page {
                 Page::Agents | Page::Agent(_) => A::Visit(Page::Agent(id.clone())),
-                Page::Computer => A::Visit(Page::Steps(id.clone())),
+                Page::Computer | Page::Steps(_) => A::Visit(Page::Steps(id.clone())),
                 _ => {
                     list = list.child(
                         row()
@@ -241,31 +318,99 @@ impl Desktop {
                     continue;
                 }
             };
-            let detail = if self.paused_queues.contains(&id) {
-                "Queue paused".into()
-            } else if let Some(q) = self.followups.get(&id).filter(|q| !q.is_empty()) {
-                format!("{} queued", q.len())
+            let detail = if agent_page {
+                if self.paused_queues.contains(&id) {
+                    "Queue paused".into()
+                } else if let Some(q) = self.followups.get(&id).filter(|q| !q.is_empty()) {
+                    format!("{} queued", q.len())
+                } else {
+                    let status = text(&item["last_run_status"]);
+                    let branch = text(&item["runtime_metadata"]["worktree"]["branch"]);
+                    let mut parts = Vec::new();
+                    if !status.is_empty() {
+                        parts.push(agent_status_label(&status));
+                    }
+                    if !branch.is_empty() {
+                        parts.push(branch);
+                    }
+                    parts.join(" · ")
+                }
+            } else if computer_page {
+                let target = text(&item["target"]);
+                let running = item["status"] == "running" || item["running"] == true;
+                let mut parts = Vec::new();
+                if running {
+                    parts.push("Running".to_owned());
+                }
+                if !target.is_empty() {
+                    parts.push(if target == "desktop" {
+                        "Desktop".into()
+                    } else {
+                        "Browser".into()
+                    });
+                }
+                parts.join(" · ")
             } else {
                 text(&item["last_run_status"])
             };
-            let active = self.page == Page::Agent(id);
+            let active = match &self.page {
+                Page::Agent(current) if agent_page => current == &id,
+                Page::Steps(current) if computer_page => current == &id,
+                _ => false,
+            };
+            let icon = if computer_page {
+                if text(&item["target"]) == "desktop" {
+                    Glyph::Monitor
+                } else {
+                    Glyph::Globe
+                }
+            } else {
+                Glyph::Bot
+            };
             list = list.child(
                 crate::ember::button(("history-item", i))
                     .ghost()
                     .cursor_pointer()
                     .w_full()
-                    .h(px(if detail.is_empty() { 30. } else { 43. }))
+                    .h(px(if detail.is_empty() { 32. } else { 46. }))
+                    .px(px(8.))
+                    .rounded(px(radius::CONTROL))
                     .when(active, |b| {
                         b.bg(cx.theme().accent).text_color(cx.theme().primary)
                     })
+                    .toggled(active)
                     .tooltip(label.clone())
                     .accessibility_label(label.clone())
                     .child(
-                        column()
-                            .flex_1()
+                        row()
+                            .w_full()
+                            .gap_2()
                             .min_w_0()
-                            .child(div().text_size(px(13.)).truncate().child(label))
-                            .when(!detail.is_empty(), |d| d.child(caption(detail, cx))),
+                            .child(Icon::new(icon).small().text_color(if active {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            }))
+                            .child(
+                                column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .truncate()
+                                            .child(label),
+                                    )
+                                    .when(!detail.is_empty(), |d| {
+                                        d.child(caption(detail, cx).truncate())
+                                    }),
+                            ),
                     )
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.start(Job::Work(action.clone()));
@@ -370,6 +515,27 @@ impl Desktop {
                     .child(panel),
             )
             .into_any_element()
+    }
+}
+
+pub(crate) fn agent_status_label(status: &str) -> String {
+    match status {
+        "awaiting-approval" => "Waiting for approval".into(),
+        "running" => "Running".into(),
+        "queued" => "Queued".into(),
+        "completed" | "succeeded" => "Completed".into(),
+        "failed" => "Failed".into(),
+        "cancelled" | "canceled" => "Cancelled".into(),
+        "interrupted" => "Interrupted".into(),
+        "awaiting-input" => "Needs input".into(),
+        other if other.is_empty() => "Ready to chat".into(),
+        other => {
+            let mut chars = other.replace('_', " ").chars().collect::<Vec<_>>();
+            if let Some(first) = chars.first_mut() {
+                *first = first.to_ascii_uppercase();
+            }
+            chars.into_iter().collect()
+        }
     }
 }
 

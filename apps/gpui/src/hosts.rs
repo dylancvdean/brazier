@@ -209,7 +209,7 @@ impl Desktop {
     pub fn host_popover(&self, cx: &Context<Self>) -> Div {
         card(cx, radius::CARD)
             .absolute()
-            .left(px(238.))
+            .left(px(self.sidebar_width.as_f32() + 10.))
             .bottom(px(10.))
             .w(px(268.))
             .track_focus(&self.overlay_focus)

@@ -39,7 +39,11 @@ impl Desktop {
             let Some((command, _)) = completions(&input).next() else { return false };
             self.fields.agent.update(cx, |field, cx| field.set_value(command, window, cx));
         } else {
-            self.send_agent_input(key.modifiers.control, window, cx);
+            self.send_agent_input(
+                key.modifiers.control || key.modifiers.platform,
+                window,
+                cx,
+            );
         }
         window.prevent_default();
         cx.stop_propagation();

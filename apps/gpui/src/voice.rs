@@ -508,7 +508,6 @@ async fn talk_vllm_omni(
         .unwrap_or(DEFAULT_VLLM_OMNI_OUTPUT_RATE);
 
     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Live)));
-    let _ = events.unbounded_send(Event::Status("Listening".into()));
 
     let (tool_tx, mut tool_rx) = mpsc::unbounded_channel::<CompletedToolCall>();
     let mut pcm_16k_buf = Vec::with_capacity(VLLM_OMNI_PCM_CHUNK_BYTES * 2);
@@ -706,7 +705,6 @@ async fn talk_moshi(
 
     let mut audio = start_audio_engine().await?;
     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Live)));
-    let _ = events.unbounded_send(Event::Status("Listening".into()));
 
     let mut last_level_emit = Instant::now();
 

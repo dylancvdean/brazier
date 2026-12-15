@@ -3,12 +3,14 @@ use super::*;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::ButtonCustomVariant;
 use gpui_kit::component::slider::{Slider, SliderState};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 
 pub mod type_scale {
     pub const CAPTION: f32 = 11.;
     pub const LABEL: f32 = 12.5;
     pub const BODY: f32 = 13.;
+    pub const MESSAGE: f32 = 14.;
     pub const HEADING: f32 = 15.;
     pub const TITLE: f32 = 21.;
 }
@@ -52,13 +54,13 @@ pub fn backdrop(cx: &App) -> AnyElement {
     let tint = cx
         .theme()
         .primary
-        .opacity(if cx.theme().is_dark() { 0.07 } else { 0.045 });
+        .opacity(if cx.theme().is_dark() { 0.055 } else { 0.035 });
     motion::reveal(
         "workspace-backdrop",
         div().absolute().inset_0().bg(linear_gradient(
-            205.,
+            155.,
             linear_color_stop(tint, 0.),
-            linear_color_stop(transparent_black(), 0.72),
+            linear_color_stop(transparent_black(), 0.42),
         )),
         cx,
     )
@@ -77,7 +79,7 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.muted = color(0x131315, 0xededf0);
         theme.secondary = color(0x19191c, 0xe6e6e9);
         theme.border = color(0x1e1e20, 0xdfdfe3);
-        theme.input = color(0x342b25, 0xe7d9cc);
+        theme.input = color(0x2a2a2e, 0xd4d4d8);
         theme.foreground = color(0xededef, 0x17171a);
         theme.secondary_foreground = color(0xc8c8cd, 0x36363c);
         theme.muted_foreground = color(0x7c7c82, 0x68686e);
@@ -90,12 +92,12 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         } else {
             theme.primary.opacity(0.12)
         };
-        theme.accent_foreground = theme.primary;
+        theme.accent_foreground = theme.foreground;
         theme.ring = theme.primary.opacity(0.8);
         theme.caret = theme.primary;
-        theme.button = color(0x242122, 0xeae5e1);
-        theme.button_hover = color(0x332b28, 0xe1d8d0);
-        theme.button_active = color(0x40322b, 0xd8ccc1);
+        theme.button = color(0x17171a, 0xefeff1);
+        theme.button_hover = color(0x222226, 0xe4e4e8);
+        theme.button_active = color(0x2b2b30, 0xd9d9de);
         theme.button_foreground = theme.secondary_foreground;
         theme.button_primary = theme.primary;
         theme.button_primary_hover = theme.primary_hover;
@@ -109,8 +111,19 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.button_danger_foreground = color(0x280908, 0xffffff);
         theme.button_danger_hover = theme.button_danger.opacity(0.9);
         theme.button_danger_active = theme.button_danger.opacity(0.8);
+        theme.success = color(0x62c879, 0x1f7a3d);
+        theme.success_foreground = color(0x092414, 0xffffff);
+        theme.warning = color(0xd7b25c, 0x966400);
+        theme.warning_foreground = color(0x261b05, 0xffffff);
+        theme.danger = color(0xd56068, 0xa62934);
+        theme.danger_foreground = color(0x280908, 0xffffff);
+        theme.info = color(0x60a5fa, 0x1d64c4);
+        theme.info_foreground = color(0x081a33, 0xffffff);
+        theme.link = theme.primary;
+        theme.link_hover = theme.primary_hover;
+        theme.overlay = color(0x000000, 0x000000).opacity(if dark { 0.58 } else { 0.32 });
         theme.group_box_foreground = theme.foreground;
-        theme.popover = theme.group_box;
+        theme.popover = color(0x080809, 0xffffff);
         theme.popover_foreground = theme.foreground;
         theme.list_hover = theme.muted;
         theme.list_active = theme.accent;
@@ -135,7 +148,8 @@ pub fn sync(window: &mut Window, cx: &mut App) {
         theme.tokens.button_danger = theme.button_danger.into();
         theme.tokens.button_danger_hover = theme.button_danger_hover.into();
         theme.tokens.button_danger_active = theme.button_danger_active.into();
-        theme.tokens.accent = theme.accent.into();
+        // Ghost hover should stay neutral rather than washing rows in accent.
+        theme.tokens.accent = color(0x19191c, 0xededf0).into();
         theme.radius = px(radius::CONTROL);
         theme.radius_lg = px(radius::CARD);
         theme.shadow = false;
@@ -147,6 +161,7 @@ pub fn field(state: &Entity<InputState>, cx: &App) -> Input {
         .bg(field_surface(cx))
         .h(px(CONTROL_HEIGHT + 4.))
         .px(px(space::MD))
+        .rounded(px(radius::CONTROL))
         .text_size(px(type_scale::BODY))
 }
 
@@ -155,16 +170,22 @@ pub fn text_area(state: &Entity<TextareaState>, cx: &App) -> Textarea {
         .bg(field_surface(cx))
         .px(px(space::MD))
         .py(px(space::SM))
+        .rounded(px(radius::CONTROL))
         .text_size(px(type_scale::BODY))
+        .line_height(relative(1.5))
 }
 
 fn field_surface(cx: &App) -> Hsla {
     rgb(if cx.theme().is_dark() {
-        0x251f1b
+        0x0a0a0b
     } else {
-        0xf0e7de
+        0xf7f7f8
     })
     .into()
+}
+
+pub fn spinner(cx: &App) -> Spinner {
+    Spinner::new().small().color(cx.theme().muted_foreground)
 }
 
 pub fn toggle(id: impl Into<ElementId>) -> Switch {
@@ -205,6 +226,7 @@ pub fn segment(id: impl Into<ElementId>, label: &'static str, active: bool, cx: 
 
 pub fn icon_button(id: impl Into<ElementId>, name: Glyph, hint: &'static str) -> Button {
     button(id)
+        .ghost()
         .small()
         .size(px(CONTROL_HEIGHT))
         .px_0()
@@ -247,8 +269,131 @@ pub fn caption(label: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .text_size(px(type_scale::CAPTION))
         .text_color(cx.theme().muted_foreground)
+        .font_weight(FontWeight::NORMAL)
+        .line_height(relative(1.4))
+        .child(label.into())
+}
+
+pub fn hint(label: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_size(px(12.))
+        .text_color(cx.theme().muted_foreground)
+        .font_weight(FontWeight::NORMAL)
+        .line_height(relative(1.45))
+        .child(label.into())
+}
+
+pub fn field_label(label: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_size(px(12.5))
+        .text_color(cx.theme().secondary_foreground)
+        .font_weight(FontWeight::NORMAL)
+        .child(label.into())
+}
+
+pub fn section_label(label: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_size(px(10.5))
+        .text_color(cx.theme().muted_foreground)
         .font_weight(FontWeight::SEMIBOLD)
         .child(label.into())
+}
+
+#[derive(Clone, Copy)]
+pub enum Tone {
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Info,
+}
+
+impl Tone {
+    pub fn from_status(status: &str) -> Self {
+        match status.to_lowercase().as_str() {
+            "active" | "enabled" | "ok" | "success" | "completed" | "ready" | "connected" => {
+                Self::Success
+            }
+            "paused" | "needs_input" | "warning" | "waiting" | "pending" | "starting" => {
+                Self::Warning
+            }
+            "stopped" | "failed" | "error" | "cancelled" | "canceled" | "offline" | "denied" => {
+                Self::Danger
+            }
+            "running" | "in_progress" | "loading" | "checking" => Self::Info,
+            _ => Self::Neutral,
+        }
+    }
+}
+
+pub fn tone_color(tone: Tone, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    match tone {
+        Tone::Neutral => theme.muted_foreground,
+        Tone::Accent => theme.primary,
+        Tone::Success => theme.success,
+        Tone::Warning => theme.warning,
+        Tone::Danger => theme.danger,
+        Tone::Info => theme.info,
+    }
+}
+
+pub fn badge(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
+    let color = tone_color(tone, cx);
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px(px(7.))
+        .py(px(2.))
+        .rounded_full()
+        .bg(color.opacity(0.14))
+        .border_1()
+        .border_color(color.opacity(0.28))
+        .text_color(color)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .line_height(relative(1.2))
+        .child(label.into())
+}
+
+pub fn empty_state(
+    icon: Glyph,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    cx: &App,
+) -> Div {
+    column_center()
+        .gap_2()
+        .w_full()
+        .py(px(36.))
+        .px(px(20.))
+        .rounded(px(radius::GROUP))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().group_box)
+        .child(
+            Icon::new(icon)
+                .with_size(px(24.))
+                .text_color(cx.theme().muted_foreground),
+        )
+        .child(
+            div()
+                .text_size(px(type_scale::BODY))
+                .font_weight(FontWeight::MEDIUM)
+                .child(title.into()),
+        )
+        .child(hint(detail, cx).max_w(px(340.)).text_center())
+}
+
+fn column_center() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .text_center()
 }
 
 pub fn tile(private: bool, cx: &App) -> Div {
@@ -327,18 +472,24 @@ pub fn choice_button(
     let accent = theme.primary;
     control(id, label, false, cx)
         .rounded(px(CONTROL_HEIGHT / 2.))
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
         .custom(if selected {
             ButtonCustomVariant::new(cx)
-                .color(accent.opacity(0.25))
+                .color(accent.opacity(0.9))
                 .foreground(accent)
-                .hover(accent.opacity(0.32))
-                .active(accent.opacity(0.25))
+                .hover(accent.opacity(0.24))
+                .active(accent.opacity(0.3))
+                .shadow(true)
         } else {
             ButtonCustomVariant::new(cx)
-                .color(theme.foreground.opacity(0.24))
+                .color(theme.transparent)
                 .foreground(theme.secondary_foreground)
-                .hover(theme.button_hover)
-                .active(theme.button_active)
+                .hover(theme.muted)
+                .active(theme.secondary)
         })
         .toggled(selected)
 }
@@ -444,17 +595,21 @@ fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-pub fn notice(text: &str, cx: &App) -> Div {
-    let is_error = text.contains("error")
-        || text.contains("Error")
-        || text.contains("failed")
-        || text.contains("Failed")
-        || text.contains("interrupted")
-        || text.contains("Could not");
-    let tint: Hsla = if is_error {
-        rgb(0xef4444).into()
-    } else {
-        cx.theme().primary
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+pub fn notice_kind(text: impl Into<SharedString>, kind: NoticeKind, cx: &App) -> Div {
+    let theme = cx.theme();
+    let (tint, icon) = match kind {
+        NoticeKind::Info => (theme.primary, Glyph::Info),
+        NoticeKind::Success => (theme.success, Glyph::CircleCheck),
+        NoticeKind::Warning => (theme.warning, Glyph::TriangleAlert),
+        NoticeKind::Error => (theme.danger, Glyph::CircleAlert),
     };
     row()
         .mx_5()
@@ -466,22 +621,59 @@ pub fn notice(text: &str, cx: &App) -> Div {
         .bg(tint.opacity(0.10))
         .border_1()
         .border_color(tint.opacity(0.32))
-        .child(
-            Icon::new(if is_error {
-                Glyph::CircleAlert
-            } else {
-                Glyph::Info
-            })
-            .small()
-            .text_color(tint),
-        )
+        .child(Icon::new(icon).small().text_color(tint))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .text_size(px(12.))
-                .child(text.to_owned()),
+                .line_height(relative(1.45))
+                .child(text.into()),
         )
+}
+
+pub fn notice(text: &str, cx: &App) -> Div {
+    let lower = text.to_lowercase();
+    let kind = if [
+        "error",
+        "failed",
+        "could not",
+        "cannot ",
+        "unable",
+        "invalid",
+        "denied",
+        "unauthorized",
+        "not found",
+        "timed out",
+        "disconnected",
+        "interrupted",
+        "no microphone",
+        "no speech",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        NoticeKind::Error
+    } else if [
+        "paused",
+        "stopped",
+        "warning",
+        "unsandboxed",
+        "blocked",
+        "limit",
+        "needs input",
+        "requires",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        NoticeKind::Warning
+    } else if lower.contains("saved") || lower.contains("completed") || lower.contains("copied") {
+        NoticeKind::Success
+    } else {
+        NoticeKind::Info
+    };
+    notice_kind(text.to_owned(), kind, cx)
 }
 
 #[cfg(test)]

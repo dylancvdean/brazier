@@ -14,7 +14,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 pub(crate) struct State {
-    pub(super) model: String,
+    pub(crate) model: String,
     pub(super) video: bool,
     pub(super) params: Vec<(&'static str, Entity<InputState>)>,
     pub(super) locked_seed: Option<i64>,
@@ -24,6 +24,9 @@ pub(crate) struct State {
     pub(super) history_search: Entity<InputState>,
     pub(super) show_output: bool,
     pub(super) fullscreen_image: bool,
+    pub(crate) active: Value,
+    pub(crate) waiting_for_other_user: bool,
+    pub(crate) stopping: bool,
 }
 
 impl State {
@@ -46,6 +49,23 @@ impl State {
                 cx.subscribe(&field, |_, _, _: &InputEvent, cx| cx.notify())
                     .detach();
             }
+            if name == "seed" {
+                cx.subscribe(&field, |view, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && view
+                            .generation
+                            .field("seed")
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .is_empty()
+                    {
+                        view.generation.locked_seed = None;
+                    }
+                    cx.notify();
+                })
+                .detach();
+            }
             (name, field)
         })
         .collect();
@@ -64,6 +84,9 @@ impl State {
             history_search,
             show_output: true,
             fullscreen_image: false,
+            active: Value::Null,
+            waiting_for_other_user: false,
+            stopping: false,
         }
     }
 
@@ -71,7 +94,7 @@ impl State {
         if self.video { "video" } else { "image" }
     }
 
-    pub(super) fn effective_model<'a>(&'a self, panel: &'a Value) -> &'a str {
+    pub(crate) fn effective_model<'a>(&'a self, panel: &'a Value) -> &'a str {
         if !self.model.is_empty() {
             &self.model
         } else if panel["runtime"].is_object() {
@@ -116,13 +139,14 @@ impl State {
         if model.is_empty() {
             return;
         }
-        let Some(bundle) = crate::panels::entries(&panel["bundles"])
+        let profile = &panel["profiles"][model.as_str()];
+        let bundle = crate::panels::entries(&panel["bundles"])
             .iter()
             .find(|bundle| bundle["model_id"] == model.as_str())
-        else {
-            return;
-        };
+            .unwrap_or(&Value::Null);
         let defaults = &bundle["defaults"];
+        let integrated = panel["hardware"]["target"] == "integrated"
+            || panel["runtime"]["target"] == "integrated";
         for name in [
             "width",
             "height",
@@ -132,15 +156,75 @@ impl State {
             "video_frames",
             "fps",
         ] {
-            let value = match &defaults[name] {
-                Value::String(text) => Some(text.clone()),
-                Value::Number(number) => Some(number.to_string()),
-                _ => None,
+            let value = profile[name]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| profile[name].as_number().map(ToString::to_string))
+                .or_else(|| {
+                    defaults[name]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| defaults[name].as_number().map(ToString::to_string))
+                });
+            let value = match (name, value) {
+                (_, Some(value)) => value,
+                ("width" | "height", None) => "512".into(),
+                ("steps", None) => "20".into(),
+                ("cfg_scale", None) if !self.video => "7".into(),
+                ("guidance", None) if self.video => "3.5".into(),
+                ("video_frames", None) if self.video => "16".into(),
+                ("fps", None) if self.video => "24".into(),
+                _ => String::new(),
             };
-            if let Some(value) = value {
-                self.set(name, &value, window, cx);
-            }
+            let value = if integrated && matches!(name, "width" | "height") {
+                value
+                    .parse::<u32>()
+                    .ok()
+                    .map(|n| (n.min(1024)).to_string())
+                    .unwrap_or(value)
+            } else {
+                value
+            };
+            self.set(name, &value, window, cx);
         }
+        if self.video && profile["fps"].is_null() && defaults["fps"].is_null() {
+            self.set("fps", "24", window, cx);
+        }
+    }
+
+    pub(crate) fn ensure_model(
+        &mut self,
+        panel: &Value,
+        library: &[Value],
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        let kind = self.kind();
+        let available: Vec<&Value> = super::ui::generation_models_public(panel, library)
+            .iter()
+            .filter(|model| supports_media(model, kind))
+            .collect();
+        if self.model.is_empty() {
+            let preferred = panel["runtime"][if self.video {
+                "default_video_gen_model"
+            } else {
+                "default_image_gen_model"
+            }]
+            .as_str()
+            .unwrap_or_default();
+            if available.iter().any(|model| model["id"] == preferred) {
+                self.model = preferred.to_owned();
+            } else if let Some(first) = available.first().and_then(|model| model["id"].as_str()) {
+                self.model = first.to_owned();
+            }
+        } else if !available.iter().any(|model| model["id"] == self.model.as_str()) {
+            self.model = available
+                .first()
+                .and_then(|model| model["id"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+        }
+        self.apply_bundle_defaults(panel, window, cx);
     }
 
     pub(crate) fn switch_modality(&mut self, video: bool) {
@@ -192,11 +276,11 @@ impl State {
             "Select a model or configure a host default"
         );
         ensure!(
-            self.model.is_empty()
+            (self.model.is_empty() && model.is_empty())
                 || models
                     .iter()
                     .any(|m| m["id"] == model && supports_media(m, self.kind())),
-            "Select a compatible model"
+            "Select a compatible model that is installed for this media type"
         );
         ensure!(
             self.references.allowed(self.slots(panel)),
