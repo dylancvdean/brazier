@@ -801,6 +801,7 @@ impl Desktop {
                     ),
             ),
             Voice => body
+                .child(self.voice_preferences_card(cx))
                 .child(
                     section_card(cx)
                         .child(heading("Voice & transcription"))

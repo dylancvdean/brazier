@@ -151,6 +151,9 @@ struct Desktop {
     muted: bool,
     voice_text: String,
     voice_model: String,
+    voice_config: domains::voice::config::VoiceConfig,
+    voice_agent_session: Option<String>,
+    voice_agent_context: Vec<Value>,
     voice: domains::voice::VoiceState,
     dictating: bool,
     media_cancel: Option<&'static str>,
@@ -433,6 +436,9 @@ impl Desktop {
             muted: false,
             voice_text: String::new(),
             voice_model: String::new(),
+            voice_config: Default::default(),
+            voice_agent_session: None,
+            voice_agent_context: Vec::new(),
             voice: Default::default(),
             dictating: false,
             media_cancel: None,
@@ -523,7 +529,8 @@ impl Desktop {
                     "temperature": self.options.temperature,
                     "top_p": self.options.top_p,
                     "tokens": self.options.tokens,
-                    "context_length": self.options.context_length
+                    "context_length": self.options.context_length,
+                    "voice": self.voice_config.to_preferences()
                 }),
             )?;
             file.persist(&path)?;
@@ -612,6 +619,21 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         if self.page != Page::Agent(session.to_owned()) {
+            if self.page == Page::Voice || self.voice_live {
+                self.apply_voice_agent_event(session, run, &event);
+                let kind = text(&event["type"]);
+                if matches!(
+                    kind.as_str(),
+                    "run-completed" | "run-failed" | "run-cancelled" | "run-interrupted"
+                ) && self
+                    .agent_stream
+                    .as_ref()
+                    .is_some_and(|(_, s, r, _)| s == session && r == run)
+                {
+                    self.abort_agent_stream();
+                }
+                cx.notify();
+            }
             return;
         }
         let sequence = event["sequence"].as_i64().unwrap_or_default();
@@ -1214,7 +1236,10 @@ impl Desktop {
                 }
                 self.new_title = Some(title);
                 self.fast_model = false;
-                if !self.options.private && self.page == Page::Chat && self.chat.is_empty() {
+                if !self.options.private
+                    && (self.page == Page::Chat || self.page == Page::Voice || self.voice_live)
+                    && self.chat.is_empty()
+                {
                     self.chat = id;
                 }
             }
@@ -1267,6 +1292,9 @@ impl Desktop {
                     if !self.busy {
                         self.panel = data;
                         self.auto_approve_agent_computer(cx);
+                    }
+                    if self.voice_agent_session.as_deref() == Some(id.as_str()) {
+                        self.voice_agent_context = panels::entries(&self.panel["data"]).to_vec();
                     }
                     let live = self.panel["runs"]
                         .as_array()
@@ -1421,6 +1449,8 @@ impl Desktop {
                 self.agent_outcome = None;
                 self.fields.agent_settings.enabled_tools = None;
                 self.fields.agent_settings.worktree = None;
+                self.voice_agent_session = Some(id.clone());
+                self.voice_agent_context.clear();
                 self.page = Page::Agent(id);
                 self.panel = serde_json::json!({"data":[],"runs":[]});
             }
@@ -1476,7 +1506,20 @@ impl Desktop {
                     self.voice_text.drain(..cut);
                 }
             }
-            Event::Voice(ev) => self.handle_voice_event(ev),
+            Event::Voice(ev) => {
+                let transcript = match &ev {
+                    domains::voice::types::VoiceEvent::UserTranscript(line) => Some(line.clone()),
+                    _ => None,
+                };
+                let barge_in = matches!(ev, domains::voice::types::VoiceEvent::BargeIn);
+                self.handle_voice_event(ev);
+                if barge_in {
+                    self.handle_voice_barge_in(cx);
+                }
+                if let Some(line) = transcript {
+                    self.route_voice_transcript(&line, cx);
+                }
+            }
             Event::Preview(hash, image) => self.preview = Some((hash, image)),
             Event::Video(hash, source) if self.page == Page::Generate => {
                 let player = cx.new(|cx| workspace::video::VideoPlayer::new(source, window, cx));
@@ -1906,6 +1949,8 @@ impl Desktop {
                     self.computer.auto_armed = false;
                 }
                 if let Some(id) = agent_page {
+                    self.voice_agent_session = Some(id.clone());
+                    self.voice_agent_context = panels::entries(&self.panel["data"]).to_vec();
                     self.auto_approve_agent_computer(cx);
                     let live = self.panel["runs"]
                         .as_array()
@@ -1976,6 +2021,8 @@ impl Desktop {
                         self.options.context_length =
                             serde_json::from_value(prefs["context_length"].clone()).unwrap_or(None);
                     }
+                    self.voice_config =
+                        domains::voice::config::VoiceConfig::from_preferences(&prefs);
                 }
                 self.matches = None;
                 self.chats = chats

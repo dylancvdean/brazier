@@ -1,4 +1,7 @@
+pub(crate) mod config;
+pub(crate) mod qualification;
 pub(crate) mod requests;
+pub(crate) mod routing;
 pub(crate) mod types;
 pub(crate) mod vad;
 
@@ -7,6 +10,15 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use crate::panels::entries;
 use crate::workspace::Action as A;
 use crate::*;
+use config::{
+    AsrAvailability, AsrPreference, VoiceBackgroundRouting, VoiceConfig, VoiceSessionTarget,
+    resolve_asr_engine,
+};
+use qualification::{MicrophoneClass, QualificationInput};
+use routing::{
+    build_voice_context, context_from_agent_values, context_from_chat_values, render_voice_prompt,
+    summarize_for_voice, VoiceContextInput, TaskState,
+};
 use types::{LiveSessionConfig, VoiceAction, VoiceEvent, VoiceJob, VoicePhase};
 
 #[derive(Clone, Debug)]
@@ -16,6 +28,79 @@ pub(crate) struct VoiceToolActivity {
     pub arguments: String,
     pub output: Option<String>,
     pub ok: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VoiceApproval {
+    pub session: String,
+    pub run: String,
+    pub approval: Value,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VoiceMetrics {
+    pub transcript_wait_ms: Vec<f64>,
+    pub interrupt_to_speech_stop_ms: Vec<f64>,
+    pub transcript_texts: Vec<String>,
+    pub vad_samples: u64,
+    pub vad_window_p95_ms: f64,
+    pub vad_queue_lag_p95_ms: f64,
+    pub capture_vad: String,
+}
+
+impl Default for VoiceMetrics {
+    fn default() -> Self {
+        Self {
+            transcript_wait_ms: Vec::new(),
+            interrupt_to_speech_stop_ms: Vec::new(),
+            transcript_texts: Vec::new(),
+            vad_samples: 0,
+            vad_window_p95_ms: f64::INFINITY,
+            vad_queue_lag_p95_ms: f64::INFINITY,
+            capture_vad: "unavailable".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum QualificationPhase {
+    #[default]
+    Idle,
+    Speech,
+    Noise,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct QualificationState {
+    pub microphone: MicrophoneClass,
+    pub phase: QualificationPhase,
+    pub transcript_baseline: usize,
+    pub transcript_text_baseline: usize,
+    pub vad_baseline: u64,
+    pub interrupt_baseline: usize,
+    pub speech_transcript_end: usize,
+    pub speech_transcript_text_end: usize,
+    pub noise_started_at: Option<std::time::Instant>,
+    pub failures: Vec<String>,
+    pub saved_path: Option<String>,
+}
+
+impl Default for QualificationState {
+    fn default() -> Self {
+        Self {
+            microphone: MicrophoneClass::BuiltIn,
+            phase: QualificationPhase::Idle,
+            transcript_baseline: 0,
+            transcript_text_baseline: 0,
+            vad_baseline: 0,
+            interrupt_baseline: 0,
+            speech_transcript_end: 0,
+            speech_transcript_text_end: 0,
+            noise_started_at: None,
+            failures: Vec::new(),
+            saved_path: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -31,6 +116,14 @@ pub(crate) struct VoiceState {
     pub tool_activity: Vec<VoiceToolActivity>,
     pub show_config: bool,
     pub notice: String,
+    pub route_status: String,
+    pub active_agent: Option<(String, String)>,
+    pub agent_status: String,
+    pub agent_text: String,
+    pub pending_approval: Option<VoiceApproval>,
+    pub metrics: VoiceMetrics,
+    pub qualification: QualificationState,
+    pub last_transcript: Option<(String, std::time::Instant)>,
 }
 
 impl Default for VoiceState {
@@ -47,6 +140,14 @@ impl Default for VoiceState {
             tool_activity: Vec::new(),
             show_config: true,
             notice: String::new(),
+            route_status: String::new(),
+            active_agent: None,
+            agent_status: String::new(),
+            agent_text: String::new(),
+            pending_approval: None,
+            metrics: VoiceMetrics::default(),
+            qualification: QualificationState::default(),
+            last_transcript: None,
         }
     }
 }
@@ -63,6 +164,15 @@ impl VoiceState {
         self.user_transcript.clear();
         self.tool_activity.clear();
         self.notice.clear();
+        self.route_status.clear();
+        self.active_agent = None;
+        self.agent_status.clear();
+        self.agent_text.clear();
+        self.pending_approval = None;
+        self.metrics = VoiceMetrics::default();
+        self.qualification.phase = QualificationPhase::Idle;
+        self.qualification.noise_started_at = None;
+        self.last_transcript = None;
         self.show_config = false;
     }
 
@@ -73,6 +183,135 @@ impl VoiceState {
         self.output_level = 0.0;
         self.native_tools = false;
         self.notice.clear();
+        self.route_status.clear();
+        self.active_agent = None;
+        self.pending_approval = None;
+        self.qualification.phase = QualificationPhase::Idle;
+        self.qualification.noise_started_at = None;
+        self.last_transcript = None;
+    }
+
+    pub(crate) fn record_user_transcript(&mut self, line: String) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.user_transcript = trimmed.to_owned();
+        self.metrics.transcript_texts.push(trimmed.to_owned());
+        if self.metrics.transcript_texts.len() > 500 {
+            let drop = self.metrics.transcript_texts.len() - 500;
+            self.metrics.transcript_texts.drain(..drop);
+            self.qualification.transcript_text_baseline =
+                self.qualification.transcript_text_baseline.saturating_sub(drop);
+        }
+    }
+
+    pub(crate) fn record_tool_result(&mut self, call_id: String, name: String, output: String, ok: bool) {
+        if let Some(entry) = self
+            .tool_activity
+            .iter_mut()
+            .rev()
+            .find(|item| item.call_id == call_id)
+        {
+            entry.output = Some(output);
+            entry.ok = Some(ok);
+        } else {
+            self.tool_activity.push(VoiceToolActivity {
+                call_id,
+                name,
+                arguments: String::new(),
+                output: Some(output),
+                ok: Some(ok),
+            });
+        }
+    }
+
+    /// Apply agent run events routed from live voice to the voice panel.
+    pub(crate) fn apply_agent_event(&mut self, session: &str, run: &str, event: &Value) {
+        let kind = text(&event["type"]);
+        match kind.as_str() {
+            "run-started" | "run-resumed" => {
+                self.active_agent = Some((session.to_owned(), run.to_owned()));
+                self.agent_status = "Agent working…".into();
+                self.agent_text.clear();
+            }
+            "text-delta" if event["channel"] != "reasoning" => {
+                self.agent_text.push_str(&text(&event["delta"]));
+                if self.agent_text.chars().count() > 4000 {
+                    let tail: String = self
+                        .agent_text
+                        .chars()
+                        .rev()
+                        .take(4000)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    self.agent_text = tail;
+                }
+            }
+            "approval-required" => {
+                let approval = event["approval"].clone();
+                if approval.is_object() {
+                    let summary = approval["summary"]
+                        .as_str()
+                        .or_else(|| approval["intent"].as_str())
+                        .unwrap_or("Review the requested action.");
+                    self.agent_status = format!("Waiting for approval: {summary}");
+                    self.pending_approval = Some(VoiceApproval {
+                        session: session.to_owned(),
+                        run: run.to_owned(),
+                        approval,
+                    });
+                }
+            }
+            "approval-resolved" => {
+                let approval_id = text(&event["approvalId"]);
+                if self.pending_approval.as_ref().is_some_and(|pending| {
+                    text(&pending.approval["id"]) == approval_id || approval_id.is_empty()
+                }) {
+                    self.pending_approval = None;
+                    self.agent_status = "Agent working…".into();
+                }
+            }
+            "tool-started" => {
+                let tool = text(&event["tool"]);
+                if !tool.is_empty() {
+                    self.agent_status = format!("Running {tool}…");
+                }
+            }
+            "tool-completed" => {
+                self.agent_status = "Agent working…".into();
+            }
+            "tool-failed" => {
+                let tool = text(&event["tool"]);
+                let error = text(&event["error"]);
+                self.agent_status = if tool.is_empty() {
+                    format!("Tool failed: {error}")
+                } else {
+                    format!("{tool} failed: {error}")
+                };
+            }
+            "run-completed" => {
+                self.agent_status = "Agent completed".into();
+                self.active_agent = None;
+                self.pending_approval = None;
+            }
+            "run-failed" | "run-cancelled" | "run-interrupted" => {
+                self.agent_status = if let Some(error) = event["error"].as_str().filter(|e| !e.is_empty()) {
+                    error.to_owned()
+                } else {
+                    match kind.as_str() {
+                        "run-failed" => "Agent run failed".into(),
+                        "run-cancelled" => "Agent task cancelled".into(),
+                        _ => "Agent run interrupted".into(),
+                    }
+                };
+                self.active_agent = None;
+                self.pending_approval = None;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -154,9 +393,7 @@ impl Desktop {
                 self.voice.playback_muted = playback_muted;
             }
             VoiceEvent::UserTranscript(line) => {
-                if !line.trim().is_empty() {
-                    self.voice.user_transcript = line;
-                }
+                self.voice.record_user_transcript(line);
             }
             VoiceEvent::ToolCall {
                 call_id,
@@ -181,29 +418,400 @@ impl Desktop {
                 output,
                 ok,
             } => {
-                if let Some(entry) = self
-                    .voice
-                    .tool_activity
-                    .iter_mut()
-                    .rev()
-                    .find(|item| item.call_id == call_id)
-                {
-                    entry.output = Some(output);
-                    entry.ok = Some(ok);
-                } else {
-                    self.voice.tool_activity.push(VoiceToolActivity {
-                        call_id,
-                        name,
-                        arguments: String::new(),
-                        output: Some(output),
-                        ok: Some(ok),
-                    });
+                if !ok {
+                    self.voice.route_status = format!("Tool failed: {name}");
                 }
+                self.voice.record_tool_result(call_id, name, output, ok);
             }
             VoiceEvent::Notice(msg) => {
                 self.voice.notice = msg;
             }
+            VoiceEvent::RouteStatus(status) => {
+                self.voice.route_status = status;
+            }
+            VoiceEvent::BargeIn => {
+                self.voice.route_status = "Listening…".into();
+            }
+            VoiceEvent::Capture {
+                vad_samples,
+                vad_window_p95_ms,
+                vad_queue_lag_p95_ms,
+                capture_vad,
+            } => {
+                self.voice.metrics.vad_samples = vad_samples;
+                self.voice.metrics.vad_window_p95_ms = vad_window_p95_ms;
+                self.voice.metrics.vad_queue_lag_p95_ms = vad_queue_lag_p95_ms;
+                self.voice.metrics.capture_vad = capture_vad.to_owned();
+            }
+            VoiceEvent::TranscriptWait(wait) => {
+                self.voice.metrics.transcript_wait_ms.push(wait);
+                if self.voice.metrics.transcript_wait_ms.len() > 1000 {
+                    let drop = self.voice.metrics.transcript_wait_ms.len() - 1000;
+                    self.voice.metrics.transcript_wait_ms.drain(..drop);
+                }
+            }
+            VoiceEvent::InterruptLatency(latency) => {
+                self.voice.metrics.interrupt_to_speech_stop_ms.push(latency);
+                if self.voice.metrics.interrupt_to_speech_stop_ms.len() > 1000 {
+                    let drop = self
+                        .voice
+                        .metrics
+                        .interrupt_to_speech_stop_ms
+                        .len()
+                        - 1000;
+                    self.voice.metrics.interrupt_to_speech_stop_ms.drain(..drop);
+                }
+            }
         }
+        if self.voice.phase == VoicePhase::Live
+            && !self.muted
+            && !(self.voice.output_level > 0.01 && !self.voice.playback_muted)
+            && self.voice.tool_activity.iter().all(|item| item.output.is_some())
+            && self.voice.agent_status.is_empty()
+        {
+            self.status = if self.voice.input_level > 0.015 {
+                "Hearing you…".into()
+            } else {
+                "Listening".into()
+            };
+        }
+    }
+
+    /// Apply a routed agent event while the Voice page is visible.
+    pub(crate) fn apply_voice_agent_event(&mut self, session: &str, run: &str, event: &Value) {
+        self.voice.apply_agent_event(session, run, event);
+    }
+
+    fn voice_context_prompt(&self, config: &VoiceConfig, persona: &str) -> String {
+        let messages = if config.voice_session_target == VoiceSessionTarget::Agent {
+            context_from_agent_values(&self.voice_agent_context)
+        } else {
+            context_from_chat_values(&self.messages)
+        };
+        let task = if let Some((session, run)) = &self.voice.active_agent {
+            let _ = session;
+            let _ = run;
+            Some(TaskState {
+                label: "Agent task".into(),
+                status: if self.voice.agent_status.is_empty() {
+                    "running".into()
+                } else {
+                    self.voice.agent_status.clone()
+                },
+                active_tool: None,
+                confirmed_results: Vec::new(),
+            })
+        } else {
+            None
+        };
+        let summary = summarize_for_voice(
+            &messages,
+            config.voice_context_summary_limit_chars as usize,
+            None,
+            task.as_ref(),
+        );
+        let context = build_voice_context(VoiceContextInput {
+            persona_instructions: persona,
+            conversation_summary: &summary,
+            messages: &messages,
+            task: task.as_ref(),
+            response_directive: None,
+            current_status: None,
+            config,
+        });
+        render_voice_prompt(&context)
+    }
+
+    pub(crate) fn route_voice_transcript(&mut self, text: &str, cx: &mut Context<Self>) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some((previous, at)) = &self.voice.last_transcript
+            && previous == trimmed
+            && at.elapsed() < std::time::Duration::from_secs(3)
+        {
+            return;
+        }
+        self.voice.last_transcript = Some((trimmed.to_owned(), std::time::Instant::now()));
+        if let Some(_pending) = self.voice.pending_approval.clone() {
+            if let Some(allow) = routing::approval_decision(trimmed) {
+                self.resolve_voice_approval(allow);
+            } else {
+                self.voice.notice =
+                    "That was not a yes or a no, so nothing has run. Say yes to allow it, or no to stop."
+                        .into();
+            }
+            cx.notify();
+            return;
+        }
+        let task_active = self.voice.active_agent.is_some();
+        match routing::route_voice_transcript(&self.voice_config, trimmed, task_active) {
+            routing::VoiceRouteDecision::LocalOnly => {
+                self.voice.route_status =
+                    format!("PersonaPlex-only: “{trimmed}” — not sent anywhere.");
+            }
+            routing::VoiceRouteDecision::BackgroundNotCalled => {
+                self.voice.route_status =
+                    format!("PersonaPlex-only: “{trimmed}” — background model not called.");
+            }
+            routing::VoiceRouteDecision::Background => {
+                match self.voice_config.voice_session_target {
+                    VoiceSessionTarget::Chat => self.route_voice_to_chat(trimmed),
+                    VoiceSessionTarget::Agent => self.route_voice_to_agent(trimmed),
+                    VoiceSessionTarget::Neither => {}
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn route_voice_to_chat(&mut self, trimmed: &str) {
+        if self.streaming {
+            self.voice.notice =
+                "Chat is already answering a turn. Wait for it to finish before sending a voice turn."
+                    .into();
+            return;
+        }
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            self.voice.notice = "No host connection is available to route this voice turn.".into();
+            return;
+        };
+        let model = if !self.model.is_empty() {
+            self.model.clone()
+        } else {
+            self.models
+                .iter()
+                .filter(|model| crate::panels::chat_model(model))
+                .map(|model| text(&model["id"]))
+                .next()
+                .unwrap_or_default()
+        };
+        if model.is_empty() {
+            self.voice.notice =
+                "Choose a chat model before sending spoken turns to Chat.".into();
+            return;
+        }
+        let target = self.edit_parent.clone().or_else(|| self.leaf.clone());
+        let mut options = self.chat_turn_options();
+        options.clear_attachments();
+        let job = Job::Send {
+            chat: self.chat.clone(),
+            model,
+            prompt: trimmed.to_owned(),
+            options,
+            branching: target.is_some(),
+            history: crate::session::branch(&self.messages, target.as_deref()),
+        };
+        crate::session::spawn_voice_chat(client, job, self.events_tx.clone());
+        self.voice.route_status = format!("Sent to Chat: “{trimmed}”");
+        self.voice.notice.clear();
+    }
+
+    fn route_voice_to_agent(&mut self, trimmed: &str) {
+        let Some(session) = self.voice_agent_session.clone() else {
+            self.voice.notice =
+                "Voice is set to reach the agent, but no agent session is bound. Open or start a task in Agent mode, or choose one in Voice setup."
+                    .into();
+            return;
+        };
+        if self.voice.active_agent.is_some() {
+            self.voice.notice =
+                "The agent is already working. Wait for it to finish before sending another voice turn."
+                    .into();
+            return;
+        }
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            self.voice.notice = "No host connection is available to route this voice turn.".into();
+            return;
+        };
+        let events = self.events_tx.clone();
+        let prompt = trimmed.to_owned();
+        self.voice.route_status = format!("Sent to Agent: “{trimmed}”");
+        self.voice.notice.clear();
+        self.runtime.spawn(async move {
+            match requests::submit_agent_prompt(&client, &session, &prompt).await {
+                Ok(run) => {
+                    let _ = events.unbounded_send(Event::AgentSent(prompt, run));
+                }
+                Err(error) => {
+                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Notice(format!(
+                        "Could not route voice turn to Agent: {error:#}"
+                    ))));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn handle_voice_barge_in(&mut self, cx: &mut Context<Self>) {
+        if self.voice.active_agent.is_some() {
+            if routing::barge_in_cancels_agent(&self.voice_config, true) {
+                self.voice.route_status = "Barge-in cancelled the agent task".into();
+                self.cancel_active_voice_agent();
+            } else {
+                self.voice.route_status =
+                    "Agent keeps running while the voice stops speaking".into();
+            }
+        } else {
+            self.voice.route_status = "Listening…".into();
+        }
+        cx.notify();
+    }
+
+    fn start_voice_qualification(&mut self, cx: &mut Context<Self>) {
+        let metrics = &self.voice.metrics;
+        let qualification = &mut self.voice.qualification;
+        qualification.phase = QualificationPhase::Speech;
+        qualification.transcript_baseline = metrics.transcript_wait_ms.len();
+        qualification.transcript_text_baseline = metrics.transcript_texts.len();
+        qualification.vad_baseline = metrics.vad_samples;
+        qualification.interrupt_baseline = metrics.interrupt_to_speech_stop_ms.len();
+        qualification.failures.clear();
+        qualification.saved_path = None;
+        cx.notify();
+    }
+
+    fn start_voice_noise_window(&mut self, cx: &mut Context<Self>) {
+        if self.voice.qualification.phase != QualificationPhase::Speech {
+            return;
+        }
+        let metrics = &self.voice.metrics;
+        let qualification = &mut self.voice.qualification;
+        qualification.phase = QualificationPhase::Noise;
+        qualification.speech_transcript_end = metrics.transcript_wait_ms.len();
+        qualification.speech_transcript_text_end = metrics.transcript_texts.len();
+        qualification.noise_started_at = Some(std::time::Instant::now());
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if view.voice.qualification.phase == QualificationPhase::Noise {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn save_voice_qualification(&mut self, cx: &mut Context<Self>) {
+        let Some(noise_started) = self.voice.qualification.noise_started_at else {
+            self.voice.notice =
+                "Finish the speech and noise phases before saving qualification evidence.".into();
+            cx.notify();
+            return;
+        };
+        if self.voice.qualification.phase != QualificationPhase::Noise {
+            self.voice.notice =
+                "Finish the speech and noise phases before saving qualification evidence.".into();
+            cx.notify();
+            return;
+        }
+        let metrics = &self.voice.metrics;
+        let qualification = &self.voice.qualification;
+        let recognized = qualification::count_recognized_qualification_phrases(
+            &metrics.transcript_texts[qualification
+                .transcript_text_baseline
+                .min(metrics.transcript_texts.len())
+                ..qualification
+                    .speech_transcript_text_end
+                    .clamp(
+                        qualification
+                            .transcript_text_baseline
+                            .min(metrics.transcript_texts.len()),
+                        metrics.transcript_texts.len(),
+                    )],
+        );
+        let noise_minutes = noise_started.elapsed().as_secs_f64() / 60.0;
+        let false_noise = metrics
+            .transcript_wait_ms
+            .len()
+            .saturating_sub(qualification.speech_transcript_end) as u64;
+        let transcript_wait = metrics.transcript_wait_ms
+            [qualification.transcript_baseline.min(metrics.transcript_wait_ms.len())
+                ..qualification
+                    .speech_transcript_end
+                    .clamp(
+                        qualification.transcript_baseline.min(metrics.transcript_wait_ms.len()),
+                        metrics.transcript_wait_ms.len(),
+                    )]
+            .to_vec();
+        let interrupt_to_stop = metrics
+            .interrupt_to_speech_stop_ms
+            [qualification
+                .interrupt_baseline
+                .min(metrics.interrupt_to_speech_stop_ms.len())..]
+            .to_vec();
+        let host = qualification::detect_host();
+        let report = qualification::evaluate_voice_qualification(QualificationInput {
+            host,
+            microphone_class: qualification.microphone,
+            expected_speech_utterances: qualification::VOICE_QUALIFICATION_PHRASES.len(),
+            recognized_speech_utterances: recognized,
+            noise_minutes,
+            false_noise_utterances: false_noise,
+            transcript_wait_ms: transcript_wait,
+            interrupt_to_speech_stop_ms: interrupt_to_stop,
+            vad_window_p95_ms: metrics.vad_window_p95_ms,
+            vad_queue_lag_p95_ms: metrics.vad_queue_lag_p95_ms,
+            vad_samples: metrics.vad_samples.saturating_sub(qualification.vad_baseline),
+            capture_vad: metrics.capture_vad.clone(),
+            models: (self.voice_model.clone(), self.model.clone()),
+            created_at: None,
+        });
+        let host_id = report.json["host_id"].as_str().unwrap_or("host");
+        let stamp = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ");
+        let name = format!("voice-{host_id}-{stamp}.json");
+        let mut bytes = serde_json::to_vec_pretty(&report.json).unwrap_or_default();
+        bytes.push(b'\n');
+        match crate::workspace::save(&name, &bytes) {
+            Ok(message) => {
+                self.voice.qualification.failures = report.failures.clone();
+                self.voice.qualification.saved_path = Some(message.clone());
+                self.voice.qualification.phase = QualificationPhase::Idle;
+                self.voice.qualification.noise_started_at = None;
+                if report.passed {
+                    self.voice.route_status =
+                        format!("Qualification report saved and beta gate passed · {message}");
+                    self.voice.notice.clear();
+                } else {
+                    self.voice.notice = format!(
+                        "Report saved, but this trial did not satisfy the beta gate: {}",
+                        report.failures.first().cloned().unwrap_or_else(|| "failed".into())
+                    );
+                }
+            }
+            Err(error) => {
+                self.voice.notice = format!("Could not save qualification report · {error:#}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn voice_asr_availability(&self) -> AsrAvailability {
+        AsrAvailability::from_capabilities(&self.panel)
+    }
+
+    fn voice_agent_sessions(&self) -> Vec<Value> {
+        entries(&self.panel["_voice_agent_sessions"])
+            .iter()
+            .filter(|entry| {
+                entry["id"].as_str().is_some_and(|id| !id.is_empty())
+                    && entry["status"] != "retired"
+            })
+            .cloned()
+            .collect()
     }
 
     fn voice_status_label(&self) -> &'static str {
@@ -232,6 +840,57 @@ impl Desktop {
         }
     }
 
+    fn cancel_active_voice_agent(&mut self) {
+        let Some((session, run)) = self.voice.active_agent.clone() else {
+            return;
+        };
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            self.voice.notice = "No host connection is available to cancel the agent task.".into();
+            return;
+        };
+        let events = self.events_tx.clone();
+        self.runtime.spawn(async move {
+            let result = requests::cancel_agent_run(&client, &session, &run).await;
+            let _ = events.unbounded_send(Event::Voice(match result {
+                Ok(()) => VoiceEvent::RouteStatus("Agent task cancellation requested".into()),
+                Err(error) => {
+                    VoiceEvent::Notice(format!("Could not cancel the agent task: {error:#}"))
+                }
+            }));
+        });
+    }
+
+    fn resolve_voice_approval(&mut self, allow: bool) {
+        let Some(pending) = self.voice.pending_approval.clone() else {
+            return;
+        };
+        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
+            self.voice.notice = "No host connection is available to answer the approval.".into();
+            return;
+        };
+        let events = self.events_tx.clone();
+        self.runtime.spawn(async move {
+            let result = requests::decide_agent_approval(
+                &client,
+                &pending.session,
+                &pending.run,
+                &pending.approval,
+                allow,
+            )
+            .await;
+            let _ = events.unbounded_send(Event::Voice(match result {
+                Ok(()) => VoiceEvent::RouteStatus(if allow {
+                    "Allowed the agent action".into()
+                } else {
+                    "Refused the agent action".into()
+                }),
+                Err(error) => {
+                    VoiceEvent::Notice(format!("Could not answer the approval: {error:#}"))
+                }
+            }));
+        });
+    }
+
     fn voice_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let voice_enabled = self.panel["features"]["voice_enabled"] == true;
         let realtime_ready =
@@ -249,9 +908,37 @@ impl Desktop {
                 cx,
             ));
         }
+        if !self.voice.route_status.is_empty() {
+            body = body.child(caption(self.voice.route_status.clone(), cx));
+        }
+        if live && self.voice_config.voice_session_target == VoiceSessionTarget::Agent {
+            body = body.child(crate::ember::notice_kind(
+                "Experimental: speech recognition can mishear you and the routed Agent acts on your words. Held actions need an explicit Allow once.",
+                crate::ember::NoticeKind::Warning,
+                cx,
+            ));
+        }
 
         if live || starting {
             body = body.child(self.voice_activity_card(cx));
+        }
+
+        if live {
+            body = body.child(self.voice_qualification_card(cx));
+        }
+
+        if let Some(approval) = &self.voice.pending_approval
+            && live
+        {
+            body = body.child(self.voice_approval_card(approval, cx));
+        }
+
+        if live
+            && (!self.voice.agent_status.is_empty()
+                || !self.voice.agent_text.is_empty()
+                || self.voice.active_agent.is_some())
+        {
+            body = body.child(self.voice_agent_card(cx));
         }
 
         if !self.voice.tool_activity.is_empty() {
@@ -262,11 +949,215 @@ impl Desktop {
             body = body.child(self.voice_config_card(voice_enabled, realtime_ready, cx));
         }
 
-        if !self.voice_text.is_empty() || !self.voice.user_transcript.is_empty() {
+        if self.voice_config.show_voice_transcripts
+            && (!self.voice_text.is_empty() || !self.voice.user_transcript.is_empty())
+        {
             body = body.child(self.voice_transcript_card(cx));
         }
 
         body
+    }
+
+    fn voice_qualification_card(&self, cx: &Context<Self>) -> Div {
+        let qualification = &self.voice.qualification;
+        let theme = cx.theme();
+        let mut card = column()
+            .gap(px(space::SM))
+            .child(heading("Beta hardware qualification"));
+        match qualification.phase {
+            QualificationPhase::Idle => {
+                let mut row = row().gap(px(space::SM)).flex_wrap().items_center();
+                for (i, class) in MicrophoneClass::ALL.into_iter().enumerate() {
+                    row = row.child(
+                        choice_button(
+                            ("voice-qual-mic", i),
+                            class.label(),
+                            qualification.microphone == class,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.voice.qualification.microphone = class;
+                            cx.notify();
+                        })),
+                    );
+                }
+                let asr_any = self.voice_asr_availability().any();
+                row = row.child(
+                    control("voice-qual-start", "Qualify voice", true, cx)
+                        .disabled(!asr_any)
+                        .tooltip(if asr_any {
+                            "Run the speech and noise test"
+                        } else {
+                            "Install a transcription runtime first"
+                        })
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.start_voice_qualification(cx);
+                        })),
+                );
+                card = card.child(row).child(caption(
+                    "Read the 20 fixed sentences, interrupt at least three answers, then keep the microphone open for a 5 minute noise window. The report is saved as JSON and evaluated against the beta gate.",
+                    cx,
+                ));
+            }
+            QualificationPhase::Speech => {
+                let mut phrases = column().gap_2();
+                for (index, phrase) in qualification::VOICE_QUALIFICATION_PHRASES
+                    .iter()
+                    .enumerate()
+                {
+                    phrases = phrases.child(
+                        div()
+                            .text_size(px(type_scale::LABEL))
+                            .text_color(theme.foreground)
+                            .child(format!("{}. {phrase}", index + 1)),
+                    );
+                }
+                card = card
+                    .child(caption(
+                        format!(
+                            "Speech phase: read all {} sentences once, and interrupt at least three answers.",
+                            qualification::VOICE_QUALIFICATION_PHRASES.len()
+                        ),
+                        cx,
+                    ))
+                    .child(phrases)
+                    .child(
+                        control("voice-qual-no-speech", "All read — start noise window", true, cx)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.start_voice_noise_window(cx);
+                            })),
+                    );
+            }
+            QualificationPhase::Noise => {
+                let elapsed = qualification
+                    .noise_started_at
+                    .map(|started| started.elapsed().as_secs_f64() / 60.0)
+                    .unwrap_or(0.0);
+                card = card
+                    .child(caption(
+                        format!(
+                            "Noise window: {:.1} / 5 minutes. Do not speak; use the room normally.",
+                            elapsed
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        control("voice-qual-save", "Save qualification report", true, cx)
+                            .tooltip(if elapsed < 5.0 {
+                                "Reports saved before 5 minutes fail the beta gate"
+                            } else {
+                                "Evaluate the beta gate and save the JSON report"
+                            })
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.save_voice_qualification(cx);
+                            })),
+                    );
+            }
+        }
+        if let Some(saved) = &qualification.saved_path {
+            card = card.child(caption(format!("Last report · {saved}"), cx));
+        }
+        if !qualification.failures.is_empty() {
+            let mut reasons = column().gap(px(space::HAIR));
+            for failure in &qualification.failures {
+                reasons = reasons.child(
+                    div()
+                        .text_size(px(type_scale::CAPTION))
+                        .text_color(theme.danger)
+                        .child(format!("• {failure}")),
+                );
+            }
+            card = card
+                .child(caption("Beta gate failures", cx))
+                .child(reasons);
+        }
+        section_card(cx).child(card)
+    }
+
+    fn voice_approval_card(&self, approval: &VoiceApproval, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let value = &approval.approval;
+        let summary = value["summary"]
+            .as_str()
+            .or_else(|| value["intent"].as_str())
+            .unwrap_or("Review the requested action.");
+        let tool = text(&value["tool"]);
+        let risk = text(&value["risk"]);
+        let environment = value["environment"].as_str().unwrap_or("sandbox");
+        let mut body = column()
+            .gap(px(space::XS))
+            .child(heading("Approval required"))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(summary.to_owned()),
+            )
+            .child(caption(
+                format!("{tool} · {risk} · {environment}"),
+                cx,
+            ))
+            .child(caption(
+                "Say yes to allow it or no to stop. Anything else leaves it held.",
+                cx,
+            ));
+        body = body.child(
+            row()
+                .gap(px(space::SM))
+                .child(
+                    control("voice-approval-deny", "Refuse", false, cx)
+                        .danger()
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.resolve_voice_approval(false);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    control("voice-approval-allow", "Allow once", true, cx)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.resolve_voice_approval(true);
+                            cx.notify();
+                        })),
+                ),
+        );
+        section_card(cx).child(body)
+    }
+
+    fn voice_agent_card(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let mut card = column()
+            .gap(px(space::XS))
+            .child(heading("Agent task"));
+        if !self.voice.agent_status.is_empty() {
+            card = card.child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .child(caption(self.voice.agent_status.clone(), cx))
+                    .when(self.voice.active_agent.is_some(), |row| {
+                        row.child(
+                            control("voice-agent-cancel", "Cancel task", false, cx)
+                                .danger()
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.cancel_active_voice_agent();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+        }
+        if !self.voice.agent_text.is_empty() {
+            card = card.child(
+                div()
+                    .max_h(px(180.))
+                    .overflow_y_scrollbar()
+                    .text_size(px(type_scale::MESSAGE))
+                    .line_height(relative(1.5))
+                    .text_color(theme.foreground)
+                    .child(self.voice.agent_text.clone()),
+            );
+        }
+        section_card(cx).child(card)
     }
 
     fn voice_header_card(
@@ -445,10 +1336,15 @@ impl Desktop {
                             .map(|m| text(&m["id"]))
                             .unwrap_or_default()
                     };
+                    let raw_persona = v.fields.persona.read(cx).value().trim().to_owned();
+                    let speaker = v.fields.speaker.read(cx).value().trim().to_owned();
+                    let config = v.voice_config.clone();
+                    let persona = v.voice_context_prompt(&config, &raw_persona);
                     let cfg = LiveSessionConfig {
                         voice_model,
-                        persona: v.fields.persona.read(cx).value().trim().into(),
-                        speaker: v.fields.speaker.read(cx).value().trim().into(),
+                        persona,
+                        speaker,
+                        max_duration_ms: config.max_duration_ms(),
                     };
                     v.start(Job::Work(A::Voice(VoiceAction::Start(Box::new(cfg)))));
                     cx.notify();
@@ -545,7 +1441,11 @@ impl Desktop {
         let theme = cx.theme();
         let mut card = column()
             .gap(px(space::SM))
-            .child(heading("Native Tool Calls"));
+            .child(heading("Native Tool Calls"))
+            .child(caption(
+                "Native voice tools execute directly when the model calls an allowed tool; this host has no approval hold for them. Failures stay visible below.",
+                cx,
+            ));
         for item in self.voice.tool_activity.iter().rev().take(8) {
             let status_text = match item.ok {
                 None => "Running…",
@@ -779,6 +1679,234 @@ impl Desktop {
                         cx,
                     )),
             );
+
+        // Shared Chat/Agent routing and local voice integration configuration.
+        let mut target_row = row().gap(px(space::SM)).flex_wrap();
+        for (i, target) in VoiceSessionTarget::ALL.into_iter().enumerate() {
+            target_row = target_row.child(
+                choice_button(
+                    ("voice-target", i),
+                    target.label(),
+                    self.voice_config.voice_session_target == target,
+                    cx,
+                )
+                .tooltip(target.detail())
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.voice_config.voice_session_target = target;
+                    v.remember();
+                    cx.notify();
+                })),
+            );
+        }
+        config = config
+            .child(crate::ember::field_label("Send what I say to", cx))
+            .child(target_row)
+            .child(hint(
+                self.voice_config.voice_session_target.detail(),
+                cx,
+            ));
+
+        if self.voice_config.voice_session_target == VoiceSessionTarget::Agent {
+            let sessions = self.voice_agent_sessions();
+            config = config.child(crate::ember::field_label("Agent task session", cx));
+            if sessions.is_empty() {
+                let mut row = row().gap(px(space::SM)).flex_wrap();
+                if let Some(selected) = self.voice_agent_session.clone() {
+                    row = row.child(choice_button(
+                        "voice-agent-session-bound",
+                        format!("Session {selected}"),
+                        true,
+                        cx,
+                    ));
+                }
+                config = config.child(row).child(hint(
+                    "No agent session is bound to voice yet. Start or open a task in Agent mode, or bind one there and return here.",
+                    cx,
+                ));
+            } else {
+                let mut session_row = row().gap(px(space::SM)).flex_wrap();
+                for (i, session) in sessions.iter().enumerate() {
+                    let id = text(&session["id"]);
+                    let title = session["title"]
+                        .as_str()
+                        .filter(|title| !title.trim().is_empty())
+                        .unwrap_or(&id)
+                        .chars()
+                        .take(40)
+                        .collect::<String>();
+                    let selected = self.voice_agent_session.as_deref() == Some(id.as_str());
+                    let pick = id.clone();
+                    session_row = session_row.child(
+                        choice_button(("voice-agent-session", i), title, selected, cx)
+                            .tooltip(id.clone())
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.voice_agent_session = Some(pick.clone());
+                                cx.notify();
+                            })),
+                    );
+                }
+                config = config.child(session_row);
+            }
+        }
+
+        let mut routing_row = row().gap(px(space::SM)).flex_wrap();
+        let target_neither =
+            self.voice_config.voice_session_target == VoiceSessionTarget::Neither;
+        for (i, routing) in VoiceBackgroundRouting::ALL.into_iter().enumerate() {
+            routing_row = routing_row.child(
+                choice_button(
+                    ("voice-routing", i),
+                    routing.label(),
+                    self.voice_config.voice_background_routing == routing,
+                    cx,
+                )
+                .disabled(target_neither)
+                .tooltip(routing.detail())
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.voice_config.voice_background_routing = routing;
+                    v.remember();
+                    cx.notify();
+                })),
+            );
+        }
+        config = config
+            .child(crate::ember::field_label("Send transcript to background", cx))
+            .child(routing_row)
+            .child(hint(
+                self.voice_config.voice_background_routing.detail(),
+                cx,
+            ));
+
+        let availability = self.voice_asr_availability();
+        let mut asr_row = row().gap(px(space::SM)).flex_wrap();
+        for (i, preference) in AsrPreference::ALL.into_iter().enumerate() {
+            let usable = match preference {
+                AsrPreference::Auto => availability.any(),
+                AsrPreference::WhisperCpp => availability.batch,
+                AsrPreference::StreamingAsr => availability.streaming,
+            };
+            asr_row = asr_row.child(
+                choice_button(
+                    ("voice-asr", i),
+                    preference.label(),
+                    self.voice_config.asr_preference == preference,
+                    cx,
+                )
+                .disabled(!usable)
+                .tooltip(if usable {
+                    preference.label().to_owned()
+                } else {
+                    "Not installed".to_owned()
+                })
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.voice_config.asr_preference = preference;
+                    v.remember();
+                    cx.notify();
+                })),
+            );
+        }
+        let resolved = resolve_asr_engine(self.voice_config.asr_preference, availability);
+        let asr_detail = if availability.any() {
+            if resolved == Some("streaming-asr") {
+                "Transcribed by Nemotron streaming.".to_owned()
+            } else if self.voice_config.asr_preference == AsrPreference::WhisperCpp
+                && !availability.batch
+            {
+                "Whisper is selected but not installed.".to_owned()
+            } else {
+                "Transcribed by Whisper.".to_owned()
+            }
+        } else {
+            "No transcription interface is installed on this host yet.".to_owned()
+        };
+        config = config
+            .child(crate::ember::field_label("Transcription engine", cx))
+            .child(asr_row)
+            .child(hint(asr_detail, cx));
+
+        let mut options_row = row().gap(px(space::SM)).flex_wrap().items_center();
+        options_row = options_row
+            .child(
+                crate::ember::toggle("voice-show-transcripts")
+                    .label("Show voice transcripts")
+                    .checked(self.voice_config.show_voice_transcripts)
+                    .on_change(cx.listener(|v, on, _, cx| {
+                        v.voice_config.show_voice_transcripts = *on;
+                        v.remember();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                crate::ember::toggle("voice-interrupt-cancels-agent")
+                    .label("Interrupting also cancels the agent task")
+                    .checked(self.voice_config.interrupt_cancels_agent)
+                    .on_change(cx.listener(|v, on, _, cx| {
+                        v.voice_config.interrupt_cancels_agent = *on;
+                        v.remember();
+                        cx.notify();
+                    })),
+            );
+        config = config.child(options_row);
+
+        let mut duration_row = row().gap(px(space::SM)).flex_wrap();
+        for (i, minutes) in [10u64, 20, 30, 60].into_iter().enumerate() {
+            let ms = minutes * 60 * 1000;
+            duration_row = duration_row.child(
+                choice_button(
+                    ("voice-renewal", i),
+                    format!("{minutes} min"),
+                    self.voice_config.voice_session_max_duration_ms == ms,
+                    cx,
+                )
+                .tooltip("Recreate the voice session after this long while live")
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.voice_config.voice_session_max_duration_ms = ms;
+                    v.remember();
+                    cx.notify();
+                })),
+            );
+        }
+        config = config
+            .child(crate::ember::field_label("Voice session renewal", cx))
+            .child(duration_row);
+
+        let mut turn_row = row().gap(px(space::SM)).flex_wrap();
+        for (i, limit) in [0u32, 2, 4].into_iter().enumerate() {
+            turn_row = turn_row.child(
+                choice_button(
+                    ("voice-context-turns", i),
+                    format!("{limit} turns"),
+                    self.voice_config.voice_context_recent_turn_limit == limit,
+                    cx,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.voice_config.voice_context_recent_turn_limit = limit;
+                    v.remember();
+                    cx.notify();
+                })),
+            );
+        }
+        let mut summary_row = row().gap(px(space::SM)).flex_wrap();
+        for (i, limit) in [200u32, 400, 600].into_iter().enumerate() {
+            summary_row = summary_row.child(
+                choice_button(
+                    ("voice-context-summary", i),
+                    format!("{limit} chars"),
+                    self.voice_config.voice_context_summary_limit_chars == limit,
+                    cx,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.voice_config.voice_context_summary_limit_chars = limit;
+                    v.remember();
+                    cx.notify();
+                })),
+            );
+        }
+        config = config
+            .child(crate::ember::field_label("Voice context recent turns", cx))
+            .child(turn_row)
+            .child(crate::ember::field_label("Voice context summary budget", cx))
+            .child(summary_row);
         let configured_voice = if !self.voice_model.is_empty() {
             self.voice_model.clone()
         } else {
@@ -809,5 +1937,243 @@ impl Desktop {
         );
 
         section_card(cx).child(config)
+    }
+
+    /// Local voice routing and transcription preferences shown in Settings →
+    /// Voice (stored in the GPUI local preference document, not on the host).
+    pub(crate) fn voice_preferences_card(&self, cx: &Context<Self>) -> Div {
+        let mut card = column()
+            .gap(px(space::MD))
+            .child(heading("Local voice routing"))
+            .child(caption(
+                "These preferences are stored on this computer and apply to voice sessions started in this workspace.",
+                cx,
+            ));
+
+        let mut target_row = row().gap(px(space::SM)).flex_wrap();
+        for (i, target) in VoiceSessionTarget::ALL.into_iter().enumerate() {
+            target_row = target_row.child(
+                choice_button(
+                    ("settings-voice-target", i),
+                    target.label(),
+                    self.voice_config.voice_session_target == target,
+                    cx,
+                )
+                .tooltip(target.detail())
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.voice_config.voice_session_target = target;
+                    v.remember();
+                    cx.notify();
+                })),
+            );
+        }
+        card = card
+            .child(crate::ember::field_label("Send what I say to", cx))
+            .child(target_row)
+            .child(hint(self.voice_config.voice_session_target.detail(), cx));
+
+        let neither = self.voice_config.voice_session_target == VoiceSessionTarget::Neither;
+        let mut routing_row = row().gap(px(space::SM)).flex_wrap();
+        for (i, routing) in VoiceBackgroundRouting::ALL.into_iter().enumerate() {
+            routing_row = routing_row.child(
+                choice_button(
+                    ("settings-voice-routing", i),
+                    routing.label(),
+                    self.voice_config.voice_background_routing == routing,
+                    cx,
+                )
+                .disabled(neither)
+                .tooltip(routing.detail())
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.voice_config.voice_background_routing = routing;
+                    v.remember();
+                    cx.notify();
+                })),
+            );
+        }
+        card = card
+            .child(crate::ember::field_label("Send transcript to background", cx))
+            .child(routing_row)
+            .child(hint(
+                self.voice_config.voice_background_routing.detail(),
+                cx,
+            ));
+
+        let availability = self.voice_asr_availability();
+        let mut asr_row = row().gap(px(space::SM)).flex_wrap();
+        for (i, preference) in AsrPreference::ALL.into_iter().enumerate() {
+            let usable = match preference {
+                AsrPreference::Auto => availability.any(),
+                AsrPreference::WhisperCpp => availability.batch,
+                AsrPreference::StreamingAsr => availability.streaming,
+            };
+            asr_row = asr_row.child(
+                choice_button(
+                    ("settings-voice-asr", i),
+                    preference.label(),
+                    self.voice_config.asr_preference == preference,
+                    cx,
+                )
+                .disabled(!usable)
+                .tooltip(if usable {
+                    preference.label().to_owned()
+                } else {
+                    "Not installed".to_owned()
+                })
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.voice_config.asr_preference = preference;
+                    v.remember();
+                    cx.notify();
+                })),
+            );
+        }
+        card = card
+            .child(crate::ember::field_label("Transcription engine", cx))
+            .child(asr_row);
+
+        let mut duration_row = row().gap(px(space::SM)).flex_wrap();
+        for (i, minutes) in [10u64, 20, 30, 60].into_iter().enumerate() {
+            let ms = minutes * 60 * 1000;
+            duration_row = duration_row.child(
+                choice_button(
+                    ("settings-voice-renewal", i),
+                    format!("{minutes} min"),
+                    self.voice_config.voice_session_max_duration_ms == ms,
+                    cx,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.voice_config.voice_session_max_duration_ms = ms;
+                    v.remember();
+                    cx.notify();
+                })),
+            );
+        }
+        card = card
+            .child(crate::ember::field_label("Voice session renewal", cx))
+            .child(duration_row)
+            .child(
+                crate::ember::toggle("settings-voice-transcripts")
+                    .label("Show voice transcripts")
+                    .checked(self.voice_config.show_voice_transcripts)
+                    .on_change(cx.listener(|v, on, _, cx| {
+                        v.voice_config.show_voice_transcripts = *on;
+                        v.remember();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                crate::ember::toggle("settings-voice-interrupt-cancels")
+                    .label("Interrupting also cancels the agent task")
+                    .checked(self.voice_config.interrupt_cancels_agent)
+                    .on_change(cx.listener(|v, on, _, cx| {
+                        v.voice_config.interrupt_cancels_agent = *on;
+                        v.remember();
+                        cx.notify();
+                    })),
+            );
+        section_card(cx).child(card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VoiceState, VoiceToolActivity};
+    use serde_json::json;
+
+    #[test]
+    fn native_tool_results_surface_success_and_failure() {
+        let mut state = VoiceState::default();
+        state.tool_activity.push(VoiceToolActivity {
+            call_id: "call-1".into(),
+            name: "shell".into(),
+            arguments: "{}".into(),
+            output: None,
+            ok: None,
+        });
+        state.record_tool_result("call-1".into(), "shell".into(), "exit 1".into(), false);
+        assert_eq!(state.tool_activity[0].ok, Some(false));
+        assert_eq!(state.tool_activity[0].output.as_deref(), Some("exit 1"));
+        state.record_tool_result("orphan".into(), "read".into(), "boom".into(), false);
+        assert_eq!(state.tool_activity.len(), 2);
+        assert_eq!(state.tool_activity[1].name, "read");
+    }
+
+    #[test]
+    fn routed_agent_approval_state_tracks_required_and_resolved_events() {
+        let mut state = VoiceState::default();
+        state.apply_agent_event(
+            "session-1",
+            "run-1",
+            &json!({
+                "type": "approval-required",
+                "approval": {
+                    "id": "apv-1",
+                    "tool": "shell_run",
+                    "summary": "Run rm -rf build",
+                    "risk": "destructive",
+                    "environment": "host",
+                    "execution_location": {"kind": "daemon", "daemon_display_name": "Lab GPU"}
+                }
+            }),
+        );
+        let pending = state.pending_approval.as_ref().expect("pending approval");
+        assert_eq!(pending.session, "session-1");
+        assert_eq!(pending.run, "run-1");
+        assert_eq!(pending.approval["id"], "apv-1");
+        assert!(state.agent_status.contains("Run rm -rf build"));
+
+        state.apply_agent_event(
+            "session-1",
+            "run-1",
+            &json!({"type": "approval-resolved", "approvalId": "apv-1"}),
+        );
+        assert!(state.pending_approval.is_none());
+        assert_eq!(state.agent_status, "Agent working…");
+
+        state.apply_agent_event(
+            "session-1",
+            "run-1",
+            &json!({"type": "tool-failed", "tool": "shell_run", "error": "exit 1"}),
+        );
+        assert!(state.agent_status.contains("exit 1"));
+        state.apply_agent_event(
+            "session-1",
+            "run-1",
+            &json!({"type": "run-completed"}),
+        );
+        assert!(state.active_agent.is_none());
+        assert_eq!(state.agent_status, "Agent completed");
+    }
+
+    #[test]
+    fn routed_agent_tracks_active_run_and_cancellation_outcome() {
+        let mut state = VoiceState::default();
+        state.apply_agent_event("session-1", "run-1", &json!({"type": "run-started"}));
+        assert_eq!(
+            state.active_agent,
+            Some(("session-1".to_owned(), "run-1".to_owned()))
+        );
+        state.apply_agent_event(
+            "session-1",
+            "run-1",
+            &json!({"type": "text-delta", "delta": "Working on it", "channel": "text"}),
+        );
+        assert_eq!(state.agent_text, "Working on it");
+        state.apply_agent_event(
+            "session-1",
+            "run-1",
+            &json!({"type": "run-cancelled"}),
+        );
+        assert!(state.active_agent.is_none());
+        assert_eq!(state.agent_status, "Agent task cancelled");
+    }
+
+    #[test]
+    fn transcript_metrics_feed_qualification_baselines() {
+        let mut state = VoiceState::default();
+        state.record_user_transcript("hello".into());
+        state.record_user_transcript("  ".into());
+        assert_eq!(state.user_transcript, "hello");
+        assert_eq!(state.metrics.transcript_texts, vec!["hello"]);
     }
 }
