@@ -285,6 +285,18 @@ fn string_setting(settings: &Value, key: &str) -> Option<String> {
     settings.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// Extract a model's advertised capabilities from a daemon capabilities or
+/// models response so profile defaults do not depend on the library cache.
+pub(crate) fn capabilities_for_model(response: &Value, id: &str) -> Value {
+    response["models"]
+        .as_array()
+        .or_else(|| response["data"].as_array())
+        .and_then(|models| models.iter().find(|model| model["id"] == id))
+        .map(|model| model["capabilities"].clone())
+        .filter(Value::is_object)
+        .unwrap_or(Value::Null)
+}
+
 pub(crate) fn inherited_defaults(
     kind: &str,
     settings: &Value,
@@ -2259,9 +2271,10 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{
-        Editor, Flag, Number, Value, build_preview_is_current, convert, inherited_defaults, json,
-        monospace_field, multiline_field, multiline_rows, profile_field_label, profile_group_id,
-        profile_group_rank, profile_is_empty, schema, uses_integrated_gpu_vulkan_defaults,
+        Editor, Flag, Number, Value, build_preview_is_current, capabilities_for_model, convert,
+        inherited_defaults, json, monospace_field, multiline_field, multiline_rows,
+        profile_field_label, profile_group_id, profile_group_rank, profile_is_empty, schema,
+        uses_integrated_gpu_vulkan_defaults,
     };
 
     #[test]
@@ -2363,6 +2376,40 @@ mod tests {
         super::strip_capability_overrides(&mut profile);
         assert_eq!(profile, json!({"kind": "text", "temperature": 0.5}));
     }
+    #[test]
+    fn profile_capability_defaults_derive_from_daemon_capabilities() {
+        let response = json!({
+            "schema_version": 1,
+            "models": [
+                {
+                    "id": "gguf:org/model.gguf",
+                    "capabilities": {
+                        "input_modalities": ["text", "image"],
+                        "reasoning": true,
+                        "tools": false,
+                        "computer_use": true
+                    }
+                }
+            ]
+        });
+        let capabilities = capabilities_for_model(&response, "gguf:org/model.gguf");
+        assert_eq!(capabilities["input_modalities"], json!(["text", "image"]));
+        let inherited = inherited_defaults("text", &json!({}), &json!({}), &capabilities);
+        assert_eq!(inherited.capability_vision, Some(true));
+        assert_eq!(inherited.capability_reasoning, Some(true));
+        assert_eq!(inherited.capability_tools, Some(false));
+        assert_eq!(inherited.capability_computer_use, Some(true));
+        assert_eq!(
+            inherited.flag_default_label("capability_vision"),
+            "Default · on"
+        );
+        assert_eq!(
+            inherited.flag_default_label("capability_tools"),
+            "Default · off"
+        );
+        assert_eq!(capabilities_for_model(&response, "missing"), Value::Null);
+    }
+
     #[test]
     fn inherited_defaults_follow_global_settings_and_integrated_gpu_rules() {
         let settings = json!({

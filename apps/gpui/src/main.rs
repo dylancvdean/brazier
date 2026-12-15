@@ -1758,12 +1758,16 @@ impl Desktop {
                     self.placement = data["placement"].take();
                     let runtime_settings = data["runtime_settings"].take();
                     let hardware = data["hardware"].take();
-                    let capabilities = self
-                        .models
-                        .iter()
-                        .find(|model| model["id"] == id.as_str())
-                        .map(|model| model["capabilities"].clone())
-                        .unwrap_or(Value::Null);
+                    let from_daemon = data["capabilities"].take();
+                    let capabilities = if from_daemon.is_object() {
+                        from_daemon
+                    } else {
+                        self.models
+                            .iter()
+                            .find(|model| model["id"] == id.as_str())
+                            .map(|model| model["capabilities"].clone())
+                            .unwrap_or(Value::Null)
+                    };
                     data["profile"] =
                         configure::merged_profile(&self.preference_scope, id, &data["profile"]);
                     let keep_editor = self.page == page && self.editor.original == data["profile"];

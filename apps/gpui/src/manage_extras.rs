@@ -115,23 +115,24 @@ impl ExtensionDownloads {
     }
 
     fn rebuild(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
         let Some(engine_id) = self.selected_engine.clone() else {
-            self.selection = None;
+            if self.selection.take().is_some() {
+                self.revision = self.revision.wrapping_add(1);
+            }
             return;
         };
-        let Some(manifest) = self
+        let catalog = self
             .engines
             .iter()
             .find(|manifest| text(&manifest["id"]) == engine_id)
-        else {
-            self.selection = None;
+            .and_then(|manifest| manifest["models"]["catalog"].as_array().cloned());
+        let Some(catalog) = catalog else {
+            self.selected_model = None;
+            if self.selection.take().is_some() {
+                self.revision = self.revision.wrapping_add(1);
+            }
             return;
         };
-        let catalog = manifest["models"]["catalog"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
         let model = self
             .selected_model
             .clone()
@@ -139,7 +140,33 @@ impl ExtensionDownloads {
             .or_else(|| catalog.first().map(|entry| text(&entry["id"])));
         self.selected_model = model.clone();
         let entry = model.and_then(|id| catalog.into_iter().find(|entry| text(&entry["id"]) == id));
-        self.selection = entry.map(|entry| default_catalog_selection(&engine_id, &entry));
+        let Some(entry) = entry else {
+            if self.selection.take().is_some() {
+                self.revision = self.revision.wrapping_add(1);
+            }
+            return;
+        };
+        let entry_id = text(&entry["id"]);
+        if let Some(selection) = self
+            .selection
+            .as_mut()
+            .filter(|selection| selection.engine_id == engine_id && selection.entry_id == entry_id)
+        {
+            if selection.entry == entry {
+                // A plain catalog refresh keeps the user's choices, plan, and feedback.
+                return;
+            }
+            selection.choices = merge_catalog_choices(&entry, &selection.choices);
+            selection.entry = entry;
+            selection.plan = None;
+            selection.message = None;
+            selection.error = None;
+            selection.busy = false;
+            self.revision = self.revision.wrapping_add(1);
+            return;
+        }
+        self.selection = Some(default_catalog_selection(&engine_id, &entry));
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn reconcile(&mut self) {
@@ -158,12 +185,18 @@ impl ExtensionDownloads {
     }
 
     fn select_engine(&mut self, id: String) {
+        if self.selected_engine.as_deref() == Some(id.as_str()) {
+            return;
+        }
         self.selected_engine = Some(id);
         self.selected_model = None;
         self.rebuild();
     }
 
     fn select_model(&mut self, id: String) {
+        if self.selected_model.as_deref() == Some(id.as_str()) {
+            return;
+        }
         self.selected_model = Some(id);
         self.rebuild();
     }
@@ -544,6 +577,14 @@ fn setting_display(value: &Value) -> String {
     }
 }
 
+fn next_dropdown_open(current: Option<usize>, index: usize) -> Option<usize> {
+    if current == Some(index) {
+        None
+    } else {
+        Some(index)
+    }
+}
+
 fn setting_hint(property: &Value) -> Option<String> {
     let mut parts = Vec::new();
     let kind = property["type"].as_str().unwrap_or_default();
@@ -623,6 +664,13 @@ fn build_setting_editors(
                     if !text.is_empty() {
                         area.update(cx, |state, cx| state.set_value(text, window, cx));
                     }
+                    cx.subscribe(&area, |v, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            v.clear_extension_settings_feedback();
+                            cx.notify();
+                        }
+                    })
+                    .detach();
                     SettingKind::Area(area)
                 }
                 _ => {
@@ -635,6 +683,13 @@ fn build_setting_editors(
                     if !text.is_empty() {
                         input.update(cx, |state, cx| state.set_value(text, window, cx));
                     }
+                    cx.subscribe(&input, |v, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            v.clear_extension_settings_feedback();
+                            cx.notify();
+                        }
+                    })
+                    .detach();
                     SettingKind::Text(input)
                 }
             }
@@ -668,7 +723,7 @@ fn collect_setting_values(settings: &ExtensionSettings, cx: &App) -> Result<Valu
     Ok(Value::Object(values))
 }
 
-fn default_catalog_selection(engine_id: &str, entry: &Value) -> CatalogSelection {
+fn default_catalog_choices(entry: &Value) -> BTreeMap<String, Vec<String>> {
     let mut choices = BTreeMap::new();
     let recommended = entry["recommended"]["choices"].as_object();
     for group in entry["groups"].as_array().into_iter().flatten() {
@@ -691,11 +746,65 @@ fn default_catalog_selection(engine_id: &str, entry: &Value) -> CatalogSelection
         }
         choices.insert(group_id, selected);
     }
+    choices
+}
+
+/// Keep choices that still exist after a catalog update, falling back to the
+/// new defaults (or the first valid options) for groups that became invalid.
+fn merge_catalog_choices(
+    entry: &Value,
+    previous: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    let defaults = default_catalog_choices(entry);
+    let mut merged = BTreeMap::new();
+    for group in entry["groups"].as_array().into_iter().flatten() {
+        let group_id = text(&group["id"]);
+        let options: Vec<String> = group["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|option| text(&option["id"]))
+            .collect();
+        let min = group["min"].as_u64().unwrap_or(0) as usize;
+        let max = group["max"]
+            .as_u64()
+            .map(|value| value as usize)
+            .unwrap_or(usize::MAX);
+        let default = || defaults.get(&group_id).cloned().unwrap_or_default();
+        let selected = if let Some(previous) = previous.get(&group_id) {
+            let mut kept = Vec::new();
+            for id in previous {
+                if kept.len() >= max {
+                    break;
+                }
+                if options.contains(id) && !kept.contains(id) {
+                    kept.push(id.clone());
+                }
+            }
+            if kept.len() < min {
+                let fallback = default();
+                if fallback.len() >= min && fallback.len() <= max {
+                    fallback
+                } else {
+                    options.iter().take(min.min(max)).cloned().collect()
+                }
+            } else {
+                kept
+            }
+        } else {
+            default()
+        };
+        merged.insert(group_id, selected);
+    }
+    merged
+}
+
+fn default_catalog_selection(engine_id: &str, entry: &Value) -> CatalogSelection {
     CatalogSelection {
         engine_id: engine_id.to_owned(),
         entry_id: text(&entry["id"]),
         entry: entry.clone(),
-        choices,
+        choices: default_catalog_choices(entry),
         plan: None,
         message: None,
         error: None,
@@ -890,6 +999,8 @@ pub struct ManageState {
     pub extension_install: ExtensionInstallForm,
     pub extension_settings_request: u64,
     pub extension_settings: Option<ExtensionSettings>,
+    pub extension_settings_open: Option<usize>,
+    pub extension_settings_focus: FocusHandle,
     pub extension_downloads: ExtensionDownloads,
     pub runtime_updates: Option<String>,
     pub loading: bool,
@@ -956,6 +1067,8 @@ impl ManageState {
             extension_install,
             extension_settings_request: 0,
             extension_settings: None,
+            extension_settings_open: None,
+            extension_settings_focus: cx.focus_handle(),
             extension_downloads: Default::default(),
             runtime_updates: None,
             loading: false,
@@ -990,6 +1103,7 @@ impl ManageState {
         self.extension_install.clear_inputs(window, cx);
         self.extension_settings_request = self.extension_settings_request.wrapping_add(1);
         self.extension_settings = None;
+        self.extension_settings_open = None;
         self.extension_downloads = Default::default();
     }
 
@@ -1339,6 +1453,7 @@ impl Desktop {
         if changed {
             self.manage.extension_active = selected.clone();
             self.manage.extension_settings = None;
+            self.manage.extension_settings_open = None;
             self.manage.extension_install.clear_inputs(window, cx);
         }
         let Some(id) = selected else {
@@ -1358,6 +1473,7 @@ impl Desktop {
             .is_some_and(|settings| settings.engine_id == id)
         {
             self.manage.extension_settings = None;
+            self.manage.extension_settings_open = None;
         }
     }
 
@@ -1384,6 +1500,7 @@ impl Desktop {
                                 .extension_recipes
                                 .retain(|recipe| text(&recipe["id"]) != id);
                             v.manage.extension_recipes.push(manifest);
+                            v.manage.extension_install.reset_review();
                             v.manage.extension_selected = Some(id);
                             v.reconcile_extension_selection(window, cx);
                         }
@@ -1423,6 +1540,7 @@ impl Desktop {
         self.manage.extension_settings_request =
             self.manage.extension_settings_request.wrapping_add(1);
         let request = self.manage.extension_settings_request;
+        self.manage.extension_settings_open = None;
         let preserved_message = self
             .manage
             .extension_settings
@@ -1527,10 +1645,6 @@ impl Desktop {
             return;
         }
         let managed = manifest_install_method(&manifest) == "recipe";
-        if managed {
-            self.submit_managed_install(manifest, cx);
-            return;
-        }
         if let Some(plan) = self.manage.extension_install.plan.clone() {
             let body = match install_confirmation_body(&plan) {
                 Ok(body) => body,
@@ -1544,68 +1658,76 @@ impl Desktop {
             self.confirm_extension_install(body, cx);
             return;
         }
-        let executable = self
-            .manage
-            .extension_install
-            .executable
-            .read(cx)
-            .value()
-            .to_string();
-        let native = self
-            .manage
-            .extension_install
-            .native_executable
-            .read(cx)
-            .value()
-            .to_string();
-        let directory = self
-            .manage
-            .extension_install
-            .engine_dir
-            .read(cx)
-            .value()
-            .to_string();
-        let model = self
-            .manage
-            .extension_install
-            .model
-            .read(cx)
-            .value()
-            .to_string();
-        let model_path = self
-            .manage
-            .extension_install
-            .model_path
-            .read(cx)
-            .value()
-            .to_string();
-        if !local_install_ready(
-            &manifest,
-            &executable,
-            &native,
-            &directory,
-            &model,
-            &model_path,
-        ) {
-            self.manage.extension_install.error =
-                Some("Complete the required installation paths.".into());
-            cx.notify();
-            return;
-        }
-        let body = local_install_plan_body(
-            &manifest,
-            &executable,
-            &native,
-            &directory,
-            &model,
-            &model_path,
-        );
+        let body = if managed {
+            managed_install_plan_body(&manifest)
+        } else {
+            let executable = self
+                .manage
+                .extension_install
+                .executable
+                .read(cx)
+                .value()
+                .to_string();
+            let native = self
+                .manage
+                .extension_install
+                .native_executable
+                .read(cx)
+                .value()
+                .to_string();
+            let directory = self
+                .manage
+                .extension_install
+                .engine_dir
+                .read(cx)
+                .value()
+                .to_string();
+            let model = self
+                .manage
+                .extension_install
+                .model
+                .read(cx)
+                .value()
+                .to_string();
+            let model_path = self
+                .manage
+                .extension_install
+                .model_path
+                .read(cx)
+                .value()
+                .to_string();
+            if !local_install_ready(
+                &manifest,
+                &executable,
+                &native,
+                &directory,
+                &model,
+                &model_path,
+            ) {
+                self.manage.extension_install.error =
+                    Some("Complete the required installation paths.".into());
+                cx.notify();
+                return;
+            }
+            local_install_plan_body(
+                &manifest,
+                &executable,
+                &native,
+                &directory,
+                &model,
+                &model_path,
+            )
+        };
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
         let host = client.generation;
         self.manage.extension_install.busy = true;
-        self.manage.extension_install.status = None;
+        self.manage.extension_install.status = Some(if managed {
+            "Reviewing the setup plan…".into()
+        } else {
+            "Reviewing the installation plan…".into()
+        });
         self.manage.extension_install.error = None;
         self.manage.extension_install.plan = None;
         let handle = self.runtime.spawn(async move {
@@ -1626,65 +1748,11 @@ impl Desktop {
                     return;
                 }
                 v.manage.extension_install.busy = false;
+                v.manage.extension_install.status = None;
                 match res {
                     Ok(plan) => {
                         v.manage.extension_install.plan = Some(plan);
                         v.manage.extension_install.error = None;
-                    }
-                    Err(error) => {
-                        v.manage.extension_install.plan = None;
-                        v.manage.extension_install.error = Some(format!("{error:#}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn submit_managed_install(&mut self, manifest: Value, cx: &mut Context<Self>) {
-        let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
-            return;
-        };
-        let host = client.generation;
-        let body = managed_install_plan_body(&manifest);
-        self.manage.extension_install.busy = true;
-        self.manage.extension_install.plan = None;
-        self.manage.extension_install.error = None;
-        self.manage.extension_install.status =
-            Some("Downloading and setting up the engine. This can take several minutes.".into());
-        let handle = self.runtime.spawn(async move {
-            let plan = checked(
-                client
-                    .request(Method::POST, "/api/v1/engines/install-plan")
-                    .json(&body),
-            )
-            .await?
-            .json::<Value>()
-            .await?;
-            let confirmation = install_confirmation_body(&plan).map_err(anyhow::Error::msg)?;
-            checked(
-                client
-                    .request(Method::POST, "/api/v1/engines/install")
-                    .json(&confirmation),
-            )
-            .await?;
-            anyhow::Ok(plan["warning"].as_str().map(str::to_owned))
-        });
-        cx.spawn(async move |this, cx| {
-            let res = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update(cx, |v, cx| {
-                if v.connection_generation != host {
-                    return;
-                }
-                v.manage.extension_install.busy = false;
-                v.manage.extension_install.status = None;
-                match res {
-                    Ok(_) => {
-                        v.manage.extension_install.plan = None;
-                        v.manage.extension_install.error = None;
-                        v.notice = "Engine installed.".into();
-                        v.load_extension_recipes(cx);
                     }
                     Err(error) => {
                         v.manage.extension_install.plan = None;
@@ -1702,9 +1770,14 @@ impl Desktop {
             return;
         };
         let host = client.generation;
+        let managed = manifest_install_method(&body["request"]["manifest"]) == "recipe";
         self.manage.extension_install.busy = true;
         self.manage.extension_install.error = None;
-        self.manage.extension_install.status = Some("Installing the engine…".into());
+        self.manage.extension_install.status = Some(if managed {
+            "Downloading and setting up the engine. This can take several minutes.".into()
+        } else {
+            "Installing the engine…".into()
+        });
         let handle = self.runtime.spawn(async move {
             checked(
                 client
@@ -1750,6 +1823,7 @@ impl Desktop {
         let values = match collect_setting_values(settings, cx) {
             Ok(values) => values,
             Err(error) => {
+                self.manage.extension_settings_open = None;
                 if let Some(settings) = self.manage.extension_settings.as_mut() {
                     settings.error = Some(error);
                     settings.message = None;
@@ -1763,6 +1837,7 @@ impl Desktop {
         };
         let host = client.generation;
         let request = settings.request;
+        self.manage.extension_settings_open = None;
         if let Some(settings) = self.manage.extension_settings.as_mut() {
             settings.busy = true;
             settings.error = None;
@@ -1815,6 +1890,7 @@ impl Desktop {
         settings.busy = true;
         settings.error = None;
         settings.message = None;
+        self.manage.extension_settings_open = None;
         let host = client.generation;
         let path = format!("/api/v1/engines/{id}/rollback");
         let engine_id = id.clone();
@@ -1867,6 +1943,7 @@ impl Desktop {
         settings.busy = true;
         settings.error = None;
         settings.message = None;
+        self.manage.extension_settings_open = None;
         let host = client.generation;
         let path = format!("/api/v1/engines/{id}");
         let engine_id = id.clone();
@@ -1884,6 +1961,7 @@ impl Desktop {
                     Ok(()) => {
                         v.notice = "Engine removed.".into();
                         v.manage.extension_settings = None;
+                        v.manage.extension_settings_open = None;
                         v.manage.extension_selected = None;
                         v.manage.extension_active = None;
                         v.load_extension_recipes(cx);
@@ -1903,6 +1981,38 @@ impl Desktop {
         .detach();
     }
 
+    fn clear_extension_settings_feedback(&mut self) {
+        if let Some(settings) = self.manage.extension_settings.as_mut() {
+            settings.message = None;
+            settings.error = None;
+        }
+        self.manage.extension_settings_open = None;
+    }
+
+    fn toggle_setting_dropdown(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(settings) = self.manage.extension_settings.as_ref() else {
+            return;
+        };
+        if settings.busy || settings.loading || !settings.loaded {
+            return;
+        }
+        self.manage.extension_settings_open =
+            next_dropdown_open(self.manage.extension_settings_open, index);
+        if self.manage.extension_settings_open.is_some() {
+            self.manage.extension_settings_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_setting_dropdown(&mut self) -> bool {
+        self.manage.extension_settings_open.take().is_some()
+    }
+
     fn set_setting_bool(&mut self, index: usize, value: bool) {
         if let Some(settings) = self.manage.extension_settings.as_mut() {
             if let Some(editor) = settings.editors.get_mut(index)
@@ -1913,6 +2023,7 @@ impl Desktop {
             settings.message = None;
             settings.error = None;
         }
+        self.manage.extension_settings_open = None;
     }
 
     fn set_setting_enum(&mut self, index: usize, value: Value) {
@@ -1925,6 +2036,7 @@ impl Desktop {
             settings.message = None;
             settings.error = None;
         }
+        self.manage.extension_settings_open = None;
     }
 
     pub fn select_download_engine(&mut self, id: String, cx: &mut Context<Self>) {
@@ -2664,7 +2776,7 @@ impl Desktop {
                     cx,
                 ));
         }
-        if !managed && let Some(plan) = &form.plan {
+        if let Some(plan) = &form.plan {
             view = view.child(install_plan_view(plan, cx));
         }
         if let Some(status) = &form.status {
@@ -2686,14 +2798,22 @@ impl Desktop {
                 &model,
                 &model_path,
             );
-        let label = if managed {
-            if busy {
+        let label = if busy {
+            if form.plan.is_none() {
+                "Reviewing…"
+            } else if managed {
                 "Downloading and setting up…"
             } else {
-                "Download and set up"
+                "Installing…"
             }
         } else if form.plan.is_some() {
-            "Confirm installation"
+            if managed {
+                "Confirm download and setup"
+            } else {
+                "Confirm installation"
+            }
+        } else if managed {
+            "Review download and setup"
         } else {
             "Review installation"
         };
@@ -2849,26 +2969,112 @@ impl Desktop {
         let mut block = column().gap_1();
         match &editor.kind {
             SettingKind::Enum { options, value } => {
-                block = block.child(crate::ember::field_label(editor.title.clone(), cx));
-                let mut choices = crate::ember::group(cx).flex_wrap();
-                for (j, option) in options.iter().enumerate() {
-                    let selected = option == value;
-                    let next = option.clone();
-                    choices = choices.child(
-                        crate::ember::choice_button(
-                            format!("ext-setting-{index}-{j}"),
-                            setting_display(option),
-                            selected,
+                let field_label = crate::ember::field_label(editor.title.clone(), cx);
+                let current_label = options
+                    .iter()
+                    .find(|option| *option == value)
+                    .map(setting_display)
+                    .unwrap_or_else(|| setting_display(value));
+                let open = self.manage.extension_settings_open == Some(index);
+                let focus = self.manage.extension_settings_focus.clone();
+                let trigger_label = format!("{}: {}", editor.title, current_label);
+                let mut dropdown = column()
+                    .gap_1()
+                    .id(("ext-setting-dropdown", index))
+                    .on_mouse_down_out(cx.listener(|v, _, _, cx| {
+                        if v.close_setting_dropdown() {
+                            cx.notify();
+                        }
+                    }))
+                    .when(open, |dropdown| {
+                        dropdown.track_focus(&focus).on_key_down(cx.listener(
+                            |v, event: &KeyDownEvent, window, cx| {
+                                if event.keystroke.key.eq_ignore_ascii_case("escape")
+                                    && v.close_setting_dropdown()
+                                {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    })
+                    .child(
+                        crate::ember::select(
+                            format!("ext-setting-{index}"),
+                            current_label.clone(),
+                            None,
                             cx,
                         )
+                        .w_full()
+                        .aria_expanded(open)
+                        .accessibility_label(trigger_label)
                         .disabled(busy)
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.set_setting_enum(index, next.clone());
-                            cx.notify();
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.toggle_setting_dropdown(index, window, cx);
                         })),
                     );
+                if open {
+                    let mut menu = column()
+                        .id(("ext-setting-menu", index))
+                        .gap(px(2.))
+                        .p(px(4.))
+                        .rounded(px(radius::CONTROL))
+                        .bg(cx.theme().popover)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .shadow_lg()
+                        .occlude()
+                        .max_h(px(240.))
+                        .overflow_y_scroll();
+                    for (j, option) in options.iter().enumerate() {
+                        let selected = option == value;
+                        let label = setting_display(option);
+                        let next = option.clone();
+                        menu = menu.child(
+                            crate::ember::button(format!("ext-setting-{index}-{j}"))
+                                .ghost()
+                                .cursor_pointer()
+                                .w_full()
+                                .min_w_0()
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded(px(radius::CONTROL))
+                                .toggled(selected)
+                                .accessibility_label(label.clone())
+                                .when(selected, |button| {
+                                    button.bg(cx.theme().accent).text_color(cx.theme().primary)
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(type_scale::BODY))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .child(label),
+                                )
+                                .when(selected, |button| {
+                                    button.child(
+                                        Icon::new(Glyph::Check)
+                                            .small()
+                                            .text_color(cx.theme().primary),
+                                    )
+                                })
+                                .disabled(busy)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.set_setting_enum(index, next.clone());
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    dropdown = dropdown.child(menu);
                 }
-                block = block.child(choices);
+                block = block.child(field_label).child(dropdown);
             }
             SettingKind::Bool(current) => {
                 let checked = *current;
@@ -3147,12 +3353,13 @@ fn install_plan_view(plan: &Value, cx: &App) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{
-        BTreeMap, SettingInput, catalog_choice_body, catalog_selection_error,
+        BTreeMap, ExtensionDownloads, ExtensionSettings, SettingInput, SettingKind,
+        build_setting_editors, catalog_choice_body, catalog_selection_error,
         default_catalog_selection, format_mib, install_confirmation_body, install_plan_lines,
         local_install_plan_body, local_install_ready, managed_install_plan_body,
-        manifest_needs_native, manifest_requires_checkout, parse_engine_manifest,
-        parse_installed_response, parse_recipes_response, set_catalog_choice, setting_hint,
-        setting_value, validate_engine_manifest,
+        manifest_needs_native, manifest_requires_checkout, next_dropdown_open,
+        parse_engine_manifest, parse_installed_response, parse_recipes_response,
+        set_catalog_choice, setting_hint, setting_value, validate_engine_manifest,
     };
     use serde_json::{Value, json};
 
@@ -3455,6 +3662,339 @@ mod tests {
         );
 
         assert_eq!(format_mib(1024 * 1024), "1.0 MiB");
+    }
+
+    #[test]
+    fn dropdown_state_toggles_open_and_closed() {
+        assert_eq!(next_dropdown_open(None, 2), Some(2));
+        assert_eq!(next_dropdown_open(Some(2), 2), None);
+        assert_eq!(next_dropdown_open(Some(2), 1), Some(1));
+    }
+
+    fn catalog_fixture() -> (Value, Value, Value) {
+        let entry_a = json!({
+            "id": "model-a",
+            "label": "Model A",
+            "groups": [
+                {
+                    "id": "quant",
+                    "label": "Weights",
+                    "min": 1,
+                    "max": 1,
+                    "options": [
+                        {"id": "q4", "label": "Q4", "files": []},
+                        {"id": "q8", "label": "Q8", "files": []}
+                    ]
+                },
+                {
+                    "id": "vision",
+                    "label": "Vision",
+                    "min": 0,
+                    "max": 2,
+                    "options": [
+                        {"id": "a", "label": "A", "files": []},
+                        {"id": "b", "label": "B", "files": []}
+                    ]
+                }
+            ],
+            "recommended": {"label": "Fast", "choices": {"quant": ["q8"]}}
+        });
+        let entry_b = json!({
+            "id": "model-b",
+            "label": "Model B",
+            "groups": [
+                {
+                    "id": "quant",
+                    "label": "Weights",
+                    "min": 1,
+                    "max": 1,
+                    "options": [
+                        {"id": "q4", "label": "Q4", "files": []},
+                        {"id": "q8", "label": "Q8", "files": []}
+                    ]
+                }
+            ],
+            "recommended": {"label": "Fast", "choices": {"quant": ["q4"]}}
+        });
+        (entry_a.clone(), entry_a, entry_b)
+    }
+
+    fn downloads_fixture(entry_a: &Value, entry_b: &Value) -> ExtensionDownloads {
+        let engines = vec![json!({
+            "id": "fixture.chat",
+            "display_name": "Fixture",
+            "models": {"catalog": [entry_a, entry_b]}
+        })];
+        let mut downloads = ExtensionDownloads {
+            engines,
+            loaded: true,
+            ..Default::default()
+        };
+        downloads.reconcile();
+        downloads
+    }
+
+    #[test]
+    fn catalog_refresh_preserves_compatible_choices_and_state() {
+        let (entry_a, _, entry_b) = catalog_fixture();
+        let mut downloads = downloads_fixture(&entry_a, &entry_b);
+        assert_eq!(downloads.selected_model.as_deref(), Some("model-a"));
+        {
+            let selection = downloads.selection.as_mut().unwrap();
+            assert_eq!(selection.choices["quant"], vec!["q8"]);
+            selection.choices.insert("quant".into(), vec!["q4".into()]);
+            selection.choices.insert("vision".into(), vec!["b".into()]);
+            selection.plan = Some(json!({"plan_hash": "hash-1"}));
+            selection.message = Some("Queued download job-1".into());
+            selection.error = Some("old error".into());
+        }
+
+        let revision = downloads.revision;
+        downloads.reconcile();
+        assert_eq!(downloads.revision, revision);
+        {
+            let selection = downloads.selection.as_ref().unwrap();
+            assert_eq!(selection.choices["quant"], vec!["q4"]);
+            assert_eq!(selection.choices["vision"], vec!["b"]);
+            assert_eq!(selection.plan, Some(json!({"plan_hash": "hash-1"})));
+            assert_eq!(selection.message.as_deref(), Some("Queued download job-1"));
+            assert_eq!(selection.error.as_deref(), Some("old error"));
+        }
+
+        // A changed catalog entry keeps still-valid choices but drops stale plan/feedback.
+        let mut updated_a = entry_a.clone();
+        updated_a["groups"][0]["options"][0]["files"] = json!(["new-file"]);
+        downloads.engines = vec![json!({
+            "id": "fixture.chat",
+            "display_name": "Fixture",
+            "models": {"catalog": [updated_a, entry_b]}
+        })];
+        downloads.reconcile();
+        assert!(downloads.revision > revision);
+        {
+            let selection = downloads.selection.as_ref().unwrap();
+            assert_eq!(selection.choices["quant"], vec!["q4"]);
+            assert_eq!(selection.choices["vision"], vec!["b"]);
+            assert!(selection.plan.is_none());
+            assert!(selection.message.is_none());
+            assert!(selection.error.is_none());
+        }
+
+        // Removed choices fall back to the updated entry's defaults.
+        let mut trimmed_a = entry_a.clone();
+        trimmed_a["groups"][0]["options"] = json!([{"id": "q8", "label": "Q8", "files": []}]);
+        downloads.engines = vec![json!({
+            "id": "fixture.chat",
+            "display_name": "Fixture",
+            "models": {"catalog": [trimmed_a, entry_b]}
+        })];
+        downloads.reconcile();
+        {
+            let selection = downloads.selection.as_ref().unwrap();
+            assert_eq!(selection.choices["quant"], vec!["q8"]);
+            assert_eq!(selection.choices["vision"], vec!["b"]);
+        }
+    }
+
+    #[test]
+    fn selecting_the_same_download_target_is_a_noop_and_models_reset_choices() {
+        let (entry_a, _, entry_b) = catalog_fixture();
+        let mut downloads = downloads_fixture(&entry_a, &entry_b);
+        {
+            let selection = downloads.selection.as_mut().unwrap();
+            selection.choices.insert("quant".into(), vec!["q4".into()]);
+            selection.plan = Some(json!({"plan_hash": "hash"}));
+            selection.message = Some("Queued download".into());
+        }
+        let revision = downloads.revision;
+        downloads.select_engine("fixture.chat".into());
+        downloads.select_model("model-a".into());
+        assert_eq!(downloads.revision, revision);
+        assert_eq!(
+            downloads.selection.as_ref().unwrap().choices["quant"],
+            vec!["q4"]
+        );
+
+        downloads.select_model("model-b".into());
+        assert!(downloads.revision > revision);
+        let selection = downloads.selection.as_ref().unwrap();
+        assert_eq!(selection.entry_id, "model-b");
+        assert_eq!(selection.choices["quant"], vec!["q4"]);
+        assert!(selection.plan.is_none());
+        assert!(selection.message.is_none());
+    }
+
+    #[cfg(not(sparkle))]
+    #[gpui_kit::test]
+    async fn changing_any_setting_field_clears_stale_feedback(cx: &mut gpui_kit::TestAppContext) {
+        for (key, property) in [
+            ("name", json!({"type": "string", "title": "Name"})),
+            ("ratio", json!({"type": "number", "title": "Ratio"})),
+            ("stops", json!({"type": "array", "title": "Stops"})),
+        ] {
+            crate::interactions::in_workspace(cx, |view, _, w, cx| {
+                let view = view.clone();
+                view.update(cx, |v, cx| {
+                    let mut properties = serde_json::Map::new();
+                    properties.insert(key.into(), property);
+                    let editors = build_setting_editors(&properties, &BTreeMap::new(), w, cx);
+                    let settings = v.manage.extension_settings.insert(ExtensionSettings {
+                        engine_id: "fixture.chat".into(),
+                        editors,
+                        message: Some("Settings saved".into()),
+                        error: Some("stale error".into()),
+                        busy: false,
+                        loading: false,
+                        loaded: true,
+                        removing: false,
+                        request: 1,
+                    });
+                    match &settings.editors[0].kind {
+                        SettingKind::Text(input) => {
+                            let input = input.clone();
+                            input.update(cx, |state, cx| state.replace_all("changed", w, cx));
+                        }
+                        SettingKind::Area(area) => {
+                            let area = area.clone();
+                            area.update(cx, |state, cx| state.replace_all("alpha", w, cx));
+                        }
+                        _ => panic!("expected text or area setting"),
+                    }
+                    cx.defer_in(w, move |v, _, _| {
+                        let settings = v.manage.extension_settings.as_ref().unwrap();
+                        assert!(settings.message.is_none(), "{key} message");
+                        assert!(settings.error.is_none(), "{key} error");
+                    });
+                });
+            })
+            .await;
+        }
+
+        crate::interactions::in_workspace(cx, |view, _, w, cx| {
+            view.update(cx, |v, cx| {
+                let properties = json!({
+                    "enabled": {"type": "boolean", "title": "Enabled"},
+                    "mode": {"type": "string", "title": "Mode", "enum": ["fast", "safe"]}
+                });
+                let properties = properties.as_object().unwrap().clone();
+                let editors = build_setting_editors(&properties, &BTreeMap::new(), w, cx);
+                v.manage.extension_settings = Some(ExtensionSettings {
+                    engine_id: "fixture.chat".into(),
+                    editors,
+                    message: None,
+                    error: None,
+                    busy: false,
+                    loading: false,
+                    loaded: true,
+                    removing: false,
+                    request: 1,
+                });
+                let index = |v: &crate::Desktop, key: &str| {
+                    v.manage
+                        .extension_settings
+                        .as_ref()
+                        .unwrap()
+                        .editors
+                        .iter()
+                        .position(|editor| editor.key == key)
+                        .unwrap()
+                };
+                let arm = |v: &mut crate::Desktop| {
+                    let settings = v.manage.extension_settings.as_mut().unwrap();
+                    settings.message = Some("Settings saved".into());
+                    settings.error = Some("stale error".into());
+                };
+                let clear = |v: &crate::Desktop, field: &str| {
+                    let settings = v.manage.extension_settings.as_ref().unwrap();
+                    assert!(settings.message.is_none(), "{field} message");
+                    assert!(settings.error.is_none(), "{field} error");
+                };
+
+                let enabled = index(v, "enabled");
+                arm(v);
+                v.set_setting_bool(enabled, true);
+                clear(v, "enabled");
+
+                let mode = index(v, "mode");
+                arm(v);
+                v.manage.extension_settings_open = Some(mode);
+                v.set_setting_enum(mode, json!("safe"));
+                clear(v, "mode");
+                assert!(v.manage.extension_settings_open.is_none());
+            });
+        })
+        .await;
+    }
+
+    #[cfg(not(sparkle))]
+    #[gpui_kit::test]
+    async fn enum_setting_dropdown_opens_selects_and_dismisses(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+        use gpui_kit::{ScrollDelta, point, px};
+        crate::interactions::in_workspace(cx, |view, _, w, cx| {
+            view.update(cx, |v, cx| {
+                v.page = crate::workspace::Page::Runtimes;
+                v.manage.extension_installed = vec![json!({
+                    "id": "fixture.chat",
+                    "display_name": "Fixture",
+                    "version": "1.0",
+                    "models": {"catalog": []}
+                })];
+                v.manage.extension_selected = Some("fixture.chat".into());
+                v.manage.extension_active = Some("fixture.chat".into());
+                let mut properties = serde_json::Map::new();
+                properties.insert(
+                    "mode".into(),
+                    json!({"type": "string", "title": "Mode", "enum": ["fast", "safe"]}),
+                );
+                let editors = build_setting_editors(&properties, &BTreeMap::new(), w, cx);
+                v.manage.extension_settings = Some(ExtensionSettings {
+                    engine_id: "fixture.chat".into(),
+                    editors,
+                    message: None,
+                    error: None,
+                    busy: false,
+                    loading: false,
+                    loaded: true,
+                    removing: false,
+                    request: 1,
+                });
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.scroll(
+                "check-rt-updates",
+                ScrollDelta::Pixels(point(px(0.), px(-6000.))),
+                cx,
+            );
+            w.render_frame(cx);
+            assert!(w.find("ext-setting-0").visible());
+            assert!(w.try_find("ext-setting-0-0").is_none());
+
+            w.click("ext-setting-0", cx);
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).manage.extension_settings_open, Some(0));
+            assert!(w.find("ext-setting-0-0").visible());
+            assert!(w.find("ext-setting-0-1").visible());
+
+            w.click("ext-setting-0-1", cx);
+            w.render_frame(cx);
+            let state = view.read(cx);
+            assert!(state.manage.extension_settings_open.is_none());
+            assert!(matches!(
+                &state.manage.extension_settings.as_ref().unwrap().editors[0].kind,
+                SettingKind::Enum { value, .. } if value == &json!("safe")
+            ));
+            assert!(w.try_find("ext-setting-0-1").is_none());
+
+            w.click("ext-setting-0", cx);
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).manage.extension_settings_open, Some(0));
+            w.press("escape", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).manage.extension_settings_open.is_none());
+        })
+        .await;
     }
 
     #[test]
