@@ -3436,7 +3436,7 @@ impl Desktop {
                     self.status = result
                         .as_ref()
                         .err()
-                        .map(|e| format!("{e:#}"))
+                        .map(|e| format!("Chat stream failed: {e:#}"))
                         .unwrap_or_default();
                 }
                 if chat_id != self.chat {

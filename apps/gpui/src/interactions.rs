@@ -1426,10 +1426,32 @@ async fn chat_engine_error_is_bounded_and_copyable(cx: &mut TestAppContext) {
         w.click("copy-chat-status", cx);
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
-            Some(log)
+            Some(format!("Chat stream failed: {log}"))
         );
         w.click("dismiss-status", cx);
         assert!(w.try_find("chat-status-details").is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn single_line_engine_stream_failure_is_copyable(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        let error = "upstream stream ended unexpectedly before finishing (the model may have crashed or been unloaded)";
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.receive(
+                Event::StreamFinished(String::new(), Err(anyhow::anyhow!(error))),
+                w,
+                cx,
+            );
+        });
+        w.render_frame(cx);
+        w.click("copy-chat-status", cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(format!("Chat stream failed: {error}")),
+        );
     })
     .await;
 }
