@@ -29,6 +29,7 @@ pub mod model_library;
 pub mod model_settings;
 pub mod models_store;
 pub mod pirateface;
+pub mod placement;
 pub mod recommendations;
 pub mod remote;
 pub mod rocm;

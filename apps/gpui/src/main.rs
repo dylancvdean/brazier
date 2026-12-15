@@ -142,6 +142,7 @@ struct Desktop {
     chat_media: domains::chat::media::ChatMedia,
     recall_chars: Entity<InputState>,
     residency: Value,
+    placement: Value,
     dream_status: Value,
     residency_request: u64,
     adapters_request: u64,
@@ -374,6 +375,7 @@ impl Desktop {
             recall_chars: cx
                 .new(|cx| InputState::new(window, cx).placeholder("Recall character budget")),
             residency: Value::Null,
+            placement: Value::Null,
             dream_status: Value::Null,
             residency_request: 0,
             adapters_request: 0,
@@ -989,6 +991,7 @@ impl Desktop {
                 self.connection_generation = generation;
                 self.queue_client = None;
                 self.residency = Value::Null;
+                self.placement = Value::Null;
                 self.dream_status = Value::Null;
                 self.manage.adapters.clear();
                 self.computer.reset_permissions();
@@ -1100,7 +1103,8 @@ impl Desktop {
                     }
                 }
                 if let Page::Profile(id) = &page {
-                    self.editor = configure::Editor::open(id, &data, window, cx);
+                    self.placement = data["placement"].take();
+                    self.editor = configure::Editor::open(id, &data["profile"], window, cx);
                 }
                 if self.page != page {
                     self.manage.projector_search = None;

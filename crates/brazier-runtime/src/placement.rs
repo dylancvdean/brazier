@@ -1,0 +1,639 @@
+//! Estimate where GGUF weights will live across GPU memory, RAM, and SSD.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::Serialize;
+
+use crate::{
+    gguf_meta::{self, TensorLayout},
+    hardware::HardwareInfo,
+    model_settings::TextProfile,
+    runtime_settings::{RuntimeSettings, RuntimeTarget},
+};
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LayerBytes {
+    pub non_expert_bytes: u64,
+    pub expert_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlacementSummary {
+    pub model_name: String,
+    pub readable: bool,
+    pub file_bytes: Option<u64>,
+    pub total_bytes: u64,
+    pub other_bytes: u64,
+    pub block_count: Option<u32>,
+    pub layers: Vec<LayerBytes>,
+    pub moe: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PlacementPlan {
+    pub engine: &'static str,
+    pub moe: bool,
+    pub total_bytes: Option<u64>,
+    pub gpu_bytes: Option<u64>,
+    pub ram_bytes: Option<u64>,
+    pub ssd_bytes: Option<u64>,
+    pub gpu_budget_bytes: Option<u64>,
+    pub ram_budget_bytes: Option<u64>,
+    pub gpu_layers: i32,
+    pub n_cpu_moe: Option<u32>,
+    pub speed: Option<String>,
+    pub warning: Option<String>,
+}
+
+/// Assign tensor byte spans to model blocks and expert/non-expert weights.
+pub fn summarize_layout(layout: &TensorLayout, model_name: impl Into<String>) -> PlacementSummary {
+    let mut summary = PlacementSummary {
+        model_name: model_name.into(),
+        readable: true,
+        block_count: layout
+            .block_count
+            .filter(|count| *count > 0 && *count <= 100_000),
+        ..PlacementSummary::default()
+    };
+    let mut blocks = BTreeMap::<u32, LayerBytes>::new();
+    for tensor in &layout.tensors {
+        summary.total_bytes = summary.total_bytes.saturating_add(tensor.bytes);
+        let name = &tensor.name;
+        let Some((index, suffix)) = parse_block_tensor(name) else {
+            summary.other_bytes = summary.other_bytes.saturating_add(tensor.bytes);
+            continue;
+        };
+        let layer = blocks.entry(index).or_default();
+        if suffix.contains("_exps") && !suffix.contains("_shexp") {
+            layer.expert_bytes = layer.expert_bytes.saturating_add(tensor.bytes);
+            summary.moe = true;
+        } else {
+            layer.non_expert_bytes = layer.non_expert_bytes.saturating_add(tensor.bytes);
+        }
+    }
+    if summary.block_count.is_none() {
+        summary.block_count = blocks.last_key_value().map(|(index, _)| index + 1);
+    }
+    if let Some(count) = summary.block_count {
+        summary.layers.resize(count as usize, LayerBytes::default());
+    }
+    for (index, layer) in blocks {
+        if let Some(destination) = summary.layers.get_mut(index as usize) {
+            destination.non_expert_bytes = layer.non_expert_bytes;
+            destination.expert_bytes = layer.expert_bytes;
+        }
+    }
+    summary
+}
+
+fn parse_block_tensor(name: &str) -> Option<(u32, &str)> {
+    let suffix = name.strip_prefix("blk.")?;
+    let (index, suffix) = suffix.split_once('.')?;
+    let index = index.parse().ok()?;
+    (index <= 100_000).then_some((index, suffix))
+}
+
+/// Load and cache a GGUF layout by path, length, and modification time.
+pub fn cached_layout(path: &Path) -> Option<TensorLayout> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+    let key = (path.to_path_buf(), metadata.len(), modified);
+    type CacheKey = (PathBuf, u64, SystemTime);
+    type Cache = Mutex<HashMap<CacheKey, TensorLayout>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(layout) = cache.get(&key) {
+        return Some(layout.clone());
+    }
+    let layout = gguf_meta::read_tensor_layout(path).ok()?;
+    cache.retain(|(cached_path, _, _), _| cached_path != path);
+    cache.insert(key, layout.clone());
+    Some(layout)
+}
+
+/// Make a summary which preserves the legacy file-size placement when layout
+/// parsing fails.
+pub fn summarize_path(path: &Path) -> PlacementSummary {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("This model")
+        .to_owned();
+    let file_bytes = std::fs::metadata(path).ok().map(|metadata| metadata.len());
+    match cached_layout(path) {
+        Some(layout) => {
+            let mut summary = summarize_layout(&layout, name);
+            summary.file_bytes = file_bytes;
+            summary
+        }
+        None => PlacementSummary {
+            model_name: name,
+            readable: false,
+            file_bytes,
+            block_count: crate::llama::gguf_block_count(path),
+            ..PlacementSummary::default()
+        },
+    }
+}
+
+/// Resolve the automatic and pinned placement policy without side effects.
+pub fn plan_placement(
+    summary: &PlacementSummary,
+    hardware: &HardwareInfo,
+    settings: &RuntimeSettings,
+    profile: Option<&TextProfile>,
+    target: RuntimeTarget,
+) -> anyhow::Result<PlacementPlan> {
+    let gpu_budget = if target == RuntimeTarget::Cpu {
+        Some(0)
+    } else {
+        profile
+            .and_then(|profile| profile.gpu_memory_gib)
+            .map(gib_to_bytes)
+            .or_else(|| {
+                hardware
+                    .gpu_offload_memory_bytes
+                    .map(|bytes| bytes.saturating_mul(3) / 4)
+            })
+            .or(Some(0))
+    };
+    let ram_budget = profile
+        .and_then(|profile| profile.ram_memory_gib)
+        .map(gib_to_bytes)
+        .or_else(|| {
+            hardware
+                .memory_bytes
+                .map(|bytes| bytes.saturating_mul(85) / 100)
+        });
+
+    if !summary.readable {
+        let gpu_layers = if target == RuntimeTarget::Cpu {
+            0
+        } else if let Some(value) = profile.and_then(|profile| profile.gpu_layers) {
+            value
+        } else if settings.target != RuntimeTarget::Auto || settings.gpu_layers != -1 {
+            settings.gpu_layers
+        } else {
+            crate::llama::automatic_gpu_layers(
+                target,
+                summary.file_bytes,
+                summary.block_count,
+                hardware,
+            )
+        };
+        return Ok(PlacementPlan {
+            engine: "llama.cpp",
+            moe: false,
+            total_bytes: None,
+            gpu_bytes: None,
+            ram_bytes: None,
+            ssd_bytes: None,
+            gpu_budget_bytes: gpu_budget,
+            ram_budget_bytes: ram_budget,
+            gpu_layers,
+            n_cpu_moe: profile.and_then(|profile| profile.n_cpu_moe),
+            speed: None,
+            warning: None,
+        });
+    }
+
+    let total = summary.total_bytes;
+    let gpu_capacity = gpu_budget.unwrap_or_default();
+    let ram_capacity = ram_budget.unwrap_or_default();
+    let layer_count = summary.block_count.unwrap_or(0);
+    let selected_layers = profile
+        .and_then(|profile| profile.gpu_layers)
+        .unwrap_or(settings.gpu_layers);
+    let unified = hardware.os == "macos" && target != RuntimeTarget::Cpu && selected_layers != 0;
+    let user_pinned = settings.target != RuntimeTarget::Auto
+        || settings.gpu_layers != -1
+        || profile
+            .is_some_and(|profile| profile.gpu_layers.is_some() || profile.n_cpu_moe.is_some());
+
+    let (gpu_layers, n_cpu_moe, gpu_bytes, ram_bytes, ssd_bytes, effective_gpu_budget) = if unified
+    {
+        let pool = profile
+            .and_then(|profile| profile.gpu_memory_gib)
+            .map(gib_to_bytes)
+            .or_else(|| {
+                hardware
+                    .memory_bytes
+                    .map(|bytes| bytes.saturating_mul(3) / 4)
+            })
+            .unwrap_or_default();
+        let ssd = total.saturating_sub(pool);
+        let (layers, cpu_moe) = if user_pinned {
+            (
+                selected_layers,
+                profile.and_then(|profile| profile.n_cpu_moe),
+            )
+        } else {
+            (-1, None)
+        };
+        (layers, cpu_moe, total - ssd, 0, ssd, pool)
+    } else {
+        let (layers, cpu_moe) = if user_pinned {
+            (
+                if target == RuntimeTarget::Cpu {
+                    0
+                } else {
+                    selected_layers
+                },
+                profile.and_then(|profile| profile.n_cpu_moe),
+            )
+        } else if total <= gpu_capacity {
+            (-1, None)
+        } else if summary.moe {
+            let non_expert = summary.other_bytes.saturating_add(
+                summary
+                    .layers
+                    .iter()
+                    .map(|layer| layer.non_expert_bytes)
+                    .sum::<u64>(),
+            );
+            if non_expert <= gpu_capacity {
+                let mut experts_on_cpu = 0u64;
+                let mut count = 0u32;
+                while count < layer_count && total.saturating_sub(experts_on_cpu) > gpu_capacity {
+                    experts_on_cpu = experts_on_cpu.saturating_add(
+                        summary
+                            .layers
+                            .get(count as usize)
+                            .map_or(0, |layer| layer.expert_bytes),
+                    );
+                    count += 1;
+                }
+                (-1, Some(count))
+            } else {
+                let layers = if non_expert == 0 || layer_count == 0 {
+                    0
+                } else {
+                    (u64::from(layer_count)
+                        .saturating_mul(gpu_capacity)
+                        .checked_div(non_expert)
+                        .unwrap_or_default())
+                    .min(u64::from(layer_count)) as i32
+                };
+                (layers, Some(layer_count))
+            }
+        } else if gpu_capacity == 0 || total == 0 || layer_count == 0 {
+            (0, None)
+        } else {
+            let layers = (u64::from(layer_count)
+                .saturating_mul(gpu_capacity)
+                .checked_div(total)
+                .unwrap_or_default())
+            .clamp(1, u64::from(layer_count));
+            (layers as i32, None)
+        };
+        let gpu = calculate_gpu_bytes(summary, layers, cpu_moe);
+        let cpu = total.saturating_sub(gpu);
+        let ram = cpu.min(ram_capacity);
+        let ssd = cpu.saturating_sub(ram);
+        (layers, cpu_moe, gpu, ram, ssd, gpu_capacity)
+    };
+
+    let mut warning = None;
+    if ssd_bytes > 0 {
+        if profile.and_then(|profile| profile.ssd_streaming) == Some(false) {
+            anyhow::bail!(
+                "{} needs {} GiB more than the GPU and RAM budgets allow. Turn on SSD streaming or choose a smaller quant.",
+                summary.model_name,
+                format_gib(ssd_bytes)
+            );
+        }
+        let text = if summary.moe {
+            format!(
+                "About {} GiB of expert weights will be read from the SSD as needed. Speed depends on the disk.",
+                format_gib(ssd_bytes)
+            )
+        } else {
+            format!(
+                "About {} GiB will be read from the SSD for every token. Expect well under 1 token/s.",
+                format_gib(ssd_bytes)
+            )
+        };
+        let suffix = profile
+            .is_some_and(|profile| profile.mlock == Some(true) || profile.no_mmap == Some(true));
+        warning = Some(if suffix {
+            format!("{text} mlock/no-mmap are off because the model doesn't fit in RAM.")
+        } else {
+            text
+        });
+    }
+    let cpu_bytes = total.saturating_sub(gpu_bytes);
+    let speed = if cpu_bytes == 0 {
+        "gpu"
+    } else if ssd_bytes == 0 {
+        "partial_offload"
+    } else {
+        "ssd_streaming"
+    };
+    Ok(PlacementPlan {
+        engine: "llama.cpp",
+        moe: summary.moe,
+        total_bytes: Some(total),
+        gpu_bytes: Some(gpu_bytes),
+        ram_bytes: Some(ram_bytes),
+        ssd_bytes: Some(ssd_bytes),
+        gpu_budget_bytes: Some(effective_gpu_budget),
+        ram_budget_bytes: ram_budget,
+        gpu_layers,
+        n_cpu_moe,
+        speed: Some(speed.to_owned()),
+        warning,
+    })
+}
+
+fn calculate_gpu_bytes(summary: &PlacementSummary, gpu_layers: i32, n_cpu_moe: Option<u32>) -> u64 {
+    let count = summary.block_count.unwrap_or(summary.layers.len() as u32);
+    let all_layers = gpu_layers == -1 || gpu_layers > count as i32;
+    let selected = if gpu_layers == -1 {
+        count
+    } else {
+        gpu_layers.clamp(0, count as i32) as u32
+    };
+    let first_gpu_layer = count.saturating_sub(selected);
+    let cpu_experts = n_cpu_moe.unwrap_or_default();
+    let mut gpu = if all_layers { summary.other_bytes } else { 0 };
+    for index in first_gpu_layer..count {
+        if let Some(layer) = summary.layers.get(index as usize) {
+            gpu = gpu.saturating_add(layer.non_expert_bytes);
+            if index >= cpu_experts {
+                gpu = gpu.saturating_add(layer.expert_bytes);
+            }
+        }
+    }
+    gpu.min(summary.total_bytes)
+}
+
+fn gib_to_bytes(gib: f32) -> u64 {
+    (f64::from(gib) * GIB).round() as u64
+}
+
+fn format_gib(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / GIB)
+}
+
+pub fn mlx_memory_warning(model_bytes: u64, memory_budget_bytes: u64) -> Option<String> {
+    (model_bytes > memory_budget_bytes).then(|| {
+        format!(
+            "This MLX model needs {:.1} GB but about {:.1} GB of unified memory is available to the GPU. MLX can't offload; the GGUF build of this model on llama.cpp can stream from the SSD.",
+            model_bytes as f64 / GIB,
+            memory_budget_bytes as f64 / GIB
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB_BYTES: u64 = 1024 * 1024 * 1024;
+
+    fn hardware(os: &'static str, gpu: Option<u64>, ram: Option<u64>) -> HardwareInfo {
+        let gpu_offload_memory_bytes =
+            gpu.map(|bytes| bytes.saturating_mul(4).saturating_add(2) / 3);
+        HardwareInfo {
+            os,
+            architecture: "x86_64",
+            logical_cpus: 8,
+            memory_bytes: ram,
+            vram_bytes: gpu,
+            total_vram_bytes: gpu,
+            gpu_offload_memory_bytes,
+            usable_model_memory_bytes: gpu,
+            gpu: None,
+            gpu_arch: None,
+            amd_apu: false,
+            intel_igpu: false,
+            targets: Vec::new(),
+            recommended_target: RuntimeTarget::Cuda,
+        }
+    }
+
+    fn summary(model_name: &str, layers: &[(u64, u64)], other_bytes: u64) -> PlacementSummary {
+        let layers: Vec<_> = layers
+            .iter()
+            .map(|(non_expert_bytes, expert_bytes)| LayerBytes {
+                non_expert_bytes: *non_expert_bytes,
+                expert_bytes: *expert_bytes,
+            })
+            .collect();
+        let total_bytes = other_bytes
+            + layers
+                .iter()
+                .map(|layer| layer.non_expert_bytes + layer.expert_bytes)
+                .sum::<u64>();
+        PlacementSummary {
+            model_name: model_name.into(),
+            readable: true,
+            file_bytes: Some(total_bytes),
+            total_bytes,
+            other_bytes,
+            block_count: Some(layers.len() as u32),
+            moe: layers.iter().any(|layer| layer.expert_bytes > 0),
+            layers,
+        }
+    }
+
+    fn plan(
+        summary: &PlacementSummary,
+        hardware: &HardwareInfo,
+        profile: Option<&TextProfile>,
+        target: RuntimeTarget,
+    ) -> anyhow::Result<PlacementPlan> {
+        plan_placement(
+            summary,
+            hardware,
+            &RuntimeSettings::default(),
+            profile,
+            target,
+        )
+    }
+
+    #[test]
+    fn dense_model_that_fits_uses_all_gpu_layers() {
+        let summary = summary("dense.gguf", &[(10, 0), (10, 0)], 10);
+        let plan = plan(
+            &summary,
+            &hardware("linux", Some(40), Some(100)),
+            None,
+            RuntimeTarget::Cuda,
+        )
+        .unwrap();
+        assert_eq!(plan.gpu_layers, -1);
+        assert_eq!(plan.n_cpu_moe, None);
+        assert_eq!(plan.gpu_bytes, Some(30));
+        assert_eq!(plan.speed.as_deref(), Some("gpu"));
+    }
+
+    #[test]
+    fn dense_split_uses_the_automatic_gpu_layers_formula() {
+        let summary = summary("dense.gguf", &[(10, 0); 10], 0);
+        let plan = plan(
+            &summary,
+            &hardware("linux", Some(35), Some(100)),
+            None,
+            RuntimeTarget::Cuda,
+        )
+        .unwrap();
+        let expected = (10u64 * 35 / 100).clamp(1, 10) as i32;
+        assert_eq!(plan.gpu_layers, expected);
+        assert_eq!(plan.gpu_bytes, Some(30));
+    }
+
+    #[test]
+    fn moe_uses_the_smallest_cpu_expert_prefix_that_fits() {
+        let summary = summary("moe.gguf", &[(10, 20), (10, 20)], 0);
+        let plan = plan(
+            &summary,
+            &hardware("linux", Some(40), Some(100)),
+            None,
+            RuntimeTarget::Cuda,
+        )
+        .unwrap();
+        assert_eq!(plan.gpu_layers, -1);
+        assert_eq!(plan.n_cpu_moe, Some(1));
+        assert_eq!(plan.gpu_bytes, Some(40));
+    }
+
+    #[test]
+    fn moe_keeps_all_experts_cpu_side_when_non_experts_exceed_gpu_budget() {
+        let summary = summary("moe.gguf", &[(20, 5), (20, 5), (20, 5)], 5);
+        let plan = plan(
+            &summary,
+            &hardware("linux", Some(40), Some(100)),
+            None,
+            RuntimeTarget::Cuda,
+        )
+        .unwrap();
+        assert_eq!(plan.n_cpu_moe, Some(3));
+        assert_eq!(plan.gpu_layers, 1);
+        assert_eq!(plan.gpu_bytes, Some(20));
+    }
+
+    #[test]
+    fn split_accounts_for_gpu_ram_and_ssd_bytes() {
+        let summary = summary("dense.gguf", &[(50, 0), (50, 0)], 0);
+        let profile = TextProfile {
+            ram_memory_gib: Some(20.0 / GIB_BYTES as f32),
+            ..TextProfile::default()
+        };
+        let plan = plan(
+            &summary,
+            &hardware("linux", Some(25), Some(100)),
+            Some(&profile),
+            RuntimeTarget::Cuda,
+        )
+        .unwrap();
+        assert_eq!(plan.gpu_bytes, Some(50));
+        assert_eq!(plan.ram_bytes, Some(20));
+        assert_eq!(plan.ssd_bytes, Some(30));
+        assert_eq!(plan.speed.as_deref(), Some("ssd_streaming"));
+    }
+
+    #[test]
+    fn macos_uses_one_unified_memory_pool_and_streams_the_remainder() {
+        let summary = summary("dense.gguf", &[(50, 0), (50, 0)], 0);
+        let plan = plan(
+            &summary,
+            &hardware("macos", None, Some(100)),
+            None,
+            RuntimeTarget::Metal,
+        )
+        .unwrap();
+        assert_eq!(plan.gpu_layers, -1);
+        assert_eq!(plan.n_cpu_moe, None);
+        assert_eq!(plan.gpu_bytes, Some(75));
+        assert_eq!(plan.ram_bytes, Some(0));
+        assert_eq!(plan.ssd_bytes, Some(25));
+    }
+
+    #[test]
+    fn macos_keeps_a_pinned_gpu_layer_count() {
+        let summary = summary("dense.gguf", &[(50, 0), (50, 0)], 0);
+        let profile = TextProfile {
+            gpu_layers: Some(1),
+            n_cpu_moe: Some(2),
+            ..TextProfile::default()
+        };
+        let plan = plan(
+            &summary,
+            &hardware("macos", None, Some(100)),
+            Some(&profile),
+            RuntimeTarget::Metal,
+        )
+        .unwrap();
+        assert_eq!(plan.gpu_layers, 1);
+        assert_eq!(plan.n_cpu_moe, Some(2));
+    }
+
+    #[test]
+    fn disabling_ssd_streaming_rejects_a_split_that_needs_the_disk() {
+        let summary = summary("dense.gguf", &[(50, 0), (50, 0)], 0);
+        let profile = TextProfile {
+            ssd_streaming: Some(false),
+            ..TextProfile::default()
+        };
+        let error = plan(
+            &summary,
+            &hardware("linux", Some(25), Some(20)),
+            Some(&profile),
+            RuntimeTarget::Cuda,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "dense.gguf needs 0.0 GiB more than the GPU and RAM budgets allow. Turn on SSD streaming or choose a smaller quant."
+        );
+    }
+
+    #[test]
+    fn ssd_warning_explains_mlock_and_no_mmap_are_disabled() {
+        let summary = summary("dense.gguf", &[(50, 0), (50, 0)], 0);
+        let profile = TextProfile {
+            mlock: Some(true),
+            no_mmap: Some(true),
+            ..TextProfile::default()
+        };
+        let plan = plan(
+            &summary,
+            &hardware("linux", Some(25), Some(20)),
+            Some(&profile),
+            RuntimeTarget::Cuda,
+        )
+        .unwrap();
+        assert!(
+            plan.warning
+                .unwrap()
+                .ends_with("mlock/no-mmap are off because the model doesn't fit in RAM.")
+        );
+    }
+
+    #[test]
+    fn pinned_gpu_layer_count_selects_the_last_blocks() {
+        let summary = summary("dense.gguf", &[(40, 0), (40, 0), (40, 0)], 0);
+        let profile = TextProfile {
+            gpu_layers: Some(1),
+            ..TextProfile::default()
+        };
+        let plan = plan(
+            &summary,
+            &hardware("linux", Some(120), Some(200)),
+            Some(&profile),
+            RuntimeTarget::Cuda,
+        )
+        .unwrap();
+        assert_eq!(plan.gpu_layers, 1);
+        assert_eq!(plan.gpu_bytes, Some(40));
+    }
+}

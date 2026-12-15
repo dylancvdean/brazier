@@ -119,7 +119,7 @@
     "requires_checkout": true,
     "source_revision": "9f7d977d220e9fdf2ec53cf2620cdadac1cfb24e",
     "assets": {
-      "serve.py": "ef957f9b52686f6ccb88d577ded6c5511155f7c85d97e8b710b5618b65d1cbfc"
+      "serve.py": "e0207f1fe531dbddd97292a660f7d987cfc40022f4c59c784be7185339dfe6db"
     },
     "repository": "https://github.com/ozabramov/strata.git"
   },
@@ -236,5 +236,26 @@
         ]
       }
     ]
+  },
+  "settings": {
+    "engine": {
+      "type": "object",
+      "properties": {
+        "expert_ram_gib": {
+          "type": "number",
+          "minimum": 1,
+          "title": "RAM for experts (GiB)",
+          "description": "Experts beyond this budget stream from the SSD. Leave unset to let Strata decide.",
+          "arg": [
+            "--expert-ram-gib",
+            "{value}"
+          ]
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "properties": {}
+    }
   }
 }
