@@ -43,12 +43,11 @@ jobs:
           tag="${REQUESTED_TAG:-${GITHUB_REF_NAME}}"
           case "$tag" in v*) ;; *) echo "Release tags must start with v" >&2; exit 1;; esac
           root_version="$(node -p 'require("./package.json").version')"
-          desktop_version="$(awk -F '"' '/^version = / {print $2;exit}' Cargo.toml)"
-          native_version="$(cat apps/macos/version.txt)"
+          gpui_version="$(awk -F '"' '/^version = / {print $2;exit}' Cargo.toml)"
           expected_root="v$root_version"
-          expected_desktop="v$desktop_version"
-          if [ "$tag" != "$expected_root" ] || [ "$tag" != "$expected_desktop" ] || [ "$tag" != "v$native_version" ]; then
-            echo "Tag/version mismatch: tag=$tag, root=$expected_root, desktop=$expected_desktop, native=v$native_version" >&2
+          expected_gpui="v$gpui_version"
+          if [ "$tag" != "$expected_root" ] || [ "$tag" != "$expected_gpui" ]; then
+            echo "Tag/version mismatch: tag=$tag, root=$expected_root, GPUI=$expected_gpui" >&2
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -103,10 +102,6 @@ jobs:
         if: steps.ci.outputs.reused != 'true'
       - run: cargo test --workspace --locked
         if: steps.ci.outputs.reused != 'true'
-      - run: pnpm --filter @brazier/desktop check
-        if: steps.ci.outputs.reused != 'true'
-      - run: pnpm --filter @brazier/desktop test
-        if: steps.ci.outputs.reused != 'true'
       - run: cargo build --locked -p brazier -p brazierd --features brazierd/voice
         if: steps.ci.outputs.reused != 'true'
       - run: pnpm qualification:test
@@ -114,8 +109,7 @@ jobs:
       - run: pnpm qualification:voice-corpus
         if: steps.ci.outputs.reused != 'true'
 
-  # Compile once, in parallel with verification, then supply the same macOS
-  # 14-compatible daemon to both independently signed application bundles.
+  # Compile the macOS 14-compatible daemon in parallel with verification.
   daemon-macos:
     needs: validate
     uses: ./.github/workflows/build-daemons.yml
@@ -198,46 +192,6 @@ jobs:
         with:
           name: macos-package-smoke
           path: ${{ runner.temp }}/qualification-results/macos-arm64-dmg.json
-          if-no-files-found: error
-
-  native-macos:
-    needs: [validate, verify, daemon-macos]
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.100.0
-      - uses: actions/download-artifact@v4
-        with:
-          name: daemons-macos-arm64
-          path: target/release
-      - name: Verify shared daemon artifact
-        env:
-          DAEMON_REF: ${{ needs.validate.outputs.commit }}
-          DAEMON_TARGET: macos-arm64
-        run: node scripts/daemon-artifact.mjs verify target/release
-      - uses: ./.github/actions/cache-swift
-      - name: Sign and notarize Brazier Native
-        env:
-          CSC_LINK: ${{ secrets.MACOS_CERTIFICATE_P12 }}
-          CSC_KEY_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          NATIVE_BUILD_NUMBER: ${{ github.run_number }}
-          SPARKLE_PUBLIC_KEY: ${{ vars.MACOS_NATIVE_SPARKLE_PUBLIC_KEY }}
-          SPARKLE_PRIVATE_KEY: ${{ secrets.MACOS_NATIVE_SPARKLE_PRIVATE_KEY }}
-        run: bash apps/macos/scripts/release.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: native-macos-release
-          path: |
-            apps/macos/dist/BrazierNative-macOS-arm64.dmg
-            apps/macos/dist/BrazierNative-*-arm64.zip
-            apps/macos/dist/BrazierNative-appcast.xml
           if-no-files-found: error
 
   appimage:
@@ -399,13 +353,12 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [validate, macos, native-macos, appimage, windows, update-manifest]
+    needs: [validate, macos, appimage, windows, update-manifest]
     if: >-
       ${{
         always() &&
         needs.validate.result == 'success' &&
         needs.macos.result == 'success' &&
-        needs.native-macos.result == 'success' &&
         needs.appimage.result == 'success' &&
         needs.update-manifest.result == 'success'
       }}
@@ -449,7 +402,6 @@ jobs:
           test -s gpui.json.sig
           test -s Brazier.AppImage
           test -s latest-linux.yml
-          test -s BrazierNative-macOS-arm64.dmg
           signed_assets=("${assets[@]}" SHA512SUMS)
           for asset in "${signed_assets[@]}"; do
             cosign sign-blob --yes --bundle "$asset.sigstore.json" "$asset"
