@@ -236,7 +236,7 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
         Page::Profile(id) => {
             let profile = get(api, PROFILES).await?["models"][id].take();
-            let (placement, draft_options, chat_template, adapters) = tokio::join!(
+            let (placement, draft_options, chat_template, adapters, runtime_settings, hardware) = tokio::join!(
                 async {
                     match checked(
                         api.request(Method::GET, "/api/v1/models/placement")
@@ -271,6 +271,8 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
                     }
                 },
                 async { get(api, "/api/v1/adapters").await.unwrap_or_else(|_| json!({"data":[]})) },
+                async { get(api, RUNTIME).await.unwrap_or(Value::Null) },
+                async { get(api, "/api/v1/hardware").await.unwrap_or(Value::Null) },
             );
             json!({
                 "profile": profile,
@@ -278,6 +280,8 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
                 "draft_options": draft_options,
                 "chat_template": chat_template,
                 "adapters": adapters["data"],
+                "runtime_settings": runtime_settings,
+                "hardware": hardware,
             })
         }
         Page::Recommendations => {

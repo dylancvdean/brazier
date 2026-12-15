@@ -150,21 +150,342 @@ fn parse_list(key: &str, raw: &str) -> Result<Vec<String>> {
     shlex::split(raw.trim()).ok_or_else(|| anyhow::anyhow!("Close the quote in the argument list."))
 }
 
+fn multiline_field(key: &str) -> bool {
+    matches!(
+        key,
+        "system_prompt" | "negative_prompt" | "initial_prompt" | "persona_text" | "chat_template"
+    )
+}
+
+fn monospace_field(key: &str) -> bool {
+    key == "chat_template"
+}
+
+fn multiline_rows(key: &str) -> usize {
+    if key == "chat_template" { 12 } else { 3 }
+}
+
+fn profile_is_empty(profile: &Value) -> bool {
+    profile.as_object().is_none_or(|object| {
+        object.iter().all(|(key, value)| {
+            key == "kind"
+                || value.is_null()
+                || value.as_array().is_some_and(|items| items.is_empty())
+        })
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IntegratedGpuVideoDefaults {
+    pub width: u64,
+    pub height: u64,
+    pub frames: u64,
+    pub max_vram: u64,
+}
+
+pub(crate) const INTEGRATED_GPU_VIDEO_DEFAULTS: IntegratedGpuVideoDefaults =
+    IntegratedGpuVideoDefaults {
+        width: 512,
+        height: 320,
+        frames: 17,
+        max_vram: 2,
+    };
+
+/// Whether sd.cpp should use its unified-memory Vulkan safety defaults.
+pub(crate) fn uses_integrated_gpu_vulkan_defaults(settings: &Value, hardware: &Value) -> bool {
+    if !settings.is_object() || !hardware.is_object() {
+        return false;
+    }
+    let integrated = hardware["amd_apu"] == true || hardware["intel_igpu"] == true;
+    if !integrated {
+        return false;
+    }
+    let target = match settings["target"].as_str() {
+        Some("auto") => hardware["recommended_target"].as_str(),
+        target => target,
+    };
+    matches!(target, Some("vulkan" | "sycl"))
+}
+
+/// What the global settings would supply for a field left unset.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct InheritedDefaults {
+    pub context_size: Option<Value>,
+    pub batch_size: Option<Value>,
+    pub temperature: Option<Value>,
+    pub top_p: Option<Value>,
+    pub max_tokens: Option<Value>,
+    pub flash_attention: Option<bool>,
+    pub kv_cache_type_k: Option<String>,
+    pub kv_cache_type_v: Option<String>,
+    pub diffusion_width: u64,
+    pub diffusion_height: u64,
+    pub video_frames: u64,
+    pub steps: u64,
+    pub fps: u64,
+    pub vae_tiling: bool,
+    pub clip_on_cpu: bool,
+    pub diffusion_fa: bool,
+    pub auto_fit: bool,
+    pub max_vram: Option<Value>,
+    pub params_backend: Option<String>,
+    pub stream_layers: bool,
+    pub offload_to_cpu: bool,
+    pub capability_vision: Option<bool>,
+    pub capability_reasoning: Option<bool>,
+    pub capability_tools: Option<bool>,
+    pub capability_computer_use: Option<bool>,
+    pub max_subagents: u64,
+    pub parallel_subagents: bool,
+}
+
+impl Default for InheritedDefaults {
+    fn default() -> Self {
+        Self {
+            context_size: None,
+            batch_size: None,
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            flash_attention: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            diffusion_width: 512,
+            diffusion_height: 512,
+            video_frames: 16,
+            steps: 20,
+            fps: 24,
+            vae_tiling: false,
+            clip_on_cpu: false,
+            diffusion_fa: true,
+            auto_fit: true,
+            max_vram: None,
+            params_backend: None,
+            stream_layers: false,
+            offload_to_cpu: false,
+            capability_vision: None,
+            capability_reasoning: None,
+            capability_tools: None,
+            capability_computer_use: None,
+            max_subagents: 2,
+            parallel_subagents: false,
+        }
+    }
+}
+
+fn number_setting(settings: &Value, key: &str) -> Option<Value> {
+    settings.get(key).filter(|value| value.is_number()).cloned()
+}
+
+fn bool_setting(settings: &Value, key: &str) -> Option<bool> {
+    settings.get(key).and_then(Value::as_bool)
+}
+
+fn string_setting(settings: &Value, key: &str) -> Option<String> {
+    settings.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+pub(crate) fn inherited_defaults(
+    kind: &str,
+    settings: &Value,
+    hardware: &Value,
+    capabilities: &Value,
+) -> InheritedDefaults {
+    let integrated = uses_integrated_gpu_vulkan_defaults(settings, hardware);
+    let video = kind == "video";
+    let image = kind == "image";
+    let (capability_vision, capability_reasoning, capability_tools, capability_computer_use) =
+        if capabilities.is_object() {
+            (
+                Some(
+                    capabilities["input_modalities"]
+                        .as_array()
+                        .is_some_and(|modes| modes.iter().any(|mode| mode == "image")),
+                ),
+                Some(capabilities["reasoning"].as_bool().unwrap_or(false)),
+                Some(capabilities["tools"].as_bool().unwrap_or(false)),
+                Some(capabilities["computer_use"].as_bool().unwrap_or(false)),
+            )
+        } else {
+            (None, None, None, None)
+        };
+    InheritedDefaults {
+        context_size: number_setting(settings, "context_size"),
+        batch_size: number_setting(settings, "batch_size"),
+        temperature: number_setting(settings, "temperature"),
+        top_p: number_setting(settings, "top_p"),
+        max_tokens: number_setting(settings, "max_tokens"),
+        flash_attention: bool_setting(settings, "flash_attention"),
+        kv_cache_type_k: string_setting(settings, "kv_cache_type_k"),
+        kv_cache_type_v: string_setting(settings, "kv_cache_type_v"),
+        diffusion_width: INTEGRATED_GPU_VIDEO_DEFAULTS.width,
+        diffusion_height: if integrated && video {
+            INTEGRATED_GPU_VIDEO_DEFAULTS.height
+        } else {
+            512
+        },
+        video_frames: if integrated {
+            INTEGRATED_GPU_VIDEO_DEFAULTS.frames
+        } else {
+            16
+        },
+        steps: 20,
+        fps: 24,
+        vae_tiling: integrated,
+        clip_on_cpu: integrated && image,
+        diffusion_fa: true,
+        auto_fit: !integrated,
+        max_vram: (integrated && video).then(|| json!(INTEGRATED_GPU_VIDEO_DEFAULTS.max_vram)),
+        params_backend: (integrated && video).then(|| "cpu".to_owned()),
+        stream_layers: integrated && video,
+        offload_to_cpu: false,
+        capability_vision,
+        capability_reasoning,
+        capability_tools,
+        capability_computer_use,
+        max_subagents: 2,
+        parallel_subagents: false,
+    }
+}
+
+impl InheritedDefaults {
+    fn number_placeholder(&self, key: &str) -> Option<String> {
+        match key {
+            "temperature" => self.temperature.as_ref().map(|value| value.to_string()),
+            "top_p" => self.top_p.as_ref().map(|value| value.to_string()),
+            "context_size" => self.context_size.as_ref().map(|value| value.to_string()),
+            "batch_size" => self.batch_size.as_ref().map(|value| value.to_string()),
+            "max_tokens" => Some(
+                self.max_tokens
+                    .as_ref()
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "Model default".to_owned()),
+            ),
+            "width" => Some(self.diffusion_width.to_string()),
+            "height" => Some(self.diffusion_height.to_string()),
+            "steps" => Some(self.steps.to_string()),
+            "video_frames" => Some(self.video_frames.to_string()),
+            "fps" => Some(self.fps.to_string()),
+            "max_vram" => self.max_vram.as_ref().map(|value| value.to_string()),
+            "max_subagents" => Some(self.max_subagents.to_string()),
+            _ => None,
+        }
+    }
+
+    fn text_placeholder(&self, key: &str) -> String {
+        match key {
+            "params_backend" => self
+                .params_backend
+                .clone()
+                .unwrap_or_else(|| "Inherit".to_owned()),
+            "stop" => "Comma separated".to_owned(),
+            "tensor_split" => "e.g. 0.6,0.4".to_owned(),
+            "skip_layers" => "e.g. 7,8,9".to_owned(),
+            "extra_args" => "--some-flag value".to_owned(),
+            "language" => "auto".to_owned(),
+            "voice_id" => "NATF2".to_owned(),
+            _ => "Inherit".to_owned(),
+        }
+    }
+
+    fn field_placeholder(&self, key: &str, ty: Kind) -> String {
+        match ty {
+            Flag => "Default".to_owned(),
+            Number => self
+                .number_placeholder(key)
+                .unwrap_or_else(|| "Inherit".to_owned()),
+            Text => self.text_placeholder(key),
+        }
+    }
+
+    fn flag_default(&self, key: &str) -> Option<bool> {
+        match key {
+            "flash_attention" => self.flash_attention,
+            "capability_vision" => self.capability_vision,
+            "capability_reasoning" => self.capability_reasoning,
+            "capability_tools" => self.capability_tools,
+            "capability_computer_use" => self.capability_computer_use,
+            "vae_tiling" => Some(self.vae_tiling),
+            "clip_on_cpu" => Some(self.clip_on_cpu),
+            "diffusion_fa" => Some(self.diffusion_fa),
+            "auto_fit" => Some(self.auto_fit),
+            "stream_layers" => Some(self.stream_layers),
+            "offload_to_cpu" => Some(self.offload_to_cpu),
+            "parallel_subagents" => Some(self.parallel_subagents),
+            _ => None,
+        }
+    }
+
+    fn flag_default_label(&self, key: &str) -> String {
+        match self.flag_default(key) {
+            Some(true) => "Default · on".to_owned(),
+            Some(false) => "Default · off".to_owned(),
+            None => "Default".to_owned(),
+        }
+    }
+
+    fn select_default_label(&self, key: &str) -> String {
+        match key {
+            "kv_cache_type_k" => format!(
+                "Default · {}",
+                self.kv_cache_type_k.as_deref().unwrap_or("f16")
+            ),
+            "kv_cache_type_v" => format!(
+                "Default · {}",
+                self.kv_cache_type_v.as_deref().unwrap_or("f16")
+            ),
+            "mirostat" => "Default · off".to_owned(),
+            "quantization" => "Default · 4-bit".to_owned(),
+            "params_backend" => match &self.params_backend {
+                Some(value) => format!("Default · {value}"),
+                None => "Default".to_owned(),
+            },
+            _ => "Default".to_owned(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Editor {
     fields: Vec<Field>,
     areas: std::collections::HashMap<&'static str, Entity<TextareaState>>,
     order: Vec<(&'static str, bool)>,
+    kind: &'static str,
+    inherited: InheritedDefaults,
+    collapsed_groups: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<&'static str>>>,
     pub(crate) original: Value,
     explicit_empty: std::collections::HashSet<&'static str>,
     pub(crate) loras: Vec<Value>,
     pub(crate) control_nets: Vec<Value>,
     pub(crate) model_options: Vec<(String, String)>,
     bundled_chat_template: Option<String>,
+    pub(crate) error: Option<String>,
 }
 impl Editor {
+    #[cfg(test)]
     pub fn open(id: &str, profile: &Value, window: &mut Window, cx: &mut Context<Desktop>) -> Self {
+        Self::open_with(
+            id,
+            profile,
+            &Value::Null,
+            &Value::Null,
+            &Value::Null,
+            window,
+            cx,
+        )
+    }
+
+    pub fn open_with(
+        id: &str,
+        profile: &Value,
+        settings: &Value,
+        hardware: &Value,
+        capabilities: &Value,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> Self {
         let (kind, numbers, flags, strings) = schema(id);
+        let inherited = inherited_defaults(kind, settings, hardware, capabilities);
         let original = if profile.is_object() {
             profile.clone()
         } else {
@@ -176,18 +497,11 @@ impl Editor {
         for (keys, ty) in [(numbers, Number), (flags, Flag), (strings, Text)] {
             for key in keys.split_whitespace() {
                 let value = &original[key];
-                let multiline = matches!(
-                    key,
-                    "system_prompt"
-                        | "negative_prompt"
-                        | "initial_prompt"
-                        | "persona_text"
-                        | "chat_template"
-                );
-                if multiline {
+                if multiline_field(key) {
+                    let rows = multiline_rows(key);
                     let area = cx.new(|cx| {
                         TextareaState::new(window, cx)
-                            .rows(if key == "chat_template" { 10 } else { 3 })
+                            .rows(rows)
                             .placeholder("Inherit")
                     });
                     if !value.is_null() {
@@ -198,12 +512,8 @@ impl Editor {
                     order.push((key, true));
                     continue;
                 }
-                let input = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder(match ty {
-                        Flag => "Default",
-                        _ => "Inherit",
-                    })
-                });
+                let placeholder = inherited.field_placeholder(key, ty);
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
                 if !value.is_null() {
                     let display = field_display(key, value);
                     input.update(cx, |v, cx| v.set_value(display, window, cx));
@@ -222,13 +532,87 @@ impl Editor {
             fields,
             areas,
             order,
+            kind,
+            inherited,
+            collapsed_groups: Default::default(),
             original,
             explicit_empty: Default::default(),
             loras,
             control_nets,
             model_options: Vec::new(),
             bundled_chat_template: None,
+            error: None,
         }
+    }
+
+    pub(crate) fn set_context(
+        &mut self,
+        settings: &Value,
+        hardware: &Value,
+        capabilities: &Value,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        let inherited = inherited_defaults(self.kind, settings, hardware, capabilities);
+        if inherited == self.inherited {
+            return;
+        }
+        self.inherited = inherited;
+        for (key, ty, input) in &self.fields {
+            let placeholder = self.inherited.field_placeholder(key, *ty);
+            input.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx)
+            });
+        }
+        for (key, area) in &self.areas {
+            let placeholder = if *key == "chat_template" && self.bundled_chat_template.is_some() {
+                "GGUF-bundled template"
+            } else {
+                "Inherit"
+            };
+            area.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx)
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inherited(&self) -> &InheritedDefaults {
+        &self.inherited
+    }
+
+    pub(crate) fn group_open(&self, group: &'static str) -> bool {
+        !self.collapsed_groups.borrow().contains(&group)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn toggle_group(&self, group: &'static str) {
+        let mut collapsed = self.collapsed_groups.borrow_mut();
+        if !collapsed.remove(group) {
+            collapsed.insert(group);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_group_open(&self, group: &'static str, open: bool) {
+        let mut collapsed = self.collapsed_groups.borrow_mut();
+        if open {
+            collapsed.remove(group);
+        } else {
+            collapsed.insert(group);
+        }
+    }
+
+    pub(crate) fn is_empty(&self, cx: &App) -> bool {
+        self.collect(cx)
+            .map(|profile| profile_is_empty(&profile))
+            .unwrap_or_else(|_| profile_is_empty(&self.original))
+    }
+
+    pub(crate) fn dirty(&self, cx: &App) -> bool {
+        self.collect(cx)
+            .map(|profile| profile != self.original)
+            .unwrap_or(true)
     }
 
     pub(crate) fn set_bundled_chat_template(
@@ -238,11 +622,20 @@ impl Editor {
         cx: &mut Context<Desktop>,
     ) {
         self.bundled_chat_template = template.map(str::to_owned);
-        if self.original["chat_template"].is_null()
-            && let Some(template) = template
-            && let Some(area) = self.areas.get("chat_template")
-        {
-            area.update(cx, |state, cx| state.set_value(template, window, cx));
+        if let Some(area) = self.areas.get("chat_template") {
+            let placeholder = if template.is_some() {
+                "GGUF-bundled template"
+            } else {
+                "Inherit"
+            };
+            area.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx)
+            });
+            if self.original["chat_template"].is_null()
+                && let Some(template) = template
+            {
+                area.update(cx, |state, cx| state.set_value(template, window, cx));
+            }
         }
     }
 
@@ -683,10 +1076,72 @@ impl Desktop {
             "transcription" => "Speech transcription defaults for this model.",
             _ => "Chat and reasoning defaults for this model.",
         };
-        let dirty = editor
-            .collect(cx)
-            .ok()
-            .is_some_and(|profile| profile != editor.original);
+        let dirty = editor.dirty(cx);
+        let empty = editor.is_empty(cx);
+        let mut actions = row()
+            .gap_2()
+            .flex_wrap()
+            .child(task("back", "Models", Command::Visit(Page::Models), cx))
+            .child(
+                control(
+                    "save-profile",
+                    if dirty { "Save changes" } else { "Saved" },
+                    true,
+                    cx,
+                )
+                .disabled(self.busy || !dirty)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    match v.editor.collect(cx) {
+                        Ok(profile) => {
+                            v.editor.error = None;
+                            v.start(Job::Work(Command::Profile(
+                                model.clone(),
+                                profile,
+                                v.editor.original.clone(),
+                            )));
+                        }
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            v.editor.error = Some(message.clone());
+                            v.status = message;
+                        }
+                    }
+                    cx.notify()
+                })),
+            )
+            .child(
+                control(
+                    "reset",
+                    if self.confirm_delete {
+                        "Confirm reset"
+                    } else {
+                        "Reset profile"
+                    },
+                    false,
+                    cx,
+                )
+                .disabled(self.busy || empty)
+                .on_click(cx.listener(|v, _, _, cx| {
+                    if let Page::Profile(id) = &v.page {
+                        let id = id.clone();
+                        if v.confirm_delete {
+                            v.confirm_delete = false;
+                            v.editor.error = None;
+                            v.start(Job::Work(Command::Profile(
+                                id,
+                                Value::Null,
+                                v.editor.original.clone(),
+                            )));
+                        } else {
+                            v.confirm_delete = true;
+                        }
+                        cx.notify()
+                    }
+                })),
+            );
+        if dirty {
+            actions = actions.child(caption("Unsaved changes", cx));
+        }
         body = body
             .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(type_scale::TITLE)).child(model_name(id)))
             .child(caption(format!("{id} · {kind_blurb}"), cx))
@@ -694,53 +1149,21 @@ impl Desktop {
                 "Settings apply whenever this model is used on the selected host. Clear a field to inherit its default. Launch changes can restart the runtime.",
                 cx,
             ))
-            .child(
-                row()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(task("back", "Models", Command::Visit(Page::Models), cx))
-                    .child(control("save-profile", "Save changes", true, cx)
-                        .disabled(self.busy || !dirty)
-                        .on_click(
-                        cx.listener(move |v, _, _, cx| {
-                            match v.editor.collect(cx) {
-                                Ok(profile) => v.start(Job::Work(Command::Profile(
-                                    model.clone(),
-                                    profile,
-                                    v.editor.original.clone(),
-                                ))),
-                                Err(error) => v.status = format!("{error:#}"),
-                            }
-                            cx.notify()
-                        }),
-                    ))
-                    .child(
-                        control(
-                            "reset",
-                            if self.confirm_delete {
-                                "Confirm reset"
-                            } else {
-                                "Reset profile"
-                            },
-                            false,
-                            cx,
-                        )
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            if let Page::Profile(id) = &v.page {
-                                if v.confirm_delete {
-                                    v.start(Job::Work(Command::Profile(
-                                        id.clone(),
-                                        Value::Null,
-                                        v.editor.original.clone(),
-                                    )))
-                                } else {
-                                    v.confirm_delete = true;
-                                }
-                                cx.notify()
-                            }
-                        })),
-                    ),
-            );
+            .child(actions);
+        if self.confirm_delete {
+            body = body.child(crate::ember::notice_kind(
+                "Reset removes every override for this model and returns it to the global defaults.",
+                crate::ember::NoticeKind::Warning,
+                cx,
+            ));
+        }
+        if let Some(error) = editor.error.as_deref() {
+            body = body.child(crate::ember::notice_kind(
+                error.to_owned(),
+                crate::ember::NoticeKind::Error,
+                cx,
+            ));
+        }
         let placement = &self.placement;
         let placement_card = if placement["engine"] == "mlx" {
             Some(
@@ -947,15 +1370,27 @@ impl Desktop {
                         card.child(
                             row()
                                 .gap_2()
-                                .child(control("choose-voice-clip", "Choose clip…", false, cx).on_click(
-                                    cx.listener(|view, _, window, cx| {
+                                .child(
+                                    control(
+                                        "choose-voice-clip",
+                                        if clip.is_empty() {
+                                            "Choose clip…"
+                                        } else {
+                                            "Change clip…"
+                                        },
+                                        false,
+                                        cx,
+                                    )
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|view, _, window, cx| {
                                         view.choose_voice_clip(window, cx);
-                                    }),
-                                ))
+                                    })),
+                                )
                                 .when(!clip.is_empty(), |row| {
                                     row.child(
-                                        control("clear-voice-clip", "Clear", false, cx).on_click(
-                                            cx.listener(|view, _, window, cx| {
+                                        control("clear-voice-clip", "Clear", false, cx)
+                                            .disabled(self.busy)
+                                            .on_click(cx.listener(|view, _, window, cx| {
                                                 view.editor.set_field_value(
                                                     "voice_prompt_path",
                                                     "",
@@ -963,8 +1398,7 @@ impl Desktop {
                                                     cx,
                                                 );
                                                 cx.notify();
-                                            }),
-                                        ),
+                                            })),
                                     )
                                 }),
                         )
@@ -1085,6 +1519,20 @@ fn profile_group_rank(key: &str) -> usize {
         "Engine options" => 9,
         _ => 10,
     }
+}
+
+fn profile_group_id(group: &str) -> String {
+    let slug: String = group
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("profile-group-{slug}")
 }
 
 fn profile_field_label(key: &str) -> String {
@@ -1221,6 +1669,7 @@ impl Editor {
                 .collect()
         };
         let loras = compatible("lora");
+        let compatible_lora_count = loras.len();
         let mut card = section_card(cx)
             .child(
                 row()
@@ -1315,7 +1764,10 @@ impl Editor {
             {
                 continue;
             }
-            let name = text(&adapter["name"]);
+            let mut name = text(&adapter["name"]);
+            if adapter["external"] == true {
+                name.push_str(" · external");
+            }
             card = card.child(
                 control(
                     ("lora-add", adapter_index),
@@ -1334,9 +1786,31 @@ impl Editor {
                 })),
             );
         }
+        if compatible_lora_count == 0 {
+            let hint = if engines.contains(&"llama.cpp") {
+                "No LoRAs installed that llama.cpp can load — llama.cpp needs a GGUF LoRA, not safetensors."
+            } else {
+                "No LoRAs installed that this engine can load."
+            };
+            card = card.child(caption(hint, cx));
+        }
+        let single_only = engines.iter().any(|engine| engine.starts_with("mlx"));
+        let enabled_loras = self
+            .loras
+            .iter()
+            .filter(|binding| binding["enabled"] != false)
+            .count();
+        if single_only && enabled_loras > 1 {
+            card = card.child(crate::ember::notice_kind(
+                "MLX loads one adapter at a time — the first enabled LoRA is the one applied.",
+                crate::ember::NoticeKind::Warning,
+                cx,
+            ));
+        }
         rows.push(card);
         if allow_control_nets {
             let control_nets = compatible("controlnet");
+            let compatible_control_net_count = control_nets.len();
             let mut card = section_card(cx)
                 .child(
                     row()
@@ -1422,7 +1896,7 @@ impl Editor {
                                     .as_deref()
                                     .map(|path| {
                                         format!(
-                                            "Image: {}",
+                                            "Change image · {}",
                                             path.rsplit('/').next().unwrap_or(path)
                                         )
                                     })
@@ -1469,7 +1943,10 @@ impl Editor {
                 {
                     continue;
                 }
-                let name = text(&adapter["name"]);
+                let mut name = text(&adapter["name"]);
+                if adapter["external"] == true {
+                    name.push_str(" · external");
+                }
                 card = card.child(
                     control(
                         ("controlnet-add", adapter_index),
@@ -1479,7 +1956,11 @@ impl Editor {
                     )
                     .disabled(disabled)
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        let enabled = view.editor.control_nets.is_empty();
+                        let enabled = view
+                            .editor
+                            .control_nets
+                            .iter()
+                            .all(|binding| binding["enabled"] == false);
                         view.editor.control_nets.push(json!({
                             "adapter_id": adapter_id,
                             "strength": 1.0,
@@ -1490,6 +1971,24 @@ impl Editor {
                     })),
                 );
             }
+            if compatible_control_net_count == 0 {
+                card = card.child(caption(
+                    "No ControlNets installed that stable-diffusion.cpp can load.",
+                    cx,
+                ));
+            }
+            let enabled_control_nets = self
+                .control_nets
+                .iter()
+                .filter(|binding| binding["enabled"] != false)
+                .count();
+            if enabled_control_nets > 1 {
+                card = card.child(crate::ember::notice_kind(
+                    "stable-diffusion.cpp applies one ControlNet per job — the first enabled one is used.",
+                    crate::ember::NoticeKind::Warning,
+                    cx,
+                ));
+            }
             rows.push(card);
         }
         rows
@@ -1498,6 +1997,7 @@ impl Editor {
     pub(crate) fn rows(&self, label_width: f32, disabled: bool, cx: &Context<Desktop>) -> Vec<Div> {
         let mut rows = Vec::new();
         let mut current_group = "";
+        let mut group_open = true;
         for (fi, (key, is_area)) in self.order.iter().enumerate() {
             if matches!(*key, "speculative_draft_model" | "speculative_draft_type") {
                 continue;
@@ -1505,6 +2005,9 @@ impl Editor {
             let group = profile_group(key);
             if group != current_group {
                 current_group = group;
+                group_open = self.group_open(group);
+                let collapsed_groups = self.collapsed_groups.clone();
+                let group_key = group;
                 rows.push(
                     div()
                         .mt_2()
@@ -1512,16 +2015,55 @@ impl Editor {
                         .w_full()
                         .border_t_1()
                         .border_color(cx.theme().border)
-                        .child(crate::ember::section_label(group, cx)),
+                        .child(
+                            control(
+                                profile_group_id(group),
+                                format!("{} {group}", if group_open { "▾" } else { "▸" }),
+                                false,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |_, _, _, cx| {
+                                    let mut collapsed = collapsed_groups.borrow_mut();
+                                    if !collapsed.remove(group_key) {
+                                        collapsed.insert(group_key);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        ),
                 );
+            }
+            if !group_open {
+                continue;
             }
             let label = profile_field_label(key);
             let field_widget: Div = if *is_area {
                 if let Some(area) = self.areas.get(key) {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(crate::ember::text_area(area, cx).disabled(disabled))
+                    let mut area_widget = crate::ember::text_area(area, cx).disabled(disabled);
+                    if monospace_field(key) {
+                        area_widget = area_widget.font_family("monospace").text_size(px(12.));
+                    }
+                    let mut editor_column = column().flex_1().min_w_0().child(area_widget);
+                    if *key == "chat_template" {
+                        let raw = area.read(cx).value().to_string();
+                        let note = if self
+                            .bundled_chat_template
+                            .as_deref()
+                            .is_some_and(|bundled| raw == bundled)
+                            && self.original["chat_template"].is_null()
+                        {
+                            "Using the template bundled in the GGUF."
+                        } else if raw.trim().is_empty() {
+                            "Leave empty to use the template bundled in the GGUF."
+                        } else if self.bundled_chat_template.is_some() {
+                            "Custom override — restarts the model when saved."
+                        } else {
+                            "Custom Jinja template — restarts the model when saved."
+                        };
+                        editor_column = editor_column.child(caption(note, cx));
+                    }
+                    editor_column
                 } else {
                     continue;
                 }
@@ -1562,15 +2104,20 @@ impl Editor {
                     let current = input.read(cx).value().trim().to_owned();
                     let mut btns = row().gap_2().flex_wrap();
                     btns = btns.child(
-                        control(("select-default", fi), "Default", current.is_empty(), cx)
-                            .disabled(disabled)
-                            .on_click(cx.listener({
-                                let target = input.clone();
-                                move |_, _, window, cx| {
-                                    target.update(cx, |s, cx| s.set_value("", window, cx));
-                                    cx.notify();
-                                }
-                            })),
+                        control(
+                            ("select-default", fi),
+                            self.inherited.select_default_label(key),
+                            current.is_empty(),
+                            cx,
+                        )
+                        .disabled(disabled)
+                        .on_click(cx.listener({
+                            let target = input.clone();
+                            move |_, _, window, cx| {
+                                target.update(cx, |s, cx| s.set_value("", window, cx));
+                                cx.notify();
+                            }
+                        })),
                     );
                     for (oi, option) in options.iter().copied().enumerate() {
                         let target = input.clone();
@@ -1587,10 +2134,13 @@ impl Editor {
                 } else if matches!(ty, Flag) {
                     let current = input.read(cx).value().trim().to_owned();
                     let mut btns = row().gap_2().flex_wrap();
-                    for (oi, (opt_label, opt_val)) in
-                        [("Default", ""), ("On", "true"), ("Off", "false")]
-                            .into_iter()
-                            .enumerate()
+                    for (oi, (opt_label, opt_val)) in [
+                        (self.inherited.flag_default_label(key), ""),
+                        ("On".to_owned(), "true"),
+                        ("Off".to_owned(), "false"),
+                    ]
+                    .into_iter()
+                    .enumerate()
                     {
                         let target = input.clone();
                         btns = btns.child(
@@ -1709,7 +2259,9 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{
-        Flag, Number, Value, build_preview_is_current, convert, json, profile_field_label, schema,
+        Editor, Flag, Number, Value, build_preview_is_current, convert, inherited_defaults, json,
+        monospace_field, multiline_field, multiline_rows, profile_field_label, profile_group_id,
+        profile_group_rank, profile_is_empty, schema, uses_integrated_gpu_vulkan_defaults,
     };
 
     #[test]
@@ -1810,5 +2362,264 @@ mod tests {
         );
         super::strip_capability_overrides(&mut profile);
         assert_eq!(profile, json!({"kind": "text", "temperature": 0.5}));
+    }
+    #[test]
+    fn inherited_defaults_follow_global_settings_and_integrated_gpu_rules() {
+        let settings = json!({
+            "target": "vulkan",
+            "context_size": 8192,
+            "batch_size": 512,
+            "temperature": 0.7,
+            "top_p": 0.95,
+            "max_tokens": null,
+            "flash_attention": true,
+            "kv_cache_type_k": "q8_0",
+            "kv_cache_type_v": "q4_0"
+        });
+        let integrated = json!({
+            "amd_apu": true,
+            "intel_igpu": false,
+            "recommended_target": "vulkan"
+        });
+        let capabilities = json!({
+            "input_modalities": ["text", "image"],
+            "reasoning": true,
+            "tools": false,
+            "computer_use": true
+        });
+        assert!(uses_integrated_gpu_vulkan_defaults(&settings, &integrated));
+        assert!(!uses_integrated_gpu_vulkan_defaults(
+            &json!({"target": "cpu"}),
+            &integrated
+        ));
+        assert!(!uses_integrated_gpu_vulkan_defaults(
+            &settings,
+            &json!({"amd_apu": false, "intel_igpu": false})
+        ));
+        assert!(!uses_integrated_gpu_vulkan_defaults(
+            &Value::Null,
+            &integrated
+        ));
+        assert!(uses_integrated_gpu_vulkan_defaults(
+            &json!({"target": "auto"}),
+            &json!({"amd_apu": false, "intel_igpu": true, "recommended_target": "sycl"})
+        ));
+
+        let video = inherited_defaults("video", &settings, &integrated, &capabilities);
+        assert_eq!(video.context_size, Some(json!(8192)));
+        assert_eq!(video.batch_size, Some(json!(512)));
+        assert_eq!(video.temperature, Some(json!(0.7)));
+        assert_eq!(video.top_p, Some(json!(0.95)));
+        assert_eq!(video.max_tokens, None);
+        assert_eq!(video.flash_attention, Some(true));
+        assert_eq!(video.kv_cache_type_k.as_deref(), Some("q8_0"));
+        assert_eq!(video.kv_cache_type_v.as_deref(), Some("q4_0"));
+        assert_eq!(video.diffusion_width, 512);
+        assert_eq!(video.diffusion_height, 320);
+        assert_eq!(video.video_frames, 17);
+        assert!(video.vae_tiling);
+        assert!(!video.clip_on_cpu);
+        assert!(video.diffusion_fa);
+        assert!(!video.auto_fit);
+        assert_eq!(video.max_vram, Some(json!(2)));
+        assert_eq!(video.params_backend.as_deref(), Some("cpu"));
+        assert!(video.stream_layers);
+        assert!(!video.offload_to_cpu);
+        assert_eq!(video.capability_vision, Some(true));
+        assert_eq!(video.capability_reasoning, Some(true));
+        assert_eq!(video.capability_tools, Some(false));
+        assert_eq!(video.capability_computer_use, Some(true));
+        assert_eq!(video.number_placeholder("height").as_deref(), Some("320"));
+        assert_eq!(
+            video.number_placeholder("video_frames").as_deref(),
+            Some("17")
+        );
+        assert_eq!(
+            video.number_placeholder("max_tokens").as_deref(),
+            Some("Model default")
+        );
+        assert_eq!(
+            video.number_placeholder("temperature").as_deref(),
+            Some("0.7")
+        );
+        assert_eq!(
+            video.select_default_label("kv_cache_type_k"),
+            "Default · q8_0"
+        );
+        assert_eq!(
+            video.select_default_label("params_backend"),
+            "Default · cpu"
+        );
+        assert_eq!(video.flag_default_label("auto_fit"), "Default · off");
+        assert_eq!(
+            video.flag_default_label("capability_vision"),
+            "Default · on"
+        );
+
+        let image = inherited_defaults("image", &settings, &integrated, &capabilities);
+        assert_eq!(image.diffusion_height, 512);
+        assert!(image.clip_on_cpu);
+        assert_eq!(image.max_vram, None);
+        assert_eq!(image.params_backend, None);
+        assert!(!image.stream_layers);
+
+        let discrete = inherited_defaults(
+            "video",
+            &json!({"target": "vulkan", "temperature": 0.3}),
+            &json!({"amd_apu": false, "intel_igpu": false}),
+            &Value::Null,
+        );
+        assert_eq!(discrete.diffusion_height, 512);
+        assert_eq!(discrete.video_frames, 16);
+        assert!(!discrete.vae_tiling);
+        assert!(!discrete.clip_on_cpu);
+        assert!(discrete.diffusion_fa);
+        assert!(discrete.auto_fit);
+        assert_eq!(discrete.max_vram, None);
+        assert_eq!(discrete.params_backend, None);
+        assert!(!discrete.stream_layers);
+        assert_eq!(discrete.capability_vision, None);
+        assert_eq!(discrete.flag_default_label("capability_vision"), "Default");
+    }
+
+    #[test]
+    fn groups_are_ordered_and_collapse_state_is_remembered() {
+        let keys = [
+            "temperature",
+            "repeat_penalty",
+            "capability_vision",
+            "max_subagents",
+            "context_size",
+            "flash_attention",
+            "language",
+            "system_prompt",
+            "extra_args",
+        ];
+        let mut ordered = keys.to_vec();
+        ordered.sort_by_key(|key| profile_group_rank(key));
+        let ranks: Vec<usize> = ordered.iter().map(|key| profile_group_rank(key)).collect();
+        assert!(ranks.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(ordered.first().copied(), Some("temperature"));
+        assert_eq!(ordered.last().copied(), Some("extra_args"));
+        assert_eq!(
+            profile_group_id("Sampling and generation"),
+            "profile-group-sampling-and-generation"
+        );
+
+        let editor = Editor::default();
+        assert!(editor.group_open("Sampling and generation"));
+        editor.toggle_group("Sampling and generation");
+        assert!(!editor.group_open("Sampling and generation"));
+        editor.toggle_group("Sampling and generation");
+        assert!(editor.group_open("Sampling and generation"));
+        editor.set_group_open("Memory and placement", false);
+        assert!(!editor.group_open("Memory and placement"));
+        assert!(editor.group_open("Capabilities"));
+    }
+
+    #[test]
+    fn multiline_field_rules_and_profile_empty_check() {
+        for key in [
+            "system_prompt",
+            "negative_prompt",
+            "initial_prompt",
+            "persona_text",
+            "chat_template",
+        ] {
+            assert!(multiline_field(key), "{key}");
+        }
+        assert!(!multiline_field("temperature"));
+        assert!(monospace_field("chat_template"));
+        assert!(!monospace_field("system_prompt"));
+        assert_eq!(multiline_rows("chat_template"), 12);
+        assert_eq!(multiline_rows("system_prompt"), 3);
+        assert!(profile_is_empty(&json!({"kind": "text"})));
+        assert!(profile_is_empty(
+            &json!({"kind": "text", "loras": [], "temperature": null})
+        ));
+        assert!(!profile_is_empty(
+            &json!({"kind": "text", "temperature": 0.2})
+        ));
+    }
+
+    #[gpui_kit::test]
+    async fn multiline_editing_collects_and_detects_dirty_state(cx: &mut gpui_kit::TestAppContext) {
+        crate::interactions::in_workspace(cx, |view, _requests, w, cx| {
+            view.update(cx, |v, cx| {
+                let profile = json!({
+                    "kind": "text",
+                    "temperature": 0.7,
+                    "system_prompt": "line one\nline two",
+                    "chat_template": "{{ custom }}"
+                });
+                v.editor = Editor::open_with(
+                    "gguf:test",
+                    &profile,
+                    &json!({"temperature": 0.2, "context_size": 4096}),
+                    &json!({}),
+                    &json!({}),
+                    w,
+                    cx,
+                );
+                assert!(!v.editor.dirty(cx));
+                assert_eq!(
+                    v.editor.field_value("system_prompt", cx).as_deref(),
+                    Some("line one\nline two")
+                );
+                assert_eq!(
+                    v.editor.field_value("chat_template", cx).as_deref(),
+                    Some("{{ custom }}")
+                );
+                assert!(v.editor.areas.contains_key("system_prompt"));
+                assert!(v.editor.areas.contains_key("chat_template"));
+                assert_eq!(
+                    v.editor
+                        .inherited()
+                        .number_placeholder("context_size")
+                        .as_deref(),
+                    Some("4096")
+                );
+
+                v.editor
+                    .set_field_value("system_prompt", "blurry\nlow quality", w, cx);
+                assert!(v.editor.dirty(cx));
+                let collected = v.editor.collect(cx).unwrap();
+                assert_eq!(collected["system_prompt"], json!("blurry\nlow quality"));
+                assert_eq!(collected["chat_template"], json!("{{ custom }}"));
+
+                v.editor
+                    .set_field_value("system_prompt", "line one\nline two", w, cx);
+                assert!(!v.editor.dirty(cx));
+
+                v.editor
+                    .set_field_value("temperature", "not a number", w, cx);
+                assert!(v.editor.dirty(cx));
+                assert!(v.editor.collect(cx).is_err());
+                v.editor.set_field_value("temperature", "0.7", w, cx);
+                assert!(!v.editor.dirty(cx));
+
+                let empty = json!({"kind": "text"});
+                v.editor = Editor::open("gguf:test", &empty, w, cx);
+                v.editor
+                    .set_bundled_chat_template(Some("{{ bundled }}"), w, cx);
+                assert_eq!(
+                    v.editor.field_value("chat_template", cx).as_deref(),
+                    Some("{{ bundled }}")
+                );
+                assert!(!v.editor.dirty(cx));
+                let collected = v.editor.collect(cx).unwrap();
+                assert!(collected.get("chat_template").is_none());
+                v.editor
+                    .set_field_value("chat_template", "{{ override }}", w, cx);
+                assert!(v.editor.dirty(cx));
+                let collected = v.editor.collect(cx).unwrap();
+                assert_eq!(collected["chat_template"], json!("{{ override }}"));
+                v.editor
+                    .set_field_value("chat_template", "{{ bundled }}", w, cx);
+                assert!(!v.editor.dirty(cx));
+                assert!(v.editor.is_empty(cx));
+            });
+        })
+        .await;
     }
 }

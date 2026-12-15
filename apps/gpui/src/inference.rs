@@ -140,7 +140,9 @@ impl Desktop {
                 get(&api, PROFILES).await?["models"][&model].take()
             };
             let residency = get(&api, "/api/v1/models/loaded").await.unwrap_or_default();
-            anyhow::Ok((inference_source(&settings), profile, residency))
+            let hardware = get(&api, "/api/v1/hardware").await.unwrap_or_default();
+            let source = inference_source(&settings);
+            anyhow::Ok((source, profile, residency, settings, hardware))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
@@ -156,7 +158,7 @@ impl Desktop {
                     return;
                 };
                 match result {
-                    Ok((source, profile, residency)) => {
+                    Ok((source, profile, residency, runtime_settings, hardware)) => {
                         let form = Form::new(FIELDS, &source, w, cx);
                         let selected = source["context_size"].as_u64().unwrap_or_default();
                         let index = state
@@ -196,11 +198,19 @@ impl Desktop {
                                 });
                             }
                         }
+                        let capabilities = state.capabilities.clone();
                         state.form = Some(form);
                         state.source = source;
                         if !state.model.is_empty() {
-                            state.profile =
-                                Some(configure::Editor::open(&state.model, &profile, w, cx));
+                            state.profile = Some(configure::Editor::open_with(
+                                &state.model,
+                                &profile,
+                                &runtime_settings,
+                                &hardware,
+                                &capabilities,
+                                w,
+                                cx,
+                            ));
                         }
                     }
                     Err(error) => state.error = Some(format!("{error:#}")),
