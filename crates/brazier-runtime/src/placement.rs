@@ -134,13 +134,21 @@ pub fn summarize_path(path: &Path) -> PlacementSummary {
             summary.file_bytes = file_bytes;
             summary
         }
-        None => PlacementSummary {
-            model_name: name,
-            readable: false,
-            file_bytes,
-            block_count: crate::llama::gguf_block_count(path),
-            ..PlacementSummary::default()
-        },
+        None => {
+            let file_bytes = file_bytes.map(|_| {
+                crate::models_store::sibling_gguf_shards(path)
+                    .iter()
+                    .filter_map(|shard| std::fs::metadata(shard).ok())
+                    .fold(0u64, |total, metadata| total.saturating_add(metadata.len()))
+            });
+            PlacementSummary {
+                model_name: name,
+                readable: false,
+                file_bytes,
+                block_count: crate::llama::gguf_block_count(path),
+                ..PlacementSummary::default()
+            }
+        }
     }
 }
 
@@ -173,6 +181,81 @@ pub fn plan_placement(
                 .memory_bytes
                 .map(|bytes| bytes.saturating_mul(85) / 100)
         });
+    let unified_gpu_budget = (hardware.os == "macos" && target == RuntimeTarget::Metal)
+        .then(|| {
+            profile
+                .and_then(|profile| profile.gpu_memory_gib)
+                .map(gib_to_bytes)
+                .or_else(|| {
+                    hardware
+                        .memory_bytes
+                        .map(|bytes| bytes.saturating_mul(3) / 4)
+                })
+        })
+        .flatten();
+
+    let selected_layers = profile
+        .and_then(|profile| profile.gpu_layers)
+        .unwrap_or(settings.gpu_layers);
+    let mut metal_layers = selected_layers;
+    let mut metal_cpu_moe = profile.and_then(|profile| profile.n_cpu_moe);
+    if unified_gpu_budget.is_some() {
+        let mut args = profile.into_iter().flat_map(|profile| &profile.extra_args);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--cpu-moe" | "-cmoe" => {
+                    let count = summary.block_count.unwrap_or(summary.layers.len() as u32);
+                    metal_cpu_moe = Some(count.max(metal_cpu_moe.unwrap_or_default()));
+                }
+                "--n-cpu-moe" | "-ncmoe" => {
+                    if let Some(count) = args.next().and_then(|count| count.parse::<u32>().ok()) {
+                        metal_cpu_moe = Some(count.max(metal_cpu_moe.unwrap_or_default()));
+                    }
+                }
+                "--n-gpu-layers" | "--gpu-layers" | "-ngl" => {
+                    if let Some(layers) = args.next().and_then(|layers| match layers.as_str() {
+                        "auto" => Some(-1),
+                        "all" => Some(-2),
+                        count => count.parse().ok(),
+                    }) {
+                        metal_layers = layers;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let metal_layers_pinned = metal_layers != -1;
+    let metal_placement_pinned = metal_layers_pinned || metal_cpu_moe.is_some();
+    let pinned_metal_overflow = |gpu| -> anyhow::Result<()> {
+        if unified_gpu_budget.is_some()
+            && metal_layers_pinned
+            && let Some(memory) = hardware.memory_bytes
+            && gpu > memory
+        {
+            anyhow::bail!(
+                "{} has {} GiB pinned to Metal, above the {} GiB of unified memory. Lower the GPU layers or remove the pinned placement to allow automatic SSD streaming.",
+                summary.model_name,
+                format_gib(gpu),
+                format_gib(memory),
+            );
+        }
+        Ok(())
+    };
+    if !summary.readable
+        && let Some(total) = summary.file_bytes
+        && (target == RuntimeTarget::Cpu && ram_budget.is_some_and(|budget| total > budget)
+            || !metal_placement_pinned && unified_gpu_budget.is_some_and(|budget| total > budget))
+    {
+        let estimated = PlacementSummary {
+            model_name: summary.model_name.clone(),
+            readable: true,
+            total_bytes: total,
+            other_bytes: total,
+            ..PlacementSummary::default()
+        };
+        return plan_placement(&estimated, hardware, settings, profile, target);
+    }
 
     if !summary.readable {
         let gpu_layers = if target == RuntimeTarget::Cpu {
@@ -189,6 +272,15 @@ pub fn plan_placement(
                 hardware,
             )
         };
+        if (metal_layers == -2
+            || summary
+                .block_count
+                .is_some_and(|count| metal_layers > count as i32))
+            && metal_cpu_moe.unwrap_or_default() == 0
+            && let Some(total) = summary.file_bytes
+        {
+            pinned_metal_overflow(total)?;
+        }
         return Ok(PlacementPlan {
             engine: "llama.cpp",
             moe: false,
@@ -209,97 +301,88 @@ pub fn plan_placement(
     let gpu_capacity = gpu_budget.unwrap_or_default();
     let ram_capacity = ram_budget.unwrap_or_default();
     let layer_count = summary.block_count.unwrap_or(0);
-    let selected_layers = profile
-        .and_then(|profile| profile.gpu_layers)
-        .unwrap_or(settings.gpu_layers);
-    let unified = hardware.os == "macos" && target != RuntimeTarget::Cpu && selected_layers != 0;
     let user_pinned = settings.target != RuntimeTarget::Auto
         || settings.gpu_layers != -1
         || profile
             .is_some_and(|profile| profile.gpu_layers.is_some() || profile.n_cpu_moe.is_some());
 
-    let (gpu_layers, n_cpu_moe, gpu_bytes, ram_bytes, ssd_bytes, effective_gpu_budget) = if unified
-    {
-        let pool = profile
-            .and_then(|profile| profile.gpu_memory_gib)
-            .map(gib_to_bytes)
-            .or_else(|| {
-                hardware
-                    .memory_bytes
-                    .map(|bytes| bytes.saturating_mul(3) / 4)
-            })
-            .unwrap_or_default();
-        let ssd = total.saturating_sub(pool);
-        let (layers, cpu_moe) = if user_pinned {
-            (
-                selected_layers,
-                profile.and_then(|profile| profile.n_cpu_moe),
-            )
-        } else {
-            (-1, None)
-        };
-        (layers, cpu_moe, total - ssd, 0, ssd, pool)
-    } else {
-        let (layers, cpu_moe) = if user_pinned {
-            (
-                if target == RuntimeTarget::Cpu {
-                    0
-                } else {
-                    selected_layers
-                },
-                profile.and_then(|profile| profile.n_cpu_moe),
-            )
-        } else if total <= gpu_capacity {
-            (-1, None)
-        } else if summary.moe {
-            let non_expert = summary.other_bytes.saturating_add(
-                summary
-                    .layers
-                    .iter()
-                    .map(|layer| layer.non_expert_bytes)
-                    .sum::<u64>(),
-            );
-            if non_expert <= gpu_capacity {
-                let mut experts_on_cpu = 0u64;
-                let mut count = 0u32;
-                while count < layer_count && total.saturating_sub(experts_on_cpu) > gpu_capacity {
-                    experts_on_cpu = experts_on_cpu.saturating_add(
-                        summary
-                            .layers
-                            .get(count as usize)
-                            .map_or(0, |layer| layer.expert_bytes),
-                    );
-                    count += 1;
-                }
-                (-1, Some(count))
+    let (gpu_layers, n_cpu_moe, gpu_bytes, ram_bytes, ssd_bytes, effective_gpu_budget) =
+        if let Some(pool) = unified_gpu_budget {
+            let (layers, cpu_moe) = if metal_placement_pinned {
+                (metal_layers, metal_cpu_moe)
+            } else if total > pool {
+                unified_offload(summary, pool)
             } else {
-                let layers = if non_expert == 0 || layer_count == 0 {
-                    0
-                } else {
-                    (u64::from(layer_count)
-                        .saturating_mul(gpu_capacity)
-                        .checked_div(non_expert)
-                        .unwrap_or_default())
-                    .min(u64::from(layer_count)) as i32
-                };
-                (layers, Some(layer_count))
-            }
-        } else if gpu_capacity == 0 || total == 0 || layer_count == 0 {
-            (0, None)
+                (-1, None)
+            };
+            let gpu = calculate_gpu_bytes(summary, layers, cpu_moe);
+            pinned_metal_overflow(gpu)?;
+            let cpu = total.saturating_sub(gpu);
+            // CPU mappings and Metal allocations share the same physical RAM.
+            let ram = cpu.min(ram_budget.unwrap_or(pool).saturating_sub(gpu));
+            (layers, cpu_moe, gpu, ram, cpu - ram, pool)
         } else {
-            let layers = (u64::from(layer_count)
-                .saturating_mul(gpu_capacity)
-                .checked_div(total)
-                .unwrap_or_default())
-            .clamp(1, u64::from(layer_count));
-            (layers as i32, None)
+            let (layers, cpu_moe) = if user_pinned {
+                (
+                    if target == RuntimeTarget::Cpu {
+                        0
+                    } else {
+                        selected_layers
+                    },
+                    profile.and_then(|profile| profile.n_cpu_moe),
+                )
+            } else if total <= gpu_capacity {
+                (-1, None)
+            } else if summary.moe {
+                let non_expert = summary.other_bytes.saturating_add(
+                    summary
+                        .layers
+                        .iter()
+                        .map(|layer| layer.non_expert_bytes)
+                        .sum::<u64>(),
+                );
+                if non_expert <= gpu_capacity {
+                    let mut experts_on_cpu = 0u64;
+                    let mut count = 0u32;
+                    while count < layer_count && total.saturating_sub(experts_on_cpu) > gpu_capacity
+                    {
+                        experts_on_cpu = experts_on_cpu.saturating_add(
+                            summary
+                                .layers
+                                .get(count as usize)
+                                .map_or(0, |layer| layer.expert_bytes),
+                        );
+                        count += 1;
+                    }
+                    (-1, Some(count))
+                } else {
+                    let layers = if non_expert == 0 || layer_count == 0 {
+                        0
+                    } else {
+                        (u64::from(layer_count)
+                            .saturating_mul(gpu_capacity)
+                            .checked_div(non_expert)
+                            .unwrap_or_default())
+                        .min(u64::from(layer_count)) as i32
+                    };
+                    (layers, Some(layer_count))
+                }
+            } else if gpu_capacity == 0 || total == 0 || layer_count == 0 {
+                (0, None)
+            } else {
+                let layers = (u64::from(layer_count)
+                    .saturating_mul(gpu_capacity)
+                    .checked_div(total)
+                    .unwrap_or_default())
+                .clamp(1, u64::from(layer_count));
+                (layers as i32, None)
+            };
+            let gpu = calculate_gpu_bytes(summary, layers, cpu_moe);
+            let cpu = total.saturating_sub(gpu);
+            let ram = cpu.min(ram_capacity);
+            let ssd = cpu.saturating_sub(ram);
+            (layers, cpu_moe, gpu, ram, ssd, gpu_capacity)
         };
-        let gpu = calculate_gpu_bytes(summary, layers, cpu_moe);
-        let cpu = total.saturating_sub(gpu);
-        let ram = cpu.min(ram_capacity);
-        let ssd = cpu.saturating_sub(ram);
-        (layers, cpu_moe, gpu, ram, ssd, gpu_capacity)
-    };
 
     let mut warning = None;
     if ssd_bytes > 0 {
@@ -353,10 +436,43 @@ pub fn plan_placement(
     })
 }
 
+fn unified_offload(summary: &PlacementSummary, budget: u64) -> (i32, Option<u32>) {
+    // Only CPU-mapped weights can be paged out. Prefer placing routed experts
+    // there first to keep the attention and shared weights on Metal.
+    let count = summary.block_count.unwrap_or(summary.layers.len() as u32);
+    let experts = summary.moe.then_some(count);
+    if calculate_gpu_bytes(summary, -1, experts) <= budget {
+        let first_fit = (0..=count)
+            .scan(summary.total_bytes, |bytes, prefix| {
+                if let Some(layer) = prefix
+                    .checked_sub(1)
+                    .and_then(|i| summary.layers.get(i as usize))
+                {
+                    *bytes = bytes.saturating_sub(layer.expert_bytes);
+                }
+                Some((*bytes, prefix))
+            })
+            .find(|(bytes, _)| *bytes <= budget)
+            .map(|(_, prefix)| prefix);
+        return (-1, first_fit);
+    }
+    let mut bytes = 0u64;
+    let layers = summary
+        .layers
+        .iter()
+        .rev()
+        .take_while(|layer| {
+            bytes = bytes.saturating_add(layer.non_expert_bytes);
+            bytes <= budget
+        })
+        .count();
+    (layers as i32, experts)
+}
+
 fn calculate_gpu_bytes(summary: &PlacementSummary, gpu_layers: i32, n_cpu_moe: Option<u32>) -> u64 {
     let count = summary.block_count.unwrap_or(summary.layers.len() as u32);
-    let all_layers = gpu_layers == -1 || gpu_layers > count as i32;
-    let selected = if gpu_layers == -1 {
+    let all_layers = matches!(gpu_layers, -2 | -1) || gpu_layers > count as i32;
+    let selected = if matches!(gpu_layers, -2 | -1) {
         count
     } else {
         gpu_layers.clamp(0, count as i32) as u32
@@ -391,6 +507,33 @@ pub fn mlx_memory_warning(model_bytes: u64, memory_budget_bytes: u64) -> Option<
             memory_budget_bytes as f64 / GIB
         )
     })
+}
+
+pub(crate) fn ensure_mlx_model_fits(path: &Path, memory_bytes: Option<u64>) -> anyhow::Result<()> {
+    let Some(memory_bytes) = memory_bytes.filter(|bytes| *bytes > 0) else {
+        return Ok(());
+    };
+    let model_bytes = std::fs::read_dir(path)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|weight| {
+            weight.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("safetensors") || ext.eq_ignore_ascii_case("npz")
+            })
+        })
+        .filter_map(|weight| {
+            std::fs::metadata(weight)
+                .ok()
+                .filter(|metadata| metadata.is_file())
+        })
+        .fold(0u64, |bytes, metadata| bytes.saturating_add(metadata.len()));
+    if let Some(warning) = mlx_memory_warning(model_bytes, memory_bytes) {
+        anyhow::bail!("{warning}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -551,11 +694,133 @@ mod tests {
             RuntimeTarget::Metal,
         )
         .unwrap();
-        assert_eq!(plan.gpu_layers, -1);
+        assert_eq!(plan.gpu_layers, 1);
         assert_eq!(plan.n_cpu_moe, None);
-        assert_eq!(plan.gpu_bytes, Some(75));
-        assert_eq!(plan.ram_bytes, Some(0));
+        assert_eq!(plan.gpu_bytes, Some(50));
+        assert_eq!(plan.ram_bytes, Some(35));
+        assert_eq!(plan.ssd_bytes, Some(15));
+    }
+
+    #[test]
+    fn oversized_metal_moe_maps_experts_on_cpu_even_with_metal_selected() {
+        let summary = summary(
+            "large-moe.gguf",
+            &[(2 * GIB_BYTES, 28 * GIB_BYTES); 5],
+            2 * GIB_BYTES,
+        );
+        let hardware = hardware("macos", None, Some(128 * GIB_BYTES));
+        let settings = RuntimeSettings {
+            target: RuntimeTarget::Metal,
+            ..Default::default()
+        };
+        let plan =
+            plan_placement(&summary, &hardware, &settings, None, RuntimeTarget::Metal).unwrap();
+        assert_eq!(plan.gpu_layers, -1);
+        assert_eq!(plan.n_cpu_moe, Some(2));
+        assert_eq!(plan.gpu_bytes, Some(96 * GIB_BYTES));
+        assert_eq!(
+            plan.ram_bytes.unwrap() + plan.gpu_bytes.unwrap(),
+            128 * GIB_BYTES * 85 / 100
+        );
+        assert_eq!(plan.speed.as_deref(), Some("ssd_streaming"));
+    }
+
+    #[test]
+    fn metal_model_within_budget_keeps_all_experts_on_gpu() {
+        let summary = summary("moe.gguf", &[(10, 20), (10, 20)], 10);
+        let plan = plan(
+            &summary,
+            &hardware("macos", None, Some(100)),
+            None,
+            RuntimeTarget::Metal,
+        )
+        .unwrap();
+        assert_eq!((plan.gpu_layers, plan.n_cpu_moe), (-1, None));
+        assert_eq!(plan.ssd_bytes, Some(0));
+    }
+
+    #[test]
+    fn metal_rejects_weights_pinned_to_gpu_above_physical_memory() {
+        let summary = summary("oversized.gguf", &[(40, 0), (40, 0)], 30);
+        let hardware = hardware("macos", None, Some(100));
+        let profile = TextProfile {
+            gpu_layers: Some(999),
+            ssd_streaming: Some(false),
+            ..TextProfile::default()
+        };
+        let error = plan(&summary, &hardware, Some(&profile), RuntimeTarget::Metal).unwrap_err();
+        assert!(error.to_string().contains("pinned to Metal"), "{error}");
+    }
+
+    #[test]
+    fn metal_treats_an_explicit_minus_one_as_automatic() {
+        let summary = summary("oversized.gguf", &[(40, 0), (40, 0)], 30);
+        let hardware = hardware("macos", None, Some(100));
+        let profile = TextProfile {
+            gpu_layers: Some(-1),
+            ..TextProfile::default()
+        };
+        let plan = plan(&summary, &hardware, Some(&profile), RuntimeTarget::Metal).unwrap();
+        assert_eq!(plan.gpu_layers, 1);
         assert_eq!(plan.ssd_bytes, Some(25));
+    }
+
+    #[test]
+    fn metal_counts_cpu_expert_overrides_in_extra_args() {
+        let summary = summary("oversized-moe.gguf", &[(5, 40); 3], 5);
+        let hardware = hardware("macos", None, Some(100));
+        for (args, count, gpu) in [
+            (vec!["--cpu-moe"], 3, 20),
+            (vec!["--n-cpu-moe", "1"], 1, 100),
+            (vec!["-ncmoe", "2", "--n-cpu-moe", "1"], 2, 60),
+        ] {
+            let profile = TextProfile {
+                gpu_layers: Some(999),
+                extra_args: args.into_iter().map(str::to_owned).collect(),
+                ..TextProfile::default()
+            };
+            let plan = plan(&summary, &hardware, Some(&profile), RuntimeTarget::Metal).unwrap();
+            assert_eq!(plan.n_cpu_moe, Some(count));
+            assert_eq!(plan.gpu_bytes, Some(gpu));
+            assert_eq!(plan.ssd_bytes, Some(140 - 85u64.max(gpu)));
+        }
+    }
+
+    #[test]
+    fn metal_streams_oversized_gguf_with_unreadable_tensor_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("model-00001-of-00002.gguf");
+        std::fs::write(&first, [0; 50]).unwrap();
+        std::fs::write(dir.path().join("model-00002-of-00002.gguf"), [0; 50]).unwrap();
+        let summary = summarize_path(&first);
+        assert!(!summary.readable);
+        assert_eq!(summary.file_bytes, Some(100));
+        let plan = plan(
+            &summary,
+            &hardware("macos", None, Some(100)),
+            None,
+            RuntimeTarget::Metal,
+        )
+        .unwrap();
+        assert_eq!(plan.gpu_layers, 0);
+        assert_eq!(plan.ssd_bytes, Some(15));
+    }
+
+    #[test]
+    fn mlx_rejects_weights_larger_than_ram_and_suggests_gguf() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model-0001.safetensors"), [0; 50]).unwrap();
+        std::fs::write(dir.path().join("model-0002.safetensors"), [0; 50]).unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), [0; 50]).unwrap();
+        assert!(ensure_mlx_model_fits(dir.path(), Some(100)).is_ok());
+        assert!(ensure_mlx_model_fits(dir.path(), None).is_ok());
+        let error = ensure_mlx_model_fits(dir.path(), Some(99)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("llama.cpp can stream from the SSD"),
+            "{error}"
+        );
     }
 
     #[test]

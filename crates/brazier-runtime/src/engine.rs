@@ -2244,6 +2244,10 @@ impl Runtime {
         };
         let extra = self.extra_library_paths().await;
         let model_ref = models_store::mlx_server_model_ref(&self.data_dir, model_id, &extra)?;
+        crate::placement::ensure_mlx_model_fits(
+            std::path::Path::new(&model_ref),
+            crate::hardware::detect().memory_bytes,
+        )?;
 
         let wanted_key = mlx::launch_key(kind, &settings, profile, adapter.as_deref());
         let (old_server, start_gen) = {
