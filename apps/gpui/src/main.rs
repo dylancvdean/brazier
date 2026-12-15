@@ -1642,6 +1642,40 @@ impl Desktop {
                         data["proposal"] = proposal.clone();
                         data["pending"] = pending.clone();
                     }
+                    // Desktop sessions have no browser screencast; restore the
+                    // newest recorded capture so reopened history still has a
+                    // live-looking viewport.
+                    if data["session"]["target"] == "desktop" {
+                        let latest =
+                            panels::entries(&data["steps"])
+                                .iter()
+                                .rev()
+                                .find_map(|step| {
+                                    let encoded =
+                                        step["result"]["screenshot_base64"].as_str()?.to_owned();
+                                    let mime = step["result"]["mime_type"]
+                                        .as_str()
+                                        .unwrap_or("image/png")
+                                        .to_owned();
+                                    Some((encoded, mime))
+                                });
+                        if let Some((encoded, mime)) = latest {
+                            use base64::Engine as _;
+                            if let Ok(bytes) =
+                                base64::engine::general_purpose::STANDARD.decode(encoded)
+                            {
+                                let format = if mime == "image/jpeg" {
+                                    ImageFormat::Jpeg
+                                } else {
+                                    ImageFormat::Png
+                                };
+                                self.preview = Some((
+                                    id.clone(),
+                                    std::sync::Arc::new(Image::from_bytes(format, bytes)),
+                                ));
+                            }
+                        }
+                    }
                 }
                 if page == Page::Memories {
                     if let Some(chars) = data["preferences"]["recall_chars"].as_u64() {

@@ -19,6 +19,8 @@ pub(crate) struct Controls {
     confirmation: Option<(String, Page, Mode)>,
     adapter: Adapter,
     address: Entity<InputState>,
+    viewport_focus: FocusHandle,
+    pending_desktop: Option<String>,
     pub(crate) fullscreen: Option<(String, bool)>,
     pub(crate) agent_without_asking: bool,
     pub(crate) auto_approved: std::collections::HashSet<String>,
@@ -51,12 +53,15 @@ impl Controls {
             auto_armed: false,
             last_scroll: None,
             address: cx.new(|cx| InputState::new(window, cx).placeholder("https://")),
+            viewport_focus: cx.focus_handle(),
+            pending_desktop: None,
         }
     }
 
     pub(crate) fn reset_permissions(&mut self) {
         self.mode = Mode::Ask;
         self.confirmation = None;
+        self.pending_desktop = None;
         self.auto_approved.clear();
     }
 
@@ -196,6 +201,63 @@ fn permission_labels(mode: Mode) -> (&'static str, &'static str) {
     }
 }
 
+fn desktop_permissions_ready(permissions: &Value) -> bool {
+    permissions["screen_capture"] == "granted" && permissions["input_injection"] == "granted"
+}
+
+fn has_missing_os_permissions(permissions: &Value) -> bool {
+    ["screen_capture", "input_injection"].iter().any(|key| {
+        matches!(permissions[*key].as_str(), Some("denied" | "missing"))
+    })
+}
+
+fn pending_user_question(steps: &Value) -> Option<String> {
+    for step in entries(steps).iter().rev() {
+        if step["role"] == "user" {
+            return None;
+        }
+        let result = &step["result"];
+        if result["status"] == "waiting_for_user" {
+            let message = text(&result["message"]);
+            let question = text(&step["action"]["question"]);
+            let prompt = if !message.trim().is_empty() {
+                message
+            } else if !question.trim().is_empty() {
+                question
+            } else {
+                "The model asked for input.".to_owned()
+            };
+            return Some(prompt);
+        }
+    }
+    None
+}
+
+fn desktop_start_blocker(
+    local_control: bool,
+    permissions: &Value,
+    selected_desktop: bool,
+    mode: Mode,
+) -> Option<&'static str> {
+    if !selected_desktop {
+        return None;
+    }
+    if mode == Mode::BrowserOnly {
+        return Some("Desktop control is disabled in Browser only mode.");
+    }
+    if !local_control {
+        return Some(
+            "Desktop control must be authorized on the local daemon host. Remote connections can run browser sessions.",
+        );
+    }
+    if !desktop_permissions_ready(permissions) {
+        return Some(
+            "Grant screen capture and input injection permissions before starting desktop control.",
+        );
+    }
+    None
+}
+
 impl Desktop {
     pub(crate) fn advance_computer_auto(&mut self, cx: &mut Context<Self>) {
         if !self.computer.auto_loop || self.busy || !self.computer.auto_armed {
@@ -235,9 +297,14 @@ impl Desktop {
             let action_kind = text(&last["action"]["type"]);
             let status = text(&last["result"]["status"]);
             if action_kind == "terminate"
-                || matches!(status.as_str(), "refused" | "denied" | "failed" | "error")
+                || matches!(
+                    status.as_str(),
+                    "refused" | "denied" | "failed" | "error" | "waiting_for_user"
+                )
             {
-                self.computer.auto_session = None;
+                if status != "waiting_for_user" {
+                    self.computer.auto_session = None;
+                }
                 self.computer.auto_armed = false;
                 return;
             }
@@ -345,7 +412,17 @@ impl Desktop {
             .when(!local, |d| d.child(caption("Unattended modes require the local desktop owner.", cx)));
         if let Some(option) = self.staged_permission().filter(|_| local) {
             let (label, detail) = permission_labels(option);
-            let warning = format!("{detail} Only use this mode with a trusted task. Esc still stops desktop control.");
+            let warning = match option {
+                Mode::SkipPermissions => format!(
+                    "{detail} Unattended mode: routine browser actions run without asking, while sensitive actions still require approval. Only use this mode with a trusted task. The orange safety indicator and Esc emergency stop remain active."
+                ),
+                Mode::AllowAll => format!(
+                    "{detail} Unattended mode: every supported action runs without asking first. Only use this mode with a trusted task. The orange safety indicator and Esc emergency stop remain active."
+                ),
+                _ => format!(
+                    "{detail} Only use this mode with a trusted task. The orange safety indicator and Esc emergency stop remain active."
+                ),
+            };
             picker = picker
                 .child(notice(&warning, cx).mx_0())
                 .child(toolbar()
@@ -388,7 +465,185 @@ impl Desktop {
             .child(choices)
     }
 
+    fn desktop_task_form(&self, cx: &Context<Self>) -> Div {
+        let input = self.fields.desktop.clone();
+        let submit = move |view: &mut Desktop, cx: &mut Context<Desktop>| {
+            let value = input.read(cx).value().trim().to_owned();
+            if !view.busy && !value.is_empty() {
+                view.computer.pending_desktop = Some(value);
+                cx.notify();
+            }
+        };
+        let keyboard = Rc::new(submit);
+        let click = keyboard.clone();
+        let state = self.fields.desktop.clone();
+        row()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .capture_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
+                        let key = &event.keystroke;
+                        if key.key == "enter"
+                            && !key.modifiers.shift
+                            && !key.modifiers.alt
+                            && !state.read(cx).is_composing()
+                            && v.picker.is_none()
+                            && v.after_discard.is_none()
+                        {
+                            w.prevent_default();
+                            cx.stop_propagation();
+                            keyboard(v, cx);
+                        }
+                    }))
+                    .child(crate::ember::field(&self.fields.desktop, cx)),
+            )
+            .child(
+                control("Start desktop task", "Start desktop task", true, cx)
+                    .on_click(cx.listener(move |v, _, _, cx| click(v, cx))),
+            )
+    }
+
+    fn desktop_consent_card(&self, goal: &str, mode: Mode, cx: &Context<Self>) -> Div {
+        let (_, mode_detail) = permission_labels(mode);
+        let task: String = goal.chars().take(140).collect();
+        section_card(cx)
+            .child(section_title("Allow this session to control this computer?"))
+            .child(caption(
+                "The model can see your display and request mouse and keyboard actions. The orange safety indicator stays visible until control is released. Press Esc anywhere to stop.",
+                cx,
+            ))
+            .child(caption(format!("Task: {task}"), cx))
+            .child(caption(format!("Permission mode: {mode_detail}"), cx))
+            .when(browser::mode_is_elevated(mode), |d| {
+                d.child(crate::ember::notice_kind(
+                    "Unattended mode: the model can act without asking first. Only continue with a trusted task; the safety indicator and Esc emergency stop remain active.",
+                    crate::ember::NoticeKind::Warning,
+                    cx,
+                ).mx_0())
+            })
+            .child(
+                toolbar()
+                    .child(
+                        control("allow-desktop-control", "Allow Desktop Control", true, cx)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if v.busy {
+                                    return;
+                                }
+                                let Some(goal) = v.computer.pending_desktop.take() else {
+                                    return;
+                                };
+                                let mode = if v.panel["local_control"] != true
+                                    && browser::mode_is_elevated(v.computer.mode)
+                                {
+                                    Mode::Ask
+                                } else {
+                                    v.computer.mode
+                                };
+                                let local_control = v.panel["local_control"] == true;
+                                let permissions = v.panel["permissions"].clone();
+                                if let Some(blocker) = desktop_start_blocker(
+                                    local_control,
+                                    &permissions,
+                                    true,
+                                    mode,
+                                ) {
+                                    v.computer.pending_desktop = Some(goal);
+                                    v.notice = blocker.to_owned();
+                                    cx.notify();
+                                    return;
+                                }
+                                v.computer.desktop = true;
+                                v.start(Job::Work(A::Desktop(
+                                    goal,
+                                    v.computer_model().to_owned(),
+                                    v.computer.adapter,
+                                    mode,
+                                )));
+                                cx.notify();
+                            })),
+                    )
+                    .child(control("cancel-desktop-control", "Cancel", false, cx).on_click(
+                        cx.listener(|v, _, _, cx| {
+                            v.computer.pending_desktop = None;
+                            cx.notify();
+                        }),
+                    )),
+            )
+    }
+
+    fn desktop_permissions_card(
+        &self,
+        permissions: &Value,
+        check: A,
+        cx: &Context<Self>,
+    ) -> Div {
+        let screen_ok = permissions["screen_capture"] == "granted";
+        let input_ok = permissions["input_injection"] == "granted";
+        let settings_hint = text(&permissions["settings_hint"]);
+        let detail = text(&permissions["detail"]);
+        let mut card = section_card(cx)
+            .child(section_title("Desktop permissions required"))
+            .child(caption(
+                "Desktop control requires both screen capture and input injection permission before a task can run.",
+                cx,
+            ))
+            .child(toolbar()
+                .child(pill(
+                    format!("Screen capture · {}", text(&permissions["screen_capture"])),
+                    screen_ok,
+                    cx,
+                ))
+                .child(pill(
+                    format!("Input injection · {}", text(&permissions["input_injection"])),
+                    input_ok,
+                    cx,
+                )));
+        if !detail.is_empty() {
+            card = card.child(caption(detail, cx));
+        }
+        if !settings_hint.is_empty() {
+            card = card.child(hint(settings_hint, cx));
+        }
+        card.child(
+            crate::ember::notice_kind(
+                "Grant screen capture and input injection permissions before driving the desktop.",
+                crate::ember::NoticeKind::Warning,
+                cx,
+            )
+            .mx_0(),
+        )
+        .child(
+            toolbar()
+                .child(
+                    task(
+                        "request-desktop-permissions",
+                        "Request OS permissions",
+                        A::Permissions,
+                        cx,
+                    )
+                    .disabled(self.busy),
+                )
+                .child(
+                    task("check-desktop-permissions", "Check again", check, cx)
+                        .disabled(self.busy),
+                )
+                .child(
+                    task(
+                        "configure-desktop-permissions",
+                        "Configure desktop permissions",
+                        A::Visit(Page::Computer),
+                        cx,
+                    )
+                    .disabled(self.busy),
+                ),
+        )
+    }
+
     fn control_panel(&self, body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        let session_id = self.panel["session"]["id"].as_str().map(str::to_owned);
         let mut body = body.child(
             toolbar()
                 .justify_between()
@@ -406,15 +661,15 @@ impl Desktop {
                 ),
         );
         if let Some(step) = self.panel["step"].as_u64() {
-            body = body.child(
-                toolbar()
-                    .child(pill(format!("Step {step} of 12"), true, cx))
-                    .child(execution_location(
-                        &self.panel["location"],
-                        self.host_name(),
-                        cx,
-                    )),
-            );
+            let mut status_row = toolbar().child(pill(format!("Step {step} of 12"), true, cx));
+            if self.panel["location"].is_object() {
+                status_row = status_row.child(execution_location(
+                    &self.panel["location"],
+                    self.host_name(),
+                    cx,
+                ));
+            }
+            body = body.child(status_row);
         } else {
             body = body.child(pill(
                 format!("Execution host · {}", self.host_name()),
@@ -422,19 +677,54 @@ impl Desktop {
                 cx,
             ));
         }
-        if self.decision.is_none() {
-            return body.child(caption(self.status.clone(), cx));
-        }
-        let mut review = section_card(cx)
-            .child(section_title(text(&self.panel["goal"])))
-            .child(format_computer_action(&self.panel["action"], cx));
-        if let Some((_, image)) = &self.preview {
-            review = review.child(
+        body = body.child(
+            notice(
+                "The orange safety indicator stays visible while desktop control is active. Press Esc anywhere to stop and revoke control.",
+                cx,
+            )
+            .mx_0(),
+        );
+        if let Some((_, image)) = self.preview.as_ref().filter(|(key, _)| {
+            key == "desktop" || session_id.as_deref() == Some(key.as_str())
+        }) {
+            body = body.child(
                 card(cx, radius::GROUP)
                     .overflow_hidden()
                     .child(image_preview(image.clone())),
             );
         }
+        if let Some(thinking) = self
+            .panel["thinking"]
+            .as_str()
+            .filter(|thinking| !thinking.trim().is_empty())
+        {
+            body = body.child(
+                section_card(cx)
+                    .child(caption("Live progress", cx))
+                    .child(hint(thinking.to_owned(), cx)),
+            );
+        }
+        if let Some(question) = pending_user_question(&self.panel["steps"]) {
+            body = body.child(
+                section_card(cx)
+                    .bg(cx.theme().warning.opacity(0.08))
+                    .child(section_title("Information needed"))
+                    .child(caption(question, cx)),
+            );
+        }
+        if self.decision.is_none() {
+            let status = if self.status.trim().is_empty() {
+                "Desktop control is active…".to_owned()
+            } else {
+                self.status.clone()
+            };
+            return body
+                .child(caption(status, cx))
+                .child(self.history_card(&self.panel["steps"], cx));
+        }
+        let review = section_card(cx)
+            .child(section_title(text(&self.panel["goal"])))
+            .child(format_computer_action(&self.panel["action"], cx));
         let mut decisions = toolbar();
         for (label, allow) in [("Deny and stop", false), ("Approve once", true)] {
             decisions = decisions.child(control(label, label, allow, cx).on_click(cx.listener(
@@ -442,7 +732,6 @@ impl Desktop {
                     if let Some(sender) = v.decision.take() {
                         let _ = sender.send(allow);
                     }
-                    v.preview = None;
                     cx.notify();
                 },
             )));
@@ -450,11 +739,13 @@ impl Desktop {
         body.child(review
             .child(notice("After approving, switch to the intended window within four seconds. The action uses the current screen and focus.", cx).mx_0())
             .child(decisions))
+            .child(self.history_card(&self.panel["steps"], cx))
     }
 
     fn computer_panel(&self, body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let data = &self.panel;
         let permissions = &data["permissions"];
+        let local_control = data["local_control"] == true;
         let local = permissions.is_object();
         let mode = if data["local_control"] != true && browser::mode_is_elevated(self.computer.mode) {
             Mode::Ask
@@ -462,6 +753,7 @@ impl Desktop {
             self.computer.mode
         };
         let desktop = local && self.computer.desktop && mode != Mode::BrowserOnly;
+        let desktop_blocked = desktop && local && !desktop_permissions_ready(permissions);
         let mut target = toolbar();
         for (is_desktop, label) in [(false, "Browser"), (true, "This Computer")] {
             target = target.child(
@@ -469,25 +761,13 @@ impl Desktop {
                     .disabled(is_desktop && (!local || mode == Mode::BrowserOnly))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.computer.desktop = is_desktop;
+                        if !is_desktop {
+                            v.computer.pending_desktop = None;
+                        }
                         cx.notify();
                     })),
             );
         }
-        let start = if desktop {
-            form(
-                &self.fields.desktop,
-                "Start desktop task",
-                move |v, goal, _| A::Desktop(goal, v.computer_model().to_owned(), v.computer.adapter, mode),
-                cx,
-            )
-        } else {
-            form(
-                &self.fields.browser,
-                "Start session",
-                move |v, goal, _| A::StartBrowser(goal, v.computer_model().to_owned(), mode),
-                cx,
-            )
-        };
         let mut body = body
             .child(toolbar().justify_between()
                 .child(panel_title(Glyph::Monitor, "Computer Use", cx))
@@ -504,7 +784,14 @@ impl Desktop {
                 .child(toolbar().gap(px(space::LG))
                     .child(column().gap(px(space::XS)).child(caption("Target", cx)).child(target))
                     .child(self.adapter_selector(cx)))
-                .when(!local, |d| d.child(caption("Desktop control requires a local macOS or Linux host.", cx)))
+                .when(!local, |d| d.child(caption(
+                    if local_control {
+                        "Desktop control requires the local macOS or Linux host."
+                    } else {
+                        "Remote host restriction: desktop control must be authorized on the local daemon host. Only browser sessions can start from this connection."
+                    },
+                    cx,
+                )))
                 .child(toolbar().child(caption("Vision model", cx)).child(div().flex_1().min_w_0().child(self.model_button(cx))))
                 .child(self.permission_picker(mode, false, cx))
                 .child(
@@ -524,15 +811,50 @@ impl Desktop {
                     cx,
                 ))
                 .when(self.computer_model().is_empty(), |d| d.child(caption("Install a vision model to start a session.", cx)))
-                .when(self.staged_permission().is_none() && !self.computer_model().is_empty(), |d| d.child(start)));
+                .when(
+                    self.staged_permission().is_none()
+                        && !self.computer_model().is_empty()
+                        && desktop_blocked,
+                    |d| d.child(self.desktop_permissions_card(permissions, A::Visit(Page::Computer), cx)),
+                )
+                .when(
+                    self.staged_permission().is_none()
+                        && !self.computer_model().is_empty()
+                        && !desktop_blocked,
+                    |d| {
+                        if desktop {
+                            if let Some(goal) = self.computer.pending_desktop.clone() {
+                                d.child(self.desktop_consent_card(&goal, mode, cx))
+                            } else {
+                                d.child(self.desktop_task_form(cx))
+                            }
+                        } else {
+                            d.child(form(
+                                &self.fields.browser,
+                                "Start session",
+                                move |v, goal, _| {
+                                    A::StartBrowser(goal, v.computer_model().to_owned(), mode)
+                                },
+                                cx,
+                            ))
+                        }
+                    },
+                ));
         if local {
             let screen_ok = permissions["screen_capture"] == "granted";
             let input_ok = permissions["input_injection"] == "granted";
             let platform = text(&permissions["platform"]);
             let display_server = text(&permissions["display_server"]);
             let settings_hint = text(&permissions["settings_hint"]);
-            body = body.child(section_card(cx)
-                .child(section_title("OS permissions and desktop safety"))
+            let ready = desktop_permissions_ready(permissions);
+            let missing = has_missing_os_permissions(permissions);
+            let title = if !ready {
+                "Desktop permissions required"
+            } else {
+                "OS permissions and desktop safety"
+            };
+            let mut card = section_card(cx)
+                .child(section_title(title))
                 .when(!platform.is_empty() || !display_server.is_empty(), |d| {
                     d.child(caption(
                         [platform, display_server]
@@ -545,16 +867,25 @@ impl Desktop {
                 })
                 .child(toolbar()
                     .child(pill(format!("Screen capture · {}", text(&permissions["screen_capture"])), screen_ok, cx))
-                    .child(pill(format!("Input injection · {}", text(&permissions["input_injection"])), input_ok, cx)))
-                .when(!settings_hint.is_empty(), |d| d.child(hint(settings_hint, cx)))
-                .when(permissions["detail"].is_string(), |d| d.child(caption(text(&permissions["detail"]), cx)))
-                .when(!screen_ok || !input_ok, |d| {
-                    d.child(crate::ember::notice_kind(
-                        "Desktop control needs both screen capture and input injection permission before a desktop task can run.",
-                        crate::ember::NoticeKind::Warning,
-                        cx,
-                    ))
-                })
+                    .child(pill(format!("Input injection · {}", text(&permissions["input_injection"])), input_ok, cx)));
+            if !settings_hint.is_empty() {
+                card = card.child(hint(settings_hint, cx));
+            }
+            if permissions["detail"].is_string() {
+                card = card.child(caption(text(&permissions["detail"]), cx));
+            }
+            if !ready {
+                card = card.child(crate::ember::notice_kind(
+                    if missing {
+                        "Grant screen capture and input injection permission in your system settings before starting desktop control."
+                    } else {
+                        "Desktop control needs both screen capture and input injection permission before a desktop task can run."
+                    },
+                    crate::ember::NoticeKind::Warning,
+                    cx,
+                ).mx_0());
+            }
+            body = body.child(card
                 .child(toolbar()
                     .child(task("permissions", "Request OS permissions", A::Permissions, cx).disabled(self.busy))
                     .child(task("check-permissions", "Check again", A::Visit(Page::Computer), cx).disabled(self.busy))
@@ -751,81 +1082,121 @@ impl Desktop {
             body = body.child(section_card(cx)
                 .child(self.permission_picker(mode, session["target"] == "desktop", cx)));
         }
-        if session["target"] == "browser" && mode.is_some() {
-            if !split {
-                body = body.child(self.browser_viewport(id, false, cx));
-            }
-            let pending = &data["pending"];
-            let proposal = &data["proposal"];
-            if !pending.is_null() {
-                let deny = A::Review(id.to_owned(), pending.clone(), false);
-                let approve = A::Review(id.to_owned(), pending.clone(), true);
+        let desktop_session = session["target"] == "desktop";
+        if desktop_session {
+            if data["local_control"] != true {
                 body = body.child(
-                    card(cx, radius::CARD)
-                        .p(px(18.))
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .bg(cx.theme().warning.opacity(0.08))
-                        .border_color(cx.theme().warning.opacity(0.42))
-                        .child(
-                            row()
-                                .gap_2()
-                                .child(
-                                    Icon::new(Glyph::TriangleAlert)
-                                        .small()
-                                        .text_color(cx.theme().warning),
-                                )
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Approval needed"),
-                                ),
-                        )
-                        .when(
-                            pending["message"].as_str().is_some_and(|m| !m.is_empty()),
-                            |d| d.child(caption(text(&pending["message"]), cx)),
-                        )
-                        .child(execution_location(
-                            &pending["execution_location"],
-                            self.host_name(),
-                            cx,
-                        ))
-                        .child(format_computer_action(proposal, cx))
-                        .child(
-                            toolbar()
-                                .child(
-                                    control("deny", "Deny", false, cx)
-                                        .danger()
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(move |v, _, _, cx| {
-                                            v.start(Job::Work(deny.clone()));
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    control("approve", "Approve once", true, cx)
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(move |v, _, _, cx| {
-                                            v.start(Job::Work(approve.clone()));
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
+                    notice(
+                        "Desktop control must be authorized on the local daemon host. Remote connections can run browser sessions.",
+                        cx,
+                    )
+                    .mx_0(),
                 );
-            } else {
+            }
+            if let Some((_, image)) = self
+                .preview
+                .as_ref()
+                .filter(|(key, _)| key == id || key == "desktop")
+            {
+                body = body.child(
+                    card(cx, radius::GROUP)
+                        .overflow_hidden()
+                        .child(image_preview(image.clone())),
+                );
+            }
+            if data["permissions"].is_object() && !desktop_permissions_ready(&data["permissions"]) {
+                body = body.child(self.desktop_permissions_card(
+                    &data["permissions"],
+                    A::Visit(Page::Steps(id.to_owned())),
+                    cx,
+                ));
+            }
+        }
+        let pending = &data["pending"];
+        let proposal = &data["proposal"];
+        if !pending.is_null() {
+            let deny = A::Review(id.to_owned(), pending.clone(), false);
+            let approve = A::Review(id.to_owned(), pending.clone(), true);
+            body = body.child(
+                card(cx, radius::CARD)
+                    .p(px(18.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .bg(cx.theme().warning.opacity(0.08))
+                    .border_color(cx.theme().warning.opacity(0.42))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                Icon::new(Glyph::TriangleAlert)
+                                    .small()
+                                    .text_color(cx.theme().warning),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Approval needed"),
+                            ),
+                    )
+                    .when(
+                        pending["message"].as_str().is_some_and(|m| !m.is_empty()),
+                        |d| d.child(caption(text(&pending["message"]), cx)),
+                    )
+                    .child(execution_location(
+                        &pending["execution_location"],
+                        self.host_name(),
+                        cx,
+                    ))
+                    .child(format_computer_action(proposal, cx))
+                    .child(
+                        toolbar()
+                            .child(
+                                control("deny", "Deny", false, cx)
+                                    .danger()
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.start(Job::Work(deny.clone()));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                control("approve", "Approve once", true, cx)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.start(Job::Work(approve.clone()));
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        } else {
+            if let Some(question) = pending_user_question(&data["steps"]) {
+                body = body.child(
+                    section_card(cx)
+                        .bg(cx.theme().warning.opacity(0.08))
+                        .child(section_title("Information needed"))
+                        .child(caption(question, cx)),
+                );
+            }
+            if session["target"] == "browser" && mode.is_some() {
+                if !split {
+                    body = body.child(self.browser_viewport(id, false, cx));
+                }
                 let mut next = section_card(cx).child(section_title(if proposal.is_null() {
                     "Next step"
                 } else {
                     "Proposed step"
                 }));
                 if !proposal.is_null() {
-                    next = next.child(format_computer_action(proposal, cx)).child(task(
-                        "submit",
-                        "Submit step to host",
-                        A::Submit(id.to_owned(), proposal.clone()),
-                        cx,
-                    ));
+                    next = next
+                        .child(format_computer_action(proposal, cx))
+                        .child(task(
+                            "submit",
+                            "Submit step to host",
+                            A::Submit(id.to_owned(), proposal.clone()),
+                            cx,
+                        ));
                 }
                 let session_id = id.to_owned();
                 body = body.child(
@@ -845,8 +1216,12 @@ impl Desktop {
                 );
             }
         }
+        body.child(self.history_card(&data["steps"], cx))
+    }
+
+    fn history_card(&self, steps: &Value, cx: &Context<Self>) -> Div {
         let mut history = section_card(cx).child(section_title("Step and approval history"));
-        for step in entries(&data["steps"]) {
+        for step in entries(steps) {
             let status = text(&step["result"]["status"]);
             let status = if status == "refused" { "denied" } else { &status };
             let result_message = text(&step["result"]["message"]);
@@ -858,6 +1233,11 @@ impl Desktop {
                 String::new()
             };
             let role = text(&step["role"]);
+            let tone = if matches!(status, "waiting_for_user" | "needs_approval") {
+                crate::ember::Tone::Warning
+            } else {
+                crate::ember::Tone::from_status(status)
+            };
             history = history.child(
                 card(cx, radius::GROUP)
                     .flex()
@@ -884,7 +1264,7 @@ impl Desktop {
                                 .when(!status.is_empty(), |d| {
                                     d.child(crate::ember::badge(
                                         if status == "ok" { "ok" } else { status },
-                                        crate::ember::Tone::from_status(status),
+                                        tone,
                                         cx,
                                     ))
                                 }),
@@ -925,9 +1305,9 @@ impl Desktop {
                     ),
             );
         }
-        body.child(history.when(entries(&data["steps"]).is_empty(), |d| {
+        history.when(entries(steps).is_empty(), |d| {
             d.child(caption("No recorded steps yet.", cx))
-        }))
+        })
     }
 
     fn browser_viewport(&self, id: &str, split: bool, cx: &Context<Self>) -> Div {
@@ -993,6 +1373,12 @@ impl Desktop {
             let left_id = id.to_owned();
             let right_id = id.to_owned();
             let scroll_id = id.to_owned();
+            let key_id = id.to_owned();
+            let focus = self.computer.viewport_focus.clone();
+            let click_focus = focus.clone();
+            let right_focus = focus.clone();
+            let scroll_focus = focus.clone();
+            let key_focus = focus.clone();
             let coords = move |position: Point<Pixels>| {
                 let bounds = bounds.get()?;
                 let point = position - bounds.origin;
@@ -1001,11 +1387,13 @@ impl Desktop {
             };
             let right_coords = coords.clone();
             let scroll_coords = coords.clone();
+            let interactive = !pending && !self.busy && image_width > 0. && image_height > 0.;
             viewport = viewport.child(
                 div()
                     .when(split, |d| d.relative().flex_1().min_h_0())
                     .overflow_hidden()
                     .rounded(px(radius::GROUP))
+                    .track_focus(&focus)
                     .on_children_prepainted(move |children, _, _| {
                         prepaint_bounds.set(children.first().copied())
                     })
@@ -1013,13 +1401,14 @@ impl Desktop {
                         img.absolute().inset_0().h_full()
                     }))
                     .id("browser-preview")
-                    .when(!pending && !self.busy && image_width > 0. && image_height > 0., |d| {
+                    .when(interactive, |d| {
                         d.cursor_pointer().on_click(cx.listener(
-                            move |v, event: &ClickEvent, _, cx| {
+                            move |v, event: &ClickEvent, w, cx| {
                                 if matches!(event, ClickEvent::Keyboard(_)) {
                                     return;
                                 }
                                 if let Some((x, y)) = coords(event.position()) {
+                                        click_focus.focus(w, cx);
                                         v.start(Job::Work(A::Submit(
                                             left_id.clone(),
                                             json!({"type":"left_click","x":x,"y":y}),
@@ -1030,14 +1419,16 @@ impl Desktop {
                         ))
                         .on_mouse_up(MouseButton::Right, cx.listener(move |v, event: &MouseUpEvent, w, cx| {
                             if let Some((x, y)) = right_coords(event.position) {
+                                right_focus.focus(w, cx);
                                 w.prevent_default();
                                 cx.stop_propagation();
                                 v.start(Job::Work(A::Submit(right_id.clone(), json!({"type":"right_click","x":x,"y":y}))));
                                 cx.notify();
                             }
                         }))
-                        .on_scroll(cx.listener(move |v, event: &ScrollEvent, _, cx| {
+                        .on_scroll(cx.listener(move |v, event: &ScrollEvent, w, cx| {
                             if let Some((x, y)) = scroll_coords(event.position) {
+                                scroll_focus.focus(w, cx);
                                 cx.stop_propagation();
                                 let now = Instant::now();
                                 if v.computer.last_scroll.as_ref().is_some_and(|(id, last)| id == &scroll_id && now.duration_since(*last) < Duration::from_millis(150)) {
@@ -1049,6 +1440,26 @@ impl Desktop {
                                     "delta_x":-delta.x.as_f32(),"delta_y":-delta.y.as_f32()}))));
                                 cx.notify();
                             }
+                        }))
+                        .on_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
+                            let keystroke = &event.keystroke;
+                            if keystroke.key.eq_ignore_ascii_case("escape")
+                                && v.computer.fullscreen.is_some()
+                            {
+                                return;
+                            }
+                            let Some(action) = browser::viewport_key_action(
+                                &keystroke.key,
+                                keystroke.key_char.as_deref(),
+                                keystroke.modifiers,
+                            ) else {
+                                return;
+                            };
+                            key_focus.focus(w, cx);
+                            w.prevent_default();
+                            cx.stop_propagation();
+                            v.start(Job::Work(A::Submit(key_id.clone(), action)));
+                            cx.notify();
                         }))
                     }),
             );
@@ -1071,6 +1482,20 @@ impl Desktop {
                         "Capture a preview or navigate to an HTTPS address.",
                         cx,
                     )),
+            );
+        }
+        if !pending
+            && !self.busy
+            && self.preview.as_ref().is_some_and(|(key, _)| key == id)
+        {
+            viewport = viewport.child(hint("Click or type to drive the browser", cx));
+        }
+        if !pending && self.busy {
+            viewport = viewport.child(
+                row()
+                    .gap_1()
+                    .child(crate::ember::spinner(cx))
+                    .child(caption("Working…", cx)),
             );
         }
         if !pending {
@@ -1160,10 +1585,18 @@ pub(crate) fn format_computer_action(action: &Value, cx: &App) -> Div {
             }
         }
         "left_click_drag" => match (
-            action["start_x"].as_f64().or_else(|| action["x"].as_f64()),
-            action["start_y"].as_f64().or_else(|| action["y"].as_f64()),
-            action["end_x"].as_f64().or_else(|| action["coordinate"].as_array().and_then(|a| a.first()).and_then(Value::as_f64)),
-            action["end_y"].as_f64().or_else(|| action["coordinate"].as_array().and_then(|a| a.get(1)).and_then(Value::as_f64)),
+            action["start_x"].as_f64()
+                .or_else(|| action["start_coordinate"].as_array().and_then(|a| a.first()).and_then(Value::as_f64))
+                .or_else(|| action["x"].as_f64()),
+            action["start_y"].as_f64()
+                .or_else(|| action["start_coordinate"].as_array().and_then(|a| a.get(1)).and_then(Value::as_f64))
+                .or_else(|| action["y"].as_f64()),
+            action["end_x"].as_f64()
+                .or_else(|| action["coordinate"].as_array().and_then(|a| a.first()).and_then(Value::as_f64))
+                .or_else(|| action["end_coordinate"].as_array().and_then(|a| a.first()).and_then(Value::as_f64)),
+            action["end_y"].as_f64()
+                .or_else(|| action["coordinate"].as_array().and_then(|a| a.get(1)).and_then(Value::as_f64))
+                .or_else(|| action["end_coordinate"].as_array().and_then(|a| a.get(1)).and_then(Value::as_f64)),
         ) {
             (Some(sx), Some(sy), Some(ex), Some(ey)) => {
                 format!("Drag ({sx:.0}, {sy:.0}) → ({ex:.0}, {ey:.0})")
@@ -1203,8 +1636,22 @@ pub(crate) fn format_computer_action(action: &Value, cx: &App) -> Div {
         },
         "visit_url" => format!("Open {}", truncate(&text(&action["url"]), 160)),
         "web_search" => format!("Web search: {}", truncate(&text(&action["query"]), 120)),
-        "wait" => format!("Wait {} ms", action["duration"].as_u64().unwrap_or(1000)),
-        "memorize" => format!("Remember: {}", truncate(&text(&action["content"]), 120)),
+        "screenshot" => "Capture screenshot".into(),
+        "wait" => format!(
+            "Wait {} ms",
+            action["milliseconds"]
+                .as_u64()
+                .or_else(|| action["duration"].as_u64())
+                .unwrap_or(1000)
+        ),
+        "memorize" => {
+            let fact = if action["fact"].is_string() {
+                text(&action["fact"])
+            } else {
+                text(&action["content"])
+            };
+            format!("Remember: {}", truncate(&fact, 120))
+        }
         "ask_user" => format!("Ask user: {}", truncate(&text(&action["question"]), 120)),
         "terminate" => match action["response"].as_str() {
             Some(response) if !response.is_empty() => {
@@ -1235,8 +1682,66 @@ pub(crate) fn format_computer_action(action: &Value, cx: &App) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::previous_url;
+    use super::{
+        desktop_permissions_ready, desktop_start_blocker, has_missing_os_permissions,
+        pending_user_question, previous_url,
+    };
+    use brazier_protocol::computer_types::ComputerPermissionMode as Mode;
     use serde_json::json;
+
+    #[test]
+    fn pending_question_restores_until_a_new_user_answer() {
+        let waiting = json!([
+            {"role":"user","content":"Do it"},
+            {"role":"tool","action":{"type":"left_click","x":1,"y":2},"result":{"status":"ok"}},
+            {"role":"tool","action":{"type":"ask_user","question":"Which plan?"},"result":{"status":"waiting_for_user","message":"Which plan?"}}
+        ]);
+        assert_eq!(
+            pending_user_question(&waiting).as_deref(),
+            Some("Which plan?")
+        );
+        let answered = json!([
+            {"role":"user","content":"Do it"},
+            {"role":"tool","action":{"type":"ask_user","question":"Which plan?"},"result":{"status":"waiting_for_user","message":"Which plan?"}},
+            {"role":"user","content":"The pro plan"}
+        ]);
+        assert_eq!(pending_user_question(&answered), None);
+        let only_action = json!([
+            {"role":"tool","action":{"type":"ask_user","question":"Creds?"},"result":{"status":"waiting_for_user"}}
+        ]);
+        assert_eq!(pending_user_question(&only_action).as_deref(), Some("Creds?"));
+    }
+
+    #[test]
+    fn desktop_permissions_and_remote_restrictions_gate_start() {
+        let ready = json!({"screen_capture":"granted","input_injection":"granted"});
+        assert!(desktop_permissions_ready(&ready));
+        assert!(!has_missing_os_permissions(&ready));
+        let missing = json!({"screen_capture":"denied","input_injection":"granted"});
+        assert!(!desktop_permissions_ready(&missing));
+        assert!(has_missing_os_permissions(&missing));
+        assert!(desktop_start_blocker(false, &ready, true, Mode::Ask).is_some());
+        assert!(desktop_start_blocker(true, &missing, true, Mode::Ask).is_some());
+        assert!(desktop_start_blocker(true, &ready, true, Mode::BrowserOnly).is_some());
+        assert!(desktop_start_blocker(true, &ready, true, Mode::Ask).is_none());
+        assert!(desktop_start_blocker(true, &ready, true, Mode::AllowAll).is_none());
+        assert!(desktop_start_blocker(true, &ready, false, Mode::Ask).is_none());
+    }
+
+    #[test]
+    fn permission_labels_cover_all_modes() {
+        for mode in [
+            Mode::Ask,
+            Mode::BrowserOnly,
+            Mode::SkipPermissions,
+            Mode::AllowAll,
+        ] {
+            let (label, detail) = super::permission_labels(mode);
+            assert!(!label.is_empty() && !detail.is_empty());
+        }
+        assert!(crate::workspace::browser::mode_is_elevated(Mode::AllowAll));
+        assert!(!crate::workspace::browser::mode_is_elevated(Mode::Ask));
+    }
 
     #[test]
     fn back_moves_through_recorded_pages_without_alternating() {
