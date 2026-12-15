@@ -35,6 +35,7 @@ pub fn should_route_voice_to_background(
     word_count(trimmed) > 8
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceRouteDecision {
     /// `neither`: PersonaPlex answers; nothing is stored or submitted.
@@ -47,6 +48,7 @@ pub enum VoiceRouteDecision {
 
 /// Decide what happens to a finalized transcript. The Agent target is an
 /// explicit destination, not a hint for the background-routing classifier.
+#[allow(dead_code)]
 pub fn route_voice_transcript(
     config: &VoiceConfig,
     text: &str,

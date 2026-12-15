@@ -1615,3 +1615,467 @@ async fn computer_auto_advances_browser_steps_and_pauses_for_approval(cx: &mut T
     })
     .await;
 }
+
+fn start_chat_turn(
+    view: &Entity<Desktop>,
+    requests: &mut UnboundedReceiver<Job>,
+    w: &mut Window,
+    cx: &mut App,
+    chat: &str,
+    prompt: &str,
+) -> uuid::Uuid {
+    let expected_prompt = prompt.to_owned();
+    view.update(cx, |v, cx| {
+        v.page = Page::Chat;
+        v.model = "model".into();
+        if v.chat != chat {
+            v.receive(Event::Thread(chat.into(), vec![]), w, cx);
+        }
+        v.draft
+            .update(cx, |draft, cx| draft.set_value(prompt, w, cx));
+        v.send(w, cx);
+    });
+    match requests.try_recv() {
+        Ok(Job::Turn(id, job)) if matches!(&*job, Job::Send { prompt, .. } if prompt == &expected_prompt) => {
+            id
+        }
+        _ => panic!("expected chat turn"),
+    }
+}
+
+#[gpui_kit::test]
+async fn chat_turns_queue_and_drain_without_losing_correlation(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let first_id = start_chat_turn(view, requests, w, cx, "chat-queue", "First");
+        view.update(cx, |v, cx| {
+            v.draft
+                .update(cx, |draft, cx| draft.set_value("Second", w, cx));
+            v.send(w, cx);
+            assert!(requests.try_recv().is_err());
+            let key = v.chat_coordinator_key();
+            let snapshot = v.coordinators[&key].snapshot();
+            assert_eq!(snapshot.queue.len(), 1);
+            assert_eq!(snapshot.queue[0].text, "Second");
+            let active = snapshot.active_correlation_id.unwrap();
+            assert_eq!(active, first_id.to_string());
+            assert!(v.streaming);
+        });
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Turn(
+                    0,
+                    first_id,
+                    Box::new(Event::StreamFinished("chat-queue".into(), Ok(()))),
+                ),
+                w,
+                cx,
+            );
+        });
+        let Ok(Job::Turn(second_id, second_job)) = requests.try_recv() else {
+            panic!("queued turn did not start");
+        };
+        assert_ne!(second_id, first_id);
+        assert!(matches!(&*second_job, Job::Send { prompt, .. } if prompt == "Second"));
+        view.update(cx, |v, cx| {
+            assert!(v.streaming);
+            assert_eq!(v.turn_id, Some(second_id));
+            v.receive(
+                Event::Turn(0, first_id, Box::new(Event::Delta("stale".into()))),
+                w,
+                cx,
+            );
+            assert!(v.reply.is_empty());
+            v.receive(
+                Event::Turn(0, second_id, Box::new(Event::Delta("fresh".into()))),
+                w,
+                cx,
+            );
+            assert_eq!(v.reply, "fresh");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn active_chat_turn_does_not_block_generate_agent_downloads_or_models(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let _chat_id = start_chat_turn(view, requests, w, cx, "chat-concurrent", "Question");
+        view.update(cx, |v, _cx| {
+            assert!(v.streaming);
+            assert!(!v.busy);
+            v.start(Job::Work(Command::Generate(
+                "image".into(),
+                "model".into(),
+                json!({"prompt": "forest"}),
+                Default::default(),
+            )));
+            assert!(!v.busy);
+            assert!(v.foreground_controls.is_some());
+            assert!(v.streaming);
+        });
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Controlled(Command::Generate(..), _))
+        ));
+        view.update(cx, |v, _| {
+            v.start(Job::Work(Command::Run(
+                "session".into(),
+                "agent work".into(),
+            )));
+            v.start(Job::Work(Command::Download(
+                "model".into(),
+                "download-1".into(),
+            )));
+            v.start(Job::Work(Command::Visit(Page::Models)));
+        });
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Run(session, prompt))) if session == "session" && prompt == "agent work"
+        ));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Download(_, id))) if id == "download-1"
+        ));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Visit(Page::Models)))
+        ));
+        view.update(cx, |v, cx| {
+            assert_eq!(v.download_in_flight, 1);
+            assert!(v.streaming && !v.busy);
+            v.receive(
+                Event::OperationFinished(
+                    0,
+                    1,
+                    crate::session::JobKind::Generate,
+                    "generate:image".into(),
+                    Ok(()),
+                ),
+                w,
+                cx,
+            );
+            assert!(v.streaming, "generate completion keeps the chat turn alive");
+            assert!(v.foreground_controls.is_none());
+            v.receive(
+                Event::OperationFinished(
+                    0,
+                    2,
+                    crate::session::JobKind::Download,
+                    "download:model:download-1".into(),
+                    Ok(()),
+                ),
+                w,
+                cx,
+            );
+            assert_eq!(v.download_in_flight, 0);
+            assert!(v.streaming);
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn operation_completion_and_scoped_events_update_only_their_target(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.connection_generation = 2;
+            v.busy = true;
+            v.streaming = true;
+            v.turn_id = Some(uuid::Uuid::new_v4());
+            v.receive(
+                Event::OperationFinished(
+                    2,
+                    1,
+                    crate::session::JobKind::Generate,
+                    "generate:image".into(),
+                    Err(anyhow::anyhow!("generation failed")),
+                ),
+                w,
+                cx,
+            );
+            assert!(
+                v.busy,
+                "a non-exclusive operation cannot clear exclusive busy"
+            );
+            assert!(
+                v.streaming,
+                "a non-exclusive operation cannot end a chat turn"
+            );
+            assert_eq!(v.status, "generation failed");
+            v.receive(
+                Event::OperationFinished(
+                    2,
+                    2,
+                    crate::session::JobKind::Exclusive,
+                    "configure".into(),
+                    Ok(()),
+                ),
+                w,
+                cx,
+            );
+            assert!(!v.busy);
+            assert!(v.streaming);
+            v.status.clear();
+            v.receive(
+                Event::Scoped(1, 5, Box::new(Event::Status("stale host event".into()))),
+                w,
+                cx,
+            );
+            assert!(v.status.is_empty());
+            v.receive(
+                Event::Scoped(2, 6, Box::new(Event::Status("current host event".into()))),
+                w,
+                cx,
+            );
+            assert_eq!(v.status, "current host event");
+            v.busy = true;
+            v.receive(
+                Event::OperationFinished(
+                    1,
+                    9,
+                    crate::session::JobKind::Exclusive,
+                    "configure".into(),
+                    Ok(()),
+                ),
+                w,
+                cx,
+            );
+            assert!(
+                v.busy,
+                "stale-host completion cannot clear current busy state"
+            );
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_run_coordination_tracks_task_and_approval_alongside_chat(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let chat_turn = start_chat_turn(view, requests, w, cx, "chat-agent", "Chat question");
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::AgentSent(
+                    "agent task".into(),
+                    json!({"id": "run-1", "sessionId": "task-session"}),
+                ),
+                w,
+                cx,
+            );
+            let agent_key = Desktop::agent_coordinator_key("task-session");
+            let agent = v.coordinators[&agent_key].snapshot();
+            assert_eq!(agent.task.as_ref().unwrap().status.as_str(), "running");
+            assert!(agent.active_correlation_id.is_some());
+            let chat_key = v.chat_coordinator_key();
+            assert_eq!(
+                v.coordinators[&chat_key]
+                    .snapshot()
+                    .active_correlation_id,
+                Some(chat_turn.to_string())
+            );
+            // Agent events mutate the agent coordinator only; the chat turn
+            // remains active and untouched.
+            v.receive(
+                Event::AgentEvent(
+                    0,
+                    "task-session".into(),
+                    "run-1".into(),
+                    json!({"type":"run-started","sequence":1}),
+                ),
+                w,
+                cx,
+            );
+            v.receive(
+                Event::AgentEvent(
+                    0,
+                    "task-session".into(),
+                    "run-1".into(),
+                    json!({"type":"tool-completed","sequence":2,"toolCallId":"c1","tool":"shell","output":"1 test failed"}),
+                ),
+                w,
+                cx,
+            );
+            let agent = v.coordinators[&agent_key].snapshot();
+            assert_eq!(agent.task.as_ref().unwrap().confirmed_results, vec!["1 test failed"]);
+            v.receive(
+                Event::AgentEvent(
+                    0,
+                    "task-session".into(),
+                    "run-1".into(),
+                    json!({
+                        "type":"approval-required",
+                        "sequence":3,
+                        "approval": {
+                            "id":"ap-1",
+                            "tool":"shell_run",
+                            "summary":"Run rm -rf build",
+                            "risk":"destructive",
+                            "environment":"host",
+                            "execution_location":{"kind":"daemon","daemon_instance_id":"d1","daemon_display_name":"Lab GPU","platform":"linux","arch":"x64"}
+                        }
+                    }),
+                ),
+                w,
+                cx,
+            );
+            let agent = v.coordinators[&agent_key].snapshot();
+            assert_eq!(agent.pending_approval.as_ref().unwrap().approval_id, "ap-1");
+            assert_eq!(
+                agent.pending_approval.as_ref().unwrap().execution_location.daemon_display_name,
+                "Lab GPU"
+            );
+            v.receive(
+                Event::AgentEvent(
+                    0,
+                    "task-session".into(),
+                    "run-1".into(),
+                    json!({"type":"approval-resolved","sequence":4,"approvalId":"ap-1"}),
+                ),
+                w,
+                cx,
+            );
+            assert!(v.coordinators[&agent_key].snapshot().pending_approval.is_none());
+            v.receive(
+                Event::AgentEvent(
+                    0,
+                    "task-session".into(),
+                    "run-1".into(),
+                    json!({"type":"run-completed","sequence":5,"summary":{"text":"All done."}}),
+                ),
+                w,
+                cx,
+            );
+            let agent = v.coordinators[&agent_key].snapshot();
+            assert_eq!(agent.task.as_ref().unwrap().status.as_str(), "completed");
+            assert!(agent.active_correlation_id.is_none());
+            assert_eq!(
+                v.coordinators[&chat_key]
+                    .snapshot()
+                    .active_correlation_id,
+                Some(chat_turn.to_string())
+            );
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn voice_transcript_queues_behind_chat_turn_and_fails_closed(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let chat_turn = start_chat_turn(view, requests, w, cx, "chat-voice", "Typed first");
+        view.update(cx, |v, cx| {
+            v.voice_config.voice_session_target =
+                crate::domains::voice::config::VoiceSessionTarget::Chat;
+            v.voice_config.voice_background_routing =
+                crate::domains::voice::config::VoiceBackgroundRouting::Always;
+            v.voice_live = true;
+            v.route_voice_transcript("Spoken second", cx);
+            let key = v.chat_coordinator_key();
+            let snapshot = v.coordinators[&key].snapshot();
+            assert_eq!(snapshot.queue.len(), 1);
+            assert_eq!(snapshot.queue[0].text, "Spoken second");
+            assert_eq!(
+                snapshot.active_correlation_id,
+                Some(chat_turn.to_string())
+            );
+            assert_eq!(v.voice.route_status, "Queued: “Spoken second”");
+            // Duplicate echo within the dedupe window is ignored.
+            v.route_voice_transcript("Spoken second", cx);
+            assert_eq!(v.coordinators[&key].snapshot().queue.len(), 1);
+
+            // Approval: ambiguous answers fail closed and keep the call held.
+            v.voice_config.voice_session_target =
+                crate::domains::voice::config::VoiceSessionTarget::Agent;
+            v.voice_agent_session = Some("voice-agent".into());
+            let agent_key = v.ensure_agent_coordinator("voice-agent");
+            v.coordinate_agent_started("voice-agent", "run-v", "Clean up");
+            v.receive(
+                Event::AgentEvent(
+                    0,
+                    "voice-agent".into(),
+                    "run-v".into(),
+                    json!({
+                        "type":"approval-required",
+                        "approval":{
+                            "id":"ap-voice",
+                            "tool":"shell_run",
+                            "summary":"Run rm -rf build",
+                            "risk":"destructive",
+                            "environment":"host",
+                            "execution_location":{"kind":"daemon","daemon_instance_id":"d1","daemon_display_name":"Lab GPU","platform":"linux","arch":"x64"}
+                        }
+                    }),
+                ),
+                w,
+                cx,
+            );
+            assert!(v.coordinators[&agent_key].snapshot().pending_approval.is_some());
+            v.route_voice_transcript("yes but only the temp files", cx);
+            assert!(v.coordinators[&agent_key].snapshot().pending_approval.is_some());
+            assert!(
+                v.voice
+                    .notice
+                    .contains("That was not a yes or a no")
+            );
+            v.route_voice_transcript("Yes", cx);
+            assert!(v.coordinators[&agent_key].snapshot().pending_approval.is_none());
+            // No queue_client in the fixture: the approved decision is not recorded,
+            // but the held call is no longer pending in the coordinator.
+            v.receive(
+                Event::Turn(
+                    0,
+                    chat_turn,
+                    Box::new(Event::StreamFinished("chat-voice".into(), Ok(()))),
+                ),
+                w,
+                cx,
+            );
+        });
+    })
+    .await;
+}
+
+#[test]
+fn job_kinds_separate_exclusive_transitions_from_concurrent_work() {
+    use crate::session::JobKind;
+    assert!(Job::Work(Command::Reconnect("lab".into())).is_exclusive());
+    assert!(Job::Connect(None).is_exclusive());
+    assert!(Job::Work(Command::Visit(Page::Models)).kind() == JobKind::Navigate);
+    assert!(
+        Job::Work(Command::Generate(
+            "image".into(),
+            "m".into(),
+            json!({}),
+            Default::default()
+        ))
+        .kind()
+            == JobKind::Generate
+    );
+    assert!(Job::Work(Command::Download("model".into(), "id".into())).kind() == JobKind::Download);
+    assert!(Job::Work(Command::Run("s".into(), "p".into())).kind() == JobKind::Agent);
+    assert!(
+        Job::Work(Command::Voice(
+            crate::domains::voice::types::VoiceAction::Start(Box::new(
+                crate::domains::voice::types::LiveSessionConfig {
+                    voice_model: "m".into(),
+                    persona: String::new(),
+                    speaker: String::new(),
+                    max_duration_ms: 0,
+                }
+            ))
+        ))
+        .kind()
+            == JobKind::Voice
+    );
+    assert!(
+        !Job::Work(Command::Generate(
+            "image".into(),
+            "m".into(),
+            json!({}),
+            Default::default()
+        ))
+        .is_exclusive()
+    );
+}

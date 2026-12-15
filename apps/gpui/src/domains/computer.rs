@@ -654,7 +654,7 @@ impl Desktop {
                         .on_click(cx.listener(
                         |v, _, _, cx| {
                             v.decision = None;
-                            v.cancel_foreground();
+                            v.cancel_desktop_control();
                             cx.notify();
                         },
                     )),

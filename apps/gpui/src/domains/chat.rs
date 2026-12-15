@@ -728,13 +728,11 @@ impl Desktop {
                                 b.bg(cx.theme().accent).text_color(cx.theme().primary)
                             })
                             .on_click(cx.listener(|v, _, w, cx| {
+                                v.loading_page = None;
+                                v.tools_request = true;
                                 v.start(Job::Work(Command::Visit(Page::Tools)));
-                                if v.busy {
-                                    v.loading_page = None;
-                                    v.tools_request = true;
-                                    v.picker = Some(Picker::Tools);
-                                    v.overlay_focus.focus(w, cx);
-                                }
+                                v.picker = Some(Picker::Tools);
+                                v.overlay_focus.focus(w, cx);
                                 cx.notify()
                             })),
                     ),

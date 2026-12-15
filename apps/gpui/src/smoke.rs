@@ -50,12 +50,18 @@ pub async fn run() -> Result<()> {
     let worker = tokio::spawn(session::run(requests, events));
     jobs.send(Job::Refresh)
         .map_err(|_| anyhow::anyhow!("Session worker exited"))?;
+    let first = responses.next().await;
+    let library = match first {
+        Some(Event::Scoped(_, _, event)) => *event,
+        Some(other) => other,
+        None => anyhow::bail!("No library response"),
+    };
+    ensure!(matches!(library, Event::Library(..)), "No library response");
     ensure!(
-        matches!(responses.next().await, Some(Event::Library(..))),
-        "No library response"
-    );
-    ensure!(
-        matches!(responses.next().await, Some(Event::Finished(Ok(())))),
+        matches!(
+            responses.next().await,
+            Some(Event::OperationFinished(_, _, _, _, Ok(())))
+        ),
         "Refresh failed"
     );
     let ready = start.elapsed().as_millis();
