@@ -289,8 +289,8 @@ pub(crate) async fn execute(
             }
             Edit::HubDownload(repo, engine, files) => {
                 queue_hub(api, repo, engine, files).await?;
-                *notice = "Download queued".into();
-                Page::Downloads
+                crate::session::refresh(api, events).await?;
+                return Ok(None);
             }
             Edit::ProbeRuntimes => {
                 let data = runtime_data(api, true).await?;
