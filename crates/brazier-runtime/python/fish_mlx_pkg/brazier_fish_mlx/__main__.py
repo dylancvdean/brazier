@@ -427,142 +427,178 @@ async def _serve(
         history: list[dict[str, Any]] = []
         vad = EnergyTurnDetector()
         cancel_generation = False
+        active_turn: asyncio.Task[None] | None = None
         loop = asyncio.get_running_loop()
 
         async def send_event(payload: dict[str, Any]) -> None:
             if not ws.closed:
                 await ws.send_str(json.dumps(payload))
 
+        async def cancel_active_turn() -> None:
+            nonlocal active_turn, cancel_generation
+            cancel_generation = True
+            if active_turn is not None and not active_turn.done():
+                active_turn.cancel()
+                try:
+                    await active_turn
+                except asyncio.CancelledError:
+                    pass
+            active_turn = None
+
         async def run_turn(audio_pcm16: bytes | None) -> None:
             nonlocal cancel_generation
             cancel_generation = False
-            audio_turn = (
-                await loop.run_in_executor(executor, engine.encode_audio, audio_pcm16)
-                if audio_pcm16
-                else None
-            )
-            if cancel_generation:
-                return
-            messages = [{"role": "system", "content": instructions}, *history]
-            raw = await loop.run_in_executor(
-                executor, engine.generate, messages, tools, audio_turn
-            )
-            if cancel_generation:
-                return
-            spoken, tool_calls = parse_thinker_output(raw)
-            if audio_turn is not None:
-                history.append({"role": "user", "content": "", "_audio": audio_turn})
-                # Keep audio embeddings on the 6 most recent spoken user turns
-                # so follow-ups and post-tool continuations preserve what the
-                # user actually said while bounding memory.
-                audio_indices = [
-                    idx for idx, item in enumerate(history) if "_audio" in item
-                ]
-                for stale_idx in audio_indices[:-6]:
-                    history[stale_idx] = {
-                        "role": "user",
-                        "content": "[earlier spoken audio turn]",
-                    }
-            assistant_msg: dict[str, Any] = {
-                "role": "assistant",
-                "content": spoken,
-            }
-            if tool_calls:
-                assistant_msg["tool_calls"] = [
-                    {
-                        "function": {
-                            "name": tc["name"],
-                            "arguments": json.loads(tc["arguments"]),
+            try:
+                audio_turn = (
+                    await loop.run_in_executor(
+                        executor, engine.encode_audio, audio_pcm16
+                    )
+                    if audio_pcm16
+                    else None
+                )
+                if cancel_generation:
+                    return
+                messages = [{"role": "system", "content": instructions}, *history]
+                raw = await loop.run_in_executor(
+                    executor, engine.generate, messages, tools, audio_turn
+                )
+                if cancel_generation:
+                    return
+                spoken, tool_calls = parse_thinker_output(raw)
+                if audio_turn is not None:
+                    history.append({"role": "user", "content": "", "_audio": audio_turn})
+                    # Keep audio embeddings on the 6 most recent spoken user turns
+                    # so follow-ups and post-tool continuations preserve what the
+                    # user actually said while bounding memory.
+                    audio_indices = [
+                        idx for idx, item in enumerate(history) if "_audio" in item
+                    ]
+                    for stale_idx in audio_indices[:-6]:
+                        history[stale_idx] = {
+                            "role": "user",
+                            "content": "[earlier spoken audio turn]",
                         }
-                    }
-                    for tc in tool_calls
-                ]
-            history.append(assistant_msg)
-            if len(history) > 24:
-                del history[: len(history) - 24]
-
-            if spoken:
-                await send_event(
-                    {"type": "response.audio_transcript.delta", "delta": spoken}
-                )
-                pcm_out = await loop.run_in_executor(
-                    executor, engine.synthesize, spoken
-                )
-                if pcm_out and not cancel_generation:
-                    step = AUDIO_CHUNK_SAMPLES * 2
-                    # Send a small initial jitter buffer (400 ms) then pace
-                    # subsequent frames near real-time so GPUI's bounded
-                    # playback queue never drops chunks on longer replies and
-                    # response.cancel interrupts playback cleanly.
-                    jitter_chunks = 4
-                    for chunk_idx, offset in enumerate(range(0, len(pcm_out), step)):
-                        if cancel_generation or ws.closed:
-                            break
-                        chunk = pcm_out[offset : offset + step]
-                        await send_event(
-                            {
-                                "type": "response.audio.delta",
-                                "delta": base64.b64encode(chunk).decode("ascii"),
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": spoken,
+                }
+                if tool_calls:
+                    assistant_msg["tool_calls"] = [
+                        {
+                            "function": {
+                                "name": tc["name"],
+                                "arguments": json.loads(tc["arguments"]),
                             }
-                        )
-                        if chunk_idx + 1 >= jitter_chunks and offset + step < len(pcm_out):
-                            chunk_secs = (len(chunk) // 2) / OUTPUT_SAMPLE_RATE
-                            await asyncio.sleep(chunk_secs * 0.9)
+                        }
+                        for tc in tool_calls
+                    ]
+                history.append(assistant_msg)
+                if len(history) > 24:
+                    del history[: len(history) - 24]
 
-            for tc in tool_calls:
-                await send_event(
-                    {
-                        "type": "response.function_call_arguments.done",
-                        "call_id": tc["call_id"],
-                        "name": tc["name"],
-                        "arguments": tc["arguments"],
-                    }
-                )
+                if spoken:
+                    await send_event(
+                        {"type": "response.audio_transcript.delta", "delta": spoken}
+                    )
+                    pcm_out = await loop.run_in_executor(
+                        executor, engine.synthesize, spoken
+                    )
+                    if pcm_out and not cancel_generation:
+                        step = AUDIO_CHUNK_SAMPLES * 2
+                        # Send a small initial jitter buffer (400 ms) then pace
+                        # subsequent frames near real-time so GPUI's bounded
+                        # playback queue never drops chunks on longer replies and
+                        # response.cancel / barge-in interrupts playback cleanly.
+                        jitter_chunks = 4
+                        for chunk_idx, offset in enumerate(
+                            range(0, len(pcm_out), step)
+                        ):
+                            if cancel_generation or ws.closed:
+                                break
+                            chunk = pcm_out[offset : offset + step]
+                            await send_event(
+                                {
+                                    "type": "response.audio.delta",
+                                    "delta": base64.b64encode(chunk).decode("ascii"),
+                                }
+                            )
+                            if (
+                                chunk_idx + 1 >= jitter_chunks
+                                and offset + step < len(pcm_out)
+                            ):
+                                chunk_secs = (len(chunk) // 2) / OUTPUT_SAMPLE_RATE
+                                await asyncio.sleep(chunk_secs * 0.9)
 
-            await send_event({"type": "response.done"})
+                for tc in tool_calls:
+                    if cancel_generation:
+                        return
+                    await send_event(
+                        {
+                            "type": "response.function_call_arguments.done",
+                            "call_id": tc["call_id"],
+                            "name": tc["name"],
+                            "arguments": tc["arguments"],
+                        }
+                    )
+
+                if not cancel_generation:
+                    await send_event({"type": "response.done"})
+            except asyncio.CancelledError:
+                return
+
+        async def start_turn(audio_pcm16: bytes | None) -> None:
+            nonlocal active_turn
+            await cancel_active_turn()
+            active_turn = asyncio.create_task(run_turn(audio_pcm16))
 
         await send_event({"type": "session.created", "session": {"engine": "fish-mlx"}})
 
-        async for msg in ws:
-            if msg.type != WSMsgType.TEXT:
-                continue
-            try:
-                event = json.loads(msg.data)
-            except Exception:
-                continue
-            kind = event.get("type")
-            if kind == "session.update":
-                sess = event.get("session") or {}
-                if isinstance(sess.get("instructions"), str) and sess["instructions"].strip():
-                    instructions = sess["instructions"].strip()
-                if isinstance(sess.get("tools"), list):
-                    tools = sess["tools"]
-                await send_event({"type": "session.updated"})
-            elif kind == "input_audio_buffer.append":
-                b64 = event.get("audio")
-                if isinstance(b64, str) and b64:
-                    try:
-                        pcm = base64.b64decode(b64)
-                    except Exception:
-                        continue
-                    utterance = vad.push(pcm)
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    continue
+                try:
+                    event = json.loads(msg.data)
+                except Exception:
+                    continue
+                kind = event.get("type")
+                if kind == "session.update":
+                    sess = event.get("session") or {}
+                    if (
+                        isinstance(sess.get("instructions"), str)
+                        and sess["instructions"].strip()
+                    ):
+                        instructions = sess["instructions"].strip()
+                    if isinstance(sess.get("tools"), list):
+                        tools = sess["tools"]
+                    await send_event({"type": "session.updated"})
+                elif kind == "input_audio_buffer.append":
+                    b64 = event.get("audio")
+                    if isinstance(b64, str) and b64:
+                        try:
+                            pcm = base64.b64decode(b64)
+                        except Exception:
+                            continue
+                        utterance = vad.push(pcm)
+                        if utterance is not None:
+                            await start_turn(utterance)
+                elif kind == "input_audio_buffer.commit":
+                    utterance = vad.commit()
                     if utterance is not None:
-                        await run_turn(utterance)
-            elif kind == "input_audio_buffer.commit":
-                utterance = vad.commit()
-                if utterance is not None:
-                    await run_turn(utterance)
-            elif kind == "input_audio_buffer.clear":
-                vad.clear()
-            elif kind == "response.cancel":
-                cancel_generation = True
-            elif kind == "conversation.item.create":
-                item = event.get("item") or {}
-                if item.get("type") == "function_call_output":
-                    output = item.get("output", "")
-                    history.append({"role": "tool", "content": str(output)})
-            elif kind == "response.create":
-                await run_turn(None)
+                        await start_turn(utterance)
+                elif kind == "input_audio_buffer.clear":
+                    vad.clear()
+                elif kind == "response.cancel":
+                    await cancel_active_turn()
+                elif kind == "conversation.item.create":
+                    item = event.get("item") or {}
+                    if item.get("type") == "function_call_output":
+                        output = item.get("output", "")
+                        history.append({"role": "tool", "content": str(output)})
+                elif kind == "response.create":
+                    await start_turn(None)
+        finally:
+            await cancel_active_turn()
 
         return ws
 
