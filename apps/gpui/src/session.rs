@@ -3155,9 +3155,24 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[test]
     #[ignore = "requires adjacent built brazierd"]
-    async fn desktop_round_trip() -> Result<()> {
+    fn desktop_round_trip() -> Result<()> {
+        std::thread::Builder::new()
+            .name("desktop-round-trip".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| -> Result<()> {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(desktop_round_trip_inner())
+            })
+            .map_err(|error| anyhow::anyhow!("Spawn desktop round trip test: {error}"))?
+            .join()
+            .map_err(|_| anyhow::anyhow!("Desktop round trip test panicked"))?
+    }
+
+    async fn desktop_round_trip_inner() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let bin = std::env::current_exe()?
             .ancestors()
