@@ -230,7 +230,15 @@ pub fn plan_placement(
             })
             .unwrap_or_default();
         let ssd = total.saturating_sub(pool);
-        (-1, None, total - ssd, 0, ssd, pool)
+        let (layers, cpu_moe) = if user_pinned {
+            (
+                selected_layers,
+                profile.and_then(|profile| profile.n_cpu_moe),
+            )
+        } else {
+            (-1, None)
+        };
+        (layers, cpu_moe, total - ssd, 0, ssd, pool)
     } else {
         let (layers, cpu_moe) = if user_pinned {
             (
@@ -548,6 +556,25 @@ mod tests {
         assert_eq!(plan.gpu_bytes, Some(75));
         assert_eq!(plan.ram_bytes, Some(0));
         assert_eq!(plan.ssd_bytes, Some(25));
+    }
+
+    #[test]
+    fn macos_keeps_a_pinned_gpu_layer_count() {
+        let summary = summary("dense.gguf", &[(50, 0), (50, 0)], 0);
+        let profile = TextProfile {
+            gpu_layers: Some(1),
+            n_cpu_moe: Some(2),
+            ..TextProfile::default()
+        };
+        let plan = plan(
+            &summary,
+            &hardware("macos", None, Some(100)),
+            Some(&profile),
+            RuntimeTarget::Metal,
+        )
+        .unwrap();
+        assert_eq!(plan.gpu_layers, 1);
+        assert_eq!(plan.n_cpu_moe, Some(2));
     }
 
     #[test]
