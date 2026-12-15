@@ -1472,11 +1472,28 @@ async fn prepared_remote_model_survives_a_local_residency_poll(cx: &mut TestAppC
                 v.connection_generation,
                 v.residency_request,
                 json!({"model_id": null}),
-                Value::Null,
+                json!(null),
             ));
             assert_eq!(v.picker_model(), "remote-model");
             v.receive(Event::ModelResidency(json!({"model_id": null})), w, cx);
             assert_eq!(v.picker_model(), "");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn model_preparation_blocks_regeneration(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, _, cx| {
+        view.update(cx, |v, _| {
+            v.model_operation = Some(Command::Load("incoming".into()));
+            v.start(Job::Regenerate {
+                chat: "chat".into(),
+                model: "outgoing".into(),
+                history: Vec::new(),
+                options: v.chat_turn_options(),
+            });
+            assert!(requests.try_recv().is_err());
         });
     })
     .await;

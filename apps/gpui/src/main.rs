@@ -1584,6 +1584,9 @@ impl Desktop {
             return;
         }
         if matches!(job, Job::Send { .. } | Job::Regenerate { .. }) {
+            if self.model_operation.is_some() {
+                return;
+            }
             if let Job::Send { options, .. } | Job::Regenerate { options, .. } = &job {
                 self.chat_computer_active |= options.chat_computer.is_some();
             }

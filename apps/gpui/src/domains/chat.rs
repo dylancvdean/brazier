@@ -315,7 +315,9 @@ impl Desktop {
                         cx.notify();
                     })),
                 );
-            if !user && !self.busy && !self.watching && !self.streaming && !self.model.is_empty() {
+            if !user && !self.busy && !self.watching && !self.streaming
+                && self.model_operation.is_none() && !self.model.is_empty()
+            {
                 let parent_turn = text(&m["parent_id"]);
                 if !parent_turn.is_empty() {
                     header = header.child(
@@ -324,6 +326,9 @@ impl Desktop {
                             .size(px(22.))
                             .text_color(cx.theme().muted_foreground)
                             .on_click(cx.listener(move |v, _, _, cx| {
+                                if v.model_operation.is_some() {
+                                    return;
+                                }
                                 v.leaf = Some(parent_turn.clone());
                                 v.start(Job::Regenerate {
                                     chat: v.chat.clone(),
@@ -373,14 +378,14 @@ impl Desktop {
                             })),
                     );
                 }
-                if !self.model.is_empty() {
+                if self.model_operation.is_none() && !self.model.is_empty() {
                     header = header.child(
                         icon_button(("retry", i), Glyph::RotateCw, "Regenerate")
                             .ghost()
                             .size(px(22.))
                             .text_color(cx.theme().muted_foreground)
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                if v.streaming {
+                                if v.streaming || v.model_operation.is_some() {
                                     return;
                                 }
                                 v.leaf = Some(turn.clone());
