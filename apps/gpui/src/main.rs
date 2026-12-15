@@ -1068,7 +1068,7 @@ impl Desktop {
             }
             Job::RecoverLocal => "Reconnecting to the local daemon…",
             Job::Send { .. } | Job::Regenerate { .. } => "Sending…",
-            Job::Work(Command::Desktop(..)) => {
+            Job::Work(Command::Desktop(..) | Command::ResumeDesktop(..)) => {
                 self.page = Page::Control;
                 self.panel = Value::Null;
                 "Starting safety indicator and Escape shortcut…"
@@ -1104,6 +1104,7 @@ impl Desktop {
         let job = match job {
             Job::Work(
                 action @ (Command::Desktop(..)
+                | Command::ResumeDesktop(..)
                 | Command::Generate(..)
                 | Command::Preview(_)
                 | Command::PlayVideo(_)

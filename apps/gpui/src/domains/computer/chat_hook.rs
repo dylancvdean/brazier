@@ -227,12 +227,22 @@ impl ApprovalJournal {
 }
 
 pub(crate) fn parse_action(call: &Value, target: &str) -> Result<ComputerAction> {
-    ensure!(call["function"]["name"] == "computer_use", "Unknown client tool");
-    let args: Value = serde_json::from_str(
-        call["function"]["arguments"]
-            .as_str()
-            .context("Missing arguments")?,
-    )?;
+    let name = call["function"]["name"]
+        .as_str()
+        .or_else(|| call["name"].as_str())
+        .context("Unknown client tool")?;
+    ensure!(name == "computer_use", "Unknown client tool");
+    let arguments = call
+        .get("function")
+        .and_then(|function| function.get("arguments"))
+        .or_else(|| call.get("arguments"));
+    let args: Value = match arguments {
+        Some(Value::String(raw)) => {
+            serde_json::from_str(raw).context("Invalid tool arguments JSON")?
+        }
+        Some(Value::Object(_)) => arguments.cloned().unwrap_or(Value::Null),
+        _ => anyhow::bail!("Missing arguments"),
+    };
     let kind = args["action"].as_str().context("Missing action")?;
     let tool = tool_for_target(target);
     ensure!(
@@ -469,5 +479,29 @@ mod tests {
             assert!(names.iter().any(|name| name == expected), "{expected}");
         }
         assert!(!names.iter().any(|name| name == "visit_url"));
+    }
+
+    #[test]
+    fn accepts_already_decoded_tool_arguments() {
+        let call = json!({
+            "function": {
+                "name": "computer_use",
+                "arguments": {"action": "left_click", "coordinate": [10, 20]}
+            }
+        });
+        assert_eq!(
+            parse_action(&call, "browser").unwrap(),
+            ComputerAction::LeftClick { x: 10., y: 20. }
+        );
+        let named = json!({
+            "name": "computer_use",
+            "arguments": "{\"action\":\"wait\",\"milliseconds\":50}"
+        });
+        assert_eq!(
+            parse_action(&named, "desktop").unwrap(),
+            ComputerAction::Wait { milliseconds: 50 }
+        );
+        let wrong = json!({"function":{"name":"other","arguments":"{}"}});
+        assert!(parse_action(&wrong, "browser").is_err());
     }
 }

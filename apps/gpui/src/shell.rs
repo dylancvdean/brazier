@@ -780,6 +780,12 @@ impl Desktop {
             self.after_discard = None;
         } else if key.key == "escape" && self.computer.fullscreen.is_some() {
             self.exit_computer_fullscreen(window);
+        } else if key.key == "escape"
+            && self.page == Page::Control
+            && self.foreground_controls.is_some()
+        {
+            self.status = "Stopping desktop control…".into();
+            self.cancel_foreground();
         } else if !key.modifiers.alt
             && (if cfg!(target_os = "macos") {
                 key.modifiers.platform

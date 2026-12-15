@@ -17,7 +17,7 @@ pub(crate) struct Controls {
     desktop: bool,
     mode: Mode,
     confirmation: Option<(String, Page, Mode)>,
-    adapter: Adapter,
+    pub(crate) adapter: Adapter,
     address: Entity<InputState>,
     viewport_focus: FocusHandle,
     pending_desktop: Option<String>,
@@ -211,7 +211,7 @@ fn has_missing_os_permissions(permissions: &Value) -> bool {
     })
 }
 
-fn pending_user_question(steps: &Value) -> Option<String> {
+pub(crate) fn pending_user_question(steps: &Value) -> Option<String> {
     for step in entries(steps).iter().rev() {
         if step["role"] == "user" {
             return None;
@@ -229,6 +229,51 @@ fn pending_user_question(steps: &Value) -> Option<String> {
             };
             return Some(prompt);
         }
+    }
+    None
+}
+
+fn pending_desktop_approval(steps: &Value) -> Option<String> {
+    let last = entries(steps).last()?;
+    if last["result"]["status"] != "needs_approval" {
+        return None;
+    }
+    let message = text(&last["result"]["message"]);
+    if message.trim().is_empty() {
+        Some("A desktop action is still waiting for approval.".to_owned())
+    } else {
+        Some(message)
+    }
+}
+
+fn desktop_resume_blocker(
+    local_control: bool,
+    permissions: &Value,
+    running: bool,
+    mode: Option<Mode>,
+    model: &str,
+) -> Option<&'static str> {
+    if running {
+        return Some("Stop this running desktop session before continuing it.");
+    }
+    if !local_control {
+        return Some(
+            "Desktop sessions can only be continued on the local daemon host.",
+        );
+    }
+    if !desktop_permissions_ready(permissions) {
+        return Some(
+            "Grant screen capture and input injection permissions before continuing desktop control.",
+        );
+    }
+    let Some(mode) = mode else {
+        return Some("This session has an unrecognized permission mode.");
+    };
+    if mode == Mode::BrowserOnly {
+        return Some("Desktop control is disabled in Browser only mode. Choose another mode first.");
+    }
+    if model.trim().is_empty() {
+        return Some("This session has no vision model. Select a model before continuing.");
     }
     None
 }
@@ -449,6 +494,8 @@ impl Desktop {
             (Adapter::Auto, "Auto"),
             (Adapter::PromptedJson, "Prompted JSON"),
             (Adapter::Fara, "Fara"),
+            (Adapter::OpenAiTools, "OpenAI Tools"),
+            (Adapter::UiTars, "UI-TARS"),
         ] {
             choices = choices.child(
                 choice_button(label, label, self.computer.adapter == adapter, cx).on_click(
@@ -661,7 +708,12 @@ impl Desktop {
                 ),
         );
         if let Some(step) = self.panel["step"].as_u64() {
-            let mut status_row = toolbar().child(pill(format!("Step {step} of 12"), true, cx));
+            let limit = self
+                .panel["run_limit"]
+                .as_u64()
+                .unwrap_or(crate::workspace::control::MAX_DESKTOP_STEPS);
+            let mut status_row =
+                toolbar().child(pill(format!("Step {step} of {limit}"), true, cx));
             if self.panel["location"].is_object() {
                 status_row = status_row.child(execution_location(
                     &self.panel["location"],
@@ -890,7 +942,7 @@ impl Desktop {
                     .child(task("permissions", "Request OS permissions", A::Permissions, cx).disabled(self.busy))
                     .child(task("check-permissions", "Check again", A::Visit(Page::Computer), cx).disabled(self.busy))
                     .child(task("revoke-desktop", "Revoke desktop access", A::RevokeDesktop, cx).disabled(self.busy)))
-                .child(hint("Desktop screenshots show your whole screen. Hide sensitive windows. Esc stops control independently of the app. Each run is limited to 12 steps or 10 minutes.", cx)));
+                .child(hint("Desktop screenshots show your whole screen. Hide sensitive windows. Esc stops control independently of the app. Each run or Continued run is limited to 12 steps or 10 minutes.", cx)));
         }
         let guard = &data["input_guard"];
         if guard["supported"] == true {
@@ -915,7 +967,18 @@ impl Desktop {
             let id = text(&item["id"]);
             let (label, icon) = target_label(&item["target"]);
             let delete_id = id.clone();
+            let resume_id = id.clone();
             let running = item["status"] == "running" || item["running"] == true;
+            let desktop_session = item["target"] == "desktop";
+            let resume_blocker = desktop_session.then(|| {
+                desktop_resume_blocker(
+                    local_control,
+                    permissions,
+                    running,
+                    browser::permission_mode(&item["permission_mode"]).ok(),
+                    &text(&item["model_id"]),
+                )
+            }).flatten();
             sessions = sessions.child(
                 card(cx, radius::GROUP).p(px(space::MD)).child(
                     toolbar()
@@ -943,7 +1006,10 @@ impl Desktop {
                                                 if running { " · Running" } else { "" }
                                             ),
                                             cx,
-                                        )),
+                                        ))
+                                        .when_some(resume_blocker, |d, blocker| {
+                                            d.child(caption(blocker, cx))
+                                        }),
                                 ),
                         )
                         .child(
@@ -953,6 +1019,21 @@ impl Desktop {
                                     "Open",
                                     A::Visit(Page::Steps(id.clone())),
                                     cx,
+                                ))
+                                .when(desktop_session, |t| t.child(
+                                    control(("resume", i), "Continue", false, cx)
+                                        .disabled(self.busy || resume_blocker.is_some())
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if v.busy {
+                                                return;
+                                            }
+                                            v.start(Job::Work(A::ResumeDesktop(
+                                                resume_id.clone(),
+                                                v.computer.adapter,
+                                                None,
+                                            )));
+                                            cx.notify();
+                                        }))
                                 ))
                                 .when(running, |t| t.child(
                                     task(("stop", i), "Stop", A::StopComputer(id.clone()), cx)
@@ -1111,6 +1192,78 @@ impl Desktop {
                     cx,
                 ));
             }
+            let pending_question = pending_user_question(&data["steps"]);
+            let pending_approval = pending_desktop_approval(&data["steps"]);
+            let running = session["running"] == true;
+            let resume_blocker = desktop_resume_blocker(
+                data["local_control"] == true,
+                &data["permissions"],
+                running,
+                mode,
+                &text(&session["model_id"]),
+            )
+            .or_else(|| {
+                pending_approval
+                    .as_ref()
+                    .map(|_| "Resolve or cancel the pending approval before continuing.")
+            });
+            let mut resume = section_card(cx)
+                .child(section_title("Continue desktop session"))
+                .child(caption(
+                    "Each Continued run gets a fresh safety indicator, Esc stop, and a hard limit of 12 steps or 10 minutes.",
+                    cx,
+                ))
+                .child(self.adapter_selector(cx));
+            if let Some(question) = &pending_question {
+                resume = resume.child(caption(
+                    format!("Answer the pending question before continuing: {question}"),
+                    cx,
+                ));
+            }
+            if let Some(blocker) = resume_blocker {
+                resume = resume.child(caption(blocker, cx));
+            } else {
+                let resume_id = id.to_owned();
+                let requires_answer = pending_question.is_some();
+                let adapter = self.computer.adapter;
+                resume = resume
+                    .child(crate::ember::field(&self.fields.desktop, cx))
+                    .child(
+                        control(
+                            "resume-desktop",
+                            if requires_answer {
+                                "Answer and continue"
+                            } else {
+                                "Continue desktop session"
+                            },
+                            true,
+                            cx,
+                        )
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            if v.busy {
+                                return;
+                            }
+                            let answer = v.fields.desktop.read(cx).value().trim().to_owned();
+                            if requires_answer && answer.is_empty() {
+                                v.notice =
+                                    "Answer the pending question before continuing desktop control."
+                                        .into();
+                                cx.notify();
+                                return;
+                            }
+                            v.fields.desktop
+                                .update(cx, |field, cx| field.set_value("", window, cx));
+                            v.start(Job::Work(A::ResumeDesktop(
+                                resume_id.clone(),
+                                adapter,
+                                (!answer.is_empty()).then_some(answer),
+                            )));
+                            cx.notify();
+                        })),
+                    );
+            }
+            body = body.child(resume);
         }
         let pending = &data["pending"];
         let proposal = &data["proposal"];
@@ -1683,8 +1836,8 @@ pub(crate) fn format_computer_action(action: &Value, cx: &App) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{
-        desktop_permissions_ready, desktop_start_blocker, has_missing_os_permissions,
-        pending_user_question, previous_url,
+        desktop_permissions_ready, desktop_resume_blocker, desktop_start_blocker,
+        has_missing_os_permissions, pending_desktop_approval, pending_user_question, previous_url,
     };
     use brazier_protocol::computer_types::ComputerPermissionMode as Mode;
     use serde_json::json;
@@ -1741,6 +1894,48 @@ mod tests {
         }
         assert!(crate::workspace::browser::mode_is_elevated(Mode::AllowAll));
         assert!(!crate::workspace::browser::mode_is_elevated(Mode::Ask));
+    }
+
+    #[test]
+    fn desktop_resume_requires_ready_permissions_mode_and_stopped_session() {
+        let ready = json!({"screen_capture":"granted","input_injection":"granted"});
+        let missing = json!({"screen_capture":"denied","input_injection":"granted"});
+        assert!(desktop_resume_blocker(true, &ready, false, Some(Mode::Ask), "vision").is_none());
+        for mode in [Mode::SkipPermissions, Mode::AllowAll] {
+            assert!(
+                desktop_resume_blocker(true, &ready, false, Some(mode), "vision").is_none(),
+                "{mode:?}"
+            );
+        }
+        assert!(desktop_resume_blocker(true, &ready, true, Some(Mode::Ask), "vision").is_some());
+        assert!(desktop_resume_blocker(false, &ready, false, Some(Mode::Ask), "vision").is_some());
+        assert!(desktop_resume_blocker(true, &missing, false, Some(Mode::Ask), "vision").is_some());
+        assert!(
+            desktop_resume_blocker(true, &ready, false, Some(Mode::BrowserOnly), "vision")
+                .unwrap()
+                .contains("Browser only")
+        );
+        assert!(desktop_resume_blocker(true, &ready, false, None, "vision").is_some());
+        assert!(desktop_resume_blocker(true, &ready, false, Some(Mode::Ask), "  ").is_some());
+    }
+
+    #[test]
+    fn pending_desktop_approval_only_applies_to_the_latest_step() {
+        let pending = json!([
+            {"role":"user","content":"Do it"},
+            {"role":"tool","action":{"type":"left_click","x":1,"y":2},"result":{"status":"needs_approval","message":"Approval required"}}
+        ]);
+        assert_eq!(
+            pending_desktop_approval(&pending).as_deref(),
+            Some("Approval required")
+        );
+        let resolved = json!([
+            {"role":"user","content":"Do it"},
+            {"role":"tool","action":{"type":"left_click","x":1,"y":2},"result":{"status":"needs_approval"}},
+            {"role":"tool","action":{"type":"left_click","x":1,"y":2},"result":{"status":"ok"}}
+        ]);
+        assert!(pending_desktop_approval(&resolved).is_none());
+        assert!(pending_desktop_approval(&json!([])).is_none());
     }
 
     #[test]

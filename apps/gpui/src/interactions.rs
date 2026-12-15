@@ -1,5 +1,6 @@
 //! Exercise real GPUI controls without launching a daemon or accessing user profiles.
 use super::{Command, Desktop, Event, Job, Page, Picker, pairing::Profile, shell::Entry};
+use crate::workspace::browser::Adapter;
 use gpui_kit::{
     App, AppContext, Entity, Focusable, TestAppContext, Window, WindowOptions, test::TestWindowExt,
 };
@@ -367,6 +368,47 @@ async fn computer_picker_uses_only_vision_models_without_changing_chat(cx: &mut 
             requests.try_recv(),
             Ok(Job::Work(Command::StartBrowser(goal, model, _)))
                 if goal == "Look at the page" && model == "vision"
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn computer_adapter_selector_and_desktop_continue_control(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Computer;
+            v.models = vec![json!({"id":"vision","capabilities":{"computer_use":true}})];
+            v.computer.model = "vision".into();
+            v.panel = json!({
+                "local_control": true,
+                "permissions": {"screen_capture":"granted","input_injection":"granted"},
+                "input_guard": {"supported": false},
+                "sessions": [
+                    {"id":"desktop","title":"Desktop task","target":"desktop","model_id":"vision","permission_mode":"ask","running":false},
+                    {"id":"browser","title":"Browser task","target":"browser","model_id":"vision","permission_mode":"ask","running":false},
+                    {"id":"busy-desktop","title":"Running","target":"desktop","model_id":"vision","permission_mode":"ask","running":true}
+                ]
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("UI-TARS", cx);
+        assert_eq!(view.read(cx).computer.adapter, Adapter::UiTars);
+        w.click("OpenAI Tools", cx);
+        assert_eq!(view.read(cx).computer.adapter, Adapter::OpenAiTools);
+        w.render_frame(cx);
+        assert!(w.try_find(("resume", 1usize)).is_none());
+        w.click(("resume", 2usize), cx);
+        assert!(requests.try_recv().is_err());
+        w.render_frame(cx);
+        w.click(("resume", 0usize), cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Controlled(
+                Command::ResumeDesktop(id, Adapter::OpenAiTools, None),
+                _
+            )) if id == "desktop"
         ));
     })
     .await;
