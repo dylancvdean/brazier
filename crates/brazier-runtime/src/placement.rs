@@ -197,6 +197,21 @@ pub fn plan_placement(
     let gpu_pinned = settings.gpu_layers != -1
         || profile
             .is_some_and(|profile| profile.gpu_layers.is_some() || profile.n_cpu_moe.is_some());
+    let pinned_metal_overflow = |gpu| -> anyhow::Result<()> {
+        if unified_gpu_budget.is_some()
+            && gpu_pinned
+            && let Some(memory) = hardware.memory_bytes
+            && gpu > memory
+        {
+            anyhow::bail!(
+                "{} has {} GiB pinned to Metal, above the {} GiB of unified memory. Lower the GPU layers or remove the pinned placement to allow automatic SSD streaming.",
+                summary.model_name,
+                format_gib(gpu),
+                format_gib(memory),
+            );
+        }
+        Ok(())
+    };
     if !summary.readable
         && let Some(total) = summary.file_bytes
         && (target == RuntimeTarget::Cpu && ram_budget.is_some_and(|budget| total > budget)
@@ -227,6 +242,15 @@ pub fn plan_placement(
                 hardware,
             )
         };
+        if gpu_layers == -1
+            && profile
+                .and_then(|profile| profile.n_cpu_moe)
+                .unwrap_or_default()
+                == 0
+            && let Some(total) = summary.file_bytes
+        {
+            pinned_metal_overflow(total)?;
+        }
         return Ok(PlacementPlan {
             engine: "llama.cpp",
             moe: false,
@@ -268,6 +292,7 @@ pub fn plan_placement(
                 (-1, None)
             };
             let gpu = calculate_gpu_bytes(summary, layers, cpu_moe);
+            pinned_metal_overflow(gpu)?;
             let cpu = total.saturating_sub(gpu);
             // CPU mappings and Metal allocations share the same physical RAM.
             let ram = cpu.min(ram_budget.unwrap_or(pool).saturating_sub(gpu));
@@ -688,6 +713,19 @@ mod tests {
         .unwrap();
         assert_eq!((plan.gpu_layers, plan.n_cpu_moe), (-1, None));
         assert_eq!(plan.ssd_bytes, Some(0));
+    }
+
+    #[test]
+    fn metal_rejects_weights_pinned_to_gpu_above_physical_memory() {
+        let summary = summary("oversized.gguf", &[(40, 0), (40, 0)], 30);
+        let hardware = hardware("macos", None, Some(100));
+        let profile = TextProfile {
+            gpu_layers: Some(-1),
+            ssd_streaming: Some(false),
+            ..TextProfile::default()
+        };
+        let error = plan(&summary, &hardware, Some(&profile), RuntimeTarget::Metal).unwrap_err();
+        assert!(error.to_string().contains("pinned to Metal"), "{error}");
     }
 
     #[test]
