@@ -385,6 +385,10 @@ jobs:
       - name: Create checksums and Sigstore bundles
         run: |
           cd release
+          if [[ ! -s BrazierNative-appcast.xml ]]; then
+            rm -f BrazierNative-appcast.xml
+            echo "::notice::This tag did not produce a Brazier Native migration appcast; skipping it."
+          fi
           mapfile -d '' assets < <(find . -maxdepth 1 -type f -printf '%f\0')
           test "${#assets[@]}" -gt 0
           sha512sum "${assets[@]}" > SHA512SUMS
@@ -392,7 +396,6 @@ jobs:
           test -s Brazier.dmg
           test -s latest-mac.yml
           test -s Brazier-appcast.xml
-          test -s BrazierNative-appcast.xml
           test -s "Brazier-$(node -p 'require("../package.json").version')-arm64-mac.zip"
           test -s gpui.json
           test -s gpui.json.sig
