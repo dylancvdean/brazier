@@ -879,23 +879,16 @@ pub(crate) async fn execute(
             Page::Downloads
         }
         Load(id) => {
-            let result = checked(
+            let mut body: Value = checked(
                 api.request(Method::POST, "/api/v1/models/prepare")
                     .json(&json!({"model_id":id,"mode":"chat"})),
-            ).await;
-            match result {
-                Ok(response) => {
-                    let body: Value = response.json().await?;
-                    let mut residency = body["residency"].clone();
-                    if residency["backend"] != "remote" {
-                        residency["model_id"] = body["model_id"].clone();
-                        events.unbounded_send(Event::ModelResidency(residency))?;
-                    }
-                }
-                Err(error) => {
-                    return Err(error);
-                }
-            }
+            )
+            .await?
+            .json()
+            .await?;
+            let mut residency = body["residency"].take();
+            residency["model_id"] = body["model_id"].take();
+            events.unbounded_send(Event::ModelResidency(residency))?;
             return Ok(None);
         }
         Unload => {

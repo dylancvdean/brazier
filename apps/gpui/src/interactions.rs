@@ -1458,6 +1458,31 @@ async fn residency_refresh_does_not_change_the_chat_model(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+async fn prepared_remote_model_survives_a_local_residency_poll(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.model = "remote-model".into();
+            v.receive(
+                Event::ModelResidency(json!({"model_id": "remote-model", "backend": "remote"})),
+                w,
+                cx,
+            );
+            assert!(v.apply_residency(
+                v.connection_generation,
+                v.residency_request,
+                json!({"model_id": null}),
+                Value::Null,
+            ));
+            assert_eq!(v.picker_model(), "remote-model");
+            v.receive(Event::ModelResidency(json!({"model_id": null})), w, cx);
+            assert_eq!(v.picker_model(), "");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn chat_model_picker_follows_preparation_and_residency(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {

@@ -625,8 +625,19 @@ impl Desktop {
         if host != self.connection_generation || request != self.residency_request {
             return false;
         }
+        let externally_managed = self.residency["model_id"] == self.model
+            && matches!(
+                self.residency["backend"].as_str(),
+                Some("remote" | "extension")
+            )
+            && !self.model.starts_with("vllm:");
         if !loaded.is_null() {
-            self.set_chat_residency(loaded);
+            let matches_selection = self.model.is_empty() || loaded["model_id"] == self.model;
+            if matches_selection {
+                self.set_chat_residency(loaded);
+            } else if !externally_managed {
+                self.set_chat_residency(json!({"model_id": null}));
+            }
         }
         if dream.is_object() {
             let previous_pending = self.dream_pending_id();

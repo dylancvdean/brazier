@@ -866,10 +866,17 @@ impl Runtime {
         }
         ModelResidency {
             placement: ModelResidencyPlacement::Unavailable,
-            backend: "remote",
-            description:
+            backend: if model_id.starts_with("vllm:") {
+                "vllm"
+            } else {
+                "remote"
+            },
+            description: if model_id.starts_with("vllm:") {
+                "The vLLM engine manages model placement."
+            } else {
                 "Residency is managed by the remote backend and is not visible to Brazier."
-                    .to_owned(),
+            }
+            .to_owned(),
             gpu_bytes: None,
             cpu_bytes: None,
             ssd_bytes: None,
