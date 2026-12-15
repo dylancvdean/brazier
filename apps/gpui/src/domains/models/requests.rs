@@ -95,6 +95,17 @@ pub(super) async fn hub_files(api: &Daemon, repo: &str, engine: &str) -> Result<
     )
 }
 
+async fn hub_files_data(api: &Daemon, repo: &str, engine: &str) -> Result<Value> {
+    let (files, hardware) = tokio::join!(
+        hub_files(api, repo, engine),
+        get(api, "/api/v1/hardware")
+    );
+    let mut data = files?;
+    data["hardware"] = hardware.unwrap_or(Value::Null);
+    data["engine"] = json!(engine);
+    Ok(data)
+}
+
 async fn runtime_data(api: &Daemon, probe: bool) -> Result<Value> {
     let route = if probe {
         "/api/v1/engines?probe=true"
@@ -208,7 +219,7 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
                 "library_suggestions":paths.map(|mut p| p["suggestions"].take())})
         }
         Page::Runtimes => runtime_data(api, false).await?,
-        Page::Files(repo) => hub_files(api, repo, "llama.cpp").await?,
+        Page::Files(repo) => hub_files_data(api, repo, "llama.cpp").await?,
         _ => Value::Null,
     })
 }
@@ -260,8 +271,7 @@ pub(crate) async fn execute(
                 return Ok(None);
             }
             Edit::HubFiles(repo, engine) => {
-                let mut data = hub_files(api, &repo, engine).await?;
-                data["engine"] = json!(engine);
+                let data = hub_files_data(api, &repo, engine).await?;
                 events.unbounded_send(Event::Panel(Page::Files(repo), data, String::new()))?;
                 return Ok(None);
             }
