@@ -76,7 +76,10 @@ pub fn path_for_model_id(
     if model_id.starts_with("whisper:") {
         return crate::whisper::path_for_model_id(data_dir, model_id);
     }
-    if model_id.starts_with("personaplex:") {
+    if model_id.starts_with("personaplex:")
+        || model_id.starts_with("vllm-omni:")
+        || model_id.starts_with("fish-mlx:")
+    {
         return crate::voice::path_for_model_id(data_dir, model_id);
     }
     anyhow::bail!("unknown local model id: {model_id}");
