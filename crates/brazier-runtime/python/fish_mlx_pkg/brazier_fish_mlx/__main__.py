@@ -444,8 +444,13 @@ async def _serve(
                 )
                 if pcm_out and not cancel_generation:
                     step = AUDIO_CHUNK_SAMPLES * 2
-                    for offset in range(0, len(pcm_out), step):
-                        if cancel_generation:
+                    # Send a small initial jitter buffer (400 ms) then pace
+                    # subsequent frames near real-time so GPUI's bounded
+                    # playback queue never drops chunks on longer replies and
+                    # response.cancel interrupts playback cleanly.
+                    jitter_chunks = 4
+                    for chunk_idx, offset in enumerate(range(0, len(pcm_out), step)):
+                        if cancel_generation or ws.closed:
                             break
                         chunk = pcm_out[offset : offset + step]
                         await send_event(
@@ -454,6 +459,9 @@ async def _serve(
                                 "delta": base64.b64encode(chunk).decode("ascii"),
                             }
                         )
+                        if chunk_idx + 1 >= jitter_chunks and offset + step < len(pcm_out):
+                            chunk_secs = (len(chunk) // 2) / OUTPUT_SAMPLE_RATE
+                            await asyncio.sleep(chunk_secs * 0.9)
 
             for tc in tool_calls:
                 await send_event(
