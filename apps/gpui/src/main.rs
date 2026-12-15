@@ -1117,9 +1117,6 @@ impl Desktop {
                     self.manage
                         .open_archive(self.page != page, &data, window, cx);
                 }
-                if matches!(page, Page::Files(_)) {
-                    self.manage.hub_selected.clear();
-                }
                 if let Some(pirate) = data.get_mut("pirate") {
                     self.manage
                         .pirate

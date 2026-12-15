@@ -2,6 +2,7 @@ pub(crate) mod downloads;
 mod knowledge;
 pub(crate) mod library;
 pub(crate) mod pirate;
+mod quant;
 pub(crate) mod requests;
 pub(crate) mod vllm;
 
@@ -1391,80 +1392,126 @@ impl Desktop {
         } else {
             "llama.cpp"
         };
-        let selected = &self.manage.hub_selected;
         let files = entries(&self.panel["data"]);
         let supported = |path: &str| {
+            let path = path.to_ascii_lowercase();
             if engine == "whisper.cpp" {
-                true
+                path.ends_with(".bin") || path.ends_with(".gguf")
             } else {
-                path.to_ascii_lowercase().ends_with(".gguf")
+                path.ends_with(".gguf")
             }
         };
-        let mut card = section_card(cx)
-            .child(heading(repo.to_owned()))
-            .child(caption(
-                "Select every shard of a split GGUF and any projector needed for image input.",
+        let supported_files = files
+            .iter()
+            .filter(|file| supported(&text(&file["path"])))
+            .cloned()
+            .collect::<Vec<_>>();
+        let groups = quant::sort_quant_groups(
+            quant::group_quants(&supported_files),
+            &self.panel["hardware"],
+        );
+        let preferred = self.panel["preferred_filename"].as_str();
+        let mut content = body
+            .child(task(
+                "back-hub",
+                "Back to Discovery",
+                A::Visit(Page::Discover),
                 cx,
-            ));
-        if files.is_empty() {
-            card = card.child(caption("No compatible model files found.", cx));
+            ))
+            .child(
+                section_card(cx)
+                    .child(heading(repo.to_owned()))
+                    .child(caption(
+                "Pick a quant. Split GGUFs download all of their parts. Add a projector separately for image input.",
+                cx,
+                    )),
+            );
+        if groups.is_empty() {
+            content = content.child(
+                section_card(cx).child(caption("No compatible model files found.", cx)),
+            );
         }
-        let mut filenames = Vec::new();
-        for (i, file) in files.iter().enumerate() {
-            let path = text(&file["path"]);
-            if !supported(&path) {
-                continue;
-            }
-            let size = file["size"].as_u64().unwrap_or_default();
-            let label = format!(
-                "{path} · {:.1} MB{}",
-                size as f64 / 1e6,
-                if self.panel["preferred_filename"] == path {
-                    " · Suggested"
+        for (index, group) in groups.into_iter().enumerate() {
+            let name = quant::quant_group_name(&group);
+            let lower_name = name.to_lowercase();
+            let is_projector = lower_name.contains("mmproj");
+            let is_draft = !is_projector
+                && (lower_name.contains("dspark")
+                    || lower_name.contains("dflash")
+                    || lower_name.contains("draft"));
+            let is_preferred = preferred.is_some_and(|preferred| {
+                group.files.iter().any(|file| {
+                    file == preferred || file.ends_with(&format!("/{preferred}"))
+                })
+            });
+            let title = format!(
+                "{name}{}{}",
+                if is_projector {
+                    " · multimodal projector"
+                } else if is_draft {
+                    " · speculative draft"
                 } else {
                     ""
-                }
+                },
+                if is_preferred { " · preferred" } else { "" }
             );
-            let chosen = selected.contains(&path);
-            if chosen {
-                filenames.push(path.clone());
+            let mut title_row = row()
+                .gap(px(space::SM))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title));
+            if !is_projector && !is_draft {
+                let fit = quant::generation_fit(group.size, &self.panel["hardware"]);
+                let color = match fit {
+                    quant::QuantFit::Gpu | quant::QuantFit::System => rgb(0x4ade80).into(),
+                    quant::QuantFit::Offload => rgb(0xf59e0b).into(),
+                    quant::QuantFit::None => rgb(0xef4444).into(),
+                    quant::QuantFit::Unknown => cx.theme().muted_foreground,
+                };
+                title_row = title_row.child(
+                    caption(quant::fit_label(fit), cx)
+                        .text_color(color)
+                        .flex_shrink_0(),
+                );
             }
-            card = card.child(
-                crate::ember::toggle(("hub-file", i))
-                    .label(label)
-                    .checked(chosen)
-                    .disabled(self.busy)
-                    .on_change(cx.listener(move |v, on, _, cx| {
-                        if *on {
-                            v.manage.hub_selected.insert(path.clone());
-                        } else {
-                            v.manage.hub_selected.remove(&path);
-                        }
-                        cx.notify();
-                    })),
+            let mut details = vec![group.key.clone()];
+            if let Some(size) = group.size {
+                details.push(format!("{:.1} GB", size as f64 / 1_000_000_000.0));
+            }
+            if group.files.len() > 1 {
+                details.push(format!("{} parts", group.files.len()));
+            }
+            let label = if is_projector || is_draft {
+                "Add capability"
+            } else {
+                "Download"
+            };
+            let quant_row = section_card(cx).child(
+                row()
+                    .justify_between()
+                    .gap(px(space::MD))
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(space::XS))
+                            .child(title_row)
+                            .child(caption(details.join(" · "), cx)),
+                    )
+                    .child(
+                        task(
+                            ("hub-quant", index),
+                            label,
+                            A::ModelManage(requests::Edit::HubDownload(
+                                repo.to_owned(),
+                                engine,
+                                group.files,
+                            )),
+                            cx,
+                        )
+                        .disabled(self.busy),
+                    ),
             );
+            content = content.child(quant_row);
         }
-        let empty = filenames.is_empty();
-        body.child(task(
-            "back-hub",
-            "Back to Discovery",
-            A::Visit(Page::Discover),
-            cx,
-        ))
-        .child(
-            card.child(
-                task(
-                    "queue-hub-files",
-                    format!("Queue {} selected", filenames.len()),
-                    A::ModelManage(requests::Edit::HubDownload(
-                        repo.to_owned(),
-                        engine,
-                        filenames,
-                    )),
-                    cx,
-                )
-                .disabled(self.busy || empty),
-            ),
-        )
+        content
     }
 }
