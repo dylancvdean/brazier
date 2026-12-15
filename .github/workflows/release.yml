@@ -187,6 +187,7 @@ jobs:
             apps/gpui/dist/Brazier-*-arm64-mac.zip
             apps/gpui/dist/latest-mac.yml
             apps/gpui/dist/Brazier-appcast.xml
+            apps/gpui/dist/BrazierNative-appcast.xml
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -397,6 +398,7 @@ jobs:
           test -s Brazier.dmg
           test -s latest-mac.yml
           test -s Brazier-appcast.xml
+          test -s BrazierNative-appcast.xml
           test -s "Brazier-$(node -p 'require("../package.json").version')-arm64-mac.zip"
           test -s gpui.json
           test -s gpui.json.sig

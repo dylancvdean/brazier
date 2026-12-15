@@ -11,8 +11,7 @@ models. It features LLMs with llama.cpp, mlx-lm, mlx-vlm, and vLLM backends; ima
 ## Downloads
 
 
-- [Download for macOS (Apple Silicon)](https://github.com/dylancvdean/brazier/releases/latest/download/Brazier.dmg)
-- [Download Brazier Native for macOS 14+ (Apple Silicon)](https://github.com/dylancvdean/brazier/releases/latest/download/BrazierNative-macOS-arm64.dmg) — a separate SwiftUI app that can share local models and chats
+- [Download Brazier for macOS 14+ (Apple Silicon)](https://github.com/dylancvdean/brazier/releases/latest/download/Brazier.dmg) — the GPUI app replaces Brazier Native
 - [Download for Linux (AppImage)](https://github.com/dylancvdean/brazier/releases/latest/download/Brazier.AppImage)
 - [Download for Windows (NSIS)](https://github.com/dylancvdean/brazier/releases/latest/download/Brazier-Setup.exe)
 
