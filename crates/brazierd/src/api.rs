@@ -7608,12 +7608,6 @@ async fn create_voice_session(
             .await
             .map_err(ApiError::bad_request)?;
     }
-    let persona = request
-        .persona_text
-        .or(settings.default_voice_persona.clone())
-        .unwrap_or_else(|| "You are a helpful assistant.".into());
-    let voice_prompt = request.voice_prompt_path.map(PathBuf::from);
-    let hf_token = crate::hf_auth::load_token(&state.data_dir);
     // The voice model's own configuration fills in whatever the session did not
     // name — its persona, its voice, and how heavily it is quantised.
     let voice_profile = selected_model_id.and_then(|model_id| {
@@ -7621,6 +7615,17 @@ async fn create_voice_session(
             .voice(model_id)
             .cloned()
     });
+    let persona = request
+        .persona_text
+        .or_else(|| {
+            voice_profile
+                .as_ref()
+                .and_then(|profile| profile.persona_text.clone())
+        })
+        .or(settings.default_voice_persona.clone())
+        .unwrap_or_else(|| "You are a helpful assistant.".into());
+    let voice_prompt = request.voice_prompt_path.map(PathBuf::from);
+    let hf_token = crate::hf_auth::load_token(&state.data_dir);
     let voice_state = state.runtime.voice_state().await;
     if !voice_owner_is_active(&state.db, auth.decision_actor_id()).await {
         return Err(voice_owner_revoked());
