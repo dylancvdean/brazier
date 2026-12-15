@@ -109,8 +109,11 @@ impl AgentComputerConfig {
 }
 
 pub(crate) fn tool_for_target(target: &str) -> Value {
-    let mut actions = vec!["screenshot", "key", "type", "mouse_move", "left_click",
-        "right_click", "double_click", "triple_click", "left_click_drag", "scroll", "wait"];
+    let mut actions = vec![
+        "screenshot", "key", "type", "mouse_move", "left_click", "right_click", "double_click",
+        "triple_click", "left_click_drag", "scroll", "wait", "pause_and_memorize_fact",
+        "ask_user_question", "terminate",
+    ];
     if target == "browser" {
         actions.extend(["visit_url", "web_search"]);
     }
@@ -132,7 +135,10 @@ pub(crate) fn tool_for_target(target: &str) -> Value {
                     "delta_y": {"type":"number"},
                     "url": {"type":"string"},
                     "query": {"type":"string"},
-                    "milliseconds": {"type":"integer"}
+                    "milliseconds": {"type":"integer"},
+                    "fact": {"type":"string"},
+                    "question": {"type":"string"},
+                    "response": {"type":"string"}
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -222,20 +228,42 @@ impl ApprovalJournal {
 
 pub(crate) fn parse_action(call: &Value, target: &str) -> Result<ComputerAction> {
     ensure!(call["function"]["name"] == "computer_use", "Unknown client tool");
-    let args: Value = serde_json::from_str(call["function"]["arguments"].as_str().context("Missing arguments")?)?;
+    let args: Value = serde_json::from_str(
+        call["function"]["arguments"]
+            .as_str()
+            .context("Missing arguments")?,
+    )?;
     let kind = args["action"].as_str().context("Missing action")?;
     let tool = tool_for_target(target);
-    ensure!(tool["function"]["parameters"]["properties"]["action"]["enum"]
-        .as_array().is_some_and(|actions| actions.iter().any(|action| action == kind)), "Unsupported action");
+    ensure!(
+        tool["function"]["parameters"]["properties"]["action"]["enum"]
+            .as_array()
+            .is_some_and(|actions| actions.iter().any(|action| action == kind)),
+        "Unsupported action"
+    );
     let point = |key: &str| -> Result<[f64; 2]> {
-        let [x, y] = args[key].as_array().map(Vec::as_slice).context("Missing coordinates")? else {
+        let [x, y] = args[key]
+            .as_array()
+            .map(Vec::as_slice)
+            .with_context(|| format!("Missing {key}"))?
+        else {
             anyhow::bail!("Expected an [x, y] pair")
         };
-        let valid = |v: &Value| v.as_f64().filter(|n| (0. ..=1000.).contains(n)).context("Coordinates must be within 0 to 1000");
+        let valid = |v: &Value| {
+            v.as_f64()
+                .filter(|n| (0. ..=1000.).contains(n))
+                .context("Coordinates must be within 0 to 1000")
+        };
         Ok([valid(x)?, valid(y)?])
     };
     let mut action = args.clone();
-    action["type"] = json!(if kind == "key" { "keypress" } else { kind });
+    let canonical = match kind {
+        "key" => "keypress",
+        "pause_and_memorize_fact" => "memorize",
+        "ask_user_question" => "ask_user",
+        other => other,
+    };
+    action["type"] = json!(canonical);
     match kind {
         "left_click" | "right_click" | "double_click" | "triple_click" | "mouse_move" | "scroll" => {
             let [x, y] = point("coordinate")?;
@@ -250,15 +278,74 @@ pub(crate) fn parse_action(call: &Value, target: &str) -> Result<ComputerAction>
             action["end_x"] = json!(end_x);
             action["end_y"] = json!(end_y);
         }
+        "key" => {
+            let keys = match &args["keys"] {
+                Value::Array(items) => {
+                    let mut keys = Vec::new();
+                    for item in items {
+                        let key = item.as_str().context("Key names must be strings")?;
+                        if key.chars().count() > 1 && key.contains('+') {
+                            keys.extend(
+                                key.split('+')
+                                    .map(str::trim)
+                                    .filter(|part| !part.is_empty())
+                                    .map(str::to_owned),
+                            );
+                        } else if !key.trim().is_empty() {
+                            keys.push(key.trim().to_owned());
+                        }
+                    }
+                    keys
+                }
+                Value::String(key) => key
+                    .split('+')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                _ => anyhow::bail!("key requires a \"keys\" array of key names"),
+            };
+            ensure!(!keys.is_empty(), "key requires at least one key");
+            action["keys"] = json!(keys);
+        }
+        "pause_and_memorize_fact" => {
+            let fact = args["fact"]
+                .as_str()
+                .or_else(|| args["text"].as_str())
+                .context("pause_and_memorize_fact requires a string \"fact\"")?;
+            action["fact"] = json!(fact);
+        }
+        "ask_user_question" => {
+            let question = args["question"]
+                .as_str()
+                .or_else(|| args["text"].as_str())
+                .context("ask_user_question requires a string \"question\"")?;
+            action["question"] = json!(question);
+        }
+        "terminate" => {
+            if !action["response"].is_null() && !action["response"].is_string() {
+                anyhow::bail!("terminate expects \"response\" to be a string when provided");
+            }
+        }
         _ => {}
     }
     if kind == "scroll" {
         for key in ["delta_x", "delta_y"] {
-            if action[key].is_null() { action[key] = json!(0); }
+            if action[key].is_null() {
+                action[key] = json!(0);
+            }
         }
     }
-    let action: ComputerAction = serde_json::from_value(action).context("Invalid computer action")?;
-    ensure!(action.allowed_on(if target == "browser" { ComputerTarget::Browser } else { ComputerTarget::Desktop }), "Wrong computer target");
+    let action: ComputerAction =
+        serde_json::from_value(action).context("Invalid computer action")?;
+    ensure!(
+        action.allowed_on(if target == "browser" {
+            ComputerTarget::Browser
+        } else {
+            ComputerTarget::Desktop
+        }),
+        "Wrong computer target"
+    );
     Ok(action)
 }
 
@@ -355,5 +442,32 @@ mod tests {
         assert!(parse_action(&url, "browser").is_ok());
         assert!(parse_action(&url, "desktop").is_err());
         assert!(parse_action(&call(json!({"action":"left_click","coordinate":[-1,20]})), "browser").is_err());
+        assert_eq!(
+            parse_action(&call(json!({"action":"key","keys":["Ctrl+L"]})), "browser").unwrap(),
+            ComputerAction::Keypress {
+                keys: vec!["Ctrl".into(), "L".into()]
+            }
+        );
+        assert_eq!(
+            parse_action(&call(json!({"action":"pause_and_memorize_fact","fact":"note"})), "desktop").unwrap(),
+            ComputerAction::Memorize { fact: "note".into() }
+        );
+        assert_eq!(
+            parse_action(&call(json!({"action":"ask_user_question","question":"Which?"})), "browser").unwrap(),
+            ComputerAction::AskUser { question: "Which?".into() }
+        );
+        assert_eq!(
+            parse_action(&call(json!({"action":"terminate","response":"done"})), "desktop").unwrap(),
+            ComputerAction::Terminate { response: Some("done".into()) }
+        );
+        assert!(parse_action(&call(json!({"action":"key","keys":[]})), "browser").is_err());
+        assert!(parse_action(&call(json!({"action":"ask_user_question"})), "browser").is_err());
+        let tool = tool_for_target("desktop");
+        let names = tool["function"]["parameters"]["properties"]["action"]["enum"]
+            .as_array().unwrap();
+        for expected in ["terminate","ask_user_question","pause_and_memorize_fact","screenshot"] {
+            assert!(names.iter().any(|name| name == expected), "{expected}");
+        }
+        assert!(!names.iter().any(|name| name == "visit_url"));
     }
 }
