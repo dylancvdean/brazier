@@ -5118,8 +5118,20 @@ async fn model_placement(
     })))
 }
 
-async fn loaded_model(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let Some((model_id, _)) = state.runtime.loaded_chat_model().await else {
+#[derive(Deserialize)]
+struct LoadedModelQuery {
+    model_id: Option<String>,
+}
+
+async fn loaded_model(
+    State(state): State<AppState>,
+    Query(query): Query<LoadedModelQuery>,
+) -> ApiResult<Json<Value>> {
+    let Some((model_id, _)) = state
+        .runtime
+        .find_loaded_chat_model(query.model_id.as_deref())
+        .await
+    else {
         return Ok(Json(json!({ "model_id": null })));
     };
     let residency = state.runtime.loaded_model_residency(&model_id).await;
@@ -12728,6 +12740,10 @@ mod tests {
         let app = router(test_state(dir.path()).await);
 
         let (status, body) = get_request(&app, "/api/v1/models/loaded").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "model_id": null }));
+
+        let (status, body) = get_request(&app, "/api/v1/models/loaded?model_id=missing").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, json!({ "model_id": null }));
 

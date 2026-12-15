@@ -432,13 +432,14 @@ async fn chat_sampling_presets_set_and_clear_both_overrides(cx: &mut TestAppCont
 
 #[gpui_kit::test]
 async fn composer_popovers_and_return(cx: &mut TestAppContext) {
-    let mut requests = in_workspace(cx, |view, _, w, cx| {
+    let mut requests = in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.models = vec![
                 json!({"id":"first","engine":"mlx","capabilities":{"input_modalities":["image"]}}),
                 json!({"id":"second","engine":"llama.cpp","capabilities":{"tools":true}}),
             ];
             v.model = "second".into();
+            v.residency = json!({"model_id": "second"});
             cx.notify();
         });
         w.click("settings", cx);
@@ -454,6 +455,21 @@ async fn composer_popovers_and_return(cx: &mut TestAppContext) {
         w.input("mlx vision", cx);
         assert!(w.try_find(("entry", 1usize)).is_none());
         w.press("enter", cx);
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == "first"));
+        view.update(cx, |v, cx| {
+            v.receive(Event::ModelResidency(json!({"model_id": "first"})), w, cx);
+            v.receive(
+                Event::OperationFinished(
+                    v.connection_generation,
+                    1,
+                    crate::session::JobKind::Model,
+                    "work".into(),
+                    Ok(()),
+                ),
+                w,
+                cx,
+            );
+        });
         assert_eq!(view.read(cx).model, "first");
         w.input("hello", cx);
         w.press("enter", cx);
@@ -1341,13 +1357,19 @@ async fn stale_model_reads_cannot_replace_current_residency_or_adapters(cx: &mut
             v.residency_request = 3;
             v.adapters_request = 4;
             assert!(v.apply_adapters(2, 4, vec![json!("current")]));
-            assert!(v.apply_residency(2, 3, json!("loaded"), json!({"dreaming":true})));
+            v.models = vec![json!({"id": "loaded", "engine": "llama.cpp"})];
+            assert!(v.apply_residency(
+                2,
+                3,
+                json!({"model_id":"loaded"}),
+                json!({"dreaming":true})
+            ));
             assert!(!v.apply_adapters(2, 3, vec![]));
             assert!(!v.apply_adapters(1, 4, vec![]));
             assert!(!v.apply_residency(2, 2, json!("stale"), json!({"dreaming":false})));
             assert!(!v.apply_residency(1, 3, json!("stale"), json!({"dreaming":false})));
             assert_eq!(v.manage.adapters, [json!("current")]);
-            assert_eq!(v.residency, "loaded");
+            assert_eq!(v.residency["model_id"], "loaded");
             assert_eq!(v.dream_status["dreaming"], true);
         });
     })
@@ -1396,6 +1418,197 @@ async fn voice_native_tool_events_track_call_and_result(cx: &mut TestAppContext)
             );
             assert_eq!(v.voice.tool_activity[0].output.as_deref(), Some("4"));
             assert_eq!(v.voice.tool_activity[0].ok, Some(true));
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_model_settings_target_the_row_without_loading_the_model(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.models = vec![json!({"id": "test.gguf", "engine": "llama.cpp"})];
+            v.model_picker_profiles = json!({"test.gguf": {
+                "kind": "text", "gpu_layers": 4, "mlock": false, "threads": null, "loras": []
+            }});
+            v.show_picker(Picker::Models, w, cx);
+        });
+        w.render_frame(cx);
+        assert_eq!(
+            w.find(("model-settings", 0usize)).label(),
+            Some("Settings for test · 2 overrides"),
+        );
+        w.click(("model-settings", 0usize), cx);
+        let state = view.read(cx);
+        assert!(state.picker == Some(Picker::Inference));
+        assert_eq!(state.inference.as_ref().unwrap().model, "test.gguf");
+        assert!(requests.try_recv().is_err());
+        w.press("escape", cx);
+        assert!(view.read(cx).picker == Some(Picker::Models));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn residency_refresh_does_not_change_the_chat_model(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, _, cx| {
+        view.update(cx, |v, _| {
+            v.model = "mlx:org/model".into();
+            v.model_is_explicit = true;
+            v.models = vec![json!({"id": "other.gguf", "engine": "llama.cpp"})];
+            assert!(v.apply_residency(
+                v.connection_generation,
+                v.residency_request,
+                json!({"model_id": "other.gguf"}),
+                json!(null)
+            ));
+            assert_eq!(v.model, "mlx:org/model");
+            assert_eq!(v.picker_model(), "");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn initial_residency_wins_over_an_implicit_default(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, _, cx| {
+        view.update(cx, |v, _| {
+            v.page = Page::Chat;
+            v.model = "default.gguf".into();
+            v.models = vec![json!({"id": "running.gguf", "engine": "llama.cpp"})];
+            assert!(v.apply_residency(
+                v.connection_generation,
+                v.residency_request,
+                json!({"model_id": "running.gguf"}),
+                json!(null)
+            ));
+            assert_eq!(v.model, "running.gguf");
+            assert_eq!(v.picker_model(), "running.gguf");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn externally_unloaded_extension_can_be_prepared_again(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let model = "ext:publisher.engine/model";
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.model = model.into();
+            v.model_is_explicit = true;
+            v.residency = json!({"model_id": model, "backend": "extension"});
+            assert!(v.apply_residency(
+                v.connection_generation,
+                v.residency_request,
+                json!({"model_id": null}),
+                json!(null)
+            ));
+            assert_eq!(v.picker_model(), "");
+            v.show_picker(Picker::Models, w, cx);
+            v.execute(&Entry::Model(model.into()), w, cx);
+        });
+        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == model));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn prepared_remote_model_survives_a_local_residency_poll(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.model = "remote-model".into();
+            v.receive(
+                Event::ModelResidency(json!({"model_id": "remote-model", "backend": "remote"})),
+                w,
+                cx,
+            );
+            assert!(v.apply_residency(
+                v.connection_generation,
+                v.residency_request,
+                json!({"model_id": null}),
+                json!(null),
+            ));
+            assert_eq!(v.picker_model(), "remote-model");
+            v.receive(Event::ModelResidency(json!({"model_id": null})), w, cx);
+            assert_eq!(v.picker_model(), "");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn model_preparation_blocks_regeneration(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, _, cx| {
+        view.update(cx, |v, _| {
+            v.model_operation = Some(Command::Load("incoming".into()));
+            v.start(Job::Regenerate {
+                chat: "chat".into(),
+                model: "outgoing".into(),
+                history: Vec::new(),
+                options: v.chat_turn_options(),
+            });
+            assert!(requests.try_recv().is_err());
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn chat_model_picker_follows_preparation_and_residency(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.model = "preferred".into();
+            v.models = vec![json!({"id": "test.gguf", "engine": "llama.cpp"})];
+            assert_eq!(v.picker_model(), "");
+            v.show_picker(Picker::Models, w, cx);
+        });
+        w.click(("entry", 0usize), cx);
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == "test.gguf")
+        );
+        view.update(cx, |v, cx| {
+            assert_eq!(v.picker_model(), "test.gguf");
+            let generation = v.connection_generation;
+            v.receive(
+                Event::OperationFinished(
+                    generation,
+                    1,
+                    crate::session::JobKind::Model,
+                    "work".into(),
+                    Err(anyhow::anyhow!("Engine failed")),
+                ),
+                w,
+                cx,
+            );
+            assert_eq!(v.picker_model(), "");
+            assert_eq!(v.status, "Engine failed");
+
+            v.show_picker(Picker::Models, w, cx);
+            v.execute(&Entry::Model("test.gguf".into()), w, cx);
+            v.receive(
+                Event::ModelResidency(json!({"model_id": "test.gguf"})),
+                w,
+                cx,
+            );
+            v.receive(
+                Event::OperationFinished(
+                    generation,
+                    2,
+                    crate::session::JobKind::Model,
+                    "work".into(),
+                    Ok(()),
+                ),
+                w,
+                cx,
+            );
+            assert_eq!(v.picker_model(), "test.gguf");
+            assert!(v.page == Page::Chat);
+            v.receive(Event::ModelResidency(json!({"model_id": null})), w, cx);
+            assert_eq!(v.picker_model(), "");
         });
     })
     .await;
