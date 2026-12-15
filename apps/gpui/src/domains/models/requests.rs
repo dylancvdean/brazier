@@ -4,6 +4,7 @@ use crate::session::{Event, Job};
 use crate::workspace::preferences::{self, Change};
 use crate::workspace::{Action, Page};
 use crate::workspace::{PROFILES, get, post, segment};
+use super::sdcpp::{self, Operation as SdcppOperation};
 use anyhow::{Context, Result, ensure};
 use futures::channel::mpsc::UnboundedSender;
 use reqwest::Method;
@@ -80,6 +81,7 @@ pub(crate) enum Edit {
     ClearFinished,
     SuppressRecommendations(bool),
     Pirate(super::pirate::Operation, String),
+    Sdcpp(SdcppOperation),
 }
 
 pub(super) async fn hub_files(api: &Daemon, repo: &str, engine: &str) -> Result<Value> {
@@ -218,6 +220,259 @@ async fn queue_hub(api: &Daemon, repo: String, engine: &str, files: Vec<String>)
         .with_context(|| format!("Could not queue {filename} ({queued} files already queued)"))?;
     }
     Ok(())
+}
+
+fn sdcpp_operation_error(context: &str, message: String) -> Value {
+    json!({"outcome": "operation_error", "context": context, "message": message})
+}
+
+async fn load_sdcpp_catalog(api: &Daemon) -> Result<(Value, Value)> {
+    let catalog = get(api, sdcpp::CATALOG).await?;
+    let hardware = get(api, "/api/v1/hardware").await.unwrap_or(Value::Null);
+    let bundles = catalog["data"]
+        .as_array()
+        .cloned()
+        .map(Value::Array)
+        .unwrap_or_else(|| json!([]));
+    Ok((bundles, hardware))
+}
+
+/// Run one stable-diffusion.cpp workflow request and turn its result (or
+/// failure) into the small event payload consumed by the Discover page.
+async fn run_sdcpp(
+    api: &Daemon,
+    operation: SdcppOperation,
+    events: &UnboundedSender<Event>,
+) -> (Value, String) {
+    match operation {
+        SdcppOperation::Catalog => match load_sdcpp_catalog(api).await {
+            Ok((bundles, hardware)) => (
+                json!({"outcome": "catalog", "bundles": bundles, "hardware": hardware}),
+                String::new(),
+            ),
+            Err(error) => (
+                json!({"outcome": "catalog_error", "message": format!("{error:#}")}),
+                String::new(),
+            ),
+        },
+        SdcppOperation::Install { bundle, choices } => {
+            let target = match sdcpp::queue_target(&bundle, &choices) {
+                Ok(target) => target,
+                Err(error) => {
+                    return (
+                        sdcpp_operation_error("install", format!("{error:#}")),
+                        String::new(),
+                    );
+                }
+            };
+            if let Err(error) = post(api, sdcpp::INSTALL_QUEUE, target).await {
+                return (
+                    sdcpp_operation_error("install", format!("{error:#}")),
+                    String::new(),
+                );
+            }
+            let _ = crate::session::refresh(api, events).await;
+            (
+                json!({"outcome": "install_queued", "bundle_id": sdcpp::bundle_id(&bundle)}),
+                format!("{} install queued", sdcpp::bundle_label(&bundle)),
+            )
+        }
+        SdcppOperation::ConsentAndInstall {
+            bundle,
+            choices,
+            hf_token_source,
+        } => {
+            if sdcpp::gated_blocked(&bundle, &hf_token_source) {
+                return (
+                    json!({
+                        "outcome": "install_error",
+                        "message": format!(
+                            "{} includes a file from a gated repository. Accept its terms on Hugging Face and save an access token above first.",
+                            sdcpp::bundle_label(&bundle)
+                        ),
+                    }),
+                    String::new(),
+                );
+            }
+            let bundle_id = sdcpp::bundle_id(&bundle);
+            let body = match sdcpp::consent_body(&bundle) {
+                Ok(body) => body,
+                Err(error) => {
+                    return (
+                        sdcpp_operation_error("consent", format!("{error:#}")),
+                        String::new(),
+                    );
+                }
+            };
+            if let Err(error) = post(api, sdcpp::CONSENT, body).await {
+                return (
+                    sdcpp_operation_error("consent", format!("{error:#}")),
+                    String::new(),
+                );
+            }
+            // Carry the fresh acceptance on the inline bundle too, matching
+            // the Electron client's round-trip after accepting the terms.
+            let mut accepted_bundle = bundle.clone();
+            if let Some(consent) = accepted_bundle
+                .get_mut("consent")
+                .and_then(Value::as_object_mut)
+            {
+                consent.insert("accepted".into(), Value::Bool(true));
+            }
+            let target = match sdcpp::queue_target(&accepted_bundle, &choices) {
+                Ok(target) => target,
+                Err(error) => {
+                    return (
+                        json!({
+                            "outcome": "install_error",
+                            "accepted_bundle_id": bundle_id,
+                            "message": format!("{error:#}"),
+                        }),
+                        "License accepted".into(),
+                    );
+                }
+            };
+            if let Err(error) = post(api, sdcpp::INSTALL_QUEUE, target).await {
+                return (
+                    json!({
+                        "outcome": "install_error",
+                        "accepted_bundle_id": bundle_id,
+                        "message": format!("{error:#}"),
+                    }),
+                    "License accepted".into(),
+                );
+            }
+            let _ = crate::session::refresh(api, events).await;
+            (
+                json!({
+                    "outcome": "install_queued",
+                    "bundle_id": bundle_id,
+                    "accepted_bundle_id": bundle_id,
+                }),
+                format!(
+                    "License accepted · {} install queued",
+                    sdcpp::bundle_label(&bundle)
+                ),
+            )
+        }
+        SdcppOperation::Assemble {
+            repo_id,
+            path,
+            modality,
+        } => {
+            let body = match sdcpp::assemble_body(&repo_id, &path, modality.as_deref()) {
+                Ok(body) => body,
+                Err(error) => {
+                    return (
+                        sdcpp_operation_error("assemble", format!("{error:#}")),
+                        String::new(),
+                    );
+                }
+            };
+            let response = match checked(api.request(Method::POST, sdcpp::ASSEMBLE).json(&body)).await
+            {
+                Ok(response) => match response.json::<Value>().await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        return (
+                            sdcpp_operation_error("assemble", format!("{error:#}")),
+                            String::new(),
+                        );
+                    }
+                },
+                Err(error) => {
+                    return (
+                        sdcpp_operation_error("assemble", format!("{error:#}")),
+                        String::new(),
+                    );
+                }
+            };
+            (
+                json!({"outcome": "proposal", "response": response}),
+                String::new(),
+            )
+        }
+        SdcppOperation::Save {
+            bundle,
+            install,
+            hf_token_source,
+        } => {
+            let saved = match checked(api.request(Method::PUT, sdcpp::BUNDLES).json(&bundle)).await
+            {
+                Ok(response) => match response.json::<Value>().await {
+                    Ok(saved) => saved,
+                    Err(error) => {
+                        return (
+                            sdcpp_operation_error("save", format!("{error:#}")),
+                            String::new(),
+                        );
+                    }
+                },
+                Err(error) => {
+                    return (
+                        sdcpp_operation_error("save", format!("{error:#}")),
+                        String::new(),
+                    );
+                }
+            };
+            let mut payload = json!({"outcome": "saved", "saved": saved});
+            if let Ok((bundles, hardware)) = load_sdcpp_catalog(api).await {
+                payload["bundles"] = bundles;
+                payload["hardware"] = hardware;
+            }
+            let label = sdcpp::bundle_label(&saved);
+            let mut notice = format!("Saved {label}");
+            if install {
+                let id = sdcpp::bundle_id(&saved);
+                if id.is_empty() {
+                    payload["install_error"] = json!("saved bundle is missing an id");
+                    notice = format!("Saved {label} · install failed");
+                } else if sdcpp::gated_blocked(&saved, &hf_token_source) {
+                    payload["install_error"] = json!(format!(
+                        "{} includes a file from a gated repository. Accept its terms on Hugging Face and save an access token above first.",
+                        sdcpp::bundle_label(&saved)
+                    ));
+                    notice = format!("Saved {label} · install failed");
+                } else if sdcpp::license_required(&saved) {
+                    payload["consent_bundle"] = saved.clone();
+                    notice = format!("Saved {label} · license acceptance required");
+                } else if let Err(error) =
+                    post(api, sdcpp::INSTALL_QUEUE, json!({"id": id})).await
+                {
+                    payload["install_error"] = json!(format!("{error:#}"));
+                    notice = format!("Saved {label} · install failed");
+                } else {
+                    let _ = crate::session::refresh(api, events).await;
+                    payload["installed"] = json!(true);
+                    notice = format!("Saved and queued {label}");
+                }
+            }
+            (payload, notice)
+        }
+        SdcppOperation::Delete { id } => {
+            let path = match segment(&id) {
+                Ok(id) => format!("{}/{}", sdcpp::BUNDLES, id),
+                Err(error) => {
+                    return (
+                        sdcpp_operation_error("delete", format!("{error:#}")),
+                        String::new(),
+                    );
+                }
+            };
+            if let Err(error) = checked(api.request(Method::DELETE, &path)).await {
+                return (
+                    sdcpp_operation_error("delete", format!("{error:#}")),
+                    String::new(),
+                );
+            }
+            let mut payload = json!({"outcome": "deleted", "deleted": id});
+            if let Ok((bundles, hardware)) = load_sdcpp_catalog(api).await {
+                payload["bundles"] = bundles;
+                payload["hardware"] = hardware;
+            }
+            (payload, "Bundle forgotten".into())
+        }
+    }
 }
 
 async fn archive_library(api: &Daemon, source: &'static str, refresh: bool) -> Result<Value> {
@@ -474,6 +729,15 @@ pub(crate) async fn execute(
                     json!({"repo_id":repo,"filename":filename,"revision":"main","engine":"llama.cpp","beside_model_id":model})).await?;
                 *notice = "Projector queued".into();
                 Page::Downloads
+            }
+            Edit::Sdcpp(operation) => {
+                let (payload, sdcpp_notice) = run_sdcpp(api, operation, events).await;
+                events.unbounded_send(Event::Panel(
+                    Page::Discover,
+                    json!({"sdcpp": payload}),
+                    sdcpp_notice,
+                ))?;
+                return Ok(None);
             }
         },
         Profile(id, mut profile, mut original) => {
