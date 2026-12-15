@@ -583,10 +583,13 @@ impl Desktop {
         let host = client.generation;
         self.residency_request = self.residency_request.wrapping_add(1);
         let request = self.residency_request;
+        let model = self.model.clone();
         let handle = self.runtime.spawn(async move {
-            let loaded = checked(client.request(Method::GET, "/api/v1/models/loaded"))
-                .await
-                .ok();
+            let mut loaded_request = client.request(Method::GET, "/api/v1/models/loaded");
+            if !model.is_empty() {
+                loaded_request = loaded_request.query(&[("model_id", model)]);
+            }
+            let loaded = checked(loaded_request).await.ok();
             let loaded_json = match loaded {
                 Some(r) => r.json::<Value>().await.unwrap_or_default(),
                 None => Value::Null,
@@ -637,7 +640,8 @@ impl Desktop {
     }
 
     pub(crate) fn set_chat_residency(&mut self, loaded: Value) {
-        if let Some(id) = loaded["model_id"].as_str()
+        if self.model.is_empty()
+            && let Some(id) = loaded["model_id"].as_str()
             && self
                 .models
                 .iter()

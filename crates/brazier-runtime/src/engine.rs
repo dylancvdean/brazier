@@ -3138,6 +3138,13 @@ impl Runtime {
     /// Returns the currently resident local chat model ID and estimated weight
     /// footprint in bytes, if a local chat engine process is running.
     pub async fn loaded_chat_model(&self) -> Option<(String, Option<u64>)> {
+        self.find_loaded_chat_model(None).await
+    }
+
+    pub async fn find_loaded_chat_model(
+        &self,
+        model_id: Option<&str>,
+    ) -> Option<(String, Option<u64>)> {
         {
             let mut guard = self.llama.lock().await;
             if guard.server.as_mut().is_some_and(LlamaServer::is_running)
@@ -3148,7 +3155,9 @@ impl Runtime {
                     .last_model_id
                     .clone()
                     .unwrap_or_else(|| server.model_path.to_string_lossy().into_owned());
-                return Some((id, (bytes > 0).then_some(bytes)));
+                if model_id.is_none_or(|model_id| model_id == id) {
+                    return Some((id, (bytes > 0).then_some(bytes)));
+                }
             }
         }
         {
@@ -3166,7 +3175,9 @@ impl Runtime {
                     .last_model_id
                     .clone()
                     .unwrap_or_else(|| server.model_ref.clone());
-                return Some((id, (bytes > 0).then_some(bytes)));
+                if model_id.is_none_or(|model_id| model_id == id) {
+                    return Some((id, (bytes > 0).then_some(bytes)));
+                }
             }
         }
         {
@@ -3178,7 +3189,9 @@ impl Runtime {
                     .last_model_id
                     .clone()
                     .unwrap_or_else(|| format!("vllm:{}", server.model_ref));
-                return Some((id, None));
+                if model_id.is_none_or(|model_id| model_id == id) {
+                    return Some((id, None));
+                }
             }
         }
         None

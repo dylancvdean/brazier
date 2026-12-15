@@ -1445,6 +1445,19 @@ async fn chat_model_settings_target_the_row_without_loading_the_model(cx: &mut T
 }
 
 #[gpui_kit::test]
+async fn residency_refresh_does_not_change_the_chat_model(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, _, cx| {
+        view.update(cx, |v, _| {
+            v.model = "mlx:org/model".into();
+            v.models = vec![json!({"id": "other.gguf", "engine": "llama.cpp"})];
+            v.set_chat_residency(json!({"model_id": "other.gguf"}));
+            assert_eq!(v.model, "mlx:org/model");
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn chat_model_picker_follows_preparation_and_residency(cx: &mut TestAppContext) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {

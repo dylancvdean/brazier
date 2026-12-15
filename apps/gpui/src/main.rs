@@ -1997,6 +1997,8 @@ impl Desktop {
                 {
                     self.model = id;
                     self.remember();
+                } else if result.is_err() {
+                    self.refresh_residency(cx);
                 }
             }
             JobKind::Desktop => {

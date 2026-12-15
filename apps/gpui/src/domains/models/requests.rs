@@ -893,9 +893,6 @@ pub(crate) async fn execute(
                     }
                 }
                 Err(error) => {
-                    if let Ok(residency) = get(api, "/api/v1/models/loaded").await {
-                        events.unbounded_send(Event::ModelResidency(residency))?;
-                    }
                     return Err(error);
                 }
             }
