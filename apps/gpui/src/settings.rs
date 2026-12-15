@@ -167,7 +167,70 @@ impl Form {
     pub fn dirty(&self, section: Section, cx: &App) -> bool {
         self.issued_key.is_some()
             || (section == Server && self.server_dirty(cx))
-            || (self.has_editor(section) && !matches!(self.command(section, cx), Ok(None)))
+            || (self.has_editor(section) && self.has_unsaved_changes(section, cx))
+    }
+
+    pub(crate) fn source_matches(&self, section: Section, data: &Value) -> bool {
+        if matches!(section, Mcp | Remote) {
+            return true;
+        }
+        let source = if section == Automations {
+            &data["settings"]
+        } else {
+            data
+        };
+        self.original == *source
+    }
+
+    fn has_unsaved_changes(&self, section: Section, cx: &App) -> bool {
+        if self.clear_key {
+            return true;
+        }
+        if self.record.is_some() || self.editing.is_some() {
+            return !matches!(self.command(section, cx), Ok(None));
+        }
+        for &field in schema::fields(section) {
+            match field {
+                Field::Input(key, _, kind) => {
+                    if matches!(kind, Kind::Password) {
+                        if !self.inputs[key].read(cx).value().trim().is_empty() {
+                            return true;
+                        }
+                        continue;
+                    }
+                    if self.inputs[key].read(cx).value().as_ref() != display(&self.original[key]) {
+                        return true;
+                    }
+                }
+                Field::Multiline(key, _) => {
+                    if self.areas[key].read(cx).value().as_ref() != text(&self.original[key]) {
+                        return true;
+                    }
+                }
+                Field::Flag(k, _) | Field::Model(k, _) | Field::Choice(k, ..) => {
+                    if self.original[k] != self.draft[k] {
+                        return true;
+                    }
+                }
+                Field::RunAs => {
+                    if self.original["agent_id"] != self.draft["agent_id"] {
+                        return true;
+                    }
+                }
+                Field::Targets => {
+                    if self.original["target"] != self.draft["target"] {
+                        return true;
+                    }
+                }
+                Field::PowerTools => {
+                    if self.original["power_tools"] != self.draft["power_tools"] {
+                        return true;
+                    }
+                }
+                Field::Heading(_) | Field::Hint(_) => {}
+            }
+        }
+        false
     }
 
     pub(crate) fn patch(&self, fields: &[Field], cx: &App) -> Result<Value> {
@@ -310,9 +373,15 @@ impl Desktop {
                 let usable = match key {
                     "default_voice_model" => {
                         id.starts_with("personaplex:")
+                            || id.starts_with("vllm-omni:")
+                            || id.starts_with("fish-mlx:")
                             || entries(&m["operations"])
                                 .iter()
                                 .any(|op| op == "realtime-voice")
+                    }
+                    "whisper_model" => id.starts_with("whisper:") || m["engine"] == "whisper.cpp",
+                    "streaming_asr_model" => {
+                        id.starts_with("streaming-asr:") || m["engine"] == "streaming-asr"
                     }
                     "default_image_gen_model" => panels::supports_media(m, "image"),
                     "default_video_gen_model" => panels::supports_media(m, "video"),
@@ -372,6 +441,11 @@ impl Desktop {
                 ),
                 Field::Input(key, label, kind) => {
                     let secret = matches!(kind, Kind::Password);
+                    if key == "brave_api_key"
+                        && form.draft["web_search_provider"].as_str() != Some("brave")
+                    {
+                        continue;
+                    }
                     if key == "id" && form.editing.as_ref().is_some_and(Value::is_object) {
                         content = content.child(caption(
                             format!("{label} · {}", text(&form.original[key])),
@@ -379,9 +453,17 @@ impl Desktop {
                         ));
                         continue;
                     }
+                    let gated = match key {
+                        "gpu_layers" => form.draft["target"] == "cpu",
+                        "generation_memory_headroom_mb" => {
+                            !form.draft["generation_memory_policy"].is_null()
+                                && form.draft["generation_memory_policy"] != "auto"
+                        }
+                        _ => false,
+                    };
                     let input = crate::ember::field(&form.inputs[key], cx)
                         .aria_label(label)
-                        .disabled(self.busy || (secret && form.clear_key));
+                        .disabled(self.busy || (secret && form.clear_key) || gated);
                     content = content.child(
                         row()
                             .gap_3()
@@ -393,6 +475,18 @@ impl Desktop {
                             )
                             .child(div().flex_1().min_w_0().child(input)),
                     );
+                    if key == "brave_api_key"
+                        && form.original["key_saved"] != true
+                        && form.inputs[key].read(cx).value().trim().is_empty()
+                    {
+                        content = content.child(
+                            caption(
+                                "Brave is selected but no API key is saved; web search will fail until one is set.",
+                                cx,
+                            )
+                            .text_color(cx.theme().danger),
+                        );
+                    }
                     if secret
                         && (form.original["key_saved"] == true
                             || form.original["has_api_key"] == true)
@@ -414,20 +508,22 @@ impl Desktop {
                     }
                     content
                 }
-                Field::Flag(key, label) => content.child(
-                    crate::ember::toggle(key)
-                        .label(label)
-                        .checked(form.draft[key] == true)
-                        .disabled(
-                            self.busy
-                                || (key == "persistent_agent_enabled"
-                                    && self.panel["access"]["persistent_agent_allowed"] == false),
-                        )
-                        .on_change(cx.listener(move |v, on, _, cx| {
-                            v.settings.draft[key] = json!(*on);
-                            cx.notify()
-                        })),
-                ),
+                Field::Flag(key, label) => {
+                    let gated = (key == "reload_llm_after_generation"
+                        && form.draft["generation_memory_policy"] == "coresident")
+                        || (key == "persistent_agent_enabled"
+                            && self.panel["access"]["persistent_agent_allowed"] == false);
+                    content.child(
+                        crate::ember::toggle(key)
+                            .label(label)
+                            .checked(form.draft[key] == true)
+                            .disabled(self.busy || gated)
+                            .on_change(cx.listener(move |v, on, _, cx| {
+                                v.settings.draft[key] = json!(*on);
+                                cx.notify()
+                            })),
+                    )
+                }
                 Field::Choice(key, label, values) => {
                     let mut choices = crate::ember::group(cx).flex_wrap();
                     for (i, (value, name)) in values.iter().enumerate() {
@@ -467,6 +563,12 @@ impl Desktop {
                     content.child(choices)
                 }
                 Field::PowerTools => {
+                    let all_power_tools: Vec<Value> = entries(&self.panel["catalog"])
+                        .iter()
+                        .filter(|t| t["power_tool"] == true)
+                        .map(|tool| tool["name"].clone())
+                        .collect();
+                    let default_all = form.draft["power_tools"].is_null();
                     for (i, tool) in entries(&self.panel["catalog"])
                         .iter()
                         .filter(|t| t["power_tool"] == true)
@@ -477,15 +579,25 @@ impl Desktop {
                             .as_str()
                             .unwrap_or_else(|| name.as_str().unwrap_or_default())
                             .to_owned();
+                        let checked = if default_all {
+                            all_power_tools.contains(&name)
+                        } else {
+                            entries(&form.draft["power_tools"]).contains(&name)
+                        };
+                        let all_for_toggle = all_power_tools.clone();
                         content = content
                             .child(
                                 crate::ember::toggle(("power-tool", i))
                                     .label(title)
                                     .disabled(self.busy)
-                                    .checked(entries(&form.draft["power_tools"]).contains(&name))
+                                    .checked(checked)
                                     .on_change(cx.listener(move |v, on, _, cx| {
                                         let tools = &mut v.settings.draft["power_tools"];
-                                        let mut chosen = entries(tools).to_vec();
+                                        let mut chosen = if tools.is_null() {
+                                            all_for_toggle.clone()
+                                        } else {
+                                            entries(tools).to_vec()
+                                        };
                                         chosen.retain(|tool| *tool != name);
                                         if *on {
                                             chosen.push(name.clone());
@@ -496,7 +608,10 @@ impl Desktop {
                             )
                             .child(caption(text(&tool["description"]), cx));
                     }
-                    content
+                    content.child(caption(
+                        "Defaults for new Powerful tasks. Each task can change its own set in the Session tools menu.",
+                        cx,
+                    ))
                 }
             }
         }
@@ -647,34 +762,221 @@ impl Desktop {
                             )),
                     ),
             ),
-            Chat => body.child(
-                row()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(task(
-                        "chat-options",
-                        "Conversation options",
-                        Command::Visit(Page::Settings),
+            Chat => {
+                let prefs = &self.panel["memory_preferences"];
+                let enabled = prefs["enabled"] != false;
+                let card = section_card(cx)
+                    .child(heading("Chat memory"))
+                    .child(caption(
+                        "Relevant memories are added to each chat turn, and the model can save and recall them. Incognito conversations never read or write memories.",
                         cx,
                     ))
-                    .child(task("memory", "Memory", Command::Visit(Page::Memories), cx))
-                    .child(task(
-                        "chat-tools",
-                        "Chat tools",
-                        Command::Visit(Page::Tools),
-                        cx,
-                    )),
-            ),
+                    .child(
+                        crate::ember::toggle("chat-memory-enabled")
+                            .label("Remember across conversations")
+                            .checked(enabled)
+                            .disabled(self.busy)
+                            .on_change(cx.listener(|v, on, _, cx| {
+                                v.start(Job::Work(Command::Configure(
+                                    workspace::preferences::Change::MemoryPreference(
+                                        json!({"enabled": *on}),
+                                    ),
+                                )));
+                                cx.notify();
+                            })),
+                    );
+                let card = card.when(enabled, |card| {
+                    card.child(
+                        row()
+                            .gap(px(space::SM))
+                            .flex_wrap()
+                            .child(caption("Memories recalled per turn", cx))
+                            .child(
+                                div()
+                                    .max_w(px(space::LG * 4.))
+                                    .child(crate::ember::field(&self.recall_count, cx)),
+                            )
+                            .child(caption("Recalled characters per turn", cx))
+                            .child(
+                                div()
+                                    .max_w(px(space::LG * 4.))
+                                    .child(crate::ember::field(&self.recall_chars, cx)),
+                            )
+                            .child(
+                                control("chat-memory-save", "Save", false, cx).on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        let count = v
+                                            .recall_count
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<u32>();
+                                        let chars = v
+                                            .recall_chars
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<u32>();
+                                        match (count, chars) {
+                                            (Ok(count), Ok(chars))
+                                                if count <= 100 && chars <= 40_000 =>
+                                            {
+                                                v.start(Job::Work(Command::Configure(
+                                                    workspace::preferences::Change::MemoryPreference(
+                                                        json!({
+                                                            "recall_count": count,
+                                                            "recall_chars": chars
+                                                        }),
+                                                    ),
+                                                )));
+                                            }
+                                            _ => {
+                                                v.status =
+                                                    "Enter 0–100 memories and 0–40,000 characters."
+                                                        .into()
+                                            }
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                });
+                body.child(card).child(
+                    row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(task(
+                            "chat-options",
+                            "Conversation options",
+                            Command::Visit(Page::Settings),
+                            cx,
+                        ))
+                        .child(task("memory", "Memory", Command::Visit(Page::Memories), cx))
+                        .child(task(
+                            "chat-tools",
+                            "Chat tools",
+                            Command::Visit(Page::Tools),
+                            cx,
+                        ))
+                        .child(task(
+                            "manage-dreaming",
+                            "Manage dreaming in Automations",
+                            Command::Visit(Page::Preferences(Section::Automations)),
+                            cx,
+                        )),
+                )
+            }
             Agent => body.child(caption(
                 "These defaults apply on this host. Open an Agent task to change that session’s tools or permissions.",
                 cx,
             )),
-            Computer => body.child(task(
-                "computer",
-                "Permissions and sessions",
-                Command::Visit(Page::Computer),
-                cx,
-            )),
+            Computer => {
+                let chat = &self.chat_computer;
+                let desktop_available = self.chat_desktop_available();
+                let chat_target = chat.target.clone();
+                let agent_on = self.computer.agent_without_asking;
+                let availability = row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(caption("In chat", cx))
+                    .child(
+                        crate::ember::toggle("computer-chat-enabled")
+                            .label("Computer Use")
+                            .checked(chat.enabled)
+                            .disabled(self.busy)
+                            .on_change(cx.listener(move |v, on, _, cx| {
+                                v.update_chat_computer(
+                                    crate::domains::computer::chat_hook::ChatComputerConfig {
+                                        enabled: *on,
+                                        ..v.chat_computer.clone()
+                                    },
+                                );
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        choice_button("computer-chat-browser", "Browser", chat_target == "browser", cx)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.update_chat_computer(
+                                    crate::domains::computer::chat_hook::ChatComputerConfig {
+                                        target: "browser".into(),
+                                        ..v.chat_computer.clone()
+                                    },
+                                );
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        choice_button(
+                            "computer-chat-desktop",
+                            "This Computer",
+                            chat_target == "desktop",
+                            cx,
+                        )
+                        .disabled(self.busy || !desktop_available)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.update_chat_computer(
+                                crate::domains::computer::chat_hook::ChatComputerConfig {
+                                    target: "desktop".into(),
+                                    ..v.chat_computer.clone()
+                                },
+                            );
+                            cx.notify();
+                        })),
+                    )
+                    .child(caption(
+                        if desktop_available {
+                            "Desktop control uses this computer's screen."
+                        } else {
+                            "Desktop control requires a local macOS or Linux host."
+                        },
+                        cx,
+                    ));
+                body.child(
+                    section_card(cx)
+                        .child(heading("Chat and agent computer use"))
+                        .child(availability)
+                        .child(
+                            crate::ember::toggle("computer-chat-without-asking")
+                                .label("In chat · Allow without asking")
+                                .checked(chat.without_asking)
+                                .disabled(self.busy)
+                                .on_change(cx.listener(|v, on, _, cx| {
+                                    v.update_chat_computer(
+                                        crate::domains::computer::chat_hook::ChatComputerConfig {
+                                            without_asking: *on,
+                                            ..v.chat_computer.clone()
+                                        },
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            crate::ember::toggle("computer-agent-without-asking")
+                                .label("In agent · Allow without asking")
+                                .checked(agent_on)
+                                .disabled(self.busy)
+                                .on_change(cx.listener(|v, on, _, cx| {
+                                    if let Err(error) = v.computer.set_agent_without_asking(*on) {
+                                        v.status = format!("Could not save computer use preference · {error:#}");
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(caption(
+                            "When on in agent, computer_use approvals on this computer are answered automatically while Brazier is open. Every click and keystroke happens immediately.",
+                            cx,
+                        )),
+                )
+                .child(task(
+                    "computer",
+                    "Permissions and sessions",
+                    Command::Visit(Page::Computer),
+                    cx,
+                ))
+            }
             _ => body,
         }
     }

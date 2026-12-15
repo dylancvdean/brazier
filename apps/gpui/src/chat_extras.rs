@@ -1,5 +1,6 @@
 use super::*;
 use crate::daemon::checked;
+use crate::panels::entries;
 use reqwest::Method;
 use serde_json::json;
 
@@ -456,26 +457,55 @@ impl Desktop {
             self.residency = loaded;
         }
         if dream.is_object() {
+            let previous_pending = self.dream_pending_id();
             self.dream_status = dream;
+            let current_pending = self.dream_pending_id();
+            if current_pending.is_some() && current_pending != previous_pending {
+                self.dream_dismissed = false;
+            }
         }
         true
     }
 
+    fn dream_pending_id(&self) -> Option<String> {
+        let dream = &self.dream_status;
+        let pending = &dream["pending_dream"];
+        if pending.is_object() {
+            return pending["id"].as_str().map(str::to_owned);
+        }
+        let legacy = &dream["dreaming"];
+        if legacy.is_object() {
+            return legacy["pending_run"]["id"]
+                .as_str()
+                .or_else(|| legacy["approval_id"].as_str())
+                .map(str::to_owned)
+                .or_else(|| pending.as_bool().map(|_| "pending".to_owned()));
+        }
+        None
+    }
+
     pub fn trigger_dream_now(&mut self, cx: &mut Context<Self>) {
+        if self.options.private {
+            self.status = "Incognito chats do not use long-term memory.".into();
+            return;
+        }
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
+        let pending = self.dream_pending_id().is_some();
+        self.dream_dismissed = false;
         self.notice = "Starting memory dreaming…".into();
+        let path = if pending {
+            "/api/v1/automations/dream/approve"
+        } else {
+            "/api/v1/automations/dream/run"
+        };
         let handle = self.runtime.spawn(async move {
-            checked(
-                client
-                    .request(Method::POST, "/api/v1/automations/dream/run")
-                    .json(&json!({})),
-            )
-            .await?
-            .json::<Value>()
-            .await
-            .map_err(anyhow::Error::from)
+            checked(client.request(Method::POST, path).json(&json!({})))
+                .await?
+                .json::<Value>()
+                .await
+                .map_err(anyhow::Error::from)
         });
         cx.spawn(async move |this, cx| {
             let result = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
@@ -504,6 +534,7 @@ impl Desktop {
                     .await;
             });
         }
+        self.dream_status["pending_dream"] = Value::Null;
         cx.notify();
     }
 
@@ -511,13 +542,33 @@ impl Desktop {
         if self.dream_dismissed {
             return None;
         }
-        let dream = &self.dream_status["dreaming"];
-        let pending = dream["pending_approval"].as_bool().unwrap_or(false)
-            || dream["pending_run"].is_object();
-        let running = dream["running"].as_bool().unwrap_or(false);
+        let overview = &self.dream_status;
+        let legacy = &overview["dreaming"];
+        let legacy_object = legacy.is_object();
+        let pending_overview = overview["pending_dream"].is_object();
+        let dreaming_mode = overview["memory_preference"]["dreaming"]
+            .as_str()
+            .unwrap_or("off");
+        let running_overview = entries(&overview["activity"]).iter().any(|activity| {
+            activity["kind"] == "dreaming"
+                && matches!(
+                    activity["status"].as_str(),
+                    Some("running" | "queued" | "pending")
+                )
+        });
+        let pending = (legacy_object
+            && (legacy["pending_approval"].as_bool().unwrap_or(false)
+                || legacy["pending_run"].is_object()))
+            || pending_overview;
+        let running = (legacy_object && legacy["running"].as_bool().unwrap_or(false))
+            || (running_overview && dreaming_mode != "off");
         if !pending && !running {
             return None;
         }
+        let is_pending_approval = pending
+            && (!legacy_object || legacy["pending_approval"].as_bool().unwrap_or(false))
+            && (dreaming_mode == "ask" || legacy["pending_approval"].as_bool().unwrap_or(false));
+        let _ = is_pending_approval;
         Some(
             row()
                 .mx_5()
@@ -547,8 +598,17 @@ impl Desktop {
                 )
                 .when(pending, |r| {
                     r.child(
-                        control("dream-approve-banner", "Dream Now", true, cx)
-                            .on_click(cx.listener(|v, _, _, cx| v.trigger_dream_now(cx))),
+                        control(
+                            "dream-approve-banner",
+                            if dreaming_mode == "ask" {
+                                "Approve & Dream"
+                            } else {
+                                "Dream Now"
+                            },
+                            true,
+                            cx,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| v.trigger_dream_now(cx))),
                     )
                     .child(
                         control("dream-decline-banner", "Not Now", false, cx)

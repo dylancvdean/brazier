@@ -71,11 +71,24 @@ impl Desktop {
                 .iter()
                 .enumerate()
                 .filter(|(_, m)| {
-                    filter_q.is_empty()
-                        || text(&m["id"]).to_lowercase().contains(&filter_q)
-                        || model_name(&text(&m["id"]))
-                            .to_lowercase()
-                            .contains(&filter_q)
+                    if filter_q.is_empty() {
+                        return true;
+                    }
+                    let haystack = [
+                        text(&m["id"]),
+                        model_name(&text(&m["id"])),
+                        text(&m["engine"]),
+                        text(&m["repo_id"]),
+                        text(&m["library_label"]),
+                        entries(&m["projectors"])
+                            .iter()
+                            .map(|projector| text(&projector["name"]))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ]
+                    .join(" ")
+                    .to_lowercase();
+                    haystack.contains(&filter_q)
                 })
                 .collect();
             match self.manage.model_sort {
@@ -279,29 +292,128 @@ impl Desktop {
                             })),
                     )
                 } else {
-                    line.child(label)
+                    let usable = id.starts_with("personaplex:")
+                        || id.starts_with("vllm-omni:")
+                        || id.starts_with("fish-mlx:")
+                        || id.starts_with("sdcpp-image:")
+                        || id.starts_with("sdcpp-video:");
+                    let use_id = id.clone();
+                    let mut content = line.child(label);
+                    if usable {
+                        content = content.child(
+                            control(("use-model", i), "Use", false, cx)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.activate_downloaded_model(use_id.clone(), cx);
+                                })),
+                        );
+                    }
+                    content
                 };
                 let deleting = self.manage.deleting_model.as_deref() == Some(id.as_str());
                 let del_id = id.clone();
+                let copy_id = id.clone();
                 let reveal = self.reveal_model_button(&id, i, cx);
                 let del_btn = if deleting {
-                    control(("confirm-del-model", i), "Confirm delete", true, cx).on_click(
-                        cx.listener(move |v, _, _, cx| {
-                            v.delete_model_from_disk(del_id.clone(), cx);
-                        }),
-                    )
+                    row()
+                        .gap_1()
+                        .child(
+                            control(("confirm-del-model", i), "Confirm delete", true, cx).on_click(
+                                cx.listener(move |v, _, _, cx| {
+                                    v.delete_model_from_disk(del_id.clone(), cx);
+                                }),
+                            ),
+                        )
+                        .child(control(("cancel-del-model", i), "Cancel", false, cx).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.manage.deleting_model = None;
+                                cx.notify();
+                            }),
+                        ))
                 } else {
-                    icon_button(("del-model", i), Glyph::Trash, "Delete model from disk")
-                        .ghost()
-                        .size(px(26.))
-                        .text_color(cx.theme().muted_foreground)
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.manage.deleting_model = Some(del_id.clone());
-                            cx.notify();
-                        }))
+                    row().child(
+                        icon_button(("del-model", i), Glyph::Trash, "Delete model from disk")
+                            .ghost()
+                            .size(px(26.))
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.manage.deleting_model = Some(del_id.clone());
+                                cx.notify();
+                            })),
+                    )
                 };
+                let engine = m["engine"].as_str().unwrap_or_default();
+                let compatible: Vec<(usize, &Value)> = entries(&self.panel["runtimes"])
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, runtime)| runtime["engine"] == engine)
+                    .collect();
+                if !compatible.is_empty() && !engine.is_empty() {
+                    let bound = self.panel["bindings"][id.as_str()]
+                        .as_str()
+                        .unwrap_or_default();
+                    let mut runtime_row = row().gap_1().flex_wrap().child(caption("Runtime", cx));
+                    runtime_row = runtime_row.child(
+                        control(
+                            ("model-binding-default", i),
+                            "Default",
+                            bound.is_empty(),
+                            cx,
+                        )
+                        .disabled(self.busy)
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |v, _, _, cx| {
+                                v.start(Job::Work(Command::ModelManage(
+                                    requests::Edit::SetBinding(id.clone(), None),
+                                )));
+                                cx.notify();
+                            }
+                        })),
+                    );
+                    for (j, (_, runtime)) in compatible.iter().enumerate() {
+                        let runtime_id = text(&runtime["id"]);
+                        let label = if runtime["label"].as_str().is_some_and(|s| !s.is_empty()) {
+                            text(&runtime["label"])
+                        } else {
+                            runtime_id.clone()
+                        };
+                        runtime_row = runtime_row.child(
+                            control(
+                                ("model-binding", i * 64 + j),
+                                label,
+                                bound == runtime_id.as_str(),
+                                cx,
+                            )
+                                .disabled(self.busy)
+                                .on_click(cx.listener({
+                                    let id = id.clone();
+                                    let runtime_id = runtime_id.clone();
+                                    move |v, _, _, cx| {
+                                        v.start(Job::Work(Command::ModelManage(
+                                            requests::Edit::SetBinding(
+                                                id.clone(),
+                                                Some(runtime_id.clone()),
+                                            ),
+                                        )));
+                                        cx.notify();
+                                    }
+                                })),
+                        );
+                    }
+                    line = line.child(runtime_row);
+                }
                 library = library.child(
-                    line.child(task(
+                    line.child(
+                        control(("copy-model", i), "Copy ID", false, cx).on_click(
+                            cx.listener(move |v, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
+                                v.notice = "Copied model ID".into();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(task(
                         ("configure", i),
                         "Configure",
                         Command::Visit(Page::Profile(id)),
@@ -700,6 +812,9 @@ impl Desktop {
             .w_full()
             .gap_3()
             .flex_shrink_0()
+            .when_some(self.download_error.as_ref(), |column, error| {
+                column.child(notice(error, cx))
+            })
             .child(queue)
             .child(
                 section_card(cx)
@@ -1103,7 +1218,11 @@ impl Desktop {
         }
         for (i, s) in entries(&data["sources"]).iter().enumerate() {
             let sid = text(&s["id"]);
-            let skind = text(&s["kind"]);
+            let skind = s["backend"]
+                .as_str()
+                .or_else(|| s["kind"].as_str())
+                .unwrap_or_default()
+                .to_owned();
             installed = installed.child(
                 row()
                     .justify_between()
@@ -1153,7 +1272,77 @@ impl Desktop {
                             .disabled(self.manage.loading)
                             .on_click(cx.listener(|v, _, _, cx| v.check_runtime_updates(cx))),
                     ),
-            )
+            );
+        let runtime_settings = data["runtime_settings"].clone();
+        let selected_target = text(&runtime_settings["target"]);
+        let mut target_row = row().gap_1().flex_wrap();
+        for (i, target) in entries(&hw["targets"])
+            .iter()
+            .filter(|target| target["id"] != "auto")
+            .enumerate()
+        {
+            let id = text(&target["id"]);
+            let available = target["available"] == true;
+            let label = if target["recommended"] == true {
+                format!("{} · Recommended", text(&target["name"]))
+            } else if available {
+                text(&target["name"])
+            } else {
+                format!("{} · Not detected", text(&target["name"]))
+            };
+            let original = runtime_settings.clone();
+            let patch_id = id.clone();
+            target_row = target_row.child(
+                control(("runtime-target", i), label, selected_target == id, cx)
+                    .disabled(self.busy || !available)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        let change = crate::workspace::preferences::Change::Settings(
+                            settings::Section::Engine,
+                            original.clone(),
+                            json!({"target": patch_id.clone()}),
+                        );
+                        v.start(Job::Work(A::ModelManage(requests::Edit::Settings(
+                            Page::Runtimes,
+                            change,
+                        ))));
+                        cx.notify();
+                    })),
+            );
+        }
+        body = body.child(
+            section_card(cx)
+                .child(heading("Acceleration target"))
+                .child(target_row),
+        );
+        for (key, label) in [
+            ("llama_release_channel", "llama.cpp release channel"),
+            ("whisper_release_channel", "whisper.cpp release channel"),
+        ] {
+            let current = runtime_settings[key].as_str().unwrap_or("stable");
+            let original = runtime_settings.clone();
+            let mut choices = row().gap_1().flex_wrap().child(div().flex_1().child(label));
+            for (i, (value, title)) in [("stable", "Stable"), ("nightly", "Nightly")].into_iter().enumerate() {
+                let original = original.clone();
+                choices = choices.child(
+                    control((key, i), title, current == value, cx)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            let change = crate::workspace::preferences::Change::Settings(
+                                settings::Section::Engine,
+                                original.clone(),
+                                json!({key: value}),
+                            );
+                            v.start(Job::Work(A::ModelManage(requests::Edit::Settings(
+                                Page::Runtimes,
+                                change,
+                            ))));
+                            cx.notify();
+                        })),
+                );
+            }
+            body = body.child(choices);
+        }
+        body = body
             .child(
                 section_card(cx)
                     .child(heading("Runtime diagnostics"))

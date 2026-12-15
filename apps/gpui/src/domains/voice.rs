@@ -631,12 +631,20 @@ impl Desktop {
             .map(|m| text(&m["id"]))
             .collect();
         if !voice_models.is_empty() {
-            let mut model_row = row().gap(px(space::SM)).flex_wrap();
+            let mut model_row = row().gap(px(space::SM)).flex_wrap().child(
+                choice_button("voice-model-default", "Host default", self.voice_model.is_empty(), cx)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.voice_model.clear();
+                        cx.notify();
+                    })),
+            );
             for (i, id) in voice_models.into_iter().enumerate() {
                 let selected = self.voice_model == id;
                 let pick = id.clone();
                 model_row = model_row.child(
-                    choice_button(("voice-model", i), id, selected, cx).on_click(cx.listener(
+                    choice_button(("voice-model", i), model_name(&id), selected, cx)
+                        .tooltip(id.clone())
+                        .on_click(cx.listener(
                         move |v, _, _, cx| {
                             v.voice_model = pick.clone();
                             cx.notify();
@@ -652,6 +660,34 @@ impl Desktop {
             .child(Input::new(&self.fields.persona))
             .child(caption("Optional voice prompt audio path", cx))
             .child(Input::new(&self.fields.speaker));
+        let configured_voice = if !self.voice_model.is_empty() {
+            self.voice_model.clone()
+        } else {
+            self.models
+                .iter()
+                .find(|model| is_voice_model(model))
+                .map(|model| text(&model["id"]))
+                .unwrap_or_default()
+        };
+        config = config.child(
+            row()
+                .gap(px(space::SM))
+                .flex_wrap()
+                .when(!configured_voice.is_empty(), |row| {
+                    row.child(task(
+                        "voice-model-profile",
+                        "Configure voice model…",
+                        A::Visit(Page::Profile(configured_voice)),
+                        cx,
+                    ))
+                })
+                .child(task(
+                    "voice-settings",
+                    "Voice & transcription settings…",
+                    A::Visit(Page::Preferences(settings::Section::Voice)),
+                    cx,
+                )),
+        );
 
         section_card(cx).child(config)
     }

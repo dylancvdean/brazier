@@ -496,6 +496,8 @@ impl Desktop {
 
     fn zot_mutate(&mut self, method: Method, path: String, body: Value, cx: &mut Context<Self>) {
         if self.zots.loading {
+            self.zots.error = Some("Wait for the current Zot action to finish.".into());
+            cx.notify();
             return;
         }
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
@@ -627,12 +629,45 @@ impl Desktop {
                         ),
                         cx,
                     ))
-                    .child(task(
-                        "zot-setup-automations",
-                        "Automations settings…",
-                        Command::Visit(Page::Preferences(settings::Section::Automations)),
-                        cx,
-                    )),
+                    .child(caption("Optional custom name for your primary Zot", cx))
+                    .child(crate::ember::field(&self.fields.zot, cx))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                task(
+                                    "zot-enable",
+                                    "Enable Zot",
+                                    Command::EnableZot(
+                                        self.fields.zot.read(cx).value().trim().to_owned(),
+                                    ),
+                                    cx,
+                                )
+                                .primary()
+                                .disabled(
+                                    self.busy
+                                        || self.panel["access"]["persistent_agent_allowed"]
+                                            == false,
+                                ),
+                            )
+                            .child(task(
+                                "zot-setup-automations",
+                                "Automations settings…",
+                                Command::Visit(Page::Preferences(settings::Section::Automations)),
+                                cx,
+                            )),
+                    )
+                    .when(
+                        self.panel["access"]["persistent_agent_allowed"] == false,
+                        |d| {
+                            d.child(caption(
+                                self.panel["access"]["reason"].as_str().unwrap_or(
+                                    "An administrator has not enabled Zot for this account.",
+                                ),
+                                cx,
+                            ))
+                        },
+                    ),
             );
         }
         let agents = self.panel["agents"]
@@ -1210,7 +1245,16 @@ impl Desktop {
             let title = text(&goal["title"]);
             let status = text(&goal["status"]);
             let summary = text(&goal["progress_summary"]);
+            let instructions = text(&goal["instructions"]);
             let criteria = text(&goal["success_criteria"]);
+            let cadence = goal["cadence_minutes"].as_u64().unwrap_or_default();
+            let steering_note = text(&goal["steering_note"]);
+            let toggle_status = if status == "paused" {
+                "active"
+            } else {
+                "paused"
+            };
+            let toggle_id = gid.clone();
             let next_review = goal_review_label(goal, chrono::Utc::now().timestamp_millis());
             let steering = self.zots.steer_goal.as_deref() == Some(gid.as_str());
             let run_id = gid.clone();
@@ -1227,9 +1271,18 @@ impl Desktop {
                         row()
                             .justify_between()
                             .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                            .child(caption(status, cx)),
+                            .child(caption(status.clone(), cx)),
                     )
+                    .when(cadence > 0, |d| {
+                        d.child(caption(format!("Review every {cadence} minutes"), cx))
+                    })
+                    .when(!instructions.is_empty(), |d| {
+                        d.child(caption(format!("Instructions: {instructions}"), cx))
+                    })
                     .when(!summary.is_empty(), |d| d.child(caption(summary, cx)))
+                    .when(!steering_note.is_empty(), |d| {
+                        d.child(caption(format!("Steering queued: {steering_note}"), cx))
+                    })
                     .children(next_review.map(|label| caption(label, cx)))
                     .when(!criteria.is_empty(), |d| d.child(caption(format!("Success criteria: {criteria}"), cx)))
                     .child(
@@ -1246,6 +1299,22 @@ impl Desktop {
                                         );
                                     }),
                                 ),
+                            )
+                            .child(
+                                control(
+                                    ("goal-toggle", i),
+                                    if status == "paused" { "Resume" } else { "Pause" },
+                                    false,
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.zot_mutate(
+                                        Method::PATCH,
+                                        format!("/api/v1/automations/goals/{toggle_id}"),
+                                        json!({"status": toggle_status}),
+                                        cx,
+                                    );
+                                })),
                             )
                             .child(
                                 control(("goal-steer", i), "Steer", steering, cx).on_click(
@@ -1496,18 +1565,22 @@ impl Desktop {
                                         );
                                     }),
                                 ))
-                                .child(control("zot-retire", "Retire Zot", false, cx).on_click(
-                                    cx.listener(move |v, _, _, cx| {
-                                        v.zot_mutate(
-                                            Method::POST,
-                                            format!(
-                                                "/api/v1/automations/agents/{retire_id}/retire"
-                                            ),
-                                            json!({}),
-                                            cx,
-                                        );
-                                    }),
-                                )),
+                                .when(agent["is_primary"] != true, |row| {
+                                    row.child(
+                                        control("zot-retire", "Retire Zot", false, cx).on_click(
+                                            cx.listener(move |v, _, _, cx| {
+                                                v.zot_mutate(
+                                                Method::POST,
+                                                format!(
+                                                    "/api/v1/automations/agents/{retire_id}/retire"
+                                                ),
+                                                json!({}),
+                                                cx,
+                                            );
+                                            }),
+                                        ),
+                                    )
+                                }),
                         ),
                 )
                 .child(

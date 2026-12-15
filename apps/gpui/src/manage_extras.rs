@@ -103,7 +103,7 @@ impl ManageState {
             recommended_skip_companions: Default::default(),
             recommended_skip_drafts: Default::default(),
             model_filter,
-            model_sort: ModelSort::Name,
+            model_sort: ModelSort::Largest,
             deleting_model: None,
             adapters: Vec::new(),
             discover_source: DiscoverSource::HuggingFace,
@@ -159,7 +159,7 @@ impl Desktop {
             let adapters = checked(client.request(Method::GET, "/api/v1/adapters"))
                 .await
                 .ok();
-            match adapters {
+            let adapters = match adapters {
                 Some(r) => r
                     .json::<Value>()
                     .await
@@ -167,11 +167,27 @@ impl Desktop {
                     .and_then(|v| v["data"].as_array().cloned())
                     .unwrap_or_default(),
                 None => Vec::new(),
-            }
+            };
+            let token = checked(client.request(Method::GET, "/api/v1/huggingface/token"))
+                .await
+                .ok();
+            let token_source = match token {
+                Some(r) => r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v["source"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "none".into()),
+                None => "none".into(),
+            };
+            (adapters, token_source)
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(list) = handle.await {
+            if let Ok((list, token_source)) = handle.await {
                 let _ = this.update(cx, |v, cx| {
+                    if v.connection_generation == host {
+                        v.manage.hf_token_source = token_source;
+                    }
                     if v.apply_adapters(host, request, list) {
                         cx.notify();
                     }
@@ -375,7 +391,7 @@ impl Desktop {
             checked(
                 client
                     .request(Method::DELETE, "/api/v1/runtimes")
-                    .json(&json!({ "runtime_id": runtime_id })),
+                    .json(&json!({ "id": runtime_id })),
             )
             .await?;
             anyhow::Ok(())
@@ -401,14 +417,20 @@ impl Desktop {
             return;
         };
         let route_kind = match kind.as_str() {
-            "wikipedia" => "wikipedia",
-            "kiwix" => "kiwix",
+            "wikipedia" | "kiwix" => kind.as_str(),
             _ => "packs",
         };
+        let Ok(id_segment) = crate::workspace::segment(&id) else {
+            self.status = "Invalid knowledge source identifier.".into();
+            cx.notify();
+            return;
+        };
+        let id_segment = id_segment.to_owned();
+        let route_kind = route_kind.to_owned();
         let handle = self.runtime.spawn(async move {
             checked(client.request(
                 Method::DELETE,
-                &format!("/api/v1/knowledge/{route_kind}/{id}"),
+                &format!("/api/v1/knowledge/{route_kind}/{id_segment}"),
             ))
             .await?;
             anyhow::Ok(())
@@ -510,9 +532,6 @@ impl Desktop {
                                 let Some(client) = v.queue_client.as_ref().map(|q| q.api()) else {
                                     return;
                                 };
-                                v.manage
-                                    .hf_token_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
                                 let handle = v.runtime.spawn(async move {
                                     checked(
                                         client
@@ -522,13 +541,16 @@ impl Desktop {
                                     .await?;
                                     anyhow::Ok(())
                                 });
-                                cx.spawn(async move |this, cx| {
+                                cx.spawn_in(window, async move |this, cx| {
                                     let res =
                                         handle.await.map_err(anyhow::Error::from).and_then(|r| r);
-                                    let _ = this.update(cx, |v, cx| {
+                                    let _ = this.update_in(cx, |v, window, cx| {
                                         match res {
                                             Ok(()) => {
                                                 v.manage.hf_token_source = "stored".into();
+                                                v.manage.hf_token_input.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx)
+                                                });
                                                 v.notice = "Hugging Face token saved.".into();
                                             }
                                             Err(e) => v.manage.error = Some(format!("{e:#}")),

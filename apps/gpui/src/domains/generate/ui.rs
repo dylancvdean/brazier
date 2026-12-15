@@ -201,8 +201,9 @@ impl Desktop {
         let mut models = row().flex_wrap().gap(px(ember::space::SM)).child(
             ember::choice_button("default-media", "Host default", state.model.is_empty(), cx)
                 .disabled(self.busy)
-                .on_click(cx.listener(|v, _, _, cx| {
+                .on_click(cx.listener(|v, _, window, cx| {
                     v.generation.select_model(String::new());
+                    v.generation.apply_bundle_defaults(&v.panel, window, cx);
                     cx.notify();
                 })),
         );
@@ -212,8 +213,9 @@ impl Desktop {
                 ember::choice_button(("gen", i), model_name(&id), state.model == id, cx)
                     .tooltip(id.clone())
                     .disabled(self.busy)
-                    .on_click(cx.listener(move |v, _, _, cx| {
+                    .on_click(cx.listener(move |v, _, window, cx| {
                         v.generation.select_model(id.clone());
+                        v.generation.apply_bundle_defaults(&v.panel, window, cx);
                         cx.notify();
                     })),
             );
@@ -393,7 +395,13 @@ impl Desktop {
                 .gap(px(ember::space::SM))
                 .child(generation_field("Seed", state.field("seed"), cx))
                 .child(
-                    ember::choice_button("lock-seed", "Lock seed", state.locked_seed.is_some(), cx)
+                    ember::choice_button(
+                        "lock-seed",
+                        if state.locked_seed.is_some() { "Unlock seed" } else { "Lock seed" },
+                        state.locked_seed.is_some(),
+                        cx,
+                    )
+                    .tooltip("Lock the seed across runs, or unlock it to use a random seed.")
                         .self_end()
                         .disabled(self.busy)
                         .on_click(cx.listener(|v, _, window, cx| {
@@ -425,11 +433,7 @@ impl Desktop {
                         .disabled(self.busy)
                         .on_click(cx.listener(|v, _, window, cx| {
                             let next = draft::random_seed();
-                            if v.generation.locked_seed.is_some() {
-                                v.generation.lock(next, window, cx);
-                            } else {
-                                v.generation.set("seed", &next.to_string(), window, cx);
-                            }
+                            v.generation.lock(next, window, cx);
                             cx.notify();
                         })),
                 ),
@@ -663,8 +667,14 @@ impl Desktop {
         self.select_generation(item);
         let metadata = &item["metadata"];
         let state = &mut self.generation;
-        state.video = is_video(item);
-        state.model = text(&metadata["model_id"]);
+        let video = is_video(item);
+        let changed_modality = state.video != video;
+        state.video = video;
+        if let Some(model) = metadata["model_id"].as_str().filter(|model| !model.is_empty()) {
+            state.model = model.to_owned();
+        } else if changed_modality {
+            state.model.clear();
+        }
         state.references = Default::default();
         state.revision += 1;
         state.locked_seed = history_seed(item);

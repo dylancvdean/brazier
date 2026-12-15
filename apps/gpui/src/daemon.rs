@@ -92,7 +92,6 @@ impl Daemon {
         key: String,
         expected: Option<&str>,
     ) -> Result<(Self, Value)> {
-        ensure!(!key.is_empty(), "Missing credential");
         let api = Self {
             generation: 0,
             local_control: None,
@@ -271,9 +270,14 @@ impl Daemon {
         Ok(())
     }
     pub fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        self.client
-            .request(method, format!("{}{path}", self.origin))
-            .bearer_auth(&self.key)
+        let request = self
+            .client
+            .request(method, format!("{}{path}", self.origin));
+        if self.key.is_empty() {
+            request
+        } else {
+            request.bearer_auth(&self.key)
+        }
     }
 
     pub async fn list(&self, path: &str) -> Result<Vec<Value>> {

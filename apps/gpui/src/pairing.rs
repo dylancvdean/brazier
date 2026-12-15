@@ -352,12 +352,16 @@ pub async fn connect(form: &Connection) -> Result<Connected> {
         None => Value::Null,
     };
     let key = if form.key.is_empty() {
-        ensure!(
-            manual_origin(&text(&old["baseUrl"]), old["allowPrivateHttp"] == true)? == origin
-                && old["certificateSha256"] == pin,
-            "Enter the API key again when changing the address or certificate"
-        );
-        text(&old["apiKey"])
+        if old.is_object() {
+            ensure!(
+                manual_origin(&text(&old["baseUrl"]), old["allowPrivateHttp"] == true)? == origin
+                    && old["certificateSha256"] == pin,
+                "Enter the API key again when changing the address or certificate"
+            );
+            text(&old["apiKey"])
+        } else {
+            String::new()
+        }
     } else {
         form.key.clone()
     };

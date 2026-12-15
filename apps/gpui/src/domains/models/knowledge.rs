@@ -105,9 +105,14 @@ impl Desktop {
             .value()
             .trim()
             .to_lowercase();
+        let imports = if source == "packs" {
+            entries(&data["imports"])
+        } else {
+            &[]
+        };
         let mut archives: Vec<_> = entries(&data[key])
             .iter()
-            .chain(entries(&data["imports"]))
+            .chain(imports)
             .filter(|a| {
                 archive_matches(
                     a,

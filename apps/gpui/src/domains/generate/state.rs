@@ -106,6 +106,43 @@ impl State {
         }
     }
 
+    pub(crate) fn apply_bundle_defaults(
+        &mut self,
+        panel: &Value,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        let model = self.effective_model(panel).to_owned();
+        if model.is_empty() {
+            return;
+        }
+        let Some(bundle) = crate::panels::entries(&panel["bundles"])
+            .iter()
+            .find(|bundle| bundle["model_id"] == model.as_str())
+        else {
+            return;
+        };
+        let defaults = &bundle["defaults"];
+        for name in [
+            "width",
+            "height",
+            "steps",
+            "cfg_scale",
+            "guidance",
+            "video_frames",
+            "fps",
+        ] {
+            let value = match &defaults[name] {
+                Value::String(text) => Some(text.clone()),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            };
+            if let Some(value) = value {
+                self.set(name, &value, window, cx);
+            }
+        }
+    }
+
     pub(crate) fn switch_modality(&mut self, video: bool) {
         self.video = video;
         self.model.clear();

@@ -99,6 +99,8 @@ struct Desktop {
     model: String,
     messages: Vec<Value>,
     leaf: Option<String>,
+    edit_parent: Option<String>,
+    pending_delete_chat: Option<String>,
     details: std::collections::HashSet<String>,
     preference_scope: String,
     host: String,
@@ -141,6 +143,7 @@ struct Desktop {
     image_loading: std::collections::HashSet<String>,
     chat_media: domains::chat::media::ChatMedia,
     recall_chars: Entity<InputState>,
+    recall_count: Entity<InputState>,
     residency: Value,
     placement: Value,
     dream_status: Value,
@@ -348,6 +351,8 @@ impl Desktop {
             model: String::new(),
             messages: vec![],
             leaf: None,
+            edit_parent: None,
+            pending_delete_chat: None,
             details: Default::default(),
             preference_scope: String::new(),
             host: "This computer".into(),
@@ -356,7 +361,10 @@ impl Desktop {
             panel: Value::Null,
             notice: String::new(),
             confirm_delete: false,
-            options: Default::default(),
+            options: session::Options {
+                memory: true,
+                ..Default::default()
+            },
             decision: None,
             voice_live: false,
             muted: false,
@@ -374,6 +382,7 @@ impl Desktop {
             image_loading: Default::default(),
             recall_chars: cx
                 .new(|cx| InputState::new(window, cx).placeholder("Recall character budget")),
+            recall_count: cx.new(|cx| InputState::new(window, cx).placeholder("Memories per turn")),
             residency: Value::Null,
             placement: Value::Null,
             dream_status: Value::Null,
@@ -464,6 +473,8 @@ impl Desktop {
         self.reply.clear();
         self.details.clear();
         self.leaf = None;
+        self.edit_parent = None;
+        self.pending_delete_chat = None;
         self.reasoning.clear();
         self.chat_tools.clear();
         self.chat_computer_proposal = None;
@@ -492,6 +503,40 @@ impl Desktop {
         self.streaming
             && self.streaming_revision == self.chat_revision
             && self.chat == self.streaming_chat
+    }
+
+    fn auto_approve_agent_computer(&mut self, cx: &mut Context<Self>) {
+        if !self.computer.agent_without_asking || self.busy {
+            return;
+        }
+        let Page::Agent(session) = self.page.clone() else {
+            return;
+        };
+        for run in panels::entries(&self.panel["runs"]) {
+            if run["status"] != "awaiting-approval" {
+                continue;
+            }
+            let Some(approval_id) = run["approvalId"].as_str() else {
+                continue;
+            };
+            let approval = self.panel["approvals"].get(approval_id);
+            let Some(approval) = approval.filter(|approval| approval["tool"] == "computer_use")
+            else {
+                continue;
+            };
+            if !self.computer.auto_approved.insert(approval_id.to_owned()) {
+                continue;
+            }
+            self.start(Job::Work(Command::Decide(
+                session.clone(),
+                text(&run["id"]),
+                approval.clone(),
+                true,
+                "once",
+            )));
+            cx.notify();
+            return;
+        }
     }
 
     fn start(&mut self, job: Job) {
@@ -789,6 +834,9 @@ impl Desktop {
                 }
             }
             Event::Removed(id) => {
+                if self.pending_delete_chat.as_deref() == Some(id.as_str()) {
+                    self.pending_delete_chat = None;
+                }
                 self.chat_computer_grants.forget(&id);
                 self.chats.retain(|c| c["id"] != id);
                 self.matches = None;
@@ -865,6 +913,7 @@ impl Desktop {
             Event::AgentSnapshot(id, data) => {
                 if !self.busy && self.page == Page::Agent(id) {
                     self.panel = data;
+                    self.auto_approve_agent_computer(cx);
                 }
             }
             Event::Snapshot(id, messages, active) => {
@@ -995,6 +1044,36 @@ impl Desktop {
                 self.placement = Value::Null;
                 self.dream_status = Value::Null;
                 self.manage.adapters.clear();
+                self.manage.hub_acknowledged.clear();
+                self.manage.hub_skip_projector.clear();
+                self.manage.hub_skip_draft.clear();
+                self.manage.recommended_skip_companions.clear();
+                self.manage.recommended_skip_drafts.clear();
+                self.manage.vllm_editor = None;
+                self.manage.archive_remove = None;
+                self.manage.projector_search = None;
+                self.manage.deleting_model = None;
+                self.manage.hf_token_source = "none".into();
+                self.manage.extension_recipes.clear();
+                self.manage.runtime_updates = None;
+                self.manage.loading = false;
+                self.manage.error = None;
+                self.manage.integration_status.clear();
+                self.manage.pirate = crate::domains::models::pirate::Form::new(window, cx);
+                self.manage
+                    .archive_filter
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.manage
+                    .model_filter
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.manage
+                    .library_path
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.manage
+                    .hf_token_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.manage.discover_source = manage_extras::DiscoverSource::HuggingFace;
+                self.manage.discover_engine = "llama.cpp";
                 self.computer.reset_permissions();
                 self.chat_computer_proposal = None;
                 self.chat_computer_grants = Default::default();
@@ -1026,6 +1105,7 @@ impl Desktop {
                 let tools = std::mem::take(&mut self.options.tools);
                 self.options = session::Options {
                     tools,
+                    memory: true,
                     ..Default::default()
                 };
                 self.settings = Default::default();
@@ -1093,6 +1173,11 @@ impl Desktop {
                             input.set_value(chars.to_string(), window, cx);
                         });
                     }
+                    if let Some(count) = data["preferences"]["recall_count"].as_u64() {
+                        self.recall_count.update(cx, |input, cx| {
+                            input.set_value(count.to_string(), window, cx);
+                        });
+                    }
                     self.fields.deleting_memory = None;
                     if self.fields.editing_memory.take().is_some() {
                         self.fields
@@ -1105,7 +1190,19 @@ impl Desktop {
                 }
                 if let Page::Profile(id) = &page {
                     self.placement = data["placement"].take();
-                    self.editor = configure::Editor::open(id, &data["profile"], window, cx);
+                    data["profile"] =
+                        configure::merged_profile(&self.preference_scope, id, &data["profile"]);
+                    let keep_editor = self.page == page && self.editor.original == data["profile"];
+                    if !keep_editor {
+                        self.editor = configure::Editor::open(id, &data["profile"], window, cx);
+                        self.editor.set_model_options(id, &self.models);
+                        self.confirm_delete = false;
+                        self.editor.set_bundled_chat_template(
+                            data["chat_template"]["chat_template"].as_str(),
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 if self.page != page {
                     self.manage.projector_search = None;
@@ -1118,6 +1215,21 @@ impl Desktop {
                     self.manage
                         .open_archive(self.page != page, &data, window, cx);
                 }
+                if page == Page::Voice {
+                    let settings = &data["_voice_settings"];
+                    if self.fields.persona.read(cx).value().trim().is_empty()
+                        && let Some(persona) = settings["default_voice_persona"].as_str()
+                    {
+                        self.fields.persona.update(cx, |input, cx| {
+                            input.set_value(persona.to_owned(), window, cx)
+                        });
+                    }
+                    if self.voice_model.is_empty()
+                        && let Some(model) = settings["default_voice_model"].as_str()
+                    {
+                        self.voice_model = model.to_owned();
+                    }
+                }
                 if let Some(pirate) = data.get_mut("pirate") {
                     self.manage
                         .pirate
@@ -1129,13 +1241,36 @@ impl Desktop {
                         .update(cx, |s, cx| s.set_value("", window, cx));
                 }
                 if let Page::Preferences(section) = page {
-                    let tab = if self.page == page {
-                        self.settings.tab
-                    } else {
-                        0
-                    };
-                    self.settings = settings::Form::open(section, &data, window, cx);
-                    self.settings.tab = tab;
+                    let keep_draft = self.page == page
+                        && !matches!(
+                            section,
+                            settings::Section::Mcp
+                                | settings::Section::Remote
+                                | settings::Section::Server
+                        )
+                        && self.settings.dirty(section, cx)
+                        && self.settings.source_matches(section, &data);
+                    if !keep_draft {
+                        let tab = if self.page == page {
+                            self.settings.tab
+                        } else {
+                            0
+                        };
+                        self.settings = settings::Form::open(section, &data, window, cx);
+                        self.settings.tab = tab;
+                    }
+                    if section == settings::Section::Chat {
+                        if let Some(chars) = data["memory_preferences"]["recall_chars"].as_u64() {
+                            self.recall_chars.update(cx, |input, cx| {
+                                input.set_value(chars.to_string(), window, cx);
+                            });
+                        }
+                        if let Some(count) = data["memory_preferences"]["recall_count"].as_u64() {
+                            self.recall_count.update(cx, |input, cx| {
+                                input.set_value(count.to_string(), window, cx);
+                            });
+                        }
+                    }
                     if section == settings::Section::Chat && !notice.is_empty() {
                         self.model = text(&data["default_chat_model"]);
                         if self.model.is_empty() {
@@ -1193,6 +1328,8 @@ impl Desktop {
                     } else {
                         None
                     };
+                let preserve_discover_panel =
+                    page == Page::Discover && data.is_null() && self.panel["engine"].is_string();
                 self.page = page;
                 if self.page == Page::Generate
                     && let Some(items) = data["data"].as_array()
@@ -1207,8 +1344,25 @@ impl Desktop {
                         }
                     }
                 }
-                self.panel = data;
+                if !preserve_discover_panel {
+                    self.panel = data;
+                }
                 self.notice = notice;
+                if self.page == Page::Tools {
+                    let known: std::collections::HashSet<String> =
+                        panels::entries(&self.panel["data"])
+                            .iter()
+                            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                            .collect();
+                    let before = self.options.tools.len();
+                    self.options.tools.retain(|name| known.contains(name));
+                    if self.options.tools.len() != before {
+                        self.remember();
+                    }
+                }
+                if matches!(self.page, Page::Agent(_)) {
+                    self.auto_approve_agent_computer(cx);
+                }
                 if let Some(id) = auto_select_zot {
                     self.select_zot(id, window, cx);
                 } else if self.page == Page::Zots
@@ -1237,6 +1391,7 @@ impl Desktop {
                     self.computer.model = text(&prefs["computer_model"]);
                     self.options.tools =
                         serde_json::from_value(prefs["tools"].clone()).unwrap_or_default();
+                    self.options.memory = prefs["memory"].as_bool().unwrap_or(true);
                 }
                 self.matches = None;
                 self.chats = chats
@@ -1250,6 +1405,10 @@ impl Desktop {
                     self.reset_chat(false, window, cx);
                 }
                 self.models = models;
+                configure::apply_scope_capability_overrides(
+                    &self.preference_scope,
+                    &mut self.models,
+                );
                 self.download_tracker.observe(
                     &self.downloads,
                     &downloads,
@@ -1604,13 +1763,15 @@ impl Desktop {
         if prompt.is_empty() && !self.options.has_attachments() {
             return;
         }
+        let target = self.edit_parent.clone().or_else(|| self.leaf.clone());
+        self.edit_parent = None;
         self.start(Job::Send {
             chat: self.chat.clone(),
             model: self.model.clone(),
             prompt,
             options: self.chat_turn_options(),
-            branching: self.leaf.is_some(),
-            history: branch(&self.messages, self.leaf.as_deref()),
+            branching: target.is_some(),
+            history: branch(&self.messages, target.as_deref()),
         });
         cx.notify();
     }

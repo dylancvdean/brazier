@@ -68,7 +68,7 @@ register_domains! {
     agents => {
         pages: [Page::Agents, Page::Agent(_), Page::Zots],
         actions: [Action::Decide(..), Action::CompactAgent(_), Action::DeleteAgent(_),
-            Action::Resume(..), Action::NewZot(..), Action::CreateAgent(..), Action::Run(..),
+            Action::Resume(..), Action::NewZot(..), Action::EnableZot(_), Action::CreateAgent(..), Action::Run(..),
             Action::SetAgentModel(..),
             Action::CancelRun(..), Action::ApplyAgentWorktree(_), Action::AgentPermission(..)]
     },

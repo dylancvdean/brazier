@@ -151,6 +151,7 @@ pub enum Action {
     DeleteAgent(String),
     Resume(String, String),
     NewZot(Value),
+    EnableZot(String),
     Run(String, String),
     CancelRun(String, String),
     Generate(String, String, Value, crate::domains::generate::References),

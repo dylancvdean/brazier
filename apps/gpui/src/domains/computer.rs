@@ -20,11 +20,20 @@ pub(crate) struct Controls {
     adapter: Adapter,
     address: Entity<InputState>,
     pub(crate) fullscreen: Option<(String, bool)>,
+    pub(crate) agent_without_asking: bool,
+    pub(crate) auto_approved: std::collections::HashSet<String>,
     last_scroll: Option<(String, Instant)>,
 }
 
 impl Controls {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
+        let agent_without_asking = if cfg!(test) {
+            false
+        } else {
+            chat_hook::AgentComputerConfig::load(&brazier_protocol::desktop::default_data_dir())
+                .map(|config| config.without_asking)
+                .unwrap_or(false)
+        };
         Self {
             model: String::new(),
             desktop: false,
@@ -32,6 +41,8 @@ impl Controls {
             confirmation: None,
             adapter: Adapter::Auto,
             fullscreen: None,
+            agent_without_asking,
+            auto_approved: Default::default(),
             last_scroll: None,
             address: cx.new(|cx| InputState::new(window, cx).placeholder("https://")),
         }
@@ -40,6 +51,19 @@ impl Controls {
     pub(crate) fn reset_permissions(&mut self) {
         self.mode = Mode::Ask;
         self.confirmation = None;
+        self.auto_approved.clear();
+    }
+
+    pub(crate) fn set_agent_without_asking(
+        &mut self,
+        on: bool,
+    ) -> anyhow::Result<()> {
+        let config = chat_hook::AgentComputerConfig { without_asking: on };
+        if !cfg!(test) {
+            config.save(&brazier_protocol::desktop::default_data_dir())?;
+        }
+        self.agent_without_asking = on;
+        Ok(())
     }
 }
 

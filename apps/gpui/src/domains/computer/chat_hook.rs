@@ -68,6 +68,46 @@ impl ChatComputerConfig {
     }
 }
 
+/// Local preference mirroring Electron's "Allow without asking" switch for the
+/// agent's `computer_use` tool. Off by default; kept on this computer only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AgentComputerConfig {
+    pub without_asking: bool,
+}
+
+impl AgentComputerConfig {
+    pub(crate) fn load(data_dir: &Path) -> Result<Self> {
+        let path = data_dir.join("agent-computer.json");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let value: Value =
+                    serde_json::from_slice(&bytes).context("Invalid Agent Computer Use settings")?;
+                let fields = value
+                    .as_object()
+                    .context("Expected Agent Computer Use settings object")?;
+                Ok(Self {
+                    without_asking: fields
+                        .get("without_asking")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).context("Read Agent Computer Use settings"),
+        }
+    }
+
+    pub(crate) fn save(&self, data_dir: &Path) -> Result<()> {
+        fs::create_dir_all(data_dir).context("Create Brazier data directory")?;
+        let path = data_dir.join("agent-computer.json");
+        let mut file = tempfile::NamedTempFile::new_in(data_dir)?;
+        serde_json::to_writer(file.as_file_mut(), &json!({"without_asking": self.without_asking}))?;
+        file.as_file().sync_all()?;
+        file.persist(&path).context("Save Agent Computer Use settings")?;
+        Ok(())
+    }
+}
+
 pub(crate) fn tool_for_target(target: &str) -> Value {
     let mut actions = vec!["screenshot", "key", "type", "mouse_move", "left_click",
         "right_click", "double_click", "triple_click", "left_click_drag", "scroll", "wait"];

@@ -481,11 +481,21 @@ async fn talk_vllm_omni(
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
 ) -> Result<()> {
-    let mut ws = tokio::time::timeout(
+    let connecting = tokio::time::timeout(
         Duration::from_secs(60),
         connect(api, session, persona, path, false),
-    )
-    .await??;
+    );
+    tokio::pin!(connecting);
+    let mut ws = loop {
+        tokio::select! {
+            result = &mut connecting => break result??,
+            job = jobs.recv() => match job {
+                Some(Job::Stop) | None => return Ok(()),
+                Some(Job::Voice(VoiceJob::StopSpeaking(true))) => return Ok(()),
+                _ => {}
+            },
+        }
+    };
 
     let session_update = build_vllm_omni_session_update(persona, session);
     ws.send(Message::Text(session_update.to_string().into()))
@@ -668,11 +678,21 @@ async fn talk_moshi(
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
 ) -> Result<()> {
-    let mut ws = tokio::time::timeout(
+    let connecting = tokio::time::timeout(
         Duration::from_secs(60),
         connect(api, session, prompt, path, true),
-    )
-    .await??;
+    );
+    tokio::pin!(connecting);
+    let mut ws = loop {
+        tokio::select! {
+            result = &mut connecting => break result??,
+            job = jobs.recv() => match job {
+                Some(Job::Stop) | None => return Ok(()),
+                Some(Job::Voice(VoiceJob::StopSpeaking(true))) => return Ok(()),
+                _ => {}
+            },
+        }
+    };
     let hello = tokio::time::timeout(Duration::from_secs(60), ws.next())
         .await?
         .context("Voice disconnected")??;
@@ -754,10 +774,38 @@ pub async fn run(
         body["voice_prompt_path"] = json!(config.speaker);
     }
     let base_path = "/api/v1/voice/sessions";
-    let session = checked(api.request(Method::POST, base_path).json(&body))
-        .await?
-        .json::<Value>()
-        .await?;
+    // The daemon allows one active voice session. End a stale session left by
+    // a previous crashed or reloaded client before asking for a new one.
+    if let Ok(response) = checked(api.request(Method::GET, base_path)).await
+        && let Ok(existing) = response.json::<Value>().await
+        && let Some(old_id) = existing["session"]["id"].as_str()
+        && uuid::Uuid::parse_str(old_id).is_ok()
+    {
+        let _ = checked(
+            api.request(Method::DELETE, &format!("{base_path}/{old_id}"))
+                .timeout(Duration::from_secs(5)),
+        )
+        .await;
+    }
+    let creating = checked(api.request(Method::POST, base_path).json(&body));
+    tokio::pin!(creating);
+    let response = loop {
+        tokio::select! {
+            result = &mut creating => break result?,
+            job = jobs.recv() => match job {
+                Some(Job::Stop) | None => {
+                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Idle)));
+                    return Ok(());
+                }
+                Some(Job::Voice(VoiceJob::StopSpeaking(true))) => {
+                    let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Idle)));
+                    return Ok(());
+                }
+                _ => {}
+            },
+        }
+    };
+    let session = response.json::<Value>().await?;
     let id = text(&session["id"]);
     uuid::Uuid::parse_str(&id)?;
     let path = format!("{base_path}/{id}");

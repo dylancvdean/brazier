@@ -58,7 +58,7 @@ impl Desktop {
             .find(|run| session::occupied_run(run));
         let typed_command = prompt.to_ascii_lowercase();
         if let Some((command, _)) = COMMANDS.into_iter().find(|(name, _)| typed_command == *name) {
-            if active.is_some() && command != "/new" {
+            if active.is_some() {
                 self.notice = "Finish or discard the current run before using an agent command.".into();
                 cx.notify();
                 return;

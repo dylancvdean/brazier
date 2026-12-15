@@ -378,6 +378,13 @@ impl Desktop {
         control(id, label, false, cx)
             .disabled(self.busy)
             .on_click(cx.listener(move |v, _, w, cx| {
+                let mut source = source.clone();
+                if matches!(kind, Record::Dream) && source["dream_prompt"].is_null() {
+                    let default = v.panel["default_dream_prompt"].clone();
+                    if default.is_string() {
+                        source["dream_prompt"] = default;
+                    }
+                }
                 let mut form = Form::new(kind.fields(), &source, w, cx);
                 form.editing = Some(source.clone());
                 form.record = Some(kind);
@@ -487,8 +494,40 @@ impl Desktop {
         match form.tab {
             0 => {
                 let paused = data["settings"]["paused"] == true;
+                let stopped = !data["settings"]["stopped_at"].is_null();
+                let enabled = data["settings"]["enabled"] == true;
+                let status = if stopped {
+                    "Stopped"
+                } else if !enabled {
+                    "Off"
+                } else if paused {
+                    "Paused"
+                } else {
+                    "Active"
+                };
+                body = body.child(caption(format!("Status · {status}"), cx));
                 if !dirty {
-                    body = body.child(
+                    let actions = if !enabled || stopped {
+                        row().gap_2().child(
+                            action(
+                                "enable-automations",
+                                "Enable Automations",
+                                Change::Automation(
+                                    Method::PUT,
+                                    "settings".into(),
+                                    json!({
+                                        "enabled": true,
+                                        "paused": false,
+                                        "onboarding_completed": true,
+                                        "timezone": data["settings"]["timezone"],
+                                        "utc_offset_minutes": data["settings"]["utc_offset_minutes"]
+                                    }),
+                                ),
+                                cx,
+                            )
+                            .disabled(self.busy),
+                        )
+                    } else {
                         row()
                             .gap_2()
                             .child(
@@ -505,8 +544,9 @@ impl Desktop {
                                 "Stop all background work",
                                 run("stop"),
                                 cx,
-                            )),
-                    );
+                            ))
+                    };
+                    body = body.child(actions);
                     if data["admin_access"]["defaults"].is_object() {
                         body = body.child(self.automation_editor(
                             "access",
@@ -612,7 +652,28 @@ impl Desktop {
                                 text(&goal["title"]),
                                 text(&goal["status"])
                             ))
-                            .child(caption(text(&goal["progress_summary"]), cx))
+                            .child(caption(
+                                format!(
+                                    "Review every {} minutes · {}",
+                                    goal["cadence_minutes"],
+                                    text(&goal["progress_summary"])
+                                ),
+                                cx,
+                            ))
+                            .when(
+                                goal["steering_note"]
+                                    .as_str()
+                                    .is_some_and(|note| !note.is_empty()),
+                                |d| {
+                                    d.child(caption(
+                                        format!(
+                                            "Steering queued: {}",
+                                            text(&goal["steering_note"])
+                                        ),
+                                        cx,
+                                    ))
+                                },
+                            )
                             .child(self.automation_row(j, goal, false, cx));
                     }
                 }
@@ -699,7 +760,10 @@ impl Desktop {
                             text(&change["after_text"])
                         ));
                     }
-                    if dream["reverted_at"].is_null() && !entries(&dream["changes"]).is_empty() {
+                    if dream["reverted_at"].is_null()
+                        && dream["status"] == "applied"
+                        && !entries(&dream["changes"]).is_empty()
+                    {
                         body = body.child(self.confirm_action(
                             format!("revert-{i}"),
                             "Revert memory changes",

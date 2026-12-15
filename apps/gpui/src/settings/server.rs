@@ -2,6 +2,29 @@ use super::*;
 
 const NO_KEY_WARNING: &str = "Anyone who can reach this server can call Brazier, including agent and management APIs. Keep this off only on an isolated, trusted network.";
 
+fn curl_snippet(port: u16, model: &str, key_required: bool) -> String {
+    let model = if model.trim().is_empty() {
+        "local-model"
+    } else {
+        model.trim()
+    };
+    let body = json!({
+        "model": model,
+        "messages": [{"role":"user","content":"Hello"}]
+    })
+    .to_string()
+    .replace('\'', "'\\''");
+    let mut lines = vec![
+        format!("curl http://127.0.0.1:{port}/v1/chat/completions \\"),
+        "  -H \"Content-Type: application/json\" \\".to_owned(),
+    ];
+    if key_required {
+        lines.push("  -H \"Authorization: Bearer $BRAZIER_API_KEY\" \\".to_owned());
+    }
+    lines.push(format!("  -d '{body}'"));
+    lines.join("\n")
+}
+
 fn server_url(
     localhost: bool,
     port: u16,
@@ -48,8 +71,13 @@ impl Form {
         ]
         .into_iter()
         .any(|key| self.draft[key] != self.original[key])
+            || (self.original["jit_loading"].is_boolean()
+                && self.draft["jit_loading"] != self.original["jit_loading"])
             || self.inputs.get("server_port").is_some_and(|input| {
                 input.read(cx).value().trim() != display(&self.original["server_port"])
+            })
+            || self.inputs.get("client_name").is_some_and(|input| {
+                input.read(cx).value().trim() != display(&self.original["client_name"])
             })
     }
 }
@@ -151,8 +179,31 @@ impl Desktop {
             .when(enabled && !localhost && base.is_some(), |card| card.child(caption(
                 "Clients must explicitly trust Brazier’s self-signed certificate to use this HTTPS URL.", cx,
             )))
-            .when_some(base, |card, url| card.child(row().gap_2().flex_wrap().child(url.clone())
-                .when(enabled, |bar| bar.child(copy("copy-url", "Copy URL", url, cx)))))
+            .when_some(base, |card, url| {
+                let model = self
+                    .models
+                    .iter()
+                    .find(|model| model["id"] == self.model)
+                    .or_else(|| self.models.iter().find(|model| crate::panels::chat_model(model)))
+                    .map(|model| text(&model["id"]))
+                    .unwrap_or_default();
+                let port = port.unwrap_or(7614);
+                card.child(row().gap_2().flex_wrap().child(url.clone())
+                    .when(enabled, |bar| {
+                        bar.child(copy("copy-url", "Copy URL", url, cx))
+                            .child(
+                                control("copy-curl", "Copy curl", false, cx).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            curl_snippet(port, &model, require_key),
+                                        ));
+                                        v.notice = "Copied curl".into();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                    }))
+            })
             .when(access["listening"] == true, |card| card.child(copy(
                 "copy-cert",
                 "Copy Certificate Fingerprint",
@@ -206,29 +257,70 @@ impl Desktop {
                 .disabled(self.busy || name.is_empty()),
             );
         }
-        body.child(network)
-            .child(auth)
-            .child(action(
-                "save-server",
-                "Save server settings",
-                Change::OpenAiServer(json!({"enabled":enabled,"localhost_only":localhost,
-                    "require_api_key":require_key,"port":port,
-                    "allow_insecure_remote":enabled && !localhost && draft["allow_insecure_remote"] == true})),
-                cx,
-            ).disabled(self.busy || !editable || port.is_none() || keys_missing))
-            .when(require_key, |body| body.child(self.device_list(&self.panel, Page::Preferences(Server), cx)))
+        let jit_loading = draft["jit_loading"] == true;
+        let loading = section_card(cx)
+            .child(heading("Model loading"))
+            .when(self.settings.original["jit_loading"].is_boolean(), |card| {
+                card.child(
+                    crate::ember::toggle("jit-loading")
+                        .label("Enable JIT model loading")
+                        .checked(jit_loading)
+                        .disabled(self.busy || !editable)
+                        .on_change(cx.listener(|v, on, _, cx| {
+                            v.settings.draft["jit_loading"] = json!(*on);
+                            cx.notify();
+                        })),
+                )
+                .child(caption(
+                    "API requests can load the selected model when it is not already resident.",
+                    cx,
+                ))
+            })
             .child(task(
                 "jit-settings",
                 "Model loading settings…",
                 Command::Visit(Page::Preferences(Engine)),
                 cx,
-            ))
+            ));
+        let mut payload = json!({"enabled":enabled,"localhost_only":localhost,
+            "require_api_key":require_key,"port":port,
+            "allow_insecure_remote":enabled && !localhost && draft["allow_insecure_remote"] == true});
+        if self.settings.original["jit_loading"].is_boolean() {
+            payload["jit_loading"] = json!(jit_loading);
+        }
+        body.child(network)
+            .child(auth)
+            .child(loading)
+            .child(
+                action(
+                    "save-server",
+                    "Save server settings",
+                    Change::OpenAiServer(payload),
+                    cx,
+                )
+                .disabled(self.busy || !editable || port.is_none() || keys_missing),
+            )
+            .when(require_key, |body| {
+                body.child(self.device_list(&self.panel, Page::Preferences(Server), cx))
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::server_url;
+
+    #[test]
+    fn curl_snippet_uses_the_port_model_and_optional_key() {
+        let plain = super::curl_snippet(7614, "", false);
+        assert!(plain.contains("http://127.0.0.1:7614/v1/chat/completions"));
+        assert!(plain.contains("\"model\":\"local-model\""));
+        assert!(!plain.contains("Authorization"));
+        let keyed = super::curl_snippet(8080, "gguf:org/model.gguf", true);
+        assert!(keyed.contains("http://127.0.0.1:8080/v1/chat/completions"));
+        assert!(keyed.contains("\"model\":\"gguf:org/model.gguf\""));
+        assert!(keyed.contains("Authorization: Bearer $BRAZIER_API_KEY"));
+    }
 
     #[test]
     fn network_url_prefers_the_detected_address_but_falls_back_to_a_certified_address() {

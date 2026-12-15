@@ -31,7 +31,17 @@ pub enum Kind {
 use Field::*;
 use Kind::*;
 const LIMIT: i64 = u32::MAX as i64;
-const CACHE: &[(Key, Key)] = &[("f16", "F16"), ("q8_0", "Q8"), ("q4_0", "Q4")];
+const CACHE: &[(Key, Key)] = &[
+    ("f32", "F32"),
+    ("f16", "F16"),
+    ("bf16", "BF16"),
+    ("q8_0", "Q8_0"),
+    ("q5_1", "Q5_1"),
+    ("q5_0", "Q5_0"),
+    ("q4_1", "Q4_1"),
+    ("q4_0", "Q4_0"),
+    ("iq4_nl", "IQ4_NL"),
+];
 const CHANNELS: &[(Key, Key)] = &[("stable", "Stable"), ("nightly", "Nightly")];
 
 impl Kind {
@@ -75,7 +85,11 @@ pub fn fields(section: Section) -> &'static [Field] {
     match section {
         Server => &[
             Input("server_port", "Port", Integer(1, 65535)),
-            Input("client_name", "App name", Required("Name for this API key")),
+            Input(
+                "client_name",
+                "New key name",
+                Required("e.g. VS Code extension"),
+            ),
         ],
         Engine => &[
             Heading("Hardware"),
@@ -83,13 +97,17 @@ pub fn fields(section: Section) -> &'static [Field] {
             Input(
                 "gpu_layers",
                 "GPU layers  ·  −1 for auto, 0 for CPU",
-                Integer(-1, i32::MAX as i64),
+                Integer(-1, 999),
             ),
             Input("threads", "CPU threads", Optional(1, 65535)),
             Flag("flash_attention", "Flash attention"),
+            Flag(
+                "jinja",
+                "Jinja templates · required for tool calling in llama.cpp",
+            ),
             Heading("Context"),
-            Input("context_size", "Context size", Integer(1, LIMIT)),
-            Input("batch_size", "Batch size", Integer(1, LIMIT)),
+            Input("context_size", "Context size", Integer(512, LIMIT)),
+            Input("batch_size", "Batch size", Integer(32, 8192)),
             Choice("kv_cache_type_k", "Key cache", CACHE),
             Choice("kv_cache_type_v", "Value cache", CACHE),
             Heading("Sampling and reasoning"),
@@ -117,24 +135,32 @@ pub fn fields(section: Section) -> &'static [Field] {
                 "generation_memory_policy",
                 "While generating",
                 &[
-                    ("auto", "Auto"),
-                    ("coresident", "Keep chat loaded"),
-                    ("exclusive", "Unload chat"),
+                    ("auto", "Auto — evict chat model only if needed"),
+                    ("coresident", "Keep both models loaded"),
+                    ("exclusive", "Always evict chat model"),
                 ],
             ),
             Input(
                 "generation_memory_headroom_mb",
                 "Free memory reserve (MiB)",
-                Integer(0, LIMIT),
+                Integer(0, 1_048_576),
             ),
             Flag(
                 "reload_llm_after_generation",
                 "Reload chat model after generation",
             ),
+            Flag(
+                "show_generated_images_to_model",
+                "Show generated images to the chat model",
+            ),
+            Flag(
+                "show_generated_video_to_model",
+                "Show generated video frames to the chat model",
+            ),
             Heading("Runtime builds"),
             Choice("llama_release_channel", "llama.cpp", CHANNELS),
             Choice("whisper_release_channel", "whisper.cpp", CHANNELS),
-            Input("build_jobs", "Parallel build jobs", Integer(0, 65535)),
+            Input("build_jobs", "Parallel build jobs", Integer(1, 65535)),
             Hint("Loading and hardware changes take effect the next time you load a model."),
         ],
         Chat => &[Model("default_chat_model", "Default chat and agent model")],
@@ -167,9 +193,11 @@ pub fn fields(section: Section) -> &'static [Field] {
             Model("default_voice_model", "Default voice model"),
             Input(
                 "default_voice_persona",
-                "Persona",
-                Text("Instructions for new voice calls"),
+                "Default voice persona",
+                Text("You are a helpful assistant."),
             ),
+            Model("whisper_model", "Default whisper.cpp transcription model"),
+            Model("streaming_asr_model", "Default streaming ASR model"),
         ],
         Advanced => &[
             Heading("Experimental features"),
@@ -199,7 +227,10 @@ pub fn fields(section: Section) -> &'static [Field] {
             Choice(
                 "web_search_provider",
                 "Search provider",
-                &[("duckduckgo", "DuckDuckGo"), ("brave", "Brave")],
+                &[
+                    ("duckduckgo", "DuckDuckGo (no key)"),
+                    ("brave", "Brave Search API"),
+                ],
             ),
             Input("brave_api_key", "Brave API key", Password),
             Choice(
@@ -277,9 +308,9 @@ pub fn fields(section: Section) -> &'static [Field] {
                 ],
             ),
             Model("fallback_model", "Fallback model"),
-            Input("max_concurrent_runs", "Concurrent runs", Integer(1, LIMIT)),
-            Input("max_run_seconds", "Seconds per run", Integer(1, LIMIT)),
-            Input("max_daily_runs", "Runs per day", Integer(1, LIMIT)),
+            Input("max_concurrent_runs", "Concurrent runs", Integer(1, 4)),
+            Input("max_run_seconds", "Seconds per run", Integer(15, 3600)),
+            Input("max_daily_runs", "Runs per day", Integer(1, 500)),
             Input("max_daily_tokens", "Tokens per day", Optional(1, i64::MAX)),
         ],
     }

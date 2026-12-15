@@ -28,12 +28,14 @@ pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
         let access = crate::pairing::access_status(api).await?;
         let clients = api.list("/api/v1/auth/clients").await?;
         let lan_address = crate::pairing::Route::Automatic.local_address().ok();
+        let runtime = get(api, RUNTIME).await.ok();
         return Ok(
             json!({"server_port":access["openai_server"]["port"].as_u64().unwrap_or(7614),
             "enabled":access["openai_server"]["enabled"],"localhost_only":access["openai_server"]["localhost_only"],
             "require_api_key":access["openai_server"]["require_api_key"],
             "allow_insecure_remote":access["openai_server"]["allow_insecure_remote"],"access":access,
-            "lan_address":lan_address,"clients":clients}),
+            "lan_address":lan_address,"clients":clients,
+            "jit_loading":runtime.map(|r| r["jit_loading"].clone()).unwrap_or(Value::Null)}),
         );
     }
     let mut data = get(api, section.path()).await?;
@@ -48,6 +50,11 @@ pub(crate) async fn load(api: &Daemon, section: Section) -> Result<Value> {
             settings["notify_webhook_url"].take();
         }
         Engine => data["hardware"] = get(api, "/api/v1/hardware").await?,
+        Chat => {
+            data["memory_preferences"] = get(api, "/api/v1/memories/settings")
+                .await
+                .unwrap_or_else(|_| json!({}));
+        }
         Mcp => data["catalog"] = get(api, "/api/v1/tools").await.unwrap_or_default()["data"].take(),
         Agent => {
             data["catalog"] = get(api, "/api/v1/agent/tools").await?["data"].take();
@@ -72,6 +79,7 @@ pub enum Change {
     Remove(Section, String),
     Automation(Method, String, Value),
     DreamSettings(Value),
+    MemoryPreference(Value),
     OpenAiServer(Value),
 }
 
@@ -134,12 +142,28 @@ pub(crate) async fn save(api: &Daemon, change: Change) -> Result<(Section, Strin
             .await?;
             Automations
         }
-        OpenAiServer(settings) => {
+        MemoryPreference(patch) => {
+            checked(
+                api.request(Method::PUT, "/api/v1/memories/settings")
+                    .json(&patch),
+            )
+            .await?;
+            Chat
+        }
+        OpenAiServer(mut settings) => {
+            let jit_loading = settings
+                .as_object_mut()
+                .and_then(|object| object.remove("jit_loading"));
             checked(
                 api.local_request("/api/v1/daemon/local-api")?
                     .json(&settings),
             )
             .await?;
+            if let Some(jit_loading) = jit_loading.filter(|value| value.is_boolean()) {
+                let mut runtime = get(api, RUNTIME).await?;
+                runtime["jit_loading"] = jit_loading;
+                checked(api.request(Method::PUT, RUNTIME).json(&runtime)).await?;
+            }
             Server
         }
         Automation(method, suffix, body) => {

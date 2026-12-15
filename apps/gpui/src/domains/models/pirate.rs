@@ -19,7 +19,7 @@ pub(crate) enum Operation {
 }
 
 pub(super) async fn run(api: &Daemon, op: Operation, query: &str) -> Result<Value> {
-    let keep_preview = matches!(op, Operation::Settings(_));
+    let keep_preview = !matches!(op, Operation::Preview(..));
     let mut preview = Value::Null;
     match op {
         Operation::Refresh => {}
@@ -394,13 +394,9 @@ impl Desktop {
                 .child(
                     control("save-pirate-key", "Save Key", false, cx)
                         .disabled(self.busy)
-                        .on_click(cx.listener(|v, _, w, cx| {
+                        .on_click(cx.listener(|v, _, _w, cx| {
                             let key = v.manage.pirate.key.read(cx).value().trim().to_owned();
                             if !key.is_empty() {
-                                v.manage
-                                    .pirate
-                                    .key
-                                    .update(cx, |s, cx| s.set_value("", w, cx));
                                 v.pirate(Operation::Key(key), cx);
                             }
                         })),

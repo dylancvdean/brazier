@@ -151,6 +151,10 @@ pub(super) enum Entry {
     Welcome,
     Model(String),
     Chat(String),
+    UnloadModel,
+    ExportChat,
+    OpenInference,
+    RunDream,
 }
 
 const SHORTCUTS: &[(&str, bool, Entry)] = &[
@@ -548,6 +552,18 @@ impl Desktop {
                 }
             }
             Entry::Manage => self.toggle_manage(cx),
+            Entry::UnloadModel => {
+                self.start(Job::Work(Command::Unload));
+            }
+            Entry::ExportChat => {
+                if !self.chat.is_empty() && !self.options.private {
+                    self.start(Job::Work(Command::Export(self.chat.clone())));
+                } else {
+                    self.status = "Open a saved conversation before exporting.".into();
+                }
+            }
+            Entry::OpenInference => self.open_inference(window, cx),
+            Entry::RunDream => self.trigger_dream_now(cx),
             Entry::New => self.new_chat(false, window, cx),
             Entry::Incognito => self.new_chat(true, window, cx),
             Entry::Privacy => self.new_chat(!self.options.private, window, cx),
@@ -628,6 +644,14 @@ impl Desktop {
                 Entry::Privacy,
             );
             add("Search Conversations", "Chat", Entry::Search);
+            add("Unload Model", "Model", Entry::UnloadModel);
+            add("Export Conversation", "Chat JSON", Entry::ExportChat);
+            add(
+                "Open Inference Settings",
+                "Chat and Agent",
+                Entry::OpenInference,
+            );
+            add("Run Memory Dreaming", "Memory", Entry::RunDream);
             add("Toggle Sidebar", "View", Entry::Sidebar);
             add("Refresh", "View", Entry::Refresh);
             for page in enabled_modes(&self.modes) {
@@ -1106,17 +1130,37 @@ impl Desktop {
         for page in MODES {
             let key = mode_key(page);
             let on = enabled_modes(&self.modes).any(|p| &p == page);
+            let description = match key {
+                "chat" => "Private conversations with local chat models.",
+                "zots" => "Primary Zot and any named persistent agents allowed on this host.",
+                "agent" => "Workspace tasks that edit files and run commands.",
+                "generate" => "Image and video generation with sd.cpp models.",
+                "voice" => "Realtime speech with PersonaPlex or vLLM-Omni voice models.",
+                "computer" => "Supervised browser and desktop tasks.",
+                _ => "",
+            };
+            let unavailable = key == "computer" && cfg!(windows);
             body = body.child(
-                crate::ember::toggle(key)
-                    .label(page.label())
-                    .checked(on)
-                    .disabled(self.busy || (on && count == 1))
-                    .on_change(cx.listener(move |v, on, _, cx| {
-                        let mut modes = v.modes.clone();
-                        modes[key] = Value::Bool(*on);
-                        v.start(Job::Work(Command::SetModes(modes)));
-                        cx.notify()
-                    })),
+                column()
+                    .gap_1()
+                    .child(
+                        crate::ember::toggle(key)
+                            .label(page.label())
+                            .disabled(self.busy || unavailable || (on && count == 1))
+                            .when(unavailable, |toggle| {
+                                toggle.tooltip("Not available on Windows yet.")
+                            })
+                            .checked(on)
+                            .on_change(cx.listener(move |v, on, _, cx| {
+                                let mut modes = v.modes.clone();
+                                modes[key] = Value::Bool(*on);
+                                v.start(Job::Work(Command::SetModes(modes)));
+                                cx.notify()
+                            })),
+                    )
+                    .when(!description.is_empty(), |column| {
+                        column.child(caption(description, cx))
+                    }),
             );
         }
         body
@@ -1345,24 +1389,44 @@ impl Desktop {
                     ),
                 )
                 .when(active && !self.busy, |r| {
-                    r.child(
-                        icon_button(("chat-export", i), Glyph::Download, "Export chat JSON")
-                            .ghost()
-                            .size(px(22.))
-                            .text_color(cx.theme().muted_foreground)
-                            .on_click(cx.listener(move |v, _, _, _| {
-                                v.start(Job::Work(Command::Export(export_id.clone())));
-                            })),
-                    )
-                    .child(
-                        icon_button(("chat-del", i), Glyph::Trash, "Delete chat")
-                            .ghost()
-                            .size(px(22.))
-                            .text_color(cx.theme().muted_foreground)
-                            .on_click(cx.listener(move |v, _, _, _| {
-                                v.start(Job::Work(Command::Remove(del_id.clone())));
-                            })),
-                    )
+                    if self.pending_delete_chat.as_deref() == Some(id.as_str()) {
+                        r.child(
+                            control(("chat-del-confirm", i), "Delete?", true, cx).on_click(
+                                cx.listener(move |v, _, _, _| {
+                                    v.pending_delete_chat = None;
+                                    v.start(Job::Work(Command::Remove(del_id.clone())));
+                                }),
+                            ),
+                        )
+                        .child(
+                            control(("chat-del-cancel", i), "Cancel", false, cx).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.pending_delete_chat = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    } else {
+                        r.child(
+                            icon_button(("chat-export", i), Glyph::Download, "Export chat JSON")
+                                .ghost()
+                                .size(px(22.))
+                                .text_color(cx.theme().muted_foreground)
+                                .on_click(cx.listener(move |v, _, _, _| {
+                                    v.start(Job::Work(Command::Export(export_id.clone())));
+                                })),
+                        )
+                        .child(
+                            icon_button(("chat-del", i), Glyph::Trash, "Delete chat")
+                                .ghost()
+                                .size(px(22.))
+                                .text_color(cx.theme().muted_foreground)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.pending_delete_chat = Some(del_id.clone());
+                                    cx.notify();
+                                })),
+                        )
+                    }
                 });
             list = list.child(row_item);
         }

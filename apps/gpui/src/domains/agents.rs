@@ -51,7 +51,11 @@ impl Desktop {
         row().justify_center().px(px(space::LG)).pt(px(space::LG)).flex_shrink_0().child(
             section_card(cx).w_full().max_w(px(WORKSPACE_WIDTH)).gap(px(space::SM))
                 .child(row().flex_wrap().gap(px(space::SM))
-                    .child(task("back", "New task", A::Visit(Page::Agents), cx))
+                    .child(
+                        task("back", "New task", A::Visit(Page::Agents), cx)
+                            .disabled(self.busy || active)
+                            .tooltip("Stop the running task before starting a new task."),
+                    )
                     .child(div().flex_1())
                     .child(task("compact-agent", "Compact context", A::CompactAgent(id.to_owned()), cx).disabled(self.busy || active))
                     .child(task("delete-agent", "Delete session", A::DeleteAgent(id.to_owned()), cx).disabled(self.busy || active)))
@@ -165,6 +169,8 @@ impl Desktop {
                     );
                 }
                 if session::occupied_run(run) {
+                    let cancel_session = id.clone();
+                    let cancel_run = text(&run["id"]);
                     live = live.child(
                         row()
                             .gap_2()
@@ -176,12 +182,25 @@ impl Desktop {
                                     .px_2()
                                     .py(px(2.)),
                             )
-                            .child(task(
-                                ("cancel", i),
-                                if interrupted { "Discard run" } else { "Stop run" },
-                                A::CancelRun(id.clone(), text(&run["id"])),
-                                cx,
-                            )),
+                            .child(
+                                control(
+                                    ("cancel", i),
+                                    if interrupted { "Discard run" } else { "Stop run" },
+                                    false,
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if let Some(queue) = v.followups.get_mut(&cancel_session) {
+                                        queue.clear();
+                                    }
+                                    v.paused_queues.remove(&cancel_session);
+                                    v.start(Job::Work(A::CancelRun(
+                                        cancel_session.clone(),
+                                        cancel_run.clone(),
+                                    )));
+                                    cx.notify();
+                                })),
+                            ),
                     );
                 }
                 if !session::active_run(run) && let Some(error) = run["error"].as_str() {

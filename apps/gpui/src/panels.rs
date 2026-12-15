@@ -10,6 +10,9 @@ pub(crate) fn transfer_ops(job: &Value) -> &'static [&'static str] {
     }
 }
 pub fn supports_media(model: &Value, kind: &str) -> bool {
+    if let Some(operations) = model["operations"].as_array() {
+        return operations.iter().any(|operation| operation == kind);
+    }
     match model["id"].as_str().unwrap_or_default().split(':').next() {
         Some("sdcpp-image") => kind == "image",
         Some("sdcpp-video") => kind == "video",

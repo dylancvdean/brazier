@@ -75,24 +75,26 @@ impl Desktop {
         }
     }
 
-    fn chat_desktop_available(&self) -> bool {
+    pub(crate) fn chat_desktop_available(&self) -> bool {
         self.queue_client.as_ref().is_some_and(|client| {
             can_use_desktop_target(client.local_control || !client.api().is_local(), cfg!(windows))
         })
     }
 
-    fn update_chat_computer(&mut self, config: ChatComputerConfig) {
-        match config.save(&brazier_protocol::desktop::default_data_dir()) {
-            Ok(()) => {
-                if !config.enabled || config.target != self.chat_computer.target
-                    || self.chat_computer.without_asking && !config.without_asking
-                {
-                    self.close_chat_computer();
-                }
-                self.chat_computer = config;
+    pub(crate) fn update_chat_computer(&mut self, config: ChatComputerConfig) {
+        if !cfg!(test) {
+            if let Err(error) = config.save(&brazier_protocol::desktop::default_data_dir()) {
+                self.status = format!("{error:#}");
+                return;
             }
-            Err(error) => self.status = format!("{error:#}"),
         }
+        if !config.enabled
+            || config.target != self.chat_computer.target
+            || self.chat_computer.without_asking && !config.without_asking
+        {
+            self.close_chat_computer();
+        }
+        self.chat_computer = config;
     }
 
     pub(crate) fn close_chat_computer(&mut self) {
@@ -320,7 +322,7 @@ impl Desktop {
                                 } else {
                                     // An empty parent selects a new root in the same conversation.
                                     v.options.restored = restored.clone();
-                                    v.leaf = Some(parent.clone());
+                                    v.edit_parent = Some(parent.clone());
                                     v.draft.update(cx, |s, cx| {
                                         s.set_value(original.clone(), window, cx)
                                     });
@@ -686,19 +688,46 @@ impl Desktop {
                     cx.notify()
                 })),
             );
-        let hint = if self.leaf.is_some() {
+        let hint = if self.edit_parent.is_some() {
+            "Editing a message · sending starts a new branch · Cancel to discard the edit"
+        } else if self.leaf.is_some() {
             "Next message starts a new branch"
         } else if private {
             "Incognito: this chat is not saved to history. Tools and memory are off."
         } else {
             "Local models can be inaccurate. Verify important information."
         };
+        let editing = self.edit_parent.is_some().then(|| {
+            row()
+                .gap_2()
+                .w_full()
+                .max_w(px(780.))
+                .pb_1()
+                .child(
+                    caption(
+                        "Editing a message. Sending it starts a new branch.",
+                        cx,
+                    )
+                    .flex_1(),
+                )
+                .child(
+                    control("cancel-edit-message", "Cancel", false, cx).on_click(cx.listener(
+                        |v, _, w, cx| {
+                            v.edit_parent = None;
+                            v.options.clear_attachments();
+                            v.draft.update(cx, |s, cx| s.set_value("", w, cx));
+                            cx.notify();
+                        },
+                    )),
+                )
+        });
         column()
             .w_full()
             .items_center()
             .px(px(space::LG + space::SM))
             .pt(px(space::SM))
             .flex_shrink_0()
+            .when_some(editing, |column, banner| column.child(banner))
             .child(
                 card(cx, radius::CARD)
                     .flex()
@@ -806,6 +835,29 @@ impl Desktop {
         self.page == Page::Chat && !self.busy && !self.streaming && self.after_discard.is_none()
     }
 
+    fn attachment_supported(&self, path: &std::path::Path) -> bool {
+        let Some(model) = self
+            .models
+            .iter()
+            .find(|model| model["id"] == self.model.as_str())
+        else {
+            return true;
+        };
+        let caps = &model["capabilities"];
+        let modalities = entries(&caps["input_modalities"]);
+        let mime = mime_guess::from_path(path).first_or_octet_stream();
+        if mime.type_() == "image" {
+            modalities.iter().any(|mode| mode == "image")
+        } else if mime.type_() == "audio" {
+            modalities.iter().any(|mode| mode == "audio")
+                || caps["audio_input"] == "native"
+        } else if mime.type_() == "video" {
+            modalities.iter().any(|mode| mode == "video")
+        } else {
+            true
+        }
+    }
+
     fn attach_paths(
         &mut self,
         paths: impl IntoIterator<Item = std::path::PathBuf>,
@@ -815,11 +867,16 @@ impl Desktop {
             return;
         }
         let mut skipped = 0;
+        let mut unsupported = 0;
         for path in paths {
             if path
                 .metadata()
                 .is_ok_and(|meta| meta.is_file() && meta.len() <= 32 * 1024 * 1024)
             {
+                if !self.attachment_supported(&path) {
+                    unsupported += 1;
+                    continue;
+                }
                 if !self.options.files.contains(&path) {
                     self.options.files.push(path);
                 }
@@ -827,10 +884,12 @@ impl Desktop {
                 skipped += 1;
             }
         }
-        self.status = if skipped == 0 {
-            String::new()
-        } else {
+        self.status = if skipped > 0 {
             format!("Skipped {skipped} unavailable or oversized items. Select files up to 32 MB.")
+        } else if unsupported > 0 {
+            format!("Skipped {unsupported} files this model cannot read.")
+        } else {
+            String::new()
         };
         cx.notify();
     }
@@ -960,6 +1019,37 @@ impl Desktop {
 
     pub(crate) fn tools_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let rows = entries(&self.panel["data"]);
+        let supports_tools = self
+            .models
+            .iter()
+            .find(|model| model["id"] == self.model.as_str())
+            .is_none_or(|model| model["capabilities"]["tools"] != false);
+        let mut bulk = row().gap_2();
+        let all_names: Vec<String> = rows
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect();
+        let none_names = all_names.clone();
+        bulk = bulk
+            .child(
+                control("tools-all", "All", false, cx)
+                    .disabled(self.busy || !supports_tools)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.options.tools.extend(all_names.iter().cloned());
+                        v.remember();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                control("tools-none", "None", false, cx)
+                    .disabled(self.busy || !supports_tools)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.options.tools.clear();
+                        v.remember();
+                        cx.notify();
+                    })),
+            );
+        let _ = none_names;
         body = body
             .child(
                 control("recall", "Recall memory", self.options.memory, cx)
@@ -971,9 +1061,29 @@ impl Desktop {
                     })
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.options.memory = !v.options.memory;
+                        v.remember();
                         cx.notify()
                     })),
             )
+            .child(bulk)
+            .when(self.options.memory, |d| {
+                d.child(caption(
+                    "Relevant saved memories are added to each chat turn.",
+                    cx,
+                ))
+            })
+            .when(!supports_tools, |d| {
+                d.child(caption(
+                    "This model does not advertise tool support.",
+                    cx,
+                ))
+            })
+            .when(rows.is_empty(), |d| {
+                d.child(caption(
+                    "No tools available. Add MCP servers in Manage.",
+                    cx,
+                ))
+            })
             .child(
                 div()
                     .text_size(px(12.))
@@ -1123,28 +1233,39 @@ impl Desktop {
                 .child(
                     row()
                         .gap(px(space::SM))
-                        .child(caption("Recall character budget", cx))
+                        .flex_wrap()
+                        .child(caption("Memories recalled per turn", cx))
                         .child(
                             div()
-                                .max_w(px(space::LG * 8.))
+                                .max_w(px(space::LG * 4.))
+                                .child(crate::ember::field(&self.recall_count, cx)),
+                        )
+                        .child(caption("Recalled characters per turn", cx))
+                        .child(
+                            div()
+                                .max_w(px(space::LG * 4.))
                                 .child(crate::ember::field(&self.recall_chars, cx)),
                         )
                         .child(
-                            control("save-recall-budget", "Save budget", false, cx).on_click(
+                            control("save-recall-budget", "Save", false, cx).on_click(
                                 cx.listener(|view, _, _, cx| {
-                                    let value = view.recall_chars.read(cx).value();
-                                    match value.trim().parse::<u32>() {
-                                    Ok(chars) if chars <= 40_000 => {
-                                        view.start(Job::Work(A::MemoryPreference(
-                                            serde_json::json!({"recall_chars":chars}),
-                                        )))
+                                    let count = view.recall_count.read(cx).value().trim().parse::<u32>();
+                                    let chars = view.recall_chars.read(cx).value().trim().parse::<u32>();
+                                    match (count, chars) {
+                                        (Ok(count), Ok(chars)) if count <= 100 && chars <= 40_000 => {
+                                            view.start(Job::Work(A::MemoryPreference(
+                                                serde_json::json!({
+                                                    "recall_count": count,
+                                                    "recall_chars": chars
+                                                }),
+                                            )))
+                                        }
+                                        _ => {
+                                            view.status =
+                                                "Enter 0–100 memories and 0–40,000 characters."
+                                                    .into()
+                                        }
                                     }
-                                    _ => {
-                                        view.status =
-                                            "Enter a recall budget between 0 and 40,000 characters."
-                                                .into()
-                                    }
-                                }
                                     cx.notify();
                                 }),
                             ),
@@ -1346,6 +1467,24 @@ impl Desktop {
                     }
                     cx.notify()
                 })),
+            );
+        }
+        body = body.child(line).child(label_for("Top P"));
+        let mut line = row().gap_1().flex_wrap();
+        for (i, value) in [None, Some(0.9f32), Some(0.95), Some(0.98), Some(1.)]
+            .into_iter()
+            .enumerate()
+        {
+            let label = value
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "Default".into());
+            line = line.child(
+                choice_button(("top-p", i), label, self.options.top_p == value, cx).on_click(
+                    cx.listener(move |view, _, _, cx| {
+                        view.options.top_p = value;
+                        cx.notify()
+                    }),
+                ),
             );
         }
         body = body.child(line).child(label_for("Conversations")).child(

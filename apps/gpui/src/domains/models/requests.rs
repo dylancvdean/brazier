@@ -76,6 +76,7 @@ pub(crate) enum Edit {
     HubDownload(String, &'static str, Vec<String>),
     ProbeRuntimes,
     BuildPlan(Value),
+    SetBinding(String, Option<String>),
     ClearFinished,
     Pirate(super::pirate::Operation, String),
 }
@@ -133,7 +134,13 @@ async fn runtime_data(api: &Daemon, probe: bool) -> Result<Value> {
         json!({
             "vllm_models":s["vllm_models"].take(), "vllm_model":s["vllm_model"].take(),
             "llama_release_channel":s["llama_release_channel"].take(),
-            "sdcpp_release_channel":s["sdcpp_release_channel"].take()
+            "whisper_release_channel":s["whisper_release_channel"].take(),
+            "sdcpp_release_channel":s["sdcpp_release_channel"].take(),
+            "target":s["target"].take(),
+            "build_jobs":s["build_jobs"].take(),
+            "threads":s["threads"].take(),
+            "gpu_layers":s["gpu_layers"].take(),
+            "context_size":s["context_size"].take(),
         })
     });
     let status = if probe {
@@ -218,25 +225,49 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
         Page::Profile(id) => {
             let profile = get(api, PROFILES).await?["models"][id].take();
-            let placement = match checked(
-                api.request(Method::GET, "/api/v1/models/placement")
-                    .query(&[("model_id", id)]),
-            )
-            .await
-            {
-                Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
-                Err(_) => Value::Null,
-            };
-            let draft_options = match checked(
-                api.request(Method::GET, "/api/v1/models/draft-options")
-                    .query(&[("model_id", id.as_str())]),
-            )
-            .await
-            {
-                Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
-                Err(_) => Value::Null,
-            };
-            json!({ "profile": profile, "placement": placement, "draft_options": draft_options })
+            let (placement, draft_options, chat_template, adapters) = tokio::join!(
+                async {
+                    match checked(
+                        api.request(Method::GET, "/api/v1/models/placement")
+                            .query(&[("model_id", id)]),
+                    )
+                    .await
+                    {
+                        Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
+                        Err(_) => Value::Null,
+                    }
+                },
+                async {
+                    match checked(
+                        api.request(Method::GET, "/api/v1/models/draft-options")
+                            .query(&[("model_id", id.as_str())]),
+                    )
+                    .await
+                    {
+                        Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
+                        Err(_) => Value::Null,
+                    }
+                },
+                async {
+                    match checked(
+                        api.request(Method::GET, "/api/v1/models/chat-template")
+                            .query(&[("model_id", id.as_str())]),
+                    )
+                    .await
+                    {
+                        Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
+                        Err(_) => Value::Null,
+                    }
+                },
+                async { get(api, "/api/v1/adapters").await.unwrap_or_else(|_| json!({"data":[]})) },
+            );
+            json!({
+                "profile": profile,
+                "placement": placement,
+                "draft_options": draft_options,
+                "chat_template": chat_template,
+                "adapters": adapters["data"],
+            })
         }
         Page::Recommendations => get(api, "/api/v1/recommendations").await?,
         Page::Archives(source) => archive_library(api, source, false).await?,
@@ -248,8 +279,12 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
             let paths = get(api, "/api/v1/models/library-paths/suggestions")
                 .await
                 .ok();
+            let bindings = get(api, "/api/v1/models/bindings").await.ok();
+            let runtimes = api.list("/api/v1/runtimes?include_system=true").await.ok();
             json!({"runtime_settings":settings,
-                "library_suggestions":paths.map(|mut p| p["suggestions"].take())})
+                "library_suggestions":paths.map(|mut p| p["suggestions"].take()),
+                "bindings":bindings.map(|mut b| b["bindings"].take()),
+                "runtimes":runtimes})
         }
         Page::Runtimes => runtime_data(api, false).await?,
         Page::Files(repo) => hub_files_data(api, repo, "llama.cpp").await?,
@@ -339,6 +374,15 @@ pub(crate) async fn execute(
                 events.unbounded_send(Event::Panel(Page::Build, data, String::new()))?;
                 return Ok(None);
             }
+            Edit::SetBinding(model, runtime) => {
+                checked(
+                    api.request(Method::PUT, "/api/v1/models/bindings")
+                        .json(&json!({"model_id":model,"runtime_id":runtime})),
+                )
+                .await?;
+                *notice = "Model runtime updated".into();
+                Page::Models
+            }
             Edit::ClearFinished => {
                 checked(api.request(Method::DELETE, "/api/v1/models/downloads/finished")).await?;
                 Page::Downloads
@@ -398,7 +442,22 @@ pub(crate) async fn execute(
                 Page::Downloads
             }
         },
-        Profile(id, profile, original) => {
+        Profile(id, mut profile, mut original) => {
+            let scope = api.preference_scope();
+            let reset = profile.is_null();
+            let patch = if reset {
+                json!({})
+            } else {
+                crate::configure::capability_patch(&profile)
+            };
+            if reset {
+                // Reset clears local capability overrides too.
+                crate::configure::save_capability_overrides_for(&scope, &id, &patch)?;
+            } else {
+                crate::configure::save_capability_overrides_for(&scope, &id, &patch)?;
+            }
+            crate::configure::strip_capability_overrides(&mut profile);
+            crate::configure::strip_capability_overrides(&mut original);
             save_profile(api, &id, &profile, &original).await?;
             *notice = if profile.is_null() { "Profile reset" } else { "Model settings saved" }.into();
             Page::Profile(id)
@@ -530,10 +589,21 @@ pub(crate) async fn execute(
             Page::Runtimes
         }
         Install(engine) => {
-            post(
-                api,
-                &format!("/api/v1/engines/{}/ensure", segment(&engine)?),
-                json!({}),
+            let target = get(api, RUNTIME)
+                .await
+                .ok()
+                .and_then(|settings| {
+                    settings["target"]
+                        .as_str()
+                        .filter(|target| *target != "auto")
+                        .map(str::to_owned)
+                });
+            checked(
+                api.request(
+                    Method::POST,
+                    &format!("/api/v1/engines/{}/ensure", segment(&engine)?),
+                )
+                .json(&json!({"target": target, "force": false})),
             )
             .await?;
             Page::Runtimes

@@ -1,5 +1,6 @@
 use super::*;
 use crate::daemon::checked;
+use crate::panels::entries;
 use reqwest::Method;
 use serde_json::json;
 
@@ -116,6 +117,25 @@ impl Desktop {
         if settings::appearance::save(&settings).is_ok() {
             self.appearance = settings;
         }
+        if self.welcome.computer_use
+            && let Some(client) = self.queue_client.as_ref().map(|q| q.api())
+        {
+            self.runtime.spawn(async move {
+                let modes = crate::workspace::get(&client, crate::workspace::MODES).await;
+                if let Ok(data) = modes {
+                    let mut modes = data["modes"].clone();
+                    if modes.is_object() && modes["computer"] != true {
+                        modes["computer"] = json!(true);
+                        let _ = crate::workspace::post(
+                            &client,
+                            crate::workspace::MODES,
+                            json!({"modes": modes}),
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
         if show_downloads {
             self.open_downloads(window, cx);
         } else {
@@ -128,11 +148,11 @@ impl Desktop {
             return;
         };
         let handle = self.runtime.spawn(async move {
-            let token = checked(client.request(Method::GET, "/api/v1/huggingface/token"))
-                .await
-                .ok()
-                .and_then(|r| futures::executor::block_on(r.json::<Value>()).ok())
-                .unwrap_or_default();
+            let token =
+                match checked(client.request(Method::GET, "/api/v1/huggingface/token")).await {
+                    Ok(response) => response.json::<Value>().await.unwrap_or_default(),
+                    Err(_) => Value::default(),
+                };
             let hw = checked(client.request(Method::GET, "/api/v1/hardware"))
                 .await
                 .ok();
@@ -301,7 +321,7 @@ impl Desktop {
         let subtitle = match w.stage {
             Stage::Features => "What do you want to use it for? You can change this later.",
             Stage::Token => {
-                "Optional. A free token unlocks license-gated models, including image models."
+                "Optional. A free token unlocks license-gated models, including the voice model and the best image models."
             }
             Stage::Checklist => "Only the tools your choices need.",
             Stage::Models => "Downloads run in the background.",
@@ -731,6 +751,113 @@ impl Desktop {
         col
     }
 
+    #[cfg(voice_enabled)]
+    fn welcome_voice_recommendations(
+        &self,
+        mut col: Div,
+        voice: &Value,
+        cx: &Context<Self>,
+    ) -> Div {
+        if !voice.is_object() {
+            return col;
+        }
+        let mut stacks: Vec<&Value> = vec![voice];
+        for alt in entries(&voice["alternatives"]) {
+            if alt.is_object() {
+                stacks.push(alt);
+            }
+        }
+        for (stack_idx, stack) in stacks.into_iter().enumerate() {
+            if stack_idx > 0 {
+                col = col.child(div().h(px(1.)).bg(cx.theme().border));
+            }
+            if let Some(label) = stack["label"]
+                .as_str()
+                .filter(|label| !label.trim().is_empty())
+            {
+                col = col.child(caption(label.to_owned(), cx));
+            }
+            if let Some(summary) = stack["summary"]
+                .as_str()
+                .filter(|summary| !summary.trim().is_empty())
+            {
+                col = col.child(caption(summary.to_owned(), cx));
+            }
+            let license = &stack["license"];
+            let license_needed =
+                license["requires_acceptance"] == true && license["accepted"] != true;
+            if license.is_object() {
+                let id = text(&license["id"]);
+                let version = text(&license["version"]);
+                let mut card = section_card(cx)
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(text(&license["name"])),
+                    )
+                    .child(caption(text(&license["summary"]), cx));
+                if license_needed {
+                    card = card.child(task(
+                        ("welcome-voice-license", stack_idx),
+                        "Accept License Terms",
+                        Command::Voice(crate::domains::voice::types::VoiceAction::AcceptLicense {
+                            license_id: id,
+                            version,
+                        }),
+                        cx,
+                    ));
+                } else {
+                    card = card.child(caption("License accepted.", cx));
+                }
+                col = col.child(card);
+            }
+            for (i, model) in entries(&stack["models"]).iter().enumerate() {
+                let kind = text(&model["kind"]);
+                if !matches!(
+                    kind.as_str(),
+                    "vllm-omni" | "fish-mlx" | "personaplex" | "streaming-asr"
+                ) {
+                    continue;
+                }
+                let needs_license = (kind == "vllm-omni" || kind == "fish-mlx") && license_needed;
+                let label = format!("Queue {}", text(&model["label"]));
+                col = col.child(
+                    section_card(cx).child(
+                        row()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(text(&model["label"])),
+                                    )
+                                    .child(caption(text(&model["summary"]), cx))
+                                    .when(needs_license, |d| {
+                                        d.child(caption(
+                                            "Accept the license terms above before downloading.",
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                            .when(!needs_license, |r| {
+                                r.child(task(
+                                    ("welcome-voice", stack_idx * 32 + i),
+                                    label,
+                                    Command::Snapshot(kind, text(&model["repo_id"])),
+                                    cx,
+                                ))
+                            }),
+                    ),
+                );
+            }
+        }
+        col
+    }
+
     fn welcome_models_step(&self, cx: &Context<Self>) -> Div {
         let w = &self.welcome;
         let mut col = column().gap_2();
@@ -768,8 +895,24 @@ impl Desktop {
         if w.computer_use {
             categories.push(("computer_use", "Computer use"));
         }
+        if w.wanted.contains(&"voice")
+            && !w.recommendations["voice"].is_object()
+            && w.token_source == "none"
+        {
+            col = col.child(notice(
+                "Voice needs a Hugging Face token. Go back to add one.",
+                cx,
+            ));
+        }
         for (idx, (key, label)) in categories.into_iter().enumerate() {
-            let rec = &w.recommendations[key];
+            if key == "voice" {
+                #[cfg(voice_enabled)]
+                {
+                    col = self.welcome_voice_recommendations(col, &w.recommendations["voice"], cx);
+                }
+                continue;
+            }
+            let rec = &w.recommendations["categories"][key];
             if !rec.is_object() {
                 continue;
             }

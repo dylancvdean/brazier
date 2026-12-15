@@ -660,8 +660,9 @@ fn recall_context(memories: &[Value], count: usize, budget: usize) -> Option<Str
         }
         lines.push(line);
     }
+    let today = chrono::Local::now().date_naive().format("%Y-%m-%d");
     (!lines.is_empty()).then(|| format!(
-        "The user has saved the following facts from past conversations. Use them when relevant.\n{}",
+        "The user has a long-term memory of saved facts from past conversations (today is {today}). Use them when they are relevant, and update them when the user corrects one.\n{}",
         lines.join("\n")
     ))
 }
@@ -670,13 +671,23 @@ async fn recall(api: &Daemon, options: &Options, prompt: &str) -> Result<Option<
     if options.private || !options.memory || prompt.trim().is_empty() {
         return Ok(None);
     }
-    let preference: Value = checked(
+    let preference: Value = match checked(
         api.request(Method::GET, "/api/v1/memories/settings")
             .timeout(std::time::Duration::from_secs(5)),
     )
-    .await?
-    .json()
-    .await?;
+    .await
+    {
+        Ok(response) => response.json().await?,
+        Err(_) => {
+            checked(
+                api.request(Method::GET, "/api/v1/preferences/memory")
+                    .timeout(std::time::Duration::from_secs(5)),
+            )
+            .await?
+            .json()
+            .await?
+        }
+    };
     let count = preference["recall_count"].as_u64().unwrap_or(6).min(100) as usize;
     let budget = preference["recall_chars"]
         .as_u64()

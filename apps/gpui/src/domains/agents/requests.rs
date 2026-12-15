@@ -114,6 +114,37 @@ pub(crate) async fn execute(
             events.unbounded_send(Event::ZotCreated(text(&created["id"])))?;
             Page::Zots
         }
+        EnableZot(name) => {
+            checked(
+                api.request(Method::PUT, "/api/v1/automations/settings")
+                    .json(&json!({
+                        "enabled": true,
+                        "paused": false,
+                        "persistent_agent_enabled": true,
+                        "onboarding_completed": true
+                    })),
+            )
+            .await?;
+            let overwritten = !name.trim().is_empty();
+            let data = get(api, "/api/v1/automations/overview").await?;
+            if overwritten
+                && let Some(primary) = data["agents"]
+                    .as_array()
+                    .and_then(|agents| agents.iter().find(|agent| agent["is_primary"] == true))
+                    .and_then(|agent| agent["id"].as_str())
+            {
+                checked(
+                    api.request(
+                        Method::PATCH,
+                        &format!("/api/v1/automations/agents/{}", segment(primary)?),
+                    )
+                    .json(&json!({"name": name.trim()})),
+                )
+                .await?;
+            }
+            *notice = "Zot is enabled on this host.".into();
+            Page::Zots
+        }
         CreateAgent(model, prompt, folder, settings) => {
             ensure!(!model.is_empty(), "Select a chat model first");
             let git_path = match probe_git_workspace(api, &folder).await {

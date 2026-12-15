@@ -80,7 +80,7 @@ impl Connections {
             tab: Tab::Add,
             name: field("Host’s name", false),
             origin: field("https://host.example:7614", false),
-            key: field("API key", true),
+            key: field("API key (optional when authentication is disabled)", true),
             pin: field("Optional for a self-signed certificate", false),
             editing: None,
             allow_private_http: false,
@@ -308,11 +308,7 @@ impl Desktop {
             }
             actions = actions.child(
                 control(id, label, save, cx)
-                    .disabled(
-                        self.busy
-                            || value(&c.origin, cx).is_empty()
-                            || (!editing && value(&c.key, cx).is_empty()),
-                    )
+                    .disabled(self.busy || value(&c.origin, cx).is_empty())
                     .on_click(cx.listener(move |v, _, w, cx| {
                         let c = &v.connections;
                         let form = Connection {
