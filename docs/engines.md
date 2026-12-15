@@ -22,6 +22,8 @@ Select **Strata** in Runtimes and click **Download and set up**. [The bundled ma
 
 Select a Qwen3.8-Flash-Next quant in Downloads. The recipe includes both required shards. On first launch the packaged adapter prepares the tokenizer and native pack with the pinned checkout's `tools/iq_pack.py`. It starts Strata's HTTP server with the selected shards, a bounded expert cache and a loopback port. The Metal recipe requests expert streaming. Use cold-run read measurements to establish actual SSD use on the qualification host. [Upstream Mac setup](https://github.com/ozabramov/strata/blob/9f7d977d220e9fdf2ec53cf2620cdadac1cfb24e/docs/MAC.md)
 
+The optional **RAM for experts (GiB)** setting gives Strata an expert-residency budget; Strata manages any SSD streaming.
+
 Managed setup keeps source, environment, native artifacts and `setup.log` under `engines/managed/<engine-id>/<manifest-digest>/` in the daemon data directory. Installation publishes the registration only after setup succeeds and verifies the source revision and executable digests. An interrupted setup retries from a clean directory; a completed setup can be reused without downloading again. Removal deletes the managed environment and leaves model weights in the library. These are bundled, ready-to-install manifests; Strata compiles its native engine on the host.
 
 ## Authoring and testing

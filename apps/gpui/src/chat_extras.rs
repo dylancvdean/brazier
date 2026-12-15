@@ -15,6 +15,30 @@ pub struct TurnTrace {
     pub tools: Vec<ToolTrace>,
 }
 
+fn residency_detail(residency: &Value, loaded: bool) -> String {
+    let parts: Vec<String> = [
+        ("gpu_bytes", "GPU"),
+        ("cpu_bytes", "RAM"),
+        ("ssd_bytes", "SSD"),
+    ]
+    .into_iter()
+    .filter_map(|(field, label)| {
+        residency[field]
+            .as_u64()
+            .map(|bytes| format!("{:.1} GB {label}", bytes as f64 / 1_000_000_000.))
+    })
+    .collect();
+    if parts.is_empty() {
+        if loaded {
+            "Loaded in memory".into()
+        } else {
+            "No model currently loaded".into()
+        }
+    } else {
+        parts.join(" · ")
+    }
+}
+
 impl TurnTrace {
     pub fn is_empty(&self) -> bool {
         self.reasoning.is_empty() && self.tools.is_empty()
@@ -553,22 +577,13 @@ impl Desktop {
         };
         let loaded_id = text(&residency["model_id"]);
         let loaded = !loaded_id.is_empty();
-        let gpu = residency["gpu"].as_bool().unwrap_or(true)
-            && residency["cpu_offload"].as_bool() != Some(true);
-        let weights_mb = residency["weights_mb"]
-            .as_u64()
-            .or_else(|| residency["memory_bytes"].as_u64().map(|b| b / 1_048_576));
-        let kv_mb = residency["kv_cache_mb"].as_u64();
-        let detail = match (weights_mb, kv_mb) {
-            (Some(w), Some(k)) => format!("{w} MB weights · {k} MB KV cache"),
-            (Some(w), None) => format!("{w} MB resident"),
-            _ => {
-                if loaded {
-                    "Loaded in memory".into()
-                } else {
-                    "No model currently loaded".into()
-                }
-            }
+        let detail = residency_detail(residency, loaded);
+        let placement = residency["placement"].as_str().unwrap_or_default();
+        let dot_color = match (loaded, placement) {
+            (true, "gpu") => rgb(0x4ade80).into(),
+            (true, "cpu_offload") => rgb(0xf59e0b).into(),
+            (true, "ssd_streaming") => rgb(0xef4444).into(),
+            _ => cx.theme().muted_foreground,
         };
         card(cx, 9.)
             .p_3()
@@ -587,15 +602,13 @@ impl Desktop {
                             .gap_2()
                             .min_w_0()
                             .flex_1()
-                            .child(div().size(px(8.)).rounded_full().flex_shrink_0().bg(
-                                if !loaded {
-                                    cx.theme().muted_foreground
-                                } else if gpu {
-                                    rgb(0x4ade80).into()
-                                } else {
-                                    rgb(0xf59e0b).into()
-                                },
-                            ))
+                            .child(
+                                div()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(dot_color),
+                            )
                             .child(
                                 div()
                                     .truncate()
@@ -619,13 +632,17 @@ impl Desktop {
                     }),
             )
             .child(caption(detail, cx))
+            .when_some(residency["warning"].as_str(), |card, warning| {
+                card.child(caption(warning, cx))
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        SLASH_COMMANDS, complete_slash_command, matching_slash_commands, structured_display,
+        SLASH_COMMANDS, complete_slash_command, matching_slash_commands, residency_detail,
+        structured_display,
     };
     use serde_json::json;
 
@@ -668,5 +685,23 @@ mod tests {
         assert_eq!(rows[0].1.tools[0].name, "search");
         assert_eq!(rows[0].1.tools[0].result, "found 3 hits");
         assert_eq!(rows[0].1.summary(), "Reasoning · 1 tool");
+    }
+
+    #[::core::prelude::v1::test]
+    fn residency_details_use_gpu_ram_and_ssd_allocations() {
+        let value = json!({
+            "gpu_bytes": 1_500_000_000_u64,
+            "cpu_bytes": 2_000_000_000_u64,
+            "ssd_bytes": 500_000_000_u64
+        });
+        assert_eq!(
+            residency_detail(&value, true),
+            "1.5 GB GPU · 2.0 GB RAM · 0.5 GB SSD"
+        );
+        assert_eq!(residency_detail(&json!({}), true), "Loaded in memory");
+        assert_eq!(
+            residency_detail(&json!({}), false),
+            "No model currently loaded"
+        );
     }
 }

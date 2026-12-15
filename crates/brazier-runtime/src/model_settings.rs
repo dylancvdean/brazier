@@ -116,6 +116,12 @@ pub struct TextProfile {
     pub ubatch_size: Option<u32>,
     pub threads: Option<u16>,
     pub gpu_layers: Option<i32>,
+    /// GPU memory reserved for weights, in GiB.
+    pub gpu_memory_gib: Option<f32>,
+    /// System RAM budget used to estimate weight residency, in GiB.
+    pub ram_memory_gib: Option<f32>,
+    /// Whether the model may stream weights from its GGUF files.
+    pub ssd_streaming: Option<bool>,
     pub flash_attention: Option<bool>,
     pub kv_cache_type_k: Option<String>,
     pub kv_cache_type_v: Option<String>,
@@ -459,6 +465,17 @@ fn validate_text(profile: &TextProfile) -> anyhow::Result<()> {
     ensure_range(profile.batch_size, 32, 8192, "batch size")?;
     ensure_range(profile.ubatch_size, 1, 8192, "physical batch size")?;
     ensure_range(profile.gpu_layers, -1, 999, "GPU layers")?;
+    for (value, name) in [
+        (profile.gpu_memory_gib, "GPU memory budget"),
+        (profile.ram_memory_gib, "RAM memory budget"),
+    ] {
+        if let Some(value) = value {
+            anyhow::ensure!(
+                value.is_finite() && (0.0..=65_536.0).contains(&value),
+                "{name} must be finite and between 0 and 65536 GiB"
+            );
+        }
+    }
     ensure_range(profile.temperature, 0.0, 2.0, "temperature")?;
     ensure_range(profile.top_p, 0.0, 1.0, "top P")?;
     ensure_range(profile.min_p, 0.0, 1.0, "min P")?;
@@ -923,6 +940,30 @@ mod tests {
             ..TextProfile::default()
         });
         profile.validate("gguf:acme/model.gguf").unwrap();
+    }
+
+    #[test]
+    fn memory_budget_fields_must_be_finite_and_within_range() {
+        for value in [f32::NAN, f32::INFINITY, -0.1, 65_536.1] {
+            let profile = ModelProfile::Text(TextProfile {
+                gpu_memory_gib: Some(value),
+                ..TextProfile::default()
+            });
+            assert!(profile.validate("gguf:acme/model.gguf").is_err());
+            let profile = ModelProfile::Text(TextProfile {
+                ram_memory_gib: Some(value),
+                ..TextProfile::default()
+            });
+            assert!(profile.validate("gguf:acme/model.gguf").is_err());
+        }
+        ModelProfile::Text(TextProfile {
+            gpu_memory_gib: Some(0.0),
+            ram_memory_gib: Some(65_536.0),
+            ssd_streaming: Some(false),
+            ..TextProfile::default()
+        })
+        .validate("gguf:acme/model.gguf")
+        .unwrap();
     }
 
     #[test]

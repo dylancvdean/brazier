@@ -43,10 +43,10 @@ use crate::{
     fork_hints::{self, ModelLoadError, RuntimeForkHint},
     generation_log,
     hf::{self, SearchQuery},
-    hf_auth, knowledge, llama, mcp, media, model_bindings, model_settings, models_store,
+    hf_auth, knowledge, llama, mcp, media, model_bindings, model_settings, models_store, placement,
     progress::ProgressEvent,
-    recommendations, remote, runtimes, sdcpp, sdcpp_arch, sdcpp_catalog, streaming_asr, support,
-    tool_registry, toolchain_hints, turns,
+    recommendations, remote, runtime_settings, runtimes, sdcpp, sdcpp_arch, sdcpp_catalog,
+    streaming_asr, support, tool_registry, toolchain_hints, turns,
     types::{
         ChatCompletionRequest, CreateConversation, CreateMessage, OpenAiMessage, ResponsesRequest,
         text_from_content,
@@ -788,7 +788,11 @@ pub fn router_with_origins(state: AppState, origins: Vec<HeaderValue>) -> Router
         .route("/api/v1/adapters/delete", post(delete_adapter))
         .route("/api/v1/adapters/download", post(download_adapter))
         .route("/api/v1/models/prepare", post(prepare_model))
-        .route("/api/v1/models/loaded", delete(unload_model))
+        .route(
+            "/api/v1/models/loaded",
+            get(loaded_model).delete(unload_model),
+        )
+        .route("/api/v1/models/placement", get(model_placement))
         .route("/v1/models", get(list_models))
         .route("/v1/embeddings", post(extensions::embed))
         // Computer Use can include several full desktop screenshots in one
@@ -4997,6 +5001,93 @@ async fn reset_model_settings(
 }
 
 #[derive(Debug, Deserialize)]
+struct ModelPlacementQuery {
+    model_id: String,
+}
+
+async fn model_placement(
+    State(state): State<AppState>,
+    Query(query): Query<ModelPlacementQuery>,
+) -> ApiResult<Json<Value>> {
+    let models = state.runtime.models().await.map_err(ApiError::internal)?;
+    let model = models
+        .iter()
+        .find(|model| model.id == query.model_id)
+        .ok_or_else(|| ApiError::not_found("model not found"))?;
+    let settings = state.runtime.settings().await;
+    let extra: Vec<PathBuf> = settings
+        .extra_model_library_paths
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+
+    if models_store::mlx_kind_for_model_id(&query.model_id).is_some() {
+        let path = models_store::path_for_model_id(&state.data_dir, &query.model_id, &extra)
+            .map_err(ApiError::not_found)?;
+        if !path.is_dir() {
+            return Err(ApiError::not_found("MLX model directory not found"));
+        }
+        let total_bytes = sdcpp::path_disk_bytes(&path);
+        let memory_budget_bytes = crate::hardware::detect()
+            .memory_bytes
+            .map(|bytes| bytes.saturating_mul(3) / 4)
+            .unwrap_or_default();
+        let warning = placement::mlx_memory_warning(total_bytes, memory_budget_bytes);
+        return Ok(Json(json!({
+            "engine": "mlx",
+            "total_bytes": total_bytes,
+            "memory_budget_bytes": memory_budget_bytes,
+            "fits": total_bytes <= memory_budget_bytes,
+            "warning": warning,
+        })));
+    }
+
+    if runtimes::engine_for_model_id(&query.model_id) == Some(runtimes::ENGINE) {
+        let path = models_store::path_for_model_id(&state.data_dir, &query.model_id, &extra)
+            .map_err(ApiError::not_found)?;
+        if !path.is_file()
+            || !path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+        {
+            return Err(ApiError::not_found("GGUF model file not found"));
+        }
+        let profile_store = model_settings::load(&state.data_dir);
+        let profile = profile_store.text(&query.model_id);
+        let hardware = crate::hardware::detect();
+        let target = if settings.target == runtime_settings::RuntimeTarget::Auto {
+            hardware.recommended_target
+        } else {
+            settings.target
+        };
+        let summary = placement::summarize_path(&path);
+        let plan = placement::plan_placement(&summary, &hardware, &settings, profile, target)
+            .map_err(ApiError::bad_request)?;
+        return Ok(Json(
+            serde_json::to_value(plan).map_err(ApiError::internal)?,
+        ));
+    }
+
+    Ok(Json(json!({
+        "engine": model.engine,
+        "supported": false,
+    })))
+}
+
+async fn loaded_model(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let Some((model_id, _)) = state.runtime.loaded_chat_model().await else {
+        return Ok(Json(json!({ "model_id": null })));
+    };
+    let residency = state.runtime.loaded_model_residency(&model_id).await;
+    let mut response = serde_json::to_value(residency).map_err(ApiError::internal)?;
+    response
+        .as_object_mut()
+        .expect("model residency serializes as an object")
+        .insert("model_id".to_owned(), json!(model_id));
+    Ok(Json(response))
+}
+
+#[derive(Debug, Deserialize)]
 struct ModelChatTemplateQuery {
     model_id: String,
 }
@@ -5099,6 +5190,38 @@ async fn resolve_repo_recommendation(
     resolve_repo_recommendation_inner(state, entry, memory_bytes, weight_fraction).await
 }
 
+fn recommendation_name_is_moe(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("moe") {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    bytes.windows(2).enumerate().any(|(start, pair)| {
+        if pair != b"-a" {
+            return false;
+        }
+        let mut index = start + 2;
+        let digits_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == digits_start {
+            return false;
+        }
+        if bytes.get(index) == Some(&b'.') {
+            index += 1;
+            let fraction_start = index;
+            while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                index += 1;
+            }
+            if index == fraction_start {
+                return false;
+            }
+        }
+        bytes.get(index) == Some(&b'b')
+    })
+}
+
 async fn resolve_repo_recommendation_inner(
     state: &AppState,
     entry: &recommendations::RepoRecommendation,
@@ -5146,10 +5269,16 @@ async fn resolve_repo_recommendation_inner(
     };
     match choice {
         Some(choice) => {
+            let moe = recommendation_name_is_moe(&entry.repo_id)
+                || choice
+                    .files
+                    .iter()
+                    .any(|filename| recommendation_name_is_moe(filename));
             resolved["quant"] = json!(choice.quant);
             resolved["files"] = json!(choice.files);
             resolved["bytes"] = json!(choice.bytes);
             resolved["tight"] = json!(choice.tight);
+            resolved["moe"] = json!(moe);
         }
         None => {
             resolved["unresolved"] =
@@ -12573,6 +12702,29 @@ mod tests {
     use zip::ZipArchive;
 
     const ADMIN: &str = crate::users::ADMIN_USER_ID;
+
+    #[tokio::test]
+    async fn loaded_model_endpoint_reports_empty_state_and_unknown_placement_is_not_found() {
+        let dir = tempdir().unwrap();
+        let app = router(test_state(dir.path()).await);
+
+        let (status, body) = get_request(&app, "/api/v1/models/loaded").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "model_id": null }));
+
+        let (status, _) =
+            get_request(&app, "/api/v1/models/placement?model_id=missing-model").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn recommendation_names_detect_moe_expert_counts() {
+        assert!(recommendation_name_is_moe("org/Qwen3-30B-A3B-GGUF"));
+        assert!(recommendation_name_is_moe("org/model-a12.5b"));
+        assert!(recommendation_name_is_moe("org/some-MoE-model"));
+        assert!(!recommendation_name_is_moe("org/model-a-b"));
+        assert!(!recommendation_name_is_moe("org/model-a3q"));
+    }
 
     #[tokio::test]
     async fn voice_build_flag_overrides_saved_preferences_and_session_routes() {

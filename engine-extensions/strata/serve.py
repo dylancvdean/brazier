@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--port", required=True)
     parser.add_argument("--context", required=True)
+    parser.add_argument("--expert-ram-gib", type=float)
     options = parser.parse_args()
     checkout = Path.cwd()
     options.work.mkdir(parents=True, exist_ok=True)
@@ -41,6 +42,11 @@ def main():
               "model_name": "qwen3.8-flash-next", "host": "127.0.0.1",
               "log": str(options.work / "strata.log"), "open_browser": False,
               "env": {"STRATA_METAL_STREAM": "1"} if metal else {}}
+    if options.expert_ram_gib is not None:
+        if metal:
+            config["env"]["STRATA_METAL_ARENA_GB"] = f"{options.expert_ram_gib:g}"
+        else:
+            args.extend(["--resident-budget-gib", f"{options.expert_ram_gib:g}"])
     config_path = options.work / "server.json"
     config_path.write_text(json.dumps(config))
     os.execv(sys.executable, [sys.executable, "-m", "serve.server", "--engine", "strata",

@@ -38,8 +38,8 @@ fn schema(model: &str) -> (&'static str, &'static str, &'static str, &'static st
         ),
         _ => (
             "text",
-            "context_size max_tokens temperature top_k top_p min_p typical_p repeat_penalty repeat_last_n presence_penalty frequency_penalty seed reasoning_budget_tokens threads gpu_layers batch_size ubatch_size max_subagents main_gpu n_cpu_moe cache_reuse defrag_threshold rope_freq_base rope_freq_scale yarn_orig_ctx mtp_draft_tokens dry_multiplier dry_base dry_allowed_length mirostat mirostat_tau mirostat_eta",
-            "enable_reasoning flash_attention parallel_subagents mtp mlock no_mmap jinja",
+            "gpu_memory_gib ram_memory_gib context_size max_tokens temperature top_k top_p min_p typical_p repeat_penalty repeat_last_n presence_penalty frequency_penalty seed reasoning_budget_tokens threads gpu_layers batch_size ubatch_size max_subagents main_gpu n_cpu_moe cache_reuse defrag_threshold rope_freq_base rope_freq_scale yarn_orig_ctx mtp_draft_tokens dry_multiplier dry_base dry_allowed_length mirostat mirostat_tau mirostat_eta",
+            "ssd_streaming enable_reasoning flash_attention parallel_subagents mtp mlock no_mmap jinja",
             "system_prompt subagent_model kv_cache_type_k kv_cache_type_v rope_scaling tensor_split split_mode speculative_draft_model speculative_draft_type",
         ),
     }
@@ -226,19 +226,114 @@ impl Desktop {
     ) -> Stateful<Div> {
         let editor = &self.editor;
         let model = id.to_owned();
-        body=body.child(id.to_owned()).child("Settings apply whenever this model is used on the selected host. Clear a field to inherit its default. Launch changes can restart the runtime.")
- .child(row().gap_2().child(task("back","Models",Command::Visit(Page::Models),cx))
- .child(control("save-profile","Save changes",true,cx).on_click(cx.listener(move|v,_,_,cx|{
- match v.editor.collect(cx){Ok(p)=>v.start(Job::Work(Command::Profile(model.clone(),p,v.editor.original.clone()))),Err(e)=>v.status=format!("{e:#}")}
- cx.notify()
- })))
- .child(control("reset",if self.confirm_delete{"Confirm reset"}else{"Reset profile"},false,cx).on_click(cx.listener(|v,_,_,cx|{
- if let Page::Profile(id)=&v.page{
- if v.confirm_delete{v.start(Job::Work(Command::Profile(id.clone(),Value::Null,v.editor.original.clone())))}else{v.confirm_delete=true}
- cx.notify()
- }
- }))));
+        body = body
+            .child(id.to_owned())
+            .child("Settings apply whenever this model is used on the selected host. Clear a field to inherit its default. Launch changes can restart the runtime.")
+            .child(
+                row()
+                    .gap_2()
+                    .child(task("back", "Models", Command::Visit(Page::Models), cx))
+                    .child(control("save-profile", "Save changes", true, cx).on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            match v.editor.collect(cx) {
+                                Ok(profile) => v.start(Job::Work(Command::Profile(
+                                    model.clone(),
+                                    profile,
+                                    v.editor.original.clone(),
+                                ))),
+                                Err(error) => v.status = format!("{error:#}"),
+                            }
+                            cx.notify()
+                        }),
+                    ))
+                    .child(
+                        control(
+                            "reset",
+                            if self.confirm_delete {
+                                "Confirm reset"
+                            } else {
+                                "Reset profile"
+                            },
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Page::Profile(id) = &v.page {
+                                if v.confirm_delete {
+                                    v.start(Job::Work(Command::Profile(
+                                        id.clone(),
+                                        Value::Null,
+                                        v.editor.original.clone(),
+                                    )))
+                                } else {
+                                    v.confirm_delete = true;
+                                }
+                                cx.notify()
+                            }
+                        })),
+                    ),
+            );
+        let placement = &self.placement;
+        let placement_card = if placement["engine"] == "mlx" {
+            Some(
+                section_card(cx)
+                    .child(heading("Memory placement"))
+                    .child(caption(
+                        placement["warning"]
+                            .as_str()
+                            .unwrap_or("Fits in unified memory"),
+                        cx,
+                    )),
+            )
+        } else if placement["engine"] == "llama.cpp" && placement["supported"] != false {
+            let speed = match placement["speed"].as_str() {
+                Some("gpu") => "Fits on the GPU",
+                Some("partial_offload") => "Partly in system RAM",
+                Some("ssd_streaming") => "Streams from the SSD",
+                _ => "Placement estimate unavailable",
+            };
+            let mut card = section_card(cx)
+                .child(heading("Memory placement"))
+                .child(caption(
+                    format!(
+                        "GPU {} GB · RAM {} GB · SSD {} GB",
+                        placement_gb(&placement["gpu_bytes"]),
+                        placement_gb(&placement["ram_bytes"]),
+                        placement_gb(&placement["ssd_bytes"]),
+                    ),
+                    cx,
+                ))
+                .child(caption(speed, cx));
+            if let Some(warning) = placement["warning"].as_str() {
+                card = card.child(notice(warning, cx));
+            }
+            Some(card.child(caption(
+                "RAM budget plans placement only; the OS decides what stays in RAM.",
+                cx,
+            )))
+        } else {
+            None
+        };
+        if let Some(card) = placement_card {
+            body = body.child(card);
+        }
         body.children(editor.rows(208., self.busy, cx))
+    }
+}
+
+fn placement_gb(bytes: &Value) -> String {
+    bytes
+        .as_u64()
+        .map(|bytes| format!("{:.1}", bytes as f64 / 1_000_000_000.))
+        .unwrap_or_else(|| "—".to_owned())
+}
+
+fn profile_field_label(key: &str) -> String {
+    match key {
+        "gpu_memory_gib" => "GPU budget (GiB)".to_owned(),
+        "ram_memory_gib" => "RAM budget (GiB)".to_owned(),
+        "ssd_streaming" => "SSD streaming".to_owned(),
+        _ => key.replace('_', " "),
     }
 }
 
@@ -246,7 +341,7 @@ impl Editor {
     pub(crate) fn rows(&self, label_width: f32, disabled: bool, cx: &Context<Desktop>) -> Vec<Div> {
         let mut rows = Vec::new();
         for (fi, (key, ty, input)) in self.fields.iter().enumerate() {
-            let label = key.replace('_', " ");
+            let label = profile_field_label(key);
             let field_widget: Div = if matches!(ty, Flag) {
                 let current = input.read(cx).value().trim().to_owned();
                 let mut btns = row().gap_2();
@@ -368,7 +463,9 @@ impl Desktop {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Flag, Number, Value, build_preview_is_current, convert, json, schema};
+    use super::{
+        Flag, Number, Value, build_preview_is_current, convert, json, profile_field_label, schema,
+    };
 
     #[test]
     fn build_preview_matches_only_the_current_source_and_target() {
@@ -394,5 +491,11 @@ mod tests {
         assert!(convert("yes", Flag).is_err());
         assert!(convert("NaN", Number).is_err());
         assert_eq!(schema("sdcpp-video:test").0, "video");
+        let (_, numbers, flags, _) = schema("gguf:test");
+        assert!(numbers.starts_with("gpu_memory_gib ram_memory_gib "));
+        assert!(flags.starts_with("ssd_streaming "));
+        assert_eq!(profile_field_label("gpu_memory_gib"), "GPU budget (GiB)");
+        assert_eq!(profile_field_label("ram_memory_gib"), "RAM budget (GiB)");
+        assert_eq!(profile_field_label("ssd_streaming"), "SSD streaming");
     }
 }

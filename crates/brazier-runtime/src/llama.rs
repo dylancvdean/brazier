@@ -21,6 +21,7 @@ use tokio::{
 
 use crate::{
     model_settings::TextProfile,
+    placement::{self, PlacementPlan},
     progress::{ProgressCallback, ProgressEvent},
     runtime_settings::{RuntimeSettings, RuntimeTarget},
     types::{ChatCompletionRequest, OpenAiMessage},
@@ -1727,6 +1728,7 @@ pub struct LlamaServer {
     pub kv_offload: bool,
     /// Actual buffer allocations reported during startup.
     pub memory_report: LlamaMemoryReport,
+    pub placement_plan: PlacementPlan,
     /// The launch settings this process was started with.
     ///
     /// Everything below is fixed at spawn time — a context size or a LoRA
@@ -1751,6 +1753,10 @@ struct LaunchPlan {
     jinja: bool,
     mlock: bool,
     no_mmap: bool,
+    gpu_memory_gib: Option<f32>,
+    ram_memory_gib: Option<f32>,
+    ssd_streaming: Option<bool>,
+    placement: PlacementPlan,
     rope_scaling: Option<String>,
     rope_freq_base: Option<f32>,
     rope_freq_scale: Option<f32>,
@@ -1792,20 +1798,27 @@ impl LaunchPlan {
         mtp: bool,
         speculative_draft: Option<(PathBuf, String)>,
         model_path: Option<&Path>,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let field = |get: &dyn Fn(&TextProfile) -> Option<u32>, fallback: u32| {
             profile.and_then(get).unwrap_or(fallback)
         };
         let context_size = field(&|profile| profile.context_size, settings.context_size);
         let laguna_1m = model_path.is_some_and(is_laguna_s_2_1) && context_size > 262_144;
-        Self {
+        let hardware = crate::hardware::detect();
+        let summary = model_path
+            .map(placement::summarize_path)
+            .unwrap_or_default();
+        let placement =
+            placement::plan_placement(&summary, &hardware, settings, profile, effective_target)?;
+        let ssd_streaming = placement.ssd_bytes.is_some_and(|bytes| bytes > 0);
+        Ok(Self {
             context_size,
             batch_size: field(&|profile| profile.batch_size, settings.batch_size),
             ubatch_size: profile.and_then(|profile| profile.ubatch_size),
             threads: profile
                 .and_then(|profile| profile.threads)
                 .or(settings.threads),
-            gpu_layers: resolved_gpu_layers(settings, profile, effective_target, model_path),
+            gpu_layers: placement.gpu_layers,
             flash_attention: profile
                 .and_then(|profile| profile.flash_attention)
                 .unwrap_or(settings.flash_attention),
@@ -1818,8 +1831,12 @@ impl LaunchPlan {
             jinja: profile
                 .and_then(|profile| profile.jinja)
                 .unwrap_or(settings.jinja),
-            mlock: profile.and_then(|profile| profile.mlock).unwrap_or(false),
-            no_mmap: profile.and_then(|profile| profile.no_mmap).unwrap_or(false),
+            mlock: !ssd_streaming && profile.and_then(|profile| profile.mlock).unwrap_or(false),
+            no_mmap: !ssd_streaming && profile.and_then(|profile| profile.no_mmap).unwrap_or(false),
+            gpu_memory_gib: profile.and_then(|profile| profile.gpu_memory_gib),
+            ram_memory_gib: profile.and_then(|profile| profile.ram_memory_gib),
+            ssd_streaming: profile.and_then(|profile| profile.ssd_streaming),
+            placement: placement.clone(),
             rope_scaling: profile
                 .and_then(|profile| profile.rope_scaling.clone())
                 .or_else(|| laguna_1m.then(|| "yarn".to_owned())),
@@ -1829,7 +1846,7 @@ impl LaunchPlan {
                 .and_then(|profile| profile.yarn_orig_ctx)
                 .or_else(|| laguna_1m.then_some(8_192)),
             rope_scale: laguna_1m.then_some(128.0),
-            n_cpu_moe: profile.and_then(|profile| profile.n_cpu_moe),
+            n_cpu_moe: placement.n_cpu_moe,
             main_gpu: profile.and_then(|profile| profile.main_gpu),
             tensor_split: profile.and_then(|profile| profile.tensor_split.clone()),
             split_mode: profile.and_then(|profile| profile.split_mode.clone()),
@@ -1860,7 +1877,7 @@ impl LaunchPlan {
                     .filter(|text| !text.is_empty())
                     .map(str::to_owned)
             }),
-        }
+        })
     }
 
     /// A fingerprint of everything that can only be applied at spawn time.
@@ -1875,7 +1892,7 @@ impl LaunchPlan {
             })
             .unwrap_or_default();
         format!(
-            "{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|p={}|mtp={}:{}|draft={:?}:{:?}|{}|jinja|rf={}|tpl={}|{}",
+            "{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|p={}|mtp={}:{}|draft={:?}:{:?}|{}|jinja|rf={}|tpl={}|{}|gpu_budget={:?}|ram_budget={:?}|ssd_streaming={:?}|placement={:?}",
             self.context_size,
             self.batch_size,
             self.ubatch_size,
@@ -1908,6 +1925,10 @@ impl LaunchPlan {
             reasoning_format,
             template_fp,
             self.extra_args.join(" "),
+            self.gpu_memory_gib,
+            self.ram_memory_gib,
+            self.ssd_streaming,
+            self.placement,
         )
     }
 
@@ -2025,37 +2046,11 @@ fn is_laguna_s_2_1(path: &Path) -> bool {
 /// and the ratio of available accelerator memory to model size to select a
 /// partial offload. Model profiles and explicitly selected runtimes remain
 /// authoritative.
-fn resolved_gpu_layers(
-    settings: &RuntimeSettings,
-    profile: Option<&TextProfile>,
-    effective_target: RuntimeTarget,
-    model_path: Option<&Path>,
-) -> i32 {
-    if effective_target == RuntimeTarget::Cpu {
-        return 0;
-    }
-    if let Some(value) = profile.and_then(|profile| profile.gpu_layers) {
-        return value;
-    }
-    if settings.target != RuntimeTarget::Auto || settings.gpu_layers != -1 {
-        return settings.gpu_layers;
-    }
-
-    automatic_gpu_layers(
-        effective_target,
-        model_path
-            .and_then(|path| std::fs::metadata(path).ok())
-            .map(|metadata| metadata.len()),
-        model_path.and_then(gguf_block_count),
-        &crate::hardware::detect(),
-    )
-}
-
 /// Automatic placement reserves 25% of the backend's GPU memory budget for
 /// the KV cache, compute buffers, and the display compositor. On AMD APUs the
 /// budget is the kernel-reported GTT aperture rather than the tiny firmware
 /// VRAM carveout or all system RAM.
-fn automatic_gpu_layers(
+pub(crate) fn automatic_gpu_layers(
     target: RuntimeTarget,
     model_bytes: Option<u64>,
     block_count: Option<u32>,
@@ -2088,7 +2083,7 @@ fn automatic_gpu_layers(
 /// Read `<architecture>.block_count` from a GGUF header without parsing its
 /// tensors. GGUF metadata lives before the tensor data, so this adds only a
 /// small sequential read when a model is first loaded.
-fn gguf_block_count(path: &Path) -> Option<u32> {
+pub(crate) fn gguf_block_count(path: &Path) -> Option<u32> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut magic = [0_u8; 4];
     file.read_exact(&mut magic).ok()?;
@@ -2221,7 +2216,8 @@ pub fn launch_key(
         speculative_draft,
         model_path,
     )
-    .key(harmony)
+    .map(|plan| plan.key(harmony))
+    .unwrap_or_else(|error| format!("invalid placement: {error}"))
 }
 
 fn mtp_enabled(profile: Option<&TextProfile>, model_path: Option<&Path>) -> bool {
@@ -2352,7 +2348,7 @@ impl LlamaServer {
             mtp,
             speculative_draft,
             Some(model_path),
-        );
+        )?;
         let launch_key = plan.key(harmony);
         plan.apply(&mut command, harmony);
         // Level 4 exposes the fitter's effective layer/KV placement. Keep this
@@ -2499,6 +2495,7 @@ impl LlamaServer {
             parallel_slots: plan.parallel,
             kv_offload: plan.kv_offload_enabled(),
             memory_report,
+            placement_plan: plan.placement,
             launch_key,
         })
     }
@@ -2883,6 +2880,33 @@ mod tests {
     use crate::types::{ChatCompletionRequest, OpenAiMessage};
     use serde_json::json;
     use std::io::Write;
+
+    fn write_string(out: &mut Vec<u8>, value: &str) {
+        out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+
+    fn write_small_gguf(path: &Path) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        write_string(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        write_string(&mut bytes, "llama");
+        write_string(&mut bytes, "llama.block_count");
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        write_string(&mut bytes, "blk.0.attn_q.weight");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        let aligned = bytes.len().div_ceil(32) * 32;
+        bytes.resize(aligned + 32, 0);
+        std::fs::write(path, bytes).unwrap();
+    }
 
     /// `speculative_draft_model` is tri-state: absent means the auto rule, the
     /// literal `"none"` disables drafts even when one exists, and an empty
@@ -3601,6 +3625,25 @@ mod tests {
         assert_ne!(base, with_lora);
         assert_ne!(base, with_template);
         assert_eq!(base, launch_key(&settings, None, Vec::new(), false, None));
+        for profile in [
+            TextProfile {
+                gpu_memory_gib: Some(16.0),
+                ..TextProfile::default()
+            },
+            TextProfile {
+                ram_memory_gib: Some(32.0),
+                ..TextProfile::default()
+            },
+            TextProfile {
+                ssd_streaming: Some(false),
+                ..TextProfile::default()
+            },
+        ] {
+            assert_ne!(
+                base,
+                launch_key(&settings, Some(&profile), Vec::new(), false, None)
+            );
+        }
 
         let with_parallel = launch_key(
             &settings,
@@ -3646,7 +3689,8 @@ mod tests {
             false,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(plan.parallel, 3);
         assert_eq!(plan.aggregate_context_size(), 393_216);
 
@@ -3664,7 +3708,8 @@ mod tests {
             false,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             plan.aggregate_context_size(),
             one_large_stream.aggregate_context_size()
@@ -3684,7 +3729,8 @@ mod tests {
             false,
             Some((draft.clone(), "draft-dspark".to_owned())),
             None,
-        );
+        )
+        .unwrap();
         let mut command = Command::new("llama-server");
         plan.apply(&mut command, false);
         let args: Vec<String> = command
@@ -3721,7 +3767,8 @@ mod tests {
             false,
             draft,
             Some(&model),
-        );
+        )
+        .unwrap();
         let mut command = Command::new("llama-server");
         plan.apply(&mut command, false);
         let args: Vec<String> = command
@@ -3771,10 +3818,45 @@ mod tests {
             false,
             None,
             Some(Path::new("/models/Laguna-S-2.1-UD-Q4_K_M.gguf")),
-        );
+        )
+        .unwrap();
         assert_eq!(plan.rope_scaling.as_deref(), Some("yarn"));
         assert_eq!(plan.yarn_orig_ctx, Some(8_192));
         assert_eq!(plan.rope_scale, Some(128.0));
+    }
+
+    #[test]
+    fn ssd_streaming_forces_mlock_and_no_mmap_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.gguf");
+        write_small_gguf(&model);
+        let profile = TextProfile {
+            gpu_memory_gib: Some(0.0),
+            ram_memory_gib: Some(0.0),
+            ssd_streaming: Some(true),
+            mlock: Some(true),
+            no_mmap: Some(true),
+            ..TextProfile::default()
+        };
+        let plan = LaunchPlan::resolve(
+            &RuntimeSettings::default(),
+            Some(&profile),
+            Vec::new(),
+            RuntimeTarget::Cuda,
+            false,
+            None,
+            Some(&model),
+        )
+        .unwrap();
+        assert!(!plan.mlock);
+        assert!(!plan.no_mmap);
+        assert!(
+            plan.placement
+                .warning
+                .as_deref()
+                .unwrap()
+                .ends_with("mlock/no-mmap are off because the model doesn't fit in RAM.")
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const GGUF_TYPE_UINT8: u32 = 0;
@@ -24,6 +24,210 @@ const GGUF_TYPE_FLOAT64: u32 = 12;
 
 /// Maximum bytes we will load for a single string metadata value.
 const MAX_STRING_BYTES: usize = 2 * 1024 * 1024;
+const MAX_METADATA_COUNT: u64 = 100_000;
+const MAX_TENSOR_COUNT: u64 = 2_000_000;
+const MAX_TENSOR_DIMS: u32 = 4;
+
+/// The tensor names and byte lengths found in one or more GGUF shards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorLayout {
+    pub tensors: Vec<TensorInfo>,
+    pub block_count: Option<u32>,
+}
+
+/// One tensor's GGUF name and byte length derived from neighboring offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorInfo {
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// Read each tensor's on-disk byte span without loading tensor data.
+///
+/// Split GGUFs are read as a set when `path` uses the `-NNNNN-of-NNNNN.gguf`
+/// naming convention. Tensor sizes come from their offsets in each shard,
+/// rather than from a quantization type table.
+pub fn read_tensor_layout(path: &Path) -> anyhow::Result<TensorLayout> {
+    let shards = shard_paths(path)?;
+    let mut tensors = Vec::new();
+    let mut block_count = None;
+    for (index, shard) in shards.iter().enumerate() {
+        let mut layout = read_single_tensor_layout(shard)?;
+        if index == 0 {
+            block_count = layout.block_count;
+        }
+        tensors.append(&mut layout.tensors);
+    }
+    Ok(TensorLayout {
+        tensors,
+        block_count,
+    })
+}
+
+fn shard_paths(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(vec![path.to_owned()]);
+    };
+    let Some((prefix, shard, total)) = parse_shard_name(name) else {
+        return Ok(vec![path.to_owned()]);
+    };
+    anyhow::ensure!(
+        shard > 0 && total > 0 && shard <= total,
+        "invalid GGUF shard filename {}",
+        path.display()
+    );
+    let mut paths = Vec::with_capacity(total as usize);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    for index in 1..=total {
+        let shard_path = parent.join(format!("{prefix}-{index:05}-of-{total:05}.gguf"));
+        anyhow::ensure!(
+            shard_path.is_file(),
+            "missing GGUF shard {}",
+            shard_path.display()
+        );
+        paths.push(shard_path);
+    }
+    Ok(paths)
+}
+
+fn parse_shard_name(name: &str) -> Option<(&str, u32, u32)> {
+    let stem = name.strip_suffix(".gguf")?;
+    let (numbered_prefix, total) = stem.rsplit_once("-of-")?;
+    let (prefix, shard) = numbered_prefix.rsplit_once('-')?;
+    if shard.len() != 5 || total.len() != 5 {
+        return None;
+    }
+    Some((prefix, shard.parse().ok()?, total.parse().ok()?))
+}
+
+fn read_single_tensor_layout(path: &Path) -> anyhow::Result<TensorLayout> {
+    let mut file =
+        File::open(path).map_err(|error| anyhow::anyhow!("open {}: {error}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|error| anyhow::anyhow!("stat {}: {error}", path.display()))?
+        .len();
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)
+        .map_err(|error| anyhow::anyhow!("read GGUF magic: {error}"))?;
+    anyhow::ensure!(&magic == b"GGUF", "{} is not a GGUF file", path.display());
+    let version = read_u32(&mut file)?;
+    anyhow::ensure!(
+        (1..=3).contains(&version),
+        "unsupported GGUF version {version}"
+    );
+    let tensor_count = read_u64(&mut file)?;
+    let kv_count = read_u64(&mut file)?;
+    anyhow::ensure!(
+        tensor_count <= MAX_TENSOR_COUNT,
+        "GGUF tensor count exceeds {MAX_TENSOR_COUNT}"
+    );
+    anyhow::ensure!(
+        kv_count <= MAX_METADATA_COUNT,
+        "GGUF metadata count exceeds {MAX_METADATA_COUNT}"
+    );
+
+    let mut architecture = None;
+    let mut block_counts = Vec::new();
+    let mut alignment = 32u64;
+    for _ in 0..kv_count {
+        let key = read_string(&mut file)?;
+        let value_type = read_u32(&mut file)?;
+        match key.as_str() {
+            "general.architecture" if value_type == GGUF_TYPE_STRING => {
+                architecture = Some(read_string(&mut file)?);
+            }
+            "general.alignment" => {
+                if let Some(value) = read_unsigned_value(&mut file, value_type)? {
+                    anyhow::ensure!(value > 0, "GGUF alignment must be greater than zero");
+                    alignment = value;
+                }
+            }
+            _ if key.ends_with(".block_count") => {
+                block_counts.push((
+                    key,
+                    read_unsigned_value(&mut file, value_type)?
+                        .and_then(|value| u32::try_from(value).ok()),
+                ));
+            }
+            _ => skip_value(&mut file, value_type)?,
+        }
+    }
+
+    let mut tensors = Vec::with_capacity(tensor_count as usize);
+    for _ in 0..tensor_count {
+        let name = read_string(&mut file)?;
+        let dimensions = read_u32(&mut file)?;
+        anyhow::ensure!(
+            dimensions <= MAX_TENSOR_DIMS,
+            "GGUF tensor has more than {MAX_TENSOR_DIMS} dimensions"
+        );
+        for _ in 0..dimensions {
+            let _dimension = read_u64(&mut file)?;
+        }
+        let _tensor_type = read_u32(&mut file)?;
+        let offset = read_u64(&mut file)?;
+        tensors.push((name, offset));
+    }
+    let info_end = file
+        .stream_position()
+        .map_err(|error| anyhow::anyhow!("locate GGUF tensor data: {error}"))?;
+    let remainder = info_end % alignment;
+    let padding = if remainder == 0 {
+        0
+    } else {
+        alignment - remainder
+    };
+    let data_start = info_end
+        .checked_add(padding)
+        .ok_or_else(|| anyhow::anyhow!("GGUF tensor data offset overflow"))?;
+    anyhow::ensure!(
+        data_start <= file_len,
+        "GGUF tensor data starts past the end of the file"
+    );
+    let block_count = architecture.as_ref().and_then(|architecture| {
+        block_counts
+            .into_iter()
+            .find(|(key, _)| key == &format!("{architecture}.block_count"))
+            .and_then(|(_, value)| value)
+    });
+
+    tensors.sort_by_key(|(_, offset)| *offset);
+    let data_len = file_len - data_start;
+    let mut result = Vec::with_capacity(tensors.len());
+    for (index, (name, offset)) in tensors.iter().enumerate() {
+        anyhow::ensure!(
+            *offset <= data_len,
+            "GGUF tensor offset runs past the end of the file"
+        );
+        let end = tensors
+            .get(index + 1)
+            .map(|(_, next_offset)| *next_offset)
+            .unwrap_or(data_len);
+        anyhow::ensure!(end >= *offset, "GGUF tensor offsets are not ordered");
+        result.push(TensorInfo {
+            name: name.clone(),
+            bytes: end - offset,
+        });
+    }
+    Ok(TensorLayout {
+        tensors: result,
+        block_count,
+    })
+}
+
+fn read_unsigned_value(file: &mut File, value_type: u32) -> anyhow::Result<Option<u64>> {
+    match value_type {
+        GGUF_TYPE_UINT8 => Ok(Some(read_u8(file)? as u64)),
+        GGUF_TYPE_UINT16 => Ok(Some(read_u16(file)? as u64)),
+        GGUF_TYPE_UINT32 => Ok(Some(read_u32(file)? as u64)),
+        GGUF_TYPE_UINT64 => Ok(Some(read_u64(file)?)),
+        _ => {
+            skip_value(file, value_type)?;
+            Ok(None)
+        }
+    }
+}
 
 /// Read a string metadata value from a GGUF file.
 ///
@@ -264,6 +468,30 @@ mod tests {
         out
     }
 
+    fn write_tensor_gguf(block_count: u32, tensors: &[(&str, u64)], data_bytes: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&2u64.to_le_bytes());
+        write_string(&mut out, "general.architecture");
+        out.extend_from_slice(&GGUF_TYPE_STRING.to_le_bytes());
+        write_string(&mut out, "llama");
+        write_string(&mut out, "llama.block_count");
+        out.extend_from_slice(&GGUF_TYPE_UINT32.to_le_bytes());
+        out.extend_from_slice(&block_count.to_le_bytes());
+        for (name, offset) in tensors {
+            write_string(&mut out, name);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&1u64.to_le_bytes());
+            out.extend_from_slice(&GGUF_TYPE_UINT8.to_le_bytes());
+            out.extend_from_slice(&offset.to_le_bytes());
+        }
+        let aligned = out.len().div_ceil(32) * 32;
+        out.resize(aligned + data_bytes, 0);
+        out
+    }
+
     #[test]
     fn reads_chat_template_string() {
         let dir = tempdir().unwrap();
@@ -294,6 +522,81 @@ mod tests {
         let bytes = write_gguf_with_context("qwen2", 98_304);
         File::create(&path).unwrap().write_all(&bytes).unwrap();
         assert_eq!(read_context_length(&path).unwrap(), Some(98_304));
+    }
+
+    #[test]
+    fn reads_tensor_layout_from_offsets_and_default_alignment() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        let bytes = write_tensor_gguf(
+            4,
+            &[
+                ("blk.0.ffn_up_exps.weight", 0),
+                ("token_embd.weight", 48),
+                ("blk.0.attn_q.weight", 16),
+            ],
+            64,
+        );
+        File::create(&path).unwrap().write_all(&bytes).unwrap();
+
+        let layout = read_tensor_layout(&path).unwrap();
+        assert_eq!(layout.block_count, Some(4));
+        assert_eq!(
+            layout.tensors,
+            [
+                TensorInfo {
+                    name: "blk.0.ffn_up_exps.weight".into(),
+                    bytes: 16,
+                },
+                TensorInfo {
+                    name: "blk.0.attn_q.weight".into(),
+                    bytes: 32,
+                },
+                TensorInfo {
+                    name: "token_embd.weight".into(),
+                    bytes: 16,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_and_merges_every_tensor_shard() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("model-00001-of-00002.gguf");
+        let second = dir.path().join("model-00002-of-00002.gguf");
+        File::create(&first)
+            .unwrap()
+            .write_all(&write_tensor_gguf(
+                8,
+                &[("blk.0.attn_q.weight", 0), ("blk.0.ffn_up_exps.weight", 16)],
+                32,
+            ))
+            .unwrap();
+        File::create(&second)
+            .unwrap()
+            .write_all(&write_tensor_gguf(
+                99,
+                &[("blk.1.attn_q.weight", 0), ("token_embd.weight", 24)],
+                40,
+            ))
+            .unwrap();
+
+        let layout = read_tensor_layout(&second).unwrap();
+        assert_eq!(layout.block_count, Some(8));
+        assert_eq!(
+            layout
+                .tensors
+                .iter()
+                .map(|tensor| (tensor.name.as_str(), tensor.bytes))
+                .collect::<Vec<_>>(),
+            [
+                ("blk.0.attn_q.weight", 16),
+                ("blk.0.ffn_up_exps.weight", 16),
+                ("blk.1.attn_q.weight", 24),
+                ("token_embd.weight", 16),
+            ]
+        );
     }
 
     fn array_header(key: &str, element_type: u32, count: u64) -> Vec<u8> {

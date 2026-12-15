@@ -193,7 +193,19 @@ async fn archive_library(api: &Daemon, source: &'static str, refresh: bool) -> R
 
 pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     Ok(match page {
-        Page::Profile(id) => get(api, PROFILES).await?["models"][id].take(),
+        Page::Profile(id) => {
+            let profile = get(api, PROFILES).await?["models"][id].take();
+            let placement = match checked(
+                api.request(Method::GET, "/api/v1/models/placement")
+                    .query(&[("model_id", id)]),
+            )
+            .await
+            {
+                Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
+                Err(_) => Value::Null,
+            };
+            json!({ "profile": profile, "placement": placement })
+        }
         Page::Recommendations => get(api, "/api/v1/recommendations").await?,
         Page::Archives(source) => archive_library(api, source, false).await?,
         Page::Knowledge => get(api, "/api/v1/knowledge/sources").await?,

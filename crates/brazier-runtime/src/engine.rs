@@ -83,6 +83,8 @@ pub struct ModelResidency {
     pub description: String,
     pub gpu_bytes: Option<u64>,
     pub cpu_bytes: Option<u64>,
+    pub ssd_bytes: Option<u64>,
+    pub warning: Option<String>,
     pub gpu_kv_bytes: Option<u64>,
     pub cpu_kv_bytes: Option<u64>,
     pub gpu_capacity_bytes: Option<u64>,
@@ -95,6 +97,7 @@ pub struct ModelResidency {
 pub enum ModelResidencyPlacement {
     Gpu,
     CpuOffload,
+    SsdStreaming,
     Unavailable,
 }
 
@@ -725,7 +728,13 @@ impl Runtime {
                         if server.parallel_slots == 1 { "" } else { "s" },
                         per_slot_context,
                     );
-                    let description = if apple_unified_memory {
+                    let ssd_bytes = server.placement_plan.ssd_bytes.filter(|bytes| *bytes > 0);
+                    let description = if let Some(bytes) = ssd_bytes {
+                        format!(
+                            "SSD streaming — about {} of weights are read from the SSD as needed.{reservation}{allocation_detail}",
+                            residency_bytes(bytes),
+                        )
+                    } else if apple_unified_memory {
                         format!(
                             "GPU-addressable unified memory — Metal can directly access model weights and KV cache without CPU offload.{reservation}{allocation_detail}"
                         )
@@ -749,7 +758,9 @@ impl Runtime {
                         )
                     };
                     ModelResidency {
-                        placement: if fully_gpu {
+                        placement: if ssd_bytes.is_some() {
+                            ModelResidencyPlacement::SsdStreaming
+                        } else if fully_gpu {
                             ModelResidencyPlacement::Gpu
                         } else {
                             ModelResidencyPlacement::CpuOffload
@@ -758,6 +769,8 @@ impl Runtime {
                         description,
                         gpu_bytes: (gpu_bytes > 0).then_some(gpu_bytes),
                         cpu_bytes: (cpu_bytes > 0).then_some(cpu_bytes),
+                        ssd_bytes,
+                        warning: server.placement_plan.warning.clone(),
                         gpu_kv_bytes: (reported_kv > 0).then_some(report.gpu_kv_bytes),
                         cpu_kv_bytes: (reported_kv > 0).then_some(report.cpu_kv_bytes),
                         gpu_capacity_bytes: gpu_capacity,
@@ -773,6 +786,8 @@ impl Runtime {
                             .to_owned(),
                     gpu_bytes: None,
                     cpu_bytes: None,
+                    ssd_bytes: None,
+                    warning: None,
                     gpu_kv_bytes: None,
                     cpu_kv_bytes: None,
                     gpu_capacity_bytes: None,
@@ -784,7 +799,17 @@ impl Runtime {
 
         if MlxKind::from_model_id(model_id).is_some() {
             let guard = self.mlx.lock().await;
-            return if guard.server.is_some() {
+            return if let Some(server) = guard.server.as_ref() {
+                let model_path = std::path::Path::new(&server.model_ref);
+                let model_bytes = if model_path.exists() {
+                    sdcpp::path_disk_bytes(model_path)
+                } else {
+                    0
+                };
+                let memory_budget_bytes = hardware::detect()
+                    .memory_bytes
+                    .map(|bytes| bytes.saturating_mul(3) / 4)
+                    .unwrap_or_default();
                 ModelResidency {
                     placement: ModelResidencyPlacement::Gpu,
                     backend: "MLX",
@@ -793,6 +818,11 @@ impl Runtime {
                             .to_owned(),
                     gpu_bytes: None,
                     cpu_bytes: None,
+                    ssd_bytes: None,
+                    warning: crate::placement::mlx_memory_warning(
+                        model_bytes,
+                        memory_budget_bytes,
+                    ),
                     gpu_kv_bytes: None,
                     cpu_kv_bytes: None,
                     gpu_capacity_bytes: None,
@@ -807,6 +837,8 @@ impl Runtime {
                         .to_owned(),
                     gpu_bytes: None,
                     cpu_bytes: None,
+                    ssd_bytes: None,
+                    warning: None,
                     gpu_kv_bytes: None,
                     cpu_kv_bytes: None,
                     gpu_capacity_bytes: None,
@@ -824,6 +856,8 @@ impl Runtime {
                 cpu_kv_bytes: None,
                 gpu_bytes: None,
                 cpu_bytes: None,
+                ssd_bytes: None,
+                warning: None,
                 gpu_kv_bytes: None,
                 gpu_capacity_bytes: None,
                 aggregate_context_tokens: None,
@@ -838,6 +872,8 @@ impl Runtime {
                     .to_owned(),
             gpu_bytes: None,
             cpu_bytes: None,
+            ssd_bytes: None,
+            warning: None,
             gpu_kv_bytes: None,
             cpu_kv_bytes: None,
             gpu_capacity_bytes: None,

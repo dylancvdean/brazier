@@ -787,7 +787,11 @@ impl Desktop {
                 continue;
             }
             if entry["tight"] == true {
-                body = body.child("This model may exceed your available memory.")
+                body = body.child(if entry["moe"] == true {
+                    "This model is larger than your memory. It's a mixture-of-experts model, so it can still run by streaming experts from the SSD, more slowly."
+                } else {
+                    "This model may exceed your available memory."
+                })
             }
             if !entries(&entry["files"]).is_empty() {
                 let gb = entry["bytes"].as_u64().unwrap_or_default() as f64 / 1e9;
