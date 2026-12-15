@@ -2168,11 +2168,11 @@ impl ActiveTurns {
 
     fn cancel_computer(&mut self, turn: Option<uuid::Uuid>) -> bool {
         let Some(turn) = turn else { return false };
-        if self.map.get(&turn).is_some_and(|(computer, _)| *computer) {
-            if let Some((_, cancel)) = self.map.remove(&turn) {
-                let _ = cancel.send(());
-                return true;
-            }
+        if self.map.get(&turn).is_some_and(|(computer, _)| *computer)
+            && let Some((_, cancel)) = self.map.remove(&turn)
+        {
+            let _ = cancel.send(());
+            return true;
         }
         false
     }

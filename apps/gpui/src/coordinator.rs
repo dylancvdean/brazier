@@ -47,10 +47,7 @@ fn normalize_confirmation(text: &str) -> String {
         .replace(", ", ",")
         .replace("; ", ";");
     let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed
-        .trim_end_matches(|c| c == ',' || c == ';')
-        .trim()
-        .to_owned()
+    collapsed.trim_end_matches([',', ';']).trim().to_owned()
 }
 
 fn leading_filler(phrase: &str) -> Option<usize> {
@@ -58,21 +55,21 @@ fn leading_filler(phrase: &str) -> Option<usize> {
         "okay so", "um", "uh", "er", "well", "so", "right", "hey", "hmm",
     ];
     for filler in FILLERS {
-        if let Some(rest) = phrase.strip_prefix(filler) {
-            if rest.starts_with(',') || rest.starts_with(';') || rest.starts_with(' ') {
-                let mut consumed = filler.len();
-                let bytes = rest.as_bytes();
-                if bytes.first().is_some_and(|b| *b == b',' || *b == b';') {
+        if let Some(rest) = phrase.strip_prefix(filler)
+            && (rest.starts_with(',') || rest.starts_with(';') || rest.starts_with(' '))
+        {
+            let mut consumed = filler.len();
+            let bytes = rest.as_bytes();
+            if bytes.first().is_some_and(|b| *b == b',' || *b == b';') {
+                consumed += 1;
+                if bytes.get(1) == Some(&b' ') {
                     consumed += 1;
-                    if bytes.get(1) == Some(&b' ') {
-                        consumed += 1;
-                    }
-                } else {
-                    let trimmed = rest.trim_start();
-                    consumed += rest.len() - trimmed.len();
                 }
-                return Some(consumed);
+            } else {
+                let trimmed = rest.trim_start();
+                consumed += rest.len() - trimmed.len();
             }
+            return Some(consumed);
         }
     }
     None
