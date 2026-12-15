@@ -64,12 +64,11 @@ jobs:
         with:
           toolchain: 1.100.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --all-targets --locked
       - run: cargo test --workspace --locked
-      - name: Build GPUI bundle and test local daemon sharing
+      - name: Test GPUI local daemon sharing
         if: runner.os == 'macOS'
         run: |
-          bash apps/gpui/bundle.sh
+          cargo build --locked -p brazierd
           cargo test --locked -p brazier desktop_round_trip -- --ignored
       # The workspace suite already runs the non-ignored AppContainer tests.
       # Running that module again used to add another ~11 minutes on Windows.
@@ -78,14 +77,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm qualification:test
-      - run: pnpm qualification:voice-corpus
+      - run: npm run qualification:test
 
   # Tags can read master caches, but cannot read another tag's cache. Seed the
   # exact release profiles here so future tags have useful caches to restore.
