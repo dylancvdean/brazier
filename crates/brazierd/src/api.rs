@@ -3118,11 +3118,55 @@ async fn list_hub_files(
         .await
     };
     let (files, preferred) = listing.map_err(ApiError::internal)?;
+    let listing = files
+        .iter()
+        .map(|file| (file.path.clone(), file.size))
+        .collect::<Vec<_>>();
+    let (projector_filename, draft_filename) =
+        if query.engine.as_deref().unwrap_or("llama.cpp") == "llama.cpp" {
+            (preferred_projector(&listing), preferred_draft(&listing))
+        } else {
+            (None, None)
+        };
     Ok(Json(json!({
         "repo_id": repo_id,
         "data": files,
-        "preferred_filename": preferred
+        "preferred_filename": preferred,
+        "projector_filename": projector_filename,
+        "draft_filename": draft_filename
     })))
+}
+
+fn preferred_projector(listing: &[(String, Option<u64>)]) -> Option<&str> {
+    let mut candidates: Vec<&str> = listing
+        .iter()
+        .filter_map(|(path, _)| {
+            let name = path.rsplit('/').next()?;
+            let lower = name.to_ascii_lowercase();
+            (lower.ends_with(".gguf") && lower.contains("mmproj")).then_some(path.as_str())
+        })
+        .collect();
+    candidates.sort_by_key(|path| (!path.to_ascii_lowercase().contains("q8"), *path));
+    candidates.first().copied()
+}
+
+fn preferred_draft(listing: &[(String, Option<u64>)]) -> Option<&str> {
+    let mut candidates: Vec<(&str, Option<u64>)> = listing
+        .iter()
+        .filter_map(|(path, size)| {
+            let name = path.rsplit('/').next()?;
+            (!name.to_ascii_lowercase().contains("mmproj")
+                && models_store::is_speculative_draft_file(std::path::Path::new(name)))
+            .then_some((path.as_str(), *size))
+        })
+        .collect();
+    candidates.sort_by(|(left_path, left_size), (right_path, right_size)| {
+        left_size
+            .unwrap_or(u64::MAX)
+            .cmp(&right_size.unwrap_or(u64::MAX))
+            .then_with(|| left_path.cmp(right_path))
+    });
+    candidates.first().map(|(path, _)| *path)
 }
 
 async fn model_trust(
@@ -5297,18 +5341,8 @@ async fn resolve_repo_recommendation_inner(
     // Vision projectors are optional companions, not part of the quant ladder.
     // Discover them for every recommendation instead of maintaining a fragile
     // per-model list. Prefer Q8 when a repository publishes several projectors.
-    let mut discovered_companions: Vec<&str> = listing
-        .iter()
-        .map(|(path, _)| path.as_str())
-        .filter(|path| {
-            path.rsplit('/').next().is_some_and(|name| {
-                let name = name.to_ascii_lowercase();
-                name.ends_with(".gguf") && name.contains("mmproj")
-            })
-        })
-        .collect();
-    discovered_companions.sort_by_key(|path| (!path.to_ascii_lowercase().contains("q8"), *path));
-    if let Some(companion) = discovered_companions.first() {
+    let discovered_companion = preferred_projector(&listing);
+    if let Some(companion) = discovered_companion {
         resolved["companion_files"] = json!([companion]);
     }
 
@@ -5321,27 +5355,12 @@ async fn resolve_repo_recommendation_inner(
     // packed in a format mainline llama.cpp cannot load, and a broken optional
     // draft must not be recommended to every installer.
     if !entry.skip_drafts {
-        let mut discovered_drafts: Vec<(&str, Option<u64>)> = listing
-            .iter()
-            .filter(|(path, _)| {
-                path.rsplit('/').next().is_some_and(|name| {
-                    !name.to_ascii_lowercase().contains("mmproj")
-                        && models_store::is_speculative_draft_file(std::path::Path::new(name))
-                })
-            })
-            .map(|(path, size)| (path.as_str(), *size))
-            .collect();
-        discovered_drafts.sort_by(|(left_path, left_size), (right_path, right_size)| {
-            left_size
-                .unwrap_or(u64::MAX)
-                .cmp(&right_size.unwrap_or(u64::MAX))
-                .then_with(|| left_path.cmp(right_path))
-        });
-        if let Some((draft, _)) = discovered_drafts.first() {
+        let discovered_draft = preferred_draft(&listing);
+        if let Some(draft) = discovered_draft {
             resolved["draft_files"] = json!([draft]);
         }
 
-        if !entry.draft_files.is_empty() && discovered_drafts.is_empty() {
+        if !entry.draft_files.is_empty() && discovered_draft.is_none() {
             let published: std::collections::HashSet<&str> =
                 listing.iter().map(|(path, _)| path.as_str()).collect();
             let mut drafts: Vec<&str> = Vec::new();
@@ -5367,7 +5386,7 @@ async fn resolve_repo_recommendation_inner(
 
     // Explicit companion files remain supported for catalogue overrides that
     // need a nonstandard projector name.
-    if !entry.companion_files.is_empty() && discovered_companions.is_empty() {
+    if !entry.companion_files.is_empty() && discovered_companion.is_none() {
         let published: std::collections::HashSet<&str> =
             listing.iter().map(|(path, _)| path.as_str()).collect();
         let mut companions: Vec<&str> = Vec::new();
@@ -12724,6 +12743,27 @@ mod tests {
         assert!(recommendation_name_is_moe("org/some-MoE-model"));
         assert!(!recommendation_name_is_moe("org/model-a-b"));
         assert!(!recommendation_name_is_moe("org/model-a3q"));
+    }
+
+    #[test]
+    fn hub_file_suggestions_prefer_q8_projectors_and_smallest_non_projector_drafts() {
+        let listing = vec![
+            ("repo/mmproj-model-f16.gguf".to_owned(), Some(500)),
+            ("repo/mmproj-model-q4.gguf".to_owned(), Some(300)),
+            ("repo/mmproj-model-Q8_0.gguf".to_owned(), Some(400)),
+            ("repo/model-draft-large.gguf".to_owned(), Some(800)),
+            ("repo/model-draft-small.gguf".to_owned(), Some(200)),
+            ("repo/mmproj-model-draft.gguf".to_owned(), Some(1)),
+        ];
+
+        assert_eq!(
+            preferred_projector(&listing),
+            Some("repo/mmproj-model-Q8_0.gguf")
+        );
+        assert_eq!(
+            preferred_draft(&listing),
+            Some("repo/model-draft-small.gguf")
+        );
     }
 
     #[tokio::test]

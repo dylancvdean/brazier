@@ -273,22 +273,21 @@ fn normalize_token(input: &str) -> String {
 
 fn strip_gguf_shard_suffix(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
-    let Some(stem) = lower.strip_suffix(".gguf") else {
-        return lower;
-    };
+    let stem_end = lower.strip_suffix(".gguf").map_or(lower.len(), str::len);
+    let stem = &lower[..stem_end];
     if let Some(pos) = stem.rfind("-of-") {
         let right = &stem[pos + 4..];
         let before = &stem[..pos];
-        if !right.is_empty()
+        if (1..=5).contains(&right.len())
             && right.bytes().all(|b| b.is_ascii_digit())
             && let Some(dash) = before.rfind('-')
-            && !before[dash + 1..].is_empty()
+            && (1..=5).contains(&(pos - dash - 1))
             && before[dash + 1..].bytes().all(|b| b.is_ascii_digit())
         {
-            return format!("{}.gguf", &before[..dash]);
+            return format!("{}{}", &name[..dash], &name[stem_end..]);
         }
     }
-    lower
+    name.to_owned()
 }
 
 /// Match a completed download job to its installed local model ID so the user
@@ -304,6 +303,9 @@ pub(crate) fn resolve_completed_job_model(job: &Value, models: &[Value]) -> Opti
     if let Some(explicit) = job["model_id"].as_str().filter(|s| !s.is_empty())
         && !explicit.starts_with("whisper:")
         && !explicit.starts_with("streaming-asr:")
+        && models
+            .iter()
+            .any(|model| model["id"].as_str() == Some(explicit))
     {
         return Some(explicit.to_owned());
     }
@@ -340,7 +342,8 @@ pub(crate) fn resolve_completed_job_model(job: &Value, models: &[Value]) -> Opti
         }
     }
 
-    let stripped_job_file = strip_gguf_shard_suffix(filename.rsplit('/').next().unwrap_or(filename));
+    let stripped_job_file = strip_gguf_shard_suffix(filename.rsplit('/').next().unwrap_or(filename))
+        .to_ascii_lowercase();
     let repo_lower = repo_id.to_ascii_lowercase();
     let file_lower = filename.to_ascii_lowercase();
     let label_base = job["label"]
@@ -357,7 +360,8 @@ pub(crate) fn resolve_completed_job_model(job: &Value, models: &[Value]) -> Opti
                 if !key_lower.starts_with(&format!("{repo_lower}/")) {
                     return false;
                 }
-                let base = strip_gguf_shard_suffix(key.rsplit('/').next().unwrap_or(key));
+                let base = strip_gguf_shard_suffix(key.rsplit('/').next().unwrap_or(key))
+                    .to_ascii_lowercase();
                 return base == stripped_job_file;
             }
             if let Some(key) = id
@@ -398,6 +402,26 @@ mod tests {
         assert_eq!(format_eta(18.0), "18s left");
         assert_eq!(format_eta(125.0), "2 min left");
         assert_eq!(format_eta(5_400.0), "1h 30m left");
+    }
+
+    #[test]
+    fn strips_gguf_shard_suffix_with_or_without_extension() {
+        assert_eq!(
+            strip_gguf_shard_suffix("Qwen3-30B-A3B-Q4_K_M-00001-of-00003.gguf"),
+            "Qwen3-30B-A3B-Q4_K_M.gguf"
+        );
+        assert_eq!(
+            strip_gguf_shard_suffix("Model-Q8_0-1-of-2.gguf"),
+            "Model-Q8_0.gguf"
+        );
+        assert_eq!(
+            strip_gguf_shard_suffix("Model-Q8_0-1-of-2"),
+            "Model-Q8_0"
+        );
+        assert_eq!(
+            strip_gguf_shard_suffix("Model-Q8_0-123456-of-2.gguf"),
+            "Model-Q8_0-123456-of-2.gguf"
+        );
     }
 
     #[test]
@@ -501,5 +525,22 @@ mod tests {
             "filename": "mmproj-F16.gguf",
         });
         assert_eq!(resolve_completed_job_model(&projector, &models), None);
+    }
+
+    #[test]
+    fn explicit_job_model_must_be_installed_before_it_can_be_activated() {
+        let job = json!({
+            "status": "completed",
+            "model_id": "gguf:org/model/model-Q4_K_M.gguf",
+            "repo_id": "org/model",
+            "filename": "snapshot",
+        });
+        let models = vec![json!({ "id": "gguf:org/model/model-Q4_K_M.gguf" })];
+
+        assert_eq!(resolve_completed_job_model(&job, &[]), None);
+        assert_eq!(
+            resolve_completed_job_model(&job, &models).as_deref(),
+            Some("gguf:org/model/model-Q4_K_M.gguf")
+        );
     }
 }

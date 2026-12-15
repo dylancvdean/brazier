@@ -261,11 +261,19 @@ mod tests {
     use serde_json::json;
     #[test]
     fn setup_keeps_companions_and_build_together() {
-        let entry = json!({"id":"test","files":["a","b"],"repo_id":"a/b","companion_files":["projector"],"runtime_build":{"engine":"llama.cpp"},"bytes":23});
+        let entry = json!({"id":"test","files":["a","b"],"repo_id":"a/b","companion_files":["projector"],"draft_files":["draft"],"runtime_build":{"engine":"llama.cpp"},"bytes":23});
         let body = setup("agent", &entry).unwrap();
         assert_eq!(body["categories"], json!(["agent"]));
         assert_eq!(body["build"]["jobs"], 0);
-        assert_eq!(body["works"][2]["filename"], "projector");
+        assert_eq!(
+            body["works"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|work| work["filename"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["a", "b", "projector", "draft"]
+        );
         assert_eq!(body["required_bytes"], 23);
     }
 }

@@ -10,6 +10,7 @@ use crate::ember::space;
 use crate::panels::{entries, form, transfer_ops};
 use crate::workspace::Action as A;
 use crate::*;
+use serde_json::json;
 
 pub(super) fn render(view: &Desktop, pane: Div, _window: &Window, cx: &Context<Desktop>) -> Div {
     match &view.page {
@@ -768,13 +769,16 @@ impl Desktop {
         if let Some(reason) = data["reason"].as_str() {
             body = body.child(reason.to_owned())
         }
-        for (key, title) in [
+        for (category_index, (key, title)) in [
             ("text", "Chat"),
             ("agent", "Agent"),
             ("computer_use", "Computer use"),
             ("image", "Images"),
             ("video", "Video"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let entry = &data["categories"][key];
             if entry.is_null() {
                 continue;
@@ -783,8 +787,36 @@ impl Desktop {
                 .child(heading(title))
                 .child(text(&entry["label"]))
                 .child(text(&entry["summary"]));
+            if let Some(substituted) = entry["substituted"].as_str() {
+                body = body.child(caption(substituted, cx));
+            }
+            for field in ["unresolved_companions", "unresolved_drafts"] {
+                if let Some(warning) = entry[field].as_str() {
+                    body = body.child(notice(warning, cx));
+                }
+            }
+            if entry["gated"] == true {
+                body = body.child(notice(
+                    "Gated on Hugging Face. Accept its terms there, then add a token on the Discover page.",
+                    cx,
+                ));
+            }
+            if key == "computer_use"
+                && let Some(context_tokens) = entry["context_tokens"].as_u64()
+            {
+                body = body.child(caption(
+                    format!(
+                        "Uses {} K tokens of context by default so long screenshot sessions fit.",
+                        context_tokens / 1024
+                    ),
+                    cx,
+                ));
+            }
+            if let Some(label) = entry["runtime_build"]["label"].as_str() {
+                body = body.child(caption(format!("Builds {label} automatically."), cx));
+            }
             if let Some(problem) = entry["unresolved"].as_str() {
-                body = body.child(problem.to_owned());
+                body = body.child(notice(problem, cx));
                 continue;
             }
             if entry["tight"] == true {
@@ -794,20 +826,83 @@ impl Desktop {
                     "This model may exceed your available memory."
                 })
             }
+            let companion_files = entries(&entry["companion_files"]);
+            let draft_files = entries(&entry["draft_files"]);
+            let companions_enabled = key == "computer_use"
+                || !self.manage.recommended_skip_companions.contains(key);
+            let drafts_enabled = !self.manage.recommended_skip_drafts.contains(key);
+            if !companion_files.is_empty() && key != "computer_use" {
+                let category = key.to_owned();
+                body = body.child(
+                    crate::ember::toggle(("recommended-image-input", category_index))
+                        .label("Image input")
+                        .checked(companions_enabled)
+                        .on_change(cx.listener(move |view, on, _, cx| {
+                            if *on {
+                                view.manage
+                                    .recommended_skip_companions
+                                    .remove(&category);
+                            } else {
+                                view.manage
+                                    .recommended_skip_companions
+                                    .insert(category.clone());
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            if !draft_files.is_empty() {
+                let category = key.to_owned();
+                body = body.child(
+                    crate::ember::toggle(("recommended-faster-decoding", category_index))
+                        .label("Faster decoding")
+                        .checked(drafts_enabled)
+                        .on_change(cx.listener(move |view, on, _, cx| {
+                            if *on {
+                                view.manage.recommended_skip_drafts.remove(&category);
+                            } else {
+                                view.manage.recommended_skip_drafts.insert(category.clone());
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
             if !entries(&entry["files"]).is_empty() {
                 let gb = entry["bytes"].as_u64().unwrap_or_default() as f64 / 1e9;
+                let mut included = Vec::new();
+                if !companion_files.is_empty() && companions_enabled {
+                    included.push("Image input".to_owned());
+                }
+                if !draft_files.is_empty() && drafts_enabled {
+                    included.push("Faster decoding".to_owned());
+                }
+                if entry["runtime_build"].is_object() {
+                    included.push(
+                        entry["runtime_build"]["label"]
+                            .as_str()
+                            .map(|label| format!("Build {label}"))
+                            .unwrap_or_else(|| "Runtime build".to_owned()),
+                    );
+                }
+                let included = if included.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", included.join(" · "))
+                };
+                let mut recommended_entry = entry.clone();
+                if key != "computer_use" && !companions_enabled {
+                    recommended_entry["companion_files"] = json!([]);
+                }
+                if !drafts_enabled {
+                    recommended_entry["draft_files"] = json!([]);
+                }
                 body = body.child(task(
                     key,
                     format!(
-                        "Set up {} · {gb:.1} GB plus companions{}",
+                        "Set up {} · {gb:.1} GB{included}",
                         text(&entry["quant"]),
-                        if entry["runtime_build"].is_object() {
-                            " and runtime build"
-                        } else {
-                            ""
-                        }
                     ),
-                    A::Recommended(key, entry.clone()),
+                    A::Recommended(key, recommended_entry),
                     cx,
                 ));
             }
@@ -1411,6 +1506,15 @@ impl Desktop {
             &self.panel["hardware"],
         );
         let preferred = self.panel["preferred_filename"].as_str();
+        let projector = self.panel["projector_filename"]
+            .as_str()
+            .filter(|filename| !filename.is_empty());
+        let draft = self.panel["draft_filename"]
+            .as_str()
+            .filter(|filename| !filename.is_empty());
+        let trust = &self.panel["trust"];
+        let requires_acknowledgement = trust["requires_acknowledgement"] == true;
+        let acknowledged = self.manage.hub_acknowledged.contains(repo);
         let mut content = body
             .child(task(
                 "back-hub",
@@ -1422,10 +1526,88 @@ impl Desktop {
                 section_card(cx)
                     .child(heading(repo.to_owned()))
                     .child(caption(
-                "Pick a quant. Split GGUFs download all of their parts. Add a projector separately for image input.",
+                "Pick a quant. Split GGUFs download all of their parts. The projector and draft model below are added automatically when enabled.",
                 cx,
                     )),
             );
+        if requires_acknowledgement {
+            let mut trust_card = section_card(cx).child(heading("Repository acknowledgement"));
+            if let Some(license) = trust["license"].as_str().filter(|license| !license.is_empty())
+            {
+                trust_card = trust_card.child(caption(format!("License: {license}"), cx));
+            }
+            if trust["remote_code"] == true {
+                trust_card = trust_card.child(notice(
+                    "This repository includes non-GGUF artifacts (Transformers / Python). You are downloading weights only; do not execute untrusted code from the Hub.",
+                    cx,
+                ));
+            }
+            if trust["gated"] == true {
+                trust_card = trust_card.child(notice(
+                    "A Hugging Face token is required for this gated model. Accept the license on the model page, then save a token on the Discover page.",
+                    cx,
+                ));
+            }
+            let ack_repo = repo.to_owned();
+            trust_card = trust_card.child(
+                crate::ember::toggle("hub-ack")
+                    .label("I understand and want to download from this repository.")
+                    .checked(acknowledged)
+                    .disabled(self.busy)
+                    .on_change(cx.listener(move |view, on, _, cx| {
+                        if *on {
+                            view.manage.hub_acknowledged.insert(ack_repo.clone());
+                        } else {
+                            view.manage.hub_acknowledged.remove(&ack_repo);
+                        }
+                        cx.notify();
+                    })),
+            );
+            content = content.child(trust_card);
+        }
+        if projector.is_some() || draft.is_some() {
+            let mut capabilities = section_card(cx).child(heading("Add capabilities"));
+            if let Some(projector) = projector {
+                let label = format!(
+                    "Image input · {}",
+                    projector.rsplit('/').next().unwrap_or(projector)
+                );
+                let repo_key = repo.to_owned();
+                capabilities = capabilities.child(
+                    crate::ember::toggle("hub-projector")
+                        .label(label)
+                        .checked(!self.manage.hub_skip_projector.contains(repo))
+                        .disabled(self.busy)
+                        .on_change(cx.listener(move |view, on, _, cx| {
+                            if *on {
+                                view.manage.hub_skip_projector.remove(&repo_key);
+                            } else {
+                                view.manage.hub_skip_projector.insert(repo_key.clone());
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            if let Some(draft) = draft {
+                let label = format!("Faster decoding · {}", draft.rsplit('/').next().unwrap_or(draft));
+                let repo_key = repo.to_owned();
+                capabilities = capabilities.child(
+                    crate::ember::toggle("hub-draft")
+                        .label(label)
+                        .checked(!self.manage.hub_skip_draft.contains(repo))
+                        .disabled(self.busy)
+                        .on_change(cx.listener(move |view, on, _, cx| {
+                            if *on {
+                                view.manage.hub_skip_draft.remove(&repo_key);
+                            } else {
+                                view.manage.hub_skip_draft.insert(repo_key.clone());
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            content = content.child(capabilities);
+        }
         if groups.is_empty() {
             content = content.child(
                 section_card(cx).child(caption("No compatible model files found.", cx)),
@@ -1484,6 +1666,20 @@ impl Desktop {
             } else {
                 "Download"
             };
+            let mut download_files = group.files.clone();
+            if !is_projector && !is_draft {
+                if let Some(projector) = projector
+                    .filter(|_| !self.manage.hub_skip_projector.contains(repo))
+                    && !download_files.iter().any(|file| file == projector)
+                {
+                    download_files.push(projector.to_owned());
+                }
+                if let Some(draft) = draft.filter(|_| !self.manage.hub_skip_draft.contains(repo))
+                    && !download_files.iter().any(|file| file == draft)
+                {
+                    download_files.push(draft.to_owned());
+                }
+            }
             let quant_row = section_card(cx).child(
                 row()
                     .justify_between()
@@ -1503,11 +1699,11 @@ impl Desktop {
                             A::ModelManage(requests::Edit::HubDownload(
                                 repo.to_owned(),
                                 engine,
-                                group.files,
+                                download_files,
                             )),
                             cx,
                         )
-                        .disabled(self.busy),
+                        .disabled(self.busy || (requires_acknowledgement && !acknowledged)),
                     ),
             );
             content = content.child(quant_row);
