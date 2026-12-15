@@ -1999,6 +1999,7 @@ async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             "stable_diffusion_cpp_engine": true,
             "personaplex_engine": voice_is_enabled,
             "vllm_omni_engine": voice_is_enabled,
+            "fish_mlx_engine": voice_is_enabled,
             "voice_enabled": voice_is_enabled,
             "openai_chat_completions": true,
             "openai_responses": true,
@@ -3238,7 +3239,7 @@ fn apply_active_flags(
             "whisper.cpp" | "whisperkit" => &active.whisper,
             "streaming-asr" => &active.streaming_asr,
             "stable-diffusion.cpp" => &active.sdcpp,
-            "personaplex" | "personaplex-mlx" | "vllm-omni" => &active.voice,
+            "personaplex" | "personaplex-mlx" | "vllm-omni" | "fish-mlx" => &active.voice,
             _ => &active.llama,
         };
         entry.active = selected.as_ref().is_some_and(|active_path| {
@@ -5290,6 +5291,20 @@ async fn model_recommendations(State(state): State<AppState>) -> ApiResult<Json<
                             .await
                             .unwrap_or(false);
                     obj.insert("accepted".into(), Value::Bool(accepted));
+                }
+                if let Some(alts) = val.get_mut("alternatives").and_then(Value::as_array_mut) {
+                    for (alt_rec, alt_val) in rec.alternatives.iter().zip(alts.iter_mut()) {
+                        if let Some(lic) = alt_rec.license.as_ref()
+                            && let Some(obj) =
+                                alt_val.get_mut("license").and_then(Value::as_object_mut)
+                        {
+                            let accepted =
+                                crate::license_store::has_consent(&state.db, &lic.id, &lic.version)
+                                    .await
+                                    .unwrap_or(false);
+                            obj.insert("accepted".into(), Value::Bool(accepted));
+                        }
+                    }
                 }
                 Some(val)
             }
@@ -7545,9 +7560,12 @@ async fn create_voice_session(
         .supported_protocols
         .iter()
         .any(|protocol| protocol == "openai-realtime-duplex");
-    if voice::detect_backend(&python) == Some(voice::VoiceBackend::VllmOmni) && !supports_duplex {
-        let explicit_vllm_omni = selected_model_id.is_some_and(voice::is_vllm_omni_model_id);
-        let personaplex = (!explicit_vllm_omni)
+    if voice::detect_backend(&python).is_some_and(voice::VoiceBackend::is_openai_realtime_duplex)
+        && !supports_duplex
+    {
+        let explicit_duplex = selected_model_id
+            .is_some_and(|id| voice::is_vllm_omni_model_id(id) || voice::is_fish_mlx_model_id(id));
+        let personaplex = (!explicit_duplex)
             .then(|| {
                 voice::resolve_python_for_model(
                     &state.data_dir,
@@ -7556,35 +7574,40 @@ async fn create_voice_session(
                 )
             })
             .flatten()
-            .filter(|path| voice::detect_backend(path) != Some(voice::VoiceBackend::VllmOmni));
+            .filter(|path| {
+                !voice::detect_backend(path)
+                    .is_some_and(voice::VoiceBackend::is_openai_realtime_duplex)
+            });
         if let Some(fallback) = personaplex {
             python = fallback;
         } else {
             return Err(ApiError::bad_request(
-                "Fish Realtime1-Mini via vLLM-Omni requires a voice client that supports the openai-realtime-duplex protocol.",
+                "Fish Realtime1-Mini requires a voice client that supports the openai-realtime-duplex protocol.",
             ));
         }
     }
     let model_path = voice::resolve_model_path(&state.data_dir, selected_model_id);
     let model_ref = selected_model_id
-        .and_then(|id| voice::repo_id_for_vllm_omni_model_id(id).ok())
+        .and_then(|id| {
+            voice::repo_id_for_vllm_omni_model_id(id)
+                .or_else(|_| voice::repo_id_for_fish_mlx_model_id(id))
+                .ok()
+        })
         .map(str::to_owned);
-    if voice::detect_backend(&python) == Some(voice::VoiceBackend::VllmOmni)
+    let detected_backend = voice::detect_backend(&python);
+    if detected_backend.is_some_and(voice::VoiceBackend::is_openai_realtime_duplex)
         && model_ref.as_deref().is_none_or(voice::is_fish_model_repo)
     {
-        let repo_id = model_ref
-            .as_deref()
-            .unwrap_or(voice::FISH_REALTIME_THINKER_REPO);
+        let default_repo = if detected_backend == Some(voice::VoiceBackend::FishMlx) {
+            voice::FISH_REALTIME_MLX_THINKER_REPO
+        } else {
+            voice::FISH_REALTIME_THINKER_REPO
+        };
+        let repo_id = model_ref.as_deref().unwrap_or(default_repo);
         ensure_fish_license_consent(&state, repo_id)
             .await
             .map_err(ApiError::bad_request)?;
     }
-    let persona = request
-        .persona_text
-        .or(settings.default_voice_persona.clone())
-        .unwrap_or_else(|| "You are a helpful assistant.".into());
-    let voice_prompt = request.voice_prompt_path.map(PathBuf::from);
-    let hf_token = crate::hf_auth::load_token(&state.data_dir);
     // The voice model's own configuration fills in whatever the session did not
     // name — its persona, its voice, and how heavily it is quantised.
     let voice_profile = selected_model_id.and_then(|model_id| {
@@ -7592,6 +7615,17 @@ async fn create_voice_session(
             .voice(model_id)
             .cloned()
     });
+    let persona = request
+        .persona_text
+        .or_else(|| {
+            voice_profile
+                .as_ref()
+                .and_then(|profile| profile.persona_text.clone())
+        })
+        .or(settings.default_voice_persona.clone())
+        .unwrap_or_else(|| "You are a helpful assistant.".into());
+    let voice_prompt = request.voice_prompt_path.map(PathBuf::from);
+    let hf_token = crate::hf_auth::load_token(&state.data_dir);
     let voice_state = state.runtime.voice_state().await;
     if !voice_owner_is_active(&state.db, auth.decision_actor_id()).await {
         return Err(voice_owner_revoked());
@@ -7624,7 +7658,7 @@ async fn create_voice_session(
         Vec::new()
     };
     let audio = match backend {
-        voice::VoiceBackend::VllmOmni => json!({
+        voice::VoiceBackend::VllmOmni | voice::VoiceBackend::FishMlx => json!({
             "format": "pcm16",
             "input_sample_rate": 16000,
             "output_sample_rate": 44100,
@@ -7804,7 +7838,7 @@ async fn stream_voice_session(
     let backend = session.backend().await;
     let mut upstream_url =
         reqwest::Url::parse(&session.proxy_url().await).map_err(ApiError::internal)?;
-    if backend != voice::VoiceBackend::VllmOmni {
+    if !backend.is_openai_realtime_duplex() {
         let mut pairs = upstream_url.query_pairs_mut();
         if let Some(prompt) = query.text_prompt.as_deref() {
             pairs.append_pair("text_prompt", prompt);
@@ -8833,6 +8867,7 @@ async fn queue_snapshot_download(
     let engine = request.engine.unwrap_or_else(|| match kind.as_str() {
         "personaplex" => voice::ENGINE.to_owned(),
         "vllm-omni" => voice::ENGINE_VLLM_OMNI.to_owned(),
+        "fish-mlx" => voice::ENGINE_FISH_MLX.to_owned(),
         "streaming-asr" => streaming_asr::ENGINE.to_owned(),
         _ => "mlx-lm".to_owned(),
     });
@@ -8841,14 +8876,19 @@ async fn queue_snapshot_download(
         engine,
         revision: request.revision,
     };
-    if snapshot.engine == voice::ENGINE_VLLM_OMNI || voice::is_fish_model_repo(&snapshot.repo_id) {
+    if snapshot.engine == voice::ENGINE_VLLM_OMNI
+        || snapshot.engine == voice::ENGINE_FISH_MLX
+        || voice::is_fish_model_repo(&snapshot.repo_id)
+    {
         ensure_fish_license_consent(&state, &snapshot.repo_id)
             .await
             .map_err(ApiError::bad_request)?;
     }
     let work = match kind.as_str() {
         "mlx" => crate::download_queue::QueuedWork::Mlx(snapshot),
-        "personaplex" | "vllm-omni" => crate::download_queue::QueuedWork::Personaplex(snapshot),
+        "personaplex" | "vllm-omni" | "fish-mlx" => {
+            crate::download_queue::QueuedWork::Personaplex(snapshot)
+        }
         "streaming-asr" => crate::download_queue::QueuedWork::StreamingAsr(snapshot),
         other => {
             return Err(ApiError::bad_request(format!(

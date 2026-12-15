@@ -31,6 +31,8 @@ replace('apps/desktop/package.json', /"version": "[^"]+"/, `"version": "${versio
 replace('apps/macos/version.txt', /^.+$/m, version)
 replace('crates/brazier-runtime/python/streaming_asr_pkg/pyproject.toml', /^version = ".+"$/m, `version = "${version}"`)
 replace('crates/brazier-runtime/python/streaming_asr_pkg/brazier_streaming_asr/__init__.py', /^__version__ = ".+"$/m, `__version__ = "${version}"`)
+replace('crates/brazier-runtime/python/fish_mlx_pkg/pyproject.toml', /^version = ".+"$/m, `version = "${version}"`)
+replace('crates/brazier-runtime/python/fish_mlx_pkg/brazier_fish_mlx/__init__.py', /^__version__ = ".+"$/m, `__version__ = "${version}"`)
 replace('PKGBUILD', /^pkgver=.+$/m, `pkgver=${pkgbuildVersion}`)
 
 // Workspace package versions are recorded in Cargo.lock. Update only those

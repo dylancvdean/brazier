@@ -95,6 +95,7 @@ fn status_pill(label: &str, color: Hsla, cx: &App) -> Div {
 fn is_voice_model(m: &Value) -> bool {
     let id = text(&m["id"]);
     id.starts_with("vllm-omni:")
+        || id.starts_with("fish-mlx:")
         || id.starts_with("personaplex:")
         || entries(&m["operations"])
             .iter()
@@ -106,9 +107,11 @@ fn is_voice_runtime(rt: &Value) -> bool {
     let engine = text(&rt["engine"]).to_ascii_lowercase();
     let kind = text(&rt["kind"]).to_ascii_lowercase();
     engine == "vllm-omni"
+        || engine == "fish-mlx"
         || engine == "personaplex"
         || engine == "personaplex-mlx"
         || rt_id.contains("vllm-omni")
+        || rt_id.contains("fish-mlx")
         || rt_id.contains("personaplex")
         || kind.contains("voice")
 }
@@ -283,11 +286,13 @@ impl Desktop {
         };
 
         let using_fish = self.voice.engine == "vllm-omni"
+            || self.voice.engine == "fish-mlx"
             || self.voice_model.starts_with("vllm-omni:")
-            || self
-                .models
-                .iter()
-                .any(|m| text(&m["id"]).starts_with("vllm-omni:"));
+            || self.voice_model.starts_with("fish-mlx:")
+            || self.models.iter().any(|m| {
+                let id = text(&m["id"]);
+                id.starts_with("vllm-omni:") || id.starts_with("fish-mlx:")
+            });
 
         let mut header = column().gap(px(space::MD)).child(
             row()

@@ -331,7 +331,10 @@ impl Desktop {
             return;
         }
         self.picker = None;
-        if model_id.starts_with("personaplex:") || model_id.starts_with("vllm-omni:") {
+        if model_id.starts_with("personaplex:")
+            || model_id.starts_with("vllm-omni:")
+            || model_id.starts_with("fish-mlx:")
+        {
             self.voice_model = model_id;
             if Page::Voice.available_in_build() {
                 if self.page == Page::Voice {
@@ -820,76 +823,141 @@ impl Desktop {
         }
         #[cfg(voice_enabled)]
         if data["voice"].is_object() {
-            let voice_models = entries(&data["voice"]["models"]);
-            let voice_license = &data["voice"]["license"];
-            let voice_license_needed = voice_license["requires_acceptance"] == true
-                && voice_license["accepted"] != true;
-            if !voice_models.is_empty() || voice_license.is_object() {
+            let mut voice_stacks: Vec<&Value> = vec![&data["voice"]];
+            for alt in entries(&data["voice"]["alternatives"]) {
+                if alt.is_object() {
+                    voice_stacks.push(alt);
+                }
+            }
+            let has_any = voice_stacks
+                .iter()
+                .any(|stack| !entries(&stack["models"]).is_empty() || stack["license"].is_object());
+            if has_any {
                 body = body.child(heading("Voice"));
-                if let Some(summary) = data["voice"]["summary"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    body = body.child(summary.to_owned());
-                }
-            }
-            if voice_license.is_object() {
-                let mut lic = column()
-                    .gap(px(space::XS))
-                    .child(caption(text(&voice_license["name"]), cx))
-                    .child(caption(text(&voice_license["summary"]), cx));
-                for url in entries(&voice_license["urls"]) {
-                    let href = text(url);
-                    if !href.is_empty() {
-                        lic = lic.child(caption(href, cx));
-                    }
-                }
-                if voice_license_needed {
-                    let license_id = text(&voice_license["id"]);
-                    let version = text(&voice_license["version"]);
-                    lic = lic.child(task(
-                        "voice-license-accept",
-                        "Accept License Terms",
-                        A::Voice(crate::domains::voice::types::VoiceAction::AcceptLicense {
-                            license_id,
-                            version,
-                        }),
-                        cx,
-                    ));
-                } else {
-                    lic = lic.child(caption("License accepted.", cx));
-                }
-                body = body.child(lic);
-            }
-            for (i, entry) in voice_models.iter().enumerate() {
-                if entry["kind"] == "vllm-omni"
-                    || entry["kind"] == "personaplex"
-                    || entry["kind"] == "streaming-asr"
-                {
-                    body = body
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(text(&entry["label"])),
-                        )
-                        .child(caption(text(&entry["summary"]), cx));
-                    if entry["kind"] == "vllm-omni" && voice_license_needed {
-                        body = body.child(caption(
-                            "Accept the Fish Audio license terms above before downloading.",
-                            cx,
-                        ));
-                    } else {
-                        body = body.child(task(
-                            ("voice", i),
-                            format!("Queue {}", text(&entry["label"])),
-                            A::Snapshot(text(&entry["kind"]), text(&entry["repo_id"])),
-                            cx,
-                        ));
-                    }
+                for (stack_idx, stack) in voice_stacks.into_iter().enumerate() {
+                    body = body.child(self.voice_recommendation_block(stack_idx, stack, cx));
                 }
             }
         }
         body
+    }
+
+    #[cfg(voice_enabled)]
+    fn voice_recommendation_block(
+        &self,
+        stack_idx: usize,
+        stack: &Value,
+        cx: &Context<Self>,
+    ) -> Div {
+        let voice_models = entries(&stack["models"]);
+        let voice_license = &stack["license"];
+        let voice_license_needed =
+            voice_license["requires_acceptance"] == true && voice_license["accepted"] != true;
+        let is_experimental = stack["experimental"] == true;
+        let stack_label = text(&stack["label"]);
+
+        let mut block = column().gap(px(space::SM));
+        if stack_idx > 0 {
+            block = block.pt_3().border_t_1().border_color(cx.theme().border);
+        }
+        if !stack_label.is_empty() || is_experimental {
+            let mut title_row = row().gap_2().items_center();
+            if !stack_label.is_empty() {
+                title_row = title_row.child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(stack_label),
+                );
+            }
+            if is_experimental {
+                title_row = title_row.child(
+                    caption("Experimental", cx)
+                        .rounded(px(4.))
+                        .bg(cx.theme().accent)
+                        .text_color(cx.theme().primary)
+                        .px_2()
+                        .py(px(1.)),
+                );
+            }
+            block = block.child(title_row);
+        }
+        if let Some(summary) = stack["summary"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            block = block.child(summary.to_owned());
+        }
+        if voice_license.is_object() {
+            let mut lic = column()
+                .gap(px(space::XS))
+                .child(caption(text(&voice_license["name"]), cx))
+                .child(caption(text(&voice_license["summary"]), cx));
+            for url in entries(&voice_license["urls"]) {
+                let href = text(url);
+                if !href.is_empty() {
+                    lic = lic.child(caption(href, cx));
+                }
+            }
+            if voice_license_needed {
+                let license_id = text(&voice_license["id"]);
+                let version = text(&voice_license["version"]);
+                lic = lic.child(task(
+                    ("voice-license-accept", stack_idx),
+                    "Accept License Terms",
+                    A::Voice(crate::domains::voice::types::VoiceAction::AcceptLicense {
+                        license_id,
+                        version,
+                    }),
+                    cx,
+                ));
+            } else {
+                lic = lic.child(caption("License accepted.", cx));
+            }
+            block = block.child(lic);
+        }
+        for (i, entry) in voice_models.iter().enumerate() {
+            let kind = text(&entry["kind"]);
+            if kind == "vllm-omni"
+                || kind == "fish-mlx"
+                || kind == "personaplex"
+                || kind == "streaming-asr"
+            {
+                let mut label_row = row().gap_2().items_center().child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(text(&entry["label"])),
+                );
+                if entry["experimental"] == true && !is_experimental {
+                    label_row = label_row.child(
+                        caption("Experimental", cx)
+                            .rounded(px(4.))
+                            .bg(cx.theme().accent)
+                            .text_color(cx.theme().primary)
+                            .px_2()
+                            .py(px(1.)),
+                    );
+                }
+                block = block
+                    .child(label_row)
+                    .child(caption(text(&entry["summary"]), cx));
+                let needs_fish_license =
+                    (kind == "vllm-omni" || kind == "fish-mlx") && voice_license_needed;
+                if needs_fish_license {
+                    block = block.child(caption(
+                        "Accept the Fish Audio license terms above before downloading.",
+                        cx,
+                    ));
+                } else {
+                    block = block.child(task(
+                        ("voice", stack_idx * 32 + i),
+                        format!("Queue {}", text(&entry["label"])),
+                        A::Snapshot(kind, text(&entry["repo_id"])),
+                        cx,
+                    ));
+                }
+            }
+        }
+        block
     }
 
     fn knowledge_panel(&self, mut body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {

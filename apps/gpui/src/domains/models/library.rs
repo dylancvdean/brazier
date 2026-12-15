@@ -42,6 +42,7 @@ fn model_path(id: &str, settings: &Value, data: &Path) -> Option<PathBuf> {
                 "sdcpp-video" => "sdcpp/video",
                 "personaplex" => "personaplex",
                 "vllm-omni" => "vllm-omni",
+                "fish-mlx" => "fish-mlx",
                 "whisper" => "whisper",
                 "streaming-asr" => "streaming-asr",
                 _ => return None,

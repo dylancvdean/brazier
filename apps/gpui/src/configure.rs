@@ -13,12 +13,13 @@ type Field = (&'static str, Kind, Entity<InputState>);
 
 fn schema(model: &str) -> (&'static str, &'static str, &'static str, &'static str) {
     match model.split(':').next().unwrap_or_default() {
-        "personaplex" | "vllm-omni" => (
+        "personaplex" => (
             "voice",
             "quantization",
             "",
             "persona_text voice_id voice_prompt_path",
         ),
+        "vllm-omni" | "fish-mlx" => ("voice", "", "", "persona_text"),
         "whisper" | "streaming-asr" => (
             "transcription",
             "beam_size best_of temperature max_context max_len threads lookahead word_threshold entropy_threshold logprob_threshold no_speech_threshold",
@@ -124,6 +125,7 @@ pub const ENGINES: &[(&str, &str, &str)] = &[
     ("mlx-vlm", "Blaizzy/mlx-vlm", "main"),
     ("vllm", "vllm-project/vllm", "main"),
     ("vllm-omni", "vllm-project/vllm-omni", "main"),
+    ("fish-mlx", "ml-explore/mlx-lm", "bundled"),
     ("personaplex", "NVIDIA/personaplex", "main"),
     ("personaplex-mlx", "mu-hashmi/personaplex-mlx", "main"),
     ("streaming-asr", "huggingface/transformers", "bundled"),

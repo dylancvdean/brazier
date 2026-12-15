@@ -11,6 +11,7 @@ const MLX_LM: &str = include_str!("../../../engine-recipes/mlx-lm.json");
 const MLX_VLM: &str = include_str!("../../../engine-recipes/mlx-vlm.json");
 const VLLM: &str = include_str!("../../../engine-recipes/vllm.json");
 const VLLM_OMNI: &str = include_str!("../../../engine-recipes/vllm-omni.json");
+const FISH_MLX: &str = include_str!("../../../engine-recipes/fish-mlx.json");
 const WHISPER_CPP: &str = include_str!("../../../engine-recipes/whisper.cpp.json");
 const WHISPERKIT: &str = include_str!("../../../engine-recipes/whisperkit.json");
 const STREAMING_ASR: &str = include_str!("../../../engine-recipes/streaming-asr.json");
@@ -22,6 +23,9 @@ const STREAMING_ASR_INIT: &str =
     include_str!("../python/streaming_asr_pkg/brazier_streaming_asr/__init__.py");
 const STREAMING_ASR_MAIN: &str =
     include_str!("../python/streaming_asr_pkg/brazier_streaming_asr/__main__.py");
+const FISH_MLX_PYPROJECT: &str = include_str!("../python/fish_mlx_pkg/pyproject.toml");
+const FISH_MLX_INIT: &str = include_str!("../python/fish_mlx_pkg/brazier_fish_mlx/__init__.py");
+const FISH_MLX_MAIN: &str = include_str!("../python/fish_mlx_pkg/brazier_fish_mlx/__main__.py");
 
 pub fn is_python_engine(engine: &str) -> bool {
     matches!(
@@ -30,6 +34,7 @@ pub fn is_python_engine(engine: &str) -> bool {
             | "mlx-vlm"
             | "vllm"
             | "vllm-omni"
+            | "fish-mlx"
             | "streaming-asr"
             | "personaplex"
             | "personaplex-mlx"
@@ -60,6 +65,16 @@ pub fn ensure_recipe_files(data_dir: &Path) -> anyhow::Result<PathBuf> {
         .context("write streaming_asr __init__")?;
     std::fs::write(module.join("__main__.py"), STREAMING_ASR_MAIN)
         .context("write streaming_asr __main__")?;
+
+    let fish_pkg = dir.join("fish_mlx_pkg");
+    let fish_module = fish_pkg.join("brazier_fish_mlx");
+    std::fs::create_dir_all(&fish_module).context("create fish_mlx_pkg")?;
+    std::fs::write(fish_pkg.join("pyproject.toml"), FISH_MLX_PYPROJECT)
+        .context("write fish_mlx pyproject")?;
+    std::fs::write(fish_module.join("__init__.py"), FISH_MLX_INIT)
+        .context("write fish_mlx __init__")?;
+    std::fs::write(fish_module.join("__main__.py"), FISH_MLX_MAIN)
+        .context("write fish_mlx __main__")?;
     Ok(dir)
 }
 
@@ -127,6 +142,7 @@ pub fn recipe(engine: &str) -> anyhow::Result<BuildRecipe> {
         "mlx-vlm" => MLX_VLM,
         "vllm" => VLLM,
         "vllm-omni" => VLLM_OMNI,
+        "fish-mlx" => FISH_MLX,
         "whisper.cpp" => WHISPER_CPP,
         "whisperkit" => WHISPERKIT,
         "streaming-asr" => STREAMING_ASR,

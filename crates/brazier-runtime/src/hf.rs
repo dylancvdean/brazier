@@ -133,6 +133,44 @@ fn compatible(tags: &[String], engine: &str) -> bool {
                         || tag.contains("speech-to-speech")
                 })
         }
+        "fish-mlx" => {
+            mlx_lm_tags(tags)
+                && (tags_contain_any(
+                    tags,
+                    &[
+                        "fish_omni",
+                        "fish-audio",
+                        "audio-to-audio",
+                        "text-to-speech",
+                        "speech",
+                    ],
+                ) || tags.iter().any(|tag| {
+                    let tag = tag.to_ascii_lowercase();
+                    tag.contains("fish")
+                        || tag.contains("realtime1")
+                        || tag.contains("s2-pro")
+                        || tag.contains("speech-to-speech")
+                }))
+        }
+        "vllm-omni" => {
+            tags_contain_any(
+                tags,
+                &[
+                    "fish_omni",
+                    "fish-audio",
+                    "audio-to-audio",
+                    "text-to-speech",
+                    "speech",
+                ],
+            ) || tags.iter().any(|tag| {
+                let tag = tag.to_ascii_lowercase();
+                tag.contains("fish")
+                    || tag.contains("realtime1")
+                    || tag.contains("s2-pro")
+                    || tag.contains("vllm-omni")
+                    || tag.contains("speech-to-speech")
+            })
+        }
         _ => true,
     }
 }
@@ -248,10 +286,10 @@ const MIN_SUGGESTED_DOWNLOADS: u64 = 100;
 fn engine_filter_tag(engine: &str) -> Option<&'static str> {
     match engine {
         "llama.cpp" => Some("gguf"),
-        "mlx-lm" | "mlx-vlm" => Some("mlx"),
+        "mlx-lm" | "mlx-vlm" | "fish-mlx" => Some("mlx"),
         "whisper.cpp" | "streaming-asr" => Some("automatic-speech-recognition"),
         "stable-diffusion.cpp" => Some("text-to-image"),
-        "personaplex" => Some("text-to-speech"),
+        "personaplex" | "vllm-omni" => Some("text-to-speech"),
         _ => None,
     }
 }
@@ -622,6 +660,37 @@ pub async fn list_personaplex_snapshot_files(
         .collect())
 }
 
+/// Fish MLX community snapshots bundle custom Python shims/encoders (`audio_encoder.py`,
+/// `fish_mel.py`, `fish_omni_shim.py`) and Jinja chat templates alongside MLX safetensors.
+fn is_fish_mlx_snapshot_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("__pycache__/") || lower.ends_with(".pyc") {
+        return false;
+    }
+    if is_personaplex_snapshot_file(path) {
+        return true;
+    }
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    if name.starts_with('.') {
+        return false;
+    }
+    lower.ends_with(".py") || lower.ends_with(".jinja")
+}
+
+/// List files needed for a Fish Realtime1-Mini MLX snapshot download.
+pub async fn list_fish_mlx_snapshot_files(
+    client: &reqwest::Client,
+    data_dir: &std::path::Path,
+    repo_id: &str,
+    revision: &str,
+) -> anyhow::Result<Vec<RepoFile>> {
+    let files = list_repo_files(client, data_dir, repo_id, revision).await?;
+    Ok(files
+        .into_iter()
+        .filter(|file| is_fish_mlx_snapshot_file(&file.path))
+        .collect())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelTrust {
     pub repo_id: String,
@@ -793,6 +862,15 @@ mod tests {
         assert!(compatible(
             &["mlx".into(), "text-generation".into()],
             "mlx-lm"
+        ));
+        assert!(compatible(&["mlx".into(), "fish_omni".into()], "fish-mlx"));
+        assert!(!compatible(
+            &["mlx".into(), "text-generation".into()],
+            "fish-mlx"
+        ));
+        assert!(!compatible(
+            &["safetensors".into(), "text-generation".into()],
+            "fish-mlx"
         ));
         assert!(!compatible(
             &["mlx".into(), "image-text-to-text".into()],
