@@ -882,6 +882,7 @@ impl Desktop {
                         )),
                     ),
             )
+            .child(self.recipe_downloads_card(cx))
     }
 
     fn transfer_controls(
