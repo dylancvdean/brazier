@@ -32,10 +32,9 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
             let mut data = browser::history(api, id).await?;
             if data["session"]["target"] == "desktop"
                 && super::chat_hook::can_use_desktop_target(api.is_local(), cfg!(windows))
+                && let Ok(permissions) = get(api, "/api/v1/computer/permissions").await
             {
-                if let Ok(permissions) = get(api, "/api/v1/computer/permissions").await {
-                    data["permissions"] = permissions;
-                }
+                data["permissions"] = permissions;
             }
             data
         }

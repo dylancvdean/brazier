@@ -726,26 +726,27 @@ impl Desktop {
             }
             "tool-started" => {
                 let call_id = text(&event["toolCallId"]);
-                if !call_id.is_empty() && event["tool"] != "spawn_subagent" {
-                    if let Some(outputs) = self.panel["tool_executions"].as_array_mut() {
-                        let entry = outputs
-                            .iter_mut()
-                            .find(|output| output["tool_call_id"] == call_id);
-                        let value = json!({
-                            "id": format!("live-{call_id}"),
-                            "tool_call_id": call_id,
-                            "tool": event["tool"],
-                            "arguments": event["args"],
-                            "environment": event["environment"],
-                            "status": "running",
-                            "sandbox": event["sandbox"],
-                            "output_preview": ""
-                        });
-                        if let Some(entry) = entry {
-                            *entry = value;
-                        } else {
-                            outputs.push(value);
-                        }
+                if !call_id.is_empty()
+                    && event["tool"] != "spawn_subagent"
+                    && let Some(outputs) = self.panel["tool_executions"].as_array_mut()
+                {
+                    let entry = outputs
+                        .iter_mut()
+                        .find(|output| output["tool_call_id"] == call_id);
+                    let value = json!({
+                        "id": format!("live-{call_id}"),
+                        "tool_call_id": call_id,
+                        "tool": event["tool"],
+                        "arguments": event["args"],
+                        "environment": event["environment"],
+                        "status": "running",
+                        "sandbox": event["sandbox"],
+                        "output_preview": ""
+                    });
+                    if let Some(entry) = entry {
+                        *entry = value;
+                    } else {
+                        outputs.push(value);
                     }
                 }
             }
@@ -1355,14 +1356,15 @@ impl Desktop {
                     return;
                 }
                 self.panel = overview;
-                if !id.is_empty() && self.zots.selected_id.as_deref() == Some(id.as_str()) {
-                    if self.zots.messages != messages || self.zots.activity != activity {
-                        let follow = self.is_near_bottom();
-                        self.zots.messages = messages;
-                        self.zots.activity = activity;
-                        if follow {
-                            self.zots.scroll.scroll_to_bottom();
-                        }
+                if !id.is_empty()
+                    && self.zots.selected_id.as_deref() == Some(id.as_str())
+                    && (self.zots.messages != messages || self.zots.activity != activity)
+                {
+                    let follow = self.is_near_bottom();
+                    self.zots.messages = messages;
+                    self.zots.activity = activity;
+                    if follow {
+                        self.zots.scroll.scroll_to_bottom();
                     }
                 }
                 cx.notify();
@@ -2582,10 +2584,10 @@ impl Render for Desktop {
                 ),
             )
         }
-        if let Some(activity) = self.generation_activity_banner(cx) {
-            if self.page != Page::Generate {
-                pane = pane.child(activity);
-            }
+        if let Some(activity) = self.generation_activity_banner(cx)
+            && self.page != Page::Generate
+        {
+            pane = pane.child(activity);
         }
         if self.dictating {
             pane = pane.child(

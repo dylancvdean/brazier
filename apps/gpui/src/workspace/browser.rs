@@ -615,12 +615,12 @@ fn action_payloads(value: Value) -> Result<Vec<Value>> {
                     Value::Object(_) => arguments,
                     _ => anyhow::bail!("Tool call arguments must be a JSON object"),
                 };
-                if arguments.get("action").is_none() && arguments.get("type").is_none() {
-                    if let Some(name) = name
-                        && name != "computer_use"
-                    {
-                        arguments["action"] = json!(name);
-                    }
+                if arguments.get("action").is_none()
+                    && arguments.get("type").is_none()
+                    && let Some(name) = name
+                    && name != "computer_use"
+                {
+                    arguments["action"] = json!(name);
                 }
                 return action_payloads(arguments);
             }
@@ -1156,15 +1156,13 @@ fn coerce_xml_parameter(raw: &str) -> Value {
         || (raw.starts_with('{') && raw.ends_with('}'))
         || matches!(raw, "true" | "false" | "null")
         || is_json_number_literal(raw);
-    if candidate {
-        if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
-            if let Some(number) = parsed.as_f64()
-                && number.to_string() != raw
-            {
-                return Value::String(raw.to_owned());
-            }
-            return parsed;
+    if candidate && let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+        if let Some(number) = parsed.as_f64()
+            && number.to_string() != raw
+        {
+            return Value::String(raw.to_owned());
         }
+        return parsed;
     }
     Value::String(raw.to_owned())
 }
@@ -1277,12 +1275,12 @@ fn extract_balanced_json_objects(text: &str) -> Vec<(usize, String)> {
     let bytes = text.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'{' {
-            if let Some(end) = find_matching_delimiter(text, index, b'{', b'}') {
-                objects.push((index, text[index..=end].to_owned()));
-                index = end + 1;
-                continue;
-            }
+        if bytes[index] == b'{'
+            && let Some(end) = find_matching_delimiter(text, index, b'{', b'}')
+        {
+            objects.push((index, text[index..=end].to_owned()));
+            index = end + 1;
+            continue;
         }
         let width = text[index..]
             .chars()
@@ -1783,12 +1781,12 @@ fn parse_prompted_output(
             });
         }
     }
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-            let actions = parse_actions_from_value(value, space, viewport)?;
-            if !actions.is_empty() {
-                return Ok(ParsedOutput { thought, actions });
-            }
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+    {
+        let actions = parse_actions_from_value(value, space, viewport)?;
+        if !actions.is_empty() {
+            return Ok(ParsedOutput { thought, actions });
         }
     }
     let mut actions = Vec::new();
@@ -2071,6 +2069,7 @@ fn publish_decoded_preview(
     events.unbounded_send(Event::Preview(id, std::sync::Arc::new(image)))?;
     Ok(())
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn predict(
     api: &Daemon,
     model: &str,

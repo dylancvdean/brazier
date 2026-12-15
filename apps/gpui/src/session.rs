@@ -131,6 +131,7 @@ pub enum TranscriptTarget {
     Attachment(std::path::PathBuf),
 }
 
+#[allow(clippy::enum_variant_names)]
 pub enum Event {
     Downloads(Vec<Value>),
     Invitation(Value, std::sync::Arc<gpui_kit::Image>),

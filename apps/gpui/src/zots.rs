@@ -2494,7 +2494,7 @@ pub(crate) fn format_cadence(minutes: u64) -> String {
     if minutes == 0 {
         return "manually".into();
     }
-    if minutes % 10080 == 0 {
+    if minutes.is_multiple_of(10080) {
         let weeks = minutes / 10080;
         return if weeks == 1 {
             "week".into()
@@ -2502,7 +2502,7 @@ pub(crate) fn format_cadence(minutes: u64) -> String {
             format!("{weeks} weeks")
         };
     }
-    if minutes % 1440 == 0 {
+    if minutes.is_multiple_of(1440) {
         let days = minutes / 1440;
         return if days == 1 {
             "day".into()
@@ -2510,7 +2510,7 @@ pub(crate) fn format_cadence(minutes: u64) -> String {
             format!("{days} days")
         };
     }
-    if minutes % 60 == 0 {
+    if minutes.is_multiple_of(60) {
         let hours = minutes / 60;
         if hours == 24 {
             return "day".into();

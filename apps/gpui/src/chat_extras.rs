@@ -112,10 +112,10 @@ pub fn display_rows(path: Vec<Value>) -> Vec<DisplayRow> {
     let mut assistant: Option<DisplayRow> = None;
 
     let flush = |assistant: &mut Option<DisplayRow>, rows: &mut Vec<DisplayRow>| {
-        if let Some(row) = assistant.take() {
-            if !row.answer.trim().is_empty() || !row.trace.is_empty() || row.has_array_content {
-                rows.push(row);
-            }
+        if let Some(row) = assistant.take()
+            && (!row.answer.trim().is_empty() || !row.trace.is_empty() || row.has_array_content)
+        {
+            rows.push(row);
         }
     };
 

@@ -332,10 +332,10 @@ pub(crate) fn parse_action(call: &Value, target: &str) -> Result<ComputerAction>
                 .context("ask_user_question requires a string \"question\"")?;
             action["question"] = json!(question);
         }
-        "terminate" => {
-            if !action["response"].is_null() && !action["response"].is_string() {
-                anyhow::bail!("terminate expects \"response\" to be a string when provided");
-            }
+        "terminate"
+            if !action["response"].is_null() && !action["response"].is_string() =>
+        {
+            anyhow::bail!("terminate expects \"response\" to be a string when provided");
         }
         _ => {}
     }

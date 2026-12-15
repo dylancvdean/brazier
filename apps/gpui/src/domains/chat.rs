@@ -82,11 +82,11 @@ impl Desktop {
     }
 
     pub(crate) fn update_chat_computer(&mut self, config: ChatComputerConfig) {
-        if !cfg!(test) {
-            if let Err(error) = config.save(&brazier_protocol::desktop::default_data_dir()) {
-                self.status = format!("{error:#}");
-                return;
-            }
+        if !cfg!(test)
+            && let Err(error) = config.save(&brazier_protocol::desktop::default_data_dir())
+        {
+            self.status = format!("{error:#}");
+            return;
         }
         if !config.enabled || config.target != self.chat_computer.target {
             self.close_chat_computer();
@@ -621,7 +621,7 @@ impl Desktop {
                                 },
                                 cx,
                             ))
-                            .child(super::computer::execution_location(&proposal.location, &host, cx))
+                            .child(super::computer::execution_location(&proposal.location, host, cx))
                             .child(super::computer::format_computer_action(&proposal.action, cx))
                             .when(proposal.restore_browser, |card| {
                                 card.child(caption("The browser restarted. Allow a new screenshot so Brazier can re-plan without replaying the old action.", cx))

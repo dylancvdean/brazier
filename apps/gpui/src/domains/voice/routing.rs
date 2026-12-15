@@ -597,8 +597,10 @@ mod tests {
 
     #[test]
     fn target_routing_matches_coordinator_destinations() {
-        let mut config = VoiceConfig::default();
-        config.voice_session_target = VoiceSessionTarget::Neither;
+        let mut config = VoiceConfig {
+            voice_session_target: VoiceSessionTarget::Neither,
+            ..Default::default()
+        };
         assert_eq!(
             route_voice_transcript(&config, "Run the tests", false),
             VoiceRouteDecision::LocalOnly
@@ -683,9 +685,11 @@ mod tests {
 
     #[test]
     fn context_enforces_personaplex_upper_bounds_and_omits_withdrawn_turns() {
-        let mut config = VoiceConfig::default();
-        config.voice_context_recent_turn_limit = 10;
-        config.voice_context_summary_limit_chars = 2000;
+        let config = VoiceConfig {
+            voice_context_recent_turn_limit: 10,
+            voice_context_summary_limit_chars: 2000,
+            ..Default::default()
+        };
         let messages = vec![
             ContextMessage::new("user", "Check the docs", false, Some("user_voice")),
             message("user", "Check the Vulkan backend"),
@@ -708,8 +712,10 @@ mod tests {
 
     #[test]
     fn neither_target_does_not_constrain_personaplex_to_handoffs() {
-        let mut config = VoiceConfig::default();
-        config.voice_session_target = VoiceSessionTarget::Neither;
+        let config = VoiceConfig {
+            voice_session_target: VoiceSessionTarget::Neither,
+            ..Default::default()
+        };
         let context = build_voice_context(VoiceContextInput {
             persona_instructions: "Warm and direct.",
             conversation_summary: "",

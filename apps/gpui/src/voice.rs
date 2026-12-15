@@ -1207,8 +1207,6 @@ async fn talk_moshi(
         voice_config.clone(),
         availability,
     );
-    let deadline = deadline;
-
     let outcome: Result<TalkOutcome> = loop {
         tokio::select! {
             job = jobs.recv() => match job {

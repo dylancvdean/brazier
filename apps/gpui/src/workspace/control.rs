@@ -178,10 +178,10 @@ fn resume_context(data: &Value, follow_up: Option<&str>) -> Result<ResumeContext
         .map(str::trim)
         .filter(|answer| !answer.is_empty())
         .map(str::to_owned);
-    if let Some(question) = crate::domains::computer::pending_user_question(&data["steps"]) {
-        if follow_up.is_none() {
-            anyhow::bail!("Answer the pending question before continuing · {question}");
-        }
+    if let Some(question) = crate::domains::computer::pending_user_question(&data["steps"])
+        && follow_up.is_none()
+    {
+        anyhow::bail!("Answer the pending question before continuing · {question}");
     }
     let goal = steps
         .iter()

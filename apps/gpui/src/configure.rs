@@ -661,8 +661,7 @@ impl Editor {
                 Some((crate::ember::model_name(&id), id))
             })
             .collect();
-        self.model_options
-            .sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        self.model_options.sort_by_key(|item| item.0.to_lowercase());
     }
     pub(crate) fn field_value(&self, key: &str, cx: &App) -> Option<String> {
         if let Some(area) = self.areas.get(key) {
@@ -746,10 +745,10 @@ impl Editor {
             let parsed = convert(&raw, ty).with_context(|| key.to_string())?;
             if parsed != self.original[key] {
                 value[key] = parsed;
-            } else if let Some(object) = value.as_object_mut() {
-                if self.original.get(key).is_none() {
-                    object.remove(key);
-                }
+            } else if let Some(object) = value.as_object_mut()
+                && self.original.get(key).is_none()
+            {
+                object.remove(key);
             }
         }
         Ok(value)

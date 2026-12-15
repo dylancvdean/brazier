@@ -371,7 +371,7 @@ impl Desktop {
                 name
             };
             let confirm = self.connections.confirm.as_ref() == Some(&format!("server-key-{id}"));
-            let revoked = d["revoked_at"].is_null() == false;
+            let revoked = !d["revoked_at"].is_null();
             let mut detail = Vec::new();
             if let Some(created) = d["created_at"].as_str().filter(|s| !s.is_empty()) {
                 detail.push(format!("created {created}"));

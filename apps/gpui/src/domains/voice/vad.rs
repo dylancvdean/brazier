@@ -311,12 +311,9 @@ mod tests {
         }
         let mut ended = None;
         for _ in 0..25 {
-            match vad.push(0.0) {
-                VadSignal::Ended { valid } => {
-                    ended = Some(valid);
-                    break;
-                }
-                _ => {}
+            if let VadSignal::Ended { valid } = vad.push(0.0) {
+                ended = Some(valid);
+                break;
             }
         }
         assert_eq!(ended, Some(true));

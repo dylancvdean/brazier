@@ -528,7 +528,7 @@ pub(crate) fn agent_status_label(status: &str) -> String {
         "cancelled" | "canceled" => "Cancelled".into(),
         "interrupted" => "Interrupted".into(),
         "awaiting-input" => "Needs input".into(),
-        other if other.is_empty() => "Ready to chat".into(),
+        "" => "Ready to chat".into(),
         other => {
             let mut chars = other.replace('_', " ").chars().collect::<Vec<_>>();
             if let Some(first) = chars.first_mut() {

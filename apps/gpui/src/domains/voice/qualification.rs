@@ -390,12 +390,7 @@ struct ReportMetrics {
 /// Best-effort host description for the report. Missing GPU/memory readings
 /// stay absent/null rather than being guessed so the gate fails closed.
 pub fn detect_host() -> QualificationHost {
-    let platform = match std::env::consts::OS {
-        "macos" => "macos",
-        "windows" => "windows",
-        "linux" => "linux",
-        other => other,
-    };
+    let platform = std::env::consts::OS;
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -434,10 +429,10 @@ fn detect_memory_gib() -> f64 {
     }
     if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
         for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()) {
-                    return kb / 1024.0 / 1024.0;
-                }
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<f64>().ok())
+            {
+                return kb / 1024.0 / 1024.0;
             }
         }
     }
