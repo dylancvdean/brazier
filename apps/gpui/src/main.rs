@@ -1666,15 +1666,39 @@ impl Desktop {
                 }
                 if let Page::Profile(id) = &page {
                     self.placement = data["placement"].take();
+                    let runtime_settings = data["runtime_settings"].take();
+                    let hardware = data["hardware"].take();
+                    let capabilities = self
+                        .models
+                        .iter()
+                        .find(|model| model["id"] == id.as_str())
+                        .map(|model| model["capabilities"].clone())
+                        .unwrap_or(Value::Null);
                     data["profile"] =
                         configure::merged_profile(&self.preference_scope, id, &data["profile"]);
                     let keep_editor = self.page == page && self.editor.original == data["profile"];
                     if !keep_editor {
-                        self.editor = configure::Editor::open(id, &data["profile"], window, cx);
+                        self.editor = configure::Editor::open_with(
+                            id,
+                            &data["profile"],
+                            &runtime_settings,
+                            &hardware,
+                            &capabilities,
+                            window,
+                            cx,
+                        );
                         self.editor.set_model_options(id, &self.models);
                         self.confirm_delete = false;
                         self.editor.set_bundled_chat_template(
                             data["chat_template"]["chat_template"].as_str(),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        self.editor.set_context(
+                            &runtime_settings,
+                            &hardware,
+                            &capabilities,
                             window,
                             cx,
                         );
