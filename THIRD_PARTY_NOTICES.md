@@ -27,13 +27,17 @@ packaged build; `electron-builder` includes it.
 
 **Silero VAD v5** — MIT model (`silero_vad_v5.onnx`)
 Source: https://github.com/snakers4/silero-vad
+Bundled with the Electron renderer and the GPUI desktop client
+(`apps/gpui/assets/silero_vad_v5.onnx`).
 
-**ONNX Runtime Web** — MIT
+**ONNX Runtime / ONNX Runtime Web** — MIT
 Source: https://github.com/microsoft/onnxruntime
+The Electron renderer uses ONNX Runtime Web; the GPUI client links ONNX Runtime
+natively through the `ort` crate.
 
-These components run the bundled speech detector locally in the renderer.
-Captured microphone audio does not leave the machine for voice activity
-detection.
+These components run the bundled speech detector locally in the renderer and
+desktop client. Captured microphone audio does not leave the machine for voice
+activity detection.
 
 ## Daemon
 

@@ -612,4 +612,79 @@ mod tests {
         assert!(report.failures.iter().any(|f| f.contains("False sustained")));
         assert!(report.failures.iter().any(|f| f.contains("Noise window")));
     }
+    #[test]
+    fn real_silero_diagnostics_are_measured_and_can_pass_the_beta_gate() {
+        use super::super::silero::{SileroVadModel, StreamingSileroVad, VAD_SAMPLE_RATE};
+        let model = SileroVadModel::shared().expect("bundled Silero model loads");
+        let mut stream = StreamingSileroVad::new(model);
+        for index in 0..120 {
+            let window: Vec<f32> = (0..512)
+                .map(|sample| {
+                    let t = (index * 512 + sample) as f32 / VAD_SAMPLE_RATE as f32;
+                    0.05 * (t * 2.0 * std::f32::consts::PI * 220.0).sin()
+                })
+                .collect();
+            stream.push(&window, VAD_SAMPLE_RATE).expect("inference");
+        }
+        let diagnostics = stream.diagnostics();
+        assert_eq!(diagnostics.processed_windows, 120);
+        assert!(diagnostics.last_inference_ms > 0.0);
+        assert!(diagnostics.average_inference_ms > 0.0);
+        assert!(diagnostics.p95_inference_ms > 0.0);
+        assert!(diagnostics.p95_queue_lag_ms > 0.0);
+        let report = evaluate_voice_qualification(QualificationInput {
+            host: mac_host(),
+            microphone_class: MicrophoneClass::BuiltIn,
+            expected_speech_utterances: VOICE_QUALIFICATION_PHRASES.len(),
+            recognized_speech_utterances: 20,
+            noise_minutes: 5.0,
+            false_noise_utterances: 0,
+            transcript_wait_ms: vec![420.0; 20],
+            interrupt_to_speech_stop_ms: vec![80.0, 95.0, 110.0],
+            vad_window_p95_ms: diagnostics.p95_inference_ms,
+            vad_queue_lag_p95_ms: diagnostics.p95_queue_lag_ms,
+            vad_samples: diagnostics.processed_windows,
+            capture_vad: "silero-v5".into(),
+            models: ("voice".into(), "chat".into()),
+            created_at: None,
+        });
+        assert!(report.passed, "{:?}", report.failures);
+        assert_eq!(report.json["capture_vad"], "silero-v5");
+        assert!(report.json["metrics"]["vad_window_p95_ms"].as_f64().unwrap() > 0.0);
+        assert!(
+            report.json["metrics"]["vad_window_p95_ms"].as_f64().unwrap()
+                <= VAD_WINDOW_P95_MS_MAX
+        );
+        assert!(
+            report.json["metrics"]["vad_queue_lag_p95_ms"].as_f64().unwrap()
+                <= VAD_QUEUE_LAG_P95_MS_MAX
+        );
+    }
+
+    #[test]
+    fn silero_label_with_missing_measurements_still_fails_closed() {
+        let report = evaluate_voice_qualification(QualificationInput {
+            host: mac_host(),
+            microphone_class: MicrophoneClass::BuiltIn,
+            expected_speech_utterances: VOICE_QUALIFICATION_PHRASES.len(),
+            recognized_speech_utterances: 20,
+            noise_minutes: 5.0,
+            false_noise_utterances: 0,
+            transcript_wait_ms: vec![500.0; 20],
+            interrupt_to_speech_stop_ms: vec![100.0, 120.0, 140.0],
+            vad_window_p95_ms: f64::INFINITY,
+            vad_queue_lag_p95_ms: f64::INFINITY,
+            vad_samples: 0,
+            capture_vad: "silero-v5".into(),
+            models: ("voice".into(), "chat".into()),
+            created_at: None,
+        });
+        assert!(!report.passed);
+        assert!(report.failures.iter().any(|f| f.contains("VAD window")));
+        assert!(report.failures.iter().any(|f| f.contains("VAD queue lag")));
+        assert!(report.failures.iter().any(|f| f.contains("VAD samples")));
+        assert!(report.json["metrics"]["vad_window_p95_ms"].is_null());
+        assert!(report.json["metrics"]["vad_queue_lag_p95_ms"].is_null());
+    }
+
 }

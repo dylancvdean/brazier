@@ -180,6 +180,14 @@ async fn transcribe_wav_with(
     }
 }
 
+pub(crate) async fn transcribe_wav_batch(
+    api: &Daemon,
+    wav: &[u8],
+    engine: Option<&str>,
+) -> Result<String> {
+    request_transcription(api, wav, engine).await
+}
+
 async fn request_transcription(
     api: &Daemon,
     wav: &[u8],
@@ -205,14 +213,32 @@ async fn request_transcription(
     Ok(text(&transcript["text"]))
 }
 
-/// Stream a finalized dictation clip through the resident Nemotron worker and
-/// surface decoder deltas as transient status text until the final transcript
-/// arrives.
-async fn transcribe_streaming_wav(
+/// Events emitted by the daemon's streaming transcription SSE response.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) enum TranscriptionStreamEvent {
+    Delta(String),
+    Status(String),
+    Done {
+        text: String,
+        engine: Option<String>,
+        duration_ms: Option<u64>,
+    },
+}
+
+/// POST a completed WAV to `/v1/audio/transcriptions` with `stream: true` and
+/// forward `transcription.delta/status/done` events before returning the final
+/// text. Dropping the returned future cancels the HTTP stream and its worker
+/// request.
+pub(crate) async fn stream_wav_transcription<F>(
     api: &Daemon,
     wav: &[u8],
-    events: &UnboundedSender<Event>,
-) -> Result<String> {
+    engine: Option<&str>,
+    mut on_event: F,
+) -> Result<String>
+where
+    F: FnMut(TranscriptionStreamEvent),
+{
     let encoded = base64::engine::general_purpose::STANDARD.encode(wav);
     let response = checked(
         api.request(Method::POST, "/v1/audio/transcriptions")
@@ -222,7 +248,7 @@ async fn transcribe_streaming_wav(
                 "file_base64": encoded,
                 "mime_type": "audio/wav",
                 "stream": true,
-                "engine": "streaming-asr"
+                "engine": engine.unwrap_or("streaming-asr")
             })),
     )
     .await?;
@@ -248,25 +274,28 @@ async fn transcribe_streaming_wav(
             };
             match payload["type"].as_str() {
                 Some("transcription.delta") => {
-                    if let Some(delta) = payload["text"].as_str() {
+                    if let Some(delta) = payload["text"].as_str()
+                        && !delta.is_empty()
+                    {
                         partial.push_str(delta);
-                        let preview: String = partial.chars().rev().take(160).collect::<String>();
-                        let preview: String = preview.chars().rev().collect();
-                        let _ = events.unbounded_send(Event::Status(format!(
-                            "Transcribing… {}",
-                            preview.trim()
-                        )));
+                        on_event(TranscriptionStreamEvent::Delta(delta.to_owned()));
                     }
                 }
                 Some("transcription.status") => {
                     if let Some(message) = payload["message"].as_str()
                         && !message.is_empty()
                     {
-                        let _ = events.unbounded_send(Event::Status(message.to_owned()));
+                        on_event(TranscriptionStreamEvent::Status(message.to_owned()));
                     }
                 }
                 Some("transcription.done") => {
-                    done_text = Some(text(&payload["text"]));
+                    let done = text(&payload["text"]);
+                    on_event(TranscriptionStreamEvent::Done {
+                        text: done.clone(),
+                        engine: payload["engine"].as_str().map(str::to_owned),
+                        duration_ms: payload["duration_ms"].as_u64(),
+                    });
+                    done_text = Some(done);
                 }
                 Some("error") => {
                     let message = payload["error"]["message"]
@@ -279,6 +308,33 @@ async fn transcribe_streaming_wav(
         }
     }
     Ok(done_text.unwrap_or(partial))
+}
+
+/// Stream a finalized dictation clip through the resident Nemotron worker and
+/// surface decoder deltas as transient status text until the final transcript
+/// arrives.
+async fn transcribe_streaming_wav(
+    api: &Daemon,
+    wav: &[u8],
+    events: &UnboundedSender<Event>,
+) -> Result<String> {
+    let mut partial = String::new();
+    stream_wav_transcription(api, wav, Some("streaming-asr"), |event| match event {
+        TranscriptionStreamEvent::Delta(delta) => {
+            partial.push_str(&delta);
+            let preview: String = partial.chars().rev().take(160).collect::<String>();
+            let preview: String = preview.chars().rev().collect();
+            let _ = events.unbounded_send(Event::Status(format!(
+                "Transcribing… {}",
+                preview.trim()
+            )));
+        }
+        TranscriptionStreamEvent::Status(message) => {
+            let _ = events.unbounded_send(Event::Status(message));
+        }
+        TranscriptionStreamEvent::Done { .. } => {}
+    })
+    .await
 }
 
 // --- Routed voice turns (live Agent destination) ---------------------------

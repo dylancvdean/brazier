@@ -112,6 +112,7 @@ impl NoiseFloorTracker {
 
 /// Tunables for dictation and live energy VAD. Defaults mirror Electron's
 /// `UtteranceSegmenter`: 20 ms frames, 60 ms to open, 500 ms of silence to close.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct VadOptions {
     pub threshold: f32,
@@ -137,6 +138,7 @@ impl Default for VadOptions {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VadSignal {
     Idle,
@@ -147,6 +149,7 @@ pub enum VadSignal {
 }
 
 /// Stateful energy VAD for utterance segmentation.
+#[allow(dead_code)]
 pub struct VadState {
     options: VadOptions,
     noise_floor: NoiseFloorTracker,
@@ -159,6 +162,7 @@ pub struct VadState {
     first_loud_at: Option<std::time::Instant>,
 }
 
+#[allow(dead_code)]
 impl VadState {
     pub fn new(options: VadOptions) -> Self {
         Self {

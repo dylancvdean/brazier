@@ -5,11 +5,17 @@
 use crate::{
     daemon::{Daemon, checked},
     domains::voice::{
-        types::{LiveSessionConfig, VoiceEvent, VoiceJob, VoicePhase},
-        vad::{
-            AudioFrame, FRAME, RATE, VadOptions, VadSignal, VadState, append_pcm_16k, rms,
-            wav_from_pcm_16k,
+        asr::{
+            AsrAttempt, TaskScope, TranscriptGate, TranscriptSource, TranscriptVerdict,
+            live_asr_attempts,
         },
+        capture::{SpeechCapture, append_frames_pcm_16k},
+        config::{AsrAvailability, VoiceConfig, VoiceSessionTarget, load_persisted},
+        requests::{TranscriptionStreamEvent, stream_wav_transcription, transcribe_wav_batch},
+        routing::should_route_voice_to_background,
+        segmenter::{CapturedUtterance, SegmentEvent},
+        types::{LiveSessionConfig, VoiceEvent, VoiceJob, VoicePhase},
+        vad::{AudioFrame, FRAME, RATE, append_pcm_16k, rms, wav_from_pcm_16k},
     },
     session::{Event, Job, text},
 };
@@ -28,8 +34,8 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -55,84 +61,93 @@ enum TalkOutcome {
     Renew,
 }
 
-fn p95(values: &[f64]) -> f64 {
-    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let index = ((sorted.len() as f64 * 0.95).ceil() as usize)
-        .saturating_sub(1)
-        .min(sorted.len() - 1);
-    sorted[index]
+fn lock_gate(gate: &Arc<Mutex<TranscriptGate>>) -> MutexGuard<'_, TranscriptGate> {
+    gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Local speech activity, barge-in and qualification timing for a live session.
 struct CaptureVad {
-    vad: VadState,
+    capture: SpeechCapture,
     samples: u64,
-    durations: Vec<f64>,
     last_capture_emit: Instant,
-    last_speech_end: Option<Instant>,
+    last_utterance_closed: Option<Instant>,
     last_output_heard: Option<Instant>,
+    fallback_reported: bool,
 }
 
 struct CaptureFrame {
     barge_in: Option<f64>,
+    utterance: Option<CapturedUtterance>,
+    fallback_error: Option<String>,
 }
 
 impl CaptureVad {
     fn new() -> Self {
         Self {
-            vad: VadState::new(VadOptions::default()),
+            capture: SpeechCapture::new(),
             samples: 0,
-            durations: Vec::with_capacity(512),
             last_capture_emit: Instant::now(),
-            last_speech_end: None,
+            last_utterance_closed: None,
             last_output_heard: None,
+            fallback_reported: false,
         }
     }
 
-    fn frame(&mut self, input: f32, output: f32, now: Instant) -> CaptureFrame {
+    fn frame(
+        &mut self,
+        samples: &AudioFrame,
+        input: f32,
+        output: f32,
+        now: Instant,
+    ) -> CaptureFrame {
         if output > 0.01 {
             self.last_output_heard = Some(now);
         }
-        let started = Instant::now();
-        let signal = self.vad.push_at(input, now);
+        let guarded = self
+            .last_output_heard
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(250));
+        self.capture.set_guarded(guarded);
+        let (events, mut fallback_error) = self.capture.push_frame(samples, RATE, now);
         self.samples += 1;
-        self.durations
-            .push(started.elapsed().as_secs_f64() * 1000.0);
-        if self.durations.len() > 512 {
-            let drop = self.durations.len() - 512;
-            self.durations.drain(..drop);
+        if !self.capture.is_silero() && !self.fallback_reported {
+            self.fallback_reported = true;
+            fallback_error = Some(
+                fallback_error
+                    .or_else(|| self.capture.fallback_reason().map(str::to_owned))
+                    .unwrap_or_else(|| "Silero VAD unavailable".into()),
+            );
         }
         let mut barge_in = None;
-        match signal {
-            VadSignal::Started => {
-                if input >= 0.012
-                    && self
-                        .last_output_heard
-                        .is_some_and(|at| now.duration_since(at) < Duration::from_millis(250))
-                {
-                    let latency = self
-                        .vad
-                        .first_loud_at()
-                        .map(|at| now.duration_since(at).as_secs_f64() * 1000.0)
-                        .unwrap_or(60.0);
-                    barge_in = Some(latency);
+        let mut utterance = None;
+        for event in events {
+            match event {
+                SegmentEvent::SpeechStarted { started_at, .. } => {
+                    let output_recent = self.last_output_heard.is_some_and(|at| {
+                        now.saturating_duration_since(at) < Duration::from_millis(250)
+                    });
+                    if input >= 0.012 && output_recent {
+                        barge_in =
+                            Some(now.saturating_duration_since(started_at).as_secs_f64() * 1000.0);
+                    }
                 }
+                SegmentEvent::SustainedSpeech { .. } => {}
+                SegmentEvent::Utterance(value) => {
+                    self.last_utterance_closed = Some(value.closed_at);
+                    utterance = Some(value);
+                }
+                SegmentEvent::Discarded { .. } => {}
             }
-            VadSignal::Ended { valid } if valid => {
-                self.last_speech_end = Some(now);
-            }
-            _ => {}
         }
-        CaptureFrame { barge_in }
+        CaptureFrame {
+            barge_in,
+            utterance,
+            fallback_error,
+        }
     }
 
     fn take_transcript_wait(&mut self, now: Instant) -> Option<f64> {
-        let ended = self.last_speech_end.take()?;
-        Some(now.duration_since(ended).as_secs_f64() * 1000.0)
+        let ended = self.last_utterance_closed.take()?;
+        Some(now.saturating_duration_since(ended).as_secs_f64() * 1000.0)
     }
 
     fn emit_capture(&mut self, events: &UnboundedSender<Event>, now: Instant) {
@@ -140,33 +155,286 @@ impl CaptureVad {
             return;
         }
         self.last_capture_emit = now;
+        let diagnostics = self.capture.diagnostics();
         let _ = events.unbounded_send(Event::Voice(VoiceEvent::Capture {
             vad_samples: self.samples,
-            vad_window_p95_ms: p95(&self.durations),
-            vad_queue_lag_p95_ms: 0.0,
-            capture_vad: "energy-fallback",
+            vad_window_p95_ms: diagnostics.p95_inference_ms,
+            vad_queue_lag_p95_ms: diagnostics.p95_queue_lag_ms,
+            capture_vad: self.capture.capture_vad(),
+            processed_windows: diagnostics.processed_windows,
+            last_inference_ms: diagnostics.last_inference_ms,
+            average_inference_ms: diagnostics.average_inference_ms,
+            current_queue_lag_ms: diagnostics.current_queue_lag_ms,
         }));
     }
 
-    fn finish_frame(
+    fn process_frame(
         &mut self,
-        frame: CaptureFrame,
-        events: &UnboundedSender<Event>,
+        frame: &AudioFrame,
+        input: f32,
+        output: f32,
         now: Instant,
-    ) -> bool {
-        let barge_in = frame.barge_in.is_some();
-        if let Some(latency) = frame.barge_in {
+        events: &UnboundedSender<Event>,
+        playback: &PlaybackState,
+    ) -> Option<CapturedUtterance> {
+        let captured = self.frame(frame, input, output, now);
+        if let Some(error) = captured.fallback_error {
+            let _ = events.unbounded_send(Event::Voice(VoiceEvent::Notice(format!(
+                "Speech detector unavailable; using the less selective energy fallback: {error}"
+            ))));
+        }
+        if let Some(latency) = captured.barge_in {
+            playback.interrupt_now();
             let _ = events.unbounded_send(Event::Voice(VoiceEvent::BargeIn));
             let _ = events.unbounded_send(Event::Voice(VoiceEvent::InterruptLatency(latency)));
         }
         self.emit_capture(events, now);
-        barge_in
+        captured.utterance
+    }
+
+    fn flush(&mut self, now: Instant) {
+        let _ = self.capture.flush(now);
+    }
+}
+
+fn wav_from_utterance(utterance: &CapturedUtterance, pad_for_asr: bool) -> Vec<u8> {
+    let mut pcm = Vec::new();
+    append_frames_pcm_16k(&mut pcm, &utterance.frames, utterance.sample_rate);
+    if !pad_for_asr {
+        return wav_from_pcm_16k(&pcm);
+    }
+    let audio_ms = (pcm.len() as f64 / 2.0 / 16_000.0) * 1_000.0;
+    let leading_ms: f64 = if audio_ms <= 2_000.0 { 250.0 } else { 0.0 };
+    let trailing_ms: f64 = 1_000.0;
+    let leading_bytes = ((16_000.0_f64 * leading_ms / 1_000.0).round() as usize) * 2;
+    let trailing_bytes = ((16_000.0_f64 * trailing_ms / 1_000.0).round() as usize) * 2;
+    let mut padded = Vec::with_capacity(leading_bytes + pcm.len() + trailing_bytes);
+    padded.resize(leading_bytes, 0);
+    padded.extend_from_slice(&pcm);
+    padded.resize(padded.len() + trailing_bytes, 0);
+    wav_from_pcm_16k(&padded)
+}
+
+fn partial_should_route(config: &VoiceConfig, text: &str) -> bool {
+    match config.voice_session_target {
+        VoiceSessionTarget::Neither => false,
+        VoiceSessionTarget::Agent => true,
+        VoiceSessionTarget::Chat => {
+            should_route_voice_to_background(text, config.voice_background_routing, false)
+        }
+    }
+}
+
+/// Per-utterance live transcription runner for both realtime voice engines.
+struct LiveAsr {
+    api: Daemon,
+    events: UnboundedSender<Event>,
+    playback: PlaybackState,
+    gate: Arc<Mutex<TranscriptGate>>,
+    config: VoiceConfig,
+    availability: AsrAvailability,
+    tasks: TaskScope,
+    in_flight: Arc<AtomicUsize>,
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct SpeculativeMuteGuard(PlaybackState);
+
+impl Drop for SpeculativeMuteGuard {
+    fn drop(&mut self) {
+        self.0.speculate_mute(false);
+    }
+}
+
+impl LiveAsr {
+    fn new(
+        api: &Daemon,
+        events: &UnboundedSender<Event>,
+        playback: PlaybackState,
+        gate: Arc<Mutex<TranscriptGate>>,
+        config: VoiceConfig,
+        availability: AsrAvailability,
+    ) -> Self {
+        Self {
+            api: api.background_client(),
+            events: events.clone(),
+            playback,
+            gate,
+            config,
+            availability,
+            tasks: TaskScope::new(),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.availability.any()
+    }
+
+    fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    fn reap_finished(&mut self) {
+        self.tasks.reap_finished();
+    }
+
+    fn submit_utterance(&mut self, utterance: CapturedUtterance) {
+        if !self.enabled() {
+            return;
+        }
+        let wav = wav_from_utterance(&utterance, true);
+        if wav.len() <= 44 {
+            return;
+        }
+        let api = self.api.background_client();
+        let events = self.events.clone();
+        let playback = self.playback.clone();
+        let gate = self.gate.clone();
+        let config = self.config.clone();
+        let availability = self.availability;
+        let closed_at = utterance.closed_at;
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let guard = InFlightGuard(self.in_flight.clone());
+        self.tasks.spawn(async move {
+            let _guard = guard;
+            run_live_utterance_asr(
+                api,
+                wav,
+                closed_at,
+                config,
+                availability,
+                events,
+                playback,
+                gate,
+            )
+            .await;
+        });
+    }
+
+    async fn cancel_all(&mut self) {
+        self.tasks.cancel_all().await;
+        self.playback.speculate_mute(false);
+    }
+
+    async fn shutdown(&mut self) {
+        self.tasks.shutdown().await;
+        self.playback.speculate_mute(false);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_live_utterance_asr(
+    api: Daemon,
+    wav: Vec<u8>,
+    closed_at: Instant,
+    config: VoiceConfig,
+    availability: AsrAvailability,
+    events: UnboundedSender<Event>,
+    playback: PlaybackState,
+    gate: Arc<Mutex<TranscriptGate>>,
+) {
+    let _speculative_guard = SpeculativeMuteGuard(playback.clone());
+    let mut final_text: Option<String> = None;
+    let mut last_error: Option<String> = None;
+    let mut last_partial = String::new();
+    let attempts = live_asr_attempts(config.asr_preference, availability);
+    for attempt in attempts {
+        match attempt {
+            AsrAttempt::Streaming => {
+                let mut partial = String::new();
+                let result =
+                    stream_wav_transcription(
+                        &api,
+                        &wav,
+                        Some("streaming-asr"),
+                        |event| match event {
+                            TranscriptionStreamEvent::Delta(delta) => {
+                                partial.push_str(&delta);
+                                let trimmed = partial.trim();
+                                if trimmed.is_empty() {
+                                    return;
+                                }
+                                let echo = lock_gate(&gate).is_echo(trimmed);
+                                if echo {
+                                    return;
+                                }
+                                if partial_should_route(&config, trimmed) {
+                                    playback.speculate_mute(true);
+                                }
+                                if partial != last_partial {
+                                    last_partial = partial.clone();
+                                    let _ = events.unbounded_send(Event::Voice(
+                                        VoiceEvent::UserTranscriptPartial(trimmed.to_owned()),
+                                    ));
+                                }
+                            }
+                            TranscriptionStreamEvent::Status(message) => {
+                                let _ = events.unbounded_send(Event::Status(message));
+                            }
+                            TranscriptionStreamEvent::Done { .. } => {}
+                        },
+                    )
+                    .await;
+                match result {
+                    Ok(text) if !text.trim().is_empty() => {
+                        final_text = Some(text);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error) => last_error = Some(error.to_string()),
+                }
+            }
+            AsrAttempt::Whisper => {
+                match transcribe_wav_batch(&api, &wav, Some("whisper.cpp")).await {
+                    Ok(text) if !text.trim().is_empty() => {
+                        final_text = Some(text);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error) => last_error = Some(error.to_string()),
+                }
+            }
+        }
+    }
+    let now = Instant::now();
+    let mut emitted = false;
+    let had_final = final_text.is_some();
+    if let Some(text) = final_text {
+        let verdict = lock_gate(&gate).accept_user_transcript(&text, TranscriptSource::Local, now);
+        if verdict == TranscriptVerdict::Accept {
+            let wait = now.saturating_duration_since(closed_at).as_secs_f64() * 1_000.0;
+            let _ = events.unbounded_send(Event::Voice(VoiceEvent::TranscriptWait(wait)));
+            let _ = events.unbounded_send(Event::Voice(VoiceEvent::UserTranscript(
+                text.trim().to_owned(),
+            )));
+            emitted = true;
+        }
+    }
+    let _ = events.unbounded_send(Event::Voice(VoiceEvent::UserTranscriptPartial(
+        String::new(),
+    )));
+    if !emitted
+        && !had_final
+        && let Some(error) = last_error
+    {
+        let _ = events.unbounded_send(Event::Voice(VoiceEvent::Notice(format!(
+            "Could not transcribe what you said: {error}"
+        ))));
     }
 }
 
 #[derive(Clone)]
 struct PlaybackState {
     muted: Arc<AtomicBool>,
+    speculative_mute: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
     level_bits: Arc<AtomicU32>,
 }
@@ -175,6 +443,7 @@ impl PlaybackState {
     fn new() -> Self {
         Self {
             muted: Arc::new(AtomicBool::new(false)),
+            speculative_mute: Arc::new(AtomicBool::new(false)),
             interrupt: Arc::new(AtomicBool::new(false)),
             level_bits: Arc::new(AtomicU32::new(0)),
         }
@@ -186,6 +455,20 @@ impl PlaybackState {
 
     fn set_level(&self, value: f32) {
         self.level_bits.store(value.to_bits(), Ordering::Relaxed);
+    }
+
+    fn silenced(&self) -> bool {
+        self.muted.load(Ordering::Relaxed) || self.speculative_mute.load(Ordering::Relaxed)
+    }
+
+    fn speculate_mute(&self, mute: bool) {
+        if mute {
+            if !self.speculative_mute.swap(true, Ordering::Relaxed) {
+                self.interrupt_now();
+            }
+        } else {
+            self.speculative_mute.store(false, Ordering::Relaxed);
+        }
     }
 
     fn interrupt_now(&self) {
@@ -254,7 +537,7 @@ fn playback<T: SizedSample + FromSample<f32>>(
                 while rx.try_recv().is_ok() {}
                 state.set_level(0.0);
             }
-            let silenced = state.muted.load(Ordering::Relaxed);
+            let silenced = state.silenced();
             let mut sum_sq = 0.0f32;
             let mut count = 0usize;
             for frame in out.chunks_exact_mut(channels) {
@@ -590,6 +873,7 @@ struct CompletedToolCall {
     ok: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn talk_vllm_omni(
     api: &Daemon,
     session_id: &str,
@@ -599,6 +883,8 @@ async fn talk_vllm_omni(
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
     deadline: Option<Instant>,
+    voice_config: &VoiceConfig,
+    availability: AsrAvailability,
 ) -> Result<TalkOutcome> {
     let connecting = tokio::time::timeout(
         Duration::from_secs(60),
@@ -629,6 +915,15 @@ async fn talk_vllm_omni(
     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Live)));
 
     let (tool_tx, mut tool_rx) = mpsc::unbounded_channel::<CompletedToolCall>();
+    let gate = Arc::new(Mutex::new(TranscriptGate::new()));
+    let mut live_asr = LiveAsr::new(
+        api,
+        events,
+        audio.playback_state.clone(),
+        gate.clone(),
+        voice_config.clone(),
+        availability,
+    );
     let mut pcm_16k_buf = Vec::with_capacity(VLLM_OMNI_PCM_CHUNK_BYTES * 2);
     let mut last_level_emit = Instant::now();
     let mut capture = CaptureVad::new();
@@ -636,13 +931,20 @@ async fn talk_vllm_omni(
     let mut renew_requested = false;
     let renewal_deadline = deadline;
 
-    loop {
+    let outcome: Result<TalkOutcome> = loop {
         tokio::select! {
             job = jobs.recv() => match job {
-                Some(Job::Mute(muted)) => audio.mute.store(muted, Ordering::Relaxed),
+                Some(Job::Mute(muted)) => {
+                    audio.mute.store(muted, Ordering::Relaxed);
+                    if muted {
+                        capture.flush(Instant::now());
+                        live_asr.cancel_all().await;
+                    }
+                }
                 Some(Job::Voice(VoiceJob::StopSpeaking(stop))) => {
                     audio.playback_state.muted.store(stop, Ordering::Relaxed);
                     if stop {
+                        audio.playback_state.speculate_mute(false);
                         audio.playback_state.interrupt_now();
                     }
                 }
@@ -663,10 +965,17 @@ async fn talk_vllm_omni(
                 let frame = frame.context("Microphone disconnected")?;
                 let now = Instant::now();
                 let input_level = rms(&frame);
-                let captured = capture.frame(input_level, audio.playback_state.level(), now);
-                if capture.finish_frame(captured, events, now) {
-                    audio.playback_state.interrupt_now();
+                if let Some(utterance) = capture.process_frame(
+                    &frame,
+                    input_level,
+                    audio.playback_state.level(),
+                    now,
+                    events,
+                    &audio.playback_state,
+                ) {
+                    live_asr.submit_utterance(utterance);
                 }
+                live_asr.reap_finished();
                 append_pcm_16k(&mut pcm_16k_buf, &frame);
                 while pcm_16k_buf.len() >= VLLM_OMNI_PCM_CHUNK_BYTES {
                     let chunk: Vec<u8> = pcm_16k_buf.drain(..VLLM_OMNI_PCM_CHUNK_BYTES).collect();
@@ -717,7 +1026,7 @@ async fn talk_vllm_omni(
                     };
                     match payload["type"].as_str() {
                         Some("response.audio.delta" | "response.output_audio.delta") => {
-                            if !audio.playback_state.muted.load(Ordering::Relaxed)
+                            if !audio.playback_state.silenced()
                                 && let Some(delta) = payload["delta"].as_str()
                                 && let Ok(samples) = decode_pcm16_to_rate(delta, output_rate, RATE)
                                 && !samples.is_empty()
@@ -734,20 +1043,36 @@ async fn talk_vllm_omni(
                             if let Some(delta) = payload["delta"].as_str()
                                 && !delta.is_empty()
                             {
+                                lock_gate(&gate).push_model_text(delta);
                                 let _ = events.unbounded_send(Event::VoiceText(delta.to_owned()));
                             }
                         }
                         Some("conversation.item.input_audio_transcription.completed") => {
                             if let Some(transcript) = payload["transcript"].as_str() {
                                 let now = Instant::now();
-                                if let Some(wait) = capture.take_transcript_wait(now) {
-                                    let _ = events.unbounded_send(Event::Voice(
-                                        VoiceEvent::TranscriptWait(wait),
-                                    ));
+                                let prefer_local = live_asr.enabled()
+                                    && (live_asr.in_flight() > 0
+                                        || lock_gate(&gate).has_recent_user_transcript(
+                                            now,
+                                            Duration::from_secs(10),
+                                        ));
+                                if !prefer_local {
+                                    let verdict = lock_gate(&gate).accept_user_transcript(
+                                        transcript,
+                                        TranscriptSource::Backend,
+                                        now,
+                                    );
+                                    if verdict == TranscriptVerdict::Accept {
+                                        if let Some(wait) = capture.take_transcript_wait(now) {
+                                            let _ = events.unbounded_send(Event::Voice(
+                                                VoiceEvent::TranscriptWait(wait),
+                                            ));
+                                        }
+                                        let _ = events.unbounded_send(Event::Voice(
+                                            VoiceEvent::UserTranscript(transcript.to_owned()),
+                                        ));
+                                    }
                                 }
-                                let _ = events.unbounded_send(Event::Voice(
-                                    VoiceEvent::UserTranscript(transcript.to_owned()),
-                                ));
                             }
                         }
                         Some("response.function_call_arguments.done") => {
@@ -825,9 +1150,12 @@ async fn talk_vllm_omni(
                 _ => {}
             }
         }
-    }
+    };
+    live_asr.shutdown().await;
+    outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn talk_moshi(
     api: &Daemon,
     session: &Value,
@@ -836,6 +1164,8 @@ async fn talk_moshi(
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
     deadline: Option<Instant>,
+    voice_config: &VoiceConfig,
+    availability: AsrAvailability,
 ) -> Result<TalkOutcome> {
     let connecting = tokio::time::timeout(
         Duration::from_secs(60),
@@ -868,15 +1198,31 @@ async fn talk_moshi(
 
     let mut last_level_emit = Instant::now();
     let mut capture = CaptureVad::new();
+    let gate = Arc::new(Mutex::new(TranscriptGate::new()));
+    let mut live_asr = LiveAsr::new(
+        api,
+        events,
+        audio.playback_state.clone(),
+        gate.clone(),
+        voice_config.clone(),
+        availability,
+    );
     let deadline = deadline;
 
-    loop {
+    let outcome: Result<TalkOutcome> = loop {
         tokio::select! {
             job = jobs.recv() => match job {
-                Some(Job::Mute(muted)) => audio.mute.store(muted, Ordering::Relaxed),
+                Some(Job::Mute(muted)) => {
+                    audio.mute.store(muted, Ordering::Relaxed);
+                    if muted {
+                        capture.flush(Instant::now());
+                        live_asr.cancel_all().await;
+                    }
+                }
                 Some(Job::Voice(VoiceJob::StopSpeaking(stop))) => {
                     audio.playback_state.muted.store(stop, Ordering::Relaxed);
                     if stop {
+                        audio.playback_state.speculate_mute(false);
                         audio.playback_state.interrupt_now();
                     }
                 }
@@ -894,10 +1240,17 @@ async fn talk_moshi(
                 let frame = frame.context("Microphone disconnected")?;
                 let now = Instant::now();
                 let input_level = rms(&frame);
-                let captured = capture.frame(input_level, audio.playback_state.level(), now);
-                if capture.finish_frame(captured, events, now) {
-                    audio.playback_state.interrupt_now();
+                if let Some(utterance) = capture.process_frame(
+                    &frame,
+                    input_level,
+                    audio.playback_state.level(),
+                    now,
+                    events,
+                    &audio.playback_state,
+                ) {
+                    live_asr.submit_utterance(utterance);
                 }
+                live_asr.reap_finished();
                 ws.send(outgoing.encode(&frame)?).await?;
                 if last_level_emit.elapsed() >= Duration::from_millis(60) {
                     last_level_emit = now;
@@ -911,11 +1264,12 @@ async fn talk_moshi(
             msg = ws.next() => match msg.context("Voice disconnected")?? {
                 Message::Binary(b) => match b.first() {
                     Some(1) => {
-                        let play = !audio.playback_state.muted.load(Ordering::Relaxed);
+                        let play = !audio.playback_state.silenced();
                         incoming.push(&b[1..], play.then_some(&audio.speaker))?;
                     }
                     Some(2) => {
                         let chunk = String::from_utf8_lossy(&b[1..]).into_owned();
+                        lock_gate(&gate).push_model_text(&chunk);
                         events.unbounded_send(Event::VoiceText(chunk))?;
                     }
                     _ => {}
@@ -924,7 +1278,9 @@ async fn talk_moshi(
                 _ => {}
             }
         }
-    }
+    };
+    live_asr.shutdown().await;
+    outcome
 }
 
 pub async fn run(
@@ -933,6 +1289,17 @@ pub async fn run(
     events: &UnboundedSender<Event>,
     jobs: &mut UnboundedReceiver<Job>,
 ) -> Result<()> {
+    let voice_config = load_persisted(&api.preference_scope());
+    let capabilities = match checked(
+        api.request(Method::GET, "/api/v1/capabilities")
+            .timeout(Duration::from_secs(10)),
+    )
+    .await
+    {
+        Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    };
+    let availability = AsrAvailability::from_capabilities(&capabilities);
     let _ = events.unbounded_send(Event::Voice(VoiceEvent::Phase(VoicePhase::Starting)));
     let mut body = json!({
         "supported_protocols": ["openai-realtime-duplex", "moshi-binary"],
@@ -1012,6 +1379,8 @@ pub async fn run(
                 events,
                 jobs,
                 deadline,
+                &voice_config,
+                availability,
             )
             .await
         } else {
@@ -1023,6 +1392,8 @@ pub async fn run(
                 events,
                 jobs,
                 deadline,
+                &voice_config,
+                availability,
             )
             .await
         };
@@ -1091,16 +1462,16 @@ pub async fn dictate(
         _ = jobs.recv() => return Ok(None),
     }
     events.unbounded_send(Event::Status("Listening for speech…".into()))?;
+    let mut capture = SpeechCapture::new();
     let mut pcm = Vec::new();
-    let mut vad = VadState::new(VadOptions::default());
-    let mut pre_roll: Vec<AudioFrame> = Vec::with_capacity(10);
     let mut speaking = false;
     let limit = tokio::time::sleep(Duration::from_secs(60));
     tokio::pin!(limit);
     let began = Instant::now();
     let mut next_second = 0u64;
     let mut approved = false;
-    while pcm.len() < 60 * 32000 {
+    let mut fallback_notice_sent = false;
+    'capture: loop {
         let elapsed = began.elapsed().as_secs();
         if elapsed >= next_second {
             let label = if speaking { "Listening" } else { "Recording" };
@@ -1108,46 +1479,56 @@ pub async fn dictate(
             next_second = elapsed + 1;
         }
         tokio::select! {
-            _ = &mut limit => break,
+            _ = &mut limit => {
+                for event in capture.flush(Instant::now()) {
+                    if let SegmentEvent::Utterance(value) = event {
+                        append_frames_pcm_16k(&mut pcm, &value.frames, value.sample_rate);
+                    }
+                }
+                break 'capture;
+            }
             job = jobs.recv() => match job {
-                Some(Job::UseRecording) => {approved = true; break},
+                Some(Job::UseRecording) => {
+                    approved = true;
+                    for event in capture.flush(Instant::now()) {
+                        if let SegmentEvent::Utterance(value) = event {
+                            append_frames_pcm_16k(&mut pcm, &value.frames, value.sample_rate);
+                        }
+                    }
+                    break 'capture;
+                }
                 _ => return Ok(None),
             },
             frame = frames.recv() => {
                 let frame = frame.context("Microphone disconnected")?;
-                if !speaking {
-                    pre_roll.push(frame);
-                    if pre_roll.len() > 10 {
-                        pre_roll.remove(0);
+                let (segment_events, fallback_error) =
+                    capture.push_frame(&frame, RATE, Instant::now());
+                if let Some(error) = fallback_error
+                    && !fallback_notice_sent
+                {
+                    fallback_notice_sent = true;
+                    let _ = events.unbounded_send(Event::Status(format!(
+                        "Speech detector unavailable; using energy fallback: {error}"
+                    )));
+                }
+                for event in segment_events {
+                    match event {
+                        SegmentEvent::SpeechStarted { .. }
+                        | SegmentEvent::SustainedSpeech { .. } => speaking = true,
+                        SegmentEvent::Utterance(value) => {
+                            append_frames_pcm_16k(&mut pcm, &value.frames, value.sample_rate);
+                            speaking = false;
+                            if !pcm.is_empty() {
+                                approved = true;
+                                break 'capture;
+                            }
+                        }
+                        SegmentEvent::Discarded { .. } => speaking = false,
                     }
                 }
-                let level = rms(&frame);
-                match vad.push(level) {
-                    VadSignal::Started => {
-                        speaking = true;
-                        for buffered in pre_roll.drain(..) {
-                            append_pcm_16k(&mut pcm, &buffered);
-                        }
-                    }
-                    VadSignal::Speaking => {
-                        if speaking {
-                            append_pcm_16k(&mut pcm, &frame);
-                        }
-                    }
-                    VadSignal::Ended { valid } => {
-                        if speaking {
-                            append_pcm_16k(&mut pcm, &frame);
-                        }
-                        speaking = false;
-                        pre_roll.clear();
-                        if valid {
-                            approved = true;
-                            break;
-                        }
-                        pcm.clear();
-                        vad.finish();
-                    }
-                    VadSignal::Idle => {}
+                if pcm.len() >= 60 * 32_000 {
+                    approved = true;
+                    break 'capture;
                 }
             }
         }

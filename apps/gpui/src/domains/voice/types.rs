@@ -48,6 +48,8 @@ pub enum VoiceEvent {
         playback_muted: bool,
     },
     UserTranscript(String),
+    /// Live partial transcript progress; display-only and never routed as a turn.
+    UserTranscriptPartial(String),
     ToolCall {
         call_id: String,
         name: String,
@@ -70,6 +72,10 @@ pub enum VoiceEvent {
         vad_window_p95_ms: f64,
         vad_queue_lag_p95_ms: f64,
         capture_vad: &'static str,
+        processed_windows: u64,
+        last_inference_ms: f64,
+        average_inference_ms: f64,
+        current_queue_lag_ms: f64,
     },
     /// Measured delay from local end-of-speech to a finalized transcript.
     TranscriptWait(f64),
