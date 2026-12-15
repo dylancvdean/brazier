@@ -143,6 +143,13 @@ function Shell({ preferences, onPreferences }: {
     return () => { active = false; listener.remove(); };
   }, [hostReady, hostBackend, revision]);
 
+  const zotsEnabled = !onDevice && !!credential && automations?.settings.persistent_agent_enabled === true;
+  useEffect(() => {
+    if (view === 'zots' && (onDevice || (automationsChecked && !zotsEnabled))) {
+      setView('chat');
+    }
+  }, [view, onDevice, automationsChecked, zotsEnabled]);
+
   // Auto-dismiss in-app foreground completion banner after 6 seconds or when navigating to its destination.
   useEffect(() => {
     if (!banner) return undefined;
@@ -385,12 +392,6 @@ function Shell({ preferences, onPreferences }: {
   const memory = <Memories client={onDevice || access || !host ? null : hostBackend} onDevice={onDevice} hostName={name} onClose={() => setView('settings')} />;
 
 
-  const zotsEnabled = !onDevice && !!credential && automations?.settings.persistent_agent_enabled === true;
-  useEffect(() => {
-    if (view === 'zots' && (onDevice || (automationsChecked && !zotsEnabled))) {
-      setView('chat');
-    }
-  }, [view, onDevice, automationsChecked, zotsEnabled]);
   const zotUnreadTotal = Object.values(automations?.unread_counts ?? {}).reduce((sum, n) => sum + (n > 0 ? n : 0), 0);
   const completionBanner = banner ? <View style={{
     flexDirection: 'row', alignItems: 'center', gap: 10, marginHorizontal: 10, marginTop: 6, marginBottom: 2,
