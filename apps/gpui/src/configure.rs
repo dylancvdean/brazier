@@ -118,7 +118,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) {
-        if value.is_empty() {
+        // An empty draft model is stored as "" (explicit Auto) so an installed drafter
+        // does not later become the default; other fields clear to their default.
+        if value.is_empty() && key == "speculative_draft_model" {
             self.explicit_empty.insert(key);
         } else {
             self.explicit_empty.remove(key);
