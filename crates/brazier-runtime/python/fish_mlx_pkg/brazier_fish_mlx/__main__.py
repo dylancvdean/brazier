@@ -449,57 +449,76 @@ async def _serve(
             nonlocal cancel_generation
             cancel_generation = False
             try:
-                audio_turn = (
-                    await loop.run_in_executor(
+                if audio_pcm16:
+                    audio_turn = await loop.run_in_executor(
                         executor, engine.encode_audio, audio_pcm16
                     )
-                    if audio_pcm16
-                    else None
-                )
+                    if audio_turn is not None:
+                        # Record the user's spoken turn before generation starts so
+                        # an interrupting response.create (e.g. a returning tool
+                        # result) never discards the question.
+                        history.append(
+                            {"role": "user", "content": "", "_audio": audio_turn}
+                        )
+                        audio_indices = [
+                            idx
+                            for idx, item in enumerate(history)
+                            if "_audio" in item
+                        ]
+                        for stale_idx in audio_indices[:-6]:
+                            history[stale_idx] = {
+                                "role": "user",
+                                "content": "[earlier spoken audio turn]",
+                            }
+                        if len(history) > 24:
+                            del history[: len(history) - 24]
                 if cancel_generation:
                     return
                 messages = [{"role": "system", "content": instructions}, *history]
                 raw = await loop.run_in_executor(
-                    executor, engine.generate, messages, tools, audio_turn
+                    executor, engine.generate, messages, tools, None
                 )
                 if cancel_generation:
                     return
                 spoken, tool_calls = parse_thinker_output(raw)
-                if audio_turn is not None:
-                    history.append({"role": "user", "content": "", "_audio": audio_turn})
-                    # Keep audio embeddings on the 6 most recent spoken user turns
-                    # so follow-ups and post-tool continuations preserve what the
-                    # user actually said while bounding memory.
-                    audio_indices = [
-                        idx for idx, item in enumerate(history) if "_audio" in item
-                    ]
-                    for stale_idx in audio_indices[:-6]:
-                        history[stale_idx] = {
-                            "role": "user",
-                            "content": "[earlier spoken audio turn]",
+
+                if spoken:
+                    await send_event(
+                        {"type": "response.audio_transcript.delta", "delta": spoken}
+                    )
+
+                dispatched_tool_calls: list[dict[str, Any]] = []
+                for tc in tool_calls:
+                    if cancel_generation or ws.closed:
+                        break
+                    await send_event(
+                        {
+                            "type": "response.function_call_arguments.done",
+                            "call_id": tc["call_id"],
+                            "name": tc["name"],
+                            "arguments": tc["arguments"],
                         }
-                assistant_msg: dict[str, Any] = {
-                    "role": "assistant",
-                    "content": spoken,
-                }
-                if tool_calls:
-                    assistant_msg["tool_calls"] = [
+                    )
+                    dispatched_tool_calls.append(
                         {
                             "function": {
                                 "name": tc["name"],
                                 "arguments": json.loads(tc["arguments"]),
                             }
                         }
-                        for tc in tool_calls
-                    ]
+                    )
+
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": spoken,
+                }
+                if dispatched_tool_calls:
+                    assistant_msg["tool_calls"] = dispatched_tool_calls
                 history.append(assistant_msg)
                 if len(history) > 24:
                     del history[: len(history) - 24]
 
-                if spoken:
-                    await send_event(
-                        {"type": "response.audio_transcript.delta", "delta": spoken}
-                    )
+                if spoken and not cancel_generation:
                     pcm_out = await loop.run_in_executor(
                         executor, engine.synthesize, spoken
                     )
@@ -528,18 +547,6 @@ async def _serve(
                             ):
                                 chunk_secs = (len(chunk) // 2) / OUTPUT_SAMPLE_RATE
                                 await asyncio.sleep(chunk_secs * 0.9)
-
-                for tc in tool_calls:
-                    if cancel_generation:
-                        return
-                    await send_event(
-                        {
-                            "type": "response.function_call_arguments.done",
-                            "call_id": tc["call_id"],
-                            "name": tc["name"],
-                            "arguments": tc["arguments"],
-                        }
-                    )
 
                 if not cancel_generation:
                     await send_event({"type": "response.done"})
