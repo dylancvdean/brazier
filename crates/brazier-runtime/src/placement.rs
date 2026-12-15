@@ -194,12 +194,42 @@ pub fn plan_placement(
         })
         .flatten();
 
-    let gpu_pinned = settings.gpu_layers != -1
-        || profile
-            .is_some_and(|profile| profile.gpu_layers.is_some() || profile.n_cpu_moe.is_some());
+    let selected_layers = profile
+        .and_then(|profile| profile.gpu_layers)
+        .unwrap_or(settings.gpu_layers);
+    let mut metal_layers = selected_layers;
+    let mut metal_cpu_moe = profile.and_then(|profile| profile.n_cpu_moe);
+    if unified_gpu_budget.is_some() {
+        let mut args = profile.into_iter().flat_map(|profile| &profile.extra_args);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--cpu-moe" | "-cmoe" => {
+                    let count = summary.block_count.unwrap_or(summary.layers.len() as u32);
+                    metal_cpu_moe = Some(count.max(metal_cpu_moe.unwrap_or_default()));
+                }
+                "--n-cpu-moe" | "-ncmoe" => {
+                    if let Some(count) = args.next().and_then(|count| count.parse::<u32>().ok()) {
+                        metal_cpu_moe = Some(count.max(metal_cpu_moe.unwrap_or_default()));
+                    }
+                }
+                "--n-gpu-layers" | "--gpu-layers" | "-ngl" => {
+                    if let Some(layers) = args.next().and_then(|layers| match layers.as_str() {
+                        "auto" => Some(-1),
+                        "all" => Some(-2),
+                        count => count.parse().ok(),
+                    }) {
+                        metal_layers = layers;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let metal_layers_pinned = metal_layers != -1;
+    let metal_placement_pinned = metal_layers_pinned || metal_cpu_moe.is_some();
     let pinned_metal_overflow = |gpu| -> anyhow::Result<()> {
         if unified_gpu_budget.is_some()
-            && gpu_pinned
+            && metal_layers_pinned
             && let Some(memory) = hardware.memory_bytes
             && gpu > memory
         {
@@ -215,7 +245,7 @@ pub fn plan_placement(
     if !summary.readable
         && let Some(total) = summary.file_bytes
         && (target == RuntimeTarget::Cpu && ram_budget.is_some_and(|budget| total > budget)
-            || !gpu_pinned && unified_gpu_budget.is_some_and(|budget| total > budget))
+            || !metal_placement_pinned && unified_gpu_budget.is_some_and(|budget| total > budget))
     {
         let estimated = PlacementSummary {
             model_name: summary.model_name.clone(),
@@ -242,11 +272,11 @@ pub fn plan_placement(
                 hardware,
             )
         };
-        if gpu_layers == -1
-            && profile
-                .and_then(|profile| profile.n_cpu_moe)
-                .unwrap_or_default()
-                == 0
+        if (metal_layers == -2
+            || summary
+                .block_count
+                .is_some_and(|count| metal_layers > count as i32))
+            && metal_cpu_moe.unwrap_or_default() == 0
             && let Some(total) = summary.file_bytes
         {
             pinned_metal_overflow(total)?;
@@ -271,9 +301,6 @@ pub fn plan_placement(
     let gpu_capacity = gpu_budget.unwrap_or_default();
     let ram_capacity = ram_budget.unwrap_or_default();
     let layer_count = summary.block_count.unwrap_or(0);
-    let selected_layers = profile
-        .and_then(|profile| profile.gpu_layers)
-        .unwrap_or(settings.gpu_layers);
     let user_pinned = settings.target != RuntimeTarget::Auto
         || settings.gpu_layers != -1
         || profile
@@ -281,11 +308,8 @@ pub fn plan_placement(
 
     let (gpu_layers, n_cpu_moe, gpu_bytes, ram_bytes, ssd_bytes, effective_gpu_budget) =
         if let Some(pool) = unified_gpu_budget {
-            let (layers, cpu_moe) = if gpu_pinned {
-                (
-                    selected_layers,
-                    profile.and_then(|profile| profile.n_cpu_moe),
-                )
+            let (layers, cpu_moe) = if metal_placement_pinned {
+                (metal_layers, metal_cpu_moe)
             } else if total > pool {
                 unified_offload(summary, pool)
             } else {
@@ -447,8 +471,8 @@ fn unified_offload(summary: &PlacementSummary, budget: u64) -> (i32, Option<u32>
 
 fn calculate_gpu_bytes(summary: &PlacementSummary, gpu_layers: i32, n_cpu_moe: Option<u32>) -> u64 {
     let count = summary.block_count.unwrap_or(summary.layers.len() as u32);
-    let all_layers = gpu_layers == -1 || gpu_layers > count as i32;
-    let selected = if gpu_layers == -1 {
+    let all_layers = matches!(gpu_layers, -2 | -1) || gpu_layers > count as i32;
+    let selected = if matches!(gpu_layers, -2 | -1) {
         count
     } else {
         gpu_layers.clamp(0, count as i32) as u32
@@ -720,12 +744,46 @@ mod tests {
         let summary = summary("oversized.gguf", &[(40, 0), (40, 0)], 30);
         let hardware = hardware("macos", None, Some(100));
         let profile = TextProfile {
-            gpu_layers: Some(-1),
+            gpu_layers: Some(999),
             ssd_streaming: Some(false),
             ..TextProfile::default()
         };
         let error = plan(&summary, &hardware, Some(&profile), RuntimeTarget::Metal).unwrap_err();
         assert!(error.to_string().contains("pinned to Metal"), "{error}");
+    }
+
+    #[test]
+    fn metal_treats_an_explicit_minus_one_as_automatic() {
+        let summary = summary("oversized.gguf", &[(40, 0), (40, 0)], 30);
+        let hardware = hardware("macos", None, Some(100));
+        let profile = TextProfile {
+            gpu_layers: Some(-1),
+            ..TextProfile::default()
+        };
+        let plan = plan(&summary, &hardware, Some(&profile), RuntimeTarget::Metal).unwrap();
+        assert_eq!(plan.gpu_layers, 1);
+        assert_eq!(plan.ssd_bytes, Some(25));
+    }
+
+    #[test]
+    fn metal_counts_cpu_expert_overrides_in_extra_args() {
+        let summary = summary("oversized-moe.gguf", &[(5, 40); 3], 5);
+        let hardware = hardware("macos", None, Some(100));
+        for (args, count, gpu) in [
+            (vec!["--cpu-moe"], 3, 20),
+            (vec!["--n-cpu-moe", "1"], 1, 100),
+            (vec!["-ncmoe", "2", "--n-cpu-moe", "1"], 2, 60),
+        ] {
+            let profile = TextProfile {
+                gpu_layers: Some(999),
+                extra_args: args.into_iter().map(str::to_owned).collect(),
+                ..TextProfile::default()
+            };
+            let plan = plan(&summary, &hardware, Some(&profile), RuntimeTarget::Metal).unwrap();
+            assert_eq!(plan.n_cpu_moe, Some(count));
+            assert_eq!(plan.gpu_bytes, Some(gpu));
+            assert_eq!(plan.ssd_bytes, Some(140 - 85u64.max(gpu)));
+        }
     }
 
     #[test]
