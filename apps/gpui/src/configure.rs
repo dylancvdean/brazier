@@ -69,6 +69,7 @@ fn convert(input: &str, ty: Kind) -> Result<Value> {
 pub struct Editor {
     fields: Vec<Field>,
     pub(crate) original: Value,
+    explicit_empty: std::collections::HashSet<&'static str>,
 }
 impl Editor {
     pub fn open(id: &str, profile: &Value, window: &mut Window, cx: &mut Context<Desktop>) -> Self {
@@ -98,12 +99,43 @@ impl Editor {
                 fields.push((key, ty, input));
             }
         }
-        Self { fields, original }
+        Self {
+            fields,
+            original,
+            explicit_empty: Default::default(),
+        }
+    }
+    pub(crate) fn field_value(&self, key: &str, cx: &App) -> Option<String> {
+        self.fields
+            .iter()
+            .find(|(field, _, _)| *field == key)
+            .map(|(_, _, input)| input.read(cx).value().to_string())
+    }
+    pub(crate) fn set_field_value(
+        &mut self,
+        key: &'static str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        if value.is_empty() {
+            self.explicit_empty.insert(key);
+        } else {
+            self.explicit_empty.remove(key);
+        }
+        if let Some((_, _, input)) = self.fields.iter().find(|(field, _, _)| *field == key) {
+            let value = value.to_owned();
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
     }
     pub(crate) fn collect(&self, cx: &App) -> Result<Value> {
         let mut value = self.original.clone();
         for (key, ty, input) in &self.fields {
             let raw = input.read(cx).value().to_string();
+            if raw.is_empty() && self.explicit_empty.contains(key) {
+                value[*key] = json!("");
+                continue;
+            }
             if matches!(ty, Text) && self.original[*key].as_str() == Some(raw.as_str()) {
                 continue;
             }
@@ -316,6 +348,142 @@ impl Desktop {
         };
         if let Some(card) = placement_card {
             body = body.child(card);
+        }
+        let is_llama_text_model = (id.starts_with("gguf:") || id.starts_with("gguf-ext:"))
+            && self.editor.original["kind"].as_str().unwrap_or("text") == "text";
+        if is_llama_text_model {
+            let draft_options = &self.panel["draft_options"];
+            let draft_model = self
+                .editor
+                .field_value("speculative_draft_model", cx)
+                .unwrap_or_default();
+            let auto_label = draft_options["auto"]["label"]
+                .as_str()
+                .filter(|label| !label.is_empty())
+                .map(|label| format!("Auto · {label}"))
+                .unwrap_or_else(|| "Auto · no draft installed".to_owned());
+            let mut model_choices = row()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    crate::ember::choice_button(
+                        "draft-model-auto",
+                        auto_label,
+                        draft_model.is_empty(),
+                        cx,
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.editor
+                            .set_field_value("speculative_draft_model", "", window, cx);
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    crate::ember::choice_button(
+                        "draft-model-none",
+                        "None",
+                        draft_model == "none",
+                        cx,
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.editor
+                            .set_field_value("speculative_draft_model", "none", window, cx);
+                        cx.notify();
+                    })),
+                );
+            let options = draft_options["options"].as_array();
+            let current_is_listed = options.is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| option["value"].as_str() == Some(draft_model.as_str()))
+            });
+            if let Some(options) = options {
+                for (index, option) in options.iter().enumerate() {
+                    let Some(value) = option["value"].as_str() else {
+                        continue;
+                    };
+                    let mut label = option["label"].as_str().unwrap_or(value).to_owned();
+                    if option["kind"] == "family" {
+                        label.push_str(" · same family");
+                    }
+                    if option["loadable"] == false {
+                        label.push_str(" · needs a fork");
+                    }
+                    let selected = draft_model == value;
+                    let value = value.to_owned();
+                    model_choices = model_choices.child(
+                        crate::ember::choice_button(
+                            ("draft-model-option", index),
+                            label,
+                            selected,
+                            cx,
+                        )
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.editor.set_field_value(
+                                    "speculative_draft_model",
+                                    &value,
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+            }
+            if !draft_model.is_empty() && draft_model != "none" && !current_is_listed {
+                let custom_label = format!("Custom · {draft_model}");
+                let custom_value = draft_model.clone();
+                model_choices = model_choices.child(
+                    crate::ember::choice_button("draft-model-custom", custom_label, true, cx)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.editor.set_field_value(
+                                "speculative_draft_model",
+                                &custom_value,
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        })),
+                );
+            }
+
+            let draft_type = self
+                .editor
+                .field_value("speculative_draft_type", cx)
+                .unwrap_or_default();
+            let mut type_choices = row().gap_2().flex_wrap();
+            for (index, (value, label)) in [
+                ("", "Default"),
+                ("draft-simple", "draft-simple"),
+                ("draft-dflash", "draft-dflash"),
+                ("draft-dspark", "draft-dspark"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                type_choices = type_choices.child(
+                    crate::ember::choice_button(
+                        ("draft-type-option", index),
+                        label,
+                        draft_type == value,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.editor
+                            .set_field_value("speculative_draft_type", value, window, cx);
+                        cx.notify();
+                    })),
+                );
+            }
+            body = body.child(
+                section_card(cx)
+                    .child(heading("Draft model"))
+                    .child(model_choices)
+                    .child(caption("Draft type", cx))
+                    .child(type_choices),
+            );
         }
         body.children(editor.rows(208., self.busy, cx))
     }

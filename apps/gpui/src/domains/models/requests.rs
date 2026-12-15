@@ -96,14 +96,26 @@ pub(super) async fn hub_files(api: &Daemon, repo: &str, engine: &str) -> Result<
 }
 
 async fn hub_files_data(api: &Daemon, repo: &str, engine: &str) -> Result<Value> {
-    let (files, hardware) = tokio::join!(
+    let (files, hardware, trust) = tokio::join!(
         hub_files(api, repo, engine),
-        get(api, "/api/v1/hardware")
+        get(api, "/api/v1/hardware"),
+        hub_trust(api, repo)
     );
     let mut data = files?;
     data["hardware"] = hardware.unwrap_or(Value::Null);
+    data["trust"] = trust.unwrap_or(Value::Null);
     data["engine"] = json!(engine);
     Ok(data)
+}
+
+async fn hub_trust(api: &Daemon, repo: &str) -> Result<Value> {
+    let (owner, name) = repo.split_once('/').context("Expected owner/repo")?;
+    let path = format!(
+        "/api/v1/huggingface/models/{}/{}/trust",
+        segment(owner)?,
+        segment(name)?
+    );
+    get(api, &path).await
 }
 
 async fn runtime_data(api: &Daemon, probe: bool) -> Result<Value> {
@@ -215,7 +227,16 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
                 Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
                 Err(_) => Value::Null,
             };
-            json!({ "profile": profile, "placement": placement })
+            let draft_options = match checked(
+                api.request(Method::GET, "/api/v1/models/draft-options")
+                    .query(&[("model_id", id.as_str())]),
+            )
+            .await
+            {
+                Ok(response) => response.json::<Value>().await.unwrap_or(Value::Null),
+                Err(_) => Value::Null,
+            };
+            json!({ "profile": profile, "placement": placement, "draft_options": draft_options })
         }
         Page::Recommendations => get(api, "/api/v1/recommendations").await?,
         Page::Archives(source) => archive_library(api, source, false).await?,
@@ -527,7 +548,9 @@ pub(crate) fn setup(category: &str, entry: &Value) -> Result<Value> {
         .as_array()
         .filter(|a| !a.is_empty())
         .context("No compatible files")?;
-    let works:Vec<_>=files.iter().chain(entry["companion_files"].as_array().into_iter().flatten())
+    let works:Vec<_>=files.iter()
+        .chain(entry["companion_files"].as_array().into_iter().flatten())
+        .chain(entry["draft_files"].as_array().into_iter().flatten())
         .map(|file|json!({"kind":"gguf","repo_id":entry["repo_id"],"filename":file,"revision":"main","engine":"llama.cpp"})).collect();
     let mut build = entry["runtime_build"].clone();
     if build.is_object() {
