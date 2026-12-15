@@ -71,6 +71,10 @@ pub(crate) async fn execute(
             *notice = control::run(api, goal, model, adapter, mode, events, jobs).await?;
             Page::Computer
         }
+        ResumeDesktop(id, adapter, follow_up) => {
+            *notice = control::resume(api, id, adapter, follow_up, events, jobs).await?;
+            Page::Computer
+        }
         StartBrowser(goal, model, mode) => {
             Page::Steps(browser::create(api, goal, model, "browser", mode).await?)
         }
