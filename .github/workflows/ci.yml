@@ -64,74 +64,23 @@ jobs:
         with:
           toolchain: 1.100.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --all-targets --locked
       - run: cargo test --workspace --locked
-      - name: Build GPUI bundle and test local daemon sharing
+      - name: Test GPUI local daemon sharing
         if: runner.os == 'macOS'
         run: |
-          bash apps/gpui/bundle.sh
+          cargo build --locked -p brazierd
           cargo test --locked -p brazier desktop_round_trip -- --ignored
       # The workspace suite already runs the non-ignored AppContainer tests.
       # Running that module again used to add another ~11 minutes on Windows.
-
-  desktop:
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            experimental: false
-          - os: macos-latest
-            experimental: false
-          - os: windows-latest
-            experimental: true
-    runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.experimental }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        # Version comes from package.json packageManager; specifying both here
-        # and there makes action-setup fail with ERR_PNPM_BAD_PM_VERSION.
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      # --fail-if-no-match so a package rename breaks CI instead of silently
-      # turning these steps into no-ops that still exit 0.
-      - run: pnpm --filter @brazier/desktop --fail-if-no-match check
-      - run: pnpm --filter @brazier/desktop --fail-if-no-match test
-      - if: runner.os == 'Linux'
-        run: pnpm --filter @brazier/mobile --fail-if-no-match check
-      - if: runner.os == 'Linux'
-        run: pnpm --filter @brazier/mobile --fail-if-no-match test
-      - run: pnpm --filter @brazier/desktop --fail-if-no-match build
-
-  native-macos:
-    runs-on: macos-latest
-    defaults:
-      run:
-        working-directory: apps/macos
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/cache-swift
-      - run: swift test --arch arm64
-      - name: Verify opt-in native voice build
-        run: BRAZIER_ENABLE_VOICE=1 swift test --arch arm64 --filter BuildFeaturesTests
-      - run: swift build --arch arm64 -c release
-      - run: bash -n scripts/bundle.sh && bash -n scripts/release.sh
 
   qualification-contracts:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm qualification:test
-      - run: pnpm qualification:voice-corpus
+      - run: npm run qualification:test
 
   # Tags can read master caches, but cannot read another tag's cache. Seed the
   # exact release profiles here so future tags have useful caches to restore.

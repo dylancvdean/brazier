@@ -350,7 +350,9 @@ impl Desktop {
                         cx.notify();
                     })),
                 );
-            if !user && !self.busy && !self.watching && !self.streaming && !self.model.is_empty() {
+            if !user && !self.busy && !self.watching && !self.streaming
+                && self.model_operation.is_none() && !self.model.is_empty()
+            {
                 let parent_turn = text(&m["parent_id"]);
                 if !parent_turn.is_empty() {
                     header = header.child(
@@ -359,6 +361,9 @@ impl Desktop {
                             .size(px(22.))
                             .text_color(cx.theme().muted_foreground)
                             .on_click(cx.listener(move |v, _, _, cx| {
+                                if v.model_operation.is_some() {
+                                    return;
+                                }
                                 v.leaf = Some(parent_turn.clone());
                                 v.start(Job::Regenerate {
                                     chat: v.chat.clone(),
@@ -408,14 +413,14 @@ impl Desktop {
                             })),
                     );
                 }
-                if !self.model.is_empty() {
+                if self.model_operation.is_none() && !self.model.is_empty() {
                     header = header.child(
                         icon_button(("retry", i), Glyph::RotateCw, "Regenerate")
                             .ghost()
                             .size(px(22.))
                             .text_color(cx.theme().muted_foreground)
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                if v.streaming {
+                                if v.streaming || v.model_operation.is_some() {
                                     return;
                                 }
                                 v.leaf = Some(turn.clone());
@@ -730,6 +735,7 @@ impl Desktop {
         let disabled = self.stopping || !stopping
             && (self.busy
                 || self.streaming
+                || self.model_operation.is_some()
                 || self.model.is_empty()
                 || (!attached && self.draft.read(cx).value().trim().is_empty()));
         let tools = self.options.tools.len() + usize::from(self.chat_computer_target().is_some());
@@ -962,15 +968,21 @@ impl Desktop {
         let name = model_name(model);
         crate::ember::select(
             "picker",
-            if name.is_empty() {
+            if name.is_empty() && self.page == Page::Chat {
+                "Choose Model".to_owned()
+            } else if name.is_empty() {
                 "No Model Selected".to_owned()
+            } else if self.page == Page::Chat && matches!(self.model_operation, Some(Command::Load(_))) {
+                format!("Loading {name}…")
             } else {
                 name
             },
             Some(Glyph::Box),
             cx,
         )
-            .disabled(self.busy || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model())
+            .disabled(self.busy
+                || self.page == Page::Chat && self.model_operation.is_some()
+                || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model())
             .max_w_full()
             .accessibility_label("Choose Model")
             .tooltip(if model.is_empty() {

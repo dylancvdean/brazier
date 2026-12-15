@@ -879,19 +879,22 @@ pub(crate) async fn execute(
             Page::Downloads
         }
         Load(id) => {
-            post(
-                api,
-                "/api/v1/models/prepare",
-                json!({"model_id":id,"mode":"chat"}),
+            let mut body: Value = checked(
+                api.request(Method::POST, "/api/v1/models/prepare")
+                    .json(&json!({"model_id":id,"mode":"chat"})),
             )
+            .await?
+            .json()
             .await?;
-            *notice = "Model prepared".into();
-            Page::Models
+            let mut residency = body["residency"].take();
+            residency["model_id"] = body["model_id"].take();
+            events.unbounded_send(Event::ModelResidency(residency))?;
+            return Ok(None);
         }
         Unload => {
             checked(api.request(Method::DELETE, "/api/v1/models/loaded")).await?;
-            *notice = "Models unloaded".into();
-            Page::Models
+            events.unbounded_send(Event::ModelResidency(json!({"model_id":null})))?;
+            return Ok(None);
         }
         Runtime(id, active) => {
             let op = if active { "deactivate" } else { "activate" };

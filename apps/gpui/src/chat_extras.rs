@@ -583,10 +583,13 @@ impl Desktop {
         let host = client.generation;
         self.residency_request = self.residency_request.wrapping_add(1);
         let request = self.residency_request;
+        let model = self.model_is_explicit.then(|| self.model.clone());
         let handle = self.runtime.spawn(async move {
-            let loaded = checked(client.request(Method::GET, "/api/v1/models/loaded"))
-                .await
-                .ok();
+            let mut loaded_request = client.request(Method::GET, "/api/v1/models/loaded");
+            if let Some(model) = model {
+                loaded_request = loaded_request.query(&[("model_id", model)]);
+            }
+            let loaded = checked(loaded_request).await.ok();
             let loaded_json = match loaded {
                 Some(r) => r.json::<Value>().await.unwrap_or_default(),
                 None => Value::Null,
@@ -622,8 +625,23 @@ impl Desktop {
         if host != self.connection_generation || request != self.residency_request {
             return false;
         }
+        let remote_ready = self.residency["model_id"] == self.model
+            && self.residency["backend"] == "remote"
+            && !self.model.starts_with("vllm:");
         if !loaded.is_null() {
-            self.residency = loaded;
+            if let Some(id) = loaded["model_id"].as_str().filter(|id| {
+                *id == self.model
+                    || !self.model_is_explicit
+                        && self
+                            .models
+                            .iter()
+                            .any(|model| model["id"] == *id && chat_model(model))
+            }) {
+                self.model = id.to_owned();
+                self.residency = loaded;
+            } else if !remote_ready {
+                self.residency = json!({"model_id": null});
+            }
         }
         if dream.is_object() {
             let previous_pending = self.dream_pending_id();

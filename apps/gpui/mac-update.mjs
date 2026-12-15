@@ -1,12 +1,12 @@
 // Existing Electron installations discover the GPUI app via electron-updater.
-// GPUI uses the same ZIP for Sparkle. SwiftUI has its own archive and feed.
+// GPUI uses the same ZIP for Sparkle. SwiftUI migrates through a download link.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseReleaseVersion } from '../../scripts/release-version.mjs'
-import { appcast } from './appcast.mjs'
+import { appcast, nativeMigrationAppcast } from './appcast.mjs'
 
 const [app, output] = process.argv.slice(2)
 const root = fileURLToPath(new URL('../../package.json', import.meta.url))
@@ -19,6 +19,7 @@ if (basename(app) !== 'Brazier.app' || field('CFBundleName') !== 'Brazier' ||
     field('CFBundleShortVersionString') !== version.split('-')[0] || field('BrazierVersion') !== version) {
   throw new Error('Expected the GPUI release app for this version')
 }
+const build = field('CFBundleVersion')
 
 const run = (cmd, args) => execFileSync(cmd, args, { stdio: 'inherit' })
 run('codesign', ['--verify', '--deep', '--strict', app])
@@ -37,6 +38,7 @@ path: ${name}
 sha512: ${digest}
 releaseDate: '${new Date().toISOString()}'
 `)
+writeFileSync(join(output, 'BrazierNative-appcast.xml'), nativeMigrationAppcast({ version, build }))
 
 if (process.env.SPARKLE_PRIVATE_KEY) {
   const signer = fileURLToPath(new URL('../macos/.build/artifacts/sparkle/Sparkle/bin/sign_update', import.meta.url))
@@ -44,7 +46,7 @@ if (process.env.SPARKLE_PRIVATE_KEY) {
     input: process.env.SPARKLE_PRIVATE_KEY.trim() + '\n', encoding: 'utf8'
   }).trim()
   const xml = appcast({
-    version, build: field('CFBundleVersion'), publicKey: field('SUPublicEDKey'), bytes, signature
+    version, build, publicKey: field('SUPublicEDKey'), bytes, signature
   })
   writeFileSync(join(output, 'Brazier-appcast.xml'), xml)
 }
