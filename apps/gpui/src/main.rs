@@ -3463,7 +3463,8 @@ impl Desktop {
         };
         let sent = self.jobs.send(job).is_ok();
         if sent && model_operation.is_some() {
-            self.model_load_page = matches!(model_operation, Some(Command::Load(_))).then(|| self.page.clone());
+            self.model_load_page =
+                matches!(model_operation, Some(Command::Load(_))).then(|| self.page.clone());
             self.model_operation = model_operation;
             self.model_error = None;
             self.residency_request = self.residency_request.wrapping_add(1);
@@ -3719,7 +3720,10 @@ impl Desktop {
                 }
             }
             JobKind::Model => {
-                let destination = self.model_load_page.take().unwrap_or_else(|| self.page.clone());
+                let destination = self
+                    .model_load_page
+                    .take()
+                    .unwrap_or_else(|| self.page.clone());
                 if let Some(Command::Load(id)) = self.model_operation.take() {
                     if result.is_ok() {
                         self.model_error = None;
@@ -4663,10 +4667,14 @@ impl Desktop {
             }
             Event::Video(hash, source) if self.page == Page::Generate => {
                 let selected = self.generation.history_id.as_deref().and_then(|id| {
-                    panels::entries(&self.panel["data"]).iter().find(|item| item["id"] == id)
+                    panels::entries(&self.panel["data"])
+                        .iter()
+                        .find(|item| item["id"] == id)
                 });
                 if !selected.is_some_and(|item| {
-                    item["blob"]["sha256"] == hash || item["media_id"] == hash || item["sha256"] == hash
+                    item["blob"]["sha256"] == hash
+                        || item["media_id"] == hash
+                        || item["sha256"] == hash
                 }) {
                     return;
                 }
@@ -6275,8 +6283,13 @@ impl Render for Desktop {
                 .bg(cx.theme().background)
                 .child(player.clone());
         }
-        if self.page == Page::Generate && let Some(preview) = self.fullscreen_generation(window, cx) {
-            return div().size_full().bg(cx.theme().background).text_color(cx.theme().foreground)
+        if self.page == Page::Generate
+            && let Some(preview) = self.fullscreen_generation(window, cx)
+        {
+            return div()
+                .size_full()
+                .bg(cx.theme().background)
+                .text_color(cx.theme().foreground)
                 .capture_key_down(cx.listener(|v, event, window, cx| v.key_down(event, window, cx)))
                 .child(preview);
         }

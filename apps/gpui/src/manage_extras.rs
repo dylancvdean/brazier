@@ -4696,9 +4696,9 @@ mod tests {
         build_setting_editors, catalog_choice_body, catalog_selection_error,
         default_catalog_selection, format_mib, install_confirmation_body, install_plan_lines,
         local_install_plan_body, local_install_ready, managed_install_plan_body,
-        manifest_needs_native, manifest_requires_checkout,
-        parse_engine_manifest, parse_installed_response, parse_recipes_response,
-        set_catalog_choice, setting_hint, setting_value, validate_engine_manifest,
+        manifest_needs_native, manifest_requires_checkout, parse_engine_manifest,
+        parse_installed_response, parse_recipes_response, set_catalog_choice, setting_hint,
+        setting_value, validate_engine_manifest,
     };
     use serde_json::{Value, json};
 

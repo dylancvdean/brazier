@@ -7,7 +7,12 @@ use gpui_kit::{
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-fn finish_model_load(v: &mut Desktop, id: &str, w: &mut Window, cx: &mut gpui_kit::Context<Desktop>) {
+fn finish_model_load(
+    v: &mut Desktop,
+    id: &str,
+    w: &mut Window,
+    cx: &mut gpui_kit::Context<Desktop>,
+) {
     v.receive(Event::ModelResidency(json!({"model_id": id})), w, cx);
     v.receive(
         Event::OperationFinished(
@@ -634,7 +639,11 @@ async fn drafts_survive_chat_switches_but_clear_on_host_change(cx: &mut TestAppC
             assert_eq!(v.draft.read(cx).value().as_ref(), "first draft");
             v.store_current_draft(cx);
             assert!(v.drafts.contains_key("first"));
-            v.receive(Event::Host(1, "https://other.example".into(), None, None), w, cx);
+            v.receive(
+                Event::Host(1, "https://other.example".into(), None, None),
+                w,
+                cx,
+            );
             assert!(v.drafts.is_empty());
             assert!(v.draft.read(cx).value().is_empty());
         });
@@ -1098,7 +1107,10 @@ async fn composer_popovers_and_return(cx: &mut TestAppContext) {
         });
         w.click("settings", cx);
         assert!(view.read(cx).picker == Some(Picker::Settings));
-        assert_eq!(view.read(cx).fields.title.read(cx).value().as_ref(), "Trip notes");
+        assert_eq!(
+            view.read(cx).fields.title.read(cx).value().as_ref(),
+            "Trip notes"
+        );
         w.click("close-panel", cx);
         w.click("picker", cx);
         assert_eq!(view.read(cx).selected_index, 1);
@@ -1762,7 +1774,9 @@ async fn agent_model_picker_targets_the_idle_session_without_changing_chat(
         w.click("picker", cx);
         assert_eq!(view.read(cx).selected_index, 1);
         w.click(("entry", 0usize), cx);
-        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == "agent-new"));
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == "agent-new")
+        );
         view.update(cx, |v, cx| {
             finish_model_load(v, "agent-new", w, cx);
         });
@@ -2569,7 +2583,10 @@ async fn chat_stream_errors_can_be_copied_and_dismissed(cx: &mut TestAppContext)
     in_workspace(cx, |view, _, w, cx| {
         for log in [
             "upstream stream ended unexpectedly".to_owned(),
-            format!("llama-server crashed\n{}\n<end> & details", "stderr line\n".repeat(100)),
+            format!(
+                "llama-server crashed\n{}\n<end> & details",
+                "stderr line\n".repeat(100)
+            ),
         ] {
             view.update(cx, |v, cx| {
                 v.receive(
@@ -2580,7 +2597,10 @@ async fn chat_stream_errors_can_be_copied_and_dismissed(cx: &mut TestAppContext)
             });
             w.render_frame(cx);
             w.click("copy-chat-status", cx);
-            let copied = cx.read_from_clipboard().and_then(|item| item.text()).unwrap();
+            let copied = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap();
             assert!(copied.contains(&log));
             w.click("dismiss-status", cx);
             assert!(w.try_find("chat-status-details").is_none());
@@ -2627,7 +2647,14 @@ async fn residency_poll_only_replaces_an_implicit_chat_model(cx: &mut TestAppCon
                     json!({"model_id":"running.gguf"}),
                     json!(null),
                 ));
-                assert_eq!(v.model, if explicit { "preferred.gguf" } else { "running.gguf" });
+                assert_eq!(
+                    v.model,
+                    if explicit {
+                        "preferred.gguf"
+                    } else {
+                        "running.gguf"
+                    }
+                );
                 assert_eq!(v.picker_model(), if explicit { "" } else { "running.gguf" });
             }
         });
@@ -2726,7 +2753,9 @@ async fn chat_model_picker_follows_preparation_and_residency(cx: &mut TestAppCon
         });
         w.render_frame(cx);
         w.click(("entry", 0usize), cx);
-        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == "test.gguf"));
+        assert!(
+            matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == "test.gguf")
+        );
         view.update(cx, |v, cx| {
             finish_model_load(v, "test.gguf", w, cx);
             assert_eq!(v.picker_model(), "test.gguf");
@@ -2735,7 +2764,10 @@ async fn chat_model_picker_follows_preparation_and_residency(cx: &mut TestAppCon
         });
         w.render_frame(cx);
         w.click(("picker-unload", 0usize), cx);
-        assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Unload))));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Unload))
+        ));
         view.update(cx, |v, cx| {
             v.receive(Event::ModelResidency(json!({"model_id": null})), w, cx);
             assert_eq!(v.picker_model(), "");
@@ -4309,7 +4341,9 @@ async fn agent_new_task_model_picker_updates_creation_model(cx: &mut TestAppCont
             ];
             v.picker = Some(Picker::Models);
             v.execute(&Entry::Model("new-model".into()), w, cx);
-            assert!(matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == "new-model"));
+            assert!(
+                matches!(requests.try_recv(), Ok(Job::Work(Command::Load(id))) if id == "new-model")
+            );
             finish_model_load(v, "new-model", w, cx);
             assert_eq!(v.model, "new-model");
             assert!(v.model_is_explicit);
@@ -5081,11 +5115,19 @@ async fn late_instant_page_responses_cannot_reverse_navigation(cx: &mut TestAppC
             v.navigate(Page::Generate);
             assert!(v.loading_page.is_none());
             v.loading_page = Some(Page::Voice);
-            v.receive(Event::Panel(Page::Generate, json!({}), String::new()), w, cx);
+            v.receive(
+                Event::Panel(Page::Generate, json!({}), String::new()),
+                w,
+                cx,
+            );
             assert!(v.loading_page == Some(Page::Voice));
             v.page = Page::Voice;
             v.loading_page = Some(Page::Generate);
-            v.receive(Event::Panel(Page::Generate, json!({"data":[]}), String::new()), w, cx);
+            v.receive(
+                Event::Panel(Page::Generate, json!({"data":[]}), String::new()),
+                w,
+                cx,
+            );
             assert!(v.page == Page::Generate);
             assert!(v.loading_page.is_none());
             v.receive(Event::Panel(Page::Voice, json!({}), String::new()), w, cx);
@@ -5097,12 +5139,18 @@ async fn late_instant_page_responses_cannot_reverse_navigation(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-async fn generation_opens_blank_and_only_selects_an_explicit_or_new_result(cx: &mut TestAppContext) {
+async fn generation_opens_blank_and_only_selects_an_explicit_or_new_result(
+    cx: &mut TestAppContext,
+) {
     in_workspace(cx, |view, _, w, cx| {
         let history = json!({"data":[{"id":"old", "prompt":"past prompt"}]});
         view.update(cx, |v, cx| {
             v.loading_page = Some(Page::Generate);
-            v.receive(Event::Panel(Page::Generate, history.clone(), String::new()), w, cx);
+            v.receive(
+                Event::Panel(Page::Generate, history.clone(), String::new()),
+                w,
+                cx,
+            );
         });
         w.render_frame(cx);
         assert!(w.try_find("save-gen").is_none());

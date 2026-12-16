@@ -1076,7 +1076,8 @@ impl Desktop {
         match destination {
             Page::Computer => self.computer.model = id,
             Page::Agent(session) => {
-                if self.page == *destination && self.can_change_agent_model()
+                if self.page == *destination
+                    && self.can_change_agent_model()
                     && self.panel["session"]["model"] != id.as_str()
                 {
                     self.start(Job::Work(Command::SetAgentModel(session.clone(), id)));
@@ -1515,7 +1516,8 @@ impl Desktop {
                     return;
                 }
                 if matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model() {
-                    self.notice = "Stop or finish the running task before changing its model.".into();
+                    self.notice =
+                        "Stop or finish the running task before changing its model.".into();
                     cx.notify();
                     return;
                 }
@@ -2700,16 +2702,26 @@ impl Desktop {
                 }
                 _ => None,
             };
-            let eject = id_text.as_ref()
-                .filter(|id| models && !self.options.private && self.residency["model_id"].as_str() == Some(id.as_str()))
+            let eject = id_text
+                .as_ref()
+                .filter(|id| {
+                    models
+                        && !self.options.private
+                        && self.residency["model_id"].as_str() == Some(id.as_str())
+                })
                 .map(|id| {
                     icon_button(
                         ("picker-unload", i),
                         Glyph::Eject,
                         format!("Unload {} from host memory", model_name(id)),
                     )
-                    .disabled(self.busy || self.model_operation.is_some() || self.streaming
-                        || matches!(self.page, Page::Agent(_)) && !self.can_change_agent_model())
+                    .disabled(
+                        self.busy
+                            || self.model_operation.is_some()
+                            || self.streaming
+                            || matches!(self.page, Page::Agent(_))
+                                && !self.can_change_agent_model(),
+                    )
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.start(Job::Work(Command::Unload));
                         cx.notify();
@@ -2762,23 +2774,27 @@ impl Desktop {
                         settings_tooltip
                     };
                     row.child(
-                        icon_button(("model-settings", i), Glyph::SlidersHorizontal, "Model settings")
-                            .ghost()
-                            .tooltip(tooltip.clone())
-                            .accessibility_label(tooltip)
-                            .when(count > 0, |button| {
-                                button
-                                    .toggled(true)
-                                    .child(div().text_size(px(11.)).child(count.to_string()))
-                            })
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                if commands && v.picker == Some(Picker::Commands) {
-                                    v.dismiss_picker(w, cx);
-                                    v.open_model_inference(id.clone(), false, w, cx);
-                                } else {
-                                    v.open_model_inference(id.clone(), true, w, cx);
-                                }
-                            })),
+                        icon_button(
+                            ("model-settings", i),
+                            Glyph::SlidersHorizontal,
+                            "Model settings",
+                        )
+                        .ghost()
+                        .tooltip(tooltip.clone())
+                        .accessibility_label(tooltip)
+                        .when(count > 0, |button| {
+                            button
+                                .toggled(true)
+                                .child(div().text_size(px(11.)).child(count.to_string()))
+                        })
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            if commands && v.picker == Some(Picker::Commands) {
+                                v.dismiss_picker(w, cx);
+                                v.open_model_inference(id.clone(), false, w, cx);
+                            } else {
+                                v.open_model_inference(id.clone(), true, w, cx);
+                            }
+                        })),
                     )
                 });
             let menu_entry = entry.clone();

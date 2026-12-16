@@ -19,6 +19,7 @@ test-results/
 .uv-cache/
 bugs.txt
 models.txt
+issues.txt
 # Local Cargo cache (when CARGO_HOME is set inside the repo).
 .cargo-home/
 

@@ -1351,7 +1351,10 @@ mod tests {
         assert_eq!(context_presets(Some(6000)), [2048, 4096, 6000]);
         assert_eq!(context_presets(Some(1024)), [1024]);
         let capabilities = json!({"max_context_length":4096});
-        assert_eq!(model_context_presets("gguf:model", &capabilities), [2048, 4096]);
+        assert_eq!(
+            model_context_presets("gguf:model", &capabilities),
+            [2048, 4096]
+        );
         assert!(model_context_presets("vllm:owner/model", &capabilities).contains(&8192));
         assert_eq!(
             reasoning_support(&json!({"reasoning_modes":["off","on","budget"]})),

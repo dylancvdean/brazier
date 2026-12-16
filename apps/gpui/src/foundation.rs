@@ -814,7 +814,10 @@ mod tests {
         assert_eq!(humanize_timestamp("not a date"), "not a date");
         let input = "2026-12-15T15:42:00Z";
         let parsed = chrono::DateTime::parse_from_rfc3339(input).unwrap();
-        assert_eq!(humanize_timestamp(input), format_local_datetime(parsed.with_timezone(&Local)));
+        assert_eq!(
+            humanize_timestamp(input),
+            format_local_datetime(parsed.with_timezone(&Local))
+        );
     }
 
     #[test]
@@ -920,5 +923,4 @@ mod tests {
             "Chat stream failed: llama-server crashed"
         );
     }
-
 }

@@ -1159,7 +1159,11 @@ impl Desktop {
             return false;
         }
         let scoped = matches!(self.page, Page::Agent(_) | Page::Computer);
-        let selected = if scoped { self.picker_model() } else { &self.model };
+        let selected = if scoped {
+            self.picker_model()
+        } else {
+            &self.model
+        };
         let remote_ready = self.residency["model_id"] == selected
             && self.residency["backend"] == "remote"
             && !selected.starts_with("vllm:");
