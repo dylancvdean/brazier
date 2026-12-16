@@ -14,12 +14,7 @@ if [[ "$profile" == release ]]; then
 fi
 case "$profile" in
     debug) cargo build --locked -p brazier -p brazierd --features brazierd/voice -p brazier-safety ;;
-    release)
-        if [[ -n "${BRAZIER_VERIFIED_DAEMON_DIR:-}" ]]; then
-            cargo build --locked --release -p brazier
-        else
-            cargo build --locked --release -p brazier -p brazierd --features brazierd/voice -p brazier-safety
-        fi ;;
+    release) cargo build --locked --release -p brazier -p brazierd --features brazierd/voice -p brazier-safety ;;
     *) echo "Expected debug or release" >&2; exit 1 ;;
 esac
 bin="${CARGO_TARGET_DIR:-target}/$profile"
@@ -31,16 +26,15 @@ if [[ "$profile" == release ]]; then
 fi
 output="${OUTPUT_DIR:-apps/gpui/dist}"
 app="$output/$name.app"
-daemons="${BRAZIER_VERIFIED_DAEMON_DIR:-$bin}"
 # Do not carry a framework over from a previous Sparkle-enabled build.
 if [[ "$profile" == release && -d "$app/Contents/Frameworks/Sparkle.framework" ]]; then
     rm -rf "$app/Contents/Frameworks/Sparkle.framework"
     rm -f "$app/Contents/Resources/Sparkle-LICENSE"
 fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-install -m 755 "$bin/brazier" "$daemons/brazierd" "$app/Contents/MacOS/"
+install -m 755 "$bin/brazier" "$bin/brazierd" "$app/Contents/MacOS/"
 install -m 644 LICENSE THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
-install -m 755 "$daemons/brazier-safety" "$app/Contents/MacOS/"
+install -m 755 "$bin/brazier-safety" "$app/Contents/MacOS/"
 codesign --force --sign - "$app/Contents/MacOS/brazier-safety"
 if [[ "$profile" == release ]]; then
     node scripts/third-party-licenses.mjs gpui "$app/Contents/Resources/THIRD_PARTY_LICENSES.txt"

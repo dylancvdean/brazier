@@ -103,41 +103,27 @@ jobs:
       - run: npm run qualification:test
         if: steps.ci.outputs.reused != 'true'
 
-  # Compile the macOS 14-compatible daemon in parallel with verification.
-  daemon-macos:
-    needs: validate
-    uses: ./.github/workflows/build-daemons.yml
-    with:
-      ref: ${{ needs.validate.outputs.commit }}
-      os: macos-latest
-      target: macos-arm64
-
   macos:
-    needs: [validate, verify, daemon-macos]
+    needs: [validate, verify]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.validate.outputs.commit }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.0
-      - uses: actions/download-artifact@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: daemons-macos-arm64
-          path: target/verified
-      - name: Verify shared daemon artifact
-        env:
-          DAEMON_REF: ${{ needs.validate.outputs.commit }}
-          DAEMON_TARGET: macos-arm64
-        run: node scripts/daemon-artifact.mjs verify target/verified
-      - name: Build GPUI with the verified daemon
+          shared-key: release-macos-arm64-v1
+          cache-workspace-crates: true
+          save-if: false
+      - name: Build GPUI release bundle
         env:
           MACOSX_DEPLOYMENT_TARGET: '14.0'
-          BRAZIER_VERIFIED_DAEMON_DIR: target/verified
           SPARKLE_PUBLIC_KEY: ${{ vars.MACOS_NATIVE_SPARKLE_PUBLIC_KEY }}
         run: bash apps/gpui/bundle.sh release
       - name: Require macOS signing credentials
