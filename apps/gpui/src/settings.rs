@@ -372,11 +372,7 @@ impl Desktop {
                 let id = text(&m["id"]);
                 let usable = match key {
                     "default_voice_model" => {
-                        id.starts_with("vllm-omni:")
-                            || id.starts_with("fish-mlx:")
-                            || entries(&m["operations"])
-                                .iter()
-                                .any(|op| op == "realtime-voice")
+                        crate::domains::voice::is_compatible_voice_model(m)
                     }
                     "whisper_model" => id.starts_with("whisper:") || m["engine"] == "whisper.cpp",
                     "streaming_asr_model" => {
@@ -749,7 +745,7 @@ impl Desktop {
             Agent => "Defaults for new agent tasks on this host.",
             Computer => "Chat and agent computer use, permissions, and desktop safety.",
             Generate => "Default image and video models and how generations are shared with chat.",
-            Voice => "Default voice model and persona used when no model is selected.",
+            Voice => "Default native-tool duplex voice model, persona, and transcription defaults.",
             Web => "Search provider, SafeSearch, and region for chat and tools.",
             Server => "OpenAI-compatible API server for other apps on your network.",
             Automations => "Global Zot settings, schedules, dreaming, and resource limits.",
@@ -808,7 +804,7 @@ impl Desktop {
                     section_card(cx)
                         .child(heading("Voice & transcription"))
                         .child(caption(
-                            "The default voice model and persona are used when no model is selected in Voice. Realtime voice requires a vLLM-Omni or Fish MLX runtime.",
+                            "The default voice model and persona are used when no model is selected in Voice. Live voice requires a compatible native-tool duplex model and a vLLM-Omni or Fish MLX runtime; dictation and WAV transcription use the separate ASR paths.",
                             cx,
                         ))
                         .child(

@@ -62,6 +62,28 @@ pub(crate) async fn execute(
                 *notice = format!("Activated runtime {runtime_id}");
                 Ok(Some(Page::Voice))
             }
+            VoiceAction::SetHostVoiceSetting { key, value } => {
+                ensure!(
+                    matches!(key.as_str(), "whisper_model" | "streaming_asr_model"),
+                    "That voice setting cannot be changed here."
+                );
+                let mut settings = get(api, "/api/v1/runtime/settings").await?;
+                let Some(map) = settings.as_object_mut() else {
+                    anyhow::bail!("The host returned invalid runtime settings.");
+                };
+                map.insert(key.clone(), value);
+                checked(
+                    api.request(Method::PUT, "/api/v1/runtime/settings")
+                        .json(&settings),
+                )
+                .await?;
+                *notice = match key.as_str() {
+                    "whisper_model" => "Updated the Whisper transcription model.".into(),
+                    "streaming_asr_model" => "Updated the streaming ASR model.".into(),
+                    _ => "Updated voice setting.".into(),
+                };
+                Ok(Some(Page::Voice))
+            }
             VoiceAction::AcceptLicense {
                 license_id,
                 version,
@@ -79,26 +101,34 @@ pub(crate) async fn execute(
             if let Some(bytes) = crate::voice::dictate(events, jobs).await? {
                 events.unbounded_send(Event::Status("Transcribing…".into()))?;
                 let config = load_persisted(&api.preference_scope());
-                let transcript = transcribe_wav(api, &bytes, &config, events).await?;
-                ensure!(!transcript.trim().is_empty(), "No speech detected");
+                let transcript = tokio::select! {
+                    result = transcribe_wav(api, &bytes, &config, events) => result?,
+                    _ = jobs.recv() => return Ok(None),
+                };
+                ensure!(!transcript.trim().is_empty(), "No speech was detected in that recording. Try again closer to the microphone.");
                 events.unbounded_send(Event::Transcript(transcript, target))?;
             }
             Ok(None)
         }
         Action::Transcribe(file) => {
-            let meta = tokio::fs::metadata(&file).await?;
+            events.unbounded_send(Event::Status("Transcribing…".into()))?;
+            let meta = tokio::fs::metadata(&file)
+                .await
+                .with_context(|| format!("Could not read {}", file.display()))?;
             ensure!(
                 meta.is_file() && meta.len() <= 32 * 1024 * 1024,
-                "Choose a WAV under 32 MB"
+                "Choose a WAV recording under 32 MB."
             );
-            let bytes = tokio::fs::read(&file).await?;
+            let bytes = tokio::fs::read(&file)
+                .await
+                .with_context(|| format!("Could not read {}", file.display()))?;
             ensure!(
                 bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
-                "Expected WAV audio"
+                "That attachment is not a WAV recording. Attach a PCM/WAV file and try again."
             );
             let config = load_persisted(&api.preference_scope());
             let transcript = transcribe_wav(api, &bytes, &config, events).await?;
-            ensure!(!transcript.trim().is_empty(), "No speech detected");
+            ensure!(!transcript.trim().is_empty(), "No speech was detected in that recording. Try again closer to the microphone.");
             events.unbounded_send(Event::Transcript(
                 transcript,
                 TranscriptTarget::Attachment(file),
@@ -117,6 +147,10 @@ async fn transcribe_wav(
 ) -> Result<String> {
     let caps = get(api, "/api/v1/capabilities").await.unwrap_or(Value::Null);
     let available = AsrAvailability::from_capabilities(&caps);
+    ensure!(
+        available.any(),
+        "No transcription engine is installed. Install Whisper or Nemotron streaming in Runtimes / Recommended and try again."
+    );
     transcribe_wav_with(api, wav, config.asr_preference, available, events).await
 }
 

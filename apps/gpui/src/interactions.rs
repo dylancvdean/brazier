@@ -1423,6 +1423,443 @@ async fn voice_native_tool_events_track_call_and_result(cx: &mut TestAppContext)
     .await;
 }
 
+fn voice_panel_fixture(realtime_ready: bool) -> serde_json::Value {
+    json!({
+        "features": {
+            "voice_enabled": true,
+            "audio_interfaces": {
+                "realtime_voice": {
+                    "available": realtime_ready,
+                    "planned": !realtime_ready,
+                    "engine": "vllm-omni",
+                    "native_tools": true
+                },
+                "batch_asr": {"available": true},
+                "streaming_asr": {"available": false}
+            }
+        },
+        "_voice_runtimes": {
+            "data": [{
+                "id": "vllm-omni-build",
+                "engine": "vllm-omni",
+                "kind": "managed",
+                "label": "vLLM-Omni",
+                "active": true
+            }]
+        },
+        "_voice_settings": {
+            "default_voice_model": "vllm-omni:fishaudio/realtime1-mini-thinker",
+            "default_voice_persona": "Be concise.",
+            "whisper_model": null,
+            "streaming_asr_model": null
+        }
+    })
+}
+
+fn compatible_voice_model_fixture() -> serde_json::Value {
+    json!({
+        "id": "vllm-omni:fishaudio/realtime1-mini-thinker",
+        "engine": "vllm-omni",
+        "operations": ["realtime-voice"],
+        "capabilities": {
+            "input_modalities": ["audio"],
+            "output_modalities": ["audio", "text"],
+            "streaming": true,
+            "tools": true
+        }
+    })
+}
+
+#[gpui_kit::test]
+async fn voice_start_waits_for_realtime_runtime_and_compatible_duplex_model(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Voice;
+            v.models = vec![
+                compatible_voice_model_fixture(),
+                json!({
+                    "id": "whisper:ggml-base.bin",
+                    "engine": "whisper.cpp",
+                    "operations": ["transcription"],
+                    "capabilities": {"tools": false}
+                }),
+            ];
+            v.receive(
+                Event::Panel(Page::Voice, voice_panel_fixture(false), String::new()),
+                w,
+                cx,
+            );
+            cx.notify();
+        });
+        let readiness = view.read(cx).voice_readiness();
+        assert!(!readiness.ready);
+        assert!(
+            readiness
+                .blockers
+                .iter()
+                .any(|blocker| blocker.message.contains("not ready"))
+        );
+        w.render_frame(cx);
+        assert!(w.try_find("voice-start").is_some());
+        w.click("voice-start", cx);
+        assert!(requests.try_recv().is_err());
+        w.render_frame(cx);
+        assert!(w.try_find(("voice-fix", 0usize)).is_some());
+
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(Page::Voice, voice_panel_fixture(true), String::new()),
+                w,
+                cx,
+            );
+            cx.notify();
+        });
+        let readiness = view.read(cx).voice_readiness();
+        assert!(readiness.ready, "{:?}", readiness.blockers);
+        assert_eq!(
+            readiness.resolved_model,
+            "vllm-omni:fishaudio/realtime1-mini-thinker"
+        );
+        w.render_frame(cx);
+        w.click("voice-start", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Controlled(Command::Voice(
+                crate::domains::voice::types::VoiceAction::Start(config)
+            ), _)) if config.voice_model == "vllm-omni:fishaudio/realtime1-mini-thinker"
+                && config.persona == "Be concise."
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn voice_transcript_accumulates_speech_tools_and_diagnostics(cx: &mut TestAppContext) {
+    use crate::domains::voice::types::{LiveSessionConfig, VoiceEvent, VoicePhase};
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Voice;
+            v.panel = voice_panel_fixture(true);
+            v.models = vec![compatible_voice_model_fixture()];
+            v.voice_live = true;
+            v.voice.on_start(&LiveSessionConfig {
+                voice_model: "vllm-omni:fishaudio/realtime1-mini-thinker".into(),
+                persona: "Be concise.".into(),
+                max_duration_ms: 600_000,
+            });
+            v.receive(
+                Event::Voice(VoiceEvent::SessionInfo {
+                    engine: "vllm-omni".into(),
+                    wire_protocol: "openai-realtime-duplex".into(),
+                    native_tools: true,
+                }),
+                w,
+                cx,
+            );
+            v.receive(Event::Voice(VoiceEvent::Phase(VoicePhase::Live)), w, cx);
+            v.voice.show_config = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        // Setup is visible only through the Setup toggle while live, and setup
+        // controls are locked while a session runs.
+        assert!(w.try_find("voice-config-toggle").is_some());
+        assert!(w.try_find("voice-mute").is_some());
+        assert!(w.try_find("voice-playback-mute").is_some());
+        assert!(w.try_find("voice-stop").is_some());
+        view.update(cx, |v, cx| {
+            v.receive(Event::Voice(VoiceEvent::UserPartial("hel".into())), w, cx);
+            assert_eq!(v.voice.partial_transcript, "hel");
+            v.receive(Event::Voice(VoiceEvent::UserTranscript("hello".into())), w, cx);
+            assert!(v.voice.partial_transcript.is_empty());
+            v.receive(Event::VoiceText("Hi there".into()), w, cx);
+            v.receive(
+                Event::Voice(VoiceEvent::AssistantDone("Hi there!".into())),
+                w,
+                cx,
+            );
+            v.receive(
+                Event::Voice(VoiceEvent::ToolCall {
+                    call_id: "call_1".into(),
+                    name: "calculator".into(),
+                    arguments: "{\"expression\":\"2+2\"}".into(),
+                }),
+                w,
+                cx,
+            );
+            v.receive(
+                Event::Voice(VoiceEvent::ToolResult {
+                    call_id: "call_1".into(),
+                    name: "calculator".into(),
+                    output: "4".into(),
+                    ok: true,
+                }),
+                w,
+                cx,
+            );
+            v.receive(Event::Voice(VoiceEvent::TranscriptWait(420.0)), w, cx);
+            v.receive(Event::Voice(VoiceEvent::TranscriptWait(520.0)), w, cx);
+            v.receive(Event::Voice(VoiceEvent::InterruptLatency(120.0)), w, cx);
+            v.receive(
+                Event::Voice(VoiceEvent::Capture {
+                    vad_samples: 25,
+                    vad_window_p95_ms: 4.0,
+                    vad_queue_lag_p95_ms: 12.0,
+                    capture_vad: "silero-v5",
+                    processed_windows: 25,
+                    last_inference_ms: 2.0,
+                    average_inference_ms: 2.5,
+                    current_queue_lag_ms: 10.0,
+                }),
+                w,
+                cx,
+            );
+            assert_eq!(v.voice.entries.len(), 3);
+            assert_eq!(
+                v.voice.entries.iter().map(|entry| entry.kind).collect::<Vec<_>>(),
+                vec![
+                    crate::domains::voice::VoiceEntryKind::User,
+                    crate::domains::voice::VoiceEntryKind::Assistant,
+                    crate::domains::voice::VoiceEntryKind::Tool,
+                ]
+            );
+            let copy = v.voice.transcript_plain();
+            assert!(copy.contains("hello"));
+            assert!(copy.contains("Hi there!"));
+            assert!(copy.contains("Tool calculator"));
+            assert!(copy.contains("Result: 4"));
+            assert_eq!(v.voice.metrics.transcript_last(), Some(520.0));
+            assert_eq!(v.voice.metrics.transcript_avg(), Some(470.0));
+            assert!(v.voice.metrics.vad_rtf().unwrap() > 0.0);
+            assert!(v.voice.metrics.has_any());
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("voice-transcript-scroll").is_some());
+        assert!(w.try_find("voice-copy-transcript").is_some());
+        assert!(w.try_find("voice-save-transcript").is_some());
+        assert!(w.try_find("voice-qual-start").is_some());
+        assert!(w.try_find(("voice-model", 0usize)).is_some());
+        // Setup choices expose a disabled state while the session is live.
+        assert_eq!(w.find(("voice-model", 0usize)).disabled(), Some(true));
+        assert_eq!(w.find(("voice-rt", 0usize)).disabled(), Some(true));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn voice_errors_stay_inline_and_can_be_retried_or_dismissed(cx: &mut TestAppContext) {
+    use crate::domains::voice::types::LiveSessionConfig;
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Voice;
+            v.panel = voice_panel_fixture(true);
+            v.models = vec![compatible_voice_model_fixture()];
+            v.voice_live = true;
+            v.voice.on_start(&LiveSessionConfig {
+                voice_model: "vllm-omni:fishaudio/realtime1-mini-thinker".into(),
+                persona: String::new(),
+                max_duration_ms: 600_000,
+            });
+            let generation = v.connection_generation;
+            v.receive(
+                Event::OperationFinished(
+                    generation,
+                    1,
+                    crate::session::JobKind::Voice,
+                    "voice".into(),
+                    Err(anyhow::anyhow!("No microphone available")),
+                ),
+                w,
+                cx,
+            );
+            assert!(!v.voice_live);
+            assert!(v.status.is_empty());
+            let error = v.voice.error.as_ref().expect("persistent voice error");
+            assert!(error.message.contains("No microphone"));
+            assert!(error.details.contains("No microphone available"));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("voice-error").is_some());
+        assert!(w.try_find("voice-copy-error").is_some());
+        w.click("voice-retry-error", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Controlled(Command::Voice(
+                crate::domains::voice::types::VoiceAction::Start(_)
+            ), _))
+        ));
+        view.update(cx, |v, cx| {
+            v.voice_live = false;
+            v.voice.on_done();
+            v.voice.set_error("Stopped", "details");
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("voice-dismiss-error", cx);
+        assert!(view.read(cx).voice.error.is_none());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn dictation_records_continuously_and_shows_level_and_time_limit(
+    cx: &mut TestAppContext,
+) {
+    use crate::domains::voice::types::VoiceEvent;
+    use crate::session::TranscriptTarget;
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.start(Job::Work(Command::Dictate(TranscriptTarget::Chat)));
+            assert!(v.dictating);
+            cx.notify();
+        });
+        let Ok(Job::Controlled(Command::Dictate(TranscriptTarget::Chat), mut controls)) =
+            requests.try_recv()
+        else {
+            panic!("expected controlled dictation job");
+        };
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Voice(VoiceEvent::DictationLevel {
+                    input: 0.08,
+                    elapsed_ms: 7_000,
+                    limit_ms: 60_000,
+                    speaking: true,
+                }),
+                w,
+                cx,
+            );
+            assert_eq!(v.dictation_level, 0.08);
+            assert_eq!(v.dictation_elapsed_ms, 7_000);
+            assert!(v.dictation_speaking);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("dictation-banner").is_some());
+        assert!(w.try_find("discard-audio").is_some());
+        assert!(w.try_find("send-audio").is_some());
+        w.click("send-audio", cx);
+        assert!(matches!(controls.try_recv(), Ok(Job::UseRecording)));
+        assert!(view.read(cx).dictation_finish_requested);
+        assert!(view.read(cx).dictating);
+
+        view.update(cx, |v, cx| {
+            v.receive(Event::Voice(VoiceEvent::DictationLimit), w, cx);
+            assert!(v.dictation_at_limit);
+            v.dictation_finish_requested = false;
+            let generation = v.connection_generation;
+            v.receive(
+                Event::OperationFinished(
+                    generation,
+                    2,
+                    crate::session::JobKind::Dictate,
+                    "dictate".into(),
+                    Ok(()),
+                ),
+                w,
+                cx,
+            );
+            assert!(!v.dictating);
+            assert!(!v.dictation_at_limit);
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn dictation_and_wav_errors_are_actionable_in_the_banner(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.start(Job::Work(Command::Dictate(
+                crate::session::TranscriptTarget::Chat,
+            )));
+        });
+        let _ = requests.try_recv();
+        view.update(cx, |v, cx| {
+            let generation = v.connection_generation;
+            v.receive(
+                Event::OperationFinished(
+                    generation,
+                    3,
+                    crate::session::JobKind::Dictate,
+                    "dictate".into(),
+                    Err(anyhow::anyhow!(
+                        "Failed to build input stream: Permission denied"
+                    )),
+                ),
+                w,
+                cx,
+            );
+            assert!(v.status.contains("Microphone access is blocked"));
+            assert!(!v.dictating);
+            v.page = Page::Chat;
+            v.chat = "chat".into();
+            let file = std::path::PathBuf::from("/tmp/not-a-wav.wav");
+            v.options.files.push(file.clone());
+            v.start(Job::Work(Command::Transcribe(file)));
+            let generation = v.connection_generation;
+            v.receive(
+                Event::OperationFinished(
+                    generation,
+                    4,
+                    crate::session::JobKind::Dictate,
+                    "dictate".into(),
+                    Err(anyhow::anyhow!(
+                        "That attachment is not a WAV recording."
+                    )),
+                ),
+                w,
+                cx,
+            );
+            assert!(v.status.contains("WAV"));
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn voice_setup_filters_models_and_saves_host_transcription_choice(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Voice;
+            v.panel = voice_panel_fixture(true);
+            v.models = vec![
+                compatible_voice_model_fixture(),
+                json!({"id": "vllm-omni:legacy/not-tools", "engine": "vllm-omni", "operations": ["realtime-voice"], "capabilities": {"tools": false, "input_modalities": ["audio"], "output_modalities": ["audio"]}}),
+                json!({"id": "whisper:ggml-base.bin", "engine": "whisper.cpp", "operations": ["transcription"], "capabilities": {"tools": false}}),
+            ];
+            cx.notify();
+        });
+        let readiness = view.read(cx).voice_readiness();
+        assert!(readiness.ready);
+        w.render_frame(cx);
+        assert!(w.try_find(("voice-model", 0usize)).is_some());
+        assert!(w.try_find(("voice-model", 1usize)).is_none());
+        w.click(("voice-whisper-model", 0usize), cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Voice(
+                crate::domains::voice::types::VoiceAction::SetHostVoiceSetting { key, value }
+            ))) if key == "whisper_model" && value == json!("whisper:ggml-base.bin")
+        ));
+        // Local dictation engine selection stays on this computer.
+        w.click(("voice-asr", 0usize), cx);
+        assert_eq!(
+            view.read(cx).voice_config.asr_preference,
+            crate::domains::voice::config::AsrPreference::Auto
+        );
+    })
+    .await;
+}
+
 #[gpui_kit::test]
 async fn chat_engine_error_is_bounded_and_copyable(cx: &mut TestAppContext) {
     in_workspace(cx, |view, _, w, cx| {

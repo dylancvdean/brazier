@@ -279,7 +279,14 @@ struct Desktop {
     voice_model: String,
     voice_config: domains::voice::config::VoiceConfig,
     voice: domains::voice::VoiceState,
+    voice_scroll: ScrollHandle,
     dictating: bool,
+    dictation_finish_requested: bool,
+    dictation_level: f32,
+    dictation_elapsed_ms: u64,
+    dictation_limit_secs: u64,
+    dictation_speaking: bool,
+    dictation_at_limit: bool,
     media_cancel: Option<&'static str>,
     foreground_controls: Option<UnboundedSender<Job>>,
     generation: domains::generate::State,
@@ -975,7 +982,14 @@ impl Desktop {
             voice_model: String::new(),
             voice_config: Default::default(),
             voice: Default::default(),
+            voice_scroll: ScrollHandle::new(),
             dictating: false,
+            dictation_finish_requested: false,
+            dictation_level: 0.0,
+            dictation_elapsed_ms: 0,
+            dictation_limit_secs: 60,
+            dictation_speaking: false,
+            dictation_at_limit: false,
             media_cancel: None,
             foreground_controls: None,
             generation: domains::generate::State::new(window, cx),
@@ -1831,6 +1845,12 @@ impl Desktop {
             }
             Job::Work(Command::Dictate(_)) => {
                 self.dictating = true;
+                self.dictation_finish_requested = false;
+                self.dictation_level = 0.0;
+                self.dictation_elapsed_ms = 0;
+                self.dictation_limit_secs = 60;
+                self.dictation_speaking = false;
+                self.dictation_at_limit = false;
                 "Opening microphone…"
             }
             Job::Work(Command::PlayVideo(_)) => {
@@ -2014,6 +2034,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         use session::JobKind;
+        let error_text = result.as_ref().err().map(|error| format!("{error:#}"));
         if matches!(
             kind,
             JobKind::Voice
@@ -2068,10 +2089,24 @@ impl Desktop {
                 }
             }
             JobKind::Voice => {
+                let was_active = self.voice_live || self.voice.phase != domains::voice::types::VoicePhase::Idle;
                 self.voice_live = false;
-                self.voice.on_done();
+                if was_active {
+                    self.voice.on_done();
+                }
+                if let Some(error) = &error_text {
+                    let message = domains::voice::friendly_voice_error(error);
+                    self.voice.set_error(message, error.clone());
+                }
             }
-            JobKind::Dictate => self.dictating = false,
+            JobKind::Dictate => {
+                self.dictating = false;
+                self.dictation_finish_requested = false;
+                self.dictation_level = 0.0;
+                self.dictation_elapsed_ms = 0;
+                self.dictation_speaking = false;
+                self.dictation_at_limit = false;
+            }
             JobKind::Generate | JobKind::Media => self.media_cancel = None,
             JobKind::Model => {
                 if let Some(Command::Load(id)) = self.model_operation.take()
@@ -2108,9 +2143,13 @@ impl Desktop {
             }
             _ => {}
         }
-        let error = result.err().map(|error| format!("{error:#}"));
-        if let Some(error) = error {
-            if kind == JobKind::Exclusive {
+        if let Some(error) = error_text {
+            if kind == JobKind::Voice {
+                // Voice errors stay visible inline in the Voice workspace.
+                self.status.clear();
+            } else if kind == JobKind::Dictate {
+                self.status = domains::voice::friendly_dictation_error(&error);
+            } else if kind == JobKind::Exclusive {
                 if self.picker == Some(Picker::Connections) {
                     self.connections.error = Some(error);
                 } else if self.picker == Some(Picker::Hosts) {
@@ -2122,7 +2161,7 @@ impl Desktop {
                 self.status = error;
             }
         } else if !self.streaming
-            && matches!(
+            && (matches!(
                 self.status.as_str(),
                 "Loading…"
                     | "Working…"
@@ -2135,7 +2174,10 @@ impl Desktop {
                     | "Starting voice…"
                     | "Starting safety indicator and Escape shortcut…"
                     | "Reconnecting to the local daemon…"
-            )
+            ) || (kind == JobKind::Dictate
+                && (self.status.starts_with("Recording")
+                    || self.status.starts_with("Transcribing")
+                    || self.status.starts_with("Listening"))))
         {
             self.status.clear();
         }
@@ -2705,10 +2747,15 @@ impl Desktop {
                 self.preview = Some(("desktop".into(), image));
             }
             Event::VoiceText(t) => {
+                let follow = self.voice_is_near_bottom();
                 self.voice_text.push_str(&t);
                 if self.voice_text.len() > 20000 {
                     let cut = self.voice_text.ceil_char_boundary(4000);
                     self.voice_text.drain(..cut);
+                }
+                self.voice.record_model_delta(&t);
+                if follow {
+                    self.voice_scroll.scroll_to_bottom();
                 }
             }
             Event::Voice(ev) => {
@@ -2867,6 +2914,14 @@ impl Desktop {
                 self.generation = domains::generate::State::new(window, cx);
                 self.voice_model.clear();
                 self.voice_text.clear();
+                self.voice.on_done();
+                self.voice.clear_error();
+                self.dictating = false;
+                self.dictation_finish_requested = false;
+                self.dictation_level = 0.0;
+                self.dictation_elapsed_ms = 0;
+                self.dictation_speaking = false;
+                self.dictation_at_limit = false;
                 self.draft.update(cx, |s, cx| s.set_value("", window, cx));
                 self.search.update(cx, |s, cx| s.set_value("", window, cx));
                 self.repo.update(cx, |s, cx| s.set_value("", window, cx));
@@ -3564,6 +3619,11 @@ impl Desktop {
                 self.voice_live = false;
                 self.voice.on_done();
                 self.dictating = false;
+                self.dictation_finish_requested = false;
+                self.dictation_level = 0.0;
+                self.dictation_elapsed_ms = 0;
+                self.dictation_speaking = false;
+                self.dictation_at_limit = false;
                 self.media_cancel = None;
                 self.status = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
                 let switching = std::mem::take(&mut self.hosts.switching);
@@ -3912,33 +3972,170 @@ impl Render for Desktop {
             pane = pane.child(activity);
         }
         if self.dictating {
-            pane = pane.child(
-                row()
-                    .px_5()
-                    .gap_2()
-                    .child(
-                        control("discard-audio", "Discard", false, cx)
-                            .danger()
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.cancel_dictate_control();
-                                v.dictating = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        control(
-                            "send-audio",
-                            format!("Transcribe on {}", self.host),
-                            true,
-                            cx,
+            let theme = cx.theme();
+            let limit_secs = self.dictation_limit_secs.max(1);
+            let elapsed_secs = (self.dictation_elapsed_ms / 1000).min(limit_secs);
+            let elapsed_label = if elapsed_secs == 0 {
+                "0s".to_owned()
+            } else {
+                ember::format_elapsed_secs(elapsed_secs)
+            };
+            let limit_label = ember::format_elapsed_secs(limit_secs);
+            let finish_requested = self.dictation_finish_requested;
+            let level_pct = if finish_requested {
+                0.0
+            } else {
+                domains::voice::meter_percent(self.dictation_level)
+            };
+            let title = if finish_requested {
+                "Transcribing…"
+            } else if self.dictation_at_limit {
+                "Recording reached the time limit"
+            } else if self.dictation_speaking {
+                "Hearing speech…"
+            } else {
+                "Recording"
+            };
+            let status_text = if finish_requested {
+                if self.status.trim().is_empty() {
+                    "Transcribing the recording on the selected host…".to_owned()
+                } else {
+                    self.status.clone()
+                }
+            } else if self.dictation_at_limit {
+                format!(
+                    "Time limit reached ({}). Choose Transcribe or Discard.",
+                    limit_label
+                )
+            } else {
+                "Record continuously up to 60 s. Pause between sentences and finish when done."
+                    .to_owned()
+            };
+            let mut banner = row()
+                .px_5()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .flex_wrap()
+                .child(Icon::new(Glyph::Mic).small().text_color(theme.primary))
+                .child(
+                    column()
+                        .gap(px(2.))
+                        .min_w(px(180.))
+                        .flex_1()
+                        .child(
+                            row()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(ember::type_scale::LABEL))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(title),
+                                )
+                                .child(caption(
+                                    format!("{elapsed_label} / {limit_label}"),
+                                    cx,
+                                ))
+                                .child(caption(
+                                    if self.dictation_at_limit || finish_requested {
+                                        "Time limit"
+                                    } else {
+                                        "Up to 60 s"
+                                    },
+                                    cx,
+                                ))
+                                .when(finish_requested, |r| r.child(ember::spinner(cx))),
                         )
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.foreground_control(Job::UseRecording);
-                            v.dictating = false;
-                            cx.notify();
-                        })),
-                    ),
-            );
+                        .child(
+                            div()
+                                .h(px(6.))
+                                .w_full()
+                                .rounded(px(ember::radius::CONTROL))
+                                .bg(theme.secondary)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(level_pct))
+                                        .rounded(px(ember::radius::CONTROL))
+                                        .bg(if finish_requested {
+                                            theme.muted_foreground
+                                        } else {
+                                            theme.primary
+                                        }),
+                                ),
+                        )
+                        .child(caption(status_text, cx)),
+                )
+                .child(
+                    control(
+                        "discard-audio",
+                        if finish_requested { "Cancel" } else { "Discard" },
+                        false,
+                        cx,
+                    )
+                    .danger()
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.cancel_dictate_control();
+                        v.dictating = false;
+                        v.dictation_finish_requested = false;
+                        v.dictation_level = 0.0;
+                        v.dictation_elapsed_ms = 0;
+                        v.dictation_speaking = false;
+                        v.dictation_at_limit = false;
+                        if v.status.starts_with("Recording")
+                            || v.status.starts_with("Transcribing")
+                            || v.status.starts_with("Opening microphone")
+                        {
+                            v.status.clear();
+                        }
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    control(
+                        "send-audio",
+                        if finish_requested {
+                            "Transcribing…".to_owned()
+                        } else {
+                            format!("Transcribe on {}", self.host)
+                        },
+                        !finish_requested,
+                        cx,
+                    )
+                    .disabled(
+                        finish_requested
+                            || self.foreground_controls.is_none()
+                            || self.status.starts_with("Opening microphone"),
+                    )
+                    .tooltip("Finish recording now and transcribe the full clip")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if v.dictation_finish_requested
+                            || v.foreground_controls.is_none()
+                            || v.status.starts_with("Opening microphone")
+                        {
+                            return;
+                        }
+                        v.dictation_finish_requested = true;
+                        v.foreground_control(Job::UseRecording);
+                        cx.notify();
+                    })),
+                );
+            banner = banner.child(div());
+            let banner = crate::ember::card(cx, ember::radius::GROUP)
+                .id("dictation-banner")
+                .role(Role::Status)
+                .mx_5()
+                .mb_1()
+                .bg(theme.group_box)
+                .border_color(theme.primary.opacity(0.35))
+                .child(banner);
+            #[cfg(test)]
+            let banner = {
+                use gpui_kit::TestSupportExt as _;
+                banner.test_support()
+            };
+            pane = pane.child(banner);
         }
         if let Some(label) = self.media_cancel {
             pane = pane.child(

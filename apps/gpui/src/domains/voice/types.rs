@@ -22,6 +22,12 @@ pub struct LiveSessionConfig {
 pub enum VoiceAction {
     Start(Box<LiveSessionConfig>),
     ActivateRuntime(String),
+    /// Update one host runtime voice preference (for example the whisper.cpp or
+    /// streaming ASR model used by dictation and WAV transcription).
+    SetHostVoiceSetting {
+        key: String,
+        value: serde_json::Value,
+    },
     AcceptLicense {
         license_id: String,
         version: String,
@@ -47,6 +53,12 @@ pub enum VoiceEvent {
         playback_muted: bool,
     },
     UserTranscript(String),
+    /// Streaming partial user transcription; an empty string clears it.
+    UserPartial(String),
+    /// Server finished an assistant transcript; empty text just closes the
+    /// streaming entry.
+    AssistantDone(String),
+    ResponseDone,
     ToolCall {
         call_id: String,
         name: String,
@@ -78,4 +90,13 @@ pub enum VoiceEvent {
     TranscriptWait(f64),
     /// Measured delay from barge-in detection until model playback stopped.
     InterruptLatency(f64),
+    /// Dictation capture progress for the global recording banner.
+    DictationLevel {
+        input: f32,
+        elapsed_ms: u64,
+        limit_ms: u64,
+        speaking: bool,
+    },
+    /// Dictation reached the duration cap and is waiting for Transcribe/Discard.
+    DictationLimit,
 }
