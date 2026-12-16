@@ -516,13 +516,17 @@ fn launch(
             result = runner.execute(mode) => Some(result),
         };
         let (status, kind, error, fields, mut message) = match execution {
-            Some(Ok(message)) => (
-                "completed",
-                "run-completed",
-                None,
-                json!({ "summary": std::mem::take(runner.summary.get_mut().expect("run summary lock")).finish() }),
-                message,
-            ),
+            Some(Ok(message)) => {
+                let summary =
+                    std::mem::take(runner.summary.get_mut().expect("run summary lock")).finish();
+                (
+                    "completed",
+                    "run-completed",
+                    None,
+                    summary.event_fields(),
+                    message,
+                )
+            }
             Some(Err(error)) => {
                 let error = error.message;
                 (
@@ -761,9 +765,22 @@ impl Runner<'_> {
         reason: Option<&str>,
         update: RunUpdate<'_>,
     ) -> ApiResult<()> {
-        let mut fields = json!({"toolCallId":call.id,"approvalId":approval.id,"phase":phase});
+        let decision = match phase {
+            "approved" => "auto_approved",
+            "escalated" => "escalated_to_user",
+            _ => "reviewing",
+        };
+        let mut fields = json!({
+            "toolCallId": call.id,
+            "approvalId": approval.id,
+            "tool": approval.tool,
+            "phase": phase,
+            "decision": decision,
+            "autoApproved": phase == "approved",
+        });
         if let Some(reason) = reason {
             fields["reason"] = json!(reason);
+            fields["auto_approval_reason"] = json!(reason);
         }
         self.emit("approval-reviewed", fields, None, update).await
     }
@@ -1443,11 +1460,19 @@ impl Runner<'_> {
         self.emit_event(
             "subagent-started",
             json!({
-                "toolCallId":call.id, "childSessionId":child.id, "childRunId":run.id,
-                "model":model, "prompt":prompt,
+                "parentSessionId": parent.id,
+                "parentRunId": self.run.id,
+                "toolCallId": call.id,
+                "childSessionId": child.id,
+                "childRunId": run.id,
+                "model": model,
+                "prompt": prompt,
+                "task": prompt,
+                "status": "running",
             }),
         )
         .await?;
+        let mut last_progress: Option<Value> = None;
         let completed = loop {
             let notify = self.state.agent_runs.changed.notified();
             tokio::pin!(notify);
@@ -1459,6 +1484,68 @@ impl Runner<'_> {
                 .await
                 .map_err(ApiError::internal)?
                 .ok_or_else(|| ApiError::not_found("Delegated run not found."))?;
+            let executions = self
+                .state
+                .db
+                .list_tool_executions(&child.id)
+                .await
+                .unwrap_or_default();
+            let pending = self
+                .state
+                .db
+                .pending_approvals(&child.id)
+                .await
+                .unwrap_or_default();
+            let tool_activity: Vec<Value> = executions
+                .iter()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|execution| {
+                    json!({
+                        "tool": execution.tool,
+                        "toolCallId": execution.tool_call_id,
+                        "status": execution.status,
+                        "environment": execution.environment,
+                        "error": execution.error,
+                    })
+                })
+                .collect();
+            let approvals: Vec<Value> = pending
+                .iter()
+                .map(|approval| {
+                    json!({
+                        "approvalId": approval.id,
+                        "tool": approval.tool,
+                        "risk": approval.risk,
+                        "status": approval.status,
+                        "summary": approval.summary,
+                    })
+                })
+                .collect();
+            let progress = json!({
+                "parentSessionId": parent.id,
+                "parentRunId": self.run.id,
+                "toolCallId": call.id,
+                "childSessionId": child.id,
+                "childRunId": run.id,
+                "model": model,
+                "prompt": prompt,
+                "task": prompt,
+                "status": current.status,
+                "approvalId": current.approval_id,
+                "error": current.error,
+                "toolCount": executions.len(),
+                "toolActivity": tool_activity,
+                "approvals": approvals,
+            });
+            if last_progress.as_ref() != Some(&progress) {
+                self.emit_event("subagent-progress", progress.clone())
+                    .await?;
+                last_progress = Some(progress);
+            }
             if !matches!(current.status.as_str(), "running" | "awaiting-approval") {
                 break current;
             }
@@ -1492,8 +1579,17 @@ impl Runner<'_> {
         self.emit_event(
             "subagent-completed",
             json!({
-                "toolCallId":call.id, "childSessionId":child.id, "childRunId":run.id,
-                "status":status, "summary":summary,
+                "parentSessionId": parent.id,
+                "parentRunId": self.run.id,
+                "toolCallId": call.id,
+                "childSessionId": child.id,
+                "childRunId": run.id,
+                "model": model,
+                "prompt": prompt,
+                "task": prompt,
+                "status": status,
+                "summary": summary,
+                "error": completed.error,
             }),
         )
         .await?;
@@ -1613,9 +1709,22 @@ impl Runner<'_> {
                 "system"
             };
             self.emit(
-                "approval-resolved", json!({ "toolCallId":call.id, "approvalId":id, "status":decided.status, "decidedBy":source }),
-                None, RunUpdate::ApprovalResolved,
-            ).await?;
+                "approval-resolved",
+                json!({
+                    "toolCallId": call.id,
+                    "approvalId": id,
+                    "tool": call.name,
+                    "status": decided.status,
+                    "decision": decided.status,
+                    "decidedBy": source,
+                    "autoApproved": source == "model-review",
+                    "scope": decided.scope,
+                    "note": decided.note,
+                }),
+                None,
+                RunUpdate::ApprovalResolved,
+            )
+            .await?;
             if decided.status != ApprovalStatus::Approved {
                 let error = if decided.status == ApprovalStatus::Denied {
                     "The user denied this action."

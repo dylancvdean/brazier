@@ -66,6 +66,10 @@ pub struct Message {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// Interleaved thinking trace, when the turn produced one. Mirrors
+    /// `metadata.reasoning_content` as a first-class field for clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     pub created_at: String,
 }
 
@@ -136,6 +140,9 @@ pub struct Memory {
     pub pinned: bool,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Where the memory came from: `manual`, `conversation`, or `dreaming`.
+    #[serde(default = "default_memory_source")]
+    pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,6 +155,10 @@ fn default_memory_kind() -> String {
     "fact".to_owned()
 }
 
+fn default_memory_source() -> String {
+    "manual".to_owned()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateMemory {
     pub text: String,
@@ -157,6 +168,8 @@ pub struct CreateMemory {
     pub pinned: Option<bool>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub source: Option<String>,
     #[serde(default)]
     pub source_conversation_id: Option<String>,
     #[serde(default)]
@@ -174,6 +187,8 @@ pub struct UpdateMemory {
     pub pinned: Option<bool>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -561,7 +561,12 @@ pub fn list(
 #[derive(Debug, Clone, Serialize)]
 pub struct SourceUpdate {
     pub id: String,
+    /// Alias of `id` for clients that use `runtime_id`.
+    pub runtime_id: String,
     pub engine: String,
+    /// `source` for a source-built runtime. Managed runtimes report through
+    /// their engine's managed-status endpoint.
+    pub kind: String,
     pub label: String,
     pub repository: String,
     pub revision: String,
@@ -570,6 +575,8 @@ pub struct SourceUpdate {
     /// Short commit the upstream ref currently points at.
     pub upstream_commit: Option<String>,
     pub update_available: bool,
+    /// True when there is no available update and the check succeeded.
+    pub up_to_date: bool,
     /// Revision is a pinned commit — there is no moving ref to track.
     pub pinned: bool,
     pub error: Option<String>,
@@ -682,14 +689,17 @@ pub fn check_source_updates(data_dir: &Path) -> Vec<SourceUpdate> {
             let current_commit = record.commit.as_deref().map(short_commit);
             if looks_like_commit_sha(&record.revision) {
                 out.push(SourceUpdate {
+                    runtime_id: id.clone(),
                     id,
                     engine: engine.to_owned(),
+                    kind: "source".to_owned(),
                     label,
                     repository: record.repository.clone(),
                     revision: record.revision.clone(),
                     current_commit: current_commit.clone(),
                     upstream_commit: current_commit,
                     update_available: false,
+                    up_to_date: true,
                     pinned: true,
                     error: None,
                 });
@@ -713,15 +723,19 @@ pub fn check_source_updates(data_dir: &Path) -> Vec<SourceUpdate> {
                 Ok(None) => (None, false, Some("Upstream ref not found".to_owned())),
                 Err(message) => (None, false, Some(message)),
             };
+            let up_to_date = !update_available && error.is_none();
             out.push(SourceUpdate {
+                runtime_id: id.clone(),
                 id,
                 engine: engine.to_owned(),
+                kind: "source".to_owned(),
                 label,
                 repository: record.repository.clone(),
                 revision: record.revision.clone(),
                 current_commit,
                 upstream_commit,
                 update_available,
+                up_to_date,
                 pinned: false,
                 error,
             });
@@ -1209,6 +1223,10 @@ mod tests {
             .expect("pinned build reported");
         assert!(entry.pinned);
         assert!(!entry.update_available);
+        assert_eq!(entry.kind, "source");
+        assert_eq!(entry.runtime_id, entry.id);
+        assert!(entry.up_to_date);
+        assert!(entry.error.is_none());
         assert!(entry.error.is_none());
         assert_eq!(entry.current_commit.as_deref(), Some("0123456789ab"));
     }

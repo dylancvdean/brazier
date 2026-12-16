@@ -590,7 +590,9 @@ struct ActivityRow {
     tokens_used: Option<i64>,
     elapsed_ms: Option<i64>,
     created_at: String,
+    created_at_ms: i64,
     finished_at: Option<String>,
+    finished_at_ms: Option<i64>,
 }
 
 impl From<ActivityRow> for AutomationActivity {
@@ -610,7 +612,9 @@ impl From<ActivityRow> for AutomationActivity {
             tokens_used: r.tokens_used,
             elapsed_ms: r.elapsed_ms,
             created_at: r.created_at,
+            created_at_ms: r.created_at_ms,
             finished_at: r.finished_at,
+            finished_at_ms: r.finished_at_ms,
         }
     }
 }
@@ -629,7 +633,9 @@ struct DreamRunRow {
     memory_revision_after: i64,
     source_cursor_ms: i64,
     created_at: String,
+    created_at_ms: i64,
     reverted_at: Option<String>,
+    reverted_at_ms: Option<i64>,
 }
 
 impl TryFrom<DreamRunRow> for DreamRunRecord {
@@ -650,7 +656,9 @@ impl TryFrom<DreamRunRow> for DreamRunRecord {
             memory_revision_after: r.memory_revision_after,
             source_cursor_ms: r.source_cursor_ms,
             created_at: r.created_at,
+            created_at_ms: r.created_at_ms,
             reverted_at: r.reverted_at,
+            reverted_at_ms: r.reverted_at_ms,
         })
     }
 }
@@ -689,6 +697,30 @@ pub struct ValidatedDreamProposal {
 pub enum EnqueueOutcome {
     Created(String),
     Duplicate,
+}
+
+fn validate_schedule_kind(
+    schedule_kind: &str,
+    enabled: bool,
+    _interval_minutes: Option<i64>,
+    _daily_hour: Option<u8>,
+    _daily_minute: Option<u8>,
+    run_at_ms: Option<i64>,
+) -> anyhow::Result<()> {
+    match schedule_kind {
+        "once" => {
+            let at = run_at_ms.context("a one-time schedule requires run_at_ms")?;
+            if enabled {
+                ensure!(
+                    at > now_ms(),
+                    "an enabled one-time schedule requires run_at_ms in the future"
+                );
+            }
+        }
+        "interval" | "daily" => {}
+        other => anyhow::bail!("unsupported schedule kind `{other}`"),
+    }
+    Ok(())
 }
 
 /// Next scheduled run timestamp calculation (UTC epoch ms), coalescing missed occurrences
@@ -1819,7 +1851,11 @@ impl Database {
              WHERE id = ? AND user_id = ? AND goal_id = ? AND agent_id = ?
                AND kind = 'zot_goal' AND status = 'running'
              RETURNING id, user_id, agent_id, goal_id, job_id, kind, title, status, summary,
-                       detail, model, tokens_used, elapsed_ms, created_at, finished_at",
+                       detail, model, tokens_used, elapsed_ms, created_at, created_at_ms,
+                       finished_at,
+                       CASE WHEN finished_at IS NOT NULL
+                            THEN CAST(strftime('%s', finished_at) AS INTEGER) * 1000
+                            ELSE NULL END AS finished_at_ms",
         )
         .bind(status)
         .bind(summary)
@@ -1927,6 +1963,14 @@ impl Database {
             matches!(input.missed_policy.as_str(), "coalesce" | "skip"),
             "unsupported missed policy"
         );
+        validate_schedule_kind(
+            &input.schedule_kind,
+            input.enabled,
+            input.interval_minutes,
+            input.daily_hour,
+            input.daily_minute,
+            input.run_at_ms,
+        )?;
         if let Some(ref agent_id) = input.agent_id {
             let _ = self.get_persistent_agent(user_id, agent_id).await?;
         }
@@ -2037,6 +2081,14 @@ impl Database {
         if let Some(enabled) = patch.enabled {
             job.enabled = enabled;
         }
+        validate_schedule_kind(
+            &job.schedule_kind,
+            job.enabled,
+            job.interval_minutes,
+            job.daily_hour,
+            job.daily_minute,
+            job.run_at_ms,
+        )?;
         let settings = self.automation_settings(user_id).await?;
         job.next_run_at_ms = if job.enabled {
             compute_next_run_ms(
@@ -2252,15 +2304,50 @@ impl Database {
     ) -> anyhow::Result<Vec<AutomationActivity>> {
         let rows = sqlx::query_as::<_, ActivityRow>(
             "SELECT id, user_id, agent_id, goal_id, job_id, kind, title, status, summary,
-                    detail, model, tokens_used, elapsed_ms, created_at, finished_at
+                    detail, model, tokens_used, elapsed_ms, created_at, created_at_ms,
+                    finished_at,
+                    CASE WHEN finished_at IS NOT NULL
+                         THEN CAST(strftime('%s', finished_at) AS INTEGER) * 1000
+                         ELSE NULL END AS finished_at_ms
              FROM automation_activity WHERE user_id = ?
-             ORDER BY created_at_ms DESC LIMIT ?",
+             ORDER BY created_at_ms DESC, rowid DESC LIMIT ? OFFSET ?",
         )
         .bind(user_id)
         .bind(limit.clamp(1, 200))
+        .bind(0_i64)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// Paginated activity feed plus total matching rows.
+    pub async fn list_automation_activity_page(
+        &self,
+        user_id: &str,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<(Vec<AutomationActivity>, i64)> {
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM automation_activity WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_one(&self.pool)
+                .await?;
+        let rows = sqlx::query_as::<_, ActivityRow>(
+            "SELECT id, user_id, agent_id, goal_id, job_id, kind, title, status, summary,
+                    detail, model, tokens_used, elapsed_ms, created_at, created_at_ms,
+                    finished_at,
+                    CASE WHEN finished_at IS NOT NULL
+                         THEN CAST(strftime('%s', finished_at) AS INTEGER) * 1000
+                         ELSE NULL END AS finished_at_ms
+             FROM automation_activity WHERE user_id = ?
+             ORDER BY created_at_ms DESC, rowid DESC LIMIT ? OFFSET ?",
+        )
+        .bind(user_id)
+        .bind(limit.clamp(1, 200))
+        .bind(offset.max(0))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok((rows.into_iter().map(Into::into).collect(), total))
     }
 
     pub async fn automation_usage_today(
@@ -2372,17 +2459,41 @@ impl Database {
         user_id: &str,
         limit: i64,
     ) -> anyhow::Result<Vec<DreamRunRecord>> {
+        Ok(self.list_dream_runs_page(user_id, limit, 0).await?.0)
+    }
+
+    pub async fn list_dream_runs_page(
+        &self,
+        user_id: &str,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<(Vec<DreamRunRecord>, i64)> {
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dream_runs WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await?;
         let rows = sqlx::query_as::<_, DreamRunRow>(
             "SELECT id, user_id, status, model, created_count, updated_count, deleted_count,
                     changes_json, memory_revision_before, memory_revision_after,
-                    source_cursor_ms, created_at, reverted_at
-             FROM dream_runs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+                    source_cursor_ms, created_at,
+                    CAST(strftime('%s', created_at) AS INTEGER) * 1000 AS created_at_ms,
+                    reverted_at,
+                    CASE WHEN reverted_at IS NOT NULL
+                         THEN CAST(strftime('%s', reverted_at) AS INTEGER) * 1000
+                         ELSE NULL END AS reverted_at_ms
+             FROM dream_runs WHERE user_id = ?
+             ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
         )
         .bind(user_id)
-        .bind(limit.clamp(1, 50))
+        .bind(limit.clamp(1, 100))
+        .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter().map(TryInto::try_into).collect()
+        let runs = rows
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok((runs, total))
     }
 
     /// Applies a validated dreaming consolidation in ONE SQLite transaction.
@@ -2425,8 +2536,8 @@ impl Database {
             let id = Uuid::new_v4().to_string();
             let tags_json = serde_json::to_string(tags)?;
             sqlx::query(
-                "INSERT INTO memories(id, text, kind, pinned, tags_json, user_id)
-                 VALUES (?, ?, 'summary', 0, ?, ?)",
+                "INSERT INTO memories(id, text, kind, pinned, tags_json, source, user_id)
+                 VALUES (?, ?, 'summary', 0, ?, 'dreaming', ?)",
             )
             .bind(&id)
             .bind(trimmed)
@@ -2567,7 +2678,12 @@ impl Database {
         let row = sqlx::query_as::<_, DreamRunRow>(
             "SELECT id, user_id, status, model, created_count, updated_count, deleted_count,
                     changes_json, memory_revision_before, memory_revision_after,
-                    source_cursor_ms, created_at, reverted_at
+                    source_cursor_ms, created_at,
+                    CAST(strftime('%s', created_at) AS INTEGER) * 1000 AS created_at_ms,
+                    reverted_at,
+                    CASE WHEN reverted_at IS NOT NULL
+                         THEN CAST(strftime('%s', reverted_at) AS INTEGER) * 1000
+                         ELSE NULL END AS reverted_at_ms
              FROM dream_runs WHERE id = ?",
         )
         .bind(&run_id)
@@ -2587,7 +2703,12 @@ impl Database {
         let row = sqlx::query_as::<_, DreamRunRow>(
             "SELECT id, user_id, status, model, created_count, updated_count, deleted_count,
                     changes_json, memory_revision_before, memory_revision_after,
-                    source_cursor_ms, created_at, reverted_at
+                    source_cursor_ms, created_at,
+                    CAST(strftime('%s', created_at) AS INTEGER) * 1000 AS created_at_ms,
+                    reverted_at,
+                    CASE WHEN reverted_at IS NOT NULL
+                         THEN CAST(strftime('%s', reverted_at) AS INTEGER) * 1000
+                         ELSE NULL END AS reverted_at_ms
              FROM dream_runs WHERE id = ? AND user_id = ?",
         )
         .bind(run_id)
@@ -2650,8 +2771,8 @@ impl Database {
                     if let Some(ref before) = change.before_text {
                         let tags_json = serde_json::to_string(&change.tags)?;
                         sqlx::query(
-                            "INSERT OR IGNORE INTO memories(id, text, kind, pinned, tags_json, user_id)
-                             VALUES (?, ?, 'fact', 0, ?, ?)",
+                            "INSERT OR IGNORE INTO memories(id, text, kind, pinned, tags_json, source, user_id)
+                             VALUES (?, ?, 'fact', 0, ?, 'dreaming', ?)",
                         )
                         .bind(&change.memory_id)
                         .bind(before)
@@ -2685,7 +2806,12 @@ impl Database {
         let updated = sqlx::query_as::<_, DreamRunRow>(
             "SELECT id, user_id, status, model, created_count, updated_count, deleted_count,
                     changes_json, memory_revision_before, memory_revision_after,
-                    source_cursor_ms, created_at, reverted_at
+                    source_cursor_ms, created_at,
+                    CAST(strftime('%s', created_at) AS INTEGER) * 1000 AS created_at_ms,
+                    reverted_at,
+                    CASE WHEN reverted_at IS NOT NULL
+                         THEN CAST(strftime('%s', reverted_at) AS INTEGER) * 1000
+                         ELSE NULL END AS reverted_at_ms
              FROM dream_runs WHERE id = ?",
         )
         .bind(run_id)
@@ -2807,8 +2933,32 @@ impl Database {
         agent_id: &str,
         limit: i64,
     ) -> anyhow::Result<Vec<ZotMessage>> {
+        Ok(self
+            .list_zot_messages_page(user_id, agent_id, limit, 0)
+            .await?
+            .0)
+    }
+
+    /// Page through a Zot's chat timeline. `offset` counts from the newest
+    /// message backwards, and each page is returned oldest-to-newest like the
+    /// unpaginated list. Returns `(messages, total)`.
+    pub async fn list_zot_messages_page(
+        &self,
+        user_id: &str,
+        agent_id: &str,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<(Vec<ZotMessage>, i64)> {
         // Confirm agent belongs to this user first.
         let _ = self.get_persistent_agent(user_id, agent_id).await?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM persistent_agent_messages
+             WHERE user_id = ? AND agent_id = ?",
+        )
+        .bind(user_id)
+        .bind(agent_id)
+        .fetch_one(&self.pool)
+        .await?;
         let capped = limit.clamp(1, 500);
         let mut rows = sqlx::query_as::<_, ZotMessageRow>(
             "SELECT id, agent_id, user_id, role, kind, content, goal_id, activity_id,
@@ -2816,15 +2966,16 @@ impl Database {
              FROM persistent_agent_messages
              WHERE user_id = ? AND agent_id = ?
              ORDER BY created_at_ms DESC, rowid DESC
-             LIMIT ?",
+             LIMIT ? OFFSET ?",
         )
         .bind(user_id)
         .bind(agent_id)
         .bind(capped)
+        .bind(offset.max(0))
         .fetch_all(&self.pool)
         .await?;
         rows.reverse();
-        Ok(rows.into_iter().map(Into::into).collect())
+        Ok((rows.into_iter().map(Into::into).collect(), total))
     }
 
     pub async fn mark_zot_messages_read(

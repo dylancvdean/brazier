@@ -19,10 +19,21 @@ struct MemoryRow {
     kind: String,
     pinned: i64,
     tags_json: String,
+    source: String,
     source_conversation_id: Option<String>,
     source_message_id: Option<String>,
     created_at: String,
     updated_at: String,
+}
+
+/// Filters shared by the memory list/search endpoint.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryFilter {
+    pub query: Option<String>,
+    pub kind: Option<String>,
+    pub tag: Option<String>,
+    pub source: Option<String>,
+    pub pinned: Option<bool>,
 }
 
 impl TryFrom<MemoryRow> for Memory {
@@ -37,6 +48,7 @@ impl TryFrom<MemoryRow> for Memory {
             kind: row.kind,
             pinned: row.pinned != 0,
             tags,
+            source: row.source,
             source_conversation_id: row.source_conversation_id,
             source_message_id: row.source_message_id,
             created_at: row.created_at,
@@ -45,8 +57,8 @@ impl TryFrom<MemoryRow> for Memory {
     }
 }
 
-const MEMORY_COLUMNS: &str = "id, text, kind, pinned, tags_json, source_conversation_id,
-     source_message_id, created_at, updated_at";
+const MEMORY_COLUMNS: &str = "id, text, kind, pinned, tags_json, source,
+     source_conversation_id, source_message_id, created_at, updated_at";
 
 impl Database {
     /// All memories, pinned first then most recently updated, bounded to a sane
@@ -103,6 +115,77 @@ impl Database {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// Filtered, paginated editor/search list. Returns the page and the total
+    /// number of matching memories before limit/offset.
+    pub(crate) async fn list_memories_page_of(
+        &self,
+        user_id: &str,
+        filter: &MemoryFilter,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<(Vec<Memory>, i64)> {
+        let query = filter
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let kind = filter
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let tag = filter
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let source = filter
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let pinned = filter.pinned.map(i64::from);
+        let pattern = query.map(|raw| format!("%{}%", Database::escape_like(raw)));
+        let where_clause = "user_id = ?1
+            AND (?2 IS NULL OR kind = ?2)
+            AND (?3 IS NULL OR pinned = ?3)
+            AND (?4 IS NULL OR source = ?4)
+            AND (?5 IS NULL OR text LIKE ?5 ESCAPE '\\' OR tags_json LIKE ?5 ESCAPE '\\')
+            AND (?6 IS NULL OR EXISTS (
+                SELECT 1 FROM json_each(memories.tags_json) WHERE value = ?6
+            ))";
+        let total: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM memories WHERE {where_clause}"
+        ))
+        .bind(user_id)
+        .bind(kind)
+        .bind(pinned)
+        .bind(source)
+        .bind(&pattern)
+        .bind(tag)
+        .fetch_one(&self.pool)
+        .await?;
+        let rows = sqlx::query_as::<_, MemoryRow>(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE {where_clause}
+             ORDER BY pinned DESC, updated_at DESC, rowid DESC LIMIT ?7 OFFSET ?8"
+        ))
+        .bind(user_id)
+        .bind(kind)
+        .bind(pinned)
+        .bind(source)
+        .bind(&pattern)
+        .bind(tag)
+        .bind(limit.clamp(1, 500))
+        .bind(offset.max(0))
+        .fetch_all(&self.pool)
+        .await?;
+        let memories: Vec<Memory> = rows
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<anyhow::Result<_>>()?;
+        Ok((memories, total))
     }
 
     pub(crate) async fn list_memories_for_conversation_of(
@@ -169,18 +252,32 @@ impl Database {
             .unwrap_or("fact");
         let tags = input.tags.unwrap_or_default();
         let tags_json = serde_json::to_string(&tags)?;
+        let source = input
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                if input.source_conversation_id.is_some() || input.source_message_id.is_some() {
+                    "conversation"
+                } else {
+                    "manual"
+                }
+            })
+            .to_owned();
         // Only for a user the host still has: a turn that outlives its
         // user's removal must not leave a memory behind.
         let inserted = sqlx::query(
-            r#"INSERT INTO memories(id, text, kind, pinned, tags_json, source_conversation_id,
-                                    source_message_id, user_id)
-               SELECT ?, ?, ?, ?, ?, ?, ?, id FROM users WHERE id = ?"#,
+            r#"INSERT INTO memories(id, text, kind, pinned, tags_json, source,
+                                    source_conversation_id, source_message_id, user_id)
+               SELECT ?, ?, ?, ?, ?, ?, ?, ?, id FROM users WHERE id = ?"#,
         )
         .bind(&id)
         .bind(&text)
         .bind(kind)
         .bind(i64::from(input.pinned.unwrap_or(false)))
         .bind(tags_json)
+        .bind(&source)
         .bind(&input.source_conversation_id)
         .bind(&input.source_message_id)
         .bind(user_id)
@@ -219,11 +316,23 @@ impl Database {
             next.pinned = pinned;
         }
         if let Some(tags) = update.tags {
-            next.tags = tags;
+            next.tags = tags
+                .into_iter()
+                .map(|tag| tag.trim().to_owned())
+                .filter(|tag| !tag.is_empty())
+                .collect();
+        }
+        if let Some(source) = update
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            next.source = source.to_owned();
         }
         let tags_json = serde_json::to_string(&next.tags)?;
         sqlx::query(
-            r#"UPDATE memories SET text = ?, kind = ?, pinned = ?, tags_json = ?,
+            r#"UPDATE memories SET text = ?, kind = ?, pinned = ?, tags_json = ?, source = ?,
                    updated_at = datetime('now')
                WHERE id = ?"#,
         )
@@ -231,6 +340,7 @@ impl Database {
         .bind(&next.kind)
         .bind(i64::from(next.pinned))
         .bind(tags_json)
+        .bind(&next.source)
         .bind(id)
         .execute(&self.pool)
         .await?;
@@ -292,6 +402,7 @@ mod tests {
             kind: None,
             pinned: None,
             tags: None,
+            source: None,
             source_conversation_id: None,
             source_message_id: None,
         }
@@ -369,6 +480,7 @@ mod tests {
             kind: None,
             pinned: None,
             tags: Some(vec!["health".to_owned()]),
+            source: None,
             source_conversation_id: None,
             source_message_id: None,
         })

@@ -21,7 +21,8 @@ use brazier_protocol::types::{
 
 use crate::{
     blob_store,
-    db::{ConversationExport, CreateRunSnapshot, Database, RunSnapshot},
+    db::{ConversationExport, ConversationSearchMatch, CreateRunSnapshot, Database, RunSnapshot},
+    memory_store::MemoryFilter,
 };
 
 /// The host's owner. Everything stored before users existed is theirs, and
@@ -496,6 +497,16 @@ impl UserStore<'_> {
         self.db.list_conversations_of(self.user_id, query).await
     }
 
+    pub async fn search_conversation_matches(
+        &self,
+        query: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<ConversationSearchMatch>> {
+        self.db
+            .search_conversation_matches_of(self.user_id, query, limit)
+            .await
+    }
+
     pub async fn create_conversation(&self, title: &str) -> anyhow::Result<Conversation> {
         self.db.create_conversation_of(self.user_id, title).await
     }
@@ -746,6 +757,17 @@ impl UserStore<'_> {
         limit: i64,
     ) -> anyhow::Result<Vec<Memory>> {
         self.db.search_memories_of(self.user_id, query, limit).await
+    }
+
+    pub async fn list_memories_page(
+        &self,
+        filter: &MemoryFilter,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<(Vec<Memory>, i64)> {
+        self.db
+            .list_memories_page_of(self.user_id, filter, limit, offset)
+            .await
     }
 
     pub async fn list_memories_for_conversation(
