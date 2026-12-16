@@ -4,10 +4,10 @@ Brazier separates user interface concerns from model and tool execution.
 
 ## Processes and trust boundaries
 
-The Electron main process starts `brazierd` on an ephemeral loopback port. A
-random bearer token is passed to the sandboxed renderer through the minimal
-preload bridge. The renderer has no Node.js integration and cannot create child
-processes.
+The GPUI desktop client starts `brazierd` on an ephemeral loopback port or
+connects to the local daemon already serving its data directory. It authenticates
+requests to that daemon with a local bearer token. A paired client uses its own
+scoped credential.
 
 `brazierd` owns:
 
@@ -216,16 +216,15 @@ application. It reuses model selection, engines, persistence, and the daemon
 API:
 
 ```text
-renderer (sandboxed)  →  Electron main  →  brazierd
-                          HTTP and SSE     policy / sandbox / models
+Desktop client  →  brazierd
+    HTTP and SSE   policy / sandbox / models
 ```
 
-Electron main and native clients use the daemon-hosted
+The desktop client uses the daemon-hosted
 [Agent runs API](agent-api.md). Model calls, tool dispatch, transcripts, and
 the SQLite event journal live in the daemon, so a client can reconnect
-without owning the run lifetime. For split execution and inference, Electron
-saves the selected inference connection on the execution daemon and supplies
-its ID on each run, without exposing credentials to the renderer.
+without owning the run lifetime. The API can also select a saved remote
+inference connection by ID while execution stays on the session's daemon.
 
 Agent runtimes are selected by `runtime_id`. Two modes share the built-in native
 harness (`default simple`):

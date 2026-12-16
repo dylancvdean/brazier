@@ -16,27 +16,17 @@ before downloading a model whose licence restricts use. The bundled Silero VAD m
 
 ## Application shell
 
-**Electron** — MIT (Electron), with bundled Chromium (BSD-3-Clause and others)
-and Node.js (MIT). Electron's own `LICENSES.chromium.html` must ship with a
-packaged build; `electron-builder` includes it.
-
-**React**, **React DOM** — MIT
-**KaTeX** (`katex`) — MIT
-**lucide-react** — ISC
-**Inter** (`@fontsource-variable/inter`) — SIL Open Font License 1.1
-
 **Silero VAD v5** — MIT model (`silero_vad_v5.onnx`)
 Source: https://github.com/snakers4/silero-vad
-Bundled with the Electron renderer and the GPUI desktop client
+Bundled with the GPUI desktop client
 (`apps/gpui/assets/silero_vad_v5.onnx`).
 
-**ONNX Runtime / ONNX Runtime Web** — MIT
+**ONNX Runtime** — MIT
 Source: https://github.com/microsoft/onnxruntime
-The Electron renderer uses ONNX Runtime Web; the GPUI client links ONNX Runtime
-natively through the `ort` crate.
+The GPUI client links ONNX Runtime through the `ort` crate.
 
-These components run the bundled speech detector locally in the renderer and
-desktop client. Captured microphone audio does not leave the machine for voice
+These components run the bundled speech detector locally in the desktop client.
+Captured microphone audio does not leave the machine for voice
 activity detection.
 
 ## Daemon

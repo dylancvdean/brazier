@@ -36,8 +36,7 @@ install_node
 npm install --prefix "$tools" --no-package-lock --ignore-scripts pnpm@11.17.0
 export PATH="$tools/node_modules/.bin:$PATH"
 
-# Only mobile dependencies are needed. Skip the desktop Electron postinstall.
-pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter @brazier/mobile install --frozen-lockfile --ignore-scripts
 pnpm --filter @brazier/mobile --fail-if-no-match check
 pnpm --filter @brazier/mobile --fail-if-no-match test
 # The licences screen reads this file, so it must exist before the app is bundled.

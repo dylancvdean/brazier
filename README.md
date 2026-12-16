@@ -3,15 +3,10 @@
 Brazier is an MIT-licensed desktop client and local API for running open weight AI
 models. It features LLMs with llama.cpp, mlx-lm, mlx-vlm, and vLLM backends; image and video models with stable-diffusion.cpp (and tool integration for LLMs to call them); direct native-tool duplex voice with Fish Realtime1-Mini (vLLM-Omni / Fish MLX), and a sandboxed built-in agent and computer-use harness.
 
-<p align="center">
-  <img src="assets/chat-screenshot.png" alt="Brazier chat workspace" width="49%" />
-  <img src="assets/agent-screenshot.png" alt="Brazier agent workspace" width="49%" />
-</p>
-
 ## Downloads
 
 
-- [Download Brazier for macOS 14+ (Apple Silicon)](https://github.com/dylancvdean/brazier/releases/latest/download/Brazier.dmg) — the GPUI app replaces Brazier Native
+- [Download Brazier for macOS 14+ (Apple Silicon)](https://github.com/dylancvdean/brazier/releases/latest/download/Brazier.dmg)
 - [Download for Linux (AppImage)](https://github.com/dylancvdean/brazier/releases/latest/download/Brazier.AppImage)
 - [Download for Windows (NSIS)](https://github.com/dylancvdean/brazier/releases/latest/download/Brazier-Setup.exe)
 
@@ -20,7 +15,7 @@ models. It features LLMs with llama.cpp, mlx-lm, mlx-vlm, and vLLM backends; ima
 | Feature | Status |
 | --- | --- |
 | Platforms | 🟨 Beta candidates for macOS Apple Silicon, Linux x64, and Windows x64; Windows packaging is experimental |
-| Desktop app | GPUI is the default for development and upcoming desktop packages. The earlier Electron and separate SwiftUI clients remain available. |
+| Desktop app | GPUI powers the desktop app on macOS, Linux, and Windows. |
 | Customization | ✅ Manage → Customization toggles workspace modes and app update preferences |
 | Engines | ✅ llama.cpp, MLX-LM/VLM, stable-diffusion.cpp, whisper.cpp, WhisperKit, Nemotron ASR, vLLM-Omni / Fish MLX realtime voice, and remote OpenAI-compatible servers |
 | Custom engine builds | ✅ Build llama.cpp, MLX, vLLM-Omni, Fish MLX, whisper.cpp, and stable-diffusion.cpp forks from a repository URL on supported platforms |
@@ -48,7 +43,7 @@ managed runtime. stable-diffusion.cpp follows its upstream rolling release strea
 
 ### GPUI desktop
 
-The default development client lives in [apps/gpui](apps/gpui). With Rust 1.100
+The desktop client lives in [apps/gpui](apps/gpui). With Rust 1.100
 and the platform build tools installed, build the client, daemon and safety helper together. Linux builds also need ALSA development headers.
 
 ```sh
@@ -66,33 +61,14 @@ by title, select a model, send with Return or Enter, or use Shift+Enter for a ne
 Click the current host in the sidebar to switch hosts or manage connections.
 Open Downloads with Cmd/Ctrl+J to follow the queue without leaving chat.
 
-The next desktop packages use GPUI for macOS, Linux and Windows. Brazier
-Native remains a separate SwiftUI build. See the [GPUI feature guide](apps/gpui/README.md)
-for supported workflows and remaining differences from the released clients.
-
-### Electron development
-
-Prerequisites are Node.js 24+, pnpm 11+, and Rust 1.100.
+See the [desktop feature guide](apps/gpui/README.md) for supported workflows.
+To reopen onboarding during development:
 
 ```sh
-pnpm install
-cargo test --workspace
-pnpm dev:electron
+BRAZIER_FORCE_WELCOME=1 cargo run --locked -p brazier
 ```
 
-The window has no menu bar, so development builds bind the two things a menu
-would normally provide: `Cmd/Ctrl+R` reloads the renderer and
-`Cmd/Ctrl+Alt+I` toggles developer tools.
-
-
-The first launch asks what you want to use Brazier for, then checks only the
-host tools that choice needs (and can set up Homebrew-based dependencies for
-you on macOS). To reopen it during development:
-
-```sh
-pnpm dev:welcome
-# or: BRAZIER_FORCE_WELCOME=1 pnpm dev:electron
-```
+### Daemon
 
 Run the daemon independently:
 
@@ -114,8 +90,10 @@ guide](docs/releasing.md) for release credentials and signature verification.
 
 The desktop download page supports [Pirate Face model torrents](docs/pirateface.md),
 including an offline catalogue and seeding verified Hugging Face downloads.
-Experimental Voice mode is disabled by default behind build-time flags; the
-same guide documents how to enable development builds.
+
+### Mobile
+
+See the [mobile guide](apps/mobile/README.md) for development and iOS TestFlight builds.
 
 ## Security
 

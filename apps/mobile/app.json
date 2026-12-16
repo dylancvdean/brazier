@@ -3,7 +3,7 @@
     "name": "Brazier",
     "slug": "brazier-mobile",
     "version": "0.1.0",
-    "icon": "../desktop/build/icon.png",
+    "icon": "../../assets/brazier-icon.png",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
     "ios": {

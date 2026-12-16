@@ -1,10 +1,10 @@
 //! Streaming Silero VAD v5 inference over captured microphone frames.
 //!
-//! The model is the same 2.2 MB ONNX file Electron bundles. It wants 16 kHz
+//! The bundled model wants 16 kHz
 //! 512-sample windows, a `[2, 1, 128]` recurrent state tensor, and a sample
 //! rate tensor. Capture frames at 24 kHz or 48 kHz are resampled linearly to
 //! 16 kHz and each model probability is apportioned back onto the original
-//! frames it covered, mirroring `apps/desktop/src/renderer/src/audio/sileroVad.ts`.
+//! frames it covered.
 
 use ort::{
     session::{Session, builder::GraphOptimizationLevel},

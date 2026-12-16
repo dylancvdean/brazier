@@ -2,9 +2,9 @@
  * Runs the agent core on the app's JS thread and talks to the paired host with the app's
  * streaming, certificate-pinned `fetch`.
  */
-import type { WorkerCommandInput, WorkerMessage } from '../../../desktop/src/agent/core/protocol';
-import type { AgentEvent, AgentPermissionMode } from '../../../desktop/src/agent/core/types';
-import { AgentWorkerCore } from '../../../desktop/src/agent/workerCore';
+import type { WorkerCommandInput, WorkerMessage } from './core/protocol';
+import type { AgentEvent, AgentPermissionMode } from './core/types';
+import { AgentWorkerCore } from './workerCore';
 import type { Credential } from '../api.ts';
 import { unreachable } from './unreachable.ts';
 

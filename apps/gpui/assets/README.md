@@ -2,9 +2,7 @@
 
 ## `silero_vad_v5.onnx`
 
-Streaming Silero VAD v5 model used by the GPUI desktop client. It is the same
-file bundled with the Electron renderer at
-`apps/desktop/src/renderer/src/assets/silero_vad_v5.onnx`.
+Streaming Silero VAD v5 model used by the GPUI desktop client.
 
 - Source: https://github.com/snakers4/silero-vad
 - License: MIT (see `THIRD_PARTY_NOTICES.md` at the repository root)

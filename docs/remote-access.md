@@ -56,20 +56,12 @@ that listener to the public internet.
 
 ## Sharing a data directory between local apps
 
-On macOS, Electron and native share saved remote profiles under the local data
-directory in `desktop-connections.json`. Both use the bundled daemon's
-`desktop-connections` helper over private pipes. It locks profile updates and
-stores credentials in the same Keychain service; the JSON file contains only
-metadata and credential references. Certificate pins, host identity, and agent
-execution preferences travel with the profile. Each app keeps its own active
-connection selection. Edits in the other app do not redirect an already-open
-conversation; select the saved host again to apply changes to that app's session.
-
-The first launch imports that app's previous profiles without replacing shared
-edits. Each source is imported once, so opening an older profile store cannot
-bring back a connection that was later forgotten in the other app. Legacy files
-and Keychain entries remain available for recovery. Open Connections again to
-refresh native's displayed list after changes in Electron.
+The desktop app reads saved remote profiles from `desktop-connections.json`
+in the local data directory. It uses the bundled daemon's
+`desktop-connections` helper over private pipes. The helper locks profile
+updates and stores credentials in the operating-system credential store; the
+JSON file contains only metadata and credential references. Certificate pins,
+host identity, and agent execution preferences travel with the profile.
 
 Only one current `brazierd` process may own a data directory at a time. Its
 OS-backed `daemon.lock` is held for the process lifetime, including for
@@ -96,9 +88,9 @@ made in the launching app rather than silently restarting an adopted daemon.
 
 ## Owner and paired clients
 
-Both desktop apps can scan pairing QR codes with a webcam or accept a pasted invitation. Scanning opens the same invitation review before a credential is claimed. Camera access is requested when scanning starts, and capture stops when the scan finishes or is cancelled. The native Mac app's invitation form also lets you select Tailscale explicitly; the receiving device must be on the same tailnet.
+The desktop app can scan pairing QR codes with a webcam or accept a pasted invitation. Scanning opens the same invitation review before a credential is claimed. Camera access is requested when scanning starts, and capture stops when the scan finishes or is cancelled.
 
-Device names are optional when creating invitations. An unnamed invitation takes the receiving device's system name automatically on Electron, native macOS and mobile. A name supplied by the host is preserved. The creation API accepts an omitted or blank `client_name`; the claim API accepts the receiving system name as `client_name`. Older clients that omit it receive the fallback label “Brazier device”. Scope grants and user ownership still come from the invitation.
+Device names are optional when creating invitations. The desktop and mobile apps supply a device name when claiming an unnamed invitation. A name supplied by the host is preserved. The creation API accepts an omitted or blank `client_name`; the claim API accepts the receiving device name as `client_name`. Clients that omit it receive the fallback label “Brazier device”. Scope grants and user ownership still come from the invitation.
 
 Service mode creates an owner-only bootstrap key at
 `<data-dir>/service/api-key` when deployment tooling does not supply one. Owner
@@ -107,12 +99,9 @@ own paired credentials instead of a copy of that owner key.
 
 The service key and ready descriptor are created with owner-only permissions on
 Unix and a protected owner-only DACL on Windows. Desktop connection profiles
-encrypt remote credentials through the operating-system credential store and
-never return them to the renderer; the main process injects the active bearer
-only for requests to the exact selected daemon origin. If a secure credential
-store is locked or unavailable (including Electron's Linux `basic_text`
-fallback), Brazier starts in Local recovery mode and refuses to consume a
-one-time pairing code or persist a remote credential.
+store remote credentials in the operating-system credential store. If it is
+locked or unavailable, a desktop pairing may last only for the current session;
+unlock the store to save a connection.
 
 Each data directory also receives a stable daemon instance UUID. Set a human
 label with `--daemon-name` or `BRAZIER_DAEMON_NAME`; authenticated

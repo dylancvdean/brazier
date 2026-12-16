@@ -88,7 +88,7 @@ Choose a host before opening **Manage**. Use **Save Changes** to apply edits and
 - **Customization → Desktop updates** offers Sparkle update checks (macOS release bundles) or signed manifest downloads (Windows and Linux AppImage). Older builds without Sparkle need one manual replacement. macOS debug and plain Cargo builds cannot update in place. On installed Windows and writable Linux AppImage builds, choose **Download update**, then **Install and restart**; installation always asks for confirmation. Brazier checks the signed manifest and package checksum before installation. Arch packages update through the system package manager.
 - **Support** shows the host and client versions, redaction details, and a Reveal in File Manager action for the saved diagnostic ZIP. Copy a version summary or save the redacted bundle to Downloads or a chosen path.
 
-## Remaining differences
+## Current limits
 
 The GPUI client processes one interactive request at a time. It uses prompted
 JSON for computer actions and requires manual approval for input. OpenAI Server requires authentication by default and issues individually revocable inference keys. Network access still requires a key even if plaintext HTTP is explicitly enabled. A key also grants access to that user's chat history and memories through the host's regular API. Desktop Updates offers automatic checks and downloads in supported release packages; installation still requires confirmation. System packages use their package manager. **Support** can export a redacted bundle to a location you choose or recover the local daemon.
