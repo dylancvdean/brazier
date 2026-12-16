@@ -224,6 +224,9 @@ struct Desktop {
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<Picker, Bounds<Pixels>>>>,
     overlay_focus: FocusHandle,
     filter: Entity<InputState>,
+    manage_filter: Entity<InputState>,
+    manage_selected: usize,
+    palette_recents: Vec<String>,
     picker_scroll: ScrollHandle,
     selected_index: usize,
     agent_sessions: Vec<Value>,
@@ -328,6 +331,14 @@ struct Desktop {
     _delete_confirm_blur: Subscription,
     sidebar_resize_focus: FocusHandle,
     window_save_generation: u64,
+    window_title_applied: String,
+    menu_capabilities: shell::MenuCapabilities,
+    status_details_open: bool,
+    notice_details_open: bool,
+    status_timestamp: i64,
+    notice_timestamp: i64,
+    last_status_seen: String,
+    last_notice_seen: String,
     menu_bar: Option<Entity<gpui_kit::component::menu::AppMenuBar>>,
     chat_revision: u64,
     queued_in_flight: std::collections::HashMap<String, (uuid::Uuid, tokio::task::AbortHandle)>,
@@ -759,6 +770,16 @@ impl Desktop {
             }
         })
         .detach();
+        let manage_filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter Manage…")
+        });
+        cx.subscribe(&manage_filter, |v, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                v.manage_selected = 0;
+                cx.notify();
+            }
+        })
+        .detach();
         let draft = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 7)
@@ -1059,6 +1080,14 @@ impl Desktop {
             _delete_confirm_blur,
             sidebar_resize_focus: cx.focus_handle(),
             window_save_generation: 0,
+            window_title_applied: String::new(),
+            menu_capabilities: shell::MenuCapabilities::default(),
+            status_details_open: false,
+            notice_details_open: false,
+            status_timestamp: 0,
+            notice_timestamp: 0,
+            last_status_seen: String::new(),
+            last_notice_seen: String::new(),
             menu_bar,
             appearance,
             new_title: None,
@@ -1095,6 +1124,9 @@ impl Desktop {
             composer_bounds: Default::default(),
             overlay_focus: cx.focus_handle(),
             filter,
+            manage_filter,
+            manage_selected: 0,
+            palette_recents: Vec::new(),
             selected_index: 0,
             picker_scroll: ScrollHandle::new(),
             agent_sessions: vec![],
@@ -1129,7 +1161,13 @@ impl Desktop {
         if cfg!(test) {
             return;
         }
-        let bounds = window.window_bounds().get_bounds();
+        let window_bounds = window.window_bounds();
+        if matches!(window_bounds, WindowBounds::Fullscreen(_)) {
+            return;
+        }
+        let maximized = matches!(window_bounds, WindowBounds::Maximized(_))
+            || window.is_maximized();
+        let bounds = window_bounds.get_bounds();
         let mut prefs = self.appearance.clone();
         if !prefs.is_object() {
             prefs = serde_json::json!({});
@@ -1138,6 +1176,7 @@ impl Desktop {
         prefs["window_height"] = serde_json::json!(bounds.size.height.as_f32());
         prefs["window_x"] = serde_json::json!(bounds.origin.x.as_f32());
         prefs["window_y"] = serde_json::json!(bounds.origin.y.as_f32());
+        prefs["window_maximized"] = serde_json::json!(maximized);
         if settings::appearance::save(&prefs).is_ok() {
             self.appearance = prefs;
         }
@@ -1197,6 +1236,223 @@ impl Desktop {
             self.draft.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
+    }
+
+    fn error_details_box(
+        &self,
+        id: &'static str,
+        text_id: &'static str,
+        raw: &str,
+        cx: &App,
+    ) -> AnyElement {
+        let escaped = raw
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let details = div()
+            .id(id)
+            .mx(px(space::MD))
+            .mb(px(space::SM))
+            .max_h(px(144.))
+            .overflow_y_scroll()
+            .rounded(px(radius::CONTROL))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted)
+            .p(px(space::SM))
+            .child(
+                gpui_kit::component::text::TextView::html(
+                    text_id,
+                    format!("<pre>{escaped}</pre>"),
+                )
+                .selectable(true)
+                .text_size(px(12.)),
+            );
+        #[cfg(test)]
+        let details = {
+            use gpui_kit::TestSupportExt as _;
+            details.test_support()
+        };
+        details.into_any_element()
+    }
+
+    fn error_banner(&self, key: &'static str, raw: &str, cx: &Context<Self>) -> Div {
+        let (summary, details) = error_summary_and_details(raw);
+        let kind = notice_kind_for_text(raw);
+        let (
+            toggle_id,
+            copy_id,
+            details_id,
+            details_text_id,
+            copy_key,
+            dismiss_id,
+        ) = match key {
+            "notice" => (
+                "notice-details-toggle",
+                "copy-notice-details",
+                "notice-details",
+                "notice-details-text",
+                "copy-notice-details",
+                "dismiss-notice",
+            ),
+            _ => (
+                "status-details-toggle",
+                "copy-status-details",
+                "status-details",
+                "status-details-text",
+                "copy-status-details",
+                "dismiss-status",
+            ),
+        };
+        let open = match key {
+            "notice" => self.notice_details_open,
+            _ => self.status_details_open,
+        };
+        let stamp = match key {
+            "notice" => self.notice_timestamp,
+            _ => self.status_timestamp,
+        };
+        let copied = self.copy_feedback_is_copied(copy_key);
+        let mut controls = row().gap(px(2.)).items_center().flex_shrink_0();
+        if stamp > 0 {
+            controls = controls.child(
+                div()
+                    .pr(px(space::XS))
+                    .text_size(px(type_scale::CAPTION))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format_clock_local_secs(stamp)),
+            );
+        }
+        if details.is_some() {
+            let toggle_label = if open { "Hide details" } else { "Details" };
+            controls = controls
+                .child(
+                    control(toggle_id, toggle_label, false, cx)
+                        .small()
+                        .tooltip(if open {
+                            "Hide the raw error"
+                        } else {
+                            "Show the raw error"
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if key == "notice" {
+                                v.notice_details_open = !v.notice_details_open;
+                            } else {
+                                v.status_details_open = !v.status_details_open;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_button(
+                        copy_id,
+                        if copied { Glyph::Check } else { Glyph::Copy },
+                        if copied {
+                            "Copied".to_owned()
+                        } else {
+                            "Copy error details".to_owned()
+                        },
+                    )
+                    .ghost()
+                    .size(px(ember::size::ICON_TARGET))
+                    .on_click(cx.listener({
+                        let raw = raw.to_owned();
+                        move |v, _, _, cx| {
+                            v.copy_to_clipboard(copy_key, raw.clone(), cx);
+                        }
+                    })),
+                );
+        }
+        controls = controls.child(
+            icon_button(dismiss_id, Glyph::X, "Dismiss")
+                .ghost()
+                .size(px(ember::size::ICON_TARGET))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    if key == "notice" {
+                        v.notice.clear();
+                        v.notice_details_open = false;
+                    } else {
+                        v.status.clear();
+                        v.status_details_open = false;
+                    }
+                    cx.notify();
+                })),
+        );
+        let mut stack = column()
+            .w_full()
+            .child(notice_kind(summary, kind, cx).child(controls));
+        if open && let Some(details) = details {
+            stack = stack.child(self.error_details_box(details_id, details_text_id, &details, cx));
+        }
+        stack
+    }
+
+    pub(crate) fn window_title_text(&self) -> String {
+        let page = self.loading_page.as_ref().unwrap_or(&self.page);
+        if *page == Page::Chat {
+            if self.options.private {
+                return "Incognito — Brazier".into();
+            }
+            if self.chat.is_empty() {
+                return "New Chat — Brazier".into();
+            }
+            let title = self
+                .chats
+                .iter()
+                .find(|chat| chat["id"] == self.chat)
+                .map(|chat| text(&chat["title"]))
+                .filter(|title| !title.trim().is_empty())
+                .or_else(|| {
+                    self.new_title
+                        .as_ref()
+                        .filter(|title| !title.trim().is_empty())
+                        .cloned()
+                })
+                .unwrap_or_else(|| "Untitled chat".into());
+            let title = title.replace(['\n', '\r'], " ");
+            return format!("{} — Brazier", title.trim());
+        }
+        let label = match page {
+            Page::Agent(id) => self
+                .agent_sessions
+                .iter()
+                .find(|session| session["id"] == id.as_str())
+                .map(|session| text(&session["title"]))
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| "Agent session".into()),
+            Page::Steps(_) => {
+                let title = text(&self.panel["session"]["title"]).trim().to_owned();
+                if title.is_empty() {
+                    "Computer steps".into()
+                } else {
+                    title
+                }
+            }
+            other => other.label().to_owned(),
+        };
+        if label.is_empty() || label.eq_ignore_ascii_case("Brazier") {
+            "Brazier".into()
+        } else {
+            format!("{} — Brazier", label)
+        }
+    }
+
+    fn sync_chrome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = now_unix_secs();
+        if self.status != self.last_status_seen {
+            self.last_status_seen = self.status.clone();
+            self.status_timestamp = if self.status.is_empty() { 0 } else { now };
+        }
+        if self.notice != self.last_notice_seen {
+            self.last_notice_seen = self.notice.clone();
+            self.notice_timestamp = if self.notice.is_empty() { 0 } else { now };
+        }
+        let title = self.window_title_text();
+        if self.window_title_applied != title {
+            window.set_window_title(&title);
+            self.window_title_applied = title;
+        }
+        self.sync_menu_capabilities(cx);
     }
 
     fn fatal_panel(&self, error: &str, cx: &Context<Self>) -> AnyElement {
@@ -2104,7 +2360,6 @@ impl Desktop {
             self.status.clear();
             self.page = Page::Customization;
             self.manage_page = Page::Customization;
-            self.sidebar_visible = true;
             self.panel = Value::Null;
             self.settings = Default::default();
             self.persist_manage_page();
@@ -2692,7 +2947,9 @@ impl Desktop {
             Event::Forgotten(id) => {
                 self.connections.clear_edit(&id, window, cx);
                 self.hosts.saved.retain(|p| p.id != id);
+                self.hosts.health.remove(&hosts::profile_health_key(&id));
                 self.connections.confirm = None;
+                self.notice = "Forgot saved host.".into();
             }
             Event::Polled(error) => {
                 self.polling = false;
@@ -3263,6 +3520,9 @@ impl Desktop {
             Event::Host(generation, host, profile, warning) => {
                 self.connection_generation = generation;
                 self.queue_client = None;
+                self.hosts.health.clear();
+                self.hosts.access = Value::Null;
+                self.hosts.probe_generation = self.hosts.probe_generation.wrapping_add(1);
                 self.residency = Value::Null;
                 self.model_operation = None;
                 self.model_picker_profiles = Value::Null;
@@ -3896,6 +4156,7 @@ impl Desktop {
                         let _ = self.jobs.send(Job::Open(id));
                     }
                 }
+                self.probe_active_access(cx);
                 self.load_library_extras(cx);
                 if !self
                     .models
@@ -4318,6 +4579,7 @@ impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.delete_confirm.expire(std::time::Instant::now());
         self.schedule_notice_auto_dismiss(cx);
+        self.sync_chrome(window, cx);
         if let Some((id, _)) = &self.computer.fullscreen
             && self.page != Page::Steps(id.clone())
         {
@@ -4385,50 +4647,66 @@ impl Render for Desktop {
             pane = pane.child(banner);
         }
         if let Some(error) = &self.sync_error {
-            pane = pane.child(
-                notice(error, cx).child(
-                    icon_button("dismiss-sync", Glyph::X, "Dismiss")
+            let (summary, details) = error_summary_and_details(error);
+            let mut banner = notice(&summary, cx).child(
+                icon_button("dismiss-sync", Glyph::X, "Dismiss")
+                    .ghost()
+                    .size(px(ember::size::ICON_TARGET))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.sync_error = None;
+                        cx.notify();
+                    })),
+            );
+            if let Some(details) = details {
+                banner = banner.child(
+                    icon_button("copy-sync-details", Glyph::Copy, "Copy error details")
                         .ghost()
                         .size(px(ember::size::ICON_TARGET))
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.sync_error = None;
-                            cx.notify();
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.copy_to_clipboard("copy-sync-details", details.clone(), cx);
                         })),
-                ),
-            );
+                );
+            }
+            pane = pane.child(banner);
         }
         if self.fatal.is_none() && self.loading_page.is_none() && !self.status.is_empty() {
-            let banner = if self.page == Page::Chat
-                && (notice_kind_for_text(&self.status) == NoticeKind::Error
-                    || self.status.contains('\n'))
-            {
-                self.chat_status_notice(cx)
-            } else {
-                notice(&self.status, cx)
-            };
-            let status_role = if notice_kind_for_text(&self.status) == NoticeKind::Error {
+            let raw = self.status.clone();
+            let status_role = if notice_kind_for_text(&raw) == NoticeKind::Error {
                 Role::Alert
             } else {
                 Role::Status
             };
-            pane = pane.child(
-                div()
-                    .id("status-notice")
-                    .w_full()
-                    .role(status_role)
-                    .child(banner.child(
-                        icon_button("dismiss-status", Glyph::X, "Dismiss")
-                            .ghost()
-                            .size(px(ember::size::ICON_TARGET))
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.status.clear();
-                                cx.notify();
-                            })),
-                    )),
-            )
+            let banner = if self.page == Page::Chat
+                && (notice_kind_for_text(&raw) == NoticeKind::Error || raw.contains('\n'))
+            {
+                self.chat_status_notice(cx)
+                    .when(self.status_timestamp > 0, |banner| {
+                        banner.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(type_scale::CAPTION))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format_clock_local_secs(self.status_timestamp)),
+                        )
+                    })
+                    .child(
+                    icon_button("dismiss-status", Glyph::X, "Dismiss")
+                        .ghost()
+                        .size(px(ember::size::ICON_TARGET))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.status.clear();
+                            v.status_details_open = false;
+                            cx.notify();
+                        })),
+                )
+            } else {
+                self.error_banner("status", &raw, cx)
+            };
+            pane = pane.child(div().id("status-notice").w_full().role(status_role).child(banner))
         }
         if !self.notice.is_empty() {
-            let kind = notice_kind_for_text(&self.notice);
+            let raw = self.notice.clone();
+            let kind = notice_kind_for_text(&raw);
             pane = pane.child(
                 div()
                     .id("app-notice")
@@ -4438,17 +4716,7 @@ impl Render for Desktop {
                     } else {
                         Role::Status
                     })
-                    .child(
-                        notice(&self.notice, cx).child(
-                            icon_button("dismiss-notice", Glyph::X, "Dismiss")
-                                .ghost()
-                                .size(px(ember::size::ICON_TARGET))
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.notice.clear();
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
+                    .child(self.error_banner("notice", &raw, cx)),
             )
         }
         if let Some(activity) = self.generation_activity_banner(cx)
@@ -4713,7 +4981,7 @@ impl Render for Desktop {
             root = root.child(tray);
         }
         if self.picker.is_some() {
-            root = root.child(self.picker_overlay(cx));
+            root = root.child(self.picker_overlay(window, cx));
         }
         if let Some(preview) = self.chat_image_overlay(cx) {
             root = root.child(preview);
@@ -4778,15 +5046,25 @@ fn main() {
             px(saved["window_width"].as_f64().unwrap_or(1280.) as f32).max(min_size.width),
             px(saved["window_height"].as_f64().unwrap_or(780.) as f32).max(min_size.height),
         );
-        let window_bounds = match (
+        let display = cx
+            .primary_display()
+            .map(|display| display.visible_bounds());
+        let restore = match (
             saved["window_x"].as_f64(),
             saved["window_y"].as_f64(),
         ) {
-            (Some(x), Some(y)) => WindowBounds::Windowed(Bounds::new(
+            (Some(x), Some(y)) => Bounds::new(
                 point(px(x as f32), px(y as f32)),
                 saved_size,
-            )),
-            _ => WindowBounds::Windowed(Bounds::centered(None, saved_size, cx)),
+            ),
+            _ => WindowBounds::centered(None, saved_size, cx).get_bounds(),
+        };
+        let restore = shell::clamp_window_bounds(restore, display, min_size);
+        let maximized = saved["window_maximized"].as_bool().unwrap_or(false);
+        let window_bounds = if maximized {
+            WindowBounds::Maximized(restore)
+        } else {
+            WindowBounds::Windowed(restore)
         };
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
