@@ -55,7 +55,12 @@ impl Desktop {
             return;
         }
         let prompt = self.fields.agent.read(cx).value().trim().to_string();
-        if prompt.is_empty() {
+        let images: Vec<String> = self
+            .agent_images
+            .iter()
+            .map(|image| image.data_url.clone())
+            .collect();
+        if prompt.is_empty() && images.is_empty() {
             return;
         }
         let active = entries(&self.panel["runs"]).iter()
@@ -99,11 +104,17 @@ impl Desktop {
             if let Some(run) = active {
                 if session::interrupted_run(run) {
                     self.notice = "Resume or discard the interrupted run first.".into();
+                } else if !images.is_empty() {
+                    self.notice = "Wait for the current run to finish before attaching images. Queued follow-ups carry text only.".into();
                 } else {
                     self.queue_agent(id, interrupt.then(|| text(&run["id"])), window, cx);
                 }
             } else {
-                self.start(Job::Work(A::Run(id, prompt)));
+                self.agent_images.clear();
+                self.agent_audio.clear();
+                self.status.clear();
+                self.start(Job::Work(A::Run(id, prompt, images)));
+                self.agent_scroll_to_bottom();
             }
         } else {
             self.submit_agent(cx);

@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use workspace::Action as A;
 
 pub(crate) fn transfer_ops(job: &Value) -> &'static [&'static str] {
@@ -39,16 +40,33 @@ pub struct Fields {
     pub(crate) desktop: Entity<InputState>,
     pub(crate) browser: Entity<InputState>,
     pub(super) agent: Entity<TextareaState>,
+    #[allow(dead_code)]
     pub(crate) agent_note: Entity<InputState>,
+    pub(crate) agent_notes: Vec<Entity<InputState>>,
+    pub(crate) agent_search: Entity<InputState>,
+    pub(crate) agent_rename: Entity<InputState>,
     pub(super) generate: Entity<TextareaState>,
     pub(crate) memory_search: Entity<InputState>,
     pub(crate) search: Entity<InputState>,
     pub memory: Entity<InputState>,
     pub(crate) title: Entity<InputState>,
 }
+pub(crate) fn agent_note_slot(approval_id: &str) -> usize {
+    let mut hash = 2166136261u32;
+    for byte in approval_id.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(16777619);
+    }
+    (hash as usize) % 8
+}
+
 impl Fields {
     pub fn clear_title(&self, w: &mut Window, cx: &mut Context<Desktop>) {
         self.title.update(cx, |s, cx| s.set_value("", w, cx))
+    }
+
+    pub(crate) fn agent_note_for(&self, approval_id: &str) -> &Entity<InputState> {
+        &self.agent_notes[agent_note_slot(approval_id)]
     }
     pub fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let generate = cx.new(|cx| {
@@ -78,6 +96,20 @@ impl Fields {
             }
         })
         .detach();
+        let agent_notes = (0..8)
+            .map(|_| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("Optional note for the agent (shown when you deny)…")
+                })
+            })
+            .collect();
+        let agent_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search agent sessions"));
+        cx.subscribe(&agent_search, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
+        let agent_rename = cx.new(|cx| InputState::new(window, cx).placeholder("Session title"));
+        cx.subscribe(&agent_rename, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         let zot = cx.new(|cx| InputState::new(window, cx).placeholder("New Zot name"));
         cx.subscribe(&zot, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
@@ -101,6 +133,9 @@ impl Fields {
             browser: field("What should the browser do?"),
             agent,
             agent_note: field("Optional note for the agent (shown when you deny)…"),
+            agent_notes,
+            agent_search,
+            agent_rename,
             memory_search: field("Search memories"),
             generate,
             search: field("Search Hugging Face for GGUF models"),
@@ -235,6 +270,7 @@ impl Desktop {
                                 .ghost()
                                 .tooltip("New task")
                                 .on_click(cx.listener(|v, _, _, cx| {
+                                    v.agent_rename_id = None;
                                     v.start(Job::Work(A::Visit(Page::Agents)));
                                     cx.notify()
                                 })),
@@ -252,6 +288,22 @@ impl Desktop {
                         )
                     }),
             );
+        if agent_page {
+            list = list.child(
+                div().px_1().pb_1().child(
+                    crate::ember::field(&self.fields.agent_search, cx)
+                        .small()
+                        .text_size(px(type_scale::LABEL))
+                        .min_h(px(27.))
+                        .prefix(
+                            Icon::new(Glyph::Search)
+                                .with_size(px(13.))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .cleanable(true),
+                ),
+            );
+        }
         if self.page == Page::Zots {
             return list.child(self.zots_sidebar_list(cx));
         }
@@ -285,9 +337,54 @@ impl Desktop {
             );
             return list;
         }
+        if agent_page {
+            let query = self.fields.agent_search.read(cx).value().to_lowercase();
+            let filtered: Vec<(usize, &Value)> = items
+                .into_iter()
+                .enumerate()
+                .filter(|(_, item)| agent_session_matches(item, &query))
+                .collect();
+            if filtered.is_empty() {
+                return list.child(
+                    div()
+                        .px(px(10.))
+                        .py_3()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No matching agent sessions"),
+                );
+            }
+            let mut groups: Vec<(String, Vec<(usize, &Value)>)> = Vec::new();
+            for (index, item) in filtered {
+                let label = agent_group_label(item);
+                if let Some((_, group)) = groups.iter_mut().find(|(name, _)| *name == label) {
+                    group.push((index, item));
+                } else {
+                    groups.push((label, vec![(index, item)]));
+                }
+            }
+            let show_groups = groups.len() > 1
+                || groups
+                    .first()
+                    .is_some_and(|(label, _)| !label.is_empty());
+            let weak = cx.weak_entity();
+            for (group_label, group_items) in groups {
+                if show_groups && !group_label.is_empty() {
+                    list = list.child(
+                        crate::ember::section_label(group_label, cx)
+                            .px(px(8.))
+                            .pt(px(6.)),
+                    );
+                }
+                for (i, item) in group_items {
+                    list = list.child(self.agent_history_row(i, item, &weak, cx));
+                }
+            }
+            return list;
+        }
         for (i, item) in items.iter().enumerate() {
             let id = text(&item["id"]);
-            let label = if agent_page || computer_page {
+            let label = if computer_page {
                 text(&item["title"])
             } else {
                 text(&item["name"])
@@ -297,43 +394,24 @@ impl Desktop {
             } else {
                 label
             };
-            let action = match self.page {
-                Page::Agents | Page::Agent(_) => A::Visit(Page::Agent(id.clone())),
-                Page::Computer | Page::Steps(_) => A::Visit(Page::Steps(id.clone())),
-                _ => {
-                    list = list.child(
-                        row()
-                            .px_2()
-                            .gap_2()
-                            .h(px(32.))
-                            .child(
-                                Icon::new(Glyph::Sparkles)
-                                    .small()
-                                    .text_color(cx.theme().primary),
-                            )
-                            .child(div().truncate().child(label)),
-                    );
-                    continue;
-                }
+            let action = if computer_page {
+                A::Visit(Page::Steps(id.clone()))
+            } else {
+                list = list.child(
+                    row()
+                        .px_2()
+                        .gap_2()
+                        .h(px(32.))
+                        .child(
+                            Icon::new(Glyph::Sparkles)
+                                .small()
+                                .text_color(cx.theme().primary),
+                        )
+                        .child(div().truncate().child(label)),
+                );
+                continue;
             };
-            let detail = if agent_page {
-                if self.paused_queues.contains(&id) {
-                    "Queue paused".into()
-                } else if let Some(q) = self.followups.get(&id).filter(|q| !q.is_empty()) {
-                    format!("{} queued", q.len())
-                } else {
-                    let status = text(&item["last_run_status"]);
-                    let branch = text(&item["runtime_metadata"]["worktree"]["branch"]);
-                    let mut parts = Vec::new();
-                    if !status.is_empty() {
-                        parts.push(agent_status_label(&status));
-                    }
-                    if !branch.is_empty() {
-                        parts.push(branch);
-                    }
-                    parts.join(" · ")
-                }
-            } else if computer_page {
+            let detail = if computer_page {
                 let target = text(&item["target"]);
                 let running = item["status"] == "running" || item["running"] == true;
                 let mut parts = Vec::new();
@@ -352,18 +430,13 @@ impl Desktop {
                 text(&item["last_run_status"])
             };
             let active = match &self.page {
-                Page::Agent(current) if agent_page => current == &id,
                 Page::Steps(current) if computer_page => current == &id,
                 _ => false,
             };
-            let icon = if computer_page {
-                if text(&item["target"]) == "desktop" {
-                    Glyph::Monitor
-                } else {
-                    Glyph::Globe
-                }
+            let icon = if text(&item["target"]) == "desktop" {
+                Glyph::Monitor
             } else {
-                Glyph::Bot
+                Glyph::Globe
             };
             list = list.child(
                 crate::ember::button(("history-item", i))
@@ -424,11 +497,247 @@ impl Desktop {
         list
     }
 
+    fn agent_history_row(
+        &self,
+        i: usize,
+        item: &Value,
+        weak: &gpui_kit::WeakEntity<Desktop>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let id = text(&item["id"]);
+        let raw_label = text(&item["title"]);
+        let label = if raw_label.trim().is_empty() {
+            "Untitled".to_owned()
+        } else {
+            raw_label.clone()
+        };
+        let renaming = self.agent_rename_id.as_deref() == Some(id.as_str());
+        if renaming {
+            let save_id = id.clone();
+            let cancel_id = id.clone();
+            return row()
+                .gap_1()
+                .px(px(4.))
+                .py(px(2.))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        crate::ember::field(&self.fields.agent_rename, cx)
+                            .small()
+                            .text_size(px(type_scale::LABEL)),
+                    ),
+                )
+                .child(
+                    icon_button("agent-rename-save", Glyph::Check, "Save name")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            let title = v.fields.agent_rename.read(cx).value().trim().to_owned();
+                            if title.is_empty() {
+                                v.notice = "Enter a session title.".into();
+                                cx.notify();
+                            } else {
+                                v.rename_agent_session(save_id.clone(), title, cx);
+                            }
+                        })),
+                )
+                .child(
+                    icon_button("agent-rename-cancel", Glyph::X, "Cancel rename").on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            let _ = &cancel_id;
+                            v.agent_rename_id = None;
+                            cx.notify();
+                        }),
+                    ),
+                );
+        }
+        let detail = if self.paused_queues.contains(&id) {
+            "Queue paused".into()
+        } else if let Some(q) = self.followups.get(&id).filter(|q| !q.is_empty()) {
+            format!("{} queued", q.len())
+        } else {
+            let status = text(&item["last_run_status"]);
+            let branch = text(&item["runtime_metadata"]["worktree"]["branch"]);
+            let mut parts = Vec::new();
+            if !status.is_empty() {
+                parts.push(agent_status_label(&status));
+            }
+            if !branch.is_empty() {
+                parts.push(branch);
+            }
+            if let Some(outcome) = self.agent_outcomes.get(&id)
+                && matches!(status.as_str(), "completed" | "failed" | "cancelled" | "interrupted")
+            {
+                let preview: String = outcome
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(60)
+                    .collect();
+                if !preview.is_empty() {
+                    parts.push(preview);
+                }
+            }
+            parts.join(" · ")
+        };
+        let active = matches!(&self.page, Page::Agent(current) if current == &id);
+        let running = self.agent_session_running(&id) || self.agent_running_live(&id);
+        let icon = if running { Glyph::Bot } else { Glyph::Bot };
+        let open_id = id.clone();
+        let open_click = id.clone();
+        let stop_click = id.clone();
+        let rename_id = id.clone();
+        let rename_title = label.clone();
+        let stop_id = id.clone();
+        let delete_id = id.clone();
+        let open_weak = weak.clone();
+        let rename_weak = weak.clone();
+        let stop_weak = weak.clone();
+        let delete_weak = weak.clone();
+        let running_menu = running;
+        let row_wrapper = row()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .child(
+                crate::ember::button(("history-item", i))
+                    .ghost()
+                    .cursor_pointer()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(if detail.is_empty() { ember::size::LIST_ROW } else { ember::size::HISTORY_ROW }))
+                    .px(px(8.))
+                    .rounded(px(radius::CONTROL))
+                    .when(active, |b| {
+                        b.bg(cx.theme().accent).text_color(cx.theme().primary)
+                    })
+                    .toggled(active)
+                    .tooltip(label.clone())
+                    .accessibility_label(label.clone())
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                Icon::new(icon).small().text_color(if active {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().muted_foreground
+                                }),
+                            )
+                            .child(
+                                column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .truncate()
+                                            .child(label.clone()),
+                                    )
+                                    .when(!detail.is_empty(), |d| {
+                                        d.child(
+                                            ember::ellipsis(("history-detail", i), detail.clone(), cx)
+                                                .text_size(px(type_scale::CAPTION))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .line_height(relative(1.4)),
+                                        )
+                                    }),
+                            )
+                            .when(running, |r| {
+                                r.child(
+                                    self.followups
+                                        .get(&id)
+                                        .filter(|q| !q.is_empty())
+                                        .map(|_| ember::badge("Queued", ember::Tone::Info, cx))
+                                        .unwrap_or_else(|| ember::badge("Running", ember::Tone::Info, cx)),
+                                )
+                            }),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.agent_rename_id = None;
+                        v.start(Job::Work(A::Visit(Page::Agent(open_click.clone()))));
+                        cx.notify()
+                    })),
+            )
+            .when(running, |r| {
+                r.child(
+                    icon_button(("agent-stop-sidebar", i), Glyph::Square, "Stop task")
+                        .tooltip("Stop this running task")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.stop_agent_session(stop_click.clone(), cx);
+                        })),
+                )
+            });
+        div().child(row_wrapper.context_menu(move |menu, _, _| {
+            let open = open_id.clone();
+            let open_weak = open_weak.clone();
+            let rename = rename_id.clone();
+            let rename_title = rename_title.clone();
+            let rename_weak = rename_weak.clone();
+            let stop = stop_id.clone();
+            let stop_weak = stop_weak.clone();
+            let delete = delete_id.clone();
+            let delete_weak = delete_weak.clone();
+            menu.item(PopupMenuItem::new("Open task").on_click(move |_, _, cx| {
+                let open = open.clone();
+                let _ = open_weak.update(cx, |v, cx| {
+                    v.agent_rename_id = None;
+                    v.start(Job::Work(A::Visit(Page::Agent(open.clone()))));
+                    cx.notify();
+                });
+            }))
+            .item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
+                let rename = rename.clone();
+                let title = rename_title.clone();
+                let _ = rename_weak.update(cx, |v, cx| {
+                    v.agent_rename_id = Some(rename.clone());
+                    v.fields.agent_rename.update(cx, |field, cx| {
+                        field.set_value(title.clone(), window, cx);
+                    });
+                    v.fields
+                        .agent_rename
+                        .read(cx)
+                        .focus_handle(cx)
+                        .focus(window, cx);
+                    cx.notify();
+                });
+            }))
+            .when(running_menu, |menu| {
+                menu.item(PopupMenuItem::new("Stop task").on_click(move |_, _, cx| {
+                    let stop = stop.clone();
+                    let _ = stop_weak.update(cx, |v, cx| {
+                        v.stop_agent_session(stop.clone(), cx);
+                    });
+                }))
+            })
+            .separator()
+            .item(
+                PopupMenuItem::new("Delete session")
+                    .danger()
+                    .on_click(move |_, window, cx| {
+                        let delete = delete.clone();
+                        let _ = delete_weak.update(cx, |v, cx| {
+                            v.confirm_delete_agent(delete.clone(), window, cx);
+                        });
+                    }),
+            )
+        }))
+    }
+
     pub(crate) fn workspace_scroll(&self) -> Stateful<Div> {
         column()
             .id(self.page.label())
-            .when(matches!(self.page, Page::Agents | Page::Agent(_)), |body| {
+            .when(matches!(self.page, Page::Agents), |body| {
                 body.track_scroll(&self.agent_editor.scroll)
+            })
+            .when(matches!(self.page, Page::Agent(_)), |body| {
+                body.track_scroll(&self.agent_scroll)
             })
             .overflow_y_scroll()
             .flex_1()
@@ -519,6 +828,45 @@ impl Desktop {
             )
             .into_any_element()
     }
+}
+
+pub(crate) fn agent_session_matches(session: &Value, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let mut haystack = String::new();
+    for value in [
+        &session["title"],
+        &session["workspace_path"],
+        &session["runtime_id"],
+        &session["last_run_status"],
+        &session["model"],
+        &session["runtime_metadata"]["worktree"]["branch"],
+        &session["runtime_metadata"]["worktree"]["path"],
+        &session["runtime_metadata"]["worktree"]["source_path"],
+    ] {
+        if let Some(text) = value.as_str() {
+            haystack.push(' ');
+            haystack.push_str(text);
+        }
+    }
+    let haystack = haystack.to_lowercase();
+    query.split_whitespace().all(|word| haystack.contains(word))
+}
+
+fn agent_group_label(session: &Value) -> String {
+    let path = session["runtime_metadata"]["worktree"]["source_path"]
+        .as_str()
+        .or_else(|| session["workspace_path"].as_str())
+        .filter(|path| !path.trim().is_empty());
+    path.and_then(|path| {
+        std::path::Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+    })
+    .unwrap_or_else(|| "No workspace".into())
 }
 
 pub(crate) fn agent_status_label(status: &str) -> String {

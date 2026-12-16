@@ -194,6 +194,21 @@ struct Desktop {
     agent_live_reasoning: String,
     agent_progress: Option<String>,
     agent_outcome: Option<String>,
+    agent_scroll: ScrollHandle,
+    agent_live_blocks: Vec<Value>,
+    agent_subagents: Vec<Value>,
+    agent_approval_reviews: std::collections::HashMap<String, Value>,
+    agent_expanded_reasoning: std::collections::HashSet<String>,
+    agent_expanded_subagents: std::collections::HashSet<String>,
+    agent_summary_collapsed: bool,
+    agent_run_summary: Option<Value>,
+    agent_images: Vec<domains::agents::AgentImage>,
+    agent_audio: Vec<std::path::PathBuf>,
+    agent_rename_id: Option<String>,
+    last_agent_session: Option<String>,
+    agent_background_outcome: Option<String>,
+    agent_outcomes: std::collections::HashMap<String, String>,
+    automation_activity_loading: bool,
     computer_stream: Option<(u64, String, tokio::task::AbortHandle)>,
     manage: manage_extras::ManageState,
     sdcpp: domains::models::sdcpp::State,
@@ -843,6 +858,7 @@ impl Desktop {
                             {
                                 Poll::Chat(view.chat.clone())
                             }
+                            Page::Agents if tick.is_multiple_of(3) => Poll::Agents,
                             Page::Agent(id)
                                 if tick.is_multiple_of(5)
                                     || view.panel["runs"].as_array().is_some_and(|runs| {
@@ -865,6 +881,17 @@ impl Desktop {
                                 Poll::Models
                             }
                             Page::Generate => Poll::Generation,
+                            _ if (view.agent_stream.is_some()
+                                || view.agent_sessions.iter().any(|session| {
+                                    matches!(
+                                        text(&session["last_run_status"]).as_str(),
+                                        "running" | "awaiting-approval"
+                                    )
+                                }))
+                                && tick.is_multiple_of(3) =>
+                            {
+                                Poll::Agents
+                            }
                             _ if active_downloads => Poll::Downloads,
                             _ => return,
                         };
@@ -912,6 +939,21 @@ impl Desktop {
             agent_live_reasoning: String::new(),
             agent_progress: None,
             agent_outcome: None,
+            agent_scroll: ScrollHandle::new(),
+            agent_live_blocks: Vec::new(),
+            agent_subagents: Vec::new(),
+            agent_approval_reviews: Default::default(),
+            agent_expanded_reasoning: Default::default(),
+            agent_expanded_subagents: Default::default(),
+            agent_summary_collapsed: false,
+            agent_run_summary: None,
+            agent_images: Vec::new(),
+            agent_audio: Vec::new(),
+            agent_rename_id: None,
+            last_agent_session: None,
+            agent_background_outcome: None,
+            agent_outcomes: Default::default(),
+            automation_activity_loading: false,
             computer_stream: None,
             manage: manage_extras::ManageState::new(window, cx),
             sdcpp: domains::models::sdcpp::State::new(window, cx),
@@ -1341,6 +1383,11 @@ impl Desktop {
         self.agent_live_reasoning.clear();
         self.agent_progress = None;
         self.agent_outcome = None;
+        self.agent_live_blocks.clear();
+        self.agent_subagents.clear();
+        self.agent_approval_reviews.clear();
+        self.agent_expanded_subagents.clear();
+        self.agent_run_summary = None;
         let abort = session::follow_agent_stream(
             client,
             host,
@@ -1349,6 +1396,150 @@ impl Desktop {
             self.events_tx.clone(),
         );
         self.agent_stream = Some((host, session.to_owned(), run.to_owned(), abort));
+        cx.notify();
+    }
+
+    fn push_agent_live_text(&mut self, channel: &str, delta: &str) {
+        if let Some(last) = self.agent_live_blocks.last_mut()
+            && last["kind"] == "text"
+            && last["channel"] == channel
+        {
+            let existing = text(&last["content"]);
+            last["content"] = json!(format!("{existing}{delta}"));
+        } else {
+            self.agent_live_blocks.push(json!({
+                "kind": "text",
+                "channel": channel,
+                "content": delta,
+            }));
+        }
+    }
+
+    fn set_agent_live_progress(&mut self, message: String) {
+        self.agent_progress = Some(message.clone());
+        if let Some(last) = self.agent_live_blocks.last_mut()
+            && last["kind"] == "progress"
+        {
+            last["message"] = json!(message);
+        } else {
+            self.agent_live_blocks
+                .push(json!({"kind": "progress", "message": message}));
+        }
+    }
+
+    fn upsert_agent_subagent(&mut self, event: &Value, kind: &str) {
+        let key = event["childSessionId"]
+            .as_str()
+            .or_else(|| event["toolCallId"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(existing) = self.agent_subagents.iter_mut().find(|entry| {
+            entry["childSessionId"]
+                .as_str()
+                .or_else(|| entry["toolCallId"].as_str())
+                == Some(key.as_str())
+        }) {
+            if let (Some(existing), Some(update)) = (existing.as_object_mut(), event.as_object()) {
+                for (field, value) in update {
+                    if !value.is_null() || field == "error" || field == "summary" {
+                        existing.insert(field.clone(), value.clone());
+                    }
+                }
+            }
+        } else {
+            let mut value = event.clone();
+            if kind == "subagent-completed" {
+                value["toolActivity"] = json!([]);
+            }
+            self.agent_subagents.push(value);
+        }
+    }
+
+    fn set_agent_session_status(&mut self, id: &str, status: &str) {
+        if let Some(session) = self
+            .agent_sessions
+            .iter_mut()
+            .find(|session| session["id"] == id)
+        {
+            session["last_run_status"] = json!(status);
+        } else {
+            self.agent_sessions.push(json!({
+                "id": id,
+                "title": "Agent task",
+                "last_run_status": status,
+            }));
+        }
+        if matches!(&self.page, Page::Agent(current) if current == id) {
+            self.panel["session"]["last_run_status"] = json!(status);
+        }
+    }
+
+    fn observe_agent_event(&mut self, session: &str, run: &str, event: &Value, cx: &mut Context<Self>) {
+        let kind = text(&event["type"]);
+        match kind.as_str() {
+            "run-started" | "run-resumed" => {
+                self.set_agent_session_status(session, "running");
+            }
+            "approval-required" => {
+                self.set_agent_session_status(session, "awaiting-approval");
+                if self.page != Page::Agent(session.to_owned()) {
+                    let summary = event["approval"]["summary"]
+                        .as_str()
+                        .filter(|summary| !summary.is_empty())
+                        .unwrap_or("Approval needed");
+                    self.agent_background_outcome = Some(format!(
+                        "Background task needs approval: {summary}"
+                    ));
+                }
+            }
+            "approval-resolved" => {
+                self.set_agent_session_status(session, "running");
+            }
+            "run-completed" | "run-failed" | "run-cancelled" | "run-interrupted" => {
+                let status = match kind.as_str() {
+                    "run-completed" => "completed",
+                    "run-failed" => "failed",
+                    "run-cancelled" => "cancelled",
+                    _ => "interrupted",
+                };
+                self.set_agent_session_status(session, status);
+                let detail = if kind == "run-completed" {
+                    let summary = text(&event["summary"]);
+                    if summary.is_empty() {
+                        "Completed".to_owned()
+                    } else {
+                        summary
+                    }
+                } else if let Some(error) = event["error"].as_str().filter(|e| !e.is_empty()) {
+                    error.to_owned()
+                } else {
+                    crate::panels::agent_status_label(status)
+                };
+                self.agent_outcomes.insert(session.to_owned(), detail.clone());
+                if self.page != Page::Agent(session.to_owned()) {
+                    let title = self
+                        .agent_sessions
+                        .iter()
+                        .find(|entry| entry["id"] == session)
+                        .map(|entry| text(&entry["title"]))
+                        .filter(|title| !title.is_empty())
+                        .unwrap_or_else(|| "Agent task".into());
+                    let capped: String = detail.chars().take(320).collect();
+                    self.agent_background_outcome = Some(format!(
+                        "Background task “{title}” {}: {capped}",
+                        crate::panels::agent_status_label(status).to_lowercase()
+                    ));
+                    if self
+                        .agent_stream
+                        .as_ref()
+                        .is_some_and(|(_, current, run_id, _)| current == session && run_id == run)
+                    {
+                        self.abort_agent_stream();
+                    }
+                }
+            }
+            _ => {}
+        }
         cx.notify();
     }
 
@@ -1369,6 +1560,7 @@ impl Desktop {
         if sequence > self.agent_stream_cursor {
             self.agent_stream_cursor = sequence;
         }
+        let follow = self.agent_is_near_bottom();
         let kind = text(&event["type"]);
         match kind.as_str() {
             "run-started" | "run-resumed" => {
@@ -1376,27 +1568,41 @@ impl Desktop {
                 self.agent_live_reasoning.clear();
                 self.agent_progress = None;
                 self.agent_outcome = None;
+                self.agent_live_blocks.clear();
+                self.agent_subagents.clear();
+                self.agent_approval_reviews.clear();
+                self.agent_expanded_subagents.clear();
+                self.agent_run_summary = None;
             }
             "text-delta" => {
                 let delta = text(&event["delta"]);
                 if event["channel"] == "reasoning" {
                     self.agent_live_reasoning.push_str(&delta);
+                    self.push_agent_live_text("reasoning", &delta);
                 } else {
                     self.agent_live_text.push_str(&delta);
+                    self.push_agent_live_text("text", &delta);
                 }
                 self.agent_progress = None;
+                if self
+                    .agent_live_blocks
+                    .last()
+                    .is_some_and(|block| block["kind"] == "progress")
+                {
+                    self.agent_live_blocks.pop();
+                }
             }
             "model-loading" => {
                 let message = text(&event["message"]);
                 if !message.is_empty() {
-                    self.agent_progress = Some(message);
+                    self.set_agent_live_progress(message);
                 }
             }
             "prefill-progress" => {
                 let processed = event["processed"].as_u64().unwrap_or_default();
                 let total = event["total"].as_u64().unwrap_or_default();
                 if total > 0 {
-                    self.agent_progress = Some(format!(
+                    self.set_agent_live_progress(format!(
                         "Reading context: {} / {}",
                         format_count(processed),
                         format_count(total)
@@ -1407,12 +1613,13 @@ impl Desktop {
                 if event["message"]["role"] == "assistant" {
                     self.agent_live_text.clear();
                     self.agent_live_reasoning.clear();
+                    self.agent_live_blocks.clear();
                 }
             }
             "compacted" => {
                 self.agent_live_text.clear();
                 self.agent_live_reasoning.clear();
-                self.agent_progress = Some("Context compacted".into());
+                self.set_agent_live_progress("Context compacted".into());
             }
             "approval-required" => {
                 let approval = event["approval"].clone();
@@ -1434,6 +1641,50 @@ impl Desktop {
                         }
                     }
                     self.agent_progress = None;
+                    if approval["tool"] == "computer_use" && self.computer.agent_without_asking {
+                        self.auto_approve_agent_computer(cx);
+                    }
+                }
+            }
+            "approval-reviewed" => {
+                let approval_id = text(&event["approvalId"]);
+                if !approval_id.is_empty() {
+                    let phase = text(&event["phase"]);
+                    let event_tool = text(&event["tool"]);
+                    let tool = if event_tool.is_empty() {
+                        self.panel["approvals"][&approval_id]["tool"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned()
+                    } else {
+                        event_tool
+                    };
+                    let reason = event["reason"]
+                        .as_str()
+                        .or_else(|| event["auto_approval_reason"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.agent_approval_reviews
+                        .insert(approval_id.clone(), event.clone());
+                    if phase != "reviewing" {
+                        let block = json!({
+                            "kind": "approval",
+                            "approval_id": approval_id,
+                            "tool": tool,
+                            "phase": phase,
+                            "decision": event["decision"],
+                            "auto_approved": event["autoApproved"],
+                            "reason": reason,
+                        });
+                        if let Some(existing) = self.agent_live_blocks.iter_mut().find(|block| {
+                            block["kind"] == "approval"
+                                && block["approval_id"] == approval_id
+                        }) {
+                            *existing = block;
+                        } else {
+                            self.agent_live_blocks.push(block);
+                        }
+                    }
                 }
             }
             "approval-resolved" => {
@@ -1449,31 +1700,65 @@ impl Desktop {
                         }
                     }
                 }
+                let decided_by = event["decidedBy"]
+                    .as_str()
+                    .or_else(|| event["decidedByClientId"].as_str())
+                    .or_else(|| event["decided_by_client_id"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let status = text(&event["status"]);
+                if !approval_id.is_empty() {
+                    if let Some(existing) = self.agent_live_blocks.iter_mut().find(|block| {
+                        block["kind"] == "approval" && block["approval_id"] == approval_id
+                    }) {
+                        existing["status"] = json!(status);
+                        if !decided_by.is_empty() {
+                            existing["decided_by"] = json!(decided_by.clone());
+                        }
+                    } else {
+                        let tool = text(&event["tool"]);
+                        self.agent_live_blocks.push(json!({
+                            "kind": "approval",
+                            "approval_id": approval_id,
+                            "tool": tool,
+                            "phase": status,
+                            "status": status,
+                            "decided_by": decided_by,
+                        }));
+                    }
+                }
+            }
+            "subagent-started" | "subagent-progress" | "subagent-completed" => {
+                self.upsert_agent_subagent(&event, &kind);
             }
             "tool-started" => {
                 let call_id = text(&event["toolCallId"]);
-                if !call_id.is_empty()
-                    && event["tool"] != "spawn_subagent"
-                    && let Some(outputs) = self.panel["tool_executions"].as_array_mut()
-                {
-                    let entry = outputs
-                        .iter_mut()
-                        .find(|output| output["tool_call_id"] == call_id);
-                    let value = json!({
-                        "id": format!("live-{call_id}"),
+                if !call_id.is_empty() && event["tool"] != "spawn_subagent" {
+                    if let Some(outputs) = self.panel["tool_executions"].as_array_mut() {
+                        let entry = outputs
+                            .iter_mut()
+                            .find(|output| output["tool_call_id"] == call_id);
+                        let value = json!({
+                            "id": format!("live-{call_id}"),
+                            "tool_call_id": call_id,
+                            "tool": event["tool"],
+                            "arguments": event["args"],
+                            "environment": event["environment"],
+                            "status": "running",
+                            "sandbox": event["sandbox"],
+                            "output_preview": ""
+                        });
+                        if let Some(entry) = entry {
+                            *entry = value;
+                        } else {
+                            outputs.push(value);
+                        }
+                    }
+                    self.agent_live_blocks.push(json!({
+                        "kind": "tool",
                         "tool_call_id": call_id,
                         "tool": event["tool"],
-                        "arguments": event["args"],
-                        "environment": event["environment"],
-                        "status": "running",
-                        "sandbox": event["sandbox"],
-                        "output_preview": ""
-                    });
-                    if let Some(entry) = entry {
-                        *entry = value;
-                    } else {
-                        outputs.push(value);
-                    }
+                    }));
                 }
             }
             "tool-output" => {
@@ -1529,8 +1814,14 @@ impl Desktop {
                 self.agent_live_text.clear();
                 self.agent_live_reasoning.clear();
                 self.agent_progress = None;
+                self.agent_live_blocks.clear();
+                let summary = text(&event["summary"]);
                 self.agent_outcome = Some(if kind == "run-completed" {
-                    "Run completed".to_owned()
+                    if summary.is_empty() {
+                        "Run completed".to_owned()
+                    } else {
+                        format!("Run completed · {summary}")
+                    }
                 } else if let Some(error) = event["error"].as_str().filter(|e| !e.is_empty()) {
                     error.to_owned()
                 } else {
@@ -1540,6 +1831,13 @@ impl Desktop {
                         _ => "Run interrupted".to_owned(),
                     }
                 });
+                if kind == "run-completed" {
+                    let mut summary_value = event.clone();
+                    if let Some(object) = summary_value.as_object_mut() {
+                        object.remove("type");
+                    }
+                    self.agent_run_summary = Some(summary_value);
+                }
                 if self
                     .agent_stream
                     .as_ref()
@@ -1552,6 +1850,9 @@ impl Desktop {
                 }
             }
             _ => {}
+        }
+        if follow || kind == "run-started" || kind == "run-resumed" {
+            self.agent_scroll_to_bottom();
         }
         cx.notify();
     }
@@ -2464,9 +2765,34 @@ impl Desktop {
                 }
             }
             Event::AgentSnapshot(id, data) => {
+                if let Some(mut session) = data.get("session").cloned()
+                    && session.is_object()
+                {
+                    if let Some(active) = panels::entries(&data["runs"])
+                        .iter()
+                        .find(|run| session::occupied_run(run))
+                    {
+                        session["last_run_status"] = active["status"].clone();
+                    }
+                    if let Some(existing) = self
+                        .agent_sessions
+                        .iter_mut()
+                        .find(|entry| entry["id"] == id)
+                    {
+                        *existing = session;
+                    } else {
+                        self.agent_sessions.push(session);
+                    }
+                }
                 if self.page == Page::Agent(id.clone()) {
+                    self.last_agent_session = Some(id.clone());
                     if !self.busy {
+                        let follow = self.agent_is_near_bottom();
+                        let messages_changed = self.panel["data"] != data["data"];
                         self.panel = data;
+                        if messages_changed && follow {
+                            self.agent_scroll_to_bottom();
+                        }
                         self.auto_approve_agent_computer(cx);
                     }
                     let live = self.panel["runs"]
@@ -2487,9 +2813,55 @@ impl Desktop {
                         self.abort_agent_stream();
                     }
                 }
+                cx.notify();
+            }
+            Event::AgentList(sessions) => {
+                for session in &sessions {
+                    let id = text(&session["id"]);
+                    let new_status = text(&session["last_run_status"]);
+                    let was_active = self
+                        .agent_sessions
+                        .iter()
+                        .find(|previous| previous["id"] == id)
+                        .is_some_and(|previous| {
+                            matches!(
+                                text(&previous["last_run_status"]).as_str(),
+                                "running" | "awaiting-approval"
+                            )
+                        });
+                    if was_active
+                        && matches!(
+                            new_status.as_str(),
+                            "completed" | "failed" | "cancelled" | "interrupted"
+                        )
+                    {
+                        let title = text(&session["title"]);
+                        let title = if title.trim().is_empty() {
+                            "Agent task".to_owned()
+                        } else {
+                            title
+                        };
+                        let detail = self
+                            .agent_outcomes
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_else(|| crate::panels::agent_status_label(&new_status));
+                        self.agent_outcomes.insert(id.clone(), detail.clone());
+                        if self.page != Page::Agent(id.clone()) {
+                            let capped: String = detail.chars().take(320).collect();
+                            self.agent_background_outcome = Some(format!(
+                                "Background task “{title}” {}: {capped}",
+                                crate::panels::agent_status_label(&new_status).to_lowercase()
+                            ));
+                        }
+                    }
+                }
+                self.agent_sessions = sessions;
+                cx.notify();
             }
             Event::AgentEvent(host, session, run, event) => {
                 if host == self.connection_generation {
+                    self.observe_agent_event(&session, &run, &event, cx);
                     let live_text = self.agent_live_text.clone();
                     self.coordinate_agent_event(&session, &run, &event, &live_text);
                     self.apply_agent_event(&session, &run, event, cx);
@@ -2524,7 +2896,16 @@ impl Desktop {
                 }
                 cx.notify();
             }
-            Event::ZotPoll(overview, id, messages, activity) => {
+            Event::ZotPoll(
+                overview,
+                id,
+                messages,
+                activity,
+                messages_total,
+                messages_has_more,
+                activity_total,
+                activity_has_more,
+            ) => {
                 if self.page != Page::Zots || self.zots.creating {
                     return;
                 }
@@ -2533,9 +2914,26 @@ impl Desktop {
                     && self.zots.selected_id.as_deref() == Some(id.as_str())
                     && (self.zots.messages != messages || self.zots.activity != activity)
                 {
-                    let follow = self.is_near_bottom();
-                    self.zots.messages = messages;
+                    let follow = self.zot_is_near_bottom();
+                    if self.zots.messages.len() > messages.len()
+                        && let Some(first) = messages.first()
+                        && let Some(position) = self.zots.messages.iter().position(|existing| {
+                            existing["id"] == first["id"]
+                        })
+                    {
+                        let mut merged = self.zots.messages[..position].to_vec();
+                        merged.extend(messages);
+                        self.zots.messages = merged;
+                    } else {
+                        self.zots.messages = messages;
+                    }
                     self.zots.activity = activity;
+                    self.zots.messages_total = messages_total;
+                    self.zots.messages_has_more =
+                        messages_has_more || self.zots.messages.len() < messages_total as usize;
+                    self.zots.activity_total = activity_total;
+                    self.zots.activity_offset = self.zots.activity.len() as i64;
+                    self.zots.activity_has_more = activity_has_more;
                     if follow {
                         self.zots.scroll.scroll_to_bottom();
                     }
@@ -2628,10 +3026,29 @@ impl Desktop {
                 self.agent_live_reasoning.clear();
                 self.agent_progress = None;
                 self.agent_outcome = None;
+                self.agent_live_blocks.clear();
+                self.agent_subagents.clear();
+                self.agent_approval_reviews.clear();
+                self.agent_expanded_subagents.clear();
+                self.agent_run_summary = None;
+                self.agent_images.clear();
+                self.agent_audio.clear();
+                self.agent_outcomes.remove(&id);
+                if !self.agent_sessions.iter().any(|session| session["id"] == id) {
+                    self.agent_sessions.push(serde_json::json!({
+                        "id": id,
+                        "title": "New task",
+                        "last_run_status": "starting",
+                        "workspace_path": self.fields.folder.read(cx).value().trim(),
+                        "model": self.model,
+                    }));
+                }
+                self.last_agent_session = Some(id.clone());
                 self.fields.agent_settings.enabled_tools = None;
                 self.fields.agent_settings.worktree = None;
                 self.page = Page::Agent(id);
                 self.panel = serde_json::json!({"data":[],"runs":[]});
+                cx.notify();
             }
             Event::ZotCreated(id) => self.zot_created(id, window, cx),
             Event::AgentSent(prompt, run) => {
@@ -2667,9 +3084,27 @@ impl Desktop {
                         s.set_value("", window, cx)
                     }
                 });
-                if let (Some(session_id), Some(run_id)) = (session_id, run_id) {
-                    self.coordinate_agent_started(&session_id, &run_id, &prompt);
-                    self.follow_agent_run(&session_id, &run_id, cx);
+                if let Some(session_id) = session_id.clone() {
+                    self.set_agent_session_status(&session_id, "running");
+                    if let Some(session) = self
+                        .agent_sessions
+                        .iter_mut()
+                        .find(|session| session["id"] == session_id)
+                    {
+                        let title = text(&session["title"]);
+                        if (title.is_empty() || title == "New task" || title == "Agent task")
+                            && !prompt.trim().is_empty()
+                        {
+                            let title: String = prompt.trim().chars().take(64).collect();
+                            session["title"] = json!(title);
+                        }
+                    }
+                    if let Some(run_id) = run_id.clone() {
+                        self.last_agent_session = Some(session_id.clone());
+                        self.coordinate_agent_started(&session_id, &run_id, &prompt);
+                        self.follow_agent_run(&session_id, &run_id, cx);
+                    }
+                    self.agent_scroll_to_bottom();
                 }
                 cx.notify();
             }
@@ -2736,6 +3171,16 @@ impl Desktop {
                 });
             }
             Event::Transcript(t, target) => {
+                if matches!(self.page, Page::Agents | Page::Agent(_))
+                    && let TranscriptTarget::Attachment(file) = &target
+                {
+                    self.fields.agent.update(cx, |s, cx| {
+                        s.set_value(format!("{} {}", s.value(), t).trim().to_owned(), window, cx)
+                    });
+                    self.agent_audio.retain(|path| path != file);
+                    cx.notify();
+                    return;
+                }
                 self.draft.update(cx, |s, cx| {
                     s.set_value(format!("{} {}", s.value(), t).trim().to_owned(), window, cx)
                 });
@@ -2834,6 +3279,21 @@ impl Desktop {
                 self.agent_live_reasoning.clear();
                 self.agent_progress = None;
                 self.agent_outcome = None;
+                self.agent_scroll = ScrollHandle::new();
+                self.agent_live_blocks.clear();
+                self.agent_subagents.clear();
+                self.agent_approval_reviews.clear();
+                self.agent_expanded_reasoning.clear();
+                self.agent_expanded_subagents.clear();
+                self.agent_summary_collapsed = false;
+                self.agent_run_summary = None;
+                self.agent_images.clear();
+                self.agent_audio.clear();
+                self.agent_rename_id = None;
+                self.last_agent_session = None;
+                self.agent_background_outcome = None;
+                self.agent_outcomes.clear();
+                self.automation_activity_loading = false;
                 self.agent_stream_cursor = 0;
                 self.zots = zots::ZotsState::new(window, cx);
                 self.inference = None;
@@ -2853,6 +3313,7 @@ impl Desktop {
                 }
             }
             Event::Panel(page, mut data, notice) => {
+                let previous_page = self.page.clone();
                 if self.picker == Some(Picker::Welcome) && page == Page::Recommendations {
                     self.notice = notice;
                     self.welcome.recommendations = Value::Null;
@@ -3042,6 +3503,23 @@ impl Desktop {
                     self.fields
                         .agent
                         .update(cx, |s, cx| s.set_value("", window, cx));
+                    self.agent_images.clear();
+                    self.agent_audio.clear();
+                }
+                if let Page::Agent(id) = &page {
+                    self.last_agent_session = Some(id.clone());
+                    if previous_page != page {
+                        self.agent_live_text.clear();
+                        self.agent_live_reasoning.clear();
+                        self.agent_progress = None;
+                        self.agent_outcome = None;
+                        self.agent_live_blocks.clear();
+                        self.agent_subagents.clear();
+                        self.agent_approval_reviews.clear();
+                        self.agent_expanded_subagents.clear();
+                        self.agent_run_summary = None;
+                        self.agent_stream_cursor = 0;
+                    }
                 }
                 if let Page::Preferences(section) = page {
                     let keep_draft = self.page == page
@@ -3103,6 +3581,14 @@ impl Desktop {
                         .and_then(Value::as_array_mut)
                         .map(std::mem::take)
                         .unwrap_or_default();
+                    if self.last_agent_session.as_ref().is_some_and(|last| {
+                        !self
+                            .agent_sessions
+                            .iter()
+                            .any(|session| session["id"] == last.as_str())
+                    }) {
+                        self.last_agent_session = None;
+                    }
                 }
                 self.loading_page = None;
                 let auto_select_zot =
@@ -3211,8 +3697,7 @@ impl Desktop {
                     } else {
                         self.abort_agent_stream();
                     }
-                } else {
-                    self.abort_agent_stream();
+                } else if self.agent_stream.is_none() {
                     self.agent_live_text.clear();
                     self.agent_live_reasoning.clear();
                     self.agent_progress = None;

@@ -1749,7 +1749,7 @@ async fn enter_continues_idle_agent_once(cx: &mut TestAppContext) {
     })
     .await;
     assert!(
-        matches!(requests.try_recv(), Ok(Job::Work(Command::Run(id,p))) if id=="session" && p=="continue")
+        matches!(requests.try_recv(), Ok(Job::Work(Command::Run(id,p,_))) if id=="session" && p=="continue")
     );
     assert!(requests.try_recv().is_err());
 }
@@ -2033,6 +2033,7 @@ async fn active_chat_turn_does_not_block_generate_agent_downloads_or_models(
             v.start(Job::Work(Command::Run(
                 "session".into(),
                 "agent work".into(),
+                vec![],
             )));
             v.start(Job::Work(Command::Download(
                 "model".into(),
@@ -2042,7 +2043,7 @@ async fn active_chat_turn_does_not_block_generate_agent_downloads_or_models(
         });
         assert!(matches!(
             requests.try_recv(),
-            Ok(Job::Work(Command::Run(session, prompt))) if session == "session" && prompt == "agent work"
+            Ok(Job::Work(Command::Run(session, prompt, _))) if session == "session" && prompt == "agent work"
         ));
         assert!(matches!(
             requests.try_recv(),
@@ -2288,7 +2289,7 @@ fn job_kinds_separate_exclusive_transitions_from_concurrent_work() {
             == JobKind::Generate
     );
     assert!(Job::Work(Command::Download("model".into(), "id".into())).kind() == JobKind::Download);
-    assert!(Job::Work(Command::Run("s".into(), "p".into())).kind() == JobKind::Agent);
+    assert!(Job::Work(Command::Run("s".into(), "p".into(), vec![])).kind() == JobKind::Agent);
     assert!(
         Job::Work(Command::Voice(
             crate::domains::voice::types::VoiceAction::Start(Box::new(
@@ -2356,6 +2357,283 @@ async fn fatal_session_panel_offers_retry_and_ui_restart(cx: &mut TestAppContext
         w.render_frame(cx);
         assert!(view.read(cx).fatal.is_none());
         assert!(view.read(cx).page == Page::Chat);
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_new_task_model_picker_updates_creation_model(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agents;
+            v.model = "old-model".into();
+            v.models = vec![
+                json!({"id":"old-model"}),
+                json!({"id":"new-model","capabilities":{"tools":true}}),
+            ];
+            v.picker = Some(Picker::Models);
+            v.execute(&Entry::Model("new-model".into()), w, cx);
+            assert_eq!(v.model, "new-model");
+            assert!(v.model_is_explicit);
+            assert!(v.picker.is_none());
+        });
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_sidebar_search_matches_metadata(cx: &mut TestAppContext) {
+    in_workspace(cx, |_view, _requests, _w, _cx| {
+        let session = json!({
+            "id": "s1",
+            "title": "Fix authentication",
+            "workspace_path": "/repo/web",
+            "runtime_id": "powerful",
+            "last_run_status": "failed",
+            "runtime_metadata": {"worktree": {"branch": "fix-login", "source_path": "/repo/web"}}
+        });
+        assert!(crate::panels::agent_session_matches(&session, "auth failed"));
+        assert!(crate::panels::agent_session_matches(&session, "powerful web fix-login"));
+        assert!(!crate::panels::agent_session_matches(&session, "billing"));
+        let other = json!({"title": "Write tests", "last_run_status": "completed"});
+        assert!(!crate::panels::agent_session_matches(&other, "auth"));
+        assert!(crate::panels::agent_session_matches(&other, ""));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_subagent_review_and_summary_events_update_live_state(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _requests, _w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.panel = json!({
+                "runs": [{"id": "run", "status": "running"}],
+                "approvals": {},
+                "tool_executions": [],
+                "data": []
+            });
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({
+                    "type":"subagent-started","sequence":1,"toolCallId":"call-1",
+                    "childSessionId":"child-1","model":"gguf:child",
+                    "prompt":"Inspect auth","status":"running"
+                }),
+                cx,
+            );
+            assert_eq!(v.agent_subagents.len(), 1);
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({
+                    "type":"subagent-progress","sequence":2,"toolCallId":"call-1",
+                    "childSessionId":"child-1","status":"awaiting-approval",
+                    "toolCount":2,
+                    "toolActivity":[{"tool":"read","status":"completed","environment":"sandbox"}],
+                    "approvals":[{"approvalId":"a-child","tool":"bash","risk":"execute","summary":"Run tests"}]
+                }),
+                cx,
+            );
+            let child = &v.agent_subagents[0];
+            assert_eq!(child["toolCount"], 2);
+            assert_eq!(child["approvals"][0]["summary"], "Run tests");
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({
+                    "type":"subagent-completed","sequence":3,"toolCallId":"call-1",
+                    "childSessionId":"child-1","status":"completed","summary":"Auth reviewed."
+                }),
+                cx,
+            );
+            assert_eq!(v.agent_subagents[0]["status"], "completed");
+            assert_eq!(v.agent_subagents[0]["summary"], "Auth reviewed.");
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({
+                    "type":"approval-reviewed","sequence":4,"approvalId":"ap-1",
+                    "toolCallId":"call-2","tool":"read","phase":"approved",
+                    "decision":"auto_approved","autoApproved":true,"reason":"Safe read"
+                }),
+                cx,
+            );
+            assert_eq!(v.agent_approval_reviews["ap-1"]["reason"], "Safe read");
+            assert!(v.agent_live_blocks.iter().any(|block| {
+                block["kind"] == "approval" && block["phase"] == "approved" && block["reason"] == "Safe read"
+            }));
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({
+                    "type":"run-completed","sequence":5,
+                    "summary":"Changed 1 file(s)",
+                    "tool_call_count":3,
+                    "tool_calls":[{"name":"edit"},{"name":"read"},{"name":"bash"}],
+                    "files_changed":["src/lib.rs"],
+                    "commands_run":["cargo test"],
+                    "approvals_requested":1,
+                    "approvals_auto_approved":1,
+                    "approvals":[{"approval_id":"ap-1","tool":"read","phase":"approved","auto_approved":true,"reason":"Safe read"}],
+                    "host_actions":[],
+                    "failures":[]
+                }),
+                cx,
+            );
+            let summary = v.agent_run_summary.as_ref().expect("run summary saved");
+            assert_eq!(summary["tool_call_count"], 3);
+            assert_eq!(summary["files_changed"][0], "src/lib.rs");
+            assert_eq!(summary["approvals_auto_approved"], 1);
+            assert!(v.agent_outcome.as_deref().unwrap_or_default().contains("Run completed"));
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_computer_approval_auto_approves_immediately_when_configured(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, _w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Agent("session".into());
+            v.computer.agent_without_asking = true;
+            v.panel = json!({
+                "runs": [{"id": "run", "status": "running"}],
+                "approvals": {},
+                "tool_executions": [],
+                "data": []
+            });
+            v.apply_agent_event(
+                "session",
+                "run",
+                json!({
+                    "type":"approval-required","sequence":1,"toolCallId":"call-1",
+                    "approval":{
+                        "id":"ap-computer","tool":"computer_use","summary":"Click",
+                        "environment":"host","risk":"input","execution_location":{"kind":"daemon"}
+                    }
+                }),
+                cx,
+            );
+        });
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Decide(session, run, approval, true, "once", None)))
+                if session == "session" && run == "run" && approval["id"] == "ap-computer"
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn agent_approval_notes_are_unique_per_pending_approval(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _requests, _w, cx| {
+        assert_ne!(
+            crate::panels::agent_note_slot("ap-1"),
+            crate::panels::agent_note_slot("ap-2")
+        );
+        view.update(cx, |v, cx| {
+            let first = v.fields.agent_note_for("ap-1").clone();
+            let second = v.fields.agent_note_for("ap-2").clone();
+            v.fields.agent_notes[0].update(cx, |_, cx| cx.notify());
+            let _ = (&first, &second);
+        });
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn automations_footer_stays_available_across_tabs_and_creates_labeled_tasks(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        let data = json!({
+            "settings":{"enabled":false,"timezone":"UTC"},
+            "system_timezone":"America/Denver",
+            "system_utc_offset_minutes":-420,
+            "system_utc_offset":"UTC-07:00",
+            "jobs":[],
+            "agents":[],
+            "goals":[],
+            "activity":[],
+            "activity_total":0,
+            "dream_history":[],
+            "dream_history_total":0,
+            "usage_today":{"active_runs":0,"runs_today":0,"tokens_today":0},
+            "host_resources":{}
+        });
+        open_settings(view, Section::Automations, data.clone(), w, cx);
+        w.click("enabled", cx);
+        w.click(("automation-tab", 2usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("save-settings").is_some());
+        w.click("save-settings", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Configure(crate::workspace::preferences::Change::Settings(
+                Section::Automations,
+                _,
+                patch
+            )))) if patch["enabled"] == true
+        ));
+        view.update(cx, |v, cx| {
+            v.receive(Event::Finished(Ok(())), w, cx);
+            cx.notify();
+        });
+        let mut fresh = data;
+        fresh["settings"]["enabled"] = json!(true);
+        open_settings(view, Section::Automations, fresh, w, cx);
+        w.click(("automation-tab", 2usize), cx);
+        w.click("new-job", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("close-automation-editor").is_some());
+        assert!(w.try_find(("schedule-preset", 5usize)).is_some());
+        w.click("close-automation-editor", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("new-job").is_some());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn zot_background_activity_load_more_is_visible_and_tasks_do_not_hide_tools_warning_on_settings(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, _requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Zots;
+            v.panel = json!({
+                "settings":{"persistent_agent_enabled":true},
+                "access":{"additional_agents_allowed":true,"available_additional_slots":1},
+                "agents":[{"id":"a","name":"Ada","status":"active","is_primary":false,"allowed_tools":[]}],
+                "goals":[],
+                "host_resources":{}
+            });
+            v.zots.selected_id = Some("a".into());
+            v.zots.tab = crate::zots::ZotTab::Chat;
+            v.zots.activity = vec![json!({
+                "id":"act-1","agent_id":"a","status":"completed","title":"Check",
+                "summary":"Done","detail":"Report body","created_at_ms":1_700_000_000_000i64
+            })];
+            v.zots.activity_total = 3;
+            v.zots.activity_has_more = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("zot-tab-chat").is_some());
+        w.click("zot-tab-tasks", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("zot-load-more-activity").is_some());
+        assert!(w.try_find(("zot-report", 0usize)).is_some());
+        w.click(("zot-report", 0usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("zot-copy-report", 0usize)).is_some());
+        w.click("zot-tab-settings", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("zot-rename-header").is_some());
+        assert!(w.try_find("zot-retire").is_some());
     })
     .await;
 }
