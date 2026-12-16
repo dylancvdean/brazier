@@ -50,12 +50,14 @@ fn server_url(
     }
 }
 
-fn copy(id: &'static str, label: &'static str, value: String, cx: &Context<Desktop>) -> Button {
-    control(id, label, false, cx).on_click(cx.listener(move |v, _, _, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
-        v.notice = "Copied to clipboard".into();
-        cx.notify()
-    }))
+fn copy(
+    id: &'static str,
+    label: &'static str,
+    value: String,
+    copied: bool,
+    cx: &Context<Desktop>,
+) -> Button {
+    crate::ember::copy_button(id, id, label, value, copied, cx)
 }
 
 impl Form {
@@ -126,6 +128,10 @@ impl Desktop {
         } else {
             port.and_then(|port| server_url(localhost, port, lan, certified))
         };
+        let url_copied = self.copy_feedback_is_copied("copy-url");
+        let curl_copied = self.copy_feedback_is_copied("copy-curl");
+        let cert_copied = self.copy_feedback_is_copied("copy-cert");
+        let key_copied = self.copy_feedback_is_copied("copy-key");
         let switch = |key, label, checked, disabled| {
             crate::ember::toggle(key)
                 .label(label)
@@ -190,24 +196,22 @@ impl Desktop {
                 let port = port.unwrap_or(7614);
                 card.child(row().gap_2().flex_wrap().child(url.clone())
                     .when(enabled, |bar| {
-                        bar.child(copy("copy-url", "Copy URL", url, cx))
-                            .child(
-                                control("copy-curl", "Copy curl", false, cx).on_click(
-                                    cx.listener(move |v, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            curl_snippet(port, &model, require_key),
-                                        ));
-                                        v.notice = "Copied curl".into();
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
+                        bar.child(copy("copy-url", "Copy URL", url, url_copied, cx))
+                            .child(crate::ember::copy_button(
+                                "copy-curl",
+                                "copy-curl",
+                                "Copy curl",
+                                curl_snippet(port, &model, require_key),
+                                curl_copied,
+                                cx,
+                            ))
                     }))
             })
             .when(access["listening"] == true, |card| card.child(copy(
                 "copy-cert",
                 "Copy Certificate Fingerprint",
                 text(&access["tls_certificate_sha256"]),
+                cert_copied,
                 cx,
             )));
 
@@ -259,7 +263,13 @@ impl Desktop {
                 .child(
                     row()
                         .gap_2()
-                        .child(copy("copy-key", "Copy New API Key", key.clone(), cx))
+                        .child(copy(
+                            "copy-key",
+                            "Copy New API Key",
+                            key.clone(),
+                            key_copied,
+                            cx,
+                        ))
                         .child(control("hide-key", "Hide", false, cx).on_click(cx.listener(
                             |v, _, _, cx| {
                                 v.settings.issued_key = None;

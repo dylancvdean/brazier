@@ -96,12 +96,12 @@ async fn incognito_previews_inline_images_but_never_loads_host_or_file_urls(
             })]), w, cx);
         });
         w.render_frame(cx);
-        assert_eq!(w.find_all("expand-image").len(), 1);
+        assert_eq!(w.find_all(("expand-image", 0usize)).len(), 1);
         assert!(w.try_find("save").is_none());
         assert!(requests.try_recv().is_err());
         view.update(cx, |v, cx| v.reset_chat(false, w, cx));
         w.render_frame(cx);
-        assert!(w.try_find("expand-image").is_none());
+        assert!(w.try_find(("expand-image", 0usize)).is_none());
     })
     .await;
 }
@@ -658,7 +658,7 @@ async fn checking_for_updates_does_not_occupy_the_session(cx: &mut TestAppContex
     in_workspace(cx, |view, requests, w, cx| {
         w.input("keep this", cx);
         view.update(cx, |v, cx| v.execute(&Entry::CheckUpdates, w, cx));
-        assert!(view.read(cx).page == Page::Updates);
+        assert!(view.read(cx).page == Page::Customization);
         assert!(!view.read(cx).busy);
         w.click(("mode", 0usize), cx);
         assert!(view.read(cx).page == Page::Chat);
@@ -2388,4 +2388,51 @@ fn job_kinds_separate_exclusive_transitions_from_concurrent_work() {
         ))
         .is_exclusive()
     );
+}
+
+#[gpui_kit::test]
+async fn sidebar_chat_delete_confirm_disarms_on_escape_and_confirms_once(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Chat;
+            v.chat = "chat".into();
+            v.chats = vec![json!({"id":"chat","title":"Saved chat"})];
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(("chat-del", 0usize), cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).delete_confirm.is_armed_for("chat"));
+        w.press("escape", cx);
+        w.render_frame(cx);
+        assert!(!view.read(cx).delete_confirm.is_armed());
+        assert!(w.try_find(("chat-del-confirm", 0usize)).is_none());
+        w.click(("chat-del", 0usize), cx);
+        w.click(("chat-del-confirm", 0usize), cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::Remove(id))) if id == "chat"
+        ));
+        assert!(!view.read(cx).delete_confirm.is_armed());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn fatal_session_panel_offers_retry_and_ui_restart(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, _| {
+            v.fail_session("Session ended. Restart Brazier.");
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("session-retry").is_some());
+        assert!(w.try_find("session-restart-ui").is_some());
+        w.click("session-restart-ui", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).fatal.is_none());
+        assert!(view.read(cx).page == Page::Chat);
+    })
+    .await;
 }

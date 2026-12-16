@@ -134,17 +134,15 @@ impl Desktop {
         let mut swatches = row().gap_2().flex_wrap();
         for a in ACCENTS {
             let selected = accent == a.id;
+            let swatch_color = if cx.theme().is_dark() { a.dark } else { a.light };
+            let check_ink = ember::contrast_ink_rgb(swatch_color);
             let swatch = div()
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded_full()
                 .size(px(20.))
-                .bg(rgb(if cx.theme().is_dark() {
-                    a.dark
-                } else {
-                    a.light
-                }))
+                .bg(rgb(swatch_color))
                 .border_1()
                 .border_color(if selected {
                     cx.theme().foreground
@@ -155,7 +153,7 @@ impl Desktop {
                     d.child(
                         Icon::new(Glyph::Check)
                             .with_size(px(12.))
-                            .text_color(rgb(0x111111)),
+                            .text_color(rgb(check_ink)),
                     )
                 });
             swatches = swatches.child(

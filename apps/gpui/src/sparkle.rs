@@ -24,6 +24,21 @@ impl Updater {
         unsafe { brazier_check_for_updates() }
     }
 
+    pub fn banner(
+        &self,
+        _page: &crate::Page,
+        _cx: &gpui_kit::Context<Desktop>,
+    ) -> Option<gpui_kit::AnyElement> {
+        None
+    }
+
+    pub fn install_modal(
+        &self,
+        _cx: &gpui_kit::Context<Desktop>,
+    ) -> Option<gpui_kit::AnyElement> {
+        None
+    }
+
     pub fn panel(&self, body: Stateful<Div>, cx: &Context<Desktop>) -> Stateful<Div> {
         // SAFETY: GPUI render and click callbacks run on the main thread.
         let (checks, downloads) = unsafe {

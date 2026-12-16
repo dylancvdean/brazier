@@ -7,6 +7,7 @@ mod coordinator;
 mod daemon;
 mod domains;
 mod ember;
+mod foundation;
 mod hosts;
 mod inference;
 #[cfg(all(test, not(sparkle)))]
@@ -244,7 +245,7 @@ struct Desktop {
     leaf: Option<String>,
     edit_parent: Option<String>,
     edit_snapshot: Option<EditSnapshot>,
-    pending_delete_chat: Option<String>,
+    delete_confirm: ember::InlineConfirm,
     details: std::collections::HashSet<String>,
     preference_scope: String,
     host: String,
@@ -301,7 +302,14 @@ struct Desktop {
     residency_request: u64,
     adapters_request: u64,
     dream_dismissed: bool,
-    copied_id: Option<(String, std::time::Instant)>,
+    copy_feedback: ember::CopyFeedback,
+    fatal: Option<String>,
+    notice_auto_dismiss: Option<String>,
+    delete_confirm_focus: FocusHandle,
+    _delete_confirm_blur: Subscription,
+    sidebar_resize_focus: FocusHandle,
+    window_save_generation: u64,
+    menu_bar: Option<Entity<gpui_kit::component::menu::AppMenuBar>>,
     chat_revision: u64,
     queued_in_flight: std::collections::HashMap<String, (uuid::Uuid, tokio::task::AbortHandle)>,
     polling: bool,
@@ -622,7 +630,7 @@ impl Desktop {
             self.status = "Sending…".into();
         } else {
             self.turn_coordinator_key = None;
-            self.status = "Session ended. Restart Brazier.".into();
+            self.fail_session("Session ended. Restart Brazier.");
         }
     }
 
@@ -988,6 +996,22 @@ impl Desktop {
         .detach();
         let appearance = settings::appearance::load();
         let sidebar_visible = appearance["sidebar_visible"].as_bool().unwrap_or(true);
+        let sidebar_width = appearance["sidebar_width"]
+            .as_f64()
+            .map(|width| px(width as f32).clamp(shell::SIDEBAR_MIN, shell::SIDEBAR_MAX))
+            .unwrap_or(shell::SIDEBAR_IDEAL);
+        let manage_page = shell::remembered_manage_page(&appearance);
+        let delete_confirm_focus = cx.focus_handle();
+        let _delete_confirm_blur = cx.on_blur(&delete_confirm_focus, window, |view, _, cx| {
+            if view.delete_confirm.disarm() {
+                cx.notify();
+            }
+        });
+        let menu_bar = if cfg!(target_os = "macos") {
+            None
+        } else {
+            Some(gpui_kit::component::menu::AppMenuBar::new(cx))
+        };
         let mut view = Self {
             tray: None,
             updater: updates::Updater::new(runtime.clone(), cx),
@@ -1007,7 +1031,7 @@ impl Desktop {
             computer_stream: None,
             manage: manage_extras::ManageState::new(window, cx),
             sdcpp: domains::models::sdcpp::State::new(window, cx),
-            manage_page: Page::Models,
+            manage_page,
             modes: Value::Null,
             tools_request: false,
             chat_computer: Default::default(),
@@ -1046,7 +1070,7 @@ impl Desktop {
             leaf: None,
             edit_parent: None,
             edit_snapshot: None,
-            pending_delete_chat: None,
+            delete_confirm: Default::default(),
             details: Default::default(),
             preference_scope: String::new(),
             host: "This computer".into(),
@@ -1090,7 +1114,14 @@ impl Desktop {
             residency_request: 0,
             adapters_request: 0,
             dream_dismissed: false,
-            copied_id: None,
+            copy_feedback: Default::default(),
+            fatal: None,
+            notice_auto_dismiss: None,
+            delete_confirm_focus,
+            _delete_confirm_blur,
+            sidebar_resize_focus: cx.focus_handle(),
+            window_save_generation: 0,
+            menu_bar,
             appearance,
             new_title: None,
             fast_model: false,
@@ -1120,7 +1151,7 @@ impl Desktop {
             repo: cx.new(|cx| InputState::new(window, cx).placeholder("Hugging Face owner/repo")),
             file: cx.new(|cx| InputState::new(window, cx).placeholder("Filename.gguf")),
             sidebar_visible,
-            sidebar_width: shell::SIDEBAR_IDEAL,
+            sidebar_width,
             picker: None,
             picker_return: None,
             composer_bounds: Default::default(),
@@ -1133,8 +1164,190 @@ impl Desktop {
             _command_keys: command_keys,
             scroll: ScrollHandle::new(),
         };
+        cx.observe_window_bounds(window, |view, window, cx| {
+            if cfg!(test) {
+                return;
+            }
+            view.window_save_generation = view.window_save_generation.wrapping_add(1);
+            let generation = view.window_save_generation;
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(450))
+                    .await;
+                let _ = this.update_in(cx, |view, window, _| {
+                    if view.window_save_generation == generation {
+                        view.save_window_bounds(window);
+                    }
+                });
+            })
+            .detach();
+        })
+        .detach();
         view.start(Job::Refresh);
         view
+    }
+
+    fn save_window_bounds(&mut self, window: &Window) {
+        if cfg!(test) {
+            return;
+        }
+        let bounds = window.window_bounds().get_bounds();
+        let mut prefs = self.appearance.clone();
+        if !prefs.is_object() {
+            prefs = serde_json::json!({});
+        }
+        prefs["window_width"] = serde_json::json!(bounds.size.width.as_f32());
+        prefs["window_height"] = serde_json::json!(bounds.size.height.as_f32());
+        prefs["window_x"] = serde_json::json!(bounds.origin.x.as_f32());
+        prefs["window_y"] = serde_json::json!(bounds.origin.y.as_f32());
+        if settings::appearance::save(&prefs).is_ok() {
+            self.appearance = prefs;
+        }
+    }
+
+    pub(crate) fn fail_session(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.fatal = Some(message.clone());
+        self.status = message;
+    }
+
+    pub(crate) fn recover_session(
+        &mut self,
+        reset_ui: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (jobs, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.runtime.spawn(session::run(rx, self.events_tx.clone()));
+        self.jobs = jobs;
+        self.fatal = None;
+        self.status.clear();
+        self.notice.clear();
+        self.notice_auto_dismiss = None;
+        self.busy = false;
+        self.polling = false;
+        self.streaming = false;
+        self.stopping = false;
+        self.turn_id = None;
+        self.loading_page = None;
+        self.picker = None;
+        self.picker_return = None;
+        self.after_discard = None;
+        self.delete_confirm.disarm();
+        self.download_action = false;
+        self.download_in_flight = 0;
+        self.tools_request = false;
+        self.hosts.switching = false;
+        self.connections.error = None;
+        self.download_error = None;
+        self.sync_error = None;
+        if reset_ui {
+            self.page = Page::Chat;
+            self.model_operation = None;
+            self.edit_parent = None;
+            self.edit_snapshot = None;
+            self.reply.clear();
+            self.reasoning.clear();
+            self.chat_tools.clear();
+            self.preview = None;
+            self.chat_media = Default::default();
+            self.foreground_controls = None;
+            self.controls.clear();
+        }
+        self.start(Job::Refresh);
+        if reset_ui && self.page == Page::Chat {
+            self.draft.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn fatal_panel(&self, error: &str, cx: &Context<Self>) -> AnyElement {
+        let card = ember::section_card(cx)
+            .id("fatal-panel")
+            .role(Role::Alert)
+            .aria_label("Brazier session ended")
+            .max_w(px(560.))
+            .child(
+                row()
+                    .gap_3()
+                    .child(
+                        Icon::new(Glyph::CircleAlert)
+                            .with_size(px(22.))
+                            .text_color(cx.theme().danger),
+                    )
+                    .child(heading("Brazier session ended")),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::BODY))
+                    .text_color(cx.theme().secondary_foreground)
+                    .child(error.to_owned()),
+            )
+            .child(ember::hint(
+                "Your saved conversations and draft are still here. Retry reconnects the background session, Restart UI returns to Chat, or Restart App relaunches Brazier.",
+                cx,
+            ))
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        control("session-retry", "Retry", true, cx).on_click(cx.listener(
+                            |v, _, window, cx| {
+                                v.recover_session(false, window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        control("session-restart-ui", "Restart UI", false, cx).on_click(
+                            cx.listener(|v, _, window, cx| {
+                                v.recover_session(true, window, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        control("session-restart-app", "Restart App", false, cx)
+                            .on_click(|_, _, cx| cx.restart()),
+                    ),
+            );
+        column()
+            .flex_1()
+            .min_h_0()
+            .id("fatal-scroll")
+            .overflow_y_scroll()
+            .items_center()
+            .p_6()
+            .child(card)
+            .into_any_element()
+    }
+
+    fn schedule_notice_auto_dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.notice.is_empty() {
+            self.notice_auto_dismiss = None;
+            return;
+        }
+        if notice_kind_for_text(&self.notice) != NoticeKind::Success {
+            self.notice_auto_dismiss = None;
+            return;
+        }
+        if self.notice_auto_dismiss.as_deref() == Some(self.notice.as_str()) {
+            return;
+        }
+        let text = self.notice.clone();
+        self.notice_auto_dismiss = Some(text.clone());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.notice == text {
+                    view.notice.clear();
+                    view.notice_auto_dismiss = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn preferences(&self) -> std::path::PathBuf {
@@ -1204,7 +1417,7 @@ impl Desktop {
         self.leaf = None;
         self.edit_parent = None;
         self.edit_snapshot = None;
-        self.pending_delete_chat = None;
+        self.delete_confirm.disarm();
         self.reasoning.clear();
         self.chat_tools.clear();
         self.chat_computer_proposal = None;
@@ -1632,6 +1845,7 @@ impl Desktop {
                 self.download_in_flight += 1;
             } else {
                 self.download_error = Some("Session ended. Restart Brazier.".into());
+                self.fail_session("Session ended. Restart Brazier.");
             }
             return;
         }
@@ -1691,6 +1905,7 @@ impl Desktop {
                 self.hosts.switching = false;
                 self.status.clear();
                 self.connections.error = Some("Session ended. Restart Brazier.".into());
+                self.fail_session("Session ended. Restart Brazier.");
             }
             return;
         }
@@ -1698,21 +1913,20 @@ impl Desktop {
         self.sync_error = None;
         self.notice.clear();
         self.preview = None;
-        if matches!(job, Job::Work(Command::Visit(Page::Customization))) {
-            self.status.clear();
-            self.page = Page::Customization;
-            self.panel = Value::Null;
-            self.settings = Default::default();
-            return;
-        }
-        if matches!(job, Job::Work(Command::Visit(Page::Updates))) {
-            if self.page == Page::Updates {
+        if matches!(
+            job,
+            Job::Work(Command::Visit(Page::Customization | Page::Updates))
+        ) {
+            if matches!(job, Job::Work(Command::Visit(Page::Updates))) && self.page == Page::Updates {
                 self.updater.check();
             }
-            self.page = Page::Updates;
-            self.sidebar_visible = true;
             self.status.clear();
+            self.page = Page::Customization;
+            self.manage_page = Page::Customization;
+            self.sidebar_visible = true;
             self.panel = Value::Null;
+            self.settings = Default::default();
+            self.persist_manage_page();
             return;
         }
         if matches!(job, Job::Work(Command::Visit(Page::Host))) {
@@ -1812,7 +2026,7 @@ impl Desktop {
             self.dictating = false;
             self.media_cancel = None;
             self.loading_page = None;
-            self.status = "Session ended. Restart Brazier.".into()
+            self.fail_session("Session ended. Restart Brazier.");
         }
     }
 
@@ -2288,7 +2502,6 @@ impl Desktop {
                 }
             }
             Event::Invitation(invite, qr) => {
-                self.connections.copied = false;
                 self.connections.invite = Some((invite, qr));
             }
             Event::Forgotten(id) => {
@@ -2306,9 +2519,7 @@ impl Desktop {
                 }
             }
             Event::Removed(id) => {
-                if self.pending_delete_chat.as_deref() == Some(id.as_str()) {
-                    self.pending_delete_chat = None;
-                }
+                self.delete_confirm.cancel_if(&id);
                 self.chat_computer_grants.forget(&id);
                 self.chats.retain(|c| c["id"] != id);
                 self.matches = None;
@@ -3739,6 +3950,8 @@ fn heading(label: impl Into<SharedString>) -> Div {
 }
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.delete_confirm.expire(std::time::Instant::now());
+        self.schedule_notice_auto_dismiss(cx);
         if let Some((id, _)) = &self.computer.fullscreen
             && self.page != Page::Steps(id.clone())
         {
@@ -3802,12 +4015,15 @@ impl Render for Desktop {
         if let Some(banner) = self.dreaming_banner(cx) {
             pane = pane.child(banner);
         }
+        if let Some(banner) = self.updater.banner(&self.page, cx) {
+            pane = pane.child(banner);
+        }
         if let Some(error) = &self.sync_error {
             pane = pane.child(
                 notice(error, cx).child(
                     icon_button("dismiss-sync", Glyph::X, "Dismiss")
                         .ghost()
-                        .size(px(20.))
+                        .size(px(ember::size::ICON_TARGET))
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.sync_error = None;
                             cx.notify();
@@ -3815,7 +4031,7 @@ impl Render for Desktop {
                 ),
             );
         }
-        if self.loading_page.is_none() && !self.status.is_empty() {
+        if self.fatal.is_none() && self.loading_page.is_none() && !self.status.is_empty() {
             let banner = if self.page == Page::Chat
                 && (notice_kind_for_text(&self.status) == NoticeKind::Error
                     || self.status.contains('\n'))
@@ -3824,29 +4040,49 @@ impl Render for Desktop {
             } else {
                 notice(&self.status, cx)
             };
+            let status_role = if notice_kind_for_text(&self.status) == NoticeKind::Error {
+                Role::Alert
+            } else {
+                Role::Status
+            };
             pane = pane.child(
-                banner.child(
-                    icon_button("dismiss-status", Glyph::X, "Dismiss")
-                        .ghost()
-                        .size(px(20.))
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.status.clear();
-                            cx.notify();
-                        })),
-                ),
+                div()
+                    .id("status-notice")
+                    .w_full()
+                    .role(status_role)
+                    .child(banner.child(
+                        icon_button("dismiss-status", Glyph::X, "Dismiss")
+                            .ghost()
+                            .size(px(ember::size::ICON_TARGET))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.status.clear();
+                                cx.notify();
+                            })),
+                    )),
             )
         }
         if !self.notice.is_empty() {
+            let kind = notice_kind_for_text(&self.notice);
             pane = pane.child(
-                notice(&self.notice, cx).child(
-                    icon_button("dismiss-notice", Glyph::X, "Dismiss")
-                        .ghost()
-                        .size(px(20.))
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.notice.clear();
-                            cx.notify();
-                        })),
-                ),
+                div()
+                    .id("app-notice")
+                    .w_full()
+                    .role(if matches!(kind, NoticeKind::Error | NoticeKind::Warning) {
+                        Role::Alert
+                    } else {
+                        Role::Status
+                    })
+                    .child(
+                        notice(&self.notice, cx).child(
+                            icon_button("dismiss-notice", Glyph::X, "Dismiss")
+                                .ghost()
+                                .size(px(ember::size::ICON_TARGET))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.notice.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
             )
         }
         if let Some(activity) = self.generation_activity_banner(cx)
@@ -3893,18 +4129,52 @@ impl Render for Desktop {
                     })),
             )
         }
-        pane = if let Some(page) = &self.loading_page {
+        pane = if let Some(error) = self.fatal.clone() {
+            pane.child(self.fatal_panel(&error, cx))
+        } else if let Some(page) = &self.loading_page {
             pane.child(
                 column()
                     .p_6()
                     .gap_4()
                     .child(heading(page.label()))
-                    .child(caption(self.status.clone(), cx)),
+                    .child(ember::loading(self.status.clone(), cx)),
             )
         } else {
             domains::render(self, pane, window, cx)
         };
-        column()
+        let narrow = window.viewport_size().width < px(ember::breakpoint::NARROW);
+        let mut body_row = row().flex_1().min_h_0().relative();
+        if self.sidebar_visible && !narrow {
+            body_row = body_row.child(self.sidebar(cx));
+        }
+        body_row = body_row.child(pane);
+        if self.sidebar_visible && narrow {
+            body_row = body_row
+                .child(
+                    div()
+                        .id("sidebar-scrim")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(black().opacity(0.35))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.sidebar_visible = false;
+                            v.persist_sidebar_preferences();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .bottom_0()
+                        .occlude()
+                        .shadow_xl()
+                        .child(self.sidebar(cx)),
+                );
+        }
+        let mut root = column()
             .size_full()
             .relative()
             .overflow_hidden()
@@ -3918,18 +4188,37 @@ impl Render for Desktop {
                 }
             }))
             .on_action(cx.listener(Self::execute))
-            .child(backdrop(cx))
+            .child(backdrop(cx));
+        if !cfg!(target_os = "macos")
+            && let Some(menu_bar) = self.menu_bar.clone()
+        {
+            root = root.child(
+                div()
+                    .h(px(26.))
+                    .flex_shrink_0()
+                    .px(px(space::XS))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .child(menu_bar),
+            );
+        }
+        root = root
             .child(self.toolbar(window, cx))
-            .child(
-                row()
-                    .flex_1()
-                    .min_h_0()
-                    .when(self.sidebar_visible, |d| d.child(self.sidebar(cx)))
-                    .child(pane),
-            )
-            .when_some(self.download_tray(cx), |d, tray| d.child(tray))
-            .when(self.picker.is_some(), |d| d.child(self.picker_overlay(cx)))
-            .when_some(self.chat_image_overlay(cx), |d, preview| d.child(preview))
+            .child(body_row);
+        if let Some(tray) = self.download_tray(cx) {
+            root = root.child(tray);
+        }
+        if self.picker.is_some() {
+            root = root.child(self.picker_overlay(cx));
+        }
+        if let Some(preview) = self.chat_image_overlay(cx) {
+            root = root.child(preview);
+        }
+        if let Some(modal) = self.updater.install_modal(cx) {
+            root = root.child(modal);
+        }
+        root
     }
 }
 
@@ -3973,11 +4262,26 @@ fn main() {
     });
     application.run(move |cx| {
         gpui_kit::init(cx);
-        #[cfg(target_os = "macos")]
-        shell::menus(cx);
+        shell::install_menus(cx);
         // On macOS an updater relaunch may terminate AppKit without returning
         // from run(). Wait for the session to release any daemon it owns.
         cx.on_app_quit(move |_| shutdown.clone()).detach();
+        let saved = settings::appearance::load();
+        let min_size = size(px(560.), px(540.));
+        let saved_size = size(
+            px(saved["window_width"].as_f64().unwrap_or(1280.) as f32).max(min_size.width),
+            px(saved["window_height"].as_f64().unwrap_or(780.) as f32).max(min_size.height),
+        );
+        let window_bounds = match (
+            saved["window_x"].as_f64(),
+            saved["window_y"].as_f64(),
+        ) {
+            (Some(x), Some(y)) => WindowBounds::Windowed(Bounds::new(
+                point(px(x as f32), px(y as f32)),
+                saved_size,
+            )),
+            _ => WindowBounds::Windowed(Bounds::centered(None, saved_size, cx)),
+        };
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: Some("Brazier".into()),
@@ -3985,12 +4289,8 @@ fn main() {
                 traffic_light_position: cfg!(target_os = "macos").then(|| point(px(19.), px(19.))),
             }),
             app_owns_titlebar_drag: cfg!(target_os = "macos"),
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1280.), px(780.)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(760.), px(540.))),
+            window_bounds: Some(window_bounds),
+            window_min_size: Some(min_size),
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {

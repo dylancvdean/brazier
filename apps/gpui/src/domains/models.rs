@@ -436,16 +436,17 @@ impl Desktop {
                     }
                     line = line.child(runtime_row);
                 }
+                let copy_key = format!("copy-model-{i}");
+                let copied = self.copy_feedback_is_copied(&copy_key);
                 library = library.child(
-                    line.child(
-                        control(("copy-model", i), "Copy ID", false, cx).on_click(
-                            cx.listener(move |v, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
-                                v.notice = "Copied model ID".into();
-                                cx.notify();
-                            }),
-                        ),
-                    )
+                    line.child(crate::ember::copy_button(
+                        ("copy-model", i),
+                        copy_key,
+                        "Copy ID",
+                        copy_id.clone(),
+                        copied,
+                        cx,
+                    ))
                     .child(task(
                         ("configure", i),
                         "Configure",
@@ -699,13 +700,22 @@ impl Desktop {
                     .items_center()
                     .justify_between()
                     .child(
-                        row()
-                            .id("download-tray-toggle")
+                        crate::ember::button("download-tray-toggle")
+                            .ghost()
+                            .h(px(crate::ember::size::CONTROL_HEIGHT))
+                            .px_0()
                             .flex_1()
                             .min_w_0()
-                            .gap_2()
-                            .items_center()
                             .cursor_pointer()
+                            .accessibility_label(format!(
+                                "{} downloads, {summary}",
+                                if collapsed { "Expand" } else { "Collapse" }
+                            ))
+                            .tooltip(if collapsed {
+                                "Expand downloads"
+                            } else {
+                                "Collapse downloads"
+                            })
                             .child(
                                 Icon::new(Glyph::Download)
                                     .with_size(px(14.))

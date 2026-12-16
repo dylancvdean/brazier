@@ -38,7 +38,6 @@ pub struct Connections {
     new_user: Entity<InputState>,
     devices: Value,
     pub invite: Option<(Value, Arc<Image>)>,
-    pub copied: bool,
     pub confirm: Option<String>,
     confirm_repair: bool,
     pub error: Option<String>,
@@ -97,7 +96,6 @@ impl Connections {
             host_name: field("Host’s name", false),
             devices: Value::Null,
             invite: None,
-            copied: false,
             confirm: None,
             confirm_repair: false,
             error: None,
@@ -563,12 +561,17 @@ impl Desktop {
                         .child(column().gap_2().flex_1().min_w_0()
                             .child(div().truncate().child(text(&invite["origin"])))
                             .child(caption(format!("Expires in {}m {}s",seconds/60,seconds%60),cx))
-                            .child(control("copy-invite",if c.copied {"Copied"} else {"Copy Invitation"},true,cx)
-                                .on_click(cx.listener(move|v,_,_,cx|{
-                                    cx.write_to_clipboard(ClipboardItem::new_string(encoded.clone()));
-                                    v.connections.copied=true;
-                                    cx.notify()
-                                })))
+                            .child(
+                                crate::ember::copy_button(
+                                    "copy-invite",
+                                    "copy-invite",
+                                    "Copy Invitation",
+                                    encoded.clone(),
+                                    self.copy_feedback_is_copied("copy-invite"),
+                                    cx,
+                                )
+                                .primary(),
+                            )
                             .child("Open Connections → Pair on the other device. Keep this invitation private.")));
             }
         }

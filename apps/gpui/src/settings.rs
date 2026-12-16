@@ -495,6 +495,9 @@ impl Desktop {
                             )
                             .child(div().flex_1().min_w_0().child(input)),
                     );
+                    if let Some(help) = schema::help(key) {
+                        content = content.child(crate::ember::caption(help, cx));
+                    }
                     if key == "brave_api_key"
                         && form.original["key_saved"] != true
                         && form.inputs[key].read(cx).value().trim().is_empty()

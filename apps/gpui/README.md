@@ -70,7 +70,7 @@ Choose a host before opening **Manage**. Use **Save Changes** to apply edits and
 - **Automations** controls background execution, quotas, member access and notification delivery. Edit Zots and their goals, steer an upcoming review, create schedules, review dreaming changes, and cancel active runs. New schedules start disabled.
 - **Web Search**, **MCP Servers** and **Remote Models** configure host integrations. Leave masked key fields blank to keep the current key. Enabling an MCP server runs the configured command on the selected host.
 - **OpenAI Server** manages this computer. The server is off by default and uses port 7614 unless changed. Listen on localhost or enable authenticated HTTPS on all interfaces. On localhost only, you can turn off API keys; this also opens agent and management APIs to local callers. Paired devices keep network access authenticated.
-- **Customization** keeps accent and automatic title preferences on this computer. Automatic titles use the current chat model after the first reply. Fast mode requires at least 20 generated tokens per second. Incognito chats skip this request.
+- **Customization** keeps accent, automatic title and desktop update preferences on this computer. Automatic titles use the current chat model after the first reply. Fast mode requires at least 20 generated tokens per second. Incognito chats skip this request. Update checks show the last-checked time, release notes, a skip-version action, and keep installation confirmation in a modal dialog.
 
 ## Workspaces
 
@@ -82,13 +82,28 @@ Choose a host before opening **Manage**. Use **Save Changes** to apply edits and
 - **Memory and Knowledge** manage saved facts, search installed sources and install archives. Chat tools and memory recall are opt-in.
 - **Computer use** starts supervised browser tasks on hosts with Chromium and a vision model. Capture a screenshot, review one proposed action, then submit it to the host. Check the execution location before approving. Stop closes the browser and keeps the history. Set a new task to continue in a fresh browser. On a local Mac or Linux host, request OS permissions to start a supervised desktop task. The independent overlay reserves Escape. Every input needs approval. Switch to the target window during each countdown. A task ends after 12 steps or 10 minutes.
 - **Voice** connects your microphone and speakers to PersonaPlex after you start a call. Use a voice-enabled host with a compatible runtime and weights. Model speech appears in the transcript. Use headphones to avoid feedback.
-- **Desktop Updates** in Manage offers Sparkle update checks, automatic downloads and installation with relaunch in macOS release bundles. Older builds without Sparkle need one manual replacement. macOS debug and plain Cargo builds cannot update in place. On installed Windows and writable Linux AppImage builds, choose **Download update**, then **Install and restart**. Brazier checks the signed manifest and package checksum before installation. Arch packages update through the system package manager.
+- **Customization → Desktop updates** offers Sparkle update checks (macOS release bundles) or signed manifest downloads (Windows and Linux AppImage). Older builds without Sparkle need one manual replacement. macOS debug and plain Cargo builds cannot update in place. On installed Windows and writable Linux AppImage builds, choose **Download update**, then **Install and restart**; installation always asks for confirmation. Brazier checks the signed manifest and package checksum before installation. Arch packages update through the system package manager.
 - **Support** shows the host and client versions. Copy a version summary or save a redacted diagnostic ZIP to Downloads for inspection.
 
 ## Remaining differences
 
 The GPUI client processes one interactive request at a time. It uses prompted
 JSON for computer actions and requires manual approval for input. OpenAI Server requires authentication by default and issues individually revocable inference keys. Network access still requires a key even if plaintext HTTP is explicitly enabled. A key also grants access to that user's chat history and memories through the host's regular API. Desktop Updates offers automatic checks and downloads in supported release packages; installation still requires confirmation. System packages use their package manager. **Support** can export a redacted bundle to a location you choose or recover the local daemon.
+
+## Shared UI foundation helpers
+
+These helpers live in `ember` and are intended for every page and domain:
+
+- `ember::confirm_dialog(id, title, message, confirm_label, destructive, disabled, &focus, on_cancel, on_confirm, cx)` plus `ember::ConfirmFocus::{new, open, close}` renders a focus-trapped `AlertDialog`-role modal. Destructive dialogs focus Cancel and do not intercept Enter globally; non-destructive dialogs confirm on Enter. Escape always cancels.
+- `ember::copy_button(id, key, label, value, copied, cx)` and `Desktop::copy_to_clipboard(key, value, cx)` / `Desktop::copy_feedback_is_copied(key)` share 1.5-second "Copied" feedback. `ember::CopyControl` is the entity-backed equivalent for `&mut App` render closures such as Markdown code blocks.
+- `ember::ellipsis(id, text, cx)`, `ember::middle_ellipsis(id, text, cx)` and `ember::clamped_text(id, text, lines, cx)` add truncation with full-text hover tooltips and accessible labels. `ember::middle_truncate(text, max_chars)` is the pure string form.
+- `ember::format_datetime_secs`, `ember::format_datetime_millis`, `ember::format_local_datetime`, `ember::humanize_timestamp`, `ember::relative_time`, `ember::format_elapsed` and `ember::format_elapsed_secs` format timestamps and durations.
+- `ember::NumericField` validates/clamps integer or decimal input, produces range errors, and exposes `should_commit` for commit-on-blur/Enter (`NumericCommit::{Value, Empty, Invalid}`; `commit_into_input` writes a normalized value back).
+- `ember::InlineConfirm` tracks one timeout-bound inline destructive confirmation (arm/disarm/take/expire/suppress_repeat). Sidebar chat delete uses it.
+- `ember::shortcut_label(key, shift)` returns platform-aware shortcut text (`⌘B` / `Ctrl+B`).
+- `ember::loading(label, cx)` is the shared spinner and skeleton loading pattern; `ember::role_button`, `ember::focusable` and `ContextMenuExt` / `PopupMenuItem` back accessible custom controls and right-click menus.
+- Settings schema help metadata is available through `settings::schema::help(key)`.
+- Desktop state persists sidebar visibility/width, last Manage section, and window bounds in `gpui-appearance.json`. Narrow windows turn the sidebar into an overlay. A fatal session ending shows a recoverable panel with Retry, Restart UI and Restart App.
 
 ## Contributing to GPUI
 

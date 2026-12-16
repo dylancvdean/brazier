@@ -1,11 +1,15 @@
 use super::*;
 use gpui_kit::base::{HandleEdge, resize_handle};
+use gpui_kit::component::FocusTrapElement;
 use gpui_kit::component::TitleBar;
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use settings::Section;
 
-const SIDEBAR_MIN: Pixels = px(220.);
+pub(super) const SIDEBAR_MIN: Pixels = px(220.);
 pub(super) const SIDEBAR_IDEAL: Pixels = px(248.);
-const SIDEBAR_MAX: Pixels = px(320.);
+pub(super) const SIDEBAR_MAX: Pixels = px(320.);
+const SIDEBAR_KEY_STEP: f32 = 16.;
 
 #[derive(Clone, Copy)]
 struct SidebarDrag;
@@ -86,7 +90,6 @@ const MANAGE: &[(&str, Glyph, Page)] = &[
         Glyph::SlidersHorizontal,
         Page::Customization,
     ),
-    ("Desktop Updates", Glyph::RefreshCw, Page::Updates),
     (
         "Advanced",
         Glyph::SlidersHorizontal,
@@ -123,6 +126,7 @@ impl Page {
             Page::Profile(_) => Page::Models,
             Page::Files(_) => Page::Discover,
             Page::Archives(_) => Page::Knowledge,
+            Page::Updates => Page::Customization,
             other => other.clone(),
         }
     }
@@ -155,6 +159,11 @@ pub(super) enum Entry {
     ExportChat,
     OpenInference,
     RunDream,
+    About,
+    Minimize,
+    Zoom,
+    Help,
+    ReportIssue,
 }
 
 const SHORTCUTS: &[(&str, bool, Entry)] = &[
@@ -209,35 +218,49 @@ fn enabled_modes(modes: &Value) -> impl Iterator<Item = Page> {
 #[cfg(target_os = "macos")]
 gpui_kit::actions!(brazier, [Quit, Hide]);
 
-#[cfg(target_os = "macos")]
-pub fn menus(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_action(|_: &Hide, cx| cx.hide());
-    let mut keys = vec![
+/// Install key bindings and application menus for every platform. macOS uses
+/// the native menu bar; Windows and Linux render the shared `AppMenuBar` from
+/// the same menu definitions.
+pub fn install_menus(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    {
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Hide, cx| cx.hide());
+    }
+    let mut keys = vec![];
+    #[cfg(target_os = "macos")]
+    keys.extend([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-h", Hide, None),
-    ];
+    ]);
     let mut bind = |key: &str, entry: Entry| {
         keys.push(
             KeyBinding::load(key, Box::new(entry), None, false, None, cx)
                 .expect("Workspace shortcut"),
         );
     };
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
     for (key, shift, entry) in SHORTCUTS {
         bind(
-            &format!("cmd-{}{key}", if *shift { "shift-" } else { "" }),
+            &format!("{modifier}-{}{key}", if *shift { "shift-" } else { "" }),
             entry.clone(),
         );
     }
     for i in 0..MODES.len() {
-        bind(&format!("cmd-{}", i + 1), Entry::Mode(i));
+        bind(&format!("{modifier}-{}", i + 1), Entry::Mode(i));
+    }
+    if !cfg!(target_os = "macos") {
+        bind("ctrl-q", Entry::Quit);
     }
     cx.bind_keys(keys);
-    set_menu(&Value::Null, cx);
+    refresh_menus(&Value::Null, cx);
 }
 
-#[cfg(target_os = "macos")]
-fn set_menu(modes: &Value, cx: &mut App) {
+fn menu_definitions(modes: &Value) -> Vec<Menu> {
     use gpui_kit::component::input;
     let mut workspace = vec![
         MenuItem::action("Find Conversations", Entry::Search),
@@ -245,9 +268,15 @@ fn set_menu(modes: &Value, cx: &mut App) {
         MenuItem::action("Choose Model…", Entry::ChooseModel),
         MenuItem::action("Toggle Incognito", Entry::Privacy),
         MenuItem::action("Command Palette…", Entry::Palette),
-        MenuItem::action("Manage", Entry::Manage),
+        MenuItem::separator(),
         MenuItem::action("Connections…", Entry::Connections),
+        MenuItem::action("Inference Settings…", Entry::OpenInference),
+        MenuItem::action("Manage", Entry::Manage),
         MenuItem::action("Downloads…", Entry::Downloads),
+        MenuItem::separator(),
+        MenuItem::action("Unload Model", Entry::UnloadModel),
+        MenuItem::action("Run Memory Dreaming", Entry::RunDream),
+        MenuItem::separator(),
         MenuItem::action("Stop Response", Entry::Stop),
         MenuItem::action("Refresh", Entry::Refresh),
         MenuItem::separator(),
@@ -255,18 +284,42 @@ fn set_menu(modes: &Value, cx: &mut App) {
     for (i, page) in enabled_modes(modes).enumerate() {
         workspace.push(MenuItem::action(page.label(), Entry::Mode(i)));
     }
-    cx.set_menus([
-        Menu::new("Brazier").items([
-            MenuItem::action("Check for Updates…", Entry::CheckUpdates),
-            MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
-            MenuItem::action("Hide Brazier", Hide),
-            MenuItem::separator(),
-            MenuItem::action("Quit Brazier", Quit),
-        ]),
+
+    #[cfg(target_os = "macos")]
+    let app_items = vec![
+        MenuItem::action("About Brazier", Entry::About),
+        MenuItem::action("Check for Updates…", Entry::CheckUpdates),
+        MenuItem::action("Welcome to Brazier…", Entry::Welcome),
+        MenuItem::separator(),
+        MenuItem::action("Settings…", Entry::Manage),
+        MenuItem::action("Inference Settings…", Entry::OpenInference),
+        MenuItem::separator(),
+        MenuItem::os_submenu("Services", SystemMenuType::Services),
+        MenuItem::separator(),
+        MenuItem::action("Hide Brazier", Hide),
+        MenuItem::separator(),
+        MenuItem::action("Quit Brazier", Quit),
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let app_items = vec![
+        MenuItem::action("About Brazier", Entry::About),
+        MenuItem::action("Check for Updates…", Entry::CheckUpdates),
+        MenuItem::action("Welcome to Brazier…", Entry::Welcome),
+        MenuItem::separator(),
+        MenuItem::action("Settings…", Entry::Manage),
+        MenuItem::action("Inference Settings…", Entry::OpenInference),
+        MenuItem::separator(),
+        MenuItem::action("Quit Brazier", Entry::Quit),
+    ];
+
+    vec![
+        Menu::new("Brazier").items(app_items),
         Menu::new("File").items([
             MenuItem::action("New Chat", Entry::New),
             MenuItem::action("New Incognito Chat", Entry::Incognito),
+            MenuItem::separator(),
+            MenuItem::action("Export Conversation…", Entry::ExportChat),
+            MenuItem::separator(),
             MenuItem::action("Close Window", Entry::Background),
         ]),
         Menu::new("Edit").items([
@@ -279,7 +332,73 @@ fn set_menu(modes: &Value, cx: &mut App) {
             MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
         ]),
         Menu::new("Workspace").items(workspace),
-    ]);
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", Entry::Minimize),
+            MenuItem::action("Toggle Full Screen", Entry::Zoom),
+            MenuItem::action("Close Window", Entry::Background),
+        ]),
+        Menu::new("Help").items([
+            MenuItem::action("Brazier Help", Entry::Help),
+            MenuItem::action("Report an Issue…", Entry::ReportIssue),
+        ]),
+    ]
+}
+
+/// Refresh the platform menu bar after workspace modes change.
+pub fn refresh_menus(modes: &Value, cx: &mut App) {
+    let menus = menu_definitions(modes);
+    #[cfg(target_os = "macos")]
+    {
+        cx.set_menus(menus);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if cx.has_global::<gpui_kit::component::GlobalState>() {
+            gpui_kit::component::GlobalState::global_mut(cx).set_app_menus(
+                menus.into_iter().map(Menu::owned).collect::<Vec<_>>(),
+            );
+        }
+    }
+}
+
+/// Shortcut label for a command palette entry, if it has one.
+pub(crate) fn shortcut_for_entry(entry: &Entry) -> Option<String> {
+    if let Entry::Mode(index) = entry {
+        return Some(crate::ember::shortcut_label(&(index + 1).to_string(), false));
+    }
+    if matches!(entry, Entry::Quit) {
+        return Some(crate::ember::shortcut_label("q", false));
+    }
+    SHORTCUTS
+        .iter()
+        .find(|(_, _, candidate)| candidate == entry)
+        .map(|(key, shift, _)| crate::ember::shortcut_label(key, *shift))
+}
+
+pub(crate) fn remembered_manage_page(appearance: &Value) -> Page {
+    appearance["manage_page"]
+        .as_str()
+        .and_then(|label| {
+            MANAGE
+                .iter()
+                .find(|(candidate, _, _)| *candidate == label)
+                .map(|(_, _, page)| page.clone())
+        })
+        .unwrap_or(Page::Models)
+}
+
+pub(crate) fn remember_manage_page(appearance: &mut Value, page: &Page) {
+    let section = match page {
+        Page::Updates => Page::Customization,
+        other => other.section(),
+    };
+    let Some((label, _, _)) = MANAGE.iter().find(|(_, _, candidate)| *candidate == section) else {
+        return;
+    };
+    if !appearance.is_object() {
+        *appearance = serde_json::json!({});
+    }
+    appearance["manage_page"] = serde_json::json!(label);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -419,12 +538,20 @@ impl Desktop {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        let page = if page == Page::Updates {
+            self.updater.check();
+            Page::Customization
+        } else {
+            page
+        };
         if self.busy || self.page == page || !page.available_in_build() {
             return;
         }
+        self.delete_confirm.disarm();
         if !MODES.contains(&page.section()) {
             self.manage_page = page.section();
             self.sidebar_visible = true;
+            self.persist_manage_page();
         }
         if matches!(page, Page::Models | Page::Downloads) && !self.options.private {
             self.page = page;
@@ -438,10 +565,74 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn persist_sidebar_preferences(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let mut prefs = self.appearance.clone();
+        if !prefs.is_object() {
+            prefs = serde_json::json!({});
+        }
+        prefs["sidebar_visible"] = serde_json::json!(self.sidebar_visible);
+        prefs["sidebar_width"] = serde_json::json!(self.sidebar_width.as_f32());
+        remember_manage_page(&mut prefs, &self.manage_page);
+        if settings::appearance::save(&prefs).is_ok() {
+            self.appearance = prefs;
+        }
+    }
+
+    pub(crate) fn persist_manage_page(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let mut prefs = self.appearance.clone();
+        remember_manage_page(&mut prefs, &self.manage_page);
+        if settings::appearance::save(&prefs).is_ok() {
+            self.appearance = prefs;
+        }
+    }
+
+    fn persist_sidebar_width(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let mut prefs = self.appearance.clone();
+        if !prefs.is_object() {
+            prefs = serde_json::json!({});
+        }
+        prefs["sidebar_width"] = serde_json::json!(self.sidebar_width.as_f32());
+        if settings::appearance::save(&prefs).is_ok() {
+            self.appearance = prefs;
+        }
+    }
+
+    fn arm_delete_confirm(
+        &mut self,
+        chat: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_confirm.arm(chat);
+        self.delete_confirm_focus.focus(window, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(ember::InlineConfirm::TIMEOUT)
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.delete_confirm.expire(std::time::Instant::now()) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn new_chat(&mut self, private: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
+        self.delete_confirm.disarm();
         if self.options.private {
             self.after_discard = Some(AfterDiscard::New(private));
         } else {
@@ -455,6 +646,10 @@ impl Desktop {
         if self.busy {
             return;
         }
+        if self.picker.is_none() {
+            self.picker_return = window.focused(cx);
+        }
+        self.delete_confirm.disarm();
         self.picker = Some(picker);
         if picker == Picker::Models && self.page == Page::Chat && !self.options.private {
             self.refresh_model_picker_profiles(cx);
@@ -500,6 +695,7 @@ impl Desktop {
         }
         self.picker = None;
         self.confirm_delete = false;
+        self.delete_confirm.disarm();
         if let Some(focus) = self.picker_return.take() {
             focus.focus(window, cx);
         } else if self.page == Page::Chat {
@@ -532,6 +728,7 @@ impl Desktop {
                     | Entry::Model(_)
                     | Entry::Mode(_)
                     | Entry::CheckUpdates
+                    | Entry::About
             )
             && !matches!(entry,Entry::Visit(page) if *page==self.page)
             && self.settings.dirty(section, cx)
@@ -545,25 +742,22 @@ impl Desktop {
             Entry::Quit => cx.quit(),
             Entry::Stop => self.stop_response(),
             Entry::Sidebar => {
+                self.delete_confirm.disarm();
                 self.sidebar_visible = !self.sidebar_visible;
-                if !cfg!(test) {
-                    let mut prefs = self.appearance.clone();
-                    if !prefs.is_object() {
-                        prefs = serde_json::json!({});
-                    }
-                    prefs["sidebar_visible"] = serde_json::json!(self.sidebar_visible);
-                    if settings::appearance::save(&prefs).is_ok() {
-                        self.appearance = prefs;
-                    }
-                }
+                self.persist_sidebar_preferences();
             }
             Entry::Downloads => self.open_downloads(window, cx),
             Entry::CheckUpdates if cfg!(sparkle) => self.updater.check(),
+            Entry::About => self.navigate(Page::Support),
+            Entry::Minimize => window.minimize_window(),
+            Entry::Zoom => window.toggle_fullscreen(),
+            Entry::Help => cx.open_url("https://github.com/dylancvdean/brazier#readme"),
+            Entry::ReportIssue => cx.open_url("https://github.com/dylancvdean/brazier/issues"),
             _ if self.busy => return,
             Entry::Palette => self.show_picker(Picker::Commands, window, cx),
             Entry::CheckUpdates => {
                 self.updater.check();
-                self.navigate(Page::Updates);
+                self.navigate(Page::Customization);
             }
             Entry::ChooseModel => {
                 self.navigate(Page::Chat);
@@ -760,6 +954,19 @@ impl Desktop {
 
     pub fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        self.delete_confirm.expire(std::time::Instant::now());
+        if self.delete_confirm.suppress_repeat(event.is_held) {
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if key.key == "escape" && self.delete_confirm.disarm() {
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if !cfg!(target_os = "macos")
             && key.key == "q"
             && key.modifiers.control
@@ -778,6 +985,8 @@ impl Desktop {
             }
             match key.key.as_str() {
                 "escape" => self.dismiss_picker(window, cx),
+                // Root handles Tab/Shift-Tab through the active focus trap.
+                "tab" => return,
                 _ if !matches!(self.picker, Some(Picker::Commands | Picker::Models)) => return,
                 "enter" => {
                     let items = self.entries(cx);
@@ -849,7 +1058,7 @@ impl Desktop {
         let trigger = self
             .picker
             .and_then(|picker| self.composer_bounds.borrow().get(&picker).copied());
-        let place = |popup: Div| {
+        let place = |popup: AnyElement| {
             if let Some(bounds) = trigger {
                 anchored()
                     .attach(bounds, Anchor::TopCenter)
@@ -859,7 +1068,7 @@ impl Desktop {
                     .child(popup)
                     .into_any_element()
             } else {
-                popup.into_any_element()
+                popup
             }
         };
         let backdrop = div()
@@ -889,10 +1098,24 @@ impl Desktop {
                     .on_click(cx.listener(|v, _, w, cx| v.dismiss_picker(w, cx))),
             );
         if self.picker == Some(Picker::Hosts) {
-            return backdrop.child(self.host_popover(cx));
+            return backdrop.child(
+                div()
+                    .id("hosts-popup-shell")
+                    .focus_trap("hosts-focus-trap", &self.overlay_focus)
+                    .role(Role::Dialog)
+                    .aria_label("Hosts")
+                    .child(self.host_popover(cx)),
+            );
         }
         if self.picker == Some(Picker::Welcome) {
-            return backdrop.child(self.welcome_overlay(cx));
+            return backdrop.child(
+                div()
+                    .id("welcome-popup-shell")
+                    .focus_trap("welcome-focus-trap", &self.overlay_focus)
+                    .role(Role::Dialog)
+                    .aria_label("Welcome to Brazier")
+                    .child(self.welcome_overlay(cx)),
+            );
         }
         let popup = card(cx, 12.)
             .occlude()
@@ -908,6 +1131,9 @@ impl Desktop {
                     .w(px(600.))
                     .max_h(relative(0.88))
                     .track_focus(&self.overlay_focus)
+                    .focus_trap("connections-focus-trap", &self.overlay_focus)
+                    .role(Role::Dialog)
+                    .aria_label("Connections")
                     .child(
                         row()
                             .justify_between()
@@ -937,6 +1163,9 @@ impl Desktop {
                     .w(px(510.))
                     .max_h(relative(0.86))
                     .track_focus(&self.overlay_focus)
+                    .focus_trap("downloads-focus-trap", &self.overlay_focus)
+                    .role(Role::Dialog)
+                    .aria_label("Downloads and Setup")
                     .child(
                         row()
                             .justify_between()
@@ -994,6 +1223,9 @@ impl Desktop {
                     }))
                     .p_3()
                     .track_focus(&self.overlay_focus)
+                    .focus_trap("panel-focus-trap", &self.overlay_focus)
+                    .role(Role::Dialog)
+                    .aria_label(title)
                     .max_h(px(410.))
                     .child(
                         row()
@@ -1036,7 +1268,8 @@ impl Desktop {
                                 .justify_end()
                                 .child(self.inference_save_button(cx)),
                         )
-                    }),
+                    })
+                    .into_any_element(),
             ));
         }
         let entries = self.entries(cx);
@@ -1113,6 +1346,11 @@ impl Desktop {
             } else {
                 list_button(("entry", i), label.clone(), highlighted, cx).child(caption(detail, cx))
             };
+            let shortcut = if self.picker == Some(Picker::Commands) {
+                shortcut_for_entry(&entry)
+            } else {
+                None
+            };
             let settings_model = match &entry {
                 Entry::Model(id) if models && self.page == Page::Chat && !self.options.private => {
                     Some(id.clone())
@@ -1135,6 +1373,9 @@ impl Desktop {
                                 .on_click(cx.listener(move |v, _, w, cx| v.execute(&entry, w, cx))),
                         ),
                     )
+                    .when_some(shortcut, |row, hint| {
+                        row.child(div().flex_shrink_0().px(px(space::XS)).child(Kbd::label(hint)))
+                    })
                     .when_some(settings_model, |row, id| {
                         let count = model_override_count(&self.model_picker_profiles[&id]);
                         let tooltip = if count == 0 {
@@ -1161,6 +1402,14 @@ impl Desktop {
         }
         backdrop.child(place(
             popup
+                .track_focus(&self.overlay_focus)
+                .focus_trap("picker-focus-trap", &self.overlay_focus)
+                .role(Role::Dialog)
+                .aria_label(if models {
+                    "Choose a model"
+                } else {
+                    "Command palette"
+                })
                 .when(models, |d| {
                     d.w(px(412.)).p(px(14.)).gap_2().child(
                         div()
@@ -1193,15 +1442,18 @@ impl Desktop {
                                 cx,
                             )),
                     )
-                }),
+                })
+                .into_any_element(),
         ))
     }
 
-    pub fn set_modes(&mut self, modes: Value, _cx: &mut Context<Self>) {
+    pub fn set_modes(&mut self, modes: Value, cx: &mut Context<Self>) {
         if self.modes != modes {
             self.modes = modes;
-            #[cfg(target_os = "macos")]
-            set_menu(&self.modes, _cx);
+            refresh_menus(&self.modes, cx);
+            if let Some(menu_bar) = self.menu_bar.clone() {
+                menu_bar.update(cx, |bar, cx| bar.reload(cx));
+            }
         }
     }
 
@@ -1265,8 +1517,11 @@ impl Desktop {
 
     pub fn toolbar(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let section = self.visible_section();
-        let compact = window.viewport_size().width < px(860.);
-        let width = if self.sidebar_visible {
+        let compact = window.viewport_size().width < px(ember::breakpoint::COMPACT)
+            || window.viewport_size().height < px(ember::breakpoint::SHORT);
+        let narrow = window.viewport_size().width < px(ember::breakpoint::NARROW);
+        let docked = self.sidebar_visible && !narrow;
+        let width = if docked {
             self.sidebar_width
         } else if cfg!(target_os = "macos") {
             // This slot also replaces the native traffic-light inset removed below.
@@ -1301,17 +1556,22 @@ impl Desktop {
             .count();
         let actions = group(cx)
             .child(
-                icon_button("commands", Glyph::Command, "Command Palette")
-                    .ghost()
-                    .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Commands, w, cx))),
+                icon_button(
+                    "commands",
+                    Glyph::Command,
+                    format!("Command Palette ({})", ember::shortcut_label("k", false)),
+                )
+                .ghost()
+                .on_click(cx.listener(|v, _, w, cx| v.show_picker(Picker::Commands, w, cx))),
             )
             .child(
                 crate::ember::button("downloads")
                     .ghost()
-                    .h(px(28.))
-                    .px(px(if open_downloads > 0 { 8. } else { 6. }))
+                    .h(px(CONTROL_HEIGHT))
+                    .px(px(if open_downloads > 0 { space::SM } else { 6. }))
                     .rounded(px(radius::CONTROL))
-                    .tooltip("Downloads")
+                    .accessibility_label("Downloads")
+                    .tooltip(format!("Downloads ({})", ember::shortcut_label("j", false)))
                     .when(
                         active_downloads > 0 || open_downloads > 0 || section == Page::Downloads,
                         |d| d.text_color(cx.theme().primary),
@@ -1353,8 +1613,12 @@ impl Desktop {
                     .on_click(cx.listener(|v, _, w, cx| v.open_downloads(w, cx))),
             )
             .child(
-                icon_button("manage", Glyph::SlidersHorizontal, "Manage")
-                    .ghost()
+                icon_button(
+                    "manage",
+                    Glyph::SlidersHorizontal,
+                    format!("Manage ({})", ember::shortcut_label(",", false)),
+                )
+                .ghost()
                     .when(!MODES.contains(&section), |b| {
                         b.text_color(cx.theme().primary).bg(cx.theme().accent)
                     })
@@ -1362,7 +1626,7 @@ impl Desktop {
             );
         let bar = row()
             .w_full()
-            .h(px(48.))
+            .h(px(ember::size::TOOLBAR))
             .flex_shrink_0()
             .bg(cx.theme().background.opacity(0.82))
             .border_b_1()
@@ -1374,7 +1638,7 @@ impl Desktop {
                     .h_full()
                     .justify_end()
                     .pr(px(space::SM))
-                    .when(self.sidebar_visible, |d| d.bg(cx.theme().sidebar))
+                    .when(docked, |d| d.bg(cx.theme().sidebar))
                     .child(
                         icon_button(
                             "sidebar",
@@ -1383,11 +1647,15 @@ impl Desktop {
                             } else {
                                 Glyph::PanelLeftOpen
                             },
-                            if self.sidebar_visible {
-                                "Hide Sidebar"
-                            } else {
-                                "Show Sidebar"
-                            },
+                            format!(
+                                "{} ({})",
+                                if self.sidebar_visible {
+                                    "Hide Sidebar"
+                                } else {
+                                    "Show Sidebar"
+                                },
+                                ember::shortcut_label("b", false)
+                            ),
                         )
                         .ghost()
                         .on_click(cx.listener(|v, _, w, cx| v.execute(&Entry::Sidebar, w, cx))),
@@ -1414,7 +1682,7 @@ impl Desktop {
         if cfg!(target_os = "macos") {
             TitleBar::new()
                 .pl_0()
-                .h(px(48.))
+                .h(px(ember::size::TOOLBAR))
                 .border_0()
                 .bg(transparent_black())
                 .child(bar)
@@ -1457,6 +1725,7 @@ impl Desktop {
             let export_id = id.clone();
             let del_id = id.clone();
             let row_item = row()
+                .id(("chat-history-row", i))
                 .w_full()
                 .min_w_0()
                 .gap(px(2.))
@@ -1465,25 +1734,28 @@ impl Desktop {
                         list_button(("chat", i), title.replace(['\n', '\r'], " "), active, cx)
                             .tooltip(title)
                             .on_click(cx.listener(move |v, _, _, cx| {
+                                v.delete_confirm.disarm();
                                 v.start(Job::Open(open_id.clone()));
                                 cx.notify()
                             })),
                     ),
                 )
                 .when(active && !self.busy, |r| {
-                    if self.pending_delete_chat.as_deref() == Some(id.as_str()) {
+                    if self.delete_confirm.is_armed_for(&id) {
                         r.child(
-                            control(("chat-del-confirm", i), "Delete?", true, cx).on_click(
-                                cx.listener(move |v, _, _, _| {
-                                    v.pending_delete_chat = None;
-                                    v.start(Job::Work(Command::Remove(del_id.clone())));
-                                }),
-                            ),
+                            control(("chat-del-confirm", i), "Delete?", true, cx)
+                                .track_focus(&self.delete_confirm_focus)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if v.delete_confirm.take(&del_id) {
+                                        v.start(Job::Work(Command::Remove(del_id.clone())));
+                                    }
+                                    cx.notify();
+                                })),
                         )
                         .child(
                             control(("chat-del-cancel", i), "Cancel", false, cx).on_click(
                                 cx.listener(|v, _, _, cx| {
-                                    v.pending_delete_chat = None;
+                                    v.delete_confirm.disarm();
                                     cx.notify();
                                 }),
                             ),
@@ -1492,24 +1764,68 @@ impl Desktop {
                         r.child(
                             icon_button(("chat-export", i), Glyph::Download, "Export chat JSON")
                                 .ghost()
-                                .size(px(22.))
+                                .size(px(ember::size::ICON_TARGET))
                                 .text_color(cx.theme().muted_foreground)
-                                .on_click(cx.listener(move |v, _, _, _| {
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.delete_confirm.disarm();
                                     v.start(Job::Work(Command::Export(export_id.clone())));
+                                    cx.notify();
                                 })),
                         )
                         .child(
                             icon_button(("chat-del", i), Glyph::Trash, "Delete chat")
                                 .ghost()
-                                .size(px(22.))
+                                .size(px(ember::size::ICON_TARGET))
                                 .text_color(cx.theme().muted_foreground)
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.pending_delete_chat = Some(del_id.clone());
-                                    cx.notify();
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    v.arm_delete_confirm(del_id.clone(), window, cx);
                                 })),
                         )
                     }
                 });
+            let menu_open = id.clone();
+            let menu_export = id.clone();
+            let menu_delete = id.clone();
+            let weak = cx.weak_entity();
+            let weak_export = weak.clone();
+            let weak_delete = weak.clone();
+            let row_item = row_item.context_menu(move |menu, _, _| {
+                let open = menu_open.clone();
+                let export = menu_export.clone();
+                let delete = menu_delete.clone();
+                let weak_export = weak_export.clone();
+                let weak_delete = weak_delete.clone();
+                menu.item(PopupMenuItem::new("Open chat").on_click({
+                    let weak = weak.clone();
+                    move |_, _, cx| {
+                        let open = open.clone();
+                        let _ = weak.update(cx, |v, cx| {
+                            v.delete_confirm.disarm();
+                            v.start(Job::Open(open.clone()));
+                            cx.notify();
+                        });
+                    }
+                }))
+                .item(PopupMenuItem::new("Export chat JSON").on_click(move |_, _, cx| {
+                    let export = export.clone();
+                    let _ = weak_export.update(cx, |v, cx| {
+                        v.delete_confirm.disarm();
+                        v.start(Job::Work(Command::Export(export.clone())));
+                        cx.notify();
+                    });
+                }))
+                .separator()
+                .item(
+                    PopupMenuItem::new("Delete chat")
+                        .danger()
+                        .on_click(move |_, window, cx| {
+                            let delete = delete.clone();
+                            let _ = weak_delete.update(cx, |v, cx| {
+                                v.arm_delete_confirm(delete.clone(), window, cx);
+                            });
+                        }),
+                )
+            });
             list = list.child(row_item);
         }
         if empty {
@@ -1530,14 +1846,14 @@ impl Desktop {
             .min_h_0()
             .child(
                 column()
-                    .p(px(10.))
-                    .gap(px(10.))
+                    .p(px(space::SM + space::HAIR))
+                    .gap(px(space::SM + space::HAIR))
                     .child(
                         crate::ember::button("new")
-                            .h(px(30.))
+                            .h(px(ember::size::ROW))
                             .w_full()
                             .cursor_pointer()
-                            .rounded(px(8.))
+                            .rounded(px(radius::CONTROL))
                             .border_color(cx.theme().border)
                             .accessibility_label("New chat")
                             .child(
@@ -1548,7 +1864,7 @@ impl Desktop {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_size(px(12.5))
+                                    .text_size(px(type_scale::LABEL))
                                     .text_color(cx.theme().foreground)
                                     .font_weight(FontWeight::MEDIUM)
                                     .child("New chat"),
@@ -1558,7 +1874,7 @@ impl Desktop {
                     .child(
                         crate::ember::field(&self.search, cx)
                             .small()
-                            .text_size(px(12.))
+                            .text_size(px(type_scale::LABEL))
                             .min_h(px(27.))
                             .prefix(
                                 Icon::new(Glyph::Search)
@@ -1577,7 +1893,7 @@ impl Desktop {
                     .child(
                         icon_button("history-import", Glyph::Upload, "Import Chat")
                             .ghost()
-                            .size(px(20.))
+                            .size(px(ember::size::ICON_TARGET))
                             .text_color(cx.theme().muted_foreground)
                             .disabled(self.busy || self.options.private)
                             .on_click(cx.listener(|v, _, _, cx| v.pick_file(true, cx))),
@@ -1614,7 +1930,7 @@ impl Desktop {
             }
             nav = nav.child(
                 list_button(("manage", i), label.to_string(), section == *page, cx)
-                    .h(px(30.))
+                    .h(px(ember::size::ROW))
                     .px(px(space::SM))
                     .icon(Icon::new(*glyph).with_size(px(14.)))
                     .on_click(cx.listener(move |v, _, w, cx| {
@@ -1669,32 +1985,39 @@ impl Desktop {
                     .child(
                         crate::ember::button("host")
                             .w_full()
-                            .h(px(43.))
-                            .rounded(px(8.))
+                            .h(px(ember::size::HOST_ROW))
+                            .rounded(px(ember::radius::CONTROL))
                             .border_color(cx.theme().border)
                             .cursor_pointer()
                             .accessibility_label(format!("{host}, {status}"))
-                            .tooltip("Switch host")
-                            .child(div().size(px(7.)).rounded_full().bg(if online {
-                                Hsla::from(rgb(0x30d158))
-                            } else {
-                                cx.theme().muted_foreground
-                            }))
+                            .tooltip(format!("Switch host · {host}"))
+                            .child(
+                                div()
+                                    .size(px(ember::size::STATUS_DOT))
+                                    .rounded_full()
+                                    .bg(if online {
+                                        cx.theme().success
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    }),
+                            )
                             .child(
                                 column()
                                     .flex_1()
                                     .min_w_0()
                                     .font_weight(FontWeight::NORMAL)
                                     .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(12.))
-                                            .text_color(cx.theme().foreground)
-                                            .child(host.to_owned()),
+                                        crate::ember::middle_ellipsis(
+                                            "host-selector-name",
+                                            host.to_owned(),
+                                            cx,
+                                        )
+                                        .text_size(px(type_scale::LABEL))
+                                        .text_color(cx.theme().foreground),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(type_scale::CAPTION))
                                             .text_color(cx.theme().muted_foreground)
                                             .child(status),
                                     ),
@@ -1710,10 +2033,42 @@ impl Desktop {
             .child(
                 resize_handle("sidebar-edge", Axis::Horizontal)
                     .inside(HandleEdge::Trailing)
+                    .track_focus(&self.sidebar_resize_focus)
+                    .tab_index(0)
+                    .role(Role::Slider)
+                    .aria_label("Resize sidebar")
+                    .aria_numeric_value(self.sidebar_width.as_f32() as f64)
+                    .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                        let key = event.keystroke.key.as_str();
+                        let delta = match key {
+                            "left" => -SIDEBAR_KEY_STEP,
+                            "right" => SIDEBAR_KEY_STEP,
+                            "home" => {
+                                view.sidebar_width = SIDEBAR_IDEAL;
+                                view.persist_sidebar_width();
+                                cx.stop_propagation();
+                                cx.notify();
+                                return;
+                            }
+                            _ => return,
+                        };
+                        view.sidebar_width = px((view.sidebar_width.as_f32() + delta).clamp(
+                            SIDEBAR_MIN.as_f32(),
+                            SIDEBAR_MAX.as_f32(),
+                        ));
+                        view.persist_sidebar_width();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, _| view.persist_sidebar_width()),
+                    )
                     .on_drag(SidebarDrag, |_, _, _, cx| cx.new(|_| EmptyView))
                     .on_click(cx.listener(|view, event: &ClickEvent, _, cx| {
                         if event.click_count() == 2 {
                             view.sidebar_width = SIDEBAR_IDEAL;
+                            view.persist_sidebar_width();
                             cx.notify();
                         }
                     })),

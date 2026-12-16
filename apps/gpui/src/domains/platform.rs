@@ -72,12 +72,13 @@ impl Desktop {
                 row()
                     .gap_2()
                     .child(
-                        control("copy-summary", "Copy Version Summary", false, cx).on_click(
-                            cx.listener(move |v, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(summary.clone()));
-                                v.notice = "Copied version summary.".into();
-                                cx.notify();
-                            }),
+                        crate::ember::copy_button(
+                            "copy-summary",
+                            "copy-summary",
+                            "Copy Version Summary",
+                            summary.clone(),
+                            self.copy_feedback_is_copied("copy-summary"),
+                            cx,
                         ),
                     )
                     .child(

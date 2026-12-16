@@ -372,7 +372,7 @@ impl Desktop {
                     .ghost()
                     .cursor_pointer()
                     .w_full()
-                    .h(px(if detail.is_empty() { 32. } else { 46. }))
+                    .h(px(if detail.is_empty() { ember::size::LIST_ROW } else { ember::size::HISTORY_ROW }))
                     .px(px(8.))
                     .rounded(px(radius::CONTROL))
                     .when(active, |b| {
@@ -408,7 +408,12 @@ impl Desktop {
                                             .child(label),
                                     )
                                     .when(!detail.is_empty(), |d| {
-                                        d.child(caption(detail, cx).truncate())
+                                        d.child(
+                                            ember::ellipsis(("history-detail", i), detail.clone(), cx)
+                                                .text_size(px(type_scale::CAPTION))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .line_height(relative(1.4)),
+                                        )
                                     }),
                             ),
                     )

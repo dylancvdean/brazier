@@ -319,3 +319,20 @@ pub fn fields(section: Section) -> &'static [Field] {
         ],
     }
 }
+
+
+/// Optional schema help metadata for settings fields. Pages can render this
+/// under an input without changing the persisted host schema.
+pub fn help(key: &str) -> Option<&'static str> {
+    match key {
+        "gpu_layers" => Some("Number of model layers offloaded to the GPU. Use −1 for automatic selection."),
+        "context_size" => Some("Maximum prompt context in tokens. Larger contexts need more memory."),
+        "temperature" => Some("Sampling randomness from 0 (deterministic) to 2 (creative)."),
+        "top_p" => Some("Nucleus sampling cutoff from 0 to 1."),
+        "max_tokens" => Some("Maximum tokens generated in one response."),
+        "threads" => Some("CPU worker threads. Blank uses the host default."),
+        "server_port" => Some("TCP port for the local OpenAI-compatible server."),
+        "timezone" => Some("IANA timezone used for schedules and notifications."),
+        _ => None,
+    }
+}

@@ -360,7 +360,7 @@ impl Desktop {
                             .child(Icon::new(Glyph::Paperclip).small())
                             .child(caption(label.to_owned(), cx)))
                         .when_some(self.chat_media.private_images.get(&(id.to_owned(), index)).and_then(Option::as_ref),
-                            |card, image| card.child(Self::chat_image_preview(label.to_owned(), image.clone(), cx))),
+                            |card, image| card.child(Self::chat_image_preview(("expand-image", index), label.to_owned(), image.clone(), cx))),
                 );
             }
             return cards;
@@ -400,7 +400,7 @@ impl Desktop {
                                 .is_some_and(|(current, _)| current == hash);
                             let hash = hash.to_owned();
                             header.child(
-                                control("play", if playing { "Stop" } else { "Play" }, false, cx)
+                                control(("play", index), if playing { "Stop" } else { "Play" }, false, cx)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.toggle_chat_playback(
                                             hash.clone(),
@@ -414,7 +414,7 @@ impl Desktop {
                         })
                         .child(
                             control(
-                                "save",
+                                ("save", index),
                                 match (saving, saved) {
                                     (true, _) => "Saving…",
                                     (_, Some(Ok(()))) => "Saved to Downloads",
@@ -448,7 +448,7 @@ impl Desktop {
                 let loading = self.chat_media.loading.contains(hash);
                 match self.chat_media.images.get(hash) {
                     Some(Ok(image)) => {
-                        attachment = attachment.child(Self::chat_image_preview(name.clone(), image.clone(), cx));
+                        attachment = attachment.child(Self::chat_image_preview(("expand-image", index), name.clone(), image.clone(), cx));
                     }
                     result => {
                         let hash = hash.to_owned();
@@ -457,7 +457,7 @@ impl Desktop {
                             .when_some(error, |card, error| card.child(caption(error.clone(), cx)))
                             .child(
                                 control(
-                                    "preview",
+                                    ("preview", index),
                                     if loading {
                                         "Loading preview…"
                                     } else if error.is_some() {
@@ -483,9 +483,14 @@ impl Desktop {
         cards
     }
 
-    fn chat_image_preview(name: String, image: Arc<Image>, cx: &Context<Self>) -> impl IntoElement {
+    fn chat_image_preview(
+        id: impl Into<ElementId>,
+        name: String,
+        image: Arc<Image>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let preview = image.clone();
-        div().id("expand-image").cursor_pointer()
+        div().id(id).cursor_pointer()
             .on_click(cx.listener(move |view, _, window, cx| {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);

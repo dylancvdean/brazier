@@ -4,8 +4,12 @@ use super::{Desktop, control, row};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{StreamExt, channel::mpsc};
-use gpui_kit::component::{ActiveTheme, Disableable};
-use gpui_kit::{Context as ViewContext, Div, Stateful, div, prelude::*, px, relative};
+use gpui_kit::assets::IconName as Glyph;
+use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable};
+use gpui_kit::{
+    Context as ViewContext, Div, Stateful, Window, div, prelude::*, px, relative,
+};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,10 +21,36 @@ enum State {
     Idle,
     Checking,
     Current,
-    Available(Version),
-    Downloading(u64, Option<u64>),
-    Verified(Package),
+    Available { version: Version, notes: String },
+    Downloading {
+        bytes: u64,
+        total: Option<u64>,
+        version: Version,
+        notes: String,
+    },
+    Verified {
+        package: Package,
+        version: Version,
+        notes: String,
+    },
     Failed(String),
+}
+
+impl State {
+    fn version(&self) -> Option<&Version> {
+        match self {
+            State::Available { version, .. }
+            | State::Downloading { version, .. }
+            | State::Verified { version, .. } => Some(version),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Release {
+    version: Version,
+    notes: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -28,6 +58,8 @@ enum State {
 struct UpdatePreferences {
     check_on_startup: bool,
     auto_download: bool,
+    skipped_version: Option<String>,
+    last_checked: Option<i64>,
 }
 
 impl Default for UpdatePreferences {
@@ -35,6 +67,8 @@ impl Default for UpdatePreferences {
         Self {
             check_on_startup: true,
             auto_download: false,
+            skipped_version: None,
+            last_checked: None,
         }
     }
 }
@@ -68,6 +102,9 @@ pub struct Updater {
     preferences: UpdatePreferences,
     path: PathBuf,
     preference_error: Option<String>,
+    confirm_focus: crate::ember::ConfirmFocus,
+    confirm_install: bool,
+    dismissed_banner: Option<String>,
 }
 
 impl Updater {
@@ -78,10 +115,27 @@ impl Updater {
                 if this
                     .update(cx, |v, cx| {
                         let auto_download = matches!(v.updater.state, State::Checking)
-                            && matches!(state, State::Available(_))
+                            && matches!(&state, State::Available { .. })
                             && v.updater.preferences.auto_download;
-                        if !matches!(state, State::Downloading(..)) {
+                        if !matches!(&state, State::Downloading { .. }) {
                             v.updater.cancel = None;
+                        }
+                        if matches!(
+                            state,
+                            State::Current
+                                | State::Failed(_)
+                                | State::Available { .. }
+                                | State::Verified { .. }
+                        ) {
+                            let checked = crate::ember::now_unix_secs();
+                            v.updater.preferences.last_checked = Some(checked);
+                            if v.updater.preferences.save(&v.updater.path).is_err()
+                                && v.updater.preference_error.is_none()
+                            {
+                                v.updater.preference_error = Some(
+                                    "Could not save desktop update preferences.".into(),
+                                );
+                            }
                         }
                         v.updater.state = state;
                         if auto_download {
@@ -103,6 +157,7 @@ impl Updater {
                 UpdatePreferences {
                     check_on_startup: false,
                     auto_download: false,
+                    ..Default::default()
                 },
                 Some("Could not read desktop update preferences.".into()),
             ),
@@ -115,6 +170,9 @@ impl Updater {
             preferences,
             path,
             preference_error,
+            confirm_focus: crate::ember::ConfirmFocus::new(cx),
+            confirm_install: false,
+            dismissed_banner: None,
         };
         if updater.preferences.check_on_startup && asset().is_ok() {
             updater.check();
@@ -132,29 +190,77 @@ impl Updater {
         } else {
             next.auto_download = !next.auto_download;
         }
-        match next.save(&self.path) {
-            Ok(()) => {
-                self.preferences = next;
-                self.preference_error = None;
-            }
+        self.preferences = next;
+        self.save_preferences();
+    }
+
+    fn save_preferences(&mut self) {
+        match self.preferences.save(&self.path) {
+            Ok(()) => self.preference_error = None,
             Err(_) => {
-                self.preference_error = Some("Could not save desktop update preferences.".into())
+                self.preference_error = Some("Could not save desktop update preferences.".into());
             }
         }
+    }
+
+    fn skip_version(&mut self, cx: &mut ViewContext<Desktop>) {
+        let Some(version) = self.state.version().map(Version::to_string) else {
+            return;
+        };
+        self.preferences.skipped_version = Some(version);
+        self.save_preferences();
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        self.state = State::Current;
+        self.dismissed_banner = None;
+        self.confirm_install = false;
+        cx.notify();
+    }
+
+    fn dismiss_banner(&mut self, cx: &mut ViewContext<Desktop>) {
+        if let Some(version) = self.state.version().map(Version::to_string) {
+            self.dismissed_banner = Some(version);
+        }
+        cx.notify();
+    }
+
+    fn request_install(&mut self, window: &mut Window, cx: &mut ViewContext<Desktop>) {
+        if !matches!(self.state, State::Verified { .. }) {
+            return;
+        }
+        self.confirm_install = true;
+        self.confirm_focus.open(true, window, cx);
+        cx.notify();
+    }
+
+    fn cancel_install(&mut self, window: &mut Window, cx: &mut ViewContext<Desktop>) {
+        self.confirm_install = false;
+        self.confirm_focus.close(window, cx);
+        cx.notify();
     }
 
     pub fn check(&mut self) {
         if matches!(
             self.state,
-            State::Checking | State::Downloading(..) | State::Verified(_)
+            State::Checking | State::Downloading { .. } | State::Verified { .. }
         ) {
             return;
         }
         self.state = State::Checking;
+        let skipped = self.preferences.skipped_version.clone();
         let sender = self.sender.clone();
         self.runtime.spawn(async move {
             let state = match check().await {
-                Ok(Some(version)) => State::Available(version),
+                Ok(Some(release))
+                    if skipped.as_deref() == Some(release.version.to_string().as_str()) =>
+                {
+                    State::Current
+                }
+                Ok(Some(release)) => State::Available {
+                    version: release.version,
+                    notes: release.notes,
+                },
                 Ok(None) => State::Current,
                 Err(e) => State::Failed(format!("{e:#}")),
             };
@@ -163,21 +269,27 @@ impl Updater {
     }
 
     fn download(&mut self) {
-        let State::Available(version) = &self.state else {
+        let State::Available { version, notes } = &self.state else {
             return;
         };
         let version = version.clone();
+        let notes = notes.clone();
         let sender = self.sender.clone();
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
         self.cancel = Some(cancel);
-        self.state = State::Downloading(0, None);
+        self.state = State::Downloading {
+            bytes: 0,
+            total: None,
+            version: version.clone(),
+            notes: notes.clone(),
+        };
         self.runtime.spawn(async move {
             let state = tokio::select! {
-                result = download(&version, &sender) => match result {
-                    Ok(path) => State::Verified(path),
+                result = download(&version, &notes, &sender) => match result {
+                    Ok(path) => State::Verified { package: path, version, notes },
                     Err(e) => State::Failed(format!("{e:#}")),
                 },
-                _ = cancelled => State::Available(version),
+                _ = cancelled => State::Available { version, notes },
             };
             let _ = sender.unbounded_send(state);
         });
@@ -203,7 +315,7 @@ impl Updater {
                     .checked(self.preferences.check_on_startup)
                     .disabled(matches!(
                         self.state,
-                        State::Checking | State::Downloading(..)
+                        State::Checking | State::Downloading { .. }
                     ))
                     .on_change(cx.listener(|v, _, _, cx| {
                         v.updater.toggle_preference(true);
@@ -216,7 +328,7 @@ impl Updater {
                     .checked(self.preferences.auto_download)
                     .disabled(
                         !self.preferences.check_on_startup
-                            || matches!(self.state, State::Checking | State::Downloading(..)),
+                            || matches!(self.state, State::Checking | State::Downloading { .. }),
                     )
                     .on_change(cx.listener(|v, _, _, cx| {
                         v.updater.toggle_preference(false);
@@ -237,9 +349,24 @@ impl Updater {
             ))
         }));
         let installed = format!("Installed version · v{}", env!("CARGO_PKG_VERSION"));
+        let last_checked = self
+            .preferences
+            .last_checked
+            .map(crate::ember::format_datetime_secs)
+            .unwrap_or_else(|| "Never".into());
         let mut status = crate::ember::section_card(cx)
             .child(crate::heading("Desktop updates"))
-            .child(crate::ember::caption(installed, cx));
+            .child(crate::ember::caption(installed, cx))
+            .child(crate::ember::caption(
+                format!("Last checked · {last_checked}"),
+                cx,
+            ))
+            .when_some(self.preferences.skipped_version.as_ref(), |d, version| {
+                d.child(crate::ember::caption(
+                    format!("Skipped version · v{version}"),
+                    cx,
+                ))
+            });
         match &self.state {
             State::Idle => {
                 status = status.child(crate::ember::caption("No update check has run yet.", cx));
@@ -267,30 +394,53 @@ impl Updater {
                     cx,
                 ));
             }
-            State::Available(version) => {
+            State::Available { version, notes } => {
                 status = status
                     .child(format!("Brazier {version} is available."))
+                    .when_some((!notes.trim().is_empty()).then_some(notes.as_str()), |d, notes| {
+                        d.child(release_notes(cx, notes))
+                    })
                     .child(
-                        control("download-update", "Download update", true, cx).on_click(
-                            cx.listener(|v, _, _, cx| {
-                                v.updater.download();
-                                cx.notify();
-                            }),
-                        ),
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                control("download-update", "Download update", true, cx).on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        v.updater.download();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                control("skip-update", "Skip this version", false, cx).on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        v.updater.skip_version(cx);
+                                    }),
+                                ),
+                            ),
                     );
             }
-            State::Downloading(bytes, size) => {
-                let progress = match size {
+            State::Downloading {
+                bytes,
+                total,
+                notes,
+                ..
+            } => {
+                let progress = match total {
                     Some(total) => format!("{} of {} MB", bytes / 1_000_000, total / 1_000_000),
                     None => format!("{} MB", bytes / 1_000_000),
                 };
-                let frac = match size {
+                let frac = match total {
                     Some(total) if *total > 0 => {
                         Some((*bytes as f32 / *total as f32).clamp(0.0, 1.0))
                     }
                     _ => None,
                 };
                 status = status
+                    .when_some((!notes.trim().is_empty()).then_some(notes.as_str()), |d, notes| {
+                        d.child(release_notes(cx, notes))
+                    })
                     .child(
                         row()
                             .gap_2()
@@ -324,37 +474,53 @@ impl Updater {
                         ),
                     );
             }
-            State::Verified(_) => {
+            State::Verified {
+                version, notes, ..
+            } => {
                 status = status
+                    .when_some((!notes.trim().is_empty()).then_some(notes.as_str()), |d, notes| {
+                        d.child(release_notes(cx, notes))
+                    })
                     .child(crate::ember::notice_kind(
                         "Update verified. Save your work before restarting.",
                         crate::ember::NoticeKind::Info,
                         cx,
                     ))
                     .child(
-                        control("install-update", "Install and restart", true, cx).on_click(
-                            cx.listener(|v, _, _, cx| {
-                                if v.busy {
-                                    v.status =
-                                        "Wait for the current task to finish before restarting."
-                                            .into();
-                                } else if let State::Verified(package) =
-                                    std::mem::replace(&mut v.updater.state, State::Idle)
-                                {
-                                    match package.install() {
-                                        Ok(()) => cx.quit(),
-                                        Err(error) => {
-                                            v.updater.state = State::Failed(format!("{error:#}"));
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                control("install-update", "Install and restart", true, cx)
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        if v.busy {
+                                            v.status =
+                                                "Wait for the current task to finish before restarting."
+                                                    .into();
+                                            cx.notify();
+                                        } else {
+                                            v.updater.request_install(window, cx);
                                         }
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                        ),
+                                    })),
+                            )
+                            .child(
+                                control("skip-update", "Skip this version", false, cx).on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        v.updater.skip_version(cx);
+                                    }),
+                                ),
+                            ),
                     );
+                status = status.child(crate::ember::caption(
+                    format!("Ready to install · v{version}"),
+                    cx,
+                ));
             }
         }
-        let checking = matches!(self.state, State::Checking | State::Downloading(..));
+        let checking = matches!(
+            self.state,
+            State::Checking | State::Downloading { .. }
+        );
         status = status.child(
             control(
                 "check-updates",
@@ -373,6 +539,177 @@ impl Updater {
             })),
         );
         body.child(status)
+    }
+
+    /// In-app update notice shown outside the Customization/Updates page when
+    /// an automatic check finds an update or a background download completes.
+    pub fn banner(
+        &self,
+        page: &crate::Page,
+        cx: &ViewContext<Desktop>,
+    ) -> Option<gpui_kit::AnyElement> {
+        if matches!(page, crate::Page::Customization | crate::Page::Updates) {
+            return None;
+        }
+        let version = self.state.version()?.to_string();
+        if self.dismissed_banner.as_deref() == Some(version.as_str()) {
+            return None;
+        }
+        let available = matches!(self.state, State::Available { .. });
+        let verified = matches!(self.state, State::Verified { .. });
+        if !available && !verified {
+            return None;
+        }
+        let message = if verified {
+            format!("Brazier {version} is downloaded and ready to install.")
+        } else {
+            format!("Brazier {version} is available.")
+        };
+        let suffix_dismiss = version.clone();
+        let mut row = row()
+            .id("update-banner")
+            .mx_5()
+            .my_1()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(px(crate::ember::radius::GROUP))
+            .bg(cx.theme().primary.opacity(0.10))
+            .border_1()
+            .border_color(cx.theme().primary.opacity(0.32))
+            .role(gpui_kit::Role::Status)
+            .child(
+                Icon::new(Glyph::CircleArrowDown)
+                    .small()
+                    .text_color(cx.theme().primary),
+            )
+            .child(div().flex_1().min_w_0().child(message));
+        if verified {
+            row = row.child(
+                control("banner-install-update", "Install…", true, cx).on_click(cx.listener(
+                    |v, _, window, cx| {
+                        v.updater.request_install(window, cx);
+                    },
+                )),
+            );
+        } else {
+            row = row
+                .child(
+                    control("banner-download-update", "Download", true, cx).on_click(cx.listener(
+                        |v, _, _, cx| {
+                            v.updater.download();
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    control("banner-skip-update", "Skip", false, cx).on_click(cx.listener(
+                        |v, _, _, cx| {
+                            v.updater.skip_version(cx);
+                        },
+                    )),
+                );
+        }
+        row = row
+            .child(
+                control("banner-view-update", "Details", false, cx).on_click(cx.listener(
+                    |v, _, window, cx| {
+                        v.execute(&crate::shell::Entry::Visit(crate::Page::Customization), window, cx);
+                    },
+                )),
+            )
+            .child(
+                crate::ember::icon_button("banner-dismiss-update", Glyph::X, "Dismiss")
+                    .ghost()
+                    .size(px(crate::ember::size::ICON_TARGET))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        let _ = &suffix_dismiss;
+                        v.updater.dismiss_banner(cx);
+                    })),
+            );
+        Some(row.into_any_element())
+    }
+
+    /// Modal shown when the user chooses Install and restart.
+    pub fn install_modal(&self, cx: &ViewContext<Desktop>) -> Option<gpui_kit::AnyElement> {
+        if !self.confirm_install {
+            return None;
+        }
+        let State::Verified { version, .. } = &self.state else {
+            return None;
+        };
+        let title = format!("Install Brazier {version}?");
+        let message = "Brazier will install the verified update and restart. Save your work before continuing.";
+        let cancel = cx.weak_entity();
+        let confirm = cx.weak_entity();
+        let on_cancel = move |window: &mut Window, cx: &mut gpui_kit::App| {
+            let _ = cancel.update(cx, |v, cx| v.updater.cancel_install(window, cx));
+        };
+        let on_confirm = move |window: &mut Window, cx: &mut gpui_kit::App| {
+            let _ = confirm.update(cx, |v, cx| v.confirm_update_install(window, cx));
+        };
+        Some(crate::ember::confirm_dialog(
+            "update-install",
+            title,
+            message,
+            "Install and Restart",
+            true,
+            false,
+            &self.confirm_focus,
+            on_cancel,
+            on_confirm,
+            cx,
+        ))
+    }
+}
+
+fn release_notes(cx: &ViewContext<Desktop>, notes: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w_full()
+        .child(crate::ember::caption("Release notes", cx))
+        .child(
+            div()
+                .id("update-release-notes")
+                .max_h(px(140.))
+                .overflow_y_scroll()
+                .rounded(px(crate::ember::radius::CONTROL))
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().border)
+                .p_2()
+                .text_size(px(12.))
+                .line_height(relative(1.45))
+                .child(notes.to_owned()),
+        )
+}
+
+impl Desktop {
+    pub(crate) fn confirm_update_install(
+        &mut self,
+        window: &mut Window,
+        cx: &mut ViewContext<Desktop>,
+    ) {
+        self.updater.confirm_install = false;
+        self.updater.confirm_focus.close(window, cx);
+        if self.busy {
+            self.status = "Wait for the current task to finish before restarting.".into();
+            cx.notify();
+            return;
+        }
+        if let State::Verified { package, .. } =
+            std::mem::replace(&mut self.updater.state, State::Idle)
+        {
+            match package.install() {
+                Ok(()) => cx.quit(),
+                Err(error) => {
+                    self.updater.state = State::Failed(format!("{error:#}"));
+                }
+            }
+        }
+        cx.notify();
     }
 }
 
@@ -396,7 +733,12 @@ fn asset() -> Result<&'static str> {
         _ => bail!("Use your system package manager or build this version from source"),
     }
 }
-fn select(releases: &Value, installed: &Version, file: &str) -> Option<Version> {
+fn select_release(
+    releases: &Value,
+    installed: &Version,
+    file: &str,
+    skipped: Option<&Version>,
+) -> Option<Release> {
     releases
         .as_array()?
         .iter()
@@ -408,6 +750,7 @@ fn select(releases: &Value, installed: &Version, file: &str) -> Option<Version> 
             if version.cmp_precedence(installed).is_le()
                 || (installed.pre.is_empty()
                     && (!version.pre.is_empty() || r["prerelease"] == true))
+                || skipped.is_some_and(|skipped| skipped == &version)
             {
                 return None;
             }
@@ -415,9 +758,17 @@ fn select(releases: &Value, installed: &Version, file: &str) -> Option<Version> 
             let complete = [file, "gpui.json.sig", "gpui.json"]
                 .iter()
                 .all(|name| files.iter().any(|asset| asset["name"] == *name));
-            complete.then_some(version)
+            complete.then(|| Release {
+                version,
+                notes: r["body"].as_str().unwrap_or("").trim().to_owned(),
+            })
         })
-        .max()
+        .max_by(|a, b| a.version.cmp(&b.version))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn select(releases: &Value, installed: &Version, file: &str) -> Option<Version> {
+    select_release(releases, installed, file, None).map(|release| release.version)
 }
 fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
@@ -426,7 +777,7 @@ fn client() -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(10))
         .build()?)
 }
-async fn check() -> Result<Option<Version>> {
+async fn check() -> Result<Option<Release>> {
     let file = asset()?;
     let releases = client()?
         .get(format!(
@@ -438,10 +789,11 @@ async fn check() -> Result<Option<Version>> {
         .error_for_status()?
         .json::<Value>()
         .await?;
-    Ok(select(
+    Ok(select_release(
         &releases,
         &Version::parse(env!("CARGO_PKG_VERSION"))?,
         file,
+        None,
     ))
 }
 fn appimage() -> Result<PathBuf> {
@@ -486,7 +838,11 @@ struct Package {
     digest: String,
 }
 
-async fn download(version: &Version, sender: &mpsc::UnboundedSender<State>) -> Result<Package> {
+async fn download(
+    version: &Version,
+    notes: &str,
+    sender: &mpsc::UnboundedSender<State>,
+) -> Result<Package> {
     ensure!(
         version
             .cmp_precedence(&Version::parse(env!("CARGO_PKG_VERSION"))?)
@@ -543,7 +899,12 @@ async fn download(version: &Version, sender: &mpsc::UnboundedSender<State>) -> R
         hash.update(&bytes);
         writer.write_all(&bytes).await?;
         if total >= mark {
-            let _ = sender.unbounded_send(State::Downloading(total, size));
+            let _ = sender.unbounded_send(State::Downloading {
+                bytes: total,
+                total: size,
+                version: version.clone(),
+                notes: notes.to_owned(),
+            });
             mark = total + 1_000_000;
         }
     }
@@ -653,6 +1014,8 @@ mod tests {
         UpdatePreferences {
             check_on_startup: false,
             auto_download: true,
+            skipped_version: None,
+            last_checked: None,
         }
         .save(&path)?;
         let saved = UpdatePreferences::load(&path)?;
@@ -680,6 +1043,30 @@ mod tests {
             .is_none()
         );
         assert!(select(&json!([release]), &current, "Brazier.AppImage").is_none());
+    }
+
+    #[test]
+    fn skipped_version_is_ignored_and_release_notes_are_kept() {
+        let release = json!({
+            "tag_name":"v1.1.0",
+            "draft":false,
+            "prerelease":false,
+            "body":"Fixes and polish.",
+            "assets":[{"name":"Brazier-Setup.exe"},{"name":"gpui.json"},{"name":"gpui.json.sig"}]
+        });
+        let installed = Version::parse("1.0.0").unwrap();
+        let selected = select_release(&json!([release]), &installed, "Brazier-Setup.exe", None).unwrap();
+        assert_eq!(selected.version, Version::new(1, 1, 0));
+        assert_eq!(selected.notes, "Fixes and polish.");
+        assert!(
+            select_release(
+                &json!([release]),
+                &installed,
+                "Brazier-Setup.exe",
+                Some(&Version::new(1, 1, 0))
+            )
+            .is_none()
+        );
     }
 
     #[test]

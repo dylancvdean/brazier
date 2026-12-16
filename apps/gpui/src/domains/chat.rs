@@ -54,16 +54,21 @@ impl Desktop {
             use gpui_kit::TestSupportExt as _;
             details.test_support()
         };
+        let copied = self.copy_feedback_is_copied("copy-chat-status");
         notice_body(details, notice_kind_for_text(&log), cx)
             .flex_shrink_0()
             .items_start()
             .child(
-                icon_button("copy-chat-status", Glyph::Copy, "Copy details")
-                    .ghost()
-                    .size(px(20.))
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(log.clone()));
-                    }),
+                icon_button(
+                    "copy-chat-status",
+                    if copied { Glyph::Check } else { Glyph::Copy },
+                    if copied { "Copied" } else { "Copy details" },
+                )
+                .ghost()
+                .size(px(ember::size::ICON_TARGET))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.copy_to_clipboard("copy-chat-status", log.clone(), cx);
+                })),
             )
     }
 
@@ -251,10 +256,8 @@ impl Desktop {
             let id = branch_id;
             let label = if user { "You" } else { "Brazier" };
             let copy = body.clone();
-            let copy_id = id.clone();
-            let copied = self.copied_id.as_ref().is_some_and(|(cid, at)| {
-                cid == &id && at.elapsed() < std::time::Duration::from_millis(1500)
-            });
+            let copy_key = format!("copy-message-{i}");
+            let copied = self.copy_feedback_is_copied(&copy_key);
             let show = self.details.contains(&id);
             let details_id = id.clone();
             let mut header = row()
@@ -329,25 +332,7 @@ impl Desktop {
                         cx.theme().muted_foreground
                     })
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                        let at = std::time::Instant::now();
-                        let copied = copy_id.clone();
-                        v.copied_id = Some((copied.clone(), at));
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(1600))
-                                .await;
-                            let _ = this.update(cx, |v, cx| {
-                                if v.copied_id.as_ref().is_some_and(|(id, when)| {
-                                    id == &copied && *when == at
-                                }) {
-                                    v.copied_id = None;
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
-                        cx.notify();
+                        v.copy_to_clipboard(copy_key.clone(), copy.clone(), cx);
                     })),
                 );
             if !user && !self.busy && !self.watching && !self.streaming

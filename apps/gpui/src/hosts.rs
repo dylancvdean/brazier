@@ -125,8 +125,14 @@ impl Desktop {
                     .child(div().truncate().text_size(px(13.)).child(name.to_owned()))
                     .when_some(origin, |d, origin| {
                         d.child(
-                            caption(origin.trim_start_matches("https://").to_owned(), cx)
-                                .truncate(),
+                            crate::ember::middle_ellipsis(
+                                ("host-origin", index),
+                                origin.trim_start_matches("https://").to_owned(),
+                                cx,
+                            )
+                            .text_size(px(type_scale::CAPTION))
+                            .text_color(cx.theme().muted_foreground)
+                            .line_height(relative(1.4)),
                         )
                     }),
             )

@@ -10,6 +10,9 @@ use ratex_types::{color::Color, math_style::MathStyle};
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn markdown(id: impl Into<ElementId>, body: &str) -> TextView {
+    let id: ElementId = id.into();
+    let id_key = id.to_string();
+    let body_key = body.to_owned();
     TextView::markdown(id, body.to_owned())
         .selectable(true)
         .text_size(px(14.))
@@ -22,12 +25,41 @@ pub(crate) fn markdown(id: impl Into<ElementId>, body: &str) -> TextView {
                 cx.open_url(url.as_str())
             }
         })
-        .code_block_actions(|block, _, cx| {
+        .code_block_actions(move |block, window, cx| {
             let code = block.code().to_string();
             let lang = block
                 .lang()
                 .map(|lang| lang.to_string())
                 .unwrap_or_default();
+            let block_index = block
+                .span
+                .map(|span| {
+                    let prefix = body_key
+                        .get(..span.start.min(body_key.len()))
+                        .unwrap_or_default();
+                    let fences = prefix
+                        .lines()
+                        .filter(|line| {
+                            let trimmed = line.trim_start();
+                            let mut chars = trimmed.chars();
+                            matches!(chars.next(), Some('`' | '~'))
+                                && trimmed
+                                    .chars()
+                                    .take_while(|c| matches!(c, '`' | '~'))
+                                    .count()
+                                    >= 3
+                        })
+                        .count();
+                    fences / 2
+                })
+                .unwrap_or_default();
+            let block_key = format!("copy-code-{id_key}-{block_index}");
+            let control_id =
+                ElementId::NamedInteger(format!("copy-code-{id_key}").into(), block_index as u64);
+            let control = window.use_keyed_state(block_key, cx, |_, cx| {
+                crate::ember::CopyControl::new(control_id, "Copy", code.clone(), cx)
+            });
+            control.update(cx, |control, _| control.update_value("Copy", code.clone()));
             let bar = div()
                 .flex()
                 .items_center()
@@ -40,14 +72,7 @@ pub(crate) fn markdown(id: impl Into<ElementId>, body: &str) -> TextView {
                             .child(lang),
                     )
                 });
-            bar.child(
-                crate::ember::control("copy-code", "Copy", false, cx)
-                    .ghost()
-                    .icon(Glyph::Copy)
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(code.clone()))
-                    }),
-            )
+            bar.child(control)
         })
         .plugin(Formula(false))
         .plugin(Formula(true))
