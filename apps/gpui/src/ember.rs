@@ -533,8 +533,9 @@ pub fn confirm_dialog(
     let title: SharedString = title.into();
     let message: SharedString = message.into();
     let confirm_label: SharedString = confirm_label.into();
-    let cancel: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(on_cancel);
-    let confirm: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(on_confirm);
+    type DialogCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+    let cancel: DialogCallback = Rc::new(on_cancel);
+    let confirm: DialogCallback = Rc::new(on_confirm);
     let cancel_click = cancel.clone();
     let cancel_key = cancel.clone();
     let confirm_key = confirm.clone();

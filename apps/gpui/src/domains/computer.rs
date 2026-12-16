@@ -481,8 +481,7 @@ impl Desktop {
             self.notice = format!(
                 "Computer Use stopped at the {}-step limit for this task. Set a new task to continue with a fresh budget.",
                 browser::MAX_BROWSER_STEPS
-            )
-            .into();
+            );
             return;
         }
         if !self.panel["pending"].is_null() {

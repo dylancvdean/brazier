@@ -1783,7 +1783,7 @@ impl Desktop {
                     part_entry["parts"] = json!([]);
                     part_entry["variant"] = json!(variant);
                     let role = part["role"].as_str().unwrap_or_default();
-                    let label = if parts_len(&entry) > 0 {
+                    let label = if parts_len(entry) > 0 {
                         format!(
                             "Install {}",
                             if role.is_empty() { id } else { role }

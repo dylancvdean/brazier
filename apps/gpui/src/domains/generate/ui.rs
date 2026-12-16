@@ -1286,16 +1286,14 @@ impl Desktop {
                     cx,
                 ))
             });
-        if is_video_item {
-            if let Some(hint) = tools.missing_message() {
-                card = card.child(
-                    div()
-                        .rounded(px(ember::radius::GROUP))
-                        .bg(cx.theme().warning.opacity(0.10))
-                        .p(px(ember::space::SM))
-                        .child(caption(hint, cx)),
-                );
-            }
+        if is_video_item && let Some(hint) = tools.missing_message() {
+            card = card.child(
+                div()
+                    .rounded(px(ember::radius::GROUP))
+                    .bg(cx.theme().warning.opacity(0.10))
+                    .p(px(ember::space::SM))
+                    .child(caption(hint, cx)),
+            );
         }
         card = card
             .when_some(image.clone(), |card, image| {

@@ -222,6 +222,7 @@ async fn command(program: &str, args: &[String]) -> Result<Vec<u8>, String> {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn png_viewport(bytes: &[u8]) -> Option<ComputerViewport> {
     if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -242,6 +243,7 @@ fn png_viewport(bytes: &[u8]) -> Option<ComputerViewport> {
 /// what lets us convert that size back to the logical point space used by
 /// System Events. A missing or nonsensical chunk is deliberately treated as
 /// 1x so other screenshot providers keep their existing behavior.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn png_device_pixel_ratio(bytes: &[u8]) -> Option<f32> {
     if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return None;

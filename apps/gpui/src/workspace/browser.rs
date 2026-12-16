@@ -2707,14 +2707,14 @@ pub(crate) async fn predict_full(
     ];
     let mut last_error: Option<anyhow::Error> = None;
     for attempt in 0..3 {
-        if attempt > 0 {
-            if let Some(error) = &last_error {
-                let repair = repair_prompt(spec.dialect, target, error);
-                if let Some(observer) = observer {
-                    observer.live("The previous model response was not a usable action. Asking the model to repair it…");
-                }
-                messages.push(json!({"role": "user", "content": repair}));
+        if attempt > 0
+            && let Some(error) = &last_error
+        {
+            let repair = repair_prompt(spec.dialect, target, error);
+            if let Some(observer) = observer {
+                observer.live("The previous model response was not a usable action. Asking the model to repair it…");
             }
+            messages.push(json!({"role": "user", "content": repair}));
         }
         let body = completion_body(model, &messages, spec, target, viewport);
         let reply = request_reply(api, &body, observer).await?;

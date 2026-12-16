@@ -116,8 +116,8 @@ pub struct ApiError {
     status: StatusCode,
     message: String,
     code: Option<String>,
-    details: Option<Value>,
-    fork_hints: Option<Vec<RuntimeForkHint>>,
+    details: Option<Box<Value>>,
+    fork_hints: Option<Box<[RuntimeForkHint]>>,
 }
 
 impl ApiError {
@@ -208,7 +208,7 @@ impl ApiError {
             message,
             code: Some("model_load_failed".to_owned()),
             details: None,
-            fork_hints: (!fork_hints.is_empty()).then_some(fork_hints),
+            fork_hints: (!fork_hints.is_empty()).then(|| fork_hints.into_boxed_slice()),
         }
     }
 
@@ -222,7 +222,7 @@ impl ApiError {
             status,
             message: error.to_string(),
             code: Some(code.into()),
-            details: Some(details),
+            details: Some(Box::new(details)),
             fork_hints: None,
         }
     }
@@ -252,7 +252,7 @@ impl IntoResponse for ApiError {
             error["code"] = json!(code);
         }
         if let Some(details) = self.details {
-            error["details"] = details;
+            error["details"] = *details;
         }
         let mut body = json!({ "error": error });
         if let Some(fork_hints) = self.fork_hints {
@@ -1393,9 +1393,9 @@ async fn preview_reachability() -> Value {
         .filter(|(ip, _)| ip.is_private() || ip.octets()[0] == 100)
         .map(|(ip, name)| {
             let octets = ip.octets();
-            let scope = if octets[0] == 100 && (64..=127).contains(&octets[1]) {
-                "tailscale"
-            } else if name.to_ascii_lowercase().starts_with("tailscale") {
+            let scope = if (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || name.to_ascii_lowercase().starts_with("tailscale")
+            {
                 "tailscale"
             } else {
                 "lan"
@@ -4756,8 +4756,8 @@ async fn computer_setup(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
 ) -> ApiResult<Json<Value>> {
-    let recipes: Value = serde_json::from_str(COMPUTER_USE_RECIPES_JSON)
-        .map_err(|error| ApiError::internal(error))?;
+    let recipes: Value =
+        serde_json::from_str(COMPUTER_USE_RECIPES_JSON).map_err(ApiError::internal)?;
     let Json(recommendations) = model_recommendations(State(state.clone())).await?;
     let installed_models: Vec<Value> = state
         .runtime
@@ -6887,10 +6887,10 @@ fn recommendation_label(data_dir: &std::path::Path, id: &str) -> Option<String> 
             }
         }
     }
-    if let Some(voice) = catalog.voice.as_ref() {
-        if let Some(model) = voice.models.iter().find(|model| model.id == id) {
-            return Some(model.label.clone());
-        }
+    if let Some(voice) = catalog.voice.as_ref()
+        && let Some(model) = voice.models.iter().find(|model| model.id == id)
+    {
+        return Some(model.label.clone());
     }
     for tier in &catalog.voice_tiers {
         if tier.id == id {

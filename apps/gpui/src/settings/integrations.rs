@@ -403,7 +403,7 @@ impl Desktop {
                                 r.child(
                                     control("strata-defaults", "Use Strata defaults", false, cx)
                                         .on_click(cx.listener(|v, _, w, cx| {
-                                        let mut set =
+                                            let mut set =
                                             |key: &str, value: &str, cx: &mut Context<Desktop>| {
                                                 if let Some(input) =
                                                     v.settings.inputs.get(key).cloned()
@@ -413,11 +413,11 @@ impl Desktop {
                                                     });
                                                 }
                                             };
-                                        set("id", "strata", cx);
-                                        set("label", "Strata", cx);
-                                        set("base_url", "http://127.0.0.1:8080/v1", cx);
-                                        cx.notify();
-                                    })),
+                                            set("id", "strata", cx);
+                                            set("label", "Strata", cx);
+                                            set("base_url", "http://127.0.0.1:8080/v1", cx);
+                                            cx.notify();
+                                        })),
                                 )
                             }),
                     )

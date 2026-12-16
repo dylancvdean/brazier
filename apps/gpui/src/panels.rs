@@ -788,7 +788,7 @@ impl Desktop {
         };
         let active = matches!(&self.page, Page::Agent(current) if current == &id);
         let running = self.agent_session_running(&id) || self.agent_running_live(&id);
-        let icon = if running { Glyph::Bot } else { Glyph::Bot };
+        let icon = Glyph::Bot;
         let open_id = id.clone();
         let open_click = id.clone();
         let stop_click = id.clone();

@@ -393,7 +393,7 @@ impl Desktop {
         // container only when the part is understood.
         let supported = part["brazier_blob"].is_object()
             || matches!(part["type"].as_str(), Some("image_url" | "private_attachment"));
-        supported.then(|| rendered)
+        supported.then_some(rendered)
     }
 
     fn render_message_attachments(
@@ -479,7 +479,7 @@ impl Desktop {
                             .as_array()
                             .into_iter()
                             .flatten()
-                            .find_map(|inline| private_image(inline))
+                            .find_map(private_image)
                         {
                             card = card.child(Self::chat_image_preview(
                                 eid("expand-image"),

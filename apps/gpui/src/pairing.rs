@@ -198,8 +198,10 @@ pub struct Profile {
     pub name: String,
     pub origin: String,
     pub pin: String,
+    #[allow(dead_code)]
     pub daemon_instance_id: Option<String>,
     pub has_key: bool,
+    #[allow(dead_code)]
     pub follows_host_name: bool,
 }
 
@@ -402,6 +404,7 @@ pub async fn clear_api_key(id: &str) -> Result<Profile> {
         .context("Profile no longer exists")
 }
 
+#[allow(dead_code)]
 #[derive(Clone, PartialEq)]
 pub enum HostHealth {
     Checking,
@@ -413,6 +416,7 @@ pub enum HostHealth {
     AuthRequired(String),
 }
 
+#[allow(dead_code)]
 impl HostHealth {
     pub fn label(&self) -> &'static str {
         match self {
@@ -451,6 +455,7 @@ impl HostHealth {
     }
 }
 
+#[allow(dead_code)]
 fn ping_error_message(body: &Value, fallback: &str) -> String {
     body["error"]["message"]
         .as_str()
@@ -458,6 +463,7 @@ fn ping_error_message(body: &Value, fallback: &str) -> String {
         .unwrap_or(fallback)
         .to_owned()
 }
+#[allow(dead_code)]
 fn ping_error_advice(body: &Value) -> Option<String> {
     body["error"]["advice"]
         .as_str()
@@ -465,6 +471,7 @@ fn ping_error_advice(body: &Value) -> Option<String> {
         .or_else(|| body["advice"].as_str())
         .map(str::to_owned)
 }
+#[allow(dead_code)]
 fn ping_error_code(body: &Value) -> String {
     body["error"]["code"]
         .as_str()
@@ -475,6 +482,7 @@ fn ping_error_code(body: &Value) -> String {
 
 /// Classify a `/api/v1/daemon/ping` response into a user-facing connection
 /// health state. Exposed for unit tests.
+#[allow(dead_code)]
 pub fn classify_ping_status(status: u16, body: &Value) -> HostHealth {
     let message = ping_error_message(body, "Request failed");
     let advice = ping_error_advice(body);
@@ -523,6 +531,7 @@ pub fn classify_ping_status(status: u16, body: &Value) -> HostHealth {
 /// Probe a saved host using the authenticated ping endpoint, validating
 /// the saved host identity. A missing key surfaces as "API key required" or
 /// revoked rather than a generic network error.
+#[allow(dead_code)]
 pub async fn ping(profile: &Profile) -> HostHealth {
     let key = match lookup(&profile.id).await {
         Ok(value) => text(&value["apiKey"]),

@@ -1117,11 +1117,10 @@ impl Desktop {
                 .gap_2()
                 .child(crate::ember::field_label(label, cx))
                 .child(div().w(px(150.)).min_w_0().child(field));
-            let top = match crate::settings::schema::help(key) {
+            match crate::settings::schema::help(key) {
                 Some(help) => top.child(caption(help, cx)),
                 None => top,
-            };
-            top
+            }
         };
         body = body.child(heading("Sampling").mt_2());
         for (key, label, slider) in [

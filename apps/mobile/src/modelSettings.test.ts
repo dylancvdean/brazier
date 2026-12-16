@@ -18,7 +18,8 @@ test('a model takes the settings of its kind', () => {
   assert.equal(modelKindFor('sdcpp-video:wan'), 'video');
   assert.equal(modelKindFor('whisper:base'), 'transcription');
   assert.equal(modelKindFor('streaming-asr:nemotron'), 'transcription');
-  assert.equal(modelKindFor('personaplex:v1'), 'voice');
+  assert.equal(modelKindFor('vllm-omni:v1'), 'voice');
+  assert.equal(modelKindFor('fish-mlx:v1'), 'voice');
 });
 
 test('only the engine that takes a flag is offered it', () => {

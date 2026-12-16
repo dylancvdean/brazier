@@ -41,7 +41,7 @@ fn snippet_around(text: &str, needle_lower: &str) -> String {
     let mut snippet: String = chars[start..end].iter().collect();
     snippet = snippet.replace(['\n', '\r', '\t'], " ");
     if start > 0 {
-        snippet.insert_str(0, "…");
+        snippet.insert(0, '…');
     }
     if end < chars.len() {
         snippet.push('…');
