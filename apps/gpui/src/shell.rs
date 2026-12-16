@@ -224,7 +224,6 @@ gpui_kit::actions!(brazier, [Quit, Hide]);
 pub fn install_menus(cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
-        cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Hide, cx| cx.hide());
     }
     let mut keys = vec![];
@@ -897,6 +896,7 @@ impl Desktop {
         self.picker = Some(Picker::Downloads);
         self.download_error = None;
         self.load_extension_recipes(cx);
+        self.load_setups(cx);
         self.overlay_focus.focus(window, cx);
         if !self.busy && !self.polling {
             self.polling = self.jobs.send(Job::Poll(session::Poll::Downloads)).is_ok();
@@ -1044,6 +1044,9 @@ impl Desktop {
     }
 
     pub fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard_picker_dismiss(window, cx) {
+            return;
+        }
         if self.picker == Some(Picker::Inference) {
             if self.inference.as_ref().is_some_and(|state| state.saving) {
                 return;
@@ -1083,6 +1086,9 @@ impl Desktop {
         if self.picker == Some(Picker::Commands) {
             self.remember_palette_entry(entry);
         }
+        if self.guard_route_entry(entry, window, cx) {
+            return;
+        }
         let picking_model = self.picker == Some(Picker::Models);
         if self.picker.is_some() {
             self.dismiss_picker(window, cx);
@@ -1114,7 +1120,7 @@ impl Desktop {
         }
         match entry {
             Entry::Background => self.background(window, cx),
-            Entry::Quit => cx.quit(),
+            Entry::Quit => self.request_quit(window, cx),
             Entry::Stop => {
                 if self.streaming || self.watching {
                     self.stop_response();
@@ -2143,18 +2149,36 @@ impl Desktop {
             .overflow_y_scroll()
             .gap(px(3.));
         if entries.is_empty() {
-            let message = if models {
-                if query.is_empty() {
-                    "No matching models".to_owned()
+            if models {
+                let filter = self.filter.read(cx).value().trim().to_owned();
+                if self.manage.models_loading || (self.models.is_empty() && self.busy) {
+                    list = list.child(crate::ember::loading("Loading installed models…", cx));
+                } else if self.picker_models().is_empty() {
+                    list = list.child(crate::ember::empty_state(
+                        Glyph::Box,
+                        "No installed models",
+                        "Download a model or choose another host with models installed.",
+                        cx,
+                    ));
                 } else {
-                    format!("No models match “{query}”")
+                    list = list.child(crate::ember::empty_state(
+                        Glyph::Search,
+                        "No matching models",
+                        if filter.is_empty() {
+                            "No models match the current filter.".to_owned()
+                        } else {
+                            format!(
+                                "No models match “{filter}”. Try a name, engine or capability."
+                            )
+                        },
+                        cx,
+                    ));
                 }
             } else if query.is_empty() {
-                "No matches".to_owned()
+                list = list.child(caption("No matches", cx));
             } else {
-                format!("No results for “{query}”")
-            };
-            list = list.child(caption(message, cx));
+                list = list.child(caption(format!("No results for “{query}”"), cx));
+            }
         }
         let mut last_group: Option<PaletteGroup> = None;
         for (i, item) in entries.into_iter().enumerate() {
@@ -2182,7 +2206,7 @@ impl Desktop {
                 } else {
                     0
                 };
-            let button = if let Entry::Model(_) = &entry {
+            let button = if let Entry::Model(id) = &entry {
                 let selected = active;
                 let accessible = if let Some(id_text) = &id_text {
                     if selected {
@@ -2193,9 +2217,36 @@ impl Desktop {
                 } else {
                     label.clone()
                 };
-                crate::ember::button(("entry", i))
+                let model = self
+                    .models
+                    .iter()
+                    .find(|model| model["id"] == id.as_str());
+                let size = model.and_then(|model| {
+                    model["size_bytes"]
+                        .as_u64()
+                        .or_else(|| model["bytes"].as_u64())
+                        .filter(|size| *size > 0)
+                });
+                let (fit_label, fit_tone) =
+                    crate::domains::models::picker_fit(size, &self.manage.hardware);
+                let loaded_id = text(&self.residency["model_id"]);
+                let loaded = !loaded_id.is_empty() && loaded_id == *id;
+                let placement = self.residency["placement"].as_str().unwrap_or_default();
+                let dot_color = match (loaded, placement) {
+                    (true, "gpu") => cx.theme().success,
+                    (true, "cpu_offload") => cx.theme().warning,
+                    (true, "ssd_streaming") => cx.theme().danger,
+                    (true, _) => cx.theme().info,
+                    _ => cx.theme().muted_foreground.opacity(0.45),
+                };
+                let loading_this = self
+                    .model_operation
+                    .as_ref()
+                    .is_some_and(|command| matches!(command, Command::Load(load) if load == id));
+                let mut model_button = crate::ember::button(("entry", i))
                     .ghost()
-                    .h(px(52.))
+                    .when(models, |b| b.h(px(58.)))
+                    .when(!models, |b| b.h(px(52.)))
                     .cursor_pointer()
                     .w_full()
                     .min_w_0()
@@ -2203,8 +2254,67 @@ impl Desktop {
                     .toggled(selected)
                     .when(selected, |b| b.bg(cx.theme().accent))
                     .when(highlighted, |b| b.border_1().border_color(cx.theme().ring))
-                    .child(Icon::new(Glyph::Box).small().text_color(cx.theme().primary))
-                    .child(
+                    .when(loading_this, |b| b.child(crate::ember::spinner(cx)))
+                    .when(!loading_this, |b| {
+                        b.child(
+                            div()
+                                .size(px(7.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(dot_color),
+                        )
+                    })
+                    .child(Icon::new(Glyph::Box).small().text_color(cx.theme().primary));
+                if models {
+                    model_button = model_button
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    row()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(
+                                            crate::ember::ellipsis(
+                                                ("picker-model-name", i),
+                                                model_name(id).to_owned(),
+                                                cx,
+                                            )
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                        )
+                                        .when_some(size, |r, size| {
+                                            r.child(crate::ember::badge(
+                                                crate::domains::models::downloads::format_bytes(size),
+                                                crate::ember::Tone::Neutral,
+                                                cx,
+                                            ))
+                                        })
+                                        .child(crate::ember::badge(fit_label, fit_tone, cx)),
+                                )
+                                .child(
+                                    row()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(detail),
+                                        )
+                                        .when_some(model, |r, model| {
+                                            r.child(crate::domains::models::hub_capability_icons(
+                                                &model["capabilities"],
+                                                cx,
+                                            ))
+                                        }),
+                                ),
+                        );
+                } else {
+                    model_button = model_button.child(
                         column()
                             .flex_1()
                             .min_w_0()
@@ -2223,17 +2333,16 @@ impl Desktop {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(detail.clone()),
                             ),
-                    )
-                    .when(selected, |b| {
-                        b.child(
-                            crate::ember::badge("Active", Tone::Accent, cx).flex_shrink_0(),
-                        )
+                    );
+                }
+                model_button.when(selected, |b| {
+                    b.child(crate::ember::badge("Active", Tone::Accent, cx).flex_shrink_0())
                         .child(
                             Icon::new(Glyph::Check)
                                 .small()
                                 .text_color(cx.theme().primary),
                         )
-                    })
+                })
             } else {
                 let mut button =
                     list_button(("entry", i), label.clone(), highlighted, cx).child(caption(detail.clone(), cx));
@@ -2258,6 +2367,59 @@ impl Desktop {
                 }
                 _ => None,
             };
+            let chat_model_row = if models {
+                settings_model.clone()
+            } else {
+                None
+            };
+            let residency_loaded_id = text(&self.residency["model_id"]);
+            let loading_operation = self.model_operation.is_some();
+            let load_controls = chat_model_row.clone().map(|id| {
+                let loaded = !residency_loaded_id.is_empty() && residency_loaded_id == id;
+                let loading_this = self
+                    .model_operation
+                    .as_ref()
+                    .is_some_and(|command| matches!(command, Command::Load(load) if load == &id));
+                if loading_this {
+                    row().gap_1()
+                        .child(crate::ember::spinner(cx))
+                        .child(caption("Loading…", cx))
+                        .into_any_element()
+                } else if loaded {
+                    let target = id.clone();
+                    control(("picker-unload", i), "Unload", false, cx)
+                        .disabled(self.busy || loading_operation)
+                        .tooltip(format!("Unload {} from host memory", model_name(&target)))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.start(Job::Work(Command::Unload));
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                } else {
+                    let target = id.clone();
+                    control(("picker-load", i), "Load", false, cx)
+                        .disabled(self.busy || loading_operation || self.streaming)
+                        .tooltip(if loading_operation {
+                            "Wait for the current model operation to finish".to_owned()
+                        } else if self.streaming {
+                            "Wait for the current reply to finish before loading another model"
+                                .to_owned()
+                        } else {
+                            format!("Load {} on the host", model_name(&target))
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if v.model_operation.is_some() {
+                                return;
+                            }
+                            v.model = target.clone();
+                            v.model_is_explicit = true;
+                            v.remember();
+                            v.start(Job::Work(Command::Load(target.clone())));
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                }
+            });
             let row_id = ("palette-row", i);
             let click_entry = entry.clone();
             let row_item = row()
@@ -2283,6 +2445,9 @@ impl Desktop {
                 )
                 .when_some(shortcut, |row, hint| {
                     row.child(div().flex_shrink_0().px(px(space::XS)).child(Kbd::label(hint)))
+                })
+                .when_some(load_controls, |row, control_div| {
+                    row.child(div().flex_shrink_0().child(control_div))
                 })
                 .when_some(settings_model, |row, id| {
                     let count = model_override_count(&self.model_picker_profiles[&id]);
@@ -2463,7 +2628,7 @@ impl Desktop {
                     "Command palette"
                 })
                 .when(models, |d| {
-                    d.w(px(412.)).p(px(14.)).gap_2().child(
+                    d.w(px(520.)).p(px(14.)).gap_2().child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Choose a model"),

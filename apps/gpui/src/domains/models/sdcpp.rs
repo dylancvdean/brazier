@@ -575,7 +575,7 @@ pub(crate) fn bundle_queued(resolved: &Value, jobs: &[Value]) -> bool {
 }
 
 impl Desktop {
-    pub(super) fn sdcpp_refresh_catalog(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sdcpp_refresh_catalog(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.sdcpp.catalog_loading {
             return;
         }
@@ -1007,14 +1007,40 @@ impl Desktop {
             .iter()
             .filter_map(|model| model["id"].as_str().map(str::to_owned))
             .collect();
-        let mut catalog = section_card(cx).child(
-            row()
-                .justify_between()
-                .items_start()
-                .gap_2()
-                .child(header)
-                .child(actions),
-        );
+        let hardware_line = if hardware.is_null() {
+            String::new()
+        } else {
+            let mut parts = Vec::new();
+            if let (Some(os), Some(arch)) =
+                (hardware["os"].as_str(), hardware["architecture"].as_str())
+            {
+                parts.push(format!("{os} · {arch}"));
+            }
+            if let Some(memory) = hardware["memory_bytes"].as_u64() {
+                parts.push(format!("{} RAM", downloads::format_bytes(memory)));
+            }
+            if let Some(usable) = hardware["usable_model_memory_bytes"].as_u64() {
+                parts.push(format!("{} usable for models", downloads::format_bytes(usable)));
+            }
+            if let Some(gpu) = hardware["gpu"].as_str().filter(|gpu| !gpu.is_empty()) {
+                parts.push(gpu.to_owned());
+            }
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!("Hardware · {}", parts.join(" · "))
+            }
+        };
+        let mut catalog = section_card(cx)
+            .child(
+                row()
+                    .justify_between()
+                    .items_start()
+                    .gap_2()
+                    .child(header)
+                    .child(actions),
+            )
+            .when(!hardware_line.is_empty(), |c| c.child(caption(hardware_line, cx)));
         if let Some(error) = &state.catalog_error {
             catalog = catalog.child(crate::ember::notice_kind(
                 error.clone(),
@@ -1081,7 +1107,23 @@ impl Desktop {
         let installed = bundle_installed(bundle, &resolved, &chosen, installed_ids);
         let queued = bundle_queued(&resolved, &self.downloads);
         let total_bytes = bundle_bytes(&resolved);
-        let fit = quant::generation_fit((total_bytes > 0).then_some(total_bytes), hardware);
+        let diffusion_bytes = resolved["components"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|component| {
+                component["flag"]
+                    .as_str()
+                    .is_none_or(|flag| flag.is_empty() || flag == "diffusion-model")
+            })
+            .fold(0_u64, |total, component| {
+                total.saturating_add(component["approx_bytes"].as_u64().unwrap_or_default())
+            });
+        let fit = quant::generation_fit_staged(
+            (total_bytes > 0).then_some(total_bytes),
+            hardware,
+            (diffusion_bytes > 0).then_some(diffusion_bytes),
+        );
         let gated_blocked = gated_blocked(bundle, &self.manage.hf_token_source);
         let gated = bundle["gated"] == true;
         let licensed = requires_license(bundle);

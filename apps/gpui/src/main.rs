@@ -30,6 +30,7 @@ mod zots;
 use domains::chat::rich_text::markdown;
 use ember::*;
 use futures::{FutureExt, StreamExt};
+use gpui_kit::component::FocusTrapElement;
 use gpui_kit::{
     assets::IconName as Glyph,
     component::{
@@ -50,6 +51,22 @@ use workspace::{Action as Command, Page};
 enum AfterDiscard {
     New(bool),
     Start(Box<Job>),
+}
+
+enum PendingNav {
+    Page(Page),
+    Entry(shell::Entry),
+    Quit,
+    Job(Box<Job>),
+    DismissInference,
+    HostJob(Box<Job>),
+}
+
+enum ConfirmAction {
+    DeleteRuntime(String),
+    DeleteModel { id: String, external: bool },
+    RemoveTorrent(String),
+    Unsaved(PendingNav),
 }
 
 #[derive(Clone)]
@@ -329,6 +346,10 @@ struct Desktop {
     notice_auto_dismiss: Option<String>,
     delete_confirm_focus: FocusHandle,
     _delete_confirm_blur: Subscription,
+    confirm_focus: ember::ConfirmFocus,
+    confirm_tertiary_focus: FocusHandle,
+    pending_confirm: Option<ConfirmAction>,
+    after_save_nav: Option<PendingNav>,
     sidebar_resize_focus: FocusHandle,
     window_save_generation: u64,
     window_title_applied: String,
@@ -829,6 +850,30 @@ impl Desktop {
                     .update(cx, |view, cx| {
                         tick = tick.wrapping_add(1);
                         view.advance_queues();
+                        if (view.page == Page::Downloads
+                            || view.page == Page::Recommendations
+                            || view.picker == Some(Picker::Downloads)
+                            || view
+                                .manage
+                                .setups
+                                .iter()
+                                .any(|setup| setup["can_cancel"] == true))
+                            && !view.manage.setups_in_flight
+                            && view
+                                .manage
+                                .last_setup_poll
+                                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2))
+                        {
+                            view.load_setups(cx);
+                        }
+                        if view.page == Page::Discover
+                            && tick.is_multiple_of(10)
+                            && view.manage.discover_source
+                                == manage_extras::DiscoverSource::HuggingFace
+                            && !view.manage.access_loading
+                        {
+                            view.load_access_requests(cx);
+                        }
                         let invites = view.showing_invitations();
                         if view.connections.invite.is_some()
                             || invites && view.connections.pending()
@@ -947,6 +992,8 @@ impl Desktop {
                 cx.notify();
             }
         });
+        let confirm_focus = ember::ConfirmFocus::new(cx);
+        let confirm_tertiary_focus = cx.focus_handle();
         let menu_bar = if cfg!(target_os = "macos") {
             None
         } else {
@@ -1078,6 +1125,10 @@ impl Desktop {
             notice_auto_dismiss: None,
             delete_confirm_focus,
             _delete_confirm_blur,
+            confirm_focus,
+            confirm_tertiary_focus,
+            pending_confirm: None,
+            after_save_nav: None,
             sidebar_resize_focus: cx.focus_handle(),
             window_save_generation: 0,
             window_title_applied: String::new(),
@@ -2199,6 +2250,439 @@ impl Desktop {
         }
     }
 
+    fn has_unsaved_edits(&self, cx: &App) -> bool {
+        (matches!(self.page, Page::Profile(_)) && self.editor.dirty(cx))
+            || (self.picker == Some(Picker::Inference)
+                && self
+                    .inference
+                    .as_ref()
+                    .is_some_and(|state| state.dirty(cx)))
+    }
+
+    fn open_confirm(&mut self, action: ConfirmAction, window: &mut Window, cx: &mut Context<Self>) {
+        let destructive = matches!(
+            action,
+            ConfirmAction::DeleteRuntime(_)
+                | ConfirmAction::DeleteModel { .. }
+                | ConfirmAction::RemoveTorrent(_)
+        );
+        if matches!(action, ConfirmAction::Unsaved(_)) {
+            self.confirm_focus.cancel.focus(window, cx);
+        } else {
+            self.confirm_focus.open(destructive, window, cx);
+        }
+        self.pending_confirm = Some(action);
+        cx.notify();
+    }
+
+    fn close_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_confirm = None;
+        self.confirm_focus.close(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_delete_model(
+        &mut self,
+        id: String,
+        external: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.open_confirm(ConfirmAction::DeleteModel { id, external }, window, cx);
+    }
+
+    pub(crate) fn confirm_remove_torrent(
+        &mut self,
+        hash: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.open_confirm(ConfirmAction::RemoveTorrent(hash), window, cx);
+    }
+
+    fn guard_route_entry(
+        &mut self,
+        entry: &shell::Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if matches!(entry, shell::Entry::Visit(page) if *page == self.page) {
+            return false;
+        }
+        let leaves = matches!(
+            entry,
+            shell::Entry::Quit
+                | shell::Entry::Refresh
+                | shell::Entry::Visit(_)
+                | shell::Entry::Mode(_)
+                | shell::Entry::ChooseModel
+                | shell::Entry::Search
+                | shell::Entry::Manage
+                | shell::Entry::Connections
+                | shell::Entry::Welcome
+                | shell::Entry::New
+                | shell::Entry::Incognito
+                | shell::Entry::Privacy
+                | shell::Entry::CheckUpdates
+                | shell::Entry::About
+                | shell::Entry::Model(_)
+                | shell::Entry::Chat(_)
+                | shell::Entry::OpenInference
+        );
+        if !leaves || !self.has_unsaved_edits(cx) {
+            return false;
+        }
+        self.open_confirm(
+            ConfirmAction::Unsaved(PendingNav::Entry(entry.clone())),
+            window,
+            cx,
+        );
+        true
+    }
+
+    pub(crate) fn guard_page_visit(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if page == self.page || !self.has_unsaved_edits(cx) {
+            return false;
+        }
+        self.open_confirm(
+            ConfirmAction::Unsaved(PendingNav::Page(page)),
+            window,
+            cx,
+        );
+        true
+    }
+
+    pub(crate) fn guard_picker_dismiss(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pending_confirm.is_none()
+            && self.picker == Some(Picker::Inference)
+            && self
+                .inference
+                .as_ref()
+                .is_some_and(|state| state.dirty(cx))
+        {
+            self.open_confirm(
+                ConfirmAction::Unsaved(PendingNav::DismissInference),
+                window,
+                cx,
+            );
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn guard_host_job(
+        &mut self,
+        job: Job,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.has_unsaved_edits(cx) {
+            return false;
+        }
+        self.open_confirm(
+            ConfirmAction::Unsaved(PendingNav::HostJob(Box::new(job))),
+            window,
+            cx,
+        );
+        true
+    }
+
+    pub(crate) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_unsaved_edits(cx) {
+            self.open_confirm(
+                ConfirmAction::Unsaved(PendingNav::Quit),
+                window,
+                cx,
+            );
+            cx.stop_propagation();
+            return;
+        }
+        cx.quit();
+    }
+
+    fn execute_pending_nav(
+        &mut self,
+        nav: PendingNav,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match nav {
+            PendingNav::Page(page) => self.navigate(page),
+            PendingNav::Entry(entry) => self.execute(&entry, window, cx),
+            PendingNav::Quit => cx.quit(),
+            PendingNav::Job(job) | PendingNav::HostJob(job) => self.start(*job),
+            PendingNav::DismissInference => {
+                self.inference = None;
+                self.picker = None;
+                if let Some(focus) = self.picker_return.take() {
+                    focus.focus(window, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn discard_current_edits(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.page, Page::Profile(_)) {
+            self.editor.reset_fields(window, cx);
+            self.editor.error = None;
+        }
+        if self.picker == Some(Picker::Inference) {
+            self.inference = None;
+        }
+        cx.notify();
+    }
+
+    fn confirm_unsaved_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ConfirmAction::Unsaved(nav)) = self.pending_confirm.take() else {
+            return;
+        };
+        self.confirm_focus.close(window, cx);
+        self.discard_current_edits(window, cx);
+        self.execute_pending_nav(nav, window, cx);
+        cx.notify();
+    }
+
+    fn confirm_unsaved_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ConfirmAction::Unsaved(nav)) = self.pending_confirm.take() else {
+            return;
+        };
+        self.confirm_focus.close(window, cx);
+        if let Page::Profile(id) = self.page.clone() {
+            match self.editor.collect(cx) {
+                Ok(profile) => {
+                    let original = self.editor.original.clone();
+                    self.after_save_nav = Some(nav);
+                    self.start(Job::Work(Command::Profile(id, profile, original)));
+                    cx.notify();
+                    return;
+                }
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    self.editor.error = Some(message.clone());
+                    self.status = message;
+                    self.pending_confirm = Some(ConfirmAction::Unsaved(nav));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if self.picker == Some(Picker::Inference) {
+            self.save_inference(window, cx);
+            if matches!(nav, PendingNav::DismissInference) {
+                if self.pending_confirm.is_none() {
+                    // save_inference dismisses the picker when it finishes.
+                }
+                self.execute_pending_nav(nav, window, cx);
+            } else {
+                self.execute_pending_nav(nav, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.execute_pending_nav(nav, window, cx);
+    }
+
+    fn confirm_modal(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let action = self.pending_confirm.as_ref()?;
+        match action {
+            ConfirmAction::DeleteRuntime(id) => {
+                let cancel = cx.weak_entity();
+                let confirm = cx.weak_entity();
+                let on_cancel = move |window: &mut Window, cx: &mut gpui_kit::App| {
+                    let _ = cancel.update(cx, |v, cx| v.close_confirm(window, cx));
+                };
+                let id = id.clone();
+                let on_confirm = move |window: &mut Window, cx: &mut gpui_kit::App| {
+                    let id = id.clone();
+                    let _ = confirm.update(cx, |v, cx| {
+                        v.close_confirm(window, cx);
+                        v.manage.runtime_installs.clear();
+                        v.delete_runtime_id(id.clone(), cx);
+                    });
+                };
+                Some(ember::confirm_dialog(
+                    "delete-runtime-confirm",
+                    "Delete runtime?",
+                    "Remove this runtime from Brazier? Engine files managed by Brazier are removed. Downloaded models and other runtimes are kept. This cannot be undone.",
+                    "Delete runtime",
+                    true,
+                    false,
+                    &self.confirm_focus,
+                    on_cancel,
+                    on_confirm,
+                    cx,
+                ))
+            }
+            ConfirmAction::DeleteModel { id, external } => {
+                let cancel = cx.weak_entity();
+                let confirm = cx.weak_entity();
+                let on_cancel = move |window: &mut Window, cx: &mut gpui_kit::App| {
+                    let _ = cancel.update(cx, |v, cx| v.close_confirm(window, cx));
+                };
+                let id = id.clone();
+                let external = *external;
+                let on_confirm = move |window: &mut Window, cx: &mut gpui_kit::App| {
+                    let id = id.clone();
+                    let _ = confirm.update(cx, |v, cx| {
+                        v.close_confirm(window, cx);
+                        v.delete_model_from_disk(id.clone(), cx);
+                    });
+                };
+                Some(ember::confirm_dialog(
+                    "delete-model-confirm",
+                    "Delete model from disk?",
+                    if external {
+                        "Brazier did not download this model. Deleting removes the file from its external folder. This cannot be undone."
+                    } else {
+                        "Deleting removes this model's files from the host, including its vision projector if attached. This cannot be undone."
+                    },
+                    if external { "Delete external file" } else { "Delete model" },
+                    true,
+                    false,
+                    &self.confirm_focus,
+                    on_cancel,
+                    on_confirm,
+                    cx,
+                ))
+            }
+            ConfirmAction::RemoveTorrent(hash) => {
+                let cancel = cx.weak_entity();
+                let confirm = cx.weak_entity();
+                let on_cancel = move |window: &mut Window, cx: &mut gpui_kit::App| {
+                    let _ = cancel.update(cx, |v, cx| v.close_confirm(window, cx));
+                };
+                let hash = hash.clone();
+                let on_confirm = move |window: &mut Window, cx: &mut gpui_kit::App| {
+                    let hash = hash.clone();
+                    let _ = confirm.update(cx, |v, cx| {
+                        v.close_confirm(window, cx);
+                        v.pirate(
+                            domains::models::pirate::Operation::Torrent(hash.clone(), "remove"),
+                            cx,
+                        );
+                    });
+                };
+                Some(ember::confirm_dialog(
+                    "remove-torrent-confirm",
+                    "Remove torrent?",
+                    "Removing this torrent stops sharing and removes it from the list. Downloaded and installed files stay on disk.",
+                    "Remove torrent",
+                    true,
+                    false,
+                    &self.confirm_focus,
+                    on_cancel,
+                    on_confirm,
+                    cx,
+                ))
+            }
+            ConfirmAction::Unsaved(_) => {
+                let cancel = cx.weak_entity();
+                let discard = cx.weak_entity();
+                let save = cx.weak_entity();
+                let cancel_click = move |window: &mut Window, cx: &mut gpui_kit::App| {
+                    let _ = cancel.update(cx, |v, cx| v.close_confirm(window, cx));
+                };
+                let _ = (&discard, &save);
+                let cancel_key = cancel_click.clone();
+                let backdrop = div()
+                    .id("unsaved-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .occlude()
+                    .bg(gpui_kit::rgb(0x000000).opacity(0.42))
+                    .on_click(move |_, window, cx| cancel_key(window, cx));
+                let cancel_button = control("unsaved-cancel", "Cancel", false, cx)
+                    .track_focus(&self.confirm_focus.cancel)
+                    .on_click(cx.listener(|v, _, window, cx| v.close_confirm(window, cx)));
+                let discard_button = control("unsaved-discard", "Discard", false, cx)
+                    .danger()
+                    .track_focus(&self.confirm_tertiary_focus)
+                    .on_click(cx.listener(|v, _, window, cx| {
+                        v.confirm_unsaved_discard(window, cx)
+                    }));
+                let save_button = control("unsaved-save", "Save", true, cx)
+                    .track_focus(&self.confirm_focus.confirm)
+                    .on_click(cx.listener(|v, _, window, cx| {
+                        v.confirm_unsaved_save(window, cx)
+                    }));
+                let dialog = column()
+                    .id("unsaved-dialog")
+                    .role(Role::AlertDialog)
+                    .aria_label("Unsaved changes")
+                    .aria_description(
+                        "You have unsaved changes. Save them before leaving, discard them, or cancel to keep editing.",
+                    )
+                    .track_focus(&self.confirm_focus.dialog)
+                    .focus_trap("unsaved-focus-trap", &self.confirm_focus.dialog)
+                    .w(px(440.))
+                    .max_w(relative(0.92))
+                    .p(px(ember::space::LG + ember::space::XS))
+                    .gap(px(ember::space::MD))
+                    .rounded(px(ember::radius::CARD))
+                    .bg(cx.theme().popover)
+                    .text_color(cx.theme().popover_foreground)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_xl()
+                    .occlude()
+                    .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            cancel_click(window, cx);
+                        }
+                    })
+                    .child(
+                        div()
+                            .text_size(px(type_scale::HEADING))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Unsaved changes"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::BODY))
+                            .line_height(relative(1.45))
+                            .text_color(cx.theme().secondary_foreground)
+                            .child(
+                                "You have unsaved changes. Save them before leaving, discard them, or cancel to keep editing.",
+                            ),
+                    )
+                    .child(
+                        row()
+                            .justify_end()
+                            .gap(px(ember::space::SM))
+                            .child(cancel_button)
+                            .child(discard_button)
+                            .child(save_button),
+                    );
+                Some(backdrop.child(dialog).into_any_element())
+            }
+        }
+    }
+
     fn start(&mut self, job: Job) {
         let job = match &job {
             Job::Refresh if self.page == Page::Models && !self.options.private => {
@@ -2376,6 +2860,13 @@ impl Desktop {
             self.panel = Value::Null;
         }
         // Keep the loaded page and its form together until the new panel arrives.
+        match &job {
+            Job::Work(Command::Visit(Page::Models))
+            | Job::Refresh if self.page == Page::Models => {
+                self.manage.models_loading = true;
+            }
+            _ => {}
+        }
         if let Job::Work(Command::Visit(page)) = &job
             && *page != self.page
         {
@@ -2928,6 +3419,7 @@ impl Desktop {
                     std::time::Instant::now(),
                 );
                 self.downloads = downloads;
+                self.manage.downloads_stale = false;
                 if completed {
                     if !self.busy && !self.polling {
                         self.polling = self.jobs.send(Job::Poll(session::Poll::Models)).is_ok();
@@ -2954,6 +3446,15 @@ impl Desktop {
             Event::Polled(error) => {
                 self.polling = false;
                 if !self.busy {
+                    if error.is_some()
+                        && (self.page == Page::Downloads
+                            || self.picker == Some(Picker::Downloads))
+                    {
+                        self.manage.downloads_stale = true;
+                    }
+                    if error.is_none() {
+                        self.manage.downloads_stale = false;
+                    }
                     self.sync_error = error;
                     if std::mem::take(&mut self.pending_model_refresh) {
                         self.polling = self.jobs.send(Job::Poll(session::Poll::Models)).is_ok();
@@ -3541,11 +4042,56 @@ impl Desktop {
                 self.manage.hf_token_source = "none".into();
                 self.manage.reset_extensions(window, cx);
                 self.manage.runtime_updates = None;
+                self.manage.runtime_update_data = Value::Null;
+                self.manage.runtime_checking = false;
+                self.manage.runtime_installs.clear();
+                self.manage.toolchain = Value::Null;
+                self.manage.toolchain_error = None;
+                self.manage.hardware = Value::Null;
                 self.manage.loading = false;
                 self.manage.error = None;
+                self.manage.models_loading = false;
+                self.manage.discover_results = Value::Null;
+                self.manage.discover_for_engine.clear();
+                self.manage.discover_query.clear();
+                self.manage.discover_has_searched = false;
+                self.manage.discover_loading = false;
+                self.manage.discover_error = None;
+                self.manage.discover_request = self.manage.discover_request.wrapping_add(1);
+                self.manage.discover_suggested_loading = false;
+                self.manage.hub_files.clear();
+                self.manage.hub_expanded = None;
+                self.manage.hub_files_loading = None;
+                self.manage.hub_files_error = None;
+                self.manage.descriptions.clear();
+                self.manage.description_open = None;
+                self.manage.description_loading = None;
+                self.manage.access_requests.clear();
+                self.manage.access_loaded = false;
+                self.manage.access_loading = false;
+                self.manage.access_error = None;
+                self.manage.access_request = self.manage.access_request.wrapping_add(1);
+                self.manage.setups.clear();
+                self.manage.setups_loaded = false;
+                self.manage.setups_error = None;
+                self.manage.setups_stale = false;
+                self.manage.downloads_stale = false;
+                self.manage.setup_error = None;
+                self.manage.setups_in_flight = false;
+                self.manage.last_setup_poll = None;
+                self.manage.build_logs.clear();
+                self.manage.build_progress = Value::Null;
+                self.manage.build_running = false;
+                self.manage.build_error = None;
+                self.manage.build_hints.clear();
+                self.manage.build_id = None;
+                self.manage.build_trusted = false;
+                self.manage.build_error_plan = None;
                 self.manage.integration_status.clear();
                 self.manage.pirate = crate::domains::models::pirate::Form::new(window, cx);
                 self.sdcpp = domains::models::sdcpp::State::new(window, cx);
+                self.pending_confirm = None;
+                self.after_save_nav = None;
                 self.manage
                     .archive_filter
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -4009,6 +4555,59 @@ impl Desktop {
                         self.computer.live_thought = None;
                     }
                 }
+                match &self.page {
+                    Page::Models => {
+                        self.manage.models_loading = false;
+                    }
+                    Page::Downloads => {
+                        if let Some(setups) = self.panel["setups"].as_array() {
+                            self.manage.setups = setups.clone();
+                            self.manage.setups_loaded = true;
+                            self.manage.setups_error = None;
+                        }
+                        self.load_setups(cx);
+                    }
+                    Page::Recommendations => {
+                        if let Some(setups) = self.panel["setups"].as_array() {
+                            self.manage.setups = setups.clone();
+                            self.manage.setups_loaded = true;
+                            self.manage.setups_error = None;
+                        }
+                        if self.manage.setups.is_empty() {
+                            self.load_setups(cx);
+                        }
+                    }
+                    Page::Runtimes => {
+                        if self.manage.toolchain.is_null() {
+                            self.load_toolchain(cx);
+                        }
+                    }
+                    Page::Build => {
+                        if self.manage.toolchain.is_null() {
+                            self.load_toolchain(cx);
+                        }
+                    }
+                    Page::Discover => {
+                        if !domains::models::discover_engine_supported(self.manage.discover_engine) {
+                            self.manage.discover_engine = "llama.cpp";
+                        }
+                        if self.manage.discover_source
+                            == manage_extras::DiscoverSource::HuggingFace
+                            && self.manage.discover_results.is_null()
+                            && !self.manage.discover_loading
+                        {
+                            if self.manage.discover_engine == "stable-diffusion.cpp" {
+                                self.sdcpp_refresh_catalog(cx);
+                            } else {
+                                self.discover_load(String::new(), false, cx);
+                            }
+                        }
+                        if !self.manage.access_loaded && !self.manage.access_loading {
+                            self.load_access_requests(cx);
+                        }
+                    }
+                    _ => {}
+                }
                 self.notice = notice;
                 if self.page == Page::Tools {
                     let known: std::collections::HashSet<String> =
@@ -4130,6 +4729,7 @@ impl Desktop {
                     self.reset_chat(false, window, cx);
                 }
                 self.models = models;
+                self.manage.models_loading = false;
                 configure::apply_scope_capability_overrides(
                     &self.preference_scope,
                     &mut self.models,
@@ -4326,6 +4926,13 @@ impl Desktop {
                 self.send_interrupted_draft(window, cx);
             }
             Event::Finished(result) => {
+                let saved_ok = result.is_ok();
+                let pending_nav = if saved_ok {
+                    self.after_save_nav.take()
+                } else {
+                    self.after_save_nav = None;
+                    None
+                };
                 self.loading_page = None;
                 self.busy = false;
                 self.foreground_controls = None;
@@ -4383,6 +4990,9 @@ impl Desktop {
                     self.computer.auto_session = None;
                 }
                 self.advance_computer_auto(cx);
+                if let Some(nav) = pending_nav {
+                    self.execute_pending_nav(nav, window, cx);
+                }
             }
             Event::Followup(id, run, result) => {
                 if self
@@ -4959,6 +5569,9 @@ impl Render for Desktop {
                 }
             }))
             .on_action(cx.listener(Self::execute))
+            .on_action(cx.listener(|view, _: &shell::Quit, window, cx| {
+                view.request_quit(window, cx);
+            }))
             .child(backdrop(cx));
         if !cfg!(target_os = "macos")
             && let Some(menu_bar) = self.menu_bar.clone()
@@ -4987,6 +5600,9 @@ impl Render for Desktop {
             root = root.child(preview);
         }
         if let Some(modal) = self.updater.install_modal(cx) {
+            root = root.child(modal);
+        }
+        if let Some(modal) = self.confirm_modal(cx) {
             root = root.child(modal);
         }
         if let Some(modal) = self.computer.delete_modal(cx) {

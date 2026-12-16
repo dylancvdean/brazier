@@ -326,6 +326,20 @@ impl Desktop {
                             allow_private_http: c.allow_private_http,
                         };
                         c.key.update(cx, |s, cx| s.set_value("", w, cx));
+                        if v.has_unsaved_edits(cx) {
+                            let guard_form = Connection {
+                                id: form.id.clone(),
+                                name: form.name.clone(),
+                                address: form.address.clone(),
+                                pin: form.pin.clone(),
+                                key: form.key.clone(),
+                                save: form.save,
+                                allow_private_http: form.allow_private_http,
+                            };
+                            if v.guard_host_job(Job::Connect(Some(guard_form)), w, cx) {
+                                return;
+                            }
+                        }
                         v.start(Job::Connect(Some(form)));
                         cx.notify()
                     })),

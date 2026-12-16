@@ -1,4 +1,5 @@
 use super::*;
+use crate::daemon::Daemon;
 use crate::daemon::checked;
 use crate::panels::entries;
 use gpui_kit::component::checkbox::Checkbox;
@@ -959,6 +960,16 @@ pub const DISCOVER_ENGINES: &[(&str, &str)] = &[
     ("fish-mlx", "Fish MLX Voice (Experimental)"),
 ];
 
+#[derive(Clone, Default)]
+pub struct RuntimeInstallState {
+    pub running: bool,
+    pub phase: String,
+    pub percent: Option<f64>,
+    pub error: Option<String>,
+    pub done: bool,
+    pub binary: Option<String>,
+}
+
 pub struct ManageState {
     pub library_path: Entity<InputState>,
     pub remove_projector: Option<(String, String)>,
@@ -1001,8 +1012,52 @@ pub struct ManageState {
     pub extension_settings_focus: FocusHandle,
     pub extension_downloads: ExtensionDownloads,
     pub runtime_updates: Option<String>,
+    pub runtime_update_data: Value,
+    pub runtime_checking: bool,
+    pub runtime_installs: std::collections::HashMap<String, RuntimeInstallState>,
+    pub system_runtimes: bool,
+    pub toolchain: Value,
+    pub toolchain_error: Option<String>,
+    pub hardware: Value,
     pub loading: bool,
     pub error: Option<String>,
+    pub models_loading: bool,
+    pub discover_results: Value,
+    pub discover_for_engine: String,
+    pub discover_query: String,
+    pub discover_has_searched: bool,
+    pub discover_loading: bool,
+    pub discover_error: Option<String>,
+    pub discover_request: u64,
+    pub discover_suggested_loading: bool,
+    pub hub_files: std::collections::HashMap<String, Value>,
+    pub hub_expanded: Option<String>,
+    pub hub_files_loading: Option<String>,
+    pub hub_files_error: Option<String>,
+    pub descriptions: std::collections::HashMap<String, String>,
+    pub description_open: Option<String>,
+    pub description_loading: Option<String>,
+    pub access_requests: Vec<Value>,
+    pub access_loaded: bool,
+    pub access_loading: bool,
+    pub access_error: Option<String>,
+    pub access_request: u64,
+    pub setups: Vec<Value>,
+    pub setups_loaded: bool,
+    pub setups_error: Option<String>,
+    pub setups_stale: bool,
+    pub downloads_stale: bool,
+    pub setup_error: Option<String>,
+    pub setups_in_flight: bool,
+    pub last_setup_poll: Option<std::time::Instant>,
+    pub build_logs: Vec<String>,
+    pub build_progress: Value,
+    pub build_running: bool,
+    pub build_error: Option<String>,
+    pub build_hints: Vec<String>,
+    pub build_id: Option<String>,
+    pub build_trusted: bool,
+    pub build_error_plan: Option<String>,
 }
 
 impl ManageState {
@@ -1069,8 +1124,52 @@ impl ManageState {
             extension_settings_focus: cx.focus_handle(),
             extension_downloads: Default::default(),
             runtime_updates: None,
+            runtime_update_data: Value::Null,
+            runtime_checking: false,
+            runtime_installs: Default::default(),
+            system_runtimes: false,
+            toolchain: Value::Null,
+            toolchain_error: None,
+            hardware: Value::Null,
             loading: false,
             error: None,
+            models_loading: false,
+            discover_results: Value::Null,
+            discover_for_engine: String::new(),
+            discover_query: String::new(),
+            discover_has_searched: false,
+            discover_loading: false,
+            discover_error: None,
+            discover_request: 0,
+            discover_suggested_loading: false,
+            hub_files: Default::default(),
+            hub_expanded: None,
+            hub_files_loading: None,
+            hub_files_error: None,
+            descriptions: Default::default(),
+            description_open: None,
+            description_loading: None,
+            access_requests: Vec::new(),
+            access_loaded: false,
+            access_loading: false,
+            access_error: None,
+            access_request: 0,
+            setups: Vec::new(),
+            setups_loaded: false,
+            setups_error: None,
+            setups_stale: false,
+            downloads_stale: false,
+            setup_error: None,
+            setups_in_flight: false,
+            last_setup_poll: None,
+            build_logs: Vec::new(),
+            build_progress: Value::Null,
+            build_running: false,
+            build_error: None,
+            build_hints: Vec::new(),
+            build_id: None,
+            build_trusted: false,
+            build_error_plan: None,
         };
         for input in [
             &state.extension_install.executable,
@@ -1133,7 +1232,982 @@ impl ManageState {
     }
 }
 
+/// Read a `text/event-stream` progress response, forwarding each JSON payload
+/// to `events`. Returns an error for transport failures or terminal error
+/// events so callers can surface it inline.
+async fn read_progress_events(
+    api: &Daemon,
+    path: &str,
+    body: Value,
+    events: futures::channel::mpsc::UnboundedSender<Value>,
+) -> anyhow::Result<()> {
+    use futures::StreamExt;
+    let response = checked(
+        api.request(Method::POST, path)
+            .header("accept", "text/event-stream")
+            .json(&body),
+    )
+    .await?;
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    let terminal = false;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim_end_matches('\r').to_owned();
+            buffer.drain(..=pos);
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() {
+                continue;
+            }
+            if let Ok(payload) = serde_json::from_str::<Value>(data) {
+                let done = payload["done"] == true;
+                let error = payload["error"].as_str().map(str::to_owned);
+                let _ = events.unbounded_send(payload);
+                if done {
+                    if let Some(error) = error {
+                        return Err(anyhow::anyhow!(error));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if !terminal {
+        anyhow::bail!("The host closed the progress stream before it finished.");
+    }
+    Ok(())
+}
+
+pub(crate) fn progress_event_label(event: &Value) -> String {
+    if let Some(message) = event["message"]
+        .as_str()
+        .filter(|message| !message.trim().is_empty())
+    {
+        return message.to_owned();
+    }
+    let phase = event["phase"].as_str().unwrap_or_default();
+    match phase {
+        "download" => {
+            let bytes = event["bytes"].as_u64().unwrap_or_default();
+            let total = event["total"].as_u64();
+            let pct = event["percent"]
+                .as_f64()
+                .or_else(|| total.filter(|total| *total > 0).map(|total| bytes as f64 / total as f64 * 100.0));
+            match (total, pct) {
+                (Some(total), Some(pct)) => format!(
+                    "Downloading {} / {} · {:.0}%",
+                    crate::domains::models::downloads::format_bytes(bytes),
+                    crate::domains::models::downloads::format_bytes(total),
+                    pct
+                ),
+                _ => format!(
+                    "Downloading {}",
+                    crate::domains::models::downloads::format_bytes(bytes)
+                ),
+            }
+        }
+        "discover" => "Checking for an installed runtime…".to_owned(),
+        "resolve" => "Resolving release…".to_owned(),
+        "extract" => "Extracting the release archive…".to_owned(),
+        "hash" => "Verifying download integrity…".to_owned(),
+        "build" => "Building from source…".to_owned(),
+        "install" => "Installing artifacts…".to_owned(),
+        "log" => "Compiling…".to_owned(),
+        "skip" => "Already present on disk".to_owned(),
+        "start" => "Starting download…".to_owned(),
+        "warning" => "Notice".to_owned(),
+        "paused" => "Paused".to_owned(),
+        "done" => "Complete".to_owned(),
+        "error" => "Failed".to_owned(),
+        other if !other.is_empty() => other.replace('_', " "),
+        _ => "Working…".to_owned(),
+    }
+}
+
 impl Desktop {
+    fn spawn_progress_stream<F>(
+        &mut self,
+        path: String,
+        body: Value,
+        on_event: F,
+        cx: &mut Context<Self>,
+    ) where
+        F: Fn(&mut Desktop, &Value) + 'static,
+    {
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            return;
+        };
+        let generation = self.connection_generation;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<Value>();
+        let task = self.runtime.spawn(async move {
+            if let Err(error) =
+                read_progress_events(&client, &path, body, tx.clone()).await
+            {
+                let message = format!("{error:#}");
+                let _ = tx.unbounded_send(json!({
+                    "phase": "error",
+                    "message": message,
+                    "error": message,
+                    "done": true,
+                }));
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = rx.next().await {
+                let _ = this.update(cx, |view, cx| {
+                    if view.connection_generation == generation {
+                        on_event(view, &event);
+                        cx.notify();
+                    }
+                });
+            }
+            let _ = task.await;
+        })
+        .detach();
+    }
+
+    pub(crate) fn discover_load(
+        &mut self,
+        query: String,
+        has_searched: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.manage.discover_engine;
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            return;
+        };
+        let generation = self.connection_generation;
+        self.manage.discover_request = self.manage.discover_request.wrapping_add(1);
+        let request = self.manage.discover_request;
+        self.manage.discover_loading = true;
+        self.manage.discover_error = None;
+        if has_searched {
+            self.manage.discover_has_searched = true;
+            self.manage.discover_query = query.clone();
+            self.manage.discover_suggested_loading = false;
+        } else {
+            self.manage.discover_suggested_loading = true;
+            self.manage.discover_has_searched = false;
+            self.manage.discover_query.clear();
+        }
+        let task = self.runtime.spawn(async move {
+            let response = checked(
+                client
+                    .request(Method::GET, "/api/v1/huggingface/models")
+                    .query(&[
+                        ("q", query.as_str()),
+                        ("engine", engine),
+                        ("limit", "100"),
+                    ]),
+            )
+            .await?;
+            let mut hits: Value = response.json().await?;
+            hits["engine"] = json!(engine);
+            anyhow::Ok(hits)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation
+                    || v.manage.discover_request != request
+                {
+                    return;
+                }
+                v.manage.discover_loading = false;
+                v.manage.discover_suggested_loading = false;
+                match result {
+                    Ok(hits) => {
+                        v.manage.discover_for_engine = engine.to_owned();
+                        v.manage.discover_results = hits;
+                        v.manage.discover_error = None;
+                    }
+                    Err(error) => {
+                        v.manage.discover_error = Some(format!("{error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn discover_set_engine(
+        &mut self,
+        engine: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.manage.discover_engine == engine && !self.manage.discover_results.is_null() {
+            return;
+        }
+        self.manage.discover_engine = engine;
+        self.manage.hub_expanded = None;
+        self.manage.hub_files_error = None;
+        self.manage.description_open = None;
+        self.manage.discover_results = Value::Null;
+        self.manage.discover_for_engine.clear();
+        self.manage.discover_has_searched = false;
+        if engine == "stable-diffusion.cpp" {
+            self.sdcpp_refresh_catalog(cx);
+        } else {
+            self.discover_load(String::new(), false, cx);
+        }
+    }
+
+    pub(crate) fn toggle_hub_repo(&mut self, repo: String, engine: &str, cx: &mut Context<Self>) {
+        if self.manage.hub_expanded.as_deref() == Some(repo.as_str()) {
+            self.manage.hub_expanded = None;
+            self.manage.hub_files_error = None;
+            cx.notify();
+            return;
+        }
+        self.manage.hub_expanded = Some(repo.clone());
+        self.manage.hub_files_error = None;
+        self.manage.description_open = None;
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            self.manage.hub_files_error = Some("Connect to a host to list model files.".into());
+            cx.notify();
+            return;
+        };
+        if engine == "llama.cpp" || engine == "whisper.cpp" {
+            if self.manage.hub_files.contains_key(&repo) {
+                cx.notify();
+                return;
+            }
+            let generation = self.connection_generation;
+            self.manage.hub_files_loading = Some(repo.clone());
+            let fetch_repo = repo.clone();
+            let engine = engine.to_owned();
+            let task = self.runtime.spawn(async move {
+                let (files, hardware, trust) = tokio::join!(
+                    crate::domains::models::requests::hub_files(&client, &fetch_repo, &engine),
+                    crate::workspace::get(&client, "/api/v1/hardware"),
+                    crate::domains::models::requests::hub_trust(&client, &fetch_repo),
+                );
+                let mut data = files?;
+                data["hardware"] = hardware.unwrap_or(Value::Null);
+                data["trust"] = trust.unwrap_or(Value::Null);
+                data["engine"] = json!(engine);
+                anyhow::Ok(data)
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+                let _ = this.update(cx, |v, cx| {
+                    if v.connection_generation != generation {
+                        return;
+                    }
+                    if v.manage.hub_files_loading.as_deref() == Some(repo.as_str()) {
+                        v.manage.hub_files_loading = None;
+                    }
+                    match result {
+                        Ok(data) => {
+                            v.manage.hub_files.insert(repo.clone(), data);
+                        }
+                        Err(error) => {
+                            v.manage.hub_files_error = Some(format!("{error:#}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            if self
+                .manage
+                .hub_files
+                .get(&repo)
+                .is_some_and(|data| data["trust"].is_object())
+            {
+                cx.notify();
+                return;
+            }
+            let generation = self.connection_generation;
+            self.manage.hub_files_loading = Some(repo.clone());
+            let fetch_repo = repo.clone();
+            let task = self.runtime.spawn(async move {
+                let hardware = crate::workspace::get(&client, "/api/v1/hardware")
+                    .await
+                    .unwrap_or(Value::Null);
+                let trust = crate::domains::models::requests::hub_trust(&client, &fetch_repo)
+                    .await
+                    .unwrap_or(Value::Null);
+                anyhow::Ok(json!({ "repo_id": fetch_repo, "hardware": hardware, "trust": trust }))
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+                let _ = this.update(cx, |v, cx| {
+                    if v.connection_generation != generation {
+                        return;
+                    }
+                    if v.manage.hub_files_loading.as_deref() == Some(repo.as_str()) {
+                        v.manage.hub_files_loading = None;
+                    }
+                    match result {
+                        Ok(data) => {
+                            v.manage.hub_files.insert(repo.clone(), data);
+                        }
+                        Err(error) => {
+                            v.manage.hub_files_error = Some(format!("{error:#}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_hub_description(&mut self, repo: String, cx: &mut Context<Self>) {
+        if self.manage.description_open.as_deref() == Some(repo.as_str()) {
+            self.manage.description_open = None;
+            cx.notify();
+            return;
+        }
+        self.manage.description_open = Some(repo.clone());
+        if self.manage.descriptions.contains_key(&repo) {
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            cx.notify();
+            return;
+        };
+        let generation = self.connection_generation;
+        self.manage.description_loading = Some(repo.clone());
+        let fetch_repo = repo.clone();
+        let task = self.runtime.spawn(async move {
+            let (owner, name) = fetch_repo
+                .split_once('/')
+                .ok_or_else(|| anyhow::anyhow!("Expected owner/repo"))?;
+            let path = format!(
+                "/api/v1/huggingface/models/{}/{}/description",
+                crate::workspace::segment(owner)?,
+                crate::workspace::segment(name)?
+            );
+            let data = crate::workspace::get(&client, &path).await?;
+            anyhow::Ok(data["description"].as_str().unwrap_or_default().to_owned())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation {
+                    return;
+                }
+                if v.manage.description_loading.as_deref() == Some(repo.as_str()) {
+                    v.manage.description_loading = None;
+                }
+                let text = match result {
+                    Ok(description) => description,
+                    Err(error) => format!("Could not load the description: {error:#}"),
+                };
+                v.manage.descriptions.insert(repo.clone(), text);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn load_access_requests(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            return;
+        };
+        let generation = self.connection_generation;
+        self.manage.access_request = self.manage.access_request.wrapping_add(1);
+        let request = self.manage.access_request;
+        self.manage.access_loading = true;
+        let task = self.runtime.spawn(async move {
+            let data = crate::workspace::get(&client, "/api/v1/huggingface/access").await?;
+            anyhow::Ok(entries(&data["data"]).to_vec())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation
+                    || v.manage.access_request != request
+                {
+                    return;
+                }
+                v.manage.access_loading = false;
+                v.manage.access_loaded = true;
+                match result {
+                    Ok(list) => {
+                        v.manage.access_requests = list;
+                        v.manage.access_error = None;
+                    }
+                    Err(error) => v.manage.access_error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn check_access_request(
+        &mut self,
+        repo: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            return;
+        };
+        let generation = self.connection_generation;
+        self.manage.access_request = self.manage.access_request.wrapping_add(1);
+        let request = self.manage.access_request;
+        self.manage.access_loading = true;
+        self.manage.access_error = None;
+        let body = match &repo {
+            Some(repo) => json!({ "repo_id": repo }),
+            None => json!({}),
+        };
+        let task = self.runtime.spawn(async move {
+            let response = checked(
+                client
+                    .request(Method::POST, "/api/v1/huggingface/access/check")
+                    .json(&body),
+            )
+            .await?
+            .json::<Value>()
+            .await?;
+            Ok::<_, anyhow::Error>(entries(&response["data"]).to_vec())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation
+                    || v.manage.access_request != request
+                {
+                    return;
+                }
+                v.manage.access_loading = false;
+                match result {
+                    Ok(list) => {
+                        v.manage.access_requests = list;
+                        v.manage.access_error = None;
+                    }
+                    Err(error) => v.manage.access_error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn add_access_request(&mut self, repo: String, cx: &mut Context<Self>) {
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            return;
+        };
+        let generation = self.connection_generation;
+        self.manage.access_error = None;
+        let task = self.runtime.spawn(async move {
+            let response = checked(
+                client
+                    .request(Method::POST, "/api/v1/huggingface/access")
+                    .json(&json!({ "repo_id": repo })),
+            )
+            .await?
+            .json::<Value>()
+            .await?;
+            Ok::<_, anyhow::Error>(entries(&response["data"]).to_vec())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(list) => {
+                        v.manage.access_requests = list;
+                        v.manage.access_loaded = true;
+                        v.manage.access_error = None;
+                    }
+                    Err(error) => v.manage.access_error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn remove_access_request(&mut self, repo: String, cx: &mut Context<Self>) {
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            return;
+        };
+        let Ok(segment) = crate::workspace::segment(
+            repo.trim_start_matches('/'),
+        ) else {
+            self.manage.access_error = Some("Invalid repository name.".into());
+            cx.notify();
+            return;
+        };
+        let generation = self.connection_generation;
+        self.manage.access_error = None;
+        let task = self.runtime.spawn(async move {
+            // Repository paths contain a slash, which the route wildcard accepts.
+            let encoded = repo
+                .split('/')
+                .map(|part| {
+                    part.bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+                        .then_some(part)
+                        .ok_or_else(|| anyhow::anyhow!("Invalid repository name."))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?
+                .join("/");
+            let _ = segment;
+            let response = checked(
+                client.request(
+                    Method::DELETE,
+                    &format!("/api/v1/huggingface/access/{encoded}"),
+                ),
+            )
+            .await?
+            .json::<Value>()
+            .await?;
+            Ok::<_, anyhow::Error>(entries(&response["data"]).to_vec())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(list) => {
+                        v.manage.access_requests = list;
+                        v.manage.access_error = None;
+                    }
+                    Err(error) => v.manage.access_error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn load_setups(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            return;
+        };
+        if self.manage.setups_in_flight {
+            return;
+        }
+        let generation = self.connection_generation;
+        self.manage.setups_in_flight = true;
+        self.manage.last_setup_poll = Some(std::time::Instant::now());
+        let task = self.runtime.spawn(async move {
+            let data = crate::workspace::get(&client, "/api/v1/recommendations/setups").await?;
+            anyhow::Ok(entries(&data["data"]).to_vec())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation {
+                    return;
+                }
+                v.manage.setups_in_flight = false;
+                v.manage.setups_loaded = true;
+                match result {
+                    Ok(list) => {
+                        let newly_completed = list.iter().any(|setup| {
+                            setup["status"] == "completed"
+                                && v.manage
+                                    .setups
+                                    .iter()
+                                    .any(|old| old["id"] == setup["id"] && old["status"] != "completed")
+                        });
+                        v.manage.setups = list;
+                        v.manage.setups_error = None;
+                        v.manage.setups_stale = false;
+                        if newly_completed {
+                            v.pending_model_refresh = true;
+                            if !v.busy && !v.polling {
+                                v.polling = v.jobs.send(Job::Poll(session::Poll::Models)).is_ok();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        v.manage.setups_stale = true;
+                        v.manage.setups_error = Some(format!("{error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_setup(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            return;
+        };
+        let Ok(segment) = crate::workspace::segment(&id).map(str::to_owned) else {
+            self.manage.setup_error = Some("Invalid setup identifier.".into());
+            cx.notify();
+            return;
+        };
+        let generation = self.connection_generation;
+        self.manage.setup_error = None;
+        let task = self.runtime.spawn(async move {
+            checked(
+                client
+                    .request(
+                        Method::POST,
+                        &format!("/api/v1/recommendations/setups/{segment}/cancel"),
+                    )
+                    .json(&json!({})),
+            )
+            .await?;
+            anyhow::Ok(())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        v.notice = "Recommendation setup cancelled; completed downloads were kept."
+                            .into();
+                        v.load_setups(cx);
+                    }
+                    Err(error) => v.manage.setup_error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn install_runtime_target(
+        &mut self,
+        engine: &'static str,
+        target: Option<String>,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!(
+            "{engine}:{}",
+            target.as_deref().unwrap_or("selected")
+        );
+        if self
+            .manage
+            .runtime_installs
+            .get(&key)
+            .is_some_and(|state| state.running)
+        {
+            return;
+        }
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            return;
+        };
+        let generation = self.connection_generation;
+        let initial = RuntimeInstallState {
+            running: true,
+            phase: "Checking for an installed runtime…".into(),
+            ..Default::default()
+        };
+        self.manage.runtime_installs.insert(key.clone(), initial);
+        self.manage.error = None;
+        let path = format!("/api/v1/engines/{engine}/ensure?stream=true");
+        let body = json!({ "target": target, "force": force });
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<Value>();
+        let task = self.runtime.spawn(async move {
+            if let Err(error) = read_progress_events(&client, &path, body, tx.clone()).await {
+                let message = format!("{error:#}");
+                let _ = tx.unbounded_send(json!({
+                    "phase": "error",
+                    "message": message,
+                    "error": message,
+                    "done": true,
+                }));
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = rx.next().await {
+                let _ = this.update(cx, |v, cx| {
+                    if v.connection_generation != generation {
+                        return;
+                    }
+                    let done = event["done"] == true;
+                    let failed = event["error"]
+                        .as_str()
+                        .or_else(|| (event["phase"] == "error").then(|| event["message"].as_str()).flatten())
+                        .map(str::to_owned);
+                    if let Some(state) = v.manage.runtime_installs.get_mut(&key) {
+                        state.phase = progress_event_label(&event);
+                        if let Some(percent) = event["percent"].as_f64() {
+                            state.percent = Some(percent);
+                        }
+                        if let Some(error) = failed {
+                            state.running = false;
+                            state.error = Some(error);
+                            state.done = true;
+                        } else if done {
+                            state.running = false;
+                            state.done = true;
+                            state.percent = Some(100.0);
+                            state.binary = event["result"]["binary"]
+                                .as_str()
+                                .map(str::to_owned);
+                            state.phase = "Ready".into();
+                        }
+                    }
+                    if done {
+                        let failed = v
+                            .manage
+                            .runtime_installs
+                            .get(&key)
+                            .is_some_and(|state| state.error.is_some());
+                        if !failed {
+                            v.notice = format!("{engine} runtime ready.");
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+            let _ = task.await;
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation {
+                    return;
+                }
+                if v.page == Page::Runtimes && !v.busy {
+                    v.start(Job::Work(Command::Visit(Page::Runtimes)));
+                } else if v.page == Page::Downloads || v.picker == Some(Picker::Downloads) {
+                    v.start(Job::Refresh);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn load_toolchain(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            return;
+        };
+        let generation = self.connection_generation;
+        self.manage.toolchain_error = None;
+        let task = self.runtime.spawn(async move {
+            let toolchain = async {
+                let response = checked(
+                    client
+                        .request(Method::GET, "/api/v1/toolchain")
+                        .query(&[("custom_runtimes", "true")]),
+                )
+                .await?;
+                response.json::<Value>().await.map_err(anyhow::Error::from)
+            };
+            let hardware = crate::workspace::get(&client, "/api/v1/hardware");
+            let (toolchain, hardware) = tokio::join!(toolchain, hardware);
+            anyhow::Ok((toolchain?, hardware.unwrap_or(Value::Null)))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok((data, hardware)) => {
+                        v.manage.toolchain = data;
+                        if !hardware.is_null() {
+                            v.manage.hardware = hardware;
+                        }
+                    }
+                    Err(error) => v.manage.toolchain_error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_build_stream(&mut self, mut plan: Value, cx: &mut Context<Self>) {
+        if self.manage.build_running || self.busy {
+            return;
+        }
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            return;
+        };
+        let hardware = if self.manage.hardware.is_object() {
+            &self.manage.hardware
+        } else {
+            &self.panel["hardware"]
+        };
+        let platform = crate::domains::models::requests::build_platform(hardware)
+            .unwrap_or_default();
+        if let Value::Object(map) = &mut plan {
+            map.insert("platform".into(), json!(platform));
+            map.remove("trusted");
+        }
+        let platform = plan;
+        let generation = self.connection_generation;
+        self.manage.build_running = true;
+        self.manage.build_error = None;
+        self.manage.build_hints.clear();
+        self.manage.build_id = None;
+        self.manage.build_progress = json!({"phase":"build","message":"Starting source build…"});
+        self.manage.build_logs.clear();
+        self.manage.build_error_plan = None;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<Value>();
+        let task = self.runtime.spawn(async move {
+            if let Err(error) = read_progress_events(
+                &client,
+                "/api/v1/runtimes/build?stream=true",
+                platform,
+                tx.clone(),
+            )
+            .await
+            {
+                let message = format!("{error:#}");
+                let _ = tx.unbounded_send(json!({
+                    "phase": "error",
+                    "message": message,
+                    "error": message,
+                    "done": true,
+                }));
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = rx.next().await {
+                let _ = this.update(cx, |v, cx| {
+                    if v.connection_generation != generation {
+                        return;
+                    }
+                    let phase = event["phase"].as_str().unwrap_or_default();
+                    if phase == "log" {
+                        if let Some(line) = event["message"].as_str() {
+                            v.manage.build_logs.push(line.to_owned());
+                            if v.manage.build_logs.len() > 600 {
+                                let excess = v.manage.build_logs.len() - 600;
+                                v.manage.build_logs.drain(..excess);
+                            }
+                        }
+                        v.manage.build_progress = json!({
+                            "phase": "build",
+                            "message": "Compiling…",
+                            "percent": event["percent"].clone(),
+                        });
+                    } else if let Some(build_id) = event["result"]["build_id"].as_str() {
+                        v.manage.build_id = Some(build_id.to_owned());
+                        v.manage.build_progress = event.clone();
+                    } else if phase == "error" {
+                        let report = &event["result"];
+                        let message = report["message"]
+                            .as_str()
+                            .or_else(|| event["error"].as_str())
+                            .or_else(|| event["message"].as_str())
+                            .unwrap_or("Source build failed")
+                            .to_owned();
+                        v.manage.build_error = Some(message);
+                        v.manage.build_hints = entries(&report["hints"])
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect();
+                        if let Some(excerpt) = report["log_excerpt"].as_str()
+                            && !excerpt.trim().is_empty()
+                        {
+                            for line in excerpt.lines() {
+                                v.manage.build_logs.push(line.to_owned());
+                            }
+                        }
+                        if let Some(step) = report["step"].as_str() {
+                            v.manage.build_error_plan = Some(format!("Failed during: {step}"));
+                        }
+                        v.manage.build_running = false;
+                        v.manage.build_progress = event.clone();
+                    } else {
+                        if let Some(message) = event["message"].as_str()
+                            && phase != "warning"
+                        {
+                            v.manage.build_logs.push(message.to_owned());
+                        }
+                        v.manage.build_progress = event.clone();
+                        if event["done"] == true {
+                            v.manage.build_running = false;
+                            v.manage.build_progress = event.clone();
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+            let _ = task.await;
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation {
+                    return;
+                }
+                if v.manage.build_running {
+                    v.manage.build_running = false;
+                    if v.manage.build_error.is_none() {
+                        v.manage.build_error =
+                            Some("The host closed the build stream before it finished.".into());
+                    }
+                }
+                if v.manage.build_error.is_none() {
+                    v.notice = "Source build finished and the runtime is active.".into();
+                    v.manage.build_error_plan = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_build_stream(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.queue_client.as_ref().map(|queue| queue.api()) else {
+            return;
+        };
+        let Some(build_id) = self.manage.build_id.clone() else {
+            return;
+        };
+        let generation = self.connection_generation;
+        let task = self.runtime.spawn(async move {
+            checked(
+                client
+                    .request(Method::POST, "/api/v1/runtimes/build/cancel")
+                    .json(&json!({"build_id": build_id})),
+            )
+            .await?;
+            anyhow::Ok(())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |v, cx| {
+                if v.connection_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        v.manage.build_running = false;
+                        v.manage.build_progress = json!({"phase":"cancelled","message":"Build cancelled"});
+                        v.notice = "Source build cancelled.".into();
+                    }
+                    Err(error) => v.manage.build_error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn load_library_extras(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
@@ -1166,13 +2240,19 @@ impl Desktop {
                     .unwrap_or_else(|| "none".into()),
                 None => "none".into(),
             };
-            (adapters, token_source)
+            let hardware = crate::workspace::get(&client, "/api/v1/hardware")
+                .await
+                .unwrap_or(Value::Null);
+            (adapters, token_source, hardware)
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((list, token_source)) = handle.await {
+            if let Ok((list, token_source, hardware)) = handle.await {
                 let _ = this.update(cx, |v, cx| {
                     if v.connection_generation == host {
                         v.manage.hf_token_source = token_source;
+                        if hardware.is_object() {
+                            v.manage.hardware = hardware;
+                        }
                     }
                     if v.apply_adapters(host, request, list) {
                         cx.notify();
@@ -2168,7 +3248,12 @@ impl Desktop {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
+        if self.manage.runtime_checking {
+            return;
+        }
+        self.manage.runtime_checking = true;
         self.manage.loading = true;
+        self.manage.error = None;
         let handle = self.runtime.spawn(async move {
             let data = checked(
                 client
@@ -2184,21 +3269,53 @@ impl Desktop {
             let res = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
                 v.manage.loading = false;
+                v.manage.runtime_checking = false;
                 match res {
                     Ok(data) => {
-                        let count = data["updates"].as_array().map(|a| a.len()).unwrap_or(0);
-                        v.manage.runtime_updates = Some(if count == 0 {
-                            "All managed runtimes are up to date.".into()
-                        } else {
-                            format!("{count} runtime update(s) available.")
-                        });
+                        v.manage.runtime_update_data = data.clone();
+                        let summary = &data["summary"];
+                        let available =
+                            summary["update_available"].as_u64().unwrap_or_default();
+                        let up_to_date = summary["up_to_date"].as_u64().unwrap_or_default();
+                        let pinned = summary["pinned"].as_u64().unwrap_or_default();
+                        let errors = summary["errors"].as_u64().unwrap_or_default();
+                        let checked = data["checked_at_ms"]
+                            .as_i64()
+                            .map(crate::ember::format_datetime_millis)
+                            .unwrap_or_else(|| "just now".to_owned());
+                        let mut parts = Vec::new();
+                        if available > 0 {
+                            parts.push(format!("{available} update(s) available"));
+                        }
+                        if up_to_date > 0 {
+                            parts.push(format!("{up_to_date} up to date"));
+                        }
+                        if pinned > 0 {
+                            parts.push(format!("{pinned} pinned"));
+                        }
+                        if errors > 0 {
+                            parts.push(format!("{errors} check error(s)"));
+                        }
+                        if parts.is_empty() {
+                            parts.push("no source builds to check".to_owned());
+                        }
+                        v.manage.runtime_updates =
+                            Some(format!("Checked {checked} · {}", parts.join(" · ")));
+                        if v.page == Page::Runtimes && !v.busy {
+                            v.start(Job::Work(Command::Visit(Page::Runtimes)));
+                        }
                     }
-                    Err(e) => v.manage.error = Some(format!("{e:#}")),
+                    Err(error) => {
+                        v.manage.runtime_updates =
+                            Some(format!("Update check failed · {error:#}"));
+                        v.manage.error = Some(format!("{error:#}"));
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
     }
 
     pub fn confirm_delete_runtime(
@@ -2210,32 +3327,15 @@ impl Desktop {
         if self.busy {
             return;
         }
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Delete runtime?",
-            Some("Remove this runtime from Brazier? The engine files managed by Brazier are removed. This cannot be undone."),
-            &[
-                PromptButton::Cancel("Cancel".into()),
-                PromptButton::Other("Delete runtime".into()),
-            ],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            if answer.await == Ok(1) {
-                let _ = this.update_in(cx, |v, _, cx| {
-                    if !v.busy {
-                        v.delete_runtime_id(runtime_id.clone(), cx);
-                    }
-                });
-            }
-        })
-        .detach();
+        self.open_confirm(ConfirmAction::DeleteRuntime(runtime_id), window, cx);
     }
 
     pub fn delete_runtime_id(&mut self, runtime_id: String, cx: &mut Context<Self>) {
         let Some(client) = self.queue_client.as_ref().map(|q| q.api()) else {
             return;
         };
+        self.manage.loading = true;
+        self.manage.error = None;
         let handle = self.runtime.spawn(async move {
             checked(
                 client
@@ -2248,6 +3348,7 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             let res = handle.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
+                v.manage.loading = false;
                 match res {
                     Ok(()) => {
                         v.notice = "Runtime removed.".into();
@@ -2259,6 +3360,7 @@ impl Desktop {
             });
         })
         .detach();
+        cx.notify();
     }
 
     pub fn remove_knowledge_source(&mut self, kind: String, id: String, cx: &mut Context<Self>) {
@@ -2451,6 +3553,21 @@ impl Desktop {
                 },
                 cx,
             ))
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        control("open-hf-tokens", "Create a token", false, cx)
+                            .on_click(|_, _, cx| {
+                                cx.open_url("https://huggingface.co/settings/tokens")
+                            }),
+                    )
+                    .child(caption(
+                        "Use a read token. Stored on the selected host only.",
+                        cx,
+                    )),
+            )
     }
 
     pub fn adapters_card(&self, cx: &Context<Self>) -> Div {
@@ -2950,7 +4067,11 @@ impl Desktop {
                     })),
             );
         }
-        view = view.child(actions);
+        view = view.child(actions)
+            .child(caption(
+                "Removing an extension engine only removes the engine installation. Models and files it downloaded remain in your model library.",
+                cx,
+            ));
         if let Some(message) = &settings.message {
             view = view.child(extension_inline_status(message, cx));
         }

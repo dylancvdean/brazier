@@ -747,6 +747,15 @@ impl Desktop {
             None if option.local => Job::Connect(None),
             None => Job::Connect(None),
         };
+        if self.has_unsaved_edits(cx) {
+            let guard = match &option.profile_id {
+                Some(id) => Job::Work(Command::Reconnect(id.clone())),
+                None => Job::Connect(None),
+            };
+            if self.guard_host_job(guard, window, cx) {
+                return;
+            }
+        }
         self.start(job);
         if quick && self.busy {
             self.picker = Some(Picker::Hosts);
