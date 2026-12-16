@@ -1,19 +1,39 @@
-use super::draft;
+use super::{
+    draft::{self, Attachment, Input as Slot, UploadStatus},
+    state::{GenerationRequest, field_help},
+};
 use crate::{
+    daemon::checked,
     panels::{entries, supports_media},
-    workspace::Action as A,
+    workspace::{Action as A, get},
     *,
 };
-use draft::Input as Slot;
+use anyhow::Context as _;
+use base64::Engine as _;
+use reqwest::Method;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+const HISTORY_LIMIT: usize = super::requests::HISTORY_PAGE_SIZE;
 
 impl Desktop {
+    pub(crate) fn generation_running(&self) -> bool {
+        self.generation.running || self.generation.active.is_object()
+    }
+
+    pub(crate) fn generation_locked(&self) -> bool {
+        self.busy || self.generation_running() || self.generation.stopping
+    }
+
     pub(crate) fn submit_generation(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.page != Page::Generate {
+        if self.busy || self.page != Page::Generate || self.generation_locked() {
             return;
         }
         let kind = self.generation.kind();
         let prompt = self.fields.generate.read(cx).value().trim().to_owned();
         if prompt.is_empty() {
+            self.generation.error = Some("Enter a prompt to generate.".into());
+            cx.notify();
             return;
         }
         let model = self.generation.effective_model(&self.panel).to_owned();
@@ -26,16 +46,102 @@ impl Desktop {
                 self.video_player = None;
                 self.generation.history_id = None;
                 self.generation.show_output = true;
+                self.generation.fullscreen_image = false;
+                self.generation.reset_inspector();
+                self.generation.error = None;
+                self.generation.preview_error = None;
+                self.generation.stopping = false;
+                let references = self.generation.references.clone();
+                self.generation.last_request = Some(GenerationRequest {
+                    kind: kind.into(),
+                    model: model.clone(),
+                    body: body.clone(),
+                    references: references.clone(),
+                });
                 self.start(Job::Work(A::Generate(
                     kind.into(),
                     model,
                     body,
-                    self.generation.references.clone(),
+                    references,
                 )));
+                if !self.controls.contains_key(&session::JobKind::Generate) && !self.busy {
+                    self.generation.error = Some(
+                        "Could not start generation. Check the host connection and try again.".into(),
+                    );
+                }
             }
-            Err(error) => self.status = error.to_string(),
+            Err(error) => self.generation.error = Some(error.to_string()),
         }
         cx.notify()
+    }
+
+    pub(crate) fn retry_generation(
+        &mut self,
+        with_seed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.generation_locked() {
+            return;
+        }
+        let Some(mut request) = self.generation.last_request.clone() else {
+            return;
+        };
+        if with_seed {
+            let seed = request
+                .body["seed"]
+                .as_i64()
+                .or_else(|| {
+                    self.generation
+                        .field("seed")
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .parse::<i64>()
+                        .ok()
+                })
+                .or(self.generation.locked_seed)
+                .unwrap_or_else(draft::random_seed)
+                .max(0);
+            self.generation.lock(seed, window, cx);
+            request.body["seed"] = json!(seed);
+        }
+        self.generation.last_request = Some(request.clone());
+        self.generation.error = None;
+        self.generation.preview_error = None;
+        self.generation.stopping = false;
+        self.generation.show_output = true;
+        self.generation.history_id = None;
+        self.video_player = None;
+        self.start(Job::Work(A::Generate(
+            request.kind,
+            request.model,
+            request.body,
+            request.references,
+        )));
+        cx.notify();
+    }
+
+    pub(crate) fn stop_generation(&mut self, cx: &mut Context<Self>) {
+        self.generation.stopping = true;
+        self.generation.error = None;
+        let mut sent = false;
+        if let Some(targets) = self.controls.get(&session::JobKind::Generate) {
+            for target in targets {
+                if target.send(Job::Stop).is_ok() {
+                    sent = true;
+                }
+            }
+        }
+        if !sent && !self.busy {
+            self.start(Job::Work(A::CancelGenerate));
+            sent = true;
+        }
+        if !sent {
+            self.generation.stopping = false;
+            self.status = "No active generation to stop.".into();
+        }
+        cx.notify();
     }
 
     pub(crate) fn generation_history(&self, cx: &Context<Self>) -> Stateful<Div> {
@@ -47,6 +153,7 @@ impl Desktop {
             .value()
             .trim()
             .to_lowercase();
+        let locked = self.generation_locked();
         let mut list = column()
             .id("generation-history")
             .overflow_y_scroll()
@@ -57,14 +164,20 @@ impl Desktop {
             .child(
                 control("new-generation", "New generation", false, cx)
                     .icon(Glyph::Image)
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|v, _, _window, cx| {
+                    .disabled(locked)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if v.generation_locked() {
+                            return;
+                        }
+                        let removed = v.generation.references.clear();
+                        v.release_attachments(removed);
                         let state = &mut v.generation;
                         state.history_id = None;
                         v.video_player = None;
                         state.show_output = false;
                         state.fullscreen_image = false;
-                        state.references = Default::default();
+                        state.reset_inspector();
+                        state.error = None;
                         state.revision += 1;
                         v.preview = None;
                         cx.notify();
@@ -85,85 +198,223 @@ impl Desktop {
                 continue;
             }
             found = true;
-            let prompt = text(&item["metadata"]["prompt"]);
+            let prompt = if history_text(item, "prompt").trim().is_empty() {
+                "Untitled generation".to_owned()
+            } else {
+                history_text(item, "prompt")
+            };
+            let negative = history_text(item, "negative_prompt");
             let item = item.clone();
             let date = history_date(&item);
+            let tooltip = history_tooltip(&item);
+            let delete_item = item.clone();
             list = list.child(
-                crate::ember::button(("generation-history", i))
-                    .ghost()
-                    .h_auto()
+                row()
+                    .gap(px(ember::space::XS))
                     .w_full()
-                    .px(px(ember::space::SM))
-                    .py(px(ember::space::XS))
-                    .tooltip(prompt.clone())
-                    .accessibility_label(prompt.clone())
-                    .disabled(self.busy)
-                    .when(
-                        self.generation.history_id.as_deref() == item["id"].as_str(),
-                        |b| {
-                            b.bg(cx.theme().accent)
-                                .text_color(cx.theme().primary)
-                                .toggled(true)
-                        },
+                    .items_start()
+                    .child(
+                        crate::ember::button(("generation-history", i))
+                            .ghost()
+                            .h_auto()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(ember::space::SM))
+                            .py(px(ember::space::XS))
+                            .tooltip(tooltip)
+                            .accessibility_label(prompt.clone())
+                            .disabled(locked)
+                            .when(
+                                self.generation.history_id.as_deref() == item["id"].as_str(),
+                                |b| {
+                                    b.bg(cx.theme().accent)
+                                        .text_color(cx.theme().primary)
+                                        .toggled(true)
+                                },
+                            )
+                            .child(
+                                row()
+                                    .gap(px(ember::space::SM))
+                                    .w_full()
+                                    .items_start()
+                                    .child(self.generation_preview(&item).map_or_else(
+                                        || {
+                                            Icon::new(media_icon(&item))
+                                                .small()
+                                                .text_color(cx.theme().primary)
+                                                .into_any_element()
+                                        },
+                                        |image| {
+                                            img(image)
+                                                .size(px(ember::space::LG * 2.))
+                                                .rounded(px(ember::radius::CONTROL))
+                                                .object_fit(ObjectFit::Cover)
+                                                .into_any_element()
+                                        },
+                                    ))
+                                    .child(
+                                        column()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_start()
+                                            .child(
+                                                div()
+                                                    .text_size(px(ember::type_scale::BODY))
+                                                    .truncate()
+                                                    .w_full()
+                                                    .child(prompt),
+                                            )
+                                            .child(caption(
+                                                if date.is_empty() {
+                                                    history_kind(&item).to_owned()
+                                                } else {
+                                                    format!("{} · {date}", history_kind(&item))
+                                                },
+                                                cx,
+                                            ))
+                                            .child(
+                                                caption(
+                                                    history_card_summary(&item),
+                                                    cx,
+                                                )
+                                                .truncate()
+                                                .w_full(),
+                                            )
+                                            .when(!negative.trim().is_empty(), |detail| {
+                                                detail.child(
+                                                    caption(
+                                                        format!("Avoid: {negative}"),
+                                                        cx,
+                                                    )
+                                                    .truncate()
+                                                    .w_full(),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                if v.generation_locked() {
+                                    return;
+                                }
+                                v.select_generation(&item, window, cx);
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        row()
-                            .gap(px(ember::space::SM))
-                            .w_full()
-                            .child(self.generation_preview(&item).map_or_else(
-                                || {
-                                    Icon::new(media_icon(&item))
-                                        .small()
-                                        .text_color(cx.theme().primary)
-                                        .into_any_element()
-                                },
-                                |image| {
-                                    img(image)
-                                        .size(px(ember::space::LG * 2.))
-                                        .rounded(px(ember::radius::CONTROL))
-                                        .object_fit(ObjectFit::Cover)
-                                        .into_any_element()
-                                },
-                            ))
-                            .child(
-                                column()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_start()
-                                    .child(
-                                        div()
-                                            .text_size(px(ember::type_scale::BODY))
-                                            .truncate()
-                                            .w_full()
-                                            .child(prompt),
-                                    )
-                                    .child(caption(
-                                        if date.is_empty() {
-                                            history_kind(&item).to_owned()
-                                        } else {
-                                            format!("{} · {date}", history_kind(&item))
-                                        },
-                                        cx,
-                                    )),
-                            ),
-                    )
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        v.select_generation(&item, window, cx);
-                        if !is_video(&item) {
-                            v.start(Job::Work(A::Preview(item["blob"].clone())));
-                        }
-                        cx.notify();
-                    })),
+                        icon_button(("generation-delete", i), Glyph::Trash, "Delete from history")
+                            .ghost()
+                            .disabled(locked)
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                if v.generation_locked() {
+                                    return;
+                                }
+                                v.request_delete_generation(&delete_item, window, cx);
+                            })),
+                    ),
             );
         }
-        list.when(!found, |list| {
-            list.child(caption("No generations match.", cx))
+        if !found {
+            list = list
+                .child(caption("No generations match.", cx))
+                .child(
+                    control("clear-history-search", "Clear search", false, cx).on_click(
+                        cx.listener(|v, _, window, cx| {
+                            v.generation.history_search.update(cx, |input, cx| {
+                                input.set_value("", window, cx)
+                            });
+                            cx.notify();
+                        }),
+                    ),
+                );
+        }
+        if history_has_more(&self.panel, rows.len()) {
+            let label = if self.generation.history_loading_more {
+                "Loading history…".to_owned()
+            } else if let Some(total) = history_total(&self.panel) {
+                format!("Load more ({}/{total})", rows.len())
+            } else {
+                "Load more".to_owned()
+            };
+            list = list.child(
+                control("load-more-history", label, false, cx)
+                    .disabled(self.generation.history_loading_more)
+                    .on_click(cx.listener(|v, _, _, cx| v.load_more_generation_history(cx))),
+            );
+        }
+        list
+    }
+
+    pub(crate) fn load_more_generation_history(&mut self, cx: &mut Context<Self>) {
+        if self.generation.history_loading_more {
+            return;
+        }
+        let Some(api) = self.queue_client.as_ref().map(|q| q.api()) else {
+            self.generation.error = Some("Connect to a host to load more history.".into());
+            cx.notify();
+            return;
+        };
+        let offset = entries(&self.panel["data"]).len();
+        let host = self.host.clone();
+        let generation = self.connection_generation;
+        self.generation.history_loading_more = true;
+        let task = self.runtime.spawn(async move {
+            get(
+                &api,
+                &format!("/api/v1/generate/history?limit={HISTORY_LIMIT}&offset={offset}"),
+            )
+            .await
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = view.update(cx, |v, cx| {
+                if v.host != host || v.connection_generation != generation {
+                    return;
+                }
+                v.generation.history_loading_more = false;
+                match result {
+                    Ok(page) => {
+                        let existing: std::collections::HashSet<String> = entries(&v.panel["data"])
+                            .iter()
+                            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                            .collect();
+                        let incoming: Vec<Value> = entries(&page["data"])
+                            .iter()
+                            .filter(|item| {
+                                item["id"]
+                                    .as_str()
+                                    .is_some_and(|id| !existing.contains(id))
+                            })
+                            .cloned()
+                            .collect();
+                        if !v.panel["data"].is_array() {
+                            v.panel["data"] = json!([]);
+                        }
+                        if let Some(data) = v.panel["data"].as_array_mut() {
+                            data.extend(incoming);
+                        }
+                        for key in ["total", "limit", "offset", "has_more"] {
+                            if !page[key].is_null() {
+                                v.panel[key] = page[key].clone();
+                            }
+                        }
+                        v.load_generation_thumbnails(cx);
+                    }
+                    Err(error) => {
+                        v.generation.error =
+                            Some(format!("Could not load more history: {error:#}"));
+                    }
+                }
+                cx.notify();
+            });
         })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn generate_panel(&self, body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let state = &self.generation;
         let kind = state.kind();
+        let locked = self.generation_locked();
         let mut modes = group(cx);
         for (video, label, icon) in [
             (false, "Image", Glyph::Image),
@@ -172,10 +423,14 @@ impl Desktop {
             modes = modes.child(
                 segment(label, label, video == state.video, cx)
                     .icon(icon)
-                    .disabled(self.busy)
+                    .disabled(locked)
                     .on_click(cx.listener(move |v, _, window, cx| {
+                        if v.generation_locked() {
+                            return;
+                        }
                         if v.generation.video != video {
-                            v.generation.switch_modality(video);
+                            let removed = v.generation.switch_modality(video);
+                            v.release_attachments(removed);
                             let library = v.models.clone();
                             v.generation
                                 .ensure_model(&v.panel, &library, window, cx);
@@ -204,8 +459,13 @@ impl Desktop {
             .filter(|m| supports_media(m, kind));
         let mut models = row().flex_wrap().gap(px(ember::space::SM)).child(
             ember::choice_button("default-media", "Host default", state.model.is_empty(), cx)
-                .disabled(self.busy)
+                .disabled(locked)
                 .on_click(cx.listener(|v, _, window, cx| {
+                    if v.generation_locked() {
+                        return;
+                    }
+                    let removed = v.generation.references.clear();
+                    v.release_attachments(removed);
                     v.generation.select_model(String::new());
                     v.generation.apply_bundle_defaults(&v.panel, window, cx);
                     cx.notify();
@@ -216,9 +476,14 @@ impl Desktop {
             models = models.child(
                 ember::choice_button(("gen", i), model_name(&id), state.model == id, cx)
                     .tooltip(id.clone())
-                    .disabled(self.busy)
+                    .disabled(locked)
                     .on_click(cx.listener(move |v, _, window, cx| {
+                        if v.generation_locked() {
+                            return;
+                        }
                         if v.generation.model != id {
+                            let removed = v.generation.references.clear();
+                            v.release_attachments(removed);
                             v.generation.select_model(id.clone());
                             v.generation.apply_bundle_defaults(&v.panel, window, cx);
                         }
@@ -277,24 +542,46 @@ impl Desktop {
                         ),
                 )
             })
-            .child(caption("PROMPT", cx))
             .child(
-                crate::ember::text_area(&self.fields.generate, cx).h(px(92.)),
+                row()
+                    .justify_between()
+                    .gap(px(ember::space::SM))
+                    .child(caption("PROMPT", cx))
+                    .child(caption(
+                        format!(
+                            "{} to generate · Shift+Enter for a new line",
+                            if cfg!(target_os = "macos") {
+                                "⌘Enter"
+                            } else {
+                                "Ctrl+Enter"
+                            }
+                        ),
+                        cx,
+                    )),
+            )
+            .child(
+                crate::ember::text_area(&self.fields.generate, cx)
+                    .h(px(92.))
+                    .disabled(locked),
             )
             .child(generation_field(
+                "negative_prompt",
                 "Negative prompt",
                 state.field("negative_prompt"),
+                state.field_error("negative_prompt"),
+                "Describe what to avoid. Optional.",
+                locked,
                 cx,
             ));
 
         let slots = state.slots(&self.panel);
-        let rows = entries(&self.panel["data"]);
         let output = state
             .show_output
             .then(|| {
-                rows.iter()
+                entries(&self.panel["data"])
+                    .iter()
                     .find(|item| item["id"].as_str() == state.history_id.as_deref())
-                    .or_else(|| rows.first())
+                    .or_else(|| entries(&self.panel["data"]).first())
             })
             .flatten();
         let mut body = body
@@ -321,10 +608,14 @@ impl Desktop {
                                 false,
                                 cx,
                             )
-                            .disabled(self.busy)
+                            .disabled(locked)
                             .on_click(cx.listener(|v, _, _, cx| {
+                                if v.generation_locked() {
+                                    return;
+                                }
                                 let slots = v.generation.slots(&v.panel);
-                                v.generation.references.remove_unsupported(slots);
+                                let removed = v.generation.references.remove_unsupported(slots);
+                                v.release_attachments(removed);
                                 v.generation.revision += 1;
                                 cx.notify();
                             })),
@@ -333,37 +624,138 @@ impl Desktop {
             })
             .child(self.generation_parameters(cx))
             .child(
-                row().justify_end().child(
-                    control(
-                        "generate",
-                        if state.video {
-                            "Generate video"
-                        } else {
-                            "Generate image"
-                        },
-                        true,
-                        cx,
-                    )
-                    .icon(Glyph::Sparkles)
-                    .disabled(
-                        self.busy
-                            || state.needs_model(&self.panel)
-                            || self.fields.generate.read(cx).value().trim().is_empty(),
-                    )
-                    .on_click(cx.listener(|v, _, _, cx| v.submit_generation(cx))),
-                ),
+                row()
+                    .justify_end()
+                    .gap(px(ember::space::SM))
+                    .when(!self.generation_running(), |row| {
+                        row.child(
+                            control(
+                                "generate",
+                                if state.video {
+                                    "Generate video"
+                                } else {
+                                    "Generate image"
+                                },
+                                true,
+                                cx,
+                            )
+                            .icon(Glyph::Sparkles)
+                            .disabled(
+                                locked
+                                    || state.needs_model(&self.panel)
+                                    || self.fields.generate.read(cx).value().trim().is_empty()
+                                    || state.has_field_errors(),
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| v.submit_generation(cx))),
+                        )
+                    })
+                    .when(self.generation_running(), |row| {
+                        row.child(
+                            control("generate", "Generating…", false, cx)
+                                .icon(Glyph::Sparkles)
+                                .disabled(true),
+                        )
+                        .child(
+                            control(
+                                "stop-generation",
+                                if state.stopping { "Stopping…" } else { "Stop" },
+                                false,
+                                cx,
+                            )
+                            .danger()
+                            .disabled(state.stopping)
+                            .on_click(cx.listener(|v, _, _, cx| v.stop_generation(cx))),
+                        )
+                    }),
             );
 
         if let Some(item) = output {
-            body = body
-                .child(heading("Output"))
-                .child(self.generation_output(item, cx));
+            body = body.child(heading("Output"));
+            if let Some(gallery) = self.generation_gallery(cx) {
+                body = body.child(gallery);
+            }
+            body = body.child(self.generation_output(item, cx));
         }
         body
     }
 
+    fn generation_gallery(&self, cx: &Context<Self>) -> Option<Div> {
+        let rows = entries(&self.panel["data"]);
+        let items: Vec<&Value> = self
+            .generation
+            .session_results
+            .iter()
+            .filter_map(|id| {
+                rows.iter()
+                    .find(|item| item["id"].as_str() == Some(id.as_str()))
+            })
+            .collect();
+        if items.len() < 2 {
+            return None;
+        }
+        let locked = self.generation_locked();
+        let mut strip = row()
+            .id("generation-gallery")
+            .flex_wrap()
+            .gap(px(ember::space::SM))
+            .child(caption("SESSION RESULTS", cx));
+        for (index, item) in items.iter().enumerate() {
+            let item = (*item).clone();
+            let active = self.generation.history_id.as_deref() == item["id"].as_str();
+            let label = format!(
+                "{} {}",
+                history_kind(&item),
+                history_text(&item, "prompt")
+            );
+            let preview = self.generation_preview(&item);
+            strip = strip.child(
+                crate::ember::button(("result-thumb", index))
+                    .ghost()
+                    .p(px(2.))
+                    .rounded(px(ember::radius::GROUP))
+                    .tooltip(label.clone())
+                    .accessibility_label(label)
+                    .disabled(locked)
+                    .when(active, |button| button.bg(cx.theme().accent))
+                    .child(preview.map_or_else(
+                        || {
+                            div()
+                                .size(px(64.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(ember::radius::CONTROL))
+                                .bg(cx.theme().muted)
+                                .child(
+                                    Icon::new(media_icon(&item))
+                                        .small()
+                                        .text_color(cx.theme().primary),
+                                )
+                                .into_any_element()
+                        },
+                        |image| {
+                            img(image)
+                                .size(px(64.))
+                                .rounded(px(ember::radius::CONTROL))
+                                .object_fit(ObjectFit::Cover)
+                                .into_any_element()
+                        },
+                    ))
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        if v.generation_locked() {
+                            return;
+                        }
+                        v.select_generation(&item, window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(div().child(strip))
+    }
+
     fn generation_parameters(&self, cx: &Context<Self>) -> Div {
         let state = &self.generation;
+        let locked = self.generation_locked();
         let resolutions: &[(u32, u32)] = if state.video {
             &[
                 (512, 512),
@@ -397,8 +789,11 @@ impl Desktop {
                     resolution_matches((&size.0, &size.1), (w, h)),
                     cx,
                 )
-                .disabled(self.busy)
+                .disabled(locked)
                 .on_click(cx.listener(move |v, _, window, cx| {
+                    if v.generation_locked() {
+                        return;
+                    }
                     v.generation.set("width", &w.to_string(), window, cx);
                     v.generation.set("height", &h.to_string(), window, cx);
                     cx.notify();
@@ -414,70 +809,110 @@ impl Desktop {
             if !state.video && names[0].0 == "video_frames" {
                 continue;
             }
-            let mut group = row().flex_wrap().items_end().gap(px(ember::space::SM));
+            let mut group = row().flex_wrap().items_start().gap(px(ember::space::SM));
             for &(name, label) in names {
                 group = group.child(
-                    div()
-                        .min_w(px(120.))
-                        .flex_1()
-                        .child(generation_field(label, state.field(name), cx)),
+                    div().min_w(px(120.)).flex_1().child(generation_field(
+                        name,
+                        label,
+                        state.field(name),
+                        state.field_error(name),
+                        field_help(name),
+                        locked,
+                        cx,
+                    )),
                 );
             }
             params = params.child(group);
         }
         params.child(
             row()
-                .items_end()
+                .items_start()
                 .gap(px(ember::space::SM))
-                .child(generation_field("Seed", state.field("seed"), cx))
                 .child(
-                    ember::choice_button(
-                        "lock-seed",
-                        if state.locked_seed.is_some() { "Unlock seed" } else { "Lock seed" },
-                        state.locked_seed.is_some(),
-                        cx,
-                    )
-                    .tooltip("Lock the seed across runs, or unlock it to use a random seed.")
-                        .self_end()
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|v, _, window, cx| {
-                            let state = &mut v.generation;
-                            if state.locked_seed.take().is_some() {
-                                state.set("seed", "", window, cx);
-                            } else {
-                                match draft::seed(
-                                    state.field("seed").read(cx).value().as_str(),
-                                    true,
-                                    || {
-                                        entries(&v.panel["data"])
-                                            .first()
-                                            .and_then(history_seed)
-                                            .unwrap_or_else(draft::random_seed)
-                                    },
-                                ) {
-                                    Ok(Some(seed)) => state.lock(seed, window, cx),
-                                    Ok(None) => {}
-                                    Err(error) => v.status = error.to_string(),
-                                }
-                            }
-                            cx.notify()
-                        })),
+                    div()
+                        .min_w(px(140.))
+                        .flex_1()
+                        .child(generation_field(
+                            "seed",
+                            "Seed",
+                            state.field("seed"),
+                            state.field_error("seed"),
+                            field_help("seed"),
+                            locked,
+                            cx,
+                        )),
                 )
                 .child(
-                    control("random-seed", "New random seed", false, cx)
-                        .self_end()
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|v, _, window, cx| {
-                            let next = draft::random_seed();
-                            v.generation.lock(next, window, cx);
-                            cx.notify();
-                        })),
+                    column()
+                        .gap(px(ember::space::XS))
+                        .child(
+                            ember::choice_button(
+                                "lock-seed",
+                                if state.locked_seed.is_some() {
+                                    "Unlock seed"
+                                } else {
+                                    "Lock seed"
+                                },
+                                state.locked_seed.is_some(),
+                                cx,
+                            )
+                            .tooltip(
+                                "Lock the seed across runs, or unlock it to use a random seed.",
+                            )
+                            .self_end()
+                            .disabled(locked)
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                let state = &mut v.generation;
+                                if state.locked_seed.take().is_some() {
+                                    state.set("seed", "", window, cx);
+                                    state.validate_field("seed", "");
+                                } else {
+                                    match draft::seed(
+                                        state.field("seed").read(cx).value().as_str(),
+                                        true,
+                                        || {
+                                            entries(&v.panel["data"])
+                                                .first()
+                                                .and_then(history_seed)
+                                                .unwrap_or_else(draft::random_seed)
+                                        },
+                                    ) {
+                                        Ok(Some(seed)) => state.lock(seed, window, cx),
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            state.field_errors.insert("seed", error.to_string());
+                                        }
+                                    }
+                                }
+                                cx.notify()
+                            })),
+                        )
+                        .child(caption(
+                            if state.locked_seed.is_some() {
+                                "Seed locked across runs"
+                            } else {
+                                "Random each run when blank"
+                            },
+                            cx,
+                        ))
+                        .child(
+                            control("random-seed", "New random seed", false, cx)
+                                .self_end()
+                                .disabled(locked)
+                                .on_click(cx.listener(|v, _, window, cx| {
+                                    let next = draft::random_seed();
+                                    v.generation.lock(next, window, cx);
+                                    cx.notify();
+                                })),
+                        ),
                 ),
         )
     }
 
     fn generation_inputs(&self, slots: &[Slot], cx: &Context<Self>) -> Div {
         let state = &self.generation;
+        let locked = self.generation_locked();
         let mut card = section_card(cx)
             .child(heading(if slots.contains(&Slot::Video) {
                 "Reference media"
@@ -488,9 +923,9 @@ impl Desktop {
                 if slots.contains(&Slot::Video) {
                     "Up to 9 images, 3 videos and 3 audio clips (12 files total)."
                 } else if slots.contains(&Slot::Last) {
-                    "Use a first and optional last frame to guide the video."
+                    "Use a first and optional last frame to guide the video. Images up to 10 MB."
                 } else {
-                    "Optionally guide the result with a starting image."
+                    "Optionally guide the result with a starting image up to 10 MB."
                 },
                 cx,
             ));
@@ -499,50 +934,46 @@ impl Desktop {
             let mut line = row()
                 .gap(px(ember::space::SM))
                 .flex_wrap()
-                .child(self.generation_picker(label, slot, label, cx));
-            for (index, path) in state.references.get(slot).enumerate() {
-                let filename = path
-                    .file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned();
-                line = line.child(
-                    control((label, index), format!("{filename} ×"), false, cx)
-                        .disabled(self.busy)
-                        .tooltip(format!("Remove {filename}"))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.generation.references.remove(slot, index);
-                            v.generation.revision += 1;
-                            cx.notify();
-                        })),
-                );
+                .items_start()
+                .child(self.generation_picker(label, slot, label, locked, cx));
+            let list: Vec<_> = state
+                .references
+                .attachments()
+                .filter(|item| item.input == slot)
+                .cloned()
+                .collect();
+            for (index, attachment) in list.iter().enumerate() {
+                line = line.child(self.generation_chip(slot, label, index, attachment, locked, cx));
                 if slot == Slot::Video {
                     let track = Slot::Soundtrack(index);
                     let track_name = state
                         .references
-                        .get(track)
-                        .next()
-                        .and_then(|path| path.file_name())
-                        .map(|name| name.to_string_lossy().into_owned());
-                    line = line
-                        .child(self.generation_picker(
-                            ("soundtrack", index),
-                            track,
-                            track_name.as_deref().unwrap_or("Add soundtrack"),
-                            cx,
-                        ))
-                        .when_some(track_name, |line, name| {
-                            line.child(
-                                control(("remove-track", index), "Remove soundtrack", false, cx)
-                                    .tooltip(format!("Remove {name} and later paired soundtracks"))
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        v.generation.references.remove(track, 0);
-                                        v.generation.revision += 1;
-                                        cx.notify();
-                                    })),
-                            )
-                        });
+                        .attachments()
+                        .find(|item| item.input == track)
+                        .map(|item| item.filename.clone());
+                    line = line.child(self.generation_picker(
+                        ("soundtrack", index),
+                        track,
+                        track_name.as_deref().unwrap_or("Add soundtrack"),
+                        locked,
+                        cx,
+                    ));
+                    if let Some(name) = track_name {
+                        line = line.child(
+                            control(("remove-track", index), "Remove soundtrack", false, cx)
+                                .tooltip(format!("Remove {name} and later paired soundtracks"))
+                                .disabled(locked)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if v.generation_locked() {
+                                        return;
+                                    }
+                                    let removed = v.generation.references.remove(track, 0);
+                                    v.release_attachments(removed);
+                                    v.generation.revision += 1;
+                                    cx.notify();
+                                })),
+                        );
+                    }
                 }
             }
             card = card.child(line);
@@ -550,16 +981,85 @@ impl Desktop {
         card
     }
 
+    fn generation_chip(
+        &self,
+        slot: Slot,
+        label: &'static str,
+        index: usize,
+        attachment: &Attachment,
+        locked: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let status_icon = match &attachment.status {
+            UploadStatus::Pending | UploadStatus::Uploading => {
+                crate::ember::spinner(cx).into_any_element()
+            }
+            UploadStatus::Ready => Icon::new(Glyph::Check)
+                .with_size(px(13.))
+                .text_color(cx.theme().success)
+                .into_any_element(),
+            UploadStatus::Failed(_) => Icon::new(Glyph::CircleAlert)
+                .with_size(px(13.))
+                .text_color(cx.theme().danger)
+                .into_any_element(),
+        };
+        let status_text = match &attachment.status {
+            UploadStatus::Pending => "Queued".to_owned(),
+            UploadStatus::Uploading => format!("Uploading · {}", format_bytes(attachment.size_bytes)),
+            UploadStatus::Ready => format!("Ready · {}", format_bytes(attachment.size_bytes)),
+            UploadStatus::Failed(error) => format!("Upload failed: {error}"),
+        };
+        let filename = attachment.filename.clone();
+        column()
+            .gap(px(2.))
+            .child(
+                row()
+                    .gap(px(ember::space::XS))
+                    .px(px(ember::space::SM))
+                    .py(px(ember::space::XS))
+                    .rounded(px(ember::radius::CONTROL))
+                    .bg(cx.theme().muted)
+                    .child(status_icon)
+                    .child(div().max_w(px(170.)).truncate().child(filename.clone()))
+                    .child(
+                        control((label, index), format!("{filename} ×"), false, cx)
+                            .disabled(locked)
+                            .tooltip(format!("Remove {filename}"))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if v.generation_locked() {
+                                    return;
+                                }
+                                let removed = v.generation.references.remove(slot, index);
+                                v.release_attachments(removed);
+                                v.generation.revision += 1;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                caption(status_text, cx)
+                    .text_size(px(10.5))
+                    .when(
+                        matches!(attachment.status, UploadStatus::Failed(_)),
+                        |line| line.text_color(cx.theme().danger),
+                    ),
+            )
+    }
+
     fn generation_picker(
         &self,
         id: impl Into<ElementId>,
         slot: Slot,
         label: &str,
+        locked: bool,
         cx: &Context<Self>,
     ) -> Button {
         control(id, label.to_owned(), false, cx)
-            .disabled(self.busy)
+            .disabled(locked)
             .on_click(cx.listener(move |v, _, _, cx| {
+                if v.generation_locked() {
+                    return;
+                }
                 let revision = v.generation.revision;
                 let host = v.host.clone();
                 let model = v.generation.effective_model(&v.panel).to_owned();
@@ -574,18 +1074,11 @@ impl Desktop {
                         let _ = this.update(cx, |v, cx| {
                             if v.host == host
                                 && v.page == Page::Generate
-                                && !v.busy
+                                && !v.generation_locked()
                                 && v.generation.revision == revision
                                 && v.generation.effective_model(&v.panel) == model
                             {
-                                match v.generation.references.attach(slot, paths) {
-                                    Ok(()) => {
-                                        v.generation.revision += 1;
-                                        v.status.clear();
-                                    }
-                                    Err(error) => v.status = error.to_string(),
-                                }
-                                cx.notify();
+                                v.attach_references(slot, paths, cx);
                             }
                         });
                     }
@@ -594,18 +1087,165 @@ impl Desktop {
             }))
     }
 
+    fn attach_references(&mut self, slot: Slot, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let next_id = self.generation.next_attachment_id;
+        let mut id_counter = next_id;
+        let result = self
+            .generation
+            .references
+            .prepare(slot, paths, &mut id_counter);
+        self.generation.next_attachment_id = id_counter;
+        let prepared = match result {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.generation.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.generation.error = None;
+        self.generation.revision += 1;
+        self.release_attachments(prepared.removed);
+        let Some(api) = self.queue_client.as_ref().map(|q| q.api()) else {
+            let ids: Vec<u64> = prepared.added.iter().map(|item| item.id).collect();
+            let removed = self.generation.references.remove_ids(&ids);
+            self.release_attachments(removed);
+            self.generation.error = Some("Connect to a host to upload references.".into());
+            cx.notify();
+            return;
+        };
+        let host_generation = self.connection_generation;
+        for attachment in prepared.added {
+            let id = attachment.id;
+            self.generation.references.mark_uploading(id);
+            let api = api.clone();
+            let lease = attachment.lease.clone();
+            let task = self
+                .runtime
+                .spawn(async move { upload_reference(api, attachment).await });
+            cx.spawn(async move |view, cx| {
+                let result = task
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|inner| inner);
+                let _ = view.update(cx, |v, cx| {
+                    if v.connection_generation != host_generation {
+                        v.release_leases(vec![lease]);
+                        return;
+                    }
+                    match result {
+                        Ok((id, hash)) => {
+                            v.generation.references.mark_ready(id, hash.clone());
+                            v.generation.revision += 1;
+                            if v.generation.error
+                                .as_deref()
+                                .is_some_and(|error| error.contains("failed to upload"))
+                            {
+                                v.generation.error = None;
+                            }
+                        }
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            v.generation.references.mark_failed(id, message.clone());
+                            v.release_leases(vec![lease]);
+                            v.generation.error =
+                                Some(format!("Reference upload failed: {message}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn release_attachments(&self, attachments: Vec<Attachment>) {
+        let leases: Vec<String> = attachments
+            .into_iter()
+            .map(|item| item.lease)
+            .filter(|lease| !lease.is_empty())
+            .collect();
+        self.release_leases(leases);
+    }
+
+    fn release_leases(&self, leases: Vec<String>) {
+        if leases.is_empty() {
+            return;
+        }
+        let Some(api) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        self.runtime.spawn(async move {
+            for lease in leases {
+                let _ = checked(
+                    api.request(Method::DELETE, &format!("/api/v1/blobs/drafts/{lease}")),
+                )
+                .await;
+            }
+        });
+    }
+
+    pub(crate) fn open_generation_inspector(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.generation.fullscreen_image = true;
+        self.generation.reset_inspector();
+        self.generation.inspector_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_generation_inspector(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.generation.fullscreen_image = false;
+        self.generation.reset_inspector();
+        self.fields.generate.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
     fn generation_output(&self, item: &Value, cx: &Context<Self>) -> Div {
-        let reuse = item.clone();
+        let reuse_item = item.clone();
+        let save_choose = item.clone();
+        let save_downloads = item.clone();
+        let delete_item = item.clone();
         let blob = &item["blob"];
+        let hash = blob["sha256"]
+            .as_str()
+            .or_else(|| item["media_id"].as_str())
+            .or_else(|| item["sha256"].as_str())
+            .map(str::to_owned);
         let image = self.generation_preview(item);
-        let player = self.video_player.as_ref()
-            .filter(|(hash, _)| blob["sha256"] == hash.as_str())
+        let player = self
+            .video_player
+            .as_ref()
+            .filter(|(hash_key, _)| {
+                blob["sha256"] == hash_key.as_str()
+                    || hash.as_deref() == Some(hash_key.as_str())
+            })
             .map(|(_, player)| player.clone());
-        let expand = image.is_some() && !is_video(item);
-        section_card(cx)
+        let locked = self.generation_locked();
+        let is_video_item = is_video(item);
+        let expand = image.is_some();
+        let prompt = history_text(item, "prompt");
+        let copy_key = format!("gen-prompt-{}", text(&item["id"]));
+        let saved = hash
+            .as_deref()
+            .and_then(|hash| self.generation.saved.get(hash))
+            .cloned();
+        let saving = hash
+            .as_deref()
+            .is_some_and(|hash| self.generation.saving.contains(hash));
+        let tools = self.generation.tools;
+        let mut card = section_card(cx)
             .child(
                 row()
                     .gap(px(ember::space::SM))
+                    .items_start()
                     .child(
                         Icon::new(media_icon(item))
                             .small()
@@ -615,15 +1255,50 @@ impl Desktop {
                         column()
                             .flex_1()
                             .min_w_0()
+                            .gap(px(ember::space::XS))
                             .child(
                                 div()
                                     .text_size(px(ember::type_scale::BODY))
-                                    .child(text(&item["metadata"]["prompt"])),
+                                    .child(if prompt.trim().is_empty() {
+                                        "Untitled generation".into()
+                                    } else {
+                                        prompt.clone()
+                                    }),
                             )
                             .child(caption(history_detail(item), cx)),
-                    ),
+                    )
+                    .when(!prompt.trim().is_empty(), |header| {
+                        header.child(
+                            crate::ember::copy_button(
+                                "copy-gen-prompt",
+                                copy_key.clone(),
+                                "Copy prompt",
+                                prompt.clone(),
+                                self.copy_feedback_is_copied(&copy_key),
+                                cx,
+                            ),
+                        )
+                    }),
             )
-            .when_some(image, |card, image| {
+            .when(!history_text(item, "negative_prompt").trim().is_empty(), |card| {
+                card.child(caption(
+                    format!("Negative prompt: {}", history_text(item, "negative_prompt")),
+                    cx,
+                ))
+            });
+        if is_video_item {
+            if let Some(hint) = tools.missing_message() {
+                card = card.child(
+                    div()
+                        .rounded(px(ember::radius::GROUP))
+                        .bg(cx.theme().warning.opacity(0.10))
+                        .p(px(ember::space::SM))
+                        .child(caption(hint, cx)),
+                );
+            }
+        }
+        card = card
+            .when_some(image.clone(), |card, image| {
                 card.child(
                     img(image)
                         .id("generate-preview")
@@ -634,43 +1309,75 @@ impl Desktop {
                 )
             })
             .when_some(player.clone(), |card, player| card.child(player))
+            .when(is_video_item && image.is_none() && !tools.preview_ready(), |card| {
+                card.child(caption(
+                    "Video thumbnail unavailable without FFmpeg. Save the original or open it with a player.",
+                    cx,
+                ))
+            })
             .child(
                 row()
                     .flex_wrap()
                     .gap(px(ember::space::SM))
                     .child(
                         control("reuse-gen", "Reuse settings", false, cx)
-                            .disabled(self.busy)
+                            .disabled(locked)
+                            .tooltip("Copy prompt, negative prompt, model, parameters and seed into the form.")
                             .on_click(cx.listener(move |v, _, window, cx| {
-                                v.reuse_generation(&reuse, window, cx);
+                                if v.generation_locked() {
+                                    return;
+                                }
+                                v.reuse_generation(&reuse_item, window, cx);
                                 cx.notify();
                             })),
                     )
                     .when_some(history_seed(item), |row, seed| {
                         row.child(
                             control("reuse-seed", "Reuse seed", false, cx)
-                                .disabled(self.busy)
+                                .disabled(locked)
+                                .tooltip("Lock this seed without changing other fields.")
                                 .on_click(cx.listener(move |v, _, window, cx| {
+                                    if v.generation_locked() {
+                                        return;
+                                    }
                                     v.generation.lock(seed, window, cx);
                                     cx.notify();
                                 })),
                         )
                     })
-                    .when(!is_video(item), |row| {
+                    .when(!is_video_item, |row| {
                         row.child(
                             task("preview-gen", "Preview", A::Preview(blob.clone()), cx)
-                                .disabled(self.busy),
+                                .disabled(locked || self.busy),
                         )
                     })
                     .when(expand, |row| {
-                        row.child(control("expand-image", "Expand image", false, cx).on_click(
-                            cx.listener(|v, _, _, cx| {
-                                v.generation.fullscreen_image = true;
-                                cx.notify();
+                        row.child(control("expand-image", "Expand", false, cx).on_click(
+                            cx.listener(|v, _, window, cx| {
+                                v.open_generation_inspector(window, cx);
                             }),
                         ))
                     })
-                    .when(is_video(item) && player.is_none(), |row| {
+                    .when(is_video_item, |row| {
+                        row.child(
+                            control("open-video-external", "Open externally", false, cx)
+                                .disabled(self.busy)
+                                .tooltip(if tools.external_ready() {
+                                    "Open this video in FFplay".to_owned()
+                                } else {
+                                    "FFplay is not installed. Install FFmpeg/FFplay, or save the original and open it with another player."
+                                        .to_owned()
+                                })
+                                .on_click(cx.listener({
+                                    let blob = blob.clone();
+                                    move |v, _, _, cx| {
+                                        v.start(Job::Work(A::OpenExternalVideo(blob.clone())));
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
+                    .when(is_video_item && player.is_none(), |row| {
                         row.child(
                             task(
                                 "play-gen",
@@ -678,86 +1385,511 @@ impl Desktop {
                                 A::PlayVideo(blob.clone()),
                                 cx,
                             )
-                            .disabled(self.busy),
+                            .disabled(self.busy)
+                            .tooltip(if tools.embedded_ready() {
+                                "Play with embedded controls".to_owned()
+                            } else {
+                                "FFmpeg/FFprobe controls need the missing binaries; the player can still open FFplay externally when installed."
+                                    .to_owned()
+                            }),
                         )
                     })
-                    .when(player.is_some(), |row| row.child(
-                        control("close-video", "Close player", false, cx)
-                            .on_click(cx.listener(|v, _, _, cx| { v.video_player = None; cx.notify(); }))
-                    ))
+                    .when(player.is_some(), |row| {
+                        row.child(
+                            control("close-video", "Close player", false, cx).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.video_player = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    })
                     .child(
-                        task(
+                        control(
                             "save-gen",
-                            "Save to Downloads",
-                            A::Save(blob.clone()),
+                            if saving { "Saving…" } else { "Save…" },
+                            false,
                             cx,
                         )
-                        .disabled(self.busy),
+                        .disabled(self.busy || saving)
+                        .tooltip("Choose where to save the original file")
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            if v.busy || v.generation.pending_save.is_some() {
+                                return;
+                            }
+                            v.save_generation(&save_choose, true, window, cx);
+                        })),
+                    )
+                    .child(
+                        control("save-gen-downloads", "Save to Downloads", false, cx)
+                            .disabled(self.busy || saving || self.generation.pending_save.is_some())
+                            .tooltip("Quick-save with the original filename, adding a number if it exists")
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                if v.busy || v.generation.pending_save.is_some() {
+                                    return;
+                                }
+                                v.save_generation(&save_downloads, false, window, cx);
+                            })),
+                    )
+                    .child(
+                        control("delete-history-output", "Delete from history", false, cx)
+                            .danger()
+                            .disabled(locked)
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                if v.generation_locked() {
+                                    return;
+                                }
+                                v.request_delete_generation(&delete_item, window, cx);
+                            })),
                     ),
             )
+            .when_some(saved, |card, path| {
+                card.child(
+                    row()
+                        .gap(px(ember::space::SM))
+                        .child(caption(
+                            format!("Saved to {}", path.display()),
+                            cx,
+                        ))
+                        .child(
+                            control("reveal-gen-saved", "Show in Folder", false, cx).on_click(
+                                cx.listener(move |_, _, _, cx| cx.reveal_path(&path)),
+                            ),
+                        ),
+                )
+            });
+        card
+    }
+
+    fn save_generation(
+        &mut self,
+        item: &Value,
+        choose: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let blob = save_blob(item);
+        let filename = draft::output_filename(&blob);
+        if choose {
+            let home = std::env::home_dir()
+                .unwrap_or_else(brazier_protocol::desktop::default_data_dir);
+            let downloads = home.join("Downloads");
+            let dir = if downloads.is_dir() { downloads } else { home };
+            let picker = cx.prompt_for_new_path(&dir, Some(&filename));
+            let item = item.clone();
+            let blob = blob.clone();
+            let host = self.host.clone();
+            let connection = self.connection_generation;
+            cx.spawn(async move |view, cx| {
+                let selected = picker.await;
+                let _ = view.update(cx, |v, cx| {
+                    if v.host != host || v.connection_generation != connection {
+                        return;
+                    }
+                    match selected {
+                        Ok(Ok(Some(path))) => {
+                            let mime = blob["mime_type"].as_str().unwrap_or_default();
+                            let path = draft::with_extension(path, mime);
+                            v.begin_save(&item, blob, Some(path), cx);
+                        }
+                        Ok(Ok(None)) => {}
+                        _ => {
+                            v.status =
+                                "Could not open the save dialog. Use Save to Downloads instead."
+                                    .into();
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            self.begin_save(item, blob, None, cx);
+        }
+    }
+
+    fn begin_save(
+        &mut self,
+        item: &Value,
+        blob: Value,
+        destination: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let hash = blob["sha256"].as_str().unwrap_or_default().to_owned();
+        if hash.is_empty() || self.busy || self.generation.pending_save.is_some() {
+            return;
+        }
+        let _ = item;
+        self.generation.saving.insert(hash.clone());
+        self.generation.pending_save = Some(hash);
+        self.generation.error = None;
+        self.status.clear();
+        self.start(Job::Work(A::Save(blob, destination)));
+        cx.notify();
+    }
+
+    fn request_delete_generation(
+        &mut self,
+        item: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.generation.delete_target = Some(item.clone());
+        self.generation
+            .confirm_focus
+            .open(true, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_delete_generation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.generation.delete_target = None;
+        self.generation.confirm_focus.close(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_delete_generation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.generation.delete_target.take();
+        self.generation.confirm_focus.close(window, cx);
+        if let Some(id) = target
+            .as_ref()
+            .and_then(|item| item["id"].as_str())
+            .map(str::to_owned)
+            && !self.busy
+        {
+            self.start(Job::Work(A::DeleteGeneration(id)));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn generation_delete_modal(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let item = self.generation.delete_target.as_ref()?;
+        let prompt = history_text(item, "prompt");
+        let label = if prompt.trim().is_empty() {
+            "Untitled generation".to_owned()
+        } else {
+            format!("“{}”", truncate_prompt(&prompt, 80))
+        };
+        let message = format!(
+            "Remove {label} from generation history? The original media stays available to conversations that reference it."
+        );
+        let cancel = cx.weak_entity();
+        let confirm = cx.weak_entity();
+        let on_cancel = move |window: &mut Window, cx: &mut App| {
+            let _ = cancel.update(cx, |v, cx| v.cancel_delete_generation(window, cx));
+        };
+        let on_confirm = move |window: &mut Window, cx: &mut App| {
+            let _ = confirm.update(cx, |v, cx| v.confirm_delete_generation(window, cx));
+        };
+        Some(crate::ember::confirm_dialog(
+            "delete-generation",
+            "Delete generation from history?",
+            message,
+            "Delete",
+            true,
+            false,
+            &self.generation.confirm_focus,
+            on_cancel,
+            on_confirm,
+            cx,
+        ))
     }
 
     fn select_generation(&mut self, item: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        if self.video_player.as_ref().is_some_and(|(hash, _)| item["blob"]["sha256"] != hash.as_str()) {
+        if self.video_player.as_ref().is_some_and(|(hash, _)| {
+            item["blob"]["sha256"] != hash.as_str()
+                && item["media_id"].as_str() != Some(hash.as_str())
+        }) {
             self.video_player = None;
         }
-        // Reflect the selected item's modality and parameters without replacing
-        // an in-progress prompt draft.
-        let metadata = &item["metadata"];
-        let video = is_video(item);
-        self.generation.video = video;
-        if let Some(model) = metadata["model_id"].as_str().filter(|m| !m.is_empty()) {
-            self.generation.model = model.to_owned();
-        }
-        self.generation.locked_seed = history_seed(item);
-        for (name, input) in &self.generation.params {
-            let value = metadata[*name]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| metadata[*name].as_number().map(ToString::to_string))
-                .unwrap_or_default();
-            input.update(cx, |s, cx| s.set_value(value, window, cx));
-        }
+        // Selecting history previews the result and fills prompt/negative only.
+        // Numeric parameters, model, modality and seed lock stay untouched.
+        let prompt = history_text(item, "prompt");
+        let negative = history_text(item, "negative_prompt");
+        self.fields.generate.update(cx, |field, cx| {
+            field.set_value(prompt, window, cx);
+        });
+        self.generation.field("negative_prompt").update(cx, |field, cx| {
+            field.set_value(negative, window, cx);
+        });
         self.generation.history_id = item["id"].as_str().map(str::to_owned);
         self.generation.show_output = true;
         self.generation.fullscreen_image = false;
+        self.generation.reset_inspector();
+        if let Some(hash) = item["blob"]["sha256"]
+            .as_str()
+            .or_else(|| item["media_id"].as_str())
+        {
+            let mime = item["blob"]["mime_type"]
+                .as_str()
+                .or_else(|| item["mime_type"].as_str())
+                .or_else(|| item["media_type"].as_str());
+            if !is_video(item) {
+                self.ensure_generation_thumbnail(hash, mime, cx);
+            }
+        }
     }
 
     fn reuse_generation(&mut self, item: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_generation(item, window, cx);
-        let metadata = &item["metadata"];
-        let state = &mut self.generation;
         let video = is_video(item);
-        let changed_modality = state.video != video;
+        let removed = self.generation.references.clear();
+        self.release_attachments(removed);
+        self.video_player = None;
+        let preferred = history_text(item, "model_id");
+        let preferred = if preferred.is_empty() {
+            history_text(item, "model")
+        } else {
+            preferred
+        };
+        let model = super::state::State::resolve_model(
+            video,
+            &preferred,
+            &self.panel,
+            &self.models,
+        );
+        let state = &mut self.generation;
         state.video = video;
-        if let Some(model) = metadata["model_id"].as_str().filter(|model| !model.is_empty()) {
-            state.model = model.to_owned();
-        } else if changed_modality {
-            state.model.clear();
-        }
+        state.model = model;
         state.references = Default::default();
         state.revision += 1;
-        state.locked_seed = history_seed(item);
+        state.error = None;
+        state.field_errors.clear();
+        state.fullscreen_image = false;
+        state.reset_inspector();
+        state.history_id = item["id"].as_str().map(str::to_owned);
+        state.show_output = true;
+        let seed = history_seed(item);
+        state.locked_seed = seed;
         self.fields.generate.update(cx, |s, cx| {
-            s.set_value(text(&metadata["prompt"]), window, cx)
+            s.set_value(history_text(item, "prompt"), window, cx)
         });
-        for (name, input) in &state.params {
-            let value = metadata[*name]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| metadata[*name].as_number().map(ToString::to_string))
-                .unwrap_or_default();
-            input.update(cx, |s, cx| s.set_value(value, window, cx));
+        state.field("negative_prompt").update(cx, |s, cx| {
+            s.set_value(history_text(item, "negative_prompt"), window, cx)
+        });
+        for index in 0..state.params.len() {
+            let (name, input) = &state.params[index];
+            let name = *name;
+            if name == "negative_prompt" {
+                continue;
+            }
+            let value = if name == "seed" {
+                seed.map(|seed| seed.to_string()).unwrap_or_default()
+            } else {
+                history_param(item, name)
+                    .map(|value| match value {
+                        Value::String(text) => text.clone(),
+                        Value::Number(number) => number.to_string(),
+                        _ => String::new(),
+                    })
+                    .unwrap_or_default()
+            };
+            input.update(cx, |s, cx| s.set_value(value.clone(), window, cx));
+            state.validate_field(name, &value);
         }
     }
 
     fn generation_preview(&self, item: &Value) -> Option<std::sync::Arc<Image>> {
-        let hash = item["blob"]["sha256"].as_str()?;
-        self.preview
-            .as_ref()
-            .filter(|(key, _)| key == hash)
-            .map(|(_, image)| image.clone())
-            .or_else(|| self.image_cache.get(hash).cloned())
+        let hash = item["blob"]["sha256"]
+            .as_str()
+            .or_else(|| item["media_id"].as_str())?;
+        self.generation_preview_by_hash(hash)
+    }
+
+    fn generation_preview_by_hash(&self, hash: &str) -> Option<std::sync::Arc<Image>> {
+        self.image_cache.get(hash).cloned().or_else(|| {
+            self.preview
+                .as_ref()
+                .filter(|(key, _)| key == hash)
+                .map(|(_, image)| image.clone())
+        })
+    }
+
+    pub(crate) fn ensure_generation_thumbnail(
+        &mut self,
+        hash: &str,
+        mime: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if hash.len() != 64
+            || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || self.image_cache.contains_key(hash)
+            || self.image_loading.contains(hash)
+        {
+            return;
+        }
+        let Some(api) = self.queue_client.as_ref().map(|q| q.api()) else {
+            return;
+        };
+        self.image_loading.insert(hash.to_owned());
+        let hash_owned = hash.to_owned();
+        let loading_hash = hash.to_owned();
+        let requested_mime = mime.map(str::to_owned);
+        let task = self.runtime.spawn(async move {
+            let response = checked(
+                api.request(Method::GET, &format!("/api/v1/blobs/{hash_owned}")),
+            )
+            .await?;
+            let header_mime = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let bytes = response.bytes().await?;
+            anyhow::ensure!(!bytes.is_empty() && bytes.len() <= 32 * 1024 * 1024, "Image too large");
+            let mime = requested_mime
+                .or(header_mime)
+                .unwrap_or_default()
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let format = match mime.as_str() {
+                "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+                "image/webp" => ImageFormat::Webp,
+                "image/gif" => ImageFormat::Gif,
+                "image/png" => ImageFormat::Png,
+                _ if bytes.starts_with(b"\x89PNG") => ImageFormat::Png,
+                _ if bytes.starts_with(b"\xff\xd8") => ImageFormat::Jpeg,
+                _ if bytes.starts_with(b"GIF8") => ImageFormat::Gif,
+                _ => ImageFormat::Webp,
+            };
+            anyhow::Ok((
+                hash_owned,
+                std::sync::Arc::new(Image::from_bytes(format, bytes.to_vec())),
+            ))
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = view.update(cx, |v, cx| {
+                match result {
+                    Ok((hash, image)) => {
+                        v.image_loading.remove(&hash);
+                        v.image_cache.insert(hash, image);
+                    }
+                    Err(_) => {
+                        v.image_loading.remove(&loading_hash);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn load_generation_thumbnails(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Generate {
+            return;
+        }
+        let rows: Vec<Value> = entries(&self.panel["data"]).to_vec();
+        for item in &rows {
+            let Some(hash) = item["blob"]["sha256"]
+                .as_str()
+                .or_else(|| item["media_id"].as_str())
+            else {
+                continue;
+            };
+            let mime = item["blob"]["mime_type"]
+                .as_str()
+                .or_else(|| item["mime_type"].as_str())
+                .or_else(|| item["media_type"].as_str());
+            if is_video(item) {
+                if self.generation.tools.preview_ready()
+                    && !self.image_cache.contains_key(hash)
+                    && !self.image_loading.contains(hash)
+                    && !self.generation.preview_requested.contains(hash)
+                    && !self.busy
+                {
+                    self.generation.preview_requested.insert(hash.to_owned());
+                    let blob = save_blob(item);
+                    let _ = self.jobs.send(Job::Work(A::Preview(blob)));
+                }
+            } else if mime.is_some_and(|mime| mime.starts_with("image/")) {
+                let blob = save_blob(item);
+                self.ensure_inline_image(&blob, cx);
+            }
+        }
+        if let Some(active) = self.generation.active.as_object() {
+            let mut hashes: Vec<String> = Vec::new();
+            for key in ["init_image_blob", "end_image_blob"] {
+                if let Some(hash) = active[key].as_str() {
+                    hashes.push(hash.to_owned());
+                }
+            }
+            if let Some(list) = active["conditioning_blobs"].as_array() {
+                for hash in list.iter().filter_map(Value::as_str) {
+                    hashes.push(hash.to_owned());
+                }
+            }
+            for hash in hashes {
+                self.ensure_generation_thumbnail(&hash, None, cx);
+            }
+        }
+    }
+
+    pub(crate) fn generation_panel_synced(
+        &mut self,
+        previous_ids: Option<Vec<String>>,
+        notice: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.generation.refresh_video_tools();
+        if let Some(hash) = self.generation.pending_save.clone()
+            && let Some(path) = notice.strip_prefix("Saved ")
+        {
+            self.generation
+                .saved
+                .insert(hash.clone(), PathBuf::from(path));
+            self.generation.saving.remove(&hash);
+            self.generation.pending_save = None;
+        }
+        let rows = entries(&self.panel["data"]);
+        let current_ids: Vec<String> = rows
+            .iter()
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .collect();
+        if let Some(previous) = previous_ids {
+            let new_ids: Vec<String> = current_ids
+                .iter()
+                .filter(|id| !previous.contains(id))
+                .cloned()
+                .collect();
+            if !new_ids.is_empty() {
+                if let Some(first) = new_ids.first() {
+                    self.generation.history_id = Some(first.clone());
+                    self.generation.show_output = true;
+                }
+                for id in new_ids {
+                    self.generation.session_results.retain(|other| other != &id);
+                    self.generation.session_results.insert(0, id);
+                }
+                self.generation.session_results.truncate(12);
+                self.generation.error = None;
+            }
+        }
+        if let Some(id) = self.generation.history_id.clone()
+            && !current_ids.iter().any(|current| current == &id)
+        {
+            self.generation.history_id = None;
+            self.generation.show_output = false;
+            self.generation.fullscreen_image = false;
+            self.generation.reset_inspector();
+            self.video_player = None;
+        }
+        if self.generation.fullscreen_image
+            && let Some(id) = self.generation.history_id.as_deref()
+            && !current_ids.iter().any(|current| current == id)
+        {
+            self.generation.fullscreen_image = false;
+            self.generation.reset_inspector();
+        }
+        self.load_generation_thumbnails(cx);
     }
 
     pub(crate) fn generation_activity_banner(&self, cx: &Context<Self>) -> Option<Div> {
@@ -777,6 +1909,16 @@ impl Desktop {
             let prompt = text(&active["prompt"]);
             let negative = text(&active["negative_prompt"]);
             let model_id = text(&active["model_id"]);
+            let thumbnail_hash = active["init_image_blob"]
+                .as_str()
+                .or_else(|| active["end_image_blob"].as_str())
+                .or_else(|| {
+                    active["conditioning_blobs"]
+                        .as_array()
+                        .and_then(|items| items.first())
+                        .and_then(Value::as_str)
+                });
+            let timing = activity_timing(elapsed, timeout);
             return Some(
                 card(cx, radius::CARD)
                     .w_full()
@@ -788,6 +1930,30 @@ impl Desktop {
                         row()
                             .gap_2()
                             .flex_wrap()
+                            .items_start()
+                            .when_some(thumbnail_hash, |bar, hash| {
+                                bar.child(
+                                    self.generation_preview_by_hash(hash).map_or_else(
+                                        || {
+                                            row()
+                                                .size(px(64.))
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(ember::radius::CONTROL))
+                                                .bg(cx.theme().muted)
+                                                .child(crate::ember::spinner(cx))
+                                                .into_any_element()
+                                        },
+                                        |image| {
+                                            img(image)
+                                                .size(px(64.))
+                                                .rounded(px(ember::radius::CONTROL))
+                                                .object_fit(ObjectFit::Cover)
+                                                .into_any_element()
+                                        },
+                                    ),
+                                )
+                            })
                             .child(crate::ember::spinner(cx))
                             .child(
                                 Icon::new(if modality == "video" {
@@ -813,14 +1979,12 @@ impl Desktop {
                             )
                             .child(caption(
                                 format!(
-                                    "{} · {}s elapsed · gives up after {}s",
+                                    "{} · {timing}",
                                     if current > 0 && total > 0 {
                                         format!("Step {current} of {total}")
                                     } else {
                                         format!("Preparing · {total} steps")
                                     },
-                                    elapsed,
-                                    timeout
                                 ),
                                 cx,
                             ))
@@ -833,12 +1997,8 @@ impl Desktop {
                                     cx,
                                 )
                                 .danger()
-                                .disabled(state.stopping || self.busy)
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.generation.stopping = true;
-                                    v.start(Job::Work(A::CancelGenerate));
-                                    cx.notify();
-                                })),
+                                .disabled(state.stopping)
+                                .on_click(cx.listener(|v, _, _, cx| v.stop_generation(cx))),
                             ),
                     )
                     .child(
@@ -866,20 +2026,139 @@ impl Desktop {
                     }),
             );
         }
+        if state.running {
+            return Some(
+                card(cx, radius::CARD)
+                    .w_full()
+                    .p(px(space::MD))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .items_center()
+                            .child(crate::ember::spinner(cx))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Generating…"),
+                            )
+                            .child(caption("Waiting for the host to start your generation.", cx))
+                            .child(div().flex_1())
+                            .child(
+                                control(
+                                    "stop-generation-activity",
+                                    if state.stopping { "Stopping…" } else { "Stop" },
+                                    false,
+                                    cx,
+                                )
+                                .danger()
+                                .disabled(state.stopping)
+                                .on_click(cx.listener(|v, _, _, cx| v.stop_generation(cx))),
+                            ),
+                    ),
+            );
+        }
         if state.waiting_for_other_user {
+            return Some(
+                card(cx, radius::CARD)
+                    .w_full()
+                    .p(px(space::MD))
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        crate::ember::notice_kind(
+                            format!(
+                                "Waiting for another user’s job on {}. Yours starts as soon as it finishes.",
+                                self.host_name()
+                            ),
+                            crate::ember::NoticeKind::Info,
+                            cx,
+                        )
+                        .flex_1(),
+                    )
+                    .when(state.running || state.stopping, |row| {
+                        row.child(
+                            control(
+                                "stop-generation-activity",
+                                if state.stopping { "Stopping…" } else { "Stop" },
+                                false,
+                                cx,
+                            )
+                            .danger()
+                            .disabled(state.stopping)
+                            .on_click(cx.listener(|v, _, _, cx| v.stop_generation(cx))),
+                        )
+                    }),
+            );
+        }
+        if let Some(error) = &state.error {
+            return Some(
+                card(cx, radius::CARD)
+                    .w_full()
+                    .p(px(space::MD))
+                    .gap_2()
+                    .child(crate::ember::notice_kind(
+                        error.clone(),
+                        crate::ember::NoticeKind::Error,
+                        cx,
+                    ))
+                    .child(
+                        row()
+                            .gap_2()
+                            .flex_wrap()
+                            .when(state.last_request.is_some(), |row| {
+                                row.child(
+                                    control("retry-generation", "Retry", false, cx)
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(|v, _, window, cx| {
+                                            v.retry_generation(false, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    control(
+                                        "retry-generation-seed",
+                                        "Retry with same seed",
+                                        false,
+                                        cx,
+                                    )
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.retry_generation(true, window, cx)
+                                    })),
+                                )
+                            })
+                            .child(control("dismiss-generation-error", "Dismiss", false, cx).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.generation.error = None;
+                                    v.generation.preview_error = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .when_some(state.preview_error.as_ref(), |card, error| {
+                        card.child(caption(error.clone(), cx))
+                    }),
+            );
+        }
+        if let Some(error) = &state.preview_error {
             return Some(crate::ember::notice_kind(
-                format!(
-                    "Waiting for another user’s job on {}. Yours starts as soon as it finishes.",
-                    self.host_name()
-                ),
-                crate::ember::NoticeKind::Info,
+                format!("Preview failed: {error}"),
+                crate::ember::NoticeKind::Warning,
                 cx,
             ));
         }
         None
     }
 
-    pub(super) fn fullscreen_generation(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn fullscreen_generation(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         if !self.generation.fullscreen_image {
             return None;
         }
@@ -888,44 +2167,308 @@ impl Desktop {
             .iter()
             .find(|item| item["id"].as_str() == self.generation.history_id.as_deref())
             .or_else(|| rows.first())?;
-        let image = self.generation_preview(item)?;
-        Some(
-            column()
-                .size_full()
-                .min_h_0()
-                .p(px(ember::space::LG))
-                .gap(px(ember::space::MD))
+        let state = &self.generation;
+        let blob = &item["blob"];
+        let hash = blob["sha256"]
+            .as_str()
+            .or_else(|| item["media_id"].as_str())?;
+        let preview = self.generation_preview(item);
+        let player = self
+            .video_player
+            .as_ref()
+            .filter(|(key, _)| key == hash || blob["sha256"].as_str() == Some(key.as_str()))
+            .map(|(_, player)| player.clone());
+        let is_video_item = is_video(item);
+        let tools = state.tools;
+        let viewport = window.viewport_size();
+        let available_w = (viewport.width.as_f32() - 48.).max(240.);
+        let available_h = (viewport.height.as_f32() - 170.).max(200.);
+        let (image_w, image_h) = history_dimensions(item);
+        let (fit_w, fit_h) = fit_dimensions(available_w, available_h, image_w, image_h);
+        let zoom = state.inspector_zoom;
+        let (pan_x, pan_y) = state.inspector_pan;
+        let prompt = history_text(item, "prompt");
+
+        let mut header = row()
+            .gap(px(ember::space::SM))
+            .flex_wrap()
+            .items_center()
+            .child(
+                control("close-expanded-image", "Back", false, cx).on_click(cx.listener(
+                    |v, _, window, cx| {
+                        v.close_generation_inspector(window, cx);
+                    },
+                )),
+            )
+            .child(Icon::new(media_icon(item)).small().text_color(cx.theme().primary))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(if prompt.trim().is_empty() {
+                        "Generation preview".into()
+                    } else {
+                        prompt.clone()
+                    }),
+            );
+        if is_video_item && player.is_none() {
+            header = header.child(
+                task("play-gen-inspector", "Play video", A::PlayVideo(save_blob(item)), cx)
+                    .disabled(self.busy),
+            );
+        }
+        if player.is_none() {
+            header = header
                 .child(
-                    control("close-expanded-image", "Back to Generate", false, cx).on_click(
-                        cx.listener(|v, _, _, cx| {
-                            v.generation.fullscreen_image = false;
+                    control("inspector-zoom-out", "−", false, cx)
+                        .tooltip("Zoom out (−)")
+                        .disabled(zoom <= 0.26)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.generation.zoom_by(1. / 1.25);
                             cx.notify();
-                        }),
-                    ),
+                        })),
+                )
+                .child(caption(format!("{:.0}%", zoom * 100.), cx))
+                .child(
+                    control("inspector-zoom-in", "+", false, cx)
+                        .tooltip("Zoom in (+)")
+                        .disabled(zoom >= 7.9)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.generation.zoom_by(1.25);
+                            cx.notify();
+                        })),
                 )
                 .child(
-                    img(image)
-                        .id("expanded-generation")
-                        .w_full()
-                        .flex_1()
-                        .min_h_0()
-                        .object_fit(ObjectFit::Contain),
-                ),
+                    control("inspector-zoom-reset", "Fit", false, cx)
+                        .tooltip("Reset zoom and pan (0)")
+                        .disabled((zoom - 1.).abs() < 0.001 && pan_x.abs() < 0.5 && pan_y.abs() < 0.5)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.generation.reset_inspector();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    control("inspector-close", "Close", false, cx).on_click(cx.listener(
+                        |v, _, window, cx| {
+                            v.close_generation_inspector(window, cx);
+                        },
+                    )),
+                );
+        }
+        let mut viewport_element = div()
+            .id("generation-inspector-viewport")
+            .role(Role::Group)
+            .aria_label("Generation inspector viewport")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .rounded(px(ember::radius::GROUP))
+            .bg(cx.theme().group_box)
+            .on_scroll(cx.listener(|v, event: &ScrollEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(40.)).y.as_f32();
+                if delta != 0. {
+                    v.generation.zoom_by((-delta * 0.0025).exp());
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .on_pinch(cx.listener(|v, event: &PinchEvent, _, cx| {
+                v.generation
+                    .zoom_by((1. + event.delta).clamp(0.5, 2.));
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, event: &MouseDownEvent, _, cx| {
+                    v.generation.inspector_dragging = true;
+                    v.generation.inspector_drag = Some((
+                        (event.position.x.as_f32(), event.position.y.as_f32()),
+                        v.generation.inspector_pan,
+                    ));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|v, event: &MouseMoveEvent, _, cx| {
+                if let Some(((start_x, start_y), start_pan)) = v.generation.inspector_drag
+                    && event.pressed_button == Some(MouseButton::Left)
+                {
+                    let dx = event.position.x.as_f32() - start_x;
+                    let dy = event.position.y.as_f32() - start_y;
+                    v.generation.inspector_pan = (start_pan.0 + dx, start_pan.1 + dy);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| {
+                    v.generation.inspector_dragging = false;
+                    v.generation.inspector_drag = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| {
+                    v.generation.inspector_dragging = false;
+                    v.generation.inspector_drag = None;
+                    cx.notify();
+                }),
+            );
+        if let Some(player) = player {
+            viewport_element = viewport_element.child(
+                div()
+                    .size_full()
+                    .id("generation-inspector-scroll")
+                    .overflow_y_scroll()
+                    .child(player),
+            );
+        } else if let Some(image) = preview {
+            viewport_element = viewport_element.child(
+                div()
+                    .relative()
+                    .left(px(pan_x))
+                    .top(px(pan_y))
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_grab()
+                    .child(
+                        div()
+                            .id("expanded-generation")
+                            .role(Role::Image)
+                            .aria_label("Expanded generation")
+                            .w(px((fit_w * zoom).max(32.)))
+                            .h(px((fit_h * zoom).max(32.)))
+                            .flex_shrink_0()
+                            .child(img(image).size_full().object_fit(ObjectFit::Contain)),
+                    ),
+            );
+        } else if is_video_item {
+            let help = tools.missing_message().or_else(|| {
+                tools.preview_hint()
+            }).unwrap_or_else(|| "Preparing video preview…".into());
+            viewport_element = viewport_element.child(
+                column()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(Icon::new(Glyph::Video).text_color(cx.theme().primary))
+                    .child(caption(help, cx)),
+            );
+        } else {
+            viewport_element = viewport_element.child(
+                column()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .child(crate::ember::loading("Loading preview…", cx)),
+            );
+        }
+        Some(
+            column()
+                .id("generation-inspector")
+                .size_full()
+                .min_h_0()
+                .track_focus(&state.inspector_focus)
+                .role(Role::Group)
+                .aria_label("Generation inspector")
+                .p(px(ember::space::LG))
+                .gap(px(ember::space::MD))
+                .child(header)
+                .child(viewport_element)
+                .child(caption(
+                    format!(
+                        "{} · Scroll or pinch to zoom · Drag to pan · +/−/0 keyboard shortcuts · Escape closes",
+                        history_detail(item)
+                    ),
+                    cx,
+                ))
+                .into_any_element(),
         )
     }
 }
 
-fn generation_field(label: &str, input: &Entity<InputState>, cx: &App) -> Div {
+async fn upload_reference(
+    api: std::sync::Arc<crate::daemon::Daemon>,
+    attachment: Attachment,
+) -> anyhow::Result<(u64, String)> {
+    let bytes = tokio::fs::read(&attachment.path)
+        .await
+        .with_context(|| format!("Could not read {}", attachment.filename))?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= 50 * 1024 * 1024,
+        "{} exceeds the 50 MB upload limit",
+        attachment.filename
+    );
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let blob: Value = checked(
+        api.request(Method::POST, "/api/v1/blobs").json(&json!({
+            "filename": attachment.filename,
+            "mime_type": attachment.mime,
+            "draft_id": attachment.lease,
+            "data_base64": encoded,
+        })),
+    )
+    .await?
+    .json()
+    .await?;
+    let hash = blob["sha256"]
+        .as_str()
+        .context("Host returned an invalid reference blob")?
+        .to_owned();
+    Ok((attachment.id, hash))
+}
+
+fn generation_field(
+    name: &'static str,
+    label: &str,
+    input: &Entity<InputState>,
+    error: Option<&str>,
+    help: &str,
+    disabled: bool,
+    cx: &App,
+) -> Div {
+    let label_row = row()
+        .gap(px(ember::space::XS))
+        .items_center()
+        .child(crate::ember::field_label(label.to_owned(), cx))
+        .when(!help.is_empty(), |row| {
+            row.child(
+                crate::ember::icon_button(format!("param-help-{name}"), Glyph::Info, "Field help")
+                    .ghost()
+                    .size(px(16.))
+                    .tooltip(help.to_owned()),
+            )
+        });
     column()
         .min_w_0()
         .flex_1()
         .gap(px(ember::space::XS))
-        .child(crate::ember::field_label(label.to_owned(), cx))
-        .child(crate::ember::field(input, cx).small().aria_label(label.to_owned()))
-}
-
-fn resolution_matches((width, height): (&str, &str), (w, h): (u32, u32)) -> bool {
-    width.trim().parse().ok() == Some(w) && height.trim().parse().ok() == Some(h)
+        .child(label_row)
+        .child(
+            crate::ember::field(input, cx)
+                .small()
+                .aria_label(label.to_owned())
+                .disabled(disabled),
+        )
+        .when_some(error, |field, error| {
+            field.child(
+                div()
+                    .id(format!("param-error-{name}"))
+                    .role(Role::Alert)
+                    .aria_label(error.to_owned())
+                    .text_size(px(11.))
+                    .text_color(cx.theme().danger)
+                    .child(error.to_owned()),
+            )
+        })
 }
 
 fn generation_models<'a>(panel: &'a Value, library: &'a [Value]) -> &'a [Value] {
@@ -943,6 +2486,10 @@ pub(super) fn generation_models_public<'a>(
     generation_models(panel, library)
 }
 
+fn resolution_matches((width, height): (&str, &str), (w, h): (u32, u32)) -> bool {
+    width.trim().parse().ok() == Some(w) && height.trim().parse().ok() == Some(h)
+}
+
 fn resolution_label(w: u32, h: u32) -> String {
     let ratio = match (w, h) {
         (1280, 720) => Some("720p"),
@@ -958,24 +2505,63 @@ fn resolution_label(w: u32, h: u32) -> String {
         .unwrap_or_else(|| format!("{w}×{h}"))
 }
 
+fn history_value<'a>(item: &'a Value, key: &str) -> Option<&'a Value> {
+    if let Some(value) = item.get(key).filter(|value| !value.is_null()) {
+        return Some(value);
+    }
+    if let Some(value) = item["metadata"].get(key).filter(|value| !value.is_null()) {
+        return Some(value);
+    }
+    item["params"].get(key).filter(|value| !value.is_null()).or_else(|| {
+        (key == "size_bytes")
+            .then(|| item["blob"].get(key))
+            .flatten()
+            .filter(|value| !value.is_null())
+    })
+}
+
+fn history_param<'a>(item: &'a Value, key: &str) -> Option<&'a Value> {
+    item["metadata"]
+        .get(key)
+        .filter(|value| !value.is_null())
+        .or_else(|| item["params"].get(key).filter(|value| !value.is_null()))
+        .or_else(|| item.get(key).filter(|value| !value.is_null()))
+}
+
+fn history_text(item: &Value, key: &str) -> String {
+    history_value(item, key)
+        .map(|value| match value {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            Value::Bool(value) => value.to_string(),
+            _ => String::new(),
+        })
+        .unwrap_or_default()
+}
+
 fn history_date(item: &Value) -> String {
     let raw = item["created_at"]
         .as_str()
         .or_else(|| item["metadata"]["created_at"].as_str());
-    let Some(raw) = raw else {
-        return String::new();
-    };
-    if let Ok(date) = chrono::DateTime::parse_from_rfc3339(raw) {
-        date.with_timezone(&chrono::Local)
-            .format("%b %-d, %H:%M")
-            .to_string()
-    } else {
-        raw.chars().take(16).collect()
+    if let Some(raw) = raw {
+        return ember::humanize_timestamp(raw);
     }
+    if let Some(millis) = item["created_at_ms"].as_i64() {
+        return ember::format_datetime_millis(millis);
+    }
+    let secs = item["created_at"]
+        .as_i64()
+        .or_else(|| item["metadata"]["created_at"].as_i64());
+    secs.map(ember::format_datetime_secs).unwrap_or_default()
 }
 
 fn is_video(item: &Value) -> bool {
     item["modality"] == "video"
+        || item["blob"]["mime_type"]
+            .as_str()
+            .or_else(|| item["mime_type"].as_str())
+            .or_else(|| item["media_type"].as_str())
+            .is_some_and(|mime| mime.starts_with("video/"))
 }
 
 fn media_icon(item: &Value) -> Glyph {
@@ -991,35 +2577,258 @@ fn history_kind(item: &Value) -> &'static str {
 }
 
 pub(super) fn history_seed(item: &Value) -> Option<i64> {
-    item["metadata"]["seed"].as_i64().filter(|seed| *seed >= 0)
+    history_value(item, "seed").and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+    })
+    .filter(|seed| *seed >= 0)
+}
+
+fn history_number(item: &Value, key: &str) -> Option<f64> {
+    history_value(item, key).and_then(|value| {
+        value
+            .as_f64()
+            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+    })
+}
+
+fn history_u64(item: &Value, key: &str) -> Option<u64> {
+    history_number(item, key)
+        .filter(|value| *value >= 0.)
+        .map(|value| value as u64)
+}
+
+fn activity_timing(elapsed: u64, timeout: u64) -> String {
+    if timeout > 0 {
+        format!(
+            "{} elapsed · gives up after {}",
+            ember::format_elapsed_secs(elapsed),
+            ember::format_elapsed_secs(timeout)
+        )
+    } else {
+        format!("{} elapsed", ember::format_elapsed_secs(elapsed))
+    }
+}
+
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let kb = bytes as f64 / 1024.;
+    if kb < 1024. {
+        return format!("{:.0} KB", kb.max(1.));
+    }
+    let mb = kb / 1024.;
+    format!("{mb:.1} MB")
+}
+
+fn format_seconds(seconds: f64) -> String {
+    if (seconds - seconds.round()).abs() < 0.05 {
+        format!("{}s", seconds.round() as u64)
+    } else {
+        format!("{seconds:.1}s")
+    }
+}
+
+fn history_stats(item: &Value) -> Vec<String> {
+    let mut stats = Vec::new();
+    if let (Some(w), Some(h)) = (history_u64(item, "width"), history_u64(item, "height")) {
+        stats.push(format!("{w}×{h}"));
+    }
+    let model = {
+        let id = history_text(item, "model_id");
+        if id.is_empty() {
+            history_text(item, "model")
+        } else {
+            id
+        }
+    };
+    if !model.is_empty() {
+        stats.push(model_name(&model));
+    }
+    if let Some(steps) = history_u64(item, "steps") {
+        stats.push(format!("{steps} steps"));
+    }
+    if let Some(seed) = history_seed(item) {
+        stats.push(format!("seed {seed}"));
+    }
+    if let Some(cfg) = history_number(item, "cfg_scale") {
+        stats.push(format!("CFG {cfg}"));
+    }
+    if let Some(guidance) = history_number(item, "guidance") {
+        stats.push(format!("guidance {guidance}"));
+    }
+    if let Some(frames) = history_u64(item, "video_frames") {
+        stats.push(format!("{frames} frames"));
+    }
+    if let Some(fps) = history_number(item, "fps") {
+        stats.push(format!("{fps} FPS"));
+    }
+    if let Some(duration) = history_number(item, "duration_seconds") {
+        stats.push(format_seconds(duration));
+    }
+    stats
 }
 
 fn history_detail(item: &Value) -> String {
-    let meta = &item["metadata"];
-    [
-        Some(history_kind(item).to_owned()),
-        meta["width"]
+    let mut parts = vec![history_kind(item).to_owned()];
+    parts.extend(history_stats(item));
+    if let Some(size) = history_u64(item, "size_bytes") {
+        parts.push(format_bytes(size));
+    }
+    if let Some(mime) = item["blob"]["mime_type"]
+        .as_str()
+        .or_else(|| item["mime_type"].as_str())
+        .or_else(|| item["media_type"].as_str())
+    {
+        parts.push(mime.to_owned());
+    }
+    parts.join(" · ")
+}
+
+fn history_card_summary(item: &Value) -> String {
+    let mut parts = Vec::new();
+    if let (Some(w), Some(h)) = (history_u64(item, "width"), history_u64(item, "height")) {
+        parts.push(format!("{w}×{h}"));
+    }
+    if let Some(size) = history_u64(item, "size_bytes") {
+        parts.push(format_bytes(size));
+    }
+    if let Some(cfg) = history_number(item, "cfg_scale") {
+        parts.push(format!("CFG {cfg}"));
+    }
+    if let Some(guidance) = history_number(item, "guidance") {
+        parts.push(format!("guidance {guidance}"));
+    }
+    if let Some(fps) = history_number(item, "fps") {
+        parts.push(format!("{fps} FPS"));
+    }
+    if let Some(duration) = history_number(item, "duration_seconds") {
+        parts.push(format_seconds(duration));
+    }
+    let model = history_text(item, "model_id");
+    let model = if model.is_empty() {
+        history_text(item, "model")
+    } else {
+        model
+    };
+    if !model.is_empty() {
+        parts.push(model_name(&model));
+    }
+    parts.join(" · ")
+}
+
+fn history_tooltip(item: &Value) -> String {
+    let prompt = history_text(item, "prompt");
+    let negative = history_text(item, "negative_prompt");
+    let mut lines = vec![prompt];
+    if !negative.trim().is_empty() {
+        lines.push(format!("Negative: {negative}"));
+    }
+    lines.push(history_detail(item));
+    let date = history_date(item);
+    if !date.is_empty() {
+        lines.push(date);
+    }
+    lines.join("\n")
+}
+
+fn truncate_prompt(prompt: &str, max_chars: usize) -> String {
+    if prompt.chars().count() <= max_chars {
+        return prompt.to_owned();
+    }
+    let mut result: String = prompt.chars().take(max_chars.saturating_sub(1)).collect();
+    result.push('…');
+    result
+}
+
+fn history_has_more(panel: &Value, rows: usize) -> bool {
+    panel["has_more"] == true
+        || panel["total"]
             .as_u64()
-            .zip(meta["height"].as_u64())
-            .map(|(w, h)| format!("{w}×{h}")),
-        meta["steps"].as_u64().map(|n| format!("{n} steps")),
-        history_seed(item).map(|n| format!("seed {n}")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ")
+            .is_some_and(|total| total as usize > rows)
+}
+
+fn history_total(panel: &Value) -> Option<usize> {
+    panel["total"].as_u64().map(|total| total as usize)
 }
 
 fn history_matches(item: &Value, query: &str) -> bool {
-    ["prompt", "negative_prompt"]
+    if query.is_empty() {
+        return true;
+    }
+    ["prompt", "negative_prompt"].into_iter().any(|key| {
+        history_text(item, key).to_lowercase().contains(query)
+    })
+}
+
+fn save_blob(item: &Value) -> Value {
+    let mut blob = if item["blob"].is_object() {
+        item["blob"].clone()
+    } else {
+        json!({})
+    };
+    if let Some(hash) = item["blob"]["sha256"]
+        .as_str()
+        .or_else(|| item["media_id"].as_str())
+        .or_else(|| item["sha256"].as_str())
+    {
+        blob["sha256"] = json!(hash);
+    }
+    if let Some(mime) = item["blob"]["mime_type"]
+        .as_str()
+        .or_else(|| item["mime_type"].as_str())
+        .or_else(|| item["media_type"].as_str())
+    {
+        blob["mime_type"] = json!(mime);
+    }
+    let filename = ["original_filename", "filename"]
         .into_iter()
-        .any(|key| text(&item["metadata"][key]).to_lowercase().contains(query))
+        .find_map(|key| history_field_text(item, key))
+        .or_else(|| {
+            ["original_name", "name"]
+                .into_iter()
+                .find_map(|key| item["blob"][key].as_str().map(str::to_owned))
+        });
+    if let Some(filename) = filename {
+        blob["original_filename"] = json!(filename);
+    }
+    blob
+}
+
+fn history_field_text(item: &Value, key: &str) -> Option<String> {
+    let value = history_value(item, key)?;
+    match value {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn history_dimensions(item: &Value) -> (f32, f32) {
+    let width = history_number(item, "width").unwrap_or(0.) as f32;
+    let height = history_number(item, "height").unwrap_or(0.) as f32;
+    if width > 0. && height > 0. {
+        (width, height)
+    } else if is_video(item) {
+        (16., 9.)
+    } else {
+        (4., 3.)
+    }
+}
+
+fn fit_dimensions(available_w: f32, available_h: f32, width: f32, height: f32) -> (f32, f32) {
+    let scale = (available_w / width).min(available_h / height);
+    (width * scale, height * scale)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{history_matches, history_seed, resolution_matches};
+    use super::{
+        activity_timing, format_bytes, history_card_summary, history_detail, history_matches,
+        history_seed, resolution_matches, save_blob,
+    };
+    use crate::domains::generate::draft::output_filename;
     use serde_json::json;
 
     #[test]
@@ -1036,5 +2845,45 @@ mod tests {
         assert!(history_matches(&item, "fog"));
         assert!(!history_matches(&item, "city"));
         assert_eq!(history_seed(&item), Some(9007199254740993));
+    }
+
+    #[test]
+    fn activity_timing_uses_humanized_elapsed_and_timeout() {
+        assert_eq!(
+            activity_timing(125, 600),
+            "2m 5s elapsed · gives up after 10m"
+        );
+        assert_eq!(activity_timing(45, 0), "45s elapsed");
+    }
+
+    #[test]
+    fn flattened_history_metadata_and_save_names_are_supported() {
+        let item = json!({
+            "modality": "video",
+            "blob": {"sha256": "a".repeat(64), "mime_type": "video/mp4", "original_name": "clip.mp4"},
+            "prompt": "Ocean waves",
+            "negative_prompt": "blur",
+            "model_id": "sdcpp-video:test",
+            "cfg_scale": 7,
+            "guidance": 2.5,
+            "fps": 24,
+            "duration_seconds": 4.5,
+            "size_bytes": 2048,
+            "original_filename": "ocean.mp4",
+            "metadata": {"prompt":"Ocean waves","negative_prompt":"blur","width":832,"height":480,"steps":20,"seed":42,"model_id":"sdcpp-video:test"}
+        });
+        assert!(history_matches(&item, "waves"));
+        assert!(history_matches(&item, "blur"));
+        let detail = history_detail(&item);
+        assert!(detail.contains("832×480"));
+        assert!(detail.contains("CFG 7"));
+        assert!(detail.contains("guidance 2.5"));
+        assert!(detail.contains("24 FPS"));
+        assert!(detail.contains("4.5s"));
+        assert!(detail.contains("2 KB"));
+        assert!(history_card_summary(&item).contains("test"));
+        assert_eq!(format_bytes(2048), "2 KB");
+        let blob = save_blob(&item);
+        assert_eq!(output_filename(&blob), "ocean.mp4");
     }
 }

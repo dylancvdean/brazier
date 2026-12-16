@@ -160,9 +160,11 @@ pub enum Action {
     CancelRun(String, String),
     Generate(String, String, Value, crate::domains::generate::References),
     CancelGenerate,
+    DeleteGeneration(String),
     PlayVideo(Value),
+    OpenExternalVideo(Value),
     Preview(Value),
-    Save(Value),
+    Save(Value, Option<std::path::PathBuf>),
     Download(String, String),
     Transfer(String, String),
     Runtime(String, bool),
@@ -230,13 +232,8 @@ pub(crate) async fn visit(api: &Daemon, page: &Page) -> Result<Value> {
     crate::domains::visit(api, page).await
 }
 
-pub(crate) fn save_file(name: &str, bytes: &[u8]) -> Result<std::path::PathBuf> {
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    let dir = std::env::home_dir()
-        .context("Missing home directory")?
-        .join("Downloads");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("Brazier-{}-{name}", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -244,13 +241,75 @@ pub(crate) fn save_file(name: &str, bytes: &[u8]) -> Result<std::path::PathBuf> 
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&path)?.write_all(bytes)?;
+    options.open(path)?.write_all(bytes)?;
+    Ok(())
+}
+
+pub(crate) fn save_file(name: &str, bytes: &[u8]) -> Result<std::path::PathBuf> {
+    let dir = std::env::home_dir()
+        .context("Missing home directory")?
+        .join("Downloads");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("Brazier-{}-{name}", uuid::Uuid::new_v4()));
+    write_new(&path, bytes)?;
     Ok(path)
 }
 
 pub(crate) fn save(name: &str, bytes: &[u8]) -> Result<String> {
     let path = save_file(name, bytes)?;
     Ok(format!("Saved {}", path.display()))
+}
+
+/// Write a user-chosen save destination, replacing the file if the native
+/// dialog confirmed overwriting it.
+pub(crate) fn save_to(path: &std::path::Path, bytes: &[u8]) -> Result<String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)?;
+    Ok(format!("Saved {}", path.display()))
+}
+
+/// Save to the user's Downloads folder with a readable original-style name.
+/// Suffix a numeric collision marker instead of an opaque UUID.
+pub(crate) fn save_download(name: &str, bytes: &[u8]) -> Result<String> {
+    let dir = std::env::home_dir()
+        .context("Missing home directory")?
+        .join("Downloads");
+    std::fs::create_dir_all(&dir)?;
+    let path = std::path::Path::new(name);
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("generated");
+    let extension = path.extension().and_then(|value| value.to_str());
+    for index in 0..10_000 {
+        let candidate_name = match (index, extension) {
+            (0, Some(ext)) => format!("{stem}.{ext}"),
+            (0, None) => stem.to_owned(),
+            (n, Some(ext)) => format!("{stem}-{n}.{ext}"),
+            (n, None) => format!("{stem}-{n}"),
+        };
+        let candidate = dir.join(candidate_name);
+        match write_new(&candidate, bytes) {
+            Ok(()) => return Ok(format!("Saved {}", candidate.display())),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    anyhow::bail!("Could not choose an unused filename in Downloads")
 }
 
 pub async fn execute(

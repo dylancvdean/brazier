@@ -3155,6 +3155,8 @@ impl Desktop {
                 self.media_cancel = Some("Cancel download");
                 "Preparing video playback…"
             }
+            Job::Work(Command::OpenExternalVideo(_)) => "Opening video externally…",
+            Job::Work(Command::CancelGenerate) => "Stopping generation…",
             Job::Work(Command::Preview(ref blob))
                 if matches!(blob["mime_type"].as_str(), Some("video/mp4" | "video/webm")) =>
             {
@@ -3170,6 +3172,7 @@ impl Desktop {
         .into();
         let kind = job.kind();
         let exclusive = job.is_exclusive();
+        let starts_generation = matches!(&job, Job::Work(Command::Generate(..)));
         let model_operation = match &job {
             Job::Work(Command::Load(id)) => Some(Command::Load(id.clone())),
             Job::Work(Command::Unload) => Some(Command::Unload),
@@ -3199,6 +3202,13 @@ impl Desktop {
         }
         if exclusive {
             self.busy = sent;
+        }
+        if starts_generation {
+            self.generation.running = sent;
+            self.generation.stopping = false;
+            if sent {
+                self.generation.error = None;
+            }
         }
         if !sent {
             self.controls.remove(&kind);
@@ -3406,7 +3416,23 @@ impl Desktop {
                 self.dictation_speaking = false;
                 self.dictation_at_limit = false;
             }
-            JobKind::Generate | JobKind::Media => self.media_cancel = None,
+            JobKind::Generate | JobKind::Media => {
+                self.media_cancel = None;
+                if kind == JobKind::Generate {
+                    self.generation.running = false;
+                    self.generation.stopping = false;
+                }
+                if kind == JobKind::Media && result.is_err() {
+                    if let Some(hash) = self.generation.pending_save.take() {
+                        self.generation.saving.remove(&hash);
+                    } else if matches!(key.as_str(), "preview" | "video") {
+                        self.generation.preview_error = result
+                            .as_ref()
+                            .err()
+                            .map(|error| format!("{error:#}"));
+                    }
+                }
+            }
             JobKind::Model => {
                 if let Some(Command::Load(id)) = self.model_operation.take()
                     && result.is_ok()
@@ -3448,6 +3474,19 @@ impl Desktop {
                 self.status.clear();
             } else if kind == JobKind::Dictate {
                 self.status = domains::voice::friendly_dictation_error(&error);
+            } else if kind == JobKind::Generate {
+                self.generation.running = false;
+                self.generation.stopping = false;
+                let lower = error.to_lowercase();
+                if lower.contains("cancel")
+                    || lower.contains("stopped by the user")
+                    || lower.contains("stopped by user")
+                {
+                    self.status.clear();
+                } else {
+                    self.generation.error = Some(error.clone());
+                    self.status = error;
+                }
             } else if kind == JobKind::Exclusive {
                 if self.picker == Some(Picker::Connections) {
                     self.connections.error = Some(error);
@@ -3469,6 +3508,8 @@ impl Desktop {
                     | "Generating media…"
                     | "Preparing video playback…"
                     | "Preparing video preview…"
+                    | "Opening video externally…"
+                    | "Stopping generation…"
                     | "Opening microphone…"
                     | "Starting voice…"
                     | "Starting safety indicator and Escape shortcut…"
@@ -3994,6 +4035,9 @@ impl Desktop {
                 if self.generation.active.is_null() {
                     self.generation.stopping = false;
                 }
+                if self.page == Page::Generate {
+                    self.load_generation_thumbnails(cx);
+                }
                 if was_active && self.generation.active.is_null() && self.page == Page::Generate {
                     self.generation.active = Value::Null;
                     if !self.busy {
@@ -4265,7 +4309,13 @@ impl Desktop {
                 }
                 self.apply_coordinator_effects(effects);
             }
-            Event::Preview(hash, image) => self.preview = Some((hash, image)),
+            Event::Preview(hash, image) => {
+                self.image_loading.remove(&hash);
+                self.generation.preview_requested.remove(&hash);
+                self.generation.preview_error = None;
+                self.image_cache.insert(hash.clone(), image.clone());
+                self.preview = Some((hash, image));
+            }
             Event::Video(hash, source) if self.page == Page::Generate => {
                 let player = cx.new(|cx| workspace::video::VideoPlayer::new(source, window, cx));
                 cx.subscribe(
@@ -4470,6 +4520,8 @@ impl Desktop {
                 self.inference = None;
                 self.build = configure::Build::new(window, cx);
                 self.fields = Fields::new(window, cx);
+                let removed_references = self.generation.references.clear();
+                self.release_attachments(removed_references);
                 self.generation = domains::generate::State::new(window, cx);
                 self.voice_model.clear();
                 self.voice_text.clear();
@@ -4774,6 +4826,19 @@ impl Desktop {
                         self.last_agent_session = None;
                     }
                 }
+                let previous_generation_ids = if page == Page::Generate
+                    && self.page == Page::Generate
+                    && self.panel["data"].is_array()
+                {
+                    Some(
+                        panels::entries(&self.panel["data"])
+                            .iter()
+                            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    None
+                };
                 self.loading_page = None;
                 let auto_select_zot =
                     if page == Page::Zots && data["settings"]["persistent_agent_enabled"] == true {
@@ -4907,6 +4972,10 @@ impl Desktop {
                     _ => {}
                 }
                 self.notice = notice;
+                if self.page == Page::Generate {
+                    let notice_text = self.notice.clone();
+                    self.generation_panel_synced(previous_generation_ids, &notice_text, cx);
+                }
                 if self.page == Page::Tools {
                     let known: std::collections::HashSet<String> =
                         panels::entries(&self.panel["data"])
@@ -4984,6 +5053,9 @@ impl Desktop {
                 let welcome_client = client.api();
                 self.session = client.session.clone();
                 self.queue_client = Some(client);
+                if self.page == Page::Generate {
+                    self.load_generation_thumbnails(cx);
+                }
                 if self.preference_scope != scope {
                     self.preference_scope = scope;
                     let prefs: Value = std::fs::File::open(self.preferences())

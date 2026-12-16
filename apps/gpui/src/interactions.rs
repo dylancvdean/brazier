@@ -961,8 +961,13 @@ async fn enter_queues_without_interrupting_an_active_agent(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-async fn generation_enter_submits_multiline_prompt(cx: &mut TestAppContext) {
-    let mut requests = in_workspace(cx, |view, _, w, cx| {
+async fn generation_ctrl_enter_submits_multiline_prompt(cx: &mut TestAppContext) {
+    let submit_key = if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    };
+    let mut requests = in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Generate;
             v.fields.generate.read(cx).focus_handle(cx).focus(w, cx);
@@ -971,35 +976,84 @@ async fn generation_enter_submits_multiline_prompt(cx: &mut TestAppContext) {
         w.input("forest", cx);
         w.press("shift-enter", cx);
         w.input("at dusk", cx);
+        // Plain Enter inserts a newline and does not submit.
         w.press("enter", cx);
+        assert!(requests.try_recv().is_err());
+        w.input("near the lake", cx);
+        w.press(submit_key, cx);
     })
     .await;
     assert!(
-        matches!(requests.try_recv(), Ok(Job::Controlled(Command::Generate(_,_,body,_), _)) if body["prompt"]=="forest\nat dusk")
+        matches!(requests.try_recv(), Ok(Job::Controlled(Command::Generate(_,_,body,_), _)) if body["prompt"]=="forest\nat dusk\nnear the lake")
     );
 }
 
 #[gpui_kit::test]
-async fn generation_history_only_replaces_the_draft_on_reuse(cx: &mut TestAppContext) {
+async fn generation_history_selection_previews_without_touching_parameters_then_reuse_copies_all(
+    cx: &mut TestAppContext,
+) {
     in_workspace(cx, |view, requests, w, cx| {
         view.update(cx, |v, cx| {
             v.page = Page::Generate;
-            v.panel = json!({"data": [{
-                "id": "older",
-                "modality": "video",
-                "blob": {"mime_type": "video/mp4"},
-                "metadata": {"prompt": "reused prompt", "fps": 24, "guidance": 2.5, "seed": 42}
-            }]});
+            v.panel = json!({
+                "models": [{"id":"sdcpp-video:test/model","operations":["video"]}],
+                "data": [{
+                    "id": "older",
+                    "modality": "video",
+                    "blob": {"sha256":"a".repeat(64),"mime_type": "video/mp4"},
+                    "metadata": {
+                        "prompt": "reused prompt",
+                        "negative_prompt": "fog",
+                        "model_id": "sdcpp-video:test/model",
+                        "fps": 24,
+                        "guidance": 2.5,
+                        "seed": 42
+                    }
+                }]
+            });
             v.fields.generate.update(cx, |field, cx| {
                 field.set_value("new draft", w, cx);
+            });
+            v.generation.field("negative_prompt").update(cx, |field, cx| {
+                field.set_value("keep negative", w, cx);
+            });
+            v.generation.field("steps").update(cx, |field, cx| {
+                field.set_value("33", w, cx);
+            });
+            v.generation.field("seed").update(cx, |field, cx| {
+                field.set_value("7", w, cx);
             });
             cx.notify();
         });
         w.click(("generation-history", 0usize), cx);
-        assert_eq!(view.read(cx).fields.generate.read(cx).value(), "new draft");
+        // Selecting history previews the result and fills prompts only.
+        assert_eq!(
+            view.read(cx).fields.generate.read(cx).value(),
+            "reused prompt"
+        );
+        assert_eq!(
+            view.read(cx).generation.field("negative_prompt").read(cx).value(),
+            "fog"
+        );
+        assert_eq!(
+            view.read(cx).generation.field("steps").read(cx).value(),
+            "33"
+        );
+        assert_eq!(view.read(cx).generation.field("seed").read(cx).value(), "7");
+        assert!(view.read(cx).generation.locked_seed_value().is_none());
+        assert!(!view.read(cx).generation.is_video_mode());
         assert!(requests.try_recv().is_err());
+        // Reuse settings copies parameters, model, seed and switches modality.
         w.click("reuse-gen", cx);
         assert_eq!(view.read(cx).fields.generate.read(cx).value(), "reused prompt");
+        assert_eq!(
+            view.read(cx).generation.field("negative_prompt").read(cx).value(),
+            "fog"
+        );
+        assert_eq!(view.read(cx).generation.field("seed").read(cx).value(), "42");
+        assert_eq!(view.read(cx).generation.locked_seed_value(), Some(42));
+        assert_eq!(view.read(cx).generation.model, "sdcpp-video:test/model");
+        assert!(view.read(cx).generation.is_video_mode());
         view.update(cx, |v, cx| v.submit_generation(cx));
         assert!(matches!(
             requests.try_recv(),
@@ -3134,6 +3188,65 @@ async fn welcome_background_step_has_independent_consent_toggles(cx: &mut TestAp
     .await;
 }
 
+const TINY_PNG: [u8; 68] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+    0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00,
+    0x00, 0xb5, 0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78,
+    0xda, 0x63, 0xfc, 0xff, 0x1f, 0x00, 0x03, 0x03, 0x02, 0x00, 0xef, 0x9a, 0xde, 0x2a,
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+#[gpui_kit::test]
+async fn generation_busy_blocks_edits_and_stop_clears_on_terminal_status(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"data":[{
+                "id":"keep",
+                "modality":"image",
+                "blob":{"sha256":"a".repeat(64),"mime_type":"image/png"},
+                "metadata":{"prompt":"keep output"}
+            }]});
+            v.generation.history_id = Some("keep".into());
+            v.generation.show_output = true;
+            v.generation.running = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("new-generation", cx);
+        assert_eq!(view.read(cx).generation.history_id.as_deref(), Some("keep"));
+        w.click("Video", cx);
+        assert!(!view.read(cx).generation.is_video_mode());
+        w.render_frame(cx);
+        w.click("stop-generation-activity", cx);
+        assert!(view.read(cx).generation.stopping);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::CancelGenerate))
+        ));
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::OperationFinished(
+                    0,
+                    1,
+                    crate::session::JobKind::Generate,
+                    "work".into(),
+                    Err(anyhow::anyhow!("generation cancelled by user")),
+                ),
+                w,
+                cx,
+            );
+            assert!(!v.generation.stopping);
+            assert!(!v.generation.running);
+            assert!(v.generation.error.is_none());
+            assert!(v.status.is_empty());
+        });
+    })
+    .await;
+}
+
 #[gpui_kit::test]
 async fn support_bundle_reveal_and_redaction_details_render(cx: &mut TestAppContext) {
     in_workspace(cx, |view, _, w, cx| {
@@ -3146,6 +3259,351 @@ async fn support_bundle_reveal_and_redaction_details_render(cx: &mut TestAppCont
         w.render_frame(cx);
         assert!(w.try_find("reveal-bundle").is_some());
         assert!(w.try_find("support-bundle-path").is_some());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn generation_submit_disables_duplicates_and_failure_offers_retry_same_seed(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"data":[]});
+            v.fields.generate.update(cx, |field, cx| {
+                field.set_value("needs retry", w, cx)
+            });
+            v.generation.field("seed").update(cx, |field, cx| {
+                field.set_value("42", w, cx)
+            });
+            v.submit_generation(cx);
+            assert!(v.generation.running);
+            v.submit_generation(cx);
+            v.submit_generation(cx);
+        });
+        let first = requests.try_recv();
+        assert!(matches!(
+            first,
+            Ok(Job::Controlled(Command::Generate(_, _, ref body, _), _)) if body["seed"] == 42
+        ));
+        assert!(requests.try_recv().is_err(), "double submit starts one job");
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::OperationFinished(
+                    0,
+                    1,
+                    crate::session::JobKind::Generate,
+                    "generate:image".into(),
+                    Err(anyhow::anyhow!("host failed")),
+                ),
+                w,
+                cx,
+            );
+            assert!(!v.generation.running);
+            assert!(!v.generation.stopping);
+            assert_eq!(v.generation.error.as_deref(), Some("host failed"));
+            v.generation.locked_seed = None;
+            v.generation.field("seed").update(cx, |field, cx| {
+                field.set_value("", w, cx)
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("retry-generation-seed", cx);
+        assert!(view.read(cx).generation.error.is_none());
+        assert!(view.read(cx).generation.running);
+        assert_eq!(view.read(cx).generation.locked_seed_value(), Some(42));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Controlled(Command::Generate(_, _, body, _), _)) if body["seed"] == 42 && body["prompt"] == "needs retry"
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn generation_quick_save_records_saved_path_and_native_save_prompts(
+    cx: &mut TestAppContext,
+) {
+    let hash = "b".repeat(64);
+    let panel = json!({"data":[{
+        "id":"saved-item",
+        "modality":"image",
+        "blob":{"sha256":hash,"mime_type":"image/png","original_name":"sunset.png"},
+        "original_filename":"sunset.png",
+        "prompt":"sunset",
+        "metadata":{"prompt":"sunset","width":512,"height":512,"seed":1}
+    }]});
+    let (panel_for_test, hash_for_test) = (panel.clone(), hash.clone());
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = panel_for_test.clone();
+            v.generation.history_id = Some("saved-item".into());
+            v.generation.show_output = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("save-gen-downloads", cx);
+        assert_eq!(view.read(cx).generation.pending_save.as_deref(), Some(hash_for_test.as_str()));
+        assert!(view.read(cx).generation.saving.contains(&hash_for_test));
+        match requests.try_recv() {
+            Ok(Job::Work(Command::Save(blob, None))) => {
+                assert_eq!(blob["original_filename"], "sunset.png");
+                assert_eq!(blob["mime_type"], "image/png");
+            }
+            other => panic!("expected quick save action, got {:?}", other.is_ok()),
+        }
+        view.update(cx, |v, cx| {
+            v.receive(
+                Event::Panel(
+                    Page::Generate,
+                    panel_for_test.clone(),
+                    "Saved /tmp/Downloads/sunset.png".into(),
+                ),
+                w,
+                cx,
+            );
+            let saved = v
+                .generation
+                .saved
+                .get(&hash_for_test)
+                .expect("saved path recorded");
+            assert_eq!(saved, std::path::Path::new("/tmp/Downloads/sunset.png"));
+            assert!(v.generation.pending_save.is_none());
+            assert!(!v.generation.saving.contains(&hash_for_test));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("reveal-gen-saved").is_some());
+    })
+    .await;
+
+    let _ = in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = panel.clone();
+            v.generation.history_id = Some("saved-item".into());
+            v.generation.show_output = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("save-gen", cx);
+    })
+    .await;
+    assert!(cx.did_prompt_for_new_path());
+}
+
+#[gpui_kit::test]
+async fn generation_delete_uses_confirmation_and_dispatches_delete(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"data":[{
+                "id":"old",
+                "modality":"image",
+                "blob":{"sha256":"c".repeat(64),"mime_type":"image/png"},
+                "metadata":{"prompt":"old prompt"}
+            }]});
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(("generation-delete", 0usize), cx);
+        assert!(view.read(cx).generation.delete_target.is_some());
+        w.render_frame(cx);
+        assert!(w.try_find("delete-generation-confirm").is_some());
+        w.press("escape", cx);
+        assert!(view.read(cx).generation.delete_target.is_none());
+        w.render_frame(cx);
+        w.click(("generation-delete", 0usize), cx);
+        w.render_frame(cx);
+        w.click("delete-generation-confirm", cx);
+        assert!(view.read(cx).generation.delete_target.is_none());
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::DeleteGeneration(id))) if id == "old"
+        ));
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn generation_inspector_zooms_with_controls_keyboard_and_escape(
+    cx: &mut TestAppContext,
+) {
+    let hash = "d".repeat(64);
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"data":[{
+                "id":"pic",
+                "modality":"image",
+                "blob":{"sha256":hash,"mime_type":"image/png"},
+                "metadata":{"prompt":"picture","width":400,"height":200}
+            }]});
+            v.generation.history_id = Some("pic".into());
+            v.generation.show_output = true;
+            v.image_cache.insert(
+                hash.clone(),
+                std::sync::Arc::new(gpui_kit::Image::from_bytes(
+                    gpui_kit::ImageFormat::Png,
+                    TINY_PNG.to_vec(),
+                )),
+            );
+            cx.notify();
+        });
+        view.update(cx, |v, cx| v.open_generation_inspector(w, cx));
+        w.render_frame(cx);
+        assert!(w.try_find("inspector-zoom-in").is_some());
+        w.click("inspector-zoom-in", cx);
+        assert!(view.read(cx).generation.inspector_zoom > 1.);
+        w.click("inspector-zoom-reset", cx);
+        assert_eq!(view.read(cx).generation.inspector_zoom, 1.);
+        w.press("=", cx);
+        assert!(view.read(cx).generation.inspector_zoom > 1.);
+        w.press("0", cx);
+        assert_eq!(view.read(cx).generation.inspector_zoom, 1.);
+        w.click("close-expanded-image", cx);
+        assert!(!view.read(cx).generation.fullscreen_image);
+        view.update(cx, |v, cx| v.open_generation_inspector(w, cx));
+        w.render_frame(cx);
+        w.press("escape", cx);
+        assert!(!view.read(cx).generation.fullscreen_image);
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn generation_numeric_validation_is_inline_and_precise(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({"data":[]});
+            v.fields.generate.update(cx, |field, cx| {
+                field.set_value("a lighthouse", w, cx)
+            });
+            v.generation.field("width").update(cx, |field, cx| {
+                field.set_value("20", w, cx)
+            });
+            v.generation.field("cfg_scale").update(cx, |field, cx| {
+                field.set_value("7.25", w, cx)
+            });
+            v.generation.validate_field("width", "20");
+            v.submit_generation(cx);
+            assert!(v.generation.error.is_some());
+            assert!(v.generation.field_error("width").is_some());
+            cx.notify();
+        });
+        assert!(requests.try_recv().is_err());
+        w.render_frame(cx);
+        assert!(
+            view.read(cx).generation.field_error("width").is_some(),
+            "invalid width stays inline-visible after rendering"
+        );
+        assert!(
+            view.read(cx).generation.error.is_some(),
+            "submission error remains visible"
+        );
+        view.update(cx, |v, cx| {
+            v.generation.field("width").update(cx, |field, cx| {
+                field.set_value("512", w, cx)
+            });
+            v.generation.validate_field("width", "512");
+            v.submit_generation(cx);
+        });
+        match requests.try_recv() {
+            Ok(Job::Controlled(Command::Generate(_, _, body, _), _)) => {
+                assert_eq!(body["width"], 512);
+                assert_eq!(body["cfg_scale"], 7.25);
+            }
+            _ => panic!("expected generation with validated numeric values"),
+        }
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn generation_history_search_no_match_clear_and_load_more(cx: &mut TestAppContext) {
+    in_workspace(cx, |view, _, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.panel = json!({
+                "data":[{
+                    "id":"one",
+                    "modality":"image",
+                    "blob":{"sha256":"e".repeat(64),"mime_type":"image/png"},
+                    "metadata":{"prompt":"mountain lake","negative_prompt":"fog"}
+                }],
+                "total": 30,
+                "limit": 24,
+                "offset": 0,
+                "has_more": true
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("load-more-history").is_some());
+        view.update(cx, |v, cx| {
+            v.generation.history_search.update(cx, |field, cx| {
+                field.set_value("no such prompt", w, cx)
+            });
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("generation-history", 0usize)).is_none());
+        assert!(w.try_find("clear-history-search").is_some());
+        w.click("clear-history-search", cx);
+        assert!(
+            view.read(cx)
+                .generation
+                .history_search
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        w.render_frame(cx);
+        assert!(w.try_find(("generation-history", 0usize)).is_some());
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn generation_video_output_keeps_save_and_external_actions_without_tools(
+    cx: &mut TestAppContext,
+) {
+    in_workspace(cx, |view, requests, w, cx| {
+        view.update(cx, |v, cx| {
+            v.page = Page::Generate;
+            v.generation.tools = crate::workspace::video::VideoTools::default();
+            v.panel = json!({"data":[{
+                "id":"clip",
+                "modality":"video",
+                "blob":{"sha256":"f".repeat(64),"mime_type":"video/mp4","original_name":"clip.mp4"},
+                "original_filename":"clip.mp4",
+                "prompt":"ocean clip",
+                "metadata":{"prompt":"ocean clip","width":832,"height":480,"fps":24,"duration_seconds":3,"seed":9}
+            }]});
+            v.generation.history_id = Some("clip".into());
+            v.generation.show_output = true;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("save-gen").is_some());
+        assert!(w.try_find("save-gen-downloads").is_some());
+        assert!(w.try_find("open-video-external").is_some());
+        w.scroll(
+            "default-media",
+            gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., -12.)),
+            cx,
+        );
+        w.click("open-video-external", cx);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Work(Command::OpenExternalVideo(blob))) if blob["sha256"] == "f".repeat(64)
+        ));
     })
     .await;
 }

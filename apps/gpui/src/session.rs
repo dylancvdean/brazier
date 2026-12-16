@@ -175,7 +175,7 @@ impl Job {
                     JobKind::Download
                 }
                 A::Generate(..) | A::CancelGenerate => JobKind::Generate,
-                A::Preview(_) | A::PlayVideo(_) | A::Save(_) => JobKind::Media,
+                A::Preview(_) | A::PlayVideo(_) | A::OpenExternalVideo(_) | A::Save(..) => JobKind::Media,
                 A::Desktop(..)
                 | A::StartBrowser(..)
                 | A::BrowserTask(..)
@@ -255,6 +255,7 @@ fn action_key(action: &crate::workspace::Action) -> String {
         A::RequestComputerOsPermissions => "computer-permissions".into(),
         A::Preview(_) => "preview".into(),
         A::PlayVideo(_) => "video".into(),
+        A::OpenExternalVideo(_) => "video-external".into(),
         A::Run(id, ..) => format!("agent-run:{id}"),
         A::CreateAgent(..) => "agent-create".into(),
         A::Decide(id, run, ..) => format!("agent-approval:{id}:{run}"),
