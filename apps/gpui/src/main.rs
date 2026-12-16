@@ -5400,6 +5400,11 @@ impl Desktop {
                 self.dictation_at_limit = false;
                 self.media_cancel = None;
                 self.status = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                if saved_ok
+                    && let Page::Preferences(section) = self.page
+                {
+                    self.settings.mark_saved(section, cx);
+                }
                 let switching = std::mem::take(&mut self.hosts.switching);
                 if self.picker == Some(Picker::Connections) && !self.status.is_empty() {
                     self.connections.error = Some(std::mem::take(&mut self.status));

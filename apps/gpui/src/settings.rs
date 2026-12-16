@@ -371,6 +371,20 @@ impl Form {
         }
     }
 
+    pub(crate) fn mark_saved(&mut self, section: Section, cx: &App) {
+        let fields = if let Some(record) = self.record {
+            record.fields()
+        } else {
+            schema::fields(section)
+        };
+        if let Ok(patch) = self.patch(fields, cx)
+            && let Some(patch) = patch.as_object()
+        {
+            self.acknowledge(patch);
+        }
+        self.clear_key = false;
+    }
+
     fn field_error(&self, key: &str, label: &str, kind: Kind, cx: &App) -> Option<String> {
         if matches!(kind, Kind::Password) {
             return None;

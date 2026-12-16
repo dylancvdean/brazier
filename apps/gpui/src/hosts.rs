@@ -1045,6 +1045,21 @@ impl Desktop {
                             });
                         }
                     }));
+                    if profile.has_key {
+                        items.push(PopupMenuItem::new("Clear Saved API Key…").on_click({
+                            let weak = weak.clone();
+                            let id = id.clone();
+                            move |_, window, cx| {
+                                let id = id.clone();
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.pending_confirm =
+                                        Some(crate::ConfirmAction::ClearHostKey { id });
+                                    view.confirm_focus.open(true, window, cx);
+                                    cx.notify();
+                                });
+                            }
+                        }));
+                    }
                     items.push(PopupMenuItem::separator());
                     items.push(
                         PopupMenuItem::new("Forget Host")
